@@ -594,22 +594,12 @@ impl Cache {
                 if let Some(boundary) = crate::system_ops::Boundary::decode(word) {
                     Some(Box::new(MemoryOps::Boundary(boundary)))
                 } else {
-                    let operation = crate::memory_ops::Operation::compile(memory, pc)?
-                        .map(|op| Box::new(MemoryOps::Single(op)));
-                    if operation.is_none() {
-                        if scalar::owns(word)
-                            || crate::vector_ops::owns(word)
-                            || trames_interpreter::control::owns_encoding(word)
-                            || trames_interpreter::system::owns_encoding(word)
-                            || trames_interpreter::load_store::owns_encoding(word)
-                        {
-                            Some(Box::new(MemoryOps::Instruction(word)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        operation
-                    }
+                    Some(Box::new(
+                        match crate::memory_ops::Operation::compile(memory, pc)? {
+                            Some(operation) => MemoryOps::Single(operation),
+                            None => MemoryOps::Instruction(word),
+                        },
+                    ))
                 },
             )
         };
@@ -741,7 +731,7 @@ impl Cache {
         cpu: &mut Cpu,
         memory: &mut M,
         budget: u64,
-    ) -> Result<Option<Executed>, CpuFault> {
+    ) -> Result<Executed, CpuFault> {
         let pc = cpu.pc;
         if let Some(handle) = self.hot {
             if let Some(node) = self.node(handle) {
@@ -778,11 +768,11 @@ impl Cache {
                                 self.links_stats.entries += 1;
                                 self.links_stats.linked_blocks += 1;
                                 self.links_stats.syscall_resumes += u64::from(resumed);
-                                return Ok(Some(Executed {
+                                return Ok(Executed {
                                     instructions,
                                     blocks: 2,
                                     exit: Exit::Syscall,
-                                }));
+                                });
                             }
                         }
                     }
@@ -799,7 +789,7 @@ impl Cache {
         cpu: &mut Cpu,
         memory: &mut M,
         budget: u64,
-    ) -> Result<Option<Executed>, CpuFault> {
+    ) -> Result<Executed, CpuFault> {
         let pc = cpu.pc;
         if let Some(target) = self
             .last
@@ -834,11 +824,11 @@ impl Cache {
             self.cold.memory.staged += u64::from(!direct);
             self.last = self.hot;
             self.links_stats.entries += 1;
-            return Ok(Some(Executed {
+            return Ok(Executed {
                 instructions: 1,
                 blocks: 1,
                 exit: Exit::Continue,
-            }));
+            });
         }
         let limit = budget
             .min(BLOCK_LIMIT)
@@ -939,11 +929,11 @@ impl Cache {
                 self.cold.memory.staged += u64::from(!direct);
                 self.last = Some(handle);
                 self.links_stats.entries += 1;
-                return Ok(Some(Executed {
+                return Ok(Executed {
                     instructions: 1,
                     blocks: 1,
                     exit: Exit::Continue,
-                }));
+                });
             }
             if let Some(MemoryOps::Window(window)) =
                 self.node(handle).and_then(|n| n.memory.as_deref())
@@ -956,11 +946,11 @@ impl Cache {
                         self.cold.memory.exclusive_windows += u64::from(run.instructions > 1);
                         self.last = Some(handle);
                         self.links_stats.entries += 1;
-                        return Ok(Some(Executed {
+                        return Ok(Executed {
                             instructions: run.instructions,
                             blocks: 1,
                             exit: Exit::Continue,
-                        }));
+                        });
                     }
                     Err((retired, error)) => {
                         self.cold.fault_progress = (retired, u64::from(retired != 0));
@@ -976,7 +966,7 @@ impl Cache {
                         self.cold.memory.staged += u64::from(!run.direct);
                         self.last = Some(handle);
                         self.links_stats.entries += 1;
-                        return Ok(Some(Executed {
+                        return Ok(Executed {
                             instructions: run.instructions,
                             blocks: 1,
                             exit: if run.yielding {
@@ -984,7 +974,7 @@ impl Cache {
                             } else {
                                 Exit::Continue
                             },
-                        }));
+                        });
                     }
                     Err((retired, error)) => {
                         self.cold.fault_progress = (retired, u64::from(retired != 0));
@@ -998,11 +988,11 @@ impl Cache {
                 let boundary = *boundary;
                 if boundary.native_call(cpu) {
                     self.last = Some(handle);
-                    return Ok(Some(Executed {
+                    return Ok(Executed {
                         instructions: 0,
                         blocks: 0,
                         exit: Exit::NativeCall,
-                    }));
+                    });
                 }
                 self.cold.fault_progress = (0, 0);
                 return Err(boundary.fault(pc));
@@ -1014,7 +1004,7 @@ impl Cache {
                 self.cold.fault_progress = (0, 0);
                 return Err(CpuFault::Instruction { pc, instruction });
             }
-            return Ok(None);
+            unreachable!("compiled native node has code or a typed descriptor");
         };
         // SAFETY: slots/code remain owned and unchanged until this call returns.
         // Epoch references are borrowed from this live Memory/View. Native jumps
@@ -1066,13 +1056,13 @@ impl Cache {
             self.last = Some(self.handle(frame.last_slot as usize));
         }
         if frame.blocks == 0 {
-            return Ok(Some(Executed {
+            return Ok(Executed {
                 instructions: 0,
                 blocks: 0,
                 exit: Exit::Retry,
-            }));
+            });
         }
-        Ok(Some(Executed {
+        Ok(Executed {
             instructions: budget - frame.remaining,
             blocks: frame.blocks,
             exit: if frame.syscall != 0 {
@@ -1080,7 +1070,7 @@ impl Cache {
             } else {
                 Exit::Continue
             },
-        }))
+        })
     }
     #[inline(never)]
     fn execute_vector_block(
@@ -1089,7 +1079,7 @@ impl Cache {
         budget: u64,
         handle: Handle,
         frame: Frame,
-    ) -> Result<Option<Executed>, CpuFault> {
+    ) -> Result<Executed, CpuFault> {
         let block = self.node(handle).unwrap().block.as_ref().unwrap();
         // Existing host control/status scope, once per native entry, never per
         // instruction. No Rust/provider callback runs in this native FP block.
@@ -1111,13 +1101,13 @@ impl Cache {
             self.last = Some(self.handle(vector_frame.frame.last_slot as usize));
         }
         if vector_frame.frame.blocks == 0 {
-            return Ok(Some(Executed {
+            return Ok(Executed {
                 instructions: 0,
                 blocks: 0,
                 exit: Exit::Retry,
-            }));
+            });
         }
-        Ok(Some(Executed {
+        Ok(Executed {
             instructions: budget - vector_frame.frame.remaining,
             blocks: vector_frame.frame.blocks,
             exit: if vector_frame.frame.syscall != 0 {
@@ -1125,7 +1115,7 @@ impl Cache {
             } else {
                 Exit::Continue
             },
-        }))
+        })
     }
     #[inline]
     fn memory_frame<M: CpuMemory, const FP: bool>(
@@ -1178,7 +1168,7 @@ impl Cache {
         budget: u64,
         handle: Handle,
         frame: Frame,
-    ) -> Result<Option<Executed>, CpuFault> {
+    ) -> Result<Executed, CpuFault> {
         let mut fused = self.memory_frame::<M, false>(cpu, memory, handle, frame);
         self.run_memory_frame::<M>(budget, handle, &mut fused as *mut _)
     }
@@ -1190,7 +1180,7 @@ impl Cache {
         budget: u64,
         handle: Handle,
         frame: Frame,
-    ) -> Result<Option<Executed>, CpuFault> {
+    ) -> Result<Executed, CpuFault> {
         let scope = trames_host_compute::Scope::new(cpu.fpcr, cpu.fpsr);
         let (host_control, host_status) = scope.saved_environment();
         let mut mixed = MixedFrame {
@@ -1214,7 +1204,7 @@ impl Cache {
         budget: u64,
         handle: Handle,
         pointer: *mut MemoryFrame<M>,
-    ) -> Result<Option<Executed>, CpuFault> {
+    ) -> Result<Executed, CpuFault> {
         let block_length = self
             .node(handle)
             .unwrap()
@@ -1261,13 +1251,13 @@ impl Cache {
             self.last = Some(self.handle(fused.frame.last_slot as usize));
         }
         if fused.frame.blocks == 0 {
-            return Ok(Some(Executed {
+            return Ok(Executed {
                 instructions: 0,
                 blocks: 0,
                 exit: Exit::Retry,
-            }));
+            });
         }
-        Ok(Some(Executed {
+        Ok(Executed {
             instructions: budget - fused.frame.remaining,
             blocks: fused.frame.blocks,
             exit: if fused.frame.syscall != 0 {
@@ -1275,7 +1265,7 @@ impl Cache {
             } else {
                 Exit::Continue
             },
-        }))
+        })
     }
 }
 
@@ -3511,7 +3501,7 @@ mod tests {
         for _ in 0..8 {
             let mut retired = 0;
             loop {
-                let result = cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+                let result = cache.execute(&mut cpu, &mut m, 64).unwrap();
                 retired += result.instructions;
                 if result.exit == Exit::Syscall {
                     break;
@@ -3588,12 +3578,12 @@ mod tests {
         let mut m = memory(&[0x14000004, 0, 0, 0, 0xd4000001]);
         let mut cpu = Cpu::new(0x1000, 0);
         let mut cache = Cache::default();
-        cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        cache.execute(&mut cpu, &mut m, 64).unwrap();
         let source = cache.hot.unwrap();
-        assert!(cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap().exit == Exit::Syscall);
+        assert!(cache.execute(&mut cpu, &mut m, 64).unwrap().exit == Exit::Syscall);
         let target = cache.hot.unwrap();
         cpu.pc = 0x1000;
-        let hit = cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        let hit = cache.execute(&mut cpu, &mut m, 64).unwrap();
         assert_eq!(
             (hit.blocks, hit.instructions, hit.exit == Exit::Syscall),
             (2, 2, true)
@@ -3603,20 +3593,17 @@ mod tests {
         assert_eq!(cache.links[source.slot], 0);
         assert!(cache.node(target).is_none());
         cpu.pc = 0x1000;
-        let miss = cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        let miss = cache.execute(&mut cpu, &mut m, 64).unwrap();
         assert_eq!(
             (miss.blocks, miss.exit == Exit::Syscall, cpu.pc),
             (1, false, 0x1010)
         );
-        assert!(cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap().exit == Exit::Syscall);
+        assert!(cache.execute(&mut cpu, &mut m, 64).unwrap().exit == Exit::Syscall);
         let replacement = cache.hot.unwrap();
         assert_eq!(target.slot, replacement.slot);
         assert_ne!(target.generation, replacement.generation);
         cpu.pc = 0x1000;
-        assert_eq!(
-            cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap().blocks,
-            2
-        );
+        assert_eq!(cache.execute(&mut cpu, &mut m, 64).unwrap().blocks, 2);
     }
     #[test]
     fn memory_edges_remain_metadata_only_and_reject_evicted_generations() {
@@ -3627,9 +3614,9 @@ mod tests {
         let mut cpu = Cpu::new(0x1000, 0);
         cpu.set_x(1, 0x2000);
         let mut cache = Cache::default();
-        cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        cache.execute(&mut cpu, &mut m, 64).unwrap();
         let source = cache.hot.unwrap();
-        cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        cache.execute(&mut cpu, &mut m, 64).unwrap();
         let target = cache.hot.unwrap();
         assert!(
             cache
@@ -3645,9 +3632,9 @@ mod tests {
         cache.remove(target.slot);
         assert!(cache.node(target).is_none());
         cpu.pc = 0x1000;
-        let branch = cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        let branch = cache.execute(&mut cpu, &mut m, 64).unwrap();
         assert_eq!((branch.instructions, branch.blocks, cpu.pc), (1, 1, 0x1010));
-        cache.execute(&mut cpu, &mut m, 64).unwrap().unwrap();
+        cache.execute(&mut cpu, &mut m, 64).unwrap();
         let replacement = cache.hot.unwrap();
         assert_eq!(replacement.slot, target.slot);
         assert_ne!(replacement.generation, target.generation);
@@ -3671,3 +3658,7 @@ mod system_encoding_tests;
 #[cfg(test)]
 #[path = "memory_encoding_tests.rs"]
 mod memory_encoding_tests;
+
+#[cfg(test)]
+#[path = "fallback_audit_tests.rs"]
+mod fallback_audit_tests;

@@ -1,0 +1,6 @@
+UTC 2026-11-28T13:50:40.892836+00:00
+COMMAND ['cargo', 'rustc', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', '--', '--emit=llvm-ir']
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-no-fallback-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 1.11s
+
+EXIT 0 ELAPSED 1.1316543639986776

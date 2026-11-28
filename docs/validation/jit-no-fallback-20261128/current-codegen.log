@@ -1,0 +1,26 @@
+UTC 2026-11-28T13:52:59.740946+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'code', '--', '--nocapture']
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-no-fallback-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 10 tests
+test native::memory_encoding_tests::direct_decode_fault_preserves_the_exact_existing_reservation_token ... ok
+test memory_ops::special_memory_tests::llvm_lse128_fixture_keeps_two_independent_inout_registers_and_real_opcodes ... ok
+test native::control_category_tests::every_cmpbr_selector_matches_llvm_admission_and_retains_real_opcode ... ok
+test native::tests::pair_ordered_and_barrier_lowerings_preserve_hardware_opcodes ... ok
+LUT opcode/alias/pressure/mode receipt: 576 compiled programs
+test native::lut_codegen_tests::lut_hardware_opcodes_keep_fields_without_helpers_and_do_not_grow_native_layouts ... ok
+System native code receipt: 2700 programs
+test native::system_encoding_tests::admitted_system_code_keeps_native_words_and_original_layouts ... ok
+test native::control_category_tests::control_generated_code_receipt ... ok
+Memory fragment/operand native-code receipt: 3506
+test memory_ops::codegen_tests::memory_fragments_and_decoded_operands_keep_original_native_code ... ok
+Scalar native-code receipt: 838 compiled programs across 21 forms
+test native::scalar_codegen_tests::scalar_generated_code_receipt ... ok
+Vector native-code receipt: 1094 programs / 261 prefix-form-capability classes
+test native::vector_codegen_tests::vector_generated_code_receipt ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.16s
+
+
+EXIT 0 ELAPSED 0.2552785750012845

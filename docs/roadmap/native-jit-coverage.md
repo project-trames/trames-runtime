@@ -157,6 +157,17 @@ Compilation, Linux execution and Android app-UID/device acceptance are distinct.
   original fragment/operand identity evidence is in
   [validation](../validation/jit-memory-encoding-20261128.md).
 
+
+- Generic runtime fallback removal: the remaining 1,191,182,336 complete words
+  have unchanged-state shared-reference instruction-fault closure in the current
+  CPU profile. Every unknown word now has the original typed negative-cache
+  descriptor. Native execution returns an executed result or a precise fault;
+  there is no optional "try interpreter" result, interpreter Engine field or
+  stepping call compiled into the native run loop. Cold/warm/cache-eviction,
+  dirty-prefix/page-edge, reservation, independent LLVM and emitted-IR checks
+  retain existing behavior. Pure interpreter configurations remain available at
+  compile time. See [validation](../validation/jit-no-fallback-20261128.md).
+
 LSE128 is exposed only when the process host provides it. LS64 and full hardware
 PAC/BTI/MTE remain unadvertised without their required shared-CPU/memory ownership.
 This does not change the interpreter-only backend's compatibility policy. New
@@ -172,15 +183,12 @@ This is not a claim of every host ISA extension or every future encoding.
    CPU/context/memory ABI ownership. LS64 needs its Device-memory contract and
    SETG needs allocation-tag ownership. These capabilities remain unadvertised;
    do not substitute software extension state or interpret them as simpler ops.
-2. The generic one-instruction interpreter entry remains for encodings outside
-   closed scalar, fixed-width FP/AdvSIMD, complete system/load-store and owned
-   control/exception spaces. Reserved top-level and remaining control spaces
-   still need whole-space error closure. Such entry can report an instruction
-   fault instead of successfully executing an instruction. Scalar groups
-   5/8/9/13 and FP/AdvSIMD groups 7/15 have selector audits; every system-byte
-   word and every load/store word has complete-word classification. This is not
-   full host-ISA coverage. Changed execution epochs retry/yield natively, and
-   abstract ordered/atomic embeddings retain their fence/transaction authority.
+2. The native build has no generic interpreter fallback. Existing fixed-state
+   categories use native code, typed runtime boundaries or the original precise
+   instruction fault. The remaining primary/scalable/control space has complete
+   reference-fault closure; this does not advertise or implement SVE/SME. New
+   extensions must add their explicit native/shared-state contract before they
+   can become advertised. Checked memory helpers are still native memory paths.
 
 3. Positive extension hardware, Option-B MOPS/migration and real Android app-UID,
    ART interaction and large-page devices remain acceptance work. Linux native,

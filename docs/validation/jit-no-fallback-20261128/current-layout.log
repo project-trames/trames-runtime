@@ -1,0 +1,8 @@
+UTC 2026-11-28T13:50:39.286357+00:00
+COMMAND ['cargo', 'run', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--example', 'backend-layout']
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-no-fallback-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 1.13s
+     Running `/mnt/trames-output/jit-no-fallback-linux-target/release/examples/backend-layout`
+native=true engine=192 cpu=1008
+
+EXIT 0 ELAPSED 1.1556184639921412

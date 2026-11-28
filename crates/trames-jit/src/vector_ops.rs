@@ -44,6 +44,7 @@ impl Operation {
 #[path = "arithmetic_ops.rs"]
 mod arithmetic;
 /// The complete fixed-width FP/AdvSIMD primary groups; no new feature ownership.
+#[cfg(test)]
 pub(super) fn owns(word: u32) -> bool {
     matches!((word >> 25) & 15, 7 | 15)
 }

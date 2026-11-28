@@ -1,0 +1,6 @@
+UTC 2026-11-28T13:54:42.569512+00:00
+COMMAND ['cargo', 'clippy', '--locked', '-p', 'trames-android-core', '--all-targets', '--all-features', '--', '-D', 'warnings']
+    Checking trames-android-core v0.1.0 (/mnt/trames-output/jit-no-fallback-android-source/crates/trames-android-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.18s
+
+EXIT 0 ELAPSED 0.21291244501480833

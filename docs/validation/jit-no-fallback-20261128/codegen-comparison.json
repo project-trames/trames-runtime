@@ -1,0 +1,32 @@
+{
+  "scalar": {
+    "sha256": "87fc9c57b620d0fb5040d5ffc2abbd46dc38d76cc010ba45eb20732895cc284f",
+    "lines": 839,
+    "comparison": "identical raw bytes"
+  },
+  "vector": {
+    "sha256": "9e8277d119f8dfbca0b387ad117d011ee5dcbc46a35ba5345fc43965f8463593",
+    "lines": 1095,
+    "comparison": "identical raw bytes"
+  },
+  "control": {
+    "sha256": "27bef106dc7a9873283119e2e1c93c90315f82c0c1095590f8515dbeb4a8bb70",
+    "lines": 2817,
+    "comparison": "identical raw bytes"
+  },
+  "system": {
+    "sha256": "b0241a0e997c77a03763574512b06bde35a8105f6bc24bcf296fd375fdebeb12",
+    "lines": 2701,
+    "comparison": "identical raw bytes"
+  },
+  "memory": {
+    "sha256": "d5a2ace4fccf79c4f63dc24519d1886cfe8822afd07233f508854573f091d166",
+    "lines": 7614,
+    "comparison": "identical raw bytes"
+  },
+  "lut": {
+    "sha256": "fe75e496470d7fce133a976761f2333b8a54435517413074bf2c2fed178bf745",
+    "lines": 577,
+    "comparison": "identical raw bytes"
+  }
+}

@@ -25,9 +25,17 @@ native memory paths as described below.
 Common scalar FP and NEON arithmetic and scalar/paired vector memory also execute
 natively, including structure/lane/replicate transfers and mixed memory/arithmetic
 blocks. The complete fixed-width arithmetic category is described below.
-Exclusive reservations, special memory and compatibility families still retain
-the legacy interpreter path. Full host-ISA native coverage remains in progress;
-this is not yet a claim that every host instruction has a native lowering.
+Exclusive reservations, host-admitted special memory and the existing PAC/MTE
+compatibility profile also use their native paths. The native configuration has
+no generic interpreter fallback: every compiled cache node owns native code or a
+typed operation, boundary or instruction-fault descriptor. The private execution
+result cannot request interpreter stepping. The interpreter Engine and stepping
+call are excluded by target/feature cfg; compile-time interpreter configurations
+retain their existing behavior. CPU state and non-executing helpers still reuse
+`trames-interpreter`, so this is not removal of that crate from the JIT graph.
+Full host-ISA native coverage remains in progress: SVE/SME and full hardware
+PAC/BTI/MTE still need shared context/memory ownership. See
+[no-fallback validation](../validation/jit-no-fallback-20261128.md).
 
 Original guest instructions are never changed. Derived code is private to each
 worker, bounded, and published RW -> RX, never RWX. Guest page identities drive

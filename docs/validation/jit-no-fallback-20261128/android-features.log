@@ -1,0 +1,5 @@
+UTC 2026-11-28T13:53:03.349931+00:00
+COMMAND ['python3', 'scripts/check-features.py']
+Compile-time CPU selection verified: default interpreter, explicit optional JIT
+
+EXIT 0 ELAPSED 0.099547916

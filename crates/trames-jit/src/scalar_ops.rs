@@ -2,6 +2,7 @@
 //! Pure cold scalar decoding and native lowering; no guest execution/state model.
 use super::{logical_mask, signed, sp_register, Assembler};
 
+#[cfg(test)]
 pub(super) fn owns(word: u32) -> bool {
     matches!((word >> 25) & 15, 5 | 8 | 9 | 13)
 }

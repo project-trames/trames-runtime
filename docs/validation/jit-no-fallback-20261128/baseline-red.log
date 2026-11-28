@@ -1,0 +1,23 @@
+UTC 2026-11-28T13:46:37.519705+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--test', 'differential', 'remaining_encodings_fault_from_native', '--', '--nocapture']
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 8.58s
+     Running tests/differential.rs (/mnt/trames-output/jit-no-fallback-baseline-target/release/build/trames-jit/de3dcead58910df6/out/differential-de3dcead58910df6)
+
+running 1 test
+
+thread 'no_fallback_category::remaining_encodings_fault_from_native_cache_without_any_interpreter_entry' (404567) panicked at crates/trames-jit/tests/support/no_fallback_category.rs:47:9:
+extra decoder page query: interpreter fault entry
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test no_fallback_category::remaining_encodings_fault_from_native_cache_without_any_interpreter_entry ... FAILED
+
+failures:
+
+failures:
+    no_fallback_category::remaining_encodings_fault_from_native_cache_without_any_interpreter_entry
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 153 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p trames-jit --test differential`
+
+EXIT 101 ELAPSED 8.61800555602531

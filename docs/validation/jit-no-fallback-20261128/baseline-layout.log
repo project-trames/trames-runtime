@@ -1,0 +1,25 @@
+UTC 2026-11-28T13:46:31.252394+00:00
+COMMAND ['cargo', 'run', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--example', 'backend-layout']
+   Compiling libc v0.2.190
+   Compiling cfg-if v1.0.5
+   Compiling parking_lot_core v0.9.12
+   Compiling scopeguard v1.2.0
+   Compiling smallvec v1.16.3
+   Compiling rustix v1.1.5
+   Compiling lock_api v0.4.14
+   Compiling bitflags v2.13.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling getrandom v0.3.4
+   Compiling trames-execution v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-execution)
+   Compiling trames-host-compute v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-host-compute)
+   Compiling parking_lot v0.12.5
+   Compiling trames-shared v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-shared)
+   Compiling trames-memory v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-memory)
+   Compiling trames-engine v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-engine)
+   Compiling trames-interpreter v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-interpreter)
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-no-fallback-baseline-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 5.77s
+     Running `/mnt/trames-output/jit-no-fallback-baseline-target/release/examples/backend-layout`
+native=true engine=304 cpu=1008
+
+EXIT 0 ELAPSED 5.804786772991065

@@ -1,0 +1,7 @@
+{
+  "mode": "native",
+  "ir_sha256": "c702bee9edb7c8dfd8179f82696f454bf01c23601523e01170eb0f0bcd4d3278",
+  "concrete_execution_entry_points": 2,
+  "interpreter_execution_references": 0,
+  "sample_references": []
+}

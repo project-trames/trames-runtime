@@ -1,0 +1,176 @@
+{
+  "baseline_runtime": "c58986e6638d4b54aca678ff7db50fd7564feaf2",
+  "baseline_android": "020db73c58100a49cdf49ee42b3b38081cc63d97",
+  "production_source_sha256": {
+    "crates/trames-jit/src/lib.rs": "d1e33e7340e52d8ccfca43f3120ecd3dc001513863741b436136ec6abe054c9e",
+    "crates/trames-jit/src/native.rs": "d80fa6d4d06f6bf02c2f0b7923508a7ce707168f81e699d4f2edc597f73cf644",
+    "crates/trames-jit/src/scalar_ops.rs": "e627179d4fa6bbd50b247f493564c0cf112b29b8913ac404d412dc72c20b2e12",
+    "crates/trames-jit/src/vector_ops.rs": "1e21e937a035440948968d7a861ae8ade42d7743475f71d6556259af72925e24"
+  },
+  "test_source_sha256": {
+    "crates/trames-jit/src/fallback_audit_tests.rs": "6d34c5dabcf1aa98764965a3eaa122949e5df2bf8cfce22cc5f4e5753fc622bd",
+    "crates/trames-jit/tests/differential.rs": "42cd03f89317a75a6467d1b0b53557ac8af1abf2e6f8202d7b43fa1225367f28",
+    "crates/trames-jit/tests/support/no_fallback_category.rs": "45e4a6ae505badfc0cf44b1517a5c8a97f02d254ffa60355c201066626e115ad",
+    "crates/trames-jit/examples/backend-layout.rs": "019838036f5c69851088d0c969bd0f0ebfdc865d2489e544d5797730363064d6",
+    "scripts/audit-jit-no-fallback.py": "1c17e2a9ff6fa7ebe606baea20b68f610eadb053311111caffbbed83601dcec2",
+    "scripts/check-jit-execution-ir.py": "e95d6347fe0a9702d394ba4d365de784c8f2b168c367d9921f1573bf3f052610"
+  },
+  "android_source_sha256": {
+    "crates/trames-android-core/src/lib.rs": "484d5d781c39845df7ca543435a835e69f7db1643fa5391170bb923f55c0021f",
+    "crates/trames-android-core/src/no_fallback_probe.rs": "814d8438fc49f80e7b17b9d530b5af9aabf0734700cee16ee5024d308ae0af44"
+  },
+  "raw_log_sha256": {
+    "amd64-clippy.log": "86c6e613729979d23a5ee2aa0fa3afaba8d0ac749df892d70700965633a402bf",
+    "android-apple-clippy.log": "159138393c18cb89626541d161c848b376749293c3ef7cd8b727ffd901d78794",
+    "android-apple-default.log": "b2081fe618d967d6a5f46713783bd6f7959d19987aba509d22e2924cddba026f",
+    "android-apple-jit.log": "7bdd3861ae5f32cd6c33daa5fe181ae5349cb8410f58080510fbd8e1a74e311b",
+    "android-features.log": "a03bd592f37d983c3f003790c2cd9644f454b69df907a90c9cddc1fa0350d431",
+    "android-fmt.log": "f8e7dd4250dad0902ac88fddbddd9ea89f3e141c0ca8110d673f12142b8196c7",
+    "android-linux-clippy.log": "7f62678832180b0c69b7a6f112b9d356ab3b66ffee3a4da6c438a4a2fffd3c72",
+    "android-linux-default.log": "065602bc6dc2fb01815702eee6c41f2837f0a84017db8c50929dc335480b34dc",
+    "android-linux-jit.log": "68b6c98ff0c4fb62207951a75f39cf5213dd28fdbe27e5f15791972d8cfe1efd",
+    "android-notices.log": "cb24b0ba42fee1a2fc51d98ed2301d6c747bf78e9b6f35c532dddee17018a1a3",
+    "apple-clippy.log": "f97d537bad3840a5acb7781330a9c900a58233d1e7635705332354bed217eda5",
+    "apple-jit.log": "e8941d7eb1c8f36caa66cc146b0daf8f98cf42c289afeec7178104d9613dea6b",
+    "baseline-codegen.log": "b487ffd4f75e258f867c468263c65b78a9c3468bbcf7dbf0e05ef84e1f600273",
+    "baseline-layout.log": "c56070e800d00fc4dd5e408c1fa4441dc60aefa509c48cfc709d0ae477229301",
+    "baseline-red.log": "906782cac2b04e7da7034c9e6a547582450356d9e9a1e9a925b33d47cbda1218",
+    "complete-words.log": "4d8cc5c05d600d588646ab78e1a42cb9ab0afa58bcb63f0462433513f301d22e",
+    "current-codegen.log": "cb27479cde55d08b1a90c12c510e10af395e78278c6066cf2fa5e5076ed468ff",
+    "current-layout.log": "e7477ce7b6877b43f4d7b0984ec0f4baadab5f32725ef5216244efbf62281c88",
+    "linux-clippy.log": "5998ca0704b28a276deecd36f793a32c84ca2a1685df77d56dcf0fc470f92540",
+    "llvm.log": "764b12916d116ad137efa858feb0a7f0664d468a0e9e49eb8df513fc9db259bc",
+    "native-debug.log": "07d56e2f54f997c93c03d160c047a0925ca5926ae4a92630d1bdd821597c37e3",
+    "native-ir.log": "973089e094c727f75f7c828c6ac52f26d06335a27409978d49ef46d2c9ccf12d",
+    "native-release.log": "34e6223a9e0732ff50c02326221bf0a5fbdb0d87dac02948c5640cfd679ed6b6",
+    "pure-ir.log": "8ad79b5fec1dce7a06df4732c414518918e276bb3ade2909363b402d5afe5c0c",
+    "pure-tests.log": "3884f01f69dcdaac99c8f4521aca36c47828ae56b9c70a1bb6ad4f50626569ef",
+    "runtime-fmt.log": "0992c36ce8d4e02d66cad6460d00946c937dea8c67bae8ec17bd2e7555582605",
+    "selectors.log": "9888dfb0cdd023b180d3d6d43a18e8a3a492852472da795c1c4436e8c612541f"
+  },
+  "scope": {
+    "complete_reference_fault_words": 1191182336,
+    "independent_llvm_selectors": 1163264,
+    "cold_warm_samples": 4719,
+    "dirty_bank_memory_budget_programs": 639,
+    "android_programs": 780,
+    "profile": "Existing fixed-state shared CPU ABI; remaining scalable allocations retain precise faults and are not newly advertised."
+  },
+  "compile_time": {
+    "native_ir_execution_references": 0,
+    "interpreter_control_ir_execution_references": 4,
+    "concrete_entry_points_per_ir": 2,
+    "native_engine_before": 304,
+    "native_engine_after": 192,
+    "cpu_before_after": 1008,
+    "guest_state_banks_added": 0
+  },
+  "results": {
+    "native_debug": {
+      "unit": 47,
+      "integration": 154,
+      "passed": 201,
+      "ignored_explicit_long": 3
+    },
+    "native_release": {
+      "unit": 47,
+      "integration": 154,
+      "passed": 201,
+      "ignored_explicit_long": 3
+    },
+    "remaining_complete_words": "explicitly executed optimized; pass",
+    "pure_interpreter_integration": 149,
+    "apple_integration": 149,
+    "android_jit_linux_apple": 12,
+    "android_default_linux_apple": 1,
+    "strict_clippy": [
+      "native-arm64-linux",
+      "apple",
+      "amd64-linux-cross",
+      "android-core-linux",
+      "android-core-apple"
+    ],
+    "baseline_test": "Compiled and executed; expected101 extra decoder page query, not compiler failure."
+  },
+  "codegen": {
+    "scalar": {
+      "sha256": "87fc9c57b620d0fb5040d5ffc2abbd46dc38d76cc010ba45eb20732895cc284f",
+      "lines": 839,
+      "comparison": "identical raw bytes"
+    },
+    "vector": {
+      "sha256": "9e8277d119f8dfbca0b387ad117d011ee5dcbc46a35ba5345fc43965f8463593",
+      "lines": 1095,
+      "comparison": "identical raw bytes"
+    },
+    "control": {
+      "sha256": "27bef106dc7a9873283119e2e1c93c90315f82c0c1095590f8515dbeb4a8bb70",
+      "lines": 2817,
+      "comparison": "identical raw bytes"
+    },
+    "system": {
+      "sha256": "b0241a0e997c77a03763574512b06bde35a8105f6bc24bcf296fd375fdebeb12",
+      "lines": 2701,
+      "comparison": "identical raw bytes"
+    },
+    "memory": {
+      "sha256": "d5a2ace4fccf79c4f63dc24519d1886cfe8822afd07233f508854573f091d166",
+      "lines": 7614,
+      "comparison": "identical raw bytes"
+    },
+    "lut": {
+      "sha256": "fe75e496470d7fce133a976761f2333b8a54435517413074bf2c2fed178bf745",
+      "lines": 577,
+      "comparison": "identical raw bytes"
+    }
+  },
+  "reuse": "Unchanged authoritative interpreter/host-compute sources and previous long-category evidence reused. Current owner CPU manifests/lock and Runtime manifests match previous iPad graph provenance. No full product suite rerun. No timing claim. Actual Android app-UID/ART/large-page and positive extension hardware acceptance remain open.",
+  "artifact_sha256": {
+    "amd64-clippy.log": "86c6e613729979d23a5ee2aa0fa3afaba8d0ac749df892d70700965633a402bf",
+    "android-apple-clippy.log": "159138393c18cb89626541d161c848b376749293c3ef7cd8b727ffd901d78794",
+    "android-apple-default.log": "b2081fe618d967d6a5f46713783bd6f7959d19987aba509d22e2924cddba026f",
+    "android-apple-jit.log": "7bdd3861ae5f32cd6c33daa5fe181ae5349cb8410f58080510fbd8e1a74e311b",
+    "android-features.log": "a03bd592f37d983c3f003790c2cd9644f454b69df907a90c9cddc1fa0350d431",
+    "android-fixture.json": "89d62b66cea61b7c200b7d96bc9f339f0e33a0ad89ff32c5adcbed009f6d438f",
+    "android-fmt.log": "f8e7dd4250dad0902ac88fddbddd9ea89f3e141c0ca8110d673f12142b8196c7",
+    "android-linux-clippy.log": "7f62678832180b0c69b7a6f112b9d356ab3b66ffee3a4da6c438a4a2fffd3c72",
+    "android-linux-default.log": "065602bc6dc2fb01815702eee6c41f2837f0a84017db8c50929dc335480b34dc",
+    "android-linux-jit.log": "68b6c98ff0c4fb62207951a75f39cf5213dd28fdbe27e5f15791972d8cfe1efd",
+    "android-notices.log": "cb24b0ba42fee1a2fc51d98ed2301d6c747bf78e9b6f35c532dddee17018a1a3",
+    "apple-clippy.log": "f97d537bad3840a5acb7781330a9c900a58233d1e7635705332354bed217eda5",
+    "apple-jit.log": "e8941d7eb1c8f36caa66cc146b0daf8f98cf42c289afeec7178104d9613dea6b",
+    "baseline-codegen.log": "b487ffd4f75e258f867c468263c65b78a9c3468bbcf7dbf0e05ef84e1f600273",
+    "baseline-control.txt.gz": "c48bb906eee2cdd6e38aa85e5ff511db997aa624f867cad6c88decbc4f54b28e",
+    "baseline-layout.log": "c56070e800d00fc4dd5e408c1fa4441dc60aefa509c48cfc709d0ae477229301",
+    "baseline-lut.txt.gz": "0ed1d6772b728be62317943f2cd77f5e7957565adeb60c1faea1dec2ddeed734",
+    "baseline-memory.txt.gz": "fb50611804efac063e7df998d31ce1e928b2e701935c9b80c0a715b3d5673079",
+    "baseline-red.log": "906782cac2b04e7da7034c9e6a547582450356d9e9a1e9a925b33d47cbda1218",
+    "baseline-scalar.txt.gz": "0d635b8c2fe64d2e67f876428ee4c2113cdb47e413b29ea2e9cd37320a1aade2",
+    "baseline-system.txt.gz": "eaf586875d51010d5ccdfcec2434fdd0df555154b7ded0d39171fbd51d7e4c4c",
+    "baseline-vector.txt.gz": "d2bc91dd341482fa1148babbe6022652b3b9d6c746a3b2f0e1e5ab3c176e6322",
+    "codegen-comparison.json": "3fd9b552526f98894ef7e5b8c30cbb334c480a5f7343ad2979fca019b62d7db4",
+    "complete-words.log": "4d8cc5c05d600d588646ab78e1a42cb9ab0afa58bcb63f0462433513f301d22e",
+    "current-codegen.log": "cb27479cde55d08b1a90c12c510e10af395e78278c6066cf2fa5e5076ed468ff",
+    "current-control.txt.gz": "c48bb906eee2cdd6e38aa85e5ff511db997aa624f867cad6c88decbc4f54b28e",
+    "current-layout.log": "e7477ce7b6877b43f4d7b0984ec0f4baadab5f32725ef5216244efbf62281c88",
+    "current-lut.txt.gz": "0ed1d6772b728be62317943f2cd77f5e7957565adeb60c1faea1dec2ddeed734",
+    "current-memory.txt.gz": "fb50611804efac063e7df998d31ce1e928b2e701935c9b80c0a715b3d5673079",
+    "current-scalar.txt.gz": "0d635b8c2fe64d2e67f876428ee4c2113cdb47e413b29ea2e9cd37320a1aade2",
+    "current-system.txt.gz": "eaf586875d51010d5ccdfcec2434fdd0df555154b7ded0d39171fbd51d7e4c4c",
+    "current-vector.txt.gz": "d2bc91dd341482fa1148babbe6022652b3b9d6c746a3b2f0e1e5ab3c176e6322",
+    "interpreter-ir.json": "8921fb2a1fcf0fd7bffee03c19f14351e24cf301d73c92f3eefb54defefbab0b",
+    "ipad-isolation-provenance.json": "64eec6011992ce0cd7b8e326cd6ca46a8d1196882cb58a65ee04b45b177ea9cb",
+    "linux-clippy.log": "5998ca0704b28a276deecd36f793a32c84ca2a1685df77d56dcf0fc470f92540",
+    "llvm.log": "764b12916d116ad137efa858feb0a7f0664d468a0e9e49eb8df513fc9db259bc",
+    "native-debug.log": "07d56e2f54f997c93c03d160c047a0925ca5926ae4a92630d1bdd821597c37e3",
+    "native-ir.json": "706f8177e016537f564f9289ce26144ef20a3580ed1826d339d7175ee9a94631",
+    "native-ir.log": "973089e094c727f75f7c828c6ac52f26d06335a27409978d49ef46d2c9ccf12d",
+    "native-release.log": "34e6223a9e0732ff50c02326221bf0a5fbdb0d87dac02948c5640cfd679ed6b6",
+    "oracle.json": "839dfefcb36079812ccfa43e6f93aa1ef9d002aafe919f816c047dde0250428a",
+    "pure-ir.log": "8ad79b5fec1dce7a06df4732c414518918e276bb3ade2909363b402d5afe5c0c",
+    "pure-tests.log": "3884f01f69dcdaac99c8f4521aca36c47828ae56b9c70a1bb6ad4f50626569ef",
+    "rejected.words": "3b4f4bb4c09f9cee09df500c9ba6c9054d2f3a988a0034af85ab2c22bcdbefa8",
+    "runtime-fmt.log": "0992c36ce8d4e02d66cad6460d00946c937dea8c67bae8ec17bd2e7555582605",
+    "selectors.log": "9888dfb0cdd023b180d3d6d43a18e8a3a492852472da795c1c4436e8c612541f"
+  }
+}

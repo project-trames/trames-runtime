@@ -69,6 +69,11 @@ pub struct Cpu {
 }
 #[derive(Default)]
 pub struct Engine {
+    #[cfg(not(all(
+        feature = "native-aarch64",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )))]
     interpreter: trames_interpreter::Engine,
     #[cfg(all(
         feature = "native-aarch64",
@@ -225,7 +230,7 @@ impl Cpu {
                 .native
                 .execute(&mut self.inner, memory, budget - retired)
             {
-                Ok(Some(exit)) => {
+                Ok(exit) => {
                     retired += exit.instructions;
                     engine.stats.native_blocks += exit.blocks;
                     // SVC is a translated control exit, separate from native
@@ -268,7 +273,6 @@ impl Cpu {
                     }
                     continue;
                 }
-                Ok(None) => {}
                 Err(error) => {
                     let (instructions, blocks) = engine.native.take_fault_progress();
                     self.fault_retired = retired + instructions;
@@ -277,43 +281,50 @@ impl Cpu {
                     return SliceOutcome::Fault(error);
                 }
             }
-            // Unsupported instructions keep all interpreter state, including
-            // deferred flags, TLS, FP/SIMD and exclusive reservations.
-            let outcome = self
-                .inner
-                .run_with_engine(&mut engine.interpreter, memory, 1);
-            match outcome {
-                SliceOutcome::Yield { instructions } => {
-                    retired += instructions;
-                    engine.stats.fallback_instructions += instructions;
-                    if instructions == 0 {
-                        return SliceOutcome::Yield {
-                            instructions: retired,
+            #[cfg(not(all(
+                feature = "native-aarch64",
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "android")
+            )))]
+            {
+                // Compile-time interpreter-only backend. Native builds have no
+                // interpreter engine field and no instruction-stepping call here.
+                let outcome = self
+                    .inner
+                    .run_with_engine(&mut engine.interpreter, memory, 1);
+                match outcome {
+                    SliceOutcome::Yield { instructions } => {
+                        retired += instructions;
+                        engine.stats.fallback_instructions += instructions;
+                        if instructions == 0 {
+                            return SliceOutcome::Yield {
+                                instructions: retired,
+                            };
+                        }
+                    }
+                    SliceOutcome::Syscall { instructions } => {
+                        engine.stats.fallback_instructions += instructions;
+                        return SliceOutcome::Syscall {
+                            instructions: retired + instructions,
                         };
                     }
-                }
-                SliceOutcome::Syscall { instructions } => {
-                    engine.stats.fallback_instructions += instructions;
-                    return SliceOutcome::Syscall {
-                        instructions: retired + instructions,
-                    };
-                }
-                SliceOutcome::NativeCall {
-                    instructions,
-                    pc,
-                    module,
-                    function,
-                } => {
-                    return SliceOutcome::NativeCall {
-                        instructions: retired + instructions,
+                    SliceOutcome::NativeCall {
+                        instructions,
                         pc,
                         module,
                         function,
-                    };
-                }
-                SliceOutcome::Fault(error) => {
-                    self.fault_retired = retired + self.inner.fault_retired();
-                    return SliceOutcome::Fault(error);
+                    } => {
+                        return SliceOutcome::NativeCall {
+                            instructions: retired + instructions,
+                            pc,
+                            module,
+                            function,
+                        };
+                    }
+                    SliceOutcome::Fault(error) => {
+                        self.fault_retired = retired + self.inner.fault_retired();
+                        return SliceOutcome::Fault(error);
+                    }
                 }
             }
         }

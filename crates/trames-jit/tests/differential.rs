@@ -4282,3 +4282,6 @@ mod system_encoding_category;
 
 #[path = "support/memory_encoding_category.rs"]
 mod memory_encoding_category;
+
+#[path = "support/no_fallback_category.rs"]
+mod no_fallback_category;

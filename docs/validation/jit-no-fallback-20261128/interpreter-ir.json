@@ -1,0 +1,12 @@
+{
+  "mode": "interpreter",
+  "ir_sha256": "476e0b62efda1e60873067a0143a3d8a4d9b67aacf6f2587c5cefb6c0e6aa696",
+  "concrete_execution_entry_points": 2,
+  "interpreter_execution_references": 4,
+  "sample_references": [
+    "define internal fastcc void @_RINvMs6_NtCs8hx54rdVvtf_18trames_interpreter6cachedNtB8_3Cpu14execute_cachedNtCs94ObUcR4cFM_13trames_memory6MemoryECskpLOOLLcksk_10trames_jit(ptr dead_on_unwind noalias nofree noundef nonnull writable writeonly align 8 captures(none) dereferenceable(40) %result, ptr noalias nofree noundef nonnull align 16 dereferenceable(992) %self, ptr noalias nofree noundef nonnull align 8 dereferenceable(7248) %memory, ptr noalias nofree noundef nonnull align 8 dereferenceable(112) %cache) unnamed_addr #0 personality ptr @_RNvCsfmtydf4BlqR_7___rustc19rust_eh_personality !guid !29 {",
+    "define internal fastcc void @_RINvMs6_NtCs8hx54rdVvtf_18trames_interpreter6cachedNtB8_3Cpu14execute_cachedNtNtCs94ObUcR4cFM_13trames_memory8parallel4ViewECskpLOOLLcksk_10trames_jit(ptr dead_on_unwind noalias nofree noundef nonnull writable writeonly align 8 captures(none) dereferenceable(40) %result, ptr noalias nofree noundef nonnull align 16 dereferenceable(992) %self, ptr noalias nofree noundef nonnull align 8 dereferenceable(6688) %memory, ptr noalias nofree noundef nonnull align 8 dereferenceable(112) %cache) unnamed_addr #0 personality ptr @_RNvCsfmtydf4BlqR_7___rustc19rust_eh_personality !guid !102 {",
+    "invoke fastcc void @_RINvMs6_NtCs8hx54rdVvtf_18trames_interpreter6cachedNtB8_3Cpu14execute_cachedNtNtCs94ObUcR4cFM_13trames_memory8parallel4ViewECskpLOOLLcksk_10trames_jit(ptr noalias nofree noundef nonnull align 8 captures(address) dereferenceable(40) %result.i.i.i, ptr noalias nofree noundef nonnull align 16 dereferenceable(1008) %self, ptr noalias nofree noundef nonnull align 8 dereferenceable(6688) %memory, ptr noalias nofree noundef nonnull align 8 dereferenceable(144) dereferenceable_or_null(112) %engine)",
+    "invoke fastcc void @_RINvMs6_NtCs8hx54rdVvtf_18trames_interpreter6cachedNtB8_3Cpu14execute_cachedNtCs94ObUcR4cFM_13trames_memory6MemoryECskpLOOLLcksk_10trames_jit(ptr noalias nofree noundef nonnull align 8 captures(address) dereferenceable(40) %result.i.i.i, ptr noalias nofree noundef nonnull align 16 dereferenceable(1008) %self, ptr noalias nofree noundef nonnull align 8 dereferenceable(7248) %_11.sroa.0.0.i.i.i, ptr noalias nofree noundef nonnull align 8 dereferenceable(144) dereferenceable_or_null(112) %engine)"
+  ]
+}

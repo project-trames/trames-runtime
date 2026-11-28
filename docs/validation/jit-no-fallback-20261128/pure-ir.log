@@ -1,0 +1,9 @@
+UTC 2026-11-28T13:51:12.291685+00:00
+COMMAND ['cargo', 'rustc', '-p', 'trames-jit', '--no-default-features', '--release', '--locked', '--lib', '--', '--emit=llvm-ir']
+   Compiling trames-memory v1.3.0 (/mnt/trames-output/jit-no-fallback-source/crates/trames-memory)
+   Compiling trames-engine v1.3.0 (/mnt/trames-output/jit-no-fallback-source/crates/trames-engine)
+   Compiling trames-interpreter v1.3.0 (/mnt/trames-output/jit-no-fallback-source/crates/trames-interpreter)
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-no-fallback-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 2.55s
+
+EXIT 0 ELAPSED 2.576485039986437

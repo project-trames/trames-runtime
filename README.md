@@ -39,7 +39,7 @@
 - **Virtual Memory & Reclamation**: ELF64 loading, 48-bit guest address spaces, region memory access, `mmap`/`mprotect`, copy-on-write, sparse `PROT_NONE` reservations, and memory reclamation.
 - **VFS & Storage**: Persistent private disk storage, atomic manifests, `tmpfs`, `overlayfs`, FUSE, `io_uring`, `epoll`, `inotify`, and `/proc`/`/sys`/`/dev` emulation.
 - **Userspace Networking**: Isolated packet fabric (`smoltcp`), virtual interfaces, NAT/netfilter, DNS, and nonblocking host TCP/UDP/ICMP egress.
-- **Pluggable Execution Backends**: Clean `trames-engine` / `trames-execution` contracts decoupling OS semantics from instruction execution, alongside the shared non-JIT AArch64 interpreter (`trames-interpreter`) and opt-in integer JIT (`trames-jit`, never linked on iPadOS).
+- **Pluggable Execution Backends**: Clean `trames-engine` / `trames-execution` contracts decoupling OS semantics from instruction execution, alongside the shared non-JIT AArch64 interpreter (`trames-interpreter`) and opt-in AArch64 JIT (`trames-jit`, never linked on iPadOS).
 - **Graphics & Media**: Wayland compositor services, Vulkan ICD/bridge contracts, VA-API video, and host-agnostic audio pipelines.
 
 ---
@@ -82,7 +82,7 @@ Trames separates **Linux OS semantics**, **instruction execution**, and **host p
 | Subsystem | Crates | Responsibility |
 | :--- | :--- | :--- |
 | **Kernel Core** | `trames-kernel`, `trames-session`, `trames-linux` | Syscall dispatch, process/thread scheduler, signals, futexes, and Linux ABI definitions. |
-| **Execution & Engines** | `trames-engine`, `trames-execution`, `trames-interpreter`, `trames-jit`, `trames-host-compute` | Engine contracts, shared non-JIT AArch64 interpreter, opt-in integer JIT, and static host compute helpers. |
+| **Execution & Engines** | `trames-engine`, `trames-execution`, `trames-interpreter`, `trames-jit`, `trames-host-compute` | Engine contracts, shared non-JIT AArch64 interpreter, opt-in AArch64 JIT, and static host compute helpers. |
 | **Memory & Binaries** | `trames-memory`, `trames-elf` | Guest address spaces, region memory, reclamation, and ELF64 loader. |
 | **VFS & Networking** | `trames-vfs`, `trames-net` | Virtual filesystem, persistent stores, mounts, FUSE, and userspace packet networking. |
 | **Graphics & Media** | `trames-graphics`, `trames-wayland`, `trames-vulkan`, `trames-video`, `trames-audio` | Display surfaces, Wayland compositor services, Vulkan bridging, and audio/video pipelines. |

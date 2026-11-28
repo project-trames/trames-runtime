@@ -1,0 +1,11 @@
+{
+  "compared_to": "../jit-memory-encoding-20261128/ipad-isolation-provenance.json",
+  "owner_manifests_and_lock_match": true,
+  "runtime_manifests_match": true,
+  "interpreter_sources_unchanged": true,
+  "jit_unlinked": "Unchanged dependency graph from previous batch; CPU execution sources unchanged.",
+  "unchanged_cpu_crates": [
+    "trames-interpreter",
+    "trames-host-compute"
+  ]
+}
