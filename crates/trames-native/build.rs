@@ -57,13 +57,20 @@ fn compile_parser() {
         }
     });
     println!("cargo:rerun-if-env-changed={compiler_key}");
+    // Retain the existing C flags while honoring target CFLAGS, including the
+    // Android target when CC is the plain NDK clang binary.
+    let compiler = cc::Build::new()
+        .compiler(compiler)
+        .no_default_flags(true)
+        .inherit_rustflags(false)
+        .get_compiler();
     for (name, path) in [
         ("floatscan", out.join("floatscan.c")),
         ("intscan", out.join("intscan.c")),
         ("driver", Path::new("parse/driver.c").to_owned()),
         ("allocator", out.join("allocator.c")),
     ] {
-        let mut command = Command::new(&compiler);
+        let mut command = compiler.to_command();
         if apple && target != host {
             command.arg(if target.ends_with("-sim") {
                 "--target=arm64-apple-ios17.0-simulator"
@@ -207,8 +214,13 @@ fn compile_bionic() {
         "misc", "gmisc", "smisc", "sum", "ulp", "hd_init", "hexnan", "gethex", "strtod", "strtodg",
         "strtord", "strtof", "driver",
     ];
+    let cc = cc::Build::new()
+        .compiler(cc)
+        .no_default_flags(true)
+        .inherit_rustflags(false)
+        .get_compiler();
     for name in names {
-        let mut command = Command::new(&cc);
+        let mut command = cc.to_command();
         if apple && target != host {
             command.arg(if target.ends_with("-sim") {
                 "--target=arm64-apple-ios17.0-simulator"
