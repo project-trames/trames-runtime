@@ -19,7 +19,7 @@ if binary.is_file() and record.is_file():
 subprocess.run(['rustup','target','add','aarch64-unknown-linux-musl'],cwd=ROOT,check=True)
 sysroot=pathlib.Path(subprocess.check_output(['rustc','--print','sysroot'],cwd=ROOT,text=True).strip())
 host=next(line[6:] for line in subprocess.check_output(['rustc','-vV'],cwd=ROOT,text=True).splitlines() if line.startswith('host: '))
-linker=sysroot/'lib/rustlib'/host/'bin/rust-lld'
+linker=sysroot/'lib/rustlib'/host/'bin'/('rust-lld.exe' if os.name=='nt' else 'rust-lld')
 if not linker.is_file():raise SystemExit('rust-lld is required from the pinned Rust toolchain')
 env=dict(os.environ)
 for key in ['SDKROOT','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','IPHONEOS_DEPLOYMENT_TARGET','MACOSX_DEPLOYMENT_TARGET']:env.pop(key,None)

@@ -25,7 +25,7 @@ impl ClockWatch {
         {
             Self::register(c"com.apple.system.clock_set")
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {
             let raw =
                 libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC);
@@ -54,7 +54,7 @@ impl ClockWatch {
             }
             Ok(Self { fd })
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
         Err(Errno(95))
     }
     #[cfg(target_vendor = "apple")]
@@ -115,7 +115,7 @@ impl ClockWatch {
                 if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if e.raw_os_error() == Some(libc::ECANCELED) {
                     changed = true;
                     continue;

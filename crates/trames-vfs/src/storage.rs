@@ -148,7 +148,7 @@ pub(super) struct DiskBacking {
     pub(super) preallocated_on_load: u64,
 }
 pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let result = {
         use std::os::fd::AsRawFd;
         // SAFETY: A retained writable FD and a validated, nonnegative range.
@@ -176,7 +176,7 @@ pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Resul
         // SAFETY: F_PREALLOCATE takes a mutable fstore_t on this retained FD.
         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut request) }
     };
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     let result = {
         let _ = (file, offset, end);
         return Err(Errno(95));

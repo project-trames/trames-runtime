@@ -13,6 +13,10 @@ void trames_native_parse_integer(const unsigned char *bytes, size_t len, unsigne
 #ifdef __APPLE__
 extern int *__error(void);
 #define host_errno (*__error())
+#elif defined(__ANDROID__)
+/* Bionic's public TLS errno entry; keep the guest parser shim errno separate. */
+extern int *__errno(void);
+#define host_errno (*__errno())
 #else
 extern int *__errno_location(void);
 #define host_errno (*__errno_location())

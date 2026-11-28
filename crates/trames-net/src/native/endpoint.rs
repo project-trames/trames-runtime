@@ -38,13 +38,34 @@ impl Endpoint {
         events.as_ref().unwrap().duplicate()
     }
     pub(super) fn host_at_mark(&self) -> Result<bool> {
-        unsafe extern "C" {
-            fn sockatmark(fd: libc::c_int) -> libc::c_int;
+        #[cfg(target_os = "android")]
+        {
+            let mut mark: libc::c_int = 0;
+            // Bionic has no public sockatmark symbol; this is the same original
+            // kernel query on our retained socket, with no extra socket state.
+            let result = unsafe {
+                libc::ioctl(
+                    self.as_fd().as_raw_fd(),
+                    0x8905, /* SIOCATMARK, Android NDK asm-generic/sockios.h */
+                    &mut mark,
+                )
+            };
+            if result < 0 {
+                Err(from_io(io::Error::last_os_error()))
+            } else {
+                Ok(mark != 0)
+            }
         }
-        // SAFETY: POSIX sockatmark queries our live socket.
-        match unsafe { sockatmark(self.as_fd().as_raw_fd()) } {
-            -1 => Err(from_io(io::Error::last_os_error())),
-            n => Ok(n != 0),
+        #[cfg(not(target_os = "android"))]
+        {
+            unsafe extern "C" {
+                fn sockatmark(fd: libc::c_int) -> libc::c_int;
+            }
+            // SAFETY: POSIX sockatmark queries our live socket.
+            match unsafe { sockatmark(self.as_fd().as_raw_fd()) } {
+                -1 => Err(from_io(io::Error::last_os_error())),
+                n => Ok(n != 0),
+            }
         }
     }
     pub(super) fn new(

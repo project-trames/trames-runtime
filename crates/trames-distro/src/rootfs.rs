@@ -12,10 +12,13 @@ use std::{
 use trames_vfs::{Vfs, AT_FDCWD, MAX_PATH};
 
 pub(super) fn temporary() -> Result<File> {
+    temporary_in(&std::env::temp_dir())
+}
+fn temporary_in(directory: &Path) -> Result<File> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..32 {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("trames-rootfs-{}-{id}", std::process::id()));
+        let path = directory.join(format!("trames-rootfs-{}-{id}", std::process::id()));
         match fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -57,11 +60,21 @@ fn copy_bounded(input: &mut impl Read, output: &mut File, limit: u64) -> Result<
 /// Snapshot before hashing/reading, including directory symlinks as links.
 /// Only index metadata stays in RAM; archive and decompression use temp files.
 pub fn install(source: &Path, vfs: &mut Vfs, expected: Option<&str>) -> Result<String> {
+    install_in(source, vfs, expected, &std::env::temp_dir())
+}
+/// Import using the embedding's private temporary directory. Android apps cannot
+/// write the process default /data/local/tmp; no process environment is changed.
+pub fn install_in(
+    source: &Path,
+    vfs: &mut Vfs,
+    expected: Option<&str>,
+    temporary_directory: &Path,
+) -> Result<String> {
     let capacity = vfs.capacity();
     let limit = capacity
         .budget_bytes
         .saturating_add(capacity.node_limit as u64 * (MAX_PATH as u64 + 1024));
-    let mut snapshot = temporary()?;
+    let mut snapshot = temporary_in(temporary_directory)?;
     if source.is_dir() {
         if expected.is_some() {
             return Err("--sha256 applies to archive bytes, not a directory".into());
@@ -89,7 +102,7 @@ pub fn install(source: &Path, vfs: &mut Vfs, expected: Option<&str>) -> Result<S
     snapshot.read_exact(&mut magic)?;
     snapshot.seek(SeekFrom::Start(0))?;
     if magic == [0x1f, 0x8b] {
-        let mut tar = temporary()?;
+        let mut tar = temporary_in(temporary_directory)?;
         copy_bounded(
             &mut flate2::read::MultiGzDecoder::new(snapshot),
             &mut tar,
@@ -427,6 +440,42 @@ pub fn validate_command(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+    #[test]
+    fn private_import_directory_is_required_and_does_not_change_process_tmpdir() {
+        let base = std::env::temp_dir().join(format!(
+            "trames-import-cache-{}",
+            crate::environment::uuid().unwrap()
+        ));
+        fs::create_dir(&base).unwrap();
+        let source = base.join("image.tar");
+        let mut builder = tar::Builder::new(File::create(&source).unwrap());
+        let payload = b"original guest data";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "payload", &payload[..])
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        let cache = base.join("private-cache");
+        let mut vfs = Vfs::default();
+        assert!(install_in(&source, &mut vfs, None, &cache).is_err());
+        assert!(vfs.stat_at(AT_FDCWD, b"/payload").is_err());
+        fs::create_dir(&cache).unwrap();
+        let before = std::env::var_os("TMPDIR");
+        install_in(&source, &mut vfs, None, &cache).unwrap();
+        assert_eq!(std::env::var_os("TMPDIR"), before);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+        let fd = vfs.open_at(AT_FDCWD, b"/payload", 0, 0).unwrap();
+        assert_eq!(vfs.read(fd, 64).unwrap(), payload);
+        fs::remove_dir_all(base).unwrap();
+    }
     #[test]
     fn directory_snapshot_imports_sparse_files_as_contiguous_payloads() {
         let path =

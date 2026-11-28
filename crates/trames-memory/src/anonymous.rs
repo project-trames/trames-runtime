@@ -323,6 +323,14 @@ pub(super) struct Retirement {
     pub store: Arc<Store>,
 }
 
+// Android AArch64 heap pointers retain a TBI/MTE tag in bits 63:56. The
+// anonymous-frame discriminator must not occupy or strip any of those bits.
+// Bit 55 lies outside the lower userspace VA (including 52-bit VA), below the
+// tag byte, and above both guest page numbers and slab indices. This selects
+// the same single-bit encoding at compile time; decoding preserves the tag.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(super) const TOKEN: usize = 1usize << 55;
+#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
 pub(super) const TOKEN: usize = 1usize << (usize::BITS - 1);
 #[derive(Clone)]
 pub(super) struct Range {

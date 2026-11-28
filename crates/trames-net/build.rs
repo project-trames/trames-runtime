@@ -7,6 +7,9 @@ fn main() {
         build.define("TRAMES_TARGET_MUSL", None);
     }
     build.compile("trames_dns");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        println!("cargo:rustc-link-lib=android");
+    }
     if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple")
         || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
     {

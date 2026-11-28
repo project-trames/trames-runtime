@@ -14,11 +14,11 @@ impl BootTimer {
     pub fn new(deadline: Instant) -> Result<Self> {
         #[cfg(target_vendor = "apple")]
         let raw = unsafe { libc::kqueue() };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let raw = unsafe {
             libc::timerfd_create(libc::CLOCK_BOOTTIME, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC)
         };
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
         let raw = -1;
         if raw < 0 {
             return Err(Errno(5));
@@ -71,7 +71,7 @@ impl BootTimer {
                 return Err(Errno(5));
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let timer = libc::itimerspec {
                 it_interval: libc::timespec {
@@ -109,7 +109,7 @@ impl BootTimer {
                 &timeout,
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {
             let mut count = 0u64;
             libc::read(self.fd.as_raw_fd(), (&mut count as *mut u64).cast(), 8);
