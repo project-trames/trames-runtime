@@ -1,0 +1,31 @@
+UTC 2026-11-28T13:06:34.179161+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'memory_fragments_and_decoded', '--', '--nocapture']
+   Compiling libc v0.2.190
+   Compiling cfg-if v1.0.5
+   Compiling parking_lot_core v0.9.12
+   Compiling rustix v1.1.5
+   Compiling scopeguard v1.2.0
+   Compiling smallvec v1.16.3
+   Compiling lock_api v0.4.14
+   Compiling linux-raw-sys v0.12.1
+   Compiling bitflags v2.13.2
+   Compiling getrandom v0.3.4
+   Compiling trames-execution v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-execution)
+   Compiling trames-host-compute v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-host-compute)
+   Compiling parking_lot v0.12.5
+   Compiling trames-shared v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-shared)
+   Compiling trames-memory v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-memory)
+   Compiling trames-engine v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-engine)
+   Compiling trames-interpreter v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-interpreter)
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 14.59s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-memory-encoding-baseline-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+Memory fragment/operand native-code receipt: 3506
+test memory_ops::codegen_tests::memory_fragments_and_decoded_operands_keep_original_native_code ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.13s
+
+
+EXIT 0 ELAPSED 14.793530578986974

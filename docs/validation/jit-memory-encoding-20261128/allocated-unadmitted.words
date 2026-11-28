@@ -1,0 +1,771 @@
+08007c20 stxrb	w0, w0, [x1]
+0800fc20 stlxrb	w0, w0, [x1]
+08017c20 stxrb	w1, w0, [x1]
+0801fc20 stlxrb	w1, w0, [x1]
+089f7c20 stllrb	w0, [x1]
+08df7c20 ldlarb	w0, [x1]
+19201020 ldclrp	x0, x0, [x1]
+19203020 ldsetp	x0, x0, [x1]
+19208020 swpp	x0, x0, [x1]
+19601020 ldclrpl	x0, x0, [x1]
+19603020 ldsetpl	x0, x0, [x1]
+19608020 swppl	x0, x0, [x1]
+19a01020 ldclrpa	x0, x0, [x1]
+19a03020 ldsetpa	x0, x0, [x1]
+19a08020 swppa	x0, x0, [x1]
+19e01020 ldclrpal	x0, x0, [x1]
+19e03020 ldsetpal	x0, x0, [x1]
+19e08020 swppal	x0, x0, [x1]
+1dc20420 setgp	[x0]!, x1!, x2
+1dc21420 setgpt	[x0]!, x1!, x2
+1dc22420 setgpn	[x0]!, x1!, x2
+1dc23420 setgptn	[x0]!, x1!, x2
+1dc24420 setgm	[x0]!, x1!, x2
+1dc25420 setgmt	[x0]!, x1!, x2
+1dc26420 setgmn	[x0]!, x1!, x2
+1dc27420 setgmtn	[x0]!, x1!, x2
+1dc28420 setge	[x0]!, x1!, x2
+1dc29420 setget	[x0]!, x1!, x2
+1dc2a420 setgen	[x0]!, x1!, x2
+1dc2b420 setgetn	[x0]!, x1!, x2
+1dc30420 setgp	[x0]!, x1!, x3
+1dc31420 setgpt	[x0]!, x1!, x3
+1dc32420 setgpn	[x0]!, x1!, x3
+1dc33420 setgptn	[x0]!, x1!, x3
+1dc34420 setgm	[x0]!, x1!, x3
+1dc35420 setgmt	[x0]!, x1!, x3
+1dc36420 setgmn	[x0]!, x1!, x3
+1dc37420 setgmtn	[x0]!, x1!, x3
+1dc38420 setge	[x0]!, x1!, x3
+1dc39420 setget	[x0]!, x1!, x3
+1dc3a420 setgen	[x0]!, x1!, x3
+1dc3b420 setgetn	[x0]!, x1!, x3
+1dc40420 setgp	[x0]!, x1!, x4
+1dc41420 setgpt	[x0]!, x1!, x4
+1dc42420 setgpn	[x0]!, x1!, x4
+1dc43420 setgptn	[x0]!, x1!, x4
+1dc44420 setgm	[x0]!, x1!, x4
+1dc45420 setgmt	[x0]!, x1!, x4
+1dc46420 setgmn	[x0]!, x1!, x4
+1dc47420 setgmtn	[x0]!, x1!, x4
+1dc48420 setge	[x0]!, x1!, x4
+1dc49420 setget	[x0]!, x1!, x4
+1dc4a420 setgen	[x0]!, x1!, x4
+1dc4b420 setgetn	[x0]!, x1!, x4
+1dc50420 setgp	[x0]!, x1!, x5
+1dc51420 setgpt	[x0]!, x1!, x5
+1dc52420 setgpn	[x0]!, x1!, x5
+1dc53420 setgptn	[x0]!, x1!, x5
+1dc54420 setgm	[x0]!, x1!, x5
+1dc55420 setgmt	[x0]!, x1!, x5
+1dc56420 setgmn	[x0]!, x1!, x5
+1dc57420 setgmtn	[x0]!, x1!, x5
+1dc58420 setge	[x0]!, x1!, x5
+1dc59420 setget	[x0]!, x1!, x5
+1dc5a420 setgen	[x0]!, x1!, x5
+1dc5b420 setgetn	[x0]!, x1!, x5
+1dc60420 setgp	[x0]!, x1!, x6
+1dc61420 setgpt	[x0]!, x1!, x6
+1dc62420 setgpn	[x0]!, x1!, x6
+1dc63420 setgptn	[x0]!, x1!, x6
+1dc64420 setgm	[x0]!, x1!, x6
+1dc65420 setgmt	[x0]!, x1!, x6
+1dc66420 setgmn	[x0]!, x1!, x6
+1dc67420 setgmtn	[x0]!, x1!, x6
+1dc68420 setge	[x0]!, x1!, x6
+1dc69420 setget	[x0]!, x1!, x6
+1dc6a420 setgen	[x0]!, x1!, x6
+1dc6b420 setgetn	[x0]!, x1!, x6
+1dc70420 setgp	[x0]!, x1!, x7
+1dc71420 setgpt	[x0]!, x1!, x7
+1dc72420 setgpn	[x0]!, x1!, x7
+1dc73420 setgptn	[x0]!, x1!, x7
+1dc74420 setgm	[x0]!, x1!, x7
+1dc75420 setgmt	[x0]!, x1!, x7
+1dc76420 setgmn	[x0]!, x1!, x7
+1dc77420 setgmtn	[x0]!, x1!, x7
+1dc78420 setge	[x0]!, x1!, x7
+1dc79420 setget	[x0]!, x1!, x7
+1dc7a420 setgen	[x0]!, x1!, x7
+1dc7b420 setgetn	[x0]!, x1!, x7
+1dc80420 setgp	[x0]!, x1!, x8
+1dc81420 setgpt	[x0]!, x1!, x8
+1dc82420 setgpn	[x0]!, x1!, x8
+1dc83420 setgptn	[x0]!, x1!, x8
+1dc84420 setgm	[x0]!, x1!, x8
+1dc85420 setgmt	[x0]!, x1!, x8
+1dc86420 setgmn	[x0]!, x1!, x8
+1dc87420 setgmtn	[x0]!, x1!, x8
+1dc88420 setge	[x0]!, x1!, x8
+1dc89420 setget	[x0]!, x1!, x8
+1dc8a420 setgen	[x0]!, x1!, x8
+1dc8b420 setgetn	[x0]!, x1!, x8
+1dc90420 setgp	[x0]!, x1!, x9
+1dc91420 setgpt	[x0]!, x1!, x9
+1dc92420 setgpn	[x0]!, x1!, x9
+1dc93420 setgptn	[x0]!, x1!, x9
+1dc94420 setgm	[x0]!, x1!, x9
+1dc95420 setgmt	[x0]!, x1!, x9
+1dc96420 setgmn	[x0]!, x1!, x9
+1dc97420 setgmtn	[x0]!, x1!, x9
+1dc98420 setge	[x0]!, x1!, x9
+1dc99420 setget	[x0]!, x1!, x9
+1dc9a420 setgen	[x0]!, x1!, x9
+1dc9b420 setgetn	[x0]!, x1!, x9
+1dca0420 setgp	[x0]!, x1!, x10
+1dca1420 setgpt	[x0]!, x1!, x10
+1dca2420 setgpn	[x0]!, x1!, x10
+1dca3420 setgptn	[x0]!, x1!, x10
+1dca4420 setgm	[x0]!, x1!, x10
+1dca5420 setgmt	[x0]!, x1!, x10
+1dca6420 setgmn	[x0]!, x1!, x10
+1dca7420 setgmtn	[x0]!, x1!, x10
+1dca8420 setge	[x0]!, x1!, x10
+1dca9420 setget	[x0]!, x1!, x10
+1dcaa420 setgen	[x0]!, x1!, x10
+1dcab420 setgetn	[x0]!, x1!, x10
+1dcb0420 setgp	[x0]!, x1!, x11
+1dcb1420 setgpt	[x0]!, x1!, x11
+1dcb2420 setgpn	[x0]!, x1!, x11
+1dcb3420 setgptn	[x0]!, x1!, x11
+1dcb4420 setgm	[x0]!, x1!, x11
+1dcb5420 setgmt	[x0]!, x1!, x11
+1dcb6420 setgmn	[x0]!, x1!, x11
+1dcb7420 setgmtn	[x0]!, x1!, x11
+1dcb8420 setge	[x0]!, x1!, x11
+1dcb9420 setget	[x0]!, x1!, x11
+1dcba420 setgen	[x0]!, x1!, x11
+1dcbb420 setgetn	[x0]!, x1!, x11
+1dcc0420 setgp	[x0]!, x1!, x12
+1dcc1420 setgpt	[x0]!, x1!, x12
+1dcc2420 setgpn	[x0]!, x1!, x12
+1dcc3420 setgptn	[x0]!, x1!, x12
+1dcc4420 setgm	[x0]!, x1!, x12
+1dcc5420 setgmt	[x0]!, x1!, x12
+1dcc6420 setgmn	[x0]!, x1!, x12
+1dcc7420 setgmtn	[x0]!, x1!, x12
+1dcc8420 setge	[x0]!, x1!, x12
+1dcc9420 setget	[x0]!, x1!, x12
+1dcca420 setgen	[x0]!, x1!, x12
+1dccb420 setgetn	[x0]!, x1!, x12
+1dcd0420 setgp	[x0]!, x1!, x13
+1dcd1420 setgpt	[x0]!, x1!, x13
+1dcd2420 setgpn	[x0]!, x1!, x13
+1dcd3420 setgptn	[x0]!, x1!, x13
+1dcd4420 setgm	[x0]!, x1!, x13
+1dcd5420 setgmt	[x0]!, x1!, x13
+1dcd6420 setgmn	[x0]!, x1!, x13
+1dcd7420 setgmtn	[x0]!, x1!, x13
+1dcd8420 setge	[x0]!, x1!, x13
+1dcd9420 setget	[x0]!, x1!, x13
+1dcda420 setgen	[x0]!, x1!, x13
+1dcdb420 setgetn	[x0]!, x1!, x13
+1dce0420 setgp	[x0]!, x1!, x14
+1dce1420 setgpt	[x0]!, x1!, x14
+1dce2420 setgpn	[x0]!, x1!, x14
+1dce3420 setgptn	[x0]!, x1!, x14
+1dce4420 setgm	[x0]!, x1!, x14
+1dce5420 setgmt	[x0]!, x1!, x14
+1dce6420 setgmn	[x0]!, x1!, x14
+1dce7420 setgmtn	[x0]!, x1!, x14
+1dce8420 setge	[x0]!, x1!, x14
+1dce9420 setget	[x0]!, x1!, x14
+1dcea420 setgen	[x0]!, x1!, x14
+1dceb420 setgetn	[x0]!, x1!, x14
+1dcf0420 setgp	[x0]!, x1!, x15
+1dcf1420 setgpt	[x0]!, x1!, x15
+1dcf2420 setgpn	[x0]!, x1!, x15
+1dcf3420 setgptn	[x0]!, x1!, x15
+1dcf4420 setgm	[x0]!, x1!, x15
+1dcf5420 setgmt	[x0]!, x1!, x15
+1dcf6420 setgmn	[x0]!, x1!, x15
+1dcf7420 setgmtn	[x0]!, x1!, x15
+1dcf8420 setge	[x0]!, x1!, x15
+1dcf9420 setget	[x0]!, x1!, x15
+1dcfa420 setgen	[x0]!, x1!, x15
+1dcfb420 setgetn	[x0]!, x1!, x15
+1dd00420 setgp	[x0]!, x1!, x16
+1dd01420 setgpt	[x0]!, x1!, x16
+1dd02420 setgpn	[x0]!, x1!, x16
+1dd03420 setgptn	[x0]!, x1!, x16
+1dd04420 setgm	[x0]!, x1!, x16
+1dd05420 setgmt	[x0]!, x1!, x16
+1dd06420 setgmn	[x0]!, x1!, x16
+1dd07420 setgmtn	[x0]!, x1!, x16
+1dd08420 setge	[x0]!, x1!, x16
+1dd09420 setget	[x0]!, x1!, x16
+1dd0a420 setgen	[x0]!, x1!, x16
+1dd0b420 setgetn	[x0]!, x1!, x16
+1dd10420 setgp	[x0]!, x1!, x17
+1dd11420 setgpt	[x0]!, x1!, x17
+1dd12420 setgpn	[x0]!, x1!, x17
+1dd13420 setgptn	[x0]!, x1!, x17
+1dd14420 setgm	[x0]!, x1!, x17
+1dd15420 setgmt	[x0]!, x1!, x17
+1dd16420 setgmn	[x0]!, x1!, x17
+1dd17420 setgmtn	[x0]!, x1!, x17
+1dd18420 setge	[x0]!, x1!, x17
+1dd19420 setget	[x0]!, x1!, x17
+1dd1a420 setgen	[x0]!, x1!, x17
+1dd1b420 setgetn	[x0]!, x1!, x17
+1dd20420 setgp	[x0]!, x1!, x18
+1dd21420 setgpt	[x0]!, x1!, x18
+1dd22420 setgpn	[x0]!, x1!, x18
+1dd23420 setgptn	[x0]!, x1!, x18
+1dd24420 setgm	[x0]!, x1!, x18
+1dd25420 setgmt	[x0]!, x1!, x18
+1dd26420 setgmn	[x0]!, x1!, x18
+1dd27420 setgmtn	[x0]!, x1!, x18
+1dd28420 setge	[x0]!, x1!, x18
+1dd29420 setget	[x0]!, x1!, x18
+1dd2a420 setgen	[x0]!, x1!, x18
+1dd2b420 setgetn	[x0]!, x1!, x18
+1dd30420 setgp	[x0]!, x1!, x19
+1dd31420 setgpt	[x0]!, x1!, x19
+1dd32420 setgpn	[x0]!, x1!, x19
+1dd33420 setgptn	[x0]!, x1!, x19
+1dd34420 setgm	[x0]!, x1!, x19
+1dd35420 setgmt	[x0]!, x1!, x19
+1dd36420 setgmn	[x0]!, x1!, x19
+1dd37420 setgmtn	[x0]!, x1!, x19
+1dd38420 setge	[x0]!, x1!, x19
+1dd39420 setget	[x0]!, x1!, x19
+1dd3a420 setgen	[x0]!, x1!, x19
+1dd3b420 setgetn	[x0]!, x1!, x19
+1dd40420 setgp	[x0]!, x1!, x20
+1dd41420 setgpt	[x0]!, x1!, x20
+1dd42420 setgpn	[x0]!, x1!, x20
+1dd43420 setgptn	[x0]!, x1!, x20
+1dd44420 setgm	[x0]!, x1!, x20
+1dd45420 setgmt	[x0]!, x1!, x20
+1dd46420 setgmn	[x0]!, x1!, x20
+1dd47420 setgmtn	[x0]!, x1!, x20
+1dd48420 setge	[x0]!, x1!, x20
+1dd49420 setget	[x0]!, x1!, x20
+1dd4a420 setgen	[x0]!, x1!, x20
+1dd4b420 setgetn	[x0]!, x1!, x20
+1dd50420 setgp	[x0]!, x1!, x21
+1dd51420 setgpt	[x0]!, x1!, x21
+1dd52420 setgpn	[x0]!, x1!, x21
+1dd53420 setgptn	[x0]!, x1!, x21
+1dd54420 setgm	[x0]!, x1!, x21
+1dd55420 setgmt	[x0]!, x1!, x21
+1dd56420 setgmn	[x0]!, x1!, x21
+1dd57420 setgmtn	[x0]!, x1!, x21
+1dd58420 setge	[x0]!, x1!, x21
+1dd59420 setget	[x0]!, x1!, x21
+1dd5a420 setgen	[x0]!, x1!, x21
+1dd5b420 setgetn	[x0]!, x1!, x21
+1dd60420 setgp	[x0]!, x1!, x22
+1dd61420 setgpt	[x0]!, x1!, x22
+1dd62420 setgpn	[x0]!, x1!, x22
+1dd63420 setgptn	[x0]!, x1!, x22
+1dd64420 setgm	[x0]!, x1!, x22
+1dd65420 setgmt	[x0]!, x1!, x22
+1dd66420 setgmn	[x0]!, x1!, x22
+1dd67420 setgmtn	[x0]!, x1!, x22
+1dd68420 setge	[x0]!, x1!, x22
+1dd69420 setget	[x0]!, x1!, x22
+1dd6a420 setgen	[x0]!, x1!, x22
+1dd6b420 setgetn	[x0]!, x1!, x22
+1dd70420 setgp	[x0]!, x1!, x23
+1dd71420 setgpt	[x0]!, x1!, x23
+1dd72420 setgpn	[x0]!, x1!, x23
+1dd73420 setgptn	[x0]!, x1!, x23
+1dd74420 setgm	[x0]!, x1!, x23
+1dd75420 setgmt	[x0]!, x1!, x23
+1dd76420 setgmn	[x0]!, x1!, x23
+1dd77420 setgmtn	[x0]!, x1!, x23
+1dd78420 setge	[x0]!, x1!, x23
+1dd79420 setget	[x0]!, x1!, x23
+1dd7a420 setgen	[x0]!, x1!, x23
+1dd7b420 setgetn	[x0]!, x1!, x23
+1dd80420 setgp	[x0]!, x1!, x24
+1dd81420 setgpt	[x0]!, x1!, x24
+1dd82420 setgpn	[x0]!, x1!, x24
+1dd83420 setgptn	[x0]!, x1!, x24
+1dd84420 setgm	[x0]!, x1!, x24
+1dd85420 setgmt	[x0]!, x1!, x24
+1dd86420 setgmn	[x0]!, x1!, x24
+1dd87420 setgmtn	[x0]!, x1!, x24
+1dd88420 setge	[x0]!, x1!, x24
+1dd89420 setget	[x0]!, x1!, x24
+1dd8a420 setgen	[x0]!, x1!, x24
+1dd8b420 setgetn	[x0]!, x1!, x24
+1dd90420 setgp	[x0]!, x1!, x25
+1dd91420 setgpt	[x0]!, x1!, x25
+1dd92420 setgpn	[x0]!, x1!, x25
+1dd93420 setgptn	[x0]!, x1!, x25
+1dd94420 setgm	[x0]!, x1!, x25
+1dd95420 setgmt	[x0]!, x1!, x25
+1dd96420 setgmn	[x0]!, x1!, x25
+1dd97420 setgmtn	[x0]!, x1!, x25
+1dd98420 setge	[x0]!, x1!, x25
+1dd99420 setget	[x0]!, x1!, x25
+1dd9a420 setgen	[x0]!, x1!, x25
+1dd9b420 setgetn	[x0]!, x1!, x25
+1dda0420 setgp	[x0]!, x1!, x26
+1dda1420 setgpt	[x0]!, x1!, x26
+1dda2420 setgpn	[x0]!, x1!, x26
+1dda3420 setgptn	[x0]!, x1!, x26
+1dda4420 setgm	[x0]!, x1!, x26
+1dda5420 setgmt	[x0]!, x1!, x26
+1dda6420 setgmn	[x0]!, x1!, x26
+1dda7420 setgmtn	[x0]!, x1!, x26
+1dda8420 setge	[x0]!, x1!, x26
+1dda9420 setget	[x0]!, x1!, x26
+1ddaa420 setgen	[x0]!, x1!, x26
+1ddab420 setgetn	[x0]!, x1!, x26
+1ddb0420 setgp	[x0]!, x1!, x27
+1ddb1420 setgpt	[x0]!, x1!, x27
+1ddb2420 setgpn	[x0]!, x1!, x27
+1ddb3420 setgptn	[x0]!, x1!, x27
+1ddb4420 setgm	[x0]!, x1!, x27
+1ddb5420 setgmt	[x0]!, x1!, x27
+1ddb6420 setgmn	[x0]!, x1!, x27
+1ddb7420 setgmtn	[x0]!, x1!, x27
+1ddb8420 setge	[x0]!, x1!, x27
+1ddb9420 setget	[x0]!, x1!, x27
+1ddba420 setgen	[x0]!, x1!, x27
+1ddbb420 setgetn	[x0]!, x1!, x27
+1ddc0420 setgp	[x0]!, x1!, x28
+1ddc1420 setgpt	[x0]!, x1!, x28
+1ddc2420 setgpn	[x0]!, x1!, x28
+1ddc3420 setgptn	[x0]!, x1!, x28
+1ddc4420 setgm	[x0]!, x1!, x28
+1ddc5420 setgmt	[x0]!, x1!, x28
+1ddc6420 setgmn	[x0]!, x1!, x28
+1ddc7420 setgmtn	[x0]!, x1!, x28
+1ddc8420 setge	[x0]!, x1!, x28
+1ddc9420 setget	[x0]!, x1!, x28
+1ddca420 setgen	[x0]!, x1!, x28
+1ddcb420 setgetn	[x0]!, x1!, x28
+1ddd0420 setgp	[x0]!, x1!, x29
+1ddd1420 setgpt	[x0]!, x1!, x29
+1ddd2420 setgpn	[x0]!, x1!, x29
+1ddd3420 setgptn	[x0]!, x1!, x29
+1ddd4420 setgm	[x0]!, x1!, x29
+1ddd5420 setgmt	[x0]!, x1!, x29
+1ddd6420 setgmn	[x0]!, x1!, x29
+1ddd7420 setgmtn	[x0]!, x1!, x29
+1ddd8420 setge	[x0]!, x1!, x29
+1ddd9420 setget	[x0]!, x1!, x29
+1ddda420 setgen	[x0]!, x1!, x29
+1dddb420 setgetn	[x0]!, x1!, x29
+1dde0420 setgp	[x0]!, x1!, x30
+1dde1420 setgpt	[x0]!, x1!, x30
+1dde2420 setgpn	[x0]!, x1!, x30
+1dde3420 setgptn	[x0]!, x1!, x30
+1dde4420 setgm	[x0]!, x1!, x30
+1dde5420 setgmt	[x0]!, x1!, x30
+1dde6420 setgmn	[x0]!, x1!, x30
+1dde7420 setgmtn	[x0]!, x1!, x30
+1dde8420 setge	[x0]!, x1!, x30
+1dde9420 setget	[x0]!, x1!, x30
+1ddea420 setgen	[x0]!, x1!, x30
+1ddeb420 setgetn	[x0]!, x1!, x30
+1ddf0420 setgp	[x0]!, x1!, xzr
+1ddf1420 setgpt	[x0]!, x1!, xzr
+1ddf2420 setgpn	[x0]!, x1!, xzr
+1ddf3420 setgptn	[x0]!, x1!, xzr
+1ddf4420 setgm	[x0]!, x1!, xzr
+1ddf5420 setgmt	[x0]!, x1!, xzr
+1ddf6420 setgmn	[x0]!, x1!, xzr
+1ddf7420 setgmtn	[x0]!, x1!, xzr
+1ddf8420 setge	[x0]!, x1!, xzr
+1ddf9420 setget	[x0]!, x1!, xzr
+1ddfa420 setgen	[x0]!, x1!, xzr
+1ddfb420 setgetn	[x0]!, x1!, xzr
+48007c20 stxrh	w0, w0, [x1]
+4800fc20 stlxrh	w0, w0, [x1]
+48017c20 stxrh	w1, w0, [x1]
+4801fc20 stlxrh	w1, w0, [x1]
+489f7c20 stllrh	w0, [x1]
+48df7c20 ldlarh	w0, [x1]
+88007c20 stxr	w0, w0, [x1]
+8800fc20 stlxr	w0, w0, [x1]
+88017c20 stxr	w1, w0, [x1]
+8801fc20 stlxr	w1, w0, [x1]
+88200020 stxp	w0, w0, w0, [x1]
+88200420 stxp	w0, w0, w1, [x1]
+88200820 stxp	w0, w0, w2, [x1]
+88200c20 stxp	w0, w0, w3, [x1]
+88201020 stxp	w0, w0, w4, [x1]
+88201420 stxp	w0, w0, w5, [x1]
+88201820 stxp	w0, w0, w6, [x1]
+88201c20 stxp	w0, w0, w7, [x1]
+88202020 stxp	w0, w0, w8, [x1]
+88202420 stxp	w0, w0, w9, [x1]
+88202820 stxp	w0, w0, w10, [x1]
+88202c20 stxp	w0, w0, w11, [x1]
+88203020 stxp	w0, w0, w12, [x1]
+88203420 stxp	w0, w0, w13, [x1]
+88203820 stxp	w0, w0, w14, [x1]
+88203c20 stxp	w0, w0, w15, [x1]
+88204020 stxp	w0, w0, w16, [x1]
+88204420 stxp	w0, w0, w17, [x1]
+88204820 stxp	w0, w0, w18, [x1]
+88204c20 stxp	w0, w0, w19, [x1]
+88205020 stxp	w0, w0, w20, [x1]
+88205420 stxp	w0, w0, w21, [x1]
+88205820 stxp	w0, w0, w22, [x1]
+88205c20 stxp	w0, w0, w23, [x1]
+88206020 stxp	w0, w0, w24, [x1]
+88206420 stxp	w0, w0, w25, [x1]
+88206820 stxp	w0, w0, w26, [x1]
+88206c20 stxp	w0, w0, w27, [x1]
+88207020 stxp	w0, w0, w28, [x1]
+88207420 stxp	w0, w0, w29, [x1]
+88207820 stxp	w0, w0, w30, [x1]
+88207c20 stxp	w0, w0, wzr, [x1]
+88208020 stlxp	w0, w0, w0, [x1]
+88208420 stlxp	w0, w0, w1, [x1]
+88208820 stlxp	w0, w0, w2, [x1]
+88208c20 stlxp	w0, w0, w3, [x1]
+88209020 stlxp	w0, w0, w4, [x1]
+88209420 stlxp	w0, w0, w5, [x1]
+88209820 stlxp	w0, w0, w6, [x1]
+88209c20 stlxp	w0, w0, w7, [x1]
+8820a020 stlxp	w0, w0, w8, [x1]
+8820a420 stlxp	w0, w0, w9, [x1]
+8820a820 stlxp	w0, w0, w10, [x1]
+8820ac20 stlxp	w0, w0, w11, [x1]
+8820b020 stlxp	w0, w0, w12, [x1]
+8820b420 stlxp	w0, w0, w13, [x1]
+8820b820 stlxp	w0, w0, w14, [x1]
+8820bc20 stlxp	w0, w0, w15, [x1]
+8820c020 stlxp	w0, w0, w16, [x1]
+8820c420 stlxp	w0, w0, w17, [x1]
+8820c820 stlxp	w0, w0, w18, [x1]
+8820cc20 stlxp	w0, w0, w19, [x1]
+8820d020 stlxp	w0, w0, w20, [x1]
+8820d420 stlxp	w0, w0, w21, [x1]
+8820d820 stlxp	w0, w0, w22, [x1]
+8820dc20 stlxp	w0, w0, w23, [x1]
+8820e020 stlxp	w0, w0, w24, [x1]
+8820e420 stlxp	w0, w0, w25, [x1]
+8820e820 stlxp	w0, w0, w26, [x1]
+8820ec20 stlxp	w0, w0, w27, [x1]
+8820f020 stlxp	w0, w0, w28, [x1]
+8820f420 stlxp	w0, w0, w29, [x1]
+8820f820 stlxp	w0, w0, w30, [x1]
+8820fc20 stlxp	w0, w0, wzr, [x1]
+88210020 stxp	w1, w0, w0, [x1]
+88210420 stxp	w1, w0, w1, [x1]
+88210820 stxp	w1, w0, w2, [x1]
+88210c20 stxp	w1, w0, w3, [x1]
+88211020 stxp	w1, w0, w4, [x1]
+88211420 stxp	w1, w0, w5, [x1]
+88211820 stxp	w1, w0, w6, [x1]
+88211c20 stxp	w1, w0, w7, [x1]
+88212020 stxp	w1, w0, w8, [x1]
+88212420 stxp	w1, w0, w9, [x1]
+88212820 stxp	w1, w0, w10, [x1]
+88212c20 stxp	w1, w0, w11, [x1]
+88213020 stxp	w1, w0, w12, [x1]
+88213420 stxp	w1, w0, w13, [x1]
+88213820 stxp	w1, w0, w14, [x1]
+88213c20 stxp	w1, w0, w15, [x1]
+88214020 stxp	w1, w0, w16, [x1]
+88214420 stxp	w1, w0, w17, [x1]
+88214820 stxp	w1, w0, w18, [x1]
+88214c20 stxp	w1, w0, w19, [x1]
+88215020 stxp	w1, w0, w20, [x1]
+88215420 stxp	w1, w0, w21, [x1]
+88215820 stxp	w1, w0, w22, [x1]
+88215c20 stxp	w1, w0, w23, [x1]
+88216020 stxp	w1, w0, w24, [x1]
+88216420 stxp	w1, w0, w25, [x1]
+88216820 stxp	w1, w0, w26, [x1]
+88216c20 stxp	w1, w0, w27, [x1]
+88217020 stxp	w1, w0, w28, [x1]
+88217420 stxp	w1, w0, w29, [x1]
+88217820 stxp	w1, w0, w30, [x1]
+88217c20 stxp	w1, w0, wzr, [x1]
+88218020 stlxp	w1, w0, w0, [x1]
+88218420 stlxp	w1, w0, w1, [x1]
+88218820 stlxp	w1, w0, w2, [x1]
+88218c20 stlxp	w1, w0, w3, [x1]
+88219020 stlxp	w1, w0, w4, [x1]
+88219420 stlxp	w1, w0, w5, [x1]
+88219820 stlxp	w1, w0, w6, [x1]
+88219c20 stlxp	w1, w0, w7, [x1]
+8821a020 stlxp	w1, w0, w8, [x1]
+8821a420 stlxp	w1, w0, w9, [x1]
+8821a820 stlxp	w1, w0, w10, [x1]
+8821ac20 stlxp	w1, w0, w11, [x1]
+8821b020 stlxp	w1, w0, w12, [x1]
+8821b420 stlxp	w1, w0, w13, [x1]
+8821b820 stlxp	w1, w0, w14, [x1]
+8821bc20 stlxp	w1, w0, w15, [x1]
+8821c020 stlxp	w1, w0, w16, [x1]
+8821c420 stlxp	w1, w0, w17, [x1]
+8821c820 stlxp	w1, w0, w18, [x1]
+8821cc20 stlxp	w1, w0, w19, [x1]
+8821d020 stlxp	w1, w0, w20, [x1]
+8821d420 stlxp	w1, w0, w21, [x1]
+8821d820 stlxp	w1, w0, w22, [x1]
+8821dc20 stlxp	w1, w0, w23, [x1]
+8821e020 stlxp	w1, w0, w24, [x1]
+8821e420 stlxp	w1, w0, w25, [x1]
+8821e820 stlxp	w1, w0, w26, [x1]
+8821ec20 stlxp	w1, w0, w27, [x1]
+8821f020 stlxp	w1, w0, w28, [x1]
+8821f420 stlxp	w1, w0, w29, [x1]
+8821f820 stlxp	w1, w0, w30, [x1]
+8821fc20 stlxp	w1, w0, wzr, [x1]
+88220820 stxp	w2, w0, w2, [x1]
+88228820 stlxp	w2, w0, w2, [x1]
+88230c20 stxp	w3, w0, w3, [x1]
+88238c20 stlxp	w3, w0, w3, [x1]
+88241020 stxp	w4, w0, w4, [x1]
+88249020 stlxp	w4, w0, w4, [x1]
+88251420 stxp	w5, w0, w5, [x1]
+88259420 stlxp	w5, w0, w5, [x1]
+88261820 stxp	w6, w0, w6, [x1]
+88269820 stlxp	w6, w0, w6, [x1]
+88271c20 stxp	w7, w0, w7, [x1]
+88279c20 stlxp	w7, w0, w7, [x1]
+88282020 stxp	w8, w0, w8, [x1]
+8828a020 stlxp	w8, w0, w8, [x1]
+88292420 stxp	w9, w0, w9, [x1]
+8829a420 stlxp	w9, w0, w9, [x1]
+882a2820 stxp	w10, w0, w10, [x1]
+882aa820 stlxp	w10, w0, w10, [x1]
+882b2c20 stxp	w11, w0, w11, [x1]
+882bac20 stlxp	w11, w0, w11, [x1]
+882c3020 stxp	w12, w0, w12, [x1]
+882cb020 stlxp	w12, w0, w12, [x1]
+882d3420 stxp	w13, w0, w13, [x1]
+882db420 stlxp	w13, w0, w13, [x1]
+882e3820 stxp	w14, w0, w14, [x1]
+882eb820 stlxp	w14, w0, w14, [x1]
+882f3c20 stxp	w15, w0, w15, [x1]
+882fbc20 stlxp	w15, w0, w15, [x1]
+88304020 stxp	w16, w0, w16, [x1]
+8830c020 stlxp	w16, w0, w16, [x1]
+88314420 stxp	w17, w0, w17, [x1]
+8831c420 stlxp	w17, w0, w17, [x1]
+88324820 stxp	w18, w0, w18, [x1]
+8832c820 stlxp	w18, w0, w18, [x1]
+88334c20 stxp	w19, w0, w19, [x1]
+8833cc20 stlxp	w19, w0, w19, [x1]
+88345020 stxp	w20, w0, w20, [x1]
+8834d020 stlxp	w20, w0, w20, [x1]
+88355420 stxp	w21, w0, w21, [x1]
+8835d420 stlxp	w21, w0, w21, [x1]
+88365820 stxp	w22, w0, w22, [x1]
+8836d820 stlxp	w22, w0, w22, [x1]
+88375c20 stxp	w23, w0, w23, [x1]
+8837dc20 stlxp	w23, w0, w23, [x1]
+88386020 stxp	w24, w0, w24, [x1]
+8838e020 stlxp	w24, w0, w24, [x1]
+88396420 stxp	w25, w0, w25, [x1]
+8839e420 stlxp	w25, w0, w25, [x1]
+883a6820 stxp	w26, w0, w26, [x1]
+883ae820 stlxp	w26, w0, w26, [x1]
+883b6c20 stxp	w27, w0, w27, [x1]
+883bec20 stlxp	w27, w0, w27, [x1]
+883c7020 stxp	w28, w0, w28, [x1]
+883cf020 stlxp	w28, w0, w28, [x1]
+883d7420 stxp	w29, w0, w29, [x1]
+883df420 stlxp	w29, w0, w29, [x1]
+883e7820 stxp	w30, w0, w30, [x1]
+883ef820 stlxp	w30, w0, w30, [x1]
+889f7c20 stllr	w0, [x1]
+88df7c20 ldlar	w0, [x1]
+c8007c20 stxr	w0, x0, [x1]
+c800fc20 stlxr	w0, x0, [x1]
+c8017c20 stxr	w1, x0, [x1]
+c801fc20 stlxr	w1, x0, [x1]
+c8200020 stxp	w0, x0, x0, [x1]
+c8200420 stxp	w0, x0, x1, [x1]
+c8200820 stxp	w0, x0, x2, [x1]
+c8200c20 stxp	w0, x0, x3, [x1]
+c8201020 stxp	w0, x0, x4, [x1]
+c8201420 stxp	w0, x0, x5, [x1]
+c8201820 stxp	w0, x0, x6, [x1]
+c8201c20 stxp	w0, x0, x7, [x1]
+c8202020 stxp	w0, x0, x8, [x1]
+c8202420 stxp	w0, x0, x9, [x1]
+c8202820 stxp	w0, x0, x10, [x1]
+c8202c20 stxp	w0, x0, x11, [x1]
+c8203020 stxp	w0, x0, x12, [x1]
+c8203420 stxp	w0, x0, x13, [x1]
+c8203820 stxp	w0, x0, x14, [x1]
+c8203c20 stxp	w0, x0, x15, [x1]
+c8204020 stxp	w0, x0, x16, [x1]
+c8204420 stxp	w0, x0, x17, [x1]
+c8204820 stxp	w0, x0, x18, [x1]
+c8204c20 stxp	w0, x0, x19, [x1]
+c8205020 stxp	w0, x0, x20, [x1]
+c8205420 stxp	w0, x0, x21, [x1]
+c8205820 stxp	w0, x0, x22, [x1]
+c8205c20 stxp	w0, x0, x23, [x1]
+c8206020 stxp	w0, x0, x24, [x1]
+c8206420 stxp	w0, x0, x25, [x1]
+c8206820 stxp	w0, x0, x26, [x1]
+c8206c20 stxp	w0, x0, x27, [x1]
+c8207020 stxp	w0, x0, x28, [x1]
+c8207420 stxp	w0, x0, x29, [x1]
+c8207820 stxp	w0, x0, x30, [x1]
+c8207c20 stxp	w0, x0, xzr, [x1]
+c8208020 stlxp	w0, x0, x0, [x1]
+c8208420 stlxp	w0, x0, x1, [x1]
+c8208820 stlxp	w0, x0, x2, [x1]
+c8208c20 stlxp	w0, x0, x3, [x1]
+c8209020 stlxp	w0, x0, x4, [x1]
+c8209420 stlxp	w0, x0, x5, [x1]
+c8209820 stlxp	w0, x0, x6, [x1]
+c8209c20 stlxp	w0, x0, x7, [x1]
+c820a020 stlxp	w0, x0, x8, [x1]
+c820a420 stlxp	w0, x0, x9, [x1]
+c820a820 stlxp	w0, x0, x10, [x1]
+c820ac20 stlxp	w0, x0, x11, [x1]
+c820b020 stlxp	w0, x0, x12, [x1]
+c820b420 stlxp	w0, x0, x13, [x1]
+c820b820 stlxp	w0, x0, x14, [x1]
+c820bc20 stlxp	w0, x0, x15, [x1]
+c820c020 stlxp	w0, x0, x16, [x1]
+c820c420 stlxp	w0, x0, x17, [x1]
+c820c820 stlxp	w0, x0, x18, [x1]
+c820cc20 stlxp	w0, x0, x19, [x1]
+c820d020 stlxp	w0, x0, x20, [x1]
+c820d420 stlxp	w0, x0, x21, [x1]
+c820d820 stlxp	w0, x0, x22, [x1]
+c820dc20 stlxp	w0, x0, x23, [x1]
+c820e020 stlxp	w0, x0, x24, [x1]
+c820e420 stlxp	w0, x0, x25, [x1]
+c820e820 stlxp	w0, x0, x26, [x1]
+c820ec20 stlxp	w0, x0, x27, [x1]
+c820f020 stlxp	w0, x0, x28, [x1]
+c820f420 stlxp	w0, x0, x29, [x1]
+c820f820 stlxp	w0, x0, x30, [x1]
+c820fc20 stlxp	w0, x0, xzr, [x1]
+c8210020 stxp	w1, x0, x0, [x1]
+c8210420 stxp	w1, x0, x1, [x1]
+c8210820 stxp	w1, x0, x2, [x1]
+c8210c20 stxp	w1, x0, x3, [x1]
+c8211020 stxp	w1, x0, x4, [x1]
+c8211420 stxp	w1, x0, x5, [x1]
+c8211820 stxp	w1, x0, x6, [x1]
+c8211c20 stxp	w1, x0, x7, [x1]
+c8212020 stxp	w1, x0, x8, [x1]
+c8212420 stxp	w1, x0, x9, [x1]
+c8212820 stxp	w1, x0, x10, [x1]
+c8212c20 stxp	w1, x0, x11, [x1]
+c8213020 stxp	w1, x0, x12, [x1]
+c8213420 stxp	w1, x0, x13, [x1]
+c8213820 stxp	w1, x0, x14, [x1]
+c8213c20 stxp	w1, x0, x15, [x1]
+c8214020 stxp	w1, x0, x16, [x1]
+c8214420 stxp	w1, x0, x17, [x1]
+c8214820 stxp	w1, x0, x18, [x1]
+c8214c20 stxp	w1, x0, x19, [x1]
+c8215020 stxp	w1, x0, x20, [x1]
+c8215420 stxp	w1, x0, x21, [x1]
+c8215820 stxp	w1, x0, x22, [x1]
+c8215c20 stxp	w1, x0, x23, [x1]
+c8216020 stxp	w1, x0, x24, [x1]
+c8216420 stxp	w1, x0, x25, [x1]
+c8216820 stxp	w1, x0, x26, [x1]
+c8216c20 stxp	w1, x0, x27, [x1]
+c8217020 stxp	w1, x0, x28, [x1]
+c8217420 stxp	w1, x0, x29, [x1]
+c8217820 stxp	w1, x0, x30, [x1]
+c8217c20 stxp	w1, x0, xzr, [x1]
+c8218020 stlxp	w1, x0, x0, [x1]
+c8218420 stlxp	w1, x0, x1, [x1]
+c8218820 stlxp	w1, x0, x2, [x1]
+c8218c20 stlxp	w1, x0, x3, [x1]
+c8219020 stlxp	w1, x0, x4, [x1]
+c8219420 stlxp	w1, x0, x5, [x1]
+c8219820 stlxp	w1, x0, x6, [x1]
+c8219c20 stlxp	w1, x0, x7, [x1]
+c821a020 stlxp	w1, x0, x8, [x1]
+c821a420 stlxp	w1, x0, x9, [x1]
+c821a820 stlxp	w1, x0, x10, [x1]
+c821ac20 stlxp	w1, x0, x11, [x1]
+c821b020 stlxp	w1, x0, x12, [x1]
+c821b420 stlxp	w1, x0, x13, [x1]
+c821b820 stlxp	w1, x0, x14, [x1]
+c821bc20 stlxp	w1, x0, x15, [x1]
+c821c020 stlxp	w1, x0, x16, [x1]
+c821c420 stlxp	w1, x0, x17, [x1]
+c821c820 stlxp	w1, x0, x18, [x1]
+c821cc20 stlxp	w1, x0, x19, [x1]
+c821d020 stlxp	w1, x0, x20, [x1]
+c821d420 stlxp	w1, x0, x21, [x1]
+c821d820 stlxp	w1, x0, x22, [x1]
+c821dc20 stlxp	w1, x0, x23, [x1]
+c821e020 stlxp	w1, x0, x24, [x1]
+c821e420 stlxp	w1, x0, x25, [x1]
+c821e820 stlxp	w1, x0, x26, [x1]
+c821ec20 stlxp	w1, x0, x27, [x1]
+c821f020 stlxp	w1, x0, x28, [x1]
+c821f420 stlxp	w1, x0, x29, [x1]
+c821f820 stlxp	w1, x0, x30, [x1]
+c821fc20 stlxp	w1, x0, xzr, [x1]
+c8220820 stxp	w2, x0, x2, [x1]
+c8228820 stlxp	w2, x0, x2, [x1]
+c8230c20 stxp	w3, x0, x3, [x1]
+c8238c20 stlxp	w3, x0, x3, [x1]
+c8241020 stxp	w4, x0, x4, [x1]
+c8249020 stlxp	w4, x0, x4, [x1]
+c8251420 stxp	w5, x0, x5, [x1]
+c8259420 stlxp	w5, x0, x5, [x1]
+c8261820 stxp	w6, x0, x6, [x1]
+c8269820 stlxp	w6, x0, x6, [x1]
+c8271c20 stxp	w7, x0, x7, [x1]
+c8279c20 stlxp	w7, x0, x7, [x1]
+c8282020 stxp	w8, x0, x8, [x1]
+c828a020 stlxp	w8, x0, x8, [x1]
+c8292420 stxp	w9, x0, x9, [x1]
+c829a420 stlxp	w9, x0, x9, [x1]
+c82a2820 stxp	w10, x0, x10, [x1]
+c82aa820 stlxp	w10, x0, x10, [x1]
+c82b2c20 stxp	w11, x0, x11, [x1]
+c82bac20 stlxp	w11, x0, x11, [x1]
+c82c3020 stxp	w12, x0, x12, [x1]
+c82cb020 stlxp	w12, x0, x12, [x1]
+c82d3420 stxp	w13, x0, x13, [x1]
+c82db420 stlxp	w13, x0, x13, [x1]
+c82e3820 stxp	w14, x0, x14, [x1]
+c82eb820 stlxp	w14, x0, x14, [x1]
+c82f3c20 stxp	w15, x0, x15, [x1]
+c82fbc20 stlxp	w15, x0, x15, [x1]
+c8304020 stxp	w16, x0, x16, [x1]
+c830c020 stlxp	w16, x0, x16, [x1]
+c8314420 stxp	w17, x0, x17, [x1]
+c831c420 stlxp	w17, x0, x17, [x1]
+c8324820 stxp	w18, x0, x18, [x1]
+c832c820 stlxp	w18, x0, x18, [x1]
+c8334c20 stxp	w19, x0, x19, [x1]
+c833cc20 stlxp	w19, x0, x19, [x1]
+c8345020 stxp	w20, x0, x20, [x1]
+c834d020 stlxp	w20, x0, x20, [x1]
+c8355420 stxp	w21, x0, x21, [x1]
+c835d420 stlxp	w21, x0, x21, [x1]
+c8365820 stxp	w22, x0, x22, [x1]
+c836d820 stlxp	w22, x0, x22, [x1]
+c8375c20 stxp	w23, x0, x23, [x1]
+c837dc20 stlxp	w23, x0, x23, [x1]
+c8386020 stxp	w24, x0, x24, [x1]
+c838e020 stlxp	w24, x0, x24, [x1]
+c8396420 stxp	w25, x0, x25, [x1]
+c839e420 stlxp	w25, x0, x25, [x1]
+c83a6820 stxp	w26, x0, x26, [x1]
+c83ae820 stlxp	w26, x0, x26, [x1]
+c83b6c20 stxp	w27, x0, x27, [x1]
+c83bec20 stlxp	w27, x0, x27, [x1]
+c83c7020 stxp	w28, x0, x28, [x1]
+c83cf020 stlxp	w28, x0, x28, [x1]
+c83d7420 stxp	w29, x0, x29, [x1]
+c83df420 stlxp	w29, x0, x29, [x1]
+c83e7820 stxp	w30, x0, x30, [x1]
+c83ef820 stlxp	w30, x0, x30, [x1]
+c89f7c20 stllr	x0, [x1]
+c8df7c20 ldlar	x0, [x1]
+d9200020 stzgm	x0, [x1]
+d9a00020 stgm	x0, [x1]
+d9e00020 ldgm	x0, [x1]

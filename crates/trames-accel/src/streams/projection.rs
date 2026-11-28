@@ -739,7 +739,7 @@ impl Pair {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "aarch64", unix))]
 impl Pair {
     pub(super) fn test_guest_image(&mut self, m: &mut trames_memory::Memory, root: u64) {
         use trames_memory::Permissions;

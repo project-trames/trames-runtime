@@ -789,7 +789,9 @@ fn validate_output(m: &impl NativeMemory, pair: &mut Pair, io: Io) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trames_memory::{Memory, Permissions};
+    use trames_memory::Memory;
+    #[cfg(all(target_arch = "aarch64", unix))]
+    use trames_memory::Permissions;
     #[test]
     fn invalid_frames_and_missing_post_calls_preserve_original_return() {
         let cache = Shared::default();

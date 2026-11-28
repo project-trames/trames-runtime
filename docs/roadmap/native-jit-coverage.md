@@ -145,6 +145,18 @@ Compilation, Linux execution and Android app-UID/device acceptance are distinct.
   Whole-state, callback, reservation, cold/warm invalidation and original machine
   code identity are recorded in [validation](../validation/jit-system-encoding-20261128.md).
 
+- Complete load/store encoding/error category: all 1,073,741,824 complete words
+  in primary groups 4/6/12/14 have cold metadata/MOPS admission, unavailable-host
+  rejection or an unchanged-state shared-reference fault. The full selector
+  matrix independently matches LLVM allocation; every allocated unadmitted form
+  is assigned a specific host, tag/privilege or operand-constraint reason.
+  Unallocated non-temporal LDPSW and prefetch modes are corrected in both shared
+  paths; overlapping vector-pair loads adopt the existing native UNDEF choice.
+  No new native hot check or memory authority is added. Actual instruction,
+  whole-state/memory-effect, raw SIGILL, reservation, cold/warm invalidation and
+  original fragment/operand identity evidence is in
+  [validation](../validation/jit-memory-encoding-20261128.md).
+
 LSE128 is exposed only when the process host provides it. LS64 and full hardware
 PAC/BTI/MTE remain unadvertised without their required shared-CPU/memory ownership.
 This does not change the interpreter-only backend's compatibility policy. New
@@ -160,16 +172,16 @@ This is not a claim of every host ISA extension or every future encoding.
    CPU/context/memory ABI ownership. LS64 needs its Device-memory contract and
    SETG needs allocation-tag ownership. These capabilities remain unadvertised;
    do not substitute software extension state or interpret them as simpler ops.
-2. The generic one-instruction interpreter entry remains for encodings not
-   recognized outside the closed scalar, fixed-width FP/AdvSIMD, complete system-byte
-   and owned control/exception spaces; it can report an
-   instruction fault rather than successfully execute an instruction. Scalar
-   groups 5/8/9/13, FP/AdvSIMD groups 7/15 and the audited owned control/exception
-   selectors and every `0xD5xxxxxx` word now diagnose those errors directly. This is not full host-ISA
-   coverage, and the selector audit does not enumerate all operand/literal bits.
-   Changed execution epochs now retry/yield natively, not through that fallback.
-   Abstract ordered/atomic embeddings now retain their own fence/transaction
-   semantics through native fragments, rather than interpreter stepping.
+2. The generic one-instruction interpreter entry remains for encodings outside
+   closed scalar, fixed-width FP/AdvSIMD, complete system/load-store and owned
+   control/exception spaces. Reserved top-level and remaining control spaces
+   still need whole-space error closure. Such entry can report an instruction
+   fault instead of successfully executing an instruction. Scalar groups
+   5/8/9/13 and FP/AdvSIMD groups 7/15 have selector audits; every system-byte
+   word and every load/store word has complete-word classification. This is not
+   full host-ISA coverage. Changed execution epochs retry/yield natively, and
+   abstract ordered/atomic embeddings retain their fence/transaction authority.
+
 3. Positive extension hardware, Option-B MOPS/migration and real Android app-UID,
    ART interaction and large-page devices remain acceptance work. Linux native,
    independent ISA-model execution and Windows APK compilation are distinct.

@@ -1,0 +1,13 @@
+UTC 2026-11-28T13:03:35.878081+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'every_admitted_load_store_selector', '--', '--nocapture']
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-memory-encoding-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+All load/store execution selectors successful/alignment-fault/absent-host: [481734, 3072, 360]
+test native::memory_encoding_tests::every_admitted_load_store_selector_executes_native_fragments_with_exact_state_and_memory_effects ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 1.45s
+
+
+EXIT 0 ELAPSED 1.5349371180054732

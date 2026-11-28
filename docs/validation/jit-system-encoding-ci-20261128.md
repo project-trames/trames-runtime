@@ -12,3 +12,11 @@ CPU source/behavior and acceptance are unchanged and reused; no full CPU/product
 suite is repeated for module ordering. Normal remote CI still verifies the
 integrated workspace. Subsequent batches check the actual merged workspaces as
 well as their source snapshots before publishing paired pins.
+
+The subsequent full Ubuntu CI reached strict workspace Clippy and found an
+unused Permissions import and unused test_guest_image helper on amd64. Their
+only callers already require AArch64 Unix. The memory-encoding batch aligns the
+import/helper cfg with those callers; Linux ARM64 and Apple scoped all-target
+Clippy pass. This is a test-only compile gate, with no production runtime check.
+Actual amd64 workspace verification remains a normal remote CI check; the
+unavailable local C cross toolchain was not provisioned.

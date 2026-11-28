@@ -1,0 +1,40 @@
+UTC 2026-11-28T13:11:41.623159+00:00
+COMMAND ['cargo', 'clippy', '-p', 'trames-accel', '--all-targets', '--all-features', '--locked', '--', '-D', 'warnings']
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.14
+   Compiling pkg-config v0.3.34
+   Compiling version_check v0.9.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling vcpkg v0.2.15
+    Checking typenum v1.20.1
+   Compiling libc v0.2.190
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.151
+    Checking cpufeatures v0.2.17
+   Compiling generic-array v0.14.7
+    Checking memchr v2.8.3
+    Checking itoa v1.0.18
+   Compiling trames-native v1.3.0 (/Users/main/dev/trames/target/local-ci/io/jit-memory-encoding-source/crates/trames-native)
+    Checking trames-memory v1.3.0 (/Users/main/dev/trames/target/local-ci/io/jit-memory-encoding-source/crates/trames-memory)
+   Compiling jobserver v0.1.35
+   Compiling cc v1.8.0
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+    Checking digest v0.10.7
+   Compiling openssl-src v300.6.1+3.6.3
+   Compiling syn v3.0.7
+    Checking sha2 v0.10.9
+   Compiling libz-sys v1.1.33
+   Compiling liblzma-sys v0.4.9
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling openssl-sys v0.9.118
+   Compiling serde_derive v1.0.229
+    Checking trames-bridge v1.3.0 (/Users/main/dev/trames/target/local-ci/io/jit-memory-encoding-source/crates/trames-bridge)
+    Checking trames-accel v1.3.0 (/Users/main/dev/trames/target/local-ci/io/jit-memory-encoding-source/crates/trames-accel)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.48s
+
+EXIT 0 ELAPSED 21.643687583000002

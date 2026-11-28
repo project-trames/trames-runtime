@@ -1,0 +1,14 @@
+UTC 2026-11-28T12:58:54.046042+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'complete_load_store_words', '--', '--ignored', '--nocapture']
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-memory-encoding-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+test native::memory_encoding_tests::complete_load_store_words_have_native_or_original_fault_classification has been running for over 60 seconds
+Load/store primary selectors admitted/fault/missing/gated: [497663116, 575415156, 0, 663552]; examples []
+test native::memory_encoding_tests::complete_load_store_words_have_native_or_original_fault_classification ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 69.43s
+
+
+EXIT 0 ELAPSED 69.51416052199784

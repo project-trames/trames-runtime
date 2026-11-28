@@ -601,6 +601,7 @@ impl Cache {
                             || crate::vector_ops::owns(word)
                             || trames_interpreter::control::owns_encoding(word)
                             || trames_interpreter::system::owns_encoding(word)
+                            || trames_interpreter::load_store::owns_encoding(word)
                         {
                             Some(Box::new(MemoryOps::Instruction(word)))
                         } else {
@@ -3666,3 +3667,7 @@ mod lut_codegen_tests;
 #[cfg(test)]
 #[path = "system_encoding_tests.rs"]
 mod system_encoding_tests;
+
+#[cfg(test)]
+#[path = "memory_encoding_tests.rs"]
+mod memory_encoding_tests;

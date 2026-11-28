@@ -1,0 +1,23 @@
+UTC 2026-11-28T13:07:01.802188+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--test', 'differential', 'rejected_memory_words_fault_directly', '--', '--nocapture']
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 11.11s
+     Running tests/differential.rs (/mnt/trames-output/jit-memory-encoding-baseline-target/release/build/trames-jit/de3dcead58910df6/out/differential-de3dcead58910df6)
+
+running 1 test
+
+thread 'memory_encoding_category::rejected_memory_words_fault_directly_in_cold_and_warm_caches_with_original_page_authority' (389265) panicked at crates/trames-jit/tests/support/memory_encoding_category.rs:50:9:
+extra decoder page query: interpreter fault entry
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test memory_encoding_category::rejected_memory_words_fault_directly_in_cold_and_warm_caches_with_original_page_authority ... FAILED
+
+failures:
+
+failures:
+    memory_encoding_category::rejected_memory_words_fault_directly_in_cold_and_warm_caches_with_original_page_authority
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 147 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p trames-jit --test differential`
+
+EXIT 101 ELAPSED 11.153033999027684

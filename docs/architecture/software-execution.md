@@ -126,6 +126,16 @@ See [native scalar validation](../validation/jit-host-scalars-20261127.md).
 
 ## Native scalar memory blocks
 
+All load/store primary groups now have a closed cold encoding/error boundary.
+Metadata decoding is separate from W^X fragment publication, reusing the same
+Operation layout, exact native words, memory aliases and callback authority.
+Unrecognized words reuse the existing instruction-fault descriptors and original
+page/identity checks; they do not enter the interpreter or add a native hot
+preflight. Shared step/cached decoding rejects unallocated non-temporal LDPSW
+and prefetch modes before data access, and uses the existing native UNDEF choice
+for overlapping vector-pair destinations. No unknown-value software bank is
+introduced. [Full encoding verification](../validation/jit-memory-encoding-20261128.md).
+
 Integer LDR/STR byte/halfword/word/doubleword, signed loads, immediate/unscaled,
 pre/post-index, extended register offsets, literal loads and optional PRFM hints
 have cached native fragments. Cold decode selects the exact baseline host LDR/STR

@@ -1,0 +1,25 @@
+UTC 2026-11-28T13:06:49.533699+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-interpreter', '--release', '--locked', '--lib', 'rejected_pair_and_prefetch_words', '--', '--nocapture']
+   Compiling trames-memory v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-memory)
+   Compiling trames-engine v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-engine)
+   Compiling trames-interpreter v1.3.0 (/mnt/trames-output/jit-memory-encoding-baseline-source/crates/trames-interpreter)
+    Finished `release` profile [optimized] target(s) in 11.73s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-memory-encoding-baseline-target/release/build/trames-interpreter/6f957e7cf9bd8777/out/trames_interpreter-6f957e7cf9bd8777)
+
+running 1 test
+
+thread 'memory_encoding_tests::rejected_pair_and_prefetch_words_fault_before_data_access_in_both_reference_engines' (388862) panicked at crates/trames-interpreter/src/memory_encoding_tests.rs:35:21:
+step 2c400020
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test memory_encoding_tests::rejected_pair_and_prefetch_words_fault_before_data_access_in_both_reference_engines ... FAILED
+
+failures:
+
+failures:
+    memory_encoding_tests::rejected_pair_and_prefetch_words_fault_before_data_access_in_both_reference_engines
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p trames-interpreter --lib`
+
+EXIT 101 ELAPSED 11.800196798983961

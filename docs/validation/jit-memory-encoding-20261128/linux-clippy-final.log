@@ -1,0 +1,6 @@
+UTC 2026-11-28T13:17:57.204179+00:00
+COMMAND ['cargo', 'clippy', '-p', 'trames-jit', '-p', 'trames-interpreter', '--all-targets', '--features', 'trames-jit/native-aarch64', '--locked', '--', '-D', 'warnings']
+    Checking trames-jit v1.3.0 (/mnt/trames-output/jit-memory-encoding-source/crates/trames-jit)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.44s
+
+EXIT 0 ELAPSED 0.4952957160130609

@@ -105,6 +105,15 @@ impl Cpu {
         if ins & 0xff200000 == 0xd9200000 {
             let op = (ins >> 22) & 3;
             let mode = (ins >> 10) & 3;
+            if mode == 0 && op != 1 {
+                return Ok(None);
+            }
+            if mode != 0 && rn != 31 && rn == rd && mode != 2 {
+                return Err(CpuFault::Instruction {
+                    pc: self.pc,
+                    instruction: ins,
+                });
+            }
             let offset = sign_extend(((ins >> 12) & 511) as u64, 9).wrapping_mul(16);
             let base = self.reg(rn, true) & POINTER;
             let address = if mode == 1 {
@@ -124,12 +133,6 @@ impl Cpu {
                     return Ok(None);
                 } // Privileged block-tag operations remain undefined.
             } else {
-                if rn != 31 && rn == rd && mode != 2 {
-                    return Err(CpuFault::Instruction {
-                        pc: self.pc,
-                        instruction: ins,
-                    });
-                }
                 let size = if op >= 2 { 32 } else { 16 };
                 if op & 1 != 0 {
                     memory.write(address, &[0; 32][..size]).map_err(fault)?;

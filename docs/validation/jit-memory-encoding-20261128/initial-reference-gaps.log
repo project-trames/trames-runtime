@@ -1,0 +1,26 @@
+UTC 2026-11-28T12:54:11.713206+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'load_store_primary_selectors', '--', '--nocapture']
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-memory-encoding-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 3.57s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-memory-encoding-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+Load/store primary selectors admitted/fault/missing/gated: [489846, 552578, 5504, 648]; examples [(2c400020, "Err(Memory { pc: 4096, error: Unmapped(65536) })"), (2c408020, "Err(Memory { pc: 4096, error: Unmapped(65540) })"), (2c410020, "Err(Memory { pc: 4096, error: Unmapped(65544) })"), (2c418020, "Err(Memory { pc: 4096, error: Unmapped(65548) })"), (2c420020, "Err(Memory { pc: 4096, error: Unmapped(65552) })"), (2c428020, "Err(Memory { pc: 4096, error: Unmapped(65556) })"), (2c430020, "Err(Memory { pc: 4096, error: Unmapped(65560) })"), (2c438020, "Err(Memory { pc: 4096, error: Unmapped(65564) })"), (2c440020, "Err(Memory { pc: 4096, error: Unmapped(65568) })"), (2c448020, "Err(Memory { pc: 4096, error: Unmapped(65572) })"), (2c450020, "Err(Memory { pc: 4096, error: Unmapped(65576) })"), (2c458020, "Err(Memory { pc: 4096, error: Unmapped(65580) })"), (2c460020, "Err(Memory { pc: 4096, error: Unmapped(65584) })"), (2c468020, "Err(Memory { pc: 4096, error: Unmapped(65588) })"), (2c470020, "Err(Memory { pc: 4096, error: Unmapped(65592) })"), (2c478020, "Err(Memory { pc: 4096, error: Unmapped(65596) })"), (2c480020, "Err(Memory { pc: 4096, error: Unmapped(65600) })"), (2c488020, "Err(Memory { pc: 4096, error: Unmapped(65604) })"), (2c490020, "Err(Memory { pc: 4096, error: Unmapped(65608) })"), (2c498020, "Err(Memory { pc: 4096, error: Unmapped(65612) })"), (2c4a0020, "Err(Memory { pc: 4096, error: Unmapped(65616) })"), (2c4a8020, "Err(Memory { pc: 4096, error: Unmapped(65620) })"), (2c4b0020, "Err(Memory { pc: 4096, error: Unmapped(65624) })"), (2c4b8020, "Err(Memory { pc: 4096, error: Unmapped(65628) })"), (2c4c0020, "Err(Memory { pc: 4096, error: Unmapped(65632) })"), (2c4c8020, "Err(Memory { pc: 4096, error: Unmapped(65636) })"), (2c4d0020, "Err(Memory { pc: 4096, error: Unmapped(65640) })"), (2c4d8020, "Err(Memory { pc: 4096, error: Unmapped(65644) })"), (2c4e0020, "Err(Memory { pc: 4096, error: Unmapped(65648) })"), (2c4e8020, "Err(Memory { pc: 4096, error: Unmapped(65652) })"), (2c4f0020, "Err(Memory { pc: 4096, error: Unmapped(65656) })"), (2c4f8020, "Err(Memory { pc: 4096, error: Unmapped(65660) })"), (2c500020, "Err(Memory { pc: 4096, error: Unmapped(65664) })"), (2c508020, "Err(Memory { pc: 4096, error: Unmapped(65668) })"), (2c510020, "Err(Memory { pc: 4096, error: Unmapped(65672) })"), (2c518020, "Err(Memory { pc: 4096, error: Unmapped(65676) })"), (2c520020, "Err(Memory { pc: 4096, error: Unmapped(65680) })"), (2c528020, "Err(Memory { pc: 4096, error: Unmapped(65684) })"), (2c530020, "Err(Memory { pc: 4096, error: Unmapped(65688) })"), (2c538020, "Err(Memory { pc: 4096, error: Unmapped(65692) })")]
+
+thread 'native::memory_encoding_tests::load_store_primary_selectors_have_native_or_original_fault_classification' (380629) panicked at crates/trames-jit/src/memory_encoding_tests.rs:107:5:
+assertion `left == right` failed
+  left: 5504
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test native::memory_encoding_tests::load_store_primary_selectors_have_native_or_original_fault_classification ... FAILED
+
+failures:
+
+failures:
+    native::memory_encoding_tests::load_store_primary_selectors_have_native_or_original_fault_classification
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.17s
+
+error: test failed, to rerun pass `-p trames-jit --lib`
+
+EXIT 101 ELAPSED 3.7624276150017977

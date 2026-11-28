@@ -381,7 +381,10 @@ impl Instruction {
                     })
                 }
             };
-            if (vector && opc >= 2 && size_field != 0) || (!vector && size >= 4 && opc == 3) {
+            if (vector && opc >= 2 && size_field != 0)
+                || (!vector && size >= 4 && opc == 3)
+                || super::load_store::rejects_prefetch(word)
+            {
                 Op::Fallback
             } else if let Some(addressing) = addressing {
                 Op::MemoryImmediate {
@@ -410,11 +413,7 @@ impl Instruction {
             let second = ((word >> 10) & 31) as u8;
             let mode = (word >> 23) & 3;
             let writeback = matches!(mode, 1 | 3);
-            let rn = ((word >> 5) & 31) as u8;
-            let rt = (word & 31) as u8;
-            if !vector
-                && ((writeback && rn != 31 && (rn == rt || rn == second)) || (load && rt == second))
-            {
+            if super::load_store::rejects_pair(word) {
                 Op::Fallback
             } else if let Some(size) = size {
                 Op::Pair {

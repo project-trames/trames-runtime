@@ -35,7 +35,7 @@ mod extended;
 mod flags;
 mod floating;
 mod half_vector;
-mod load_store;
+pub mod load_store;
 pub mod lookup;
 mod modern_crypto;
 mod modern_memory;
@@ -1130,3 +1130,6 @@ mod vector_encoding_tests;
 
 #[cfg(test)]
 mod lookup_tests;
+
+#[cfg(test)]
+mod memory_encoding_tests;

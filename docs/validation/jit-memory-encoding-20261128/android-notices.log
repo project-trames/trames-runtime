@@ -1,0 +1,5 @@
+UTC 2026-11-28T13:08:06.272774+00:00
+COMMAND ['python3', 'scripts/prepare-third-party-notices.py', '--check']
+Verified 18 reviewed Rust dependencies and 19 original notice texts
+
+EXIT 0 ELAPSED 0.027435584

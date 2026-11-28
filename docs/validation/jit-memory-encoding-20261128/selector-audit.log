@@ -1,0 +1,15 @@
+UTC 2026-11-28T12:58:47.649858+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'load_store_primary_selectors', '--', '--nocapture']
+   Compiling trames-interpreter v1.3.0 (/mnt/trames-output/jit-memory-encoding-source/crates/trames-interpreter)
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-memory-encoding-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 4.17s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-memory-encoding-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+Load/store primary selectors admitted/fault/missing/gated: [488310, 559618, 0, 648]; examples []
+test native::memory_encoding_tests::load_store_primary_selectors_have_native_or_original_fault_classification ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.14s
+
+
+EXIT 0 ELAPSED 4.3309337759856135

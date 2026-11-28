@@ -4279,3 +4279,6 @@ mod lut_category;
 
 #[path = "support/system_encoding_category.rs"]
 mod system_encoding_category;
+
+#[path = "support/memory_encoding_category.rs"]
+mod memory_encoding_category;

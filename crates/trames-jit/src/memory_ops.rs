@@ -74,14 +74,14 @@ fn signed(value: u64, bits: u32) -> u64 {
     ((value << (64 - bits)) as i64 >> (64 - bits)) as u64
 }
 impl Operation {
-    fn compile_compatibility(word: u32, pc: u64) -> Result<Option<Self>, CpuFault> {
+    fn decode_compatibility(word: u32, pc: u64) -> Option<Self> {
         let rn = ((word >> 5) & 31) as usize;
         let rt = (word & 31) as usize;
         let (address, size, load, second, maintenance, opcode, rt) =
             if word & 0xff200400 == 0xf8200400 {
                 let writeback = word & 0x800 != 0;
                 if writeback && rn != 31 && rn == rt {
-                    return Ok(None);
+                    return None;
                 }
                 let offset = signed((((word >> 12) & 511) | ((word >> 13) & 512)) as u64, 10)
                     .wrapping_mul(8);
@@ -101,7 +101,7 @@ impl Operation {
                 let op = (word >> 22) & 3;
                 let mode = (word >> 10) & 3;
                 if mode == 0 && op != 1 || mode != 0 && mode != 2 && rn != 31 && rn == rt {
-                    return Ok(None);
+                    return None;
                 }
                 let address = Address::Pointer {
                     offset: signed(((word >> 12) & 511) as u64, 9).wrapping_mul(16),
@@ -131,7 +131,7 @@ impl Operation {
                 let mode = (word >> 23) & 3;
                 let second = ((word >> 10) & 31) as usize;
                 if mode == 0 || mode != 2 && rn != 31 && (rn == rt || rn == second) {
-                    return Ok(None);
+                    return None;
                 }
                 (
                     Address::Pointer {
@@ -146,9 +146,9 @@ impl Operation {
                     rt,
                 )
             } else {
-                return Ok(None);
+                return None;
             };
-        Self {
+        Some(Self {
             pc,
             address,
             rn,
@@ -164,9 +164,7 @@ impl Operation {
             exclusive: None,
             opcode,
             code: None,
-        }
-        .publish()
-        .map(Some)
+        })
     }
     pub(super) fn base_register(&self) -> u32 {
         if self.rn == 31 && self.address != Address::CacheLine {
@@ -175,9 +173,9 @@ impl Operation {
             self.rn as u32
         }
     }
-    fn compile_structure(word: u32, pc: u64) -> Result<Option<Self>, CpuFault> {
-        if crate::features::profile().allowed.hwcap & (1 << 1) == 0 {
-            return Ok(None);
+    fn decode_structure(word: u32, pc: u64, host: trames_execution::Features) -> Option<Self> {
+        if host.hwcap & (1 << 1) == 0 {
+            return None;
         }
         let load = word & (1 << 22) != 0;
         let q = ((word >> 30) & 1) as usize;
@@ -192,7 +190,7 @@ impl Operation {
                 2 if size == 0 => (4, true),
                 2 if size == 1 && s == 0 => (8, true),
                 3 if load && s == 0 => (1 << size, false),
-                _ => return Ok(None),
+                _ => return None,
             };
             (registers, element * registers, preserve)
         } else if word & 0xbf200000 == 0x0c000000 {
@@ -204,21 +202,21 @@ impl Operation {
                 7 => (1, false),
                 8 => (2, true),
                 10 => (2, false),
-                _ => return Ok(None),
+                _ => return None,
             };
             if q == 0 && size == 3 && interleaved {
-                return Ok(None);
+                return None;
             }
             (registers, (8 << q) * registers, false)
         } else {
-            return Ok(None);
+            return None;
         };
         let post = word & (1 << 23) != 0;
         let rm = ((word >> 16) & 31) as usize;
         if !post && rm != 0 {
-            return Ok(None);
+            return None;
         }
-        Self {
+        Some(Self {
             pc,
             address: if !post {
                 Address::Offset(0)
@@ -244,30 +242,28 @@ impl Operation {
             // Keep the original operation/arrangement/lane, without writeback.
             opcode: Some(word & !((1 << 23) | (31 << 16) | 0x3ff)),
             code: None,
-        }
-        .publish()
-        .map(Some)
+        })
     }
-    fn compile_vector(word: u32, pc: u64) -> Result<Option<Self>, CpuFault> {
+    fn decode_vector(word: u32, pc: u64, host: trames_execution::Features) -> Option<Self> {
         if matches!(word & 0xbf000000, 0x0c000000 | 0x0d000000) {
-            return Self::compile_structure(word, pc);
+            return Self::decode_structure(word, pc, host);
         }
-        if crate::features::profile().allowed.hwcap & 1 == 0 {
-            return Ok(None);
+        if host.hwcap & 1 == 0 {
+            return None;
         }
         let rn = ((word >> 5) & 31) as usize;
         let rt = (word & 31) as usize;
         let (address, size, load, second, opcode) = if word & 0x3a000000 == 0x28000000 {
             let opc = word >> 30;
             if opc == 3 {
-                return Ok(None);
+                return None;
             }
             let element = 4usize << opc;
             let second = ((word >> 10) & 31) as usize;
             let mode = (word >> 23) & 3;
             let load = word & (1 << 22) != 0;
             if load && rt == second {
-                return Ok(None);
+                return None;
             }
             let offset = signed(((word >> 15) & 127) as u64, 7).wrapping_mul(element as u64);
             let address = match mode {
@@ -287,7 +283,7 @@ impl Operation {
             let (address, size, load) = if class == 0x18000000 {
                 let opc = word >> 30;
                 if opc == 3 {
-                    return Ok(None);
+                    return None;
                 }
                 (
                     Address::Literal(
@@ -300,7 +296,7 @@ impl Operation {
                 let field = word >> 30;
                 let opc = (word >> 22) & 3;
                 if opc >= 2 && field != 0 {
-                    return Ok(None);
+                    return None;
                 }
                 let size = if opc >= 2 { 16 } else { 1usize << field };
                 let address = if class == 0x39000000 {
@@ -308,7 +304,7 @@ impl Operation {
                 } else if word & (1 << 21) != 0 {
                     let option = (word >> 13) & 7;
                     if (word >> 10) & 3 != 2 || !matches!(option, 2 | 3 | 6 | 7) {
-                        return Ok(None);
+                        return None;
                     }
                     Address::Register {
                         reg: ((word >> 16) & 31) as usize,
@@ -325,12 +321,12 @@ impl Operation {
                         0 => Address::Offset(offset),
                         1 => Address::Post(offset),
                         3 => Address::Pre(offset),
-                        _ => return Ok(None),
+                        _ => return None,
                     }
                 };
                 (address, size, opc & 1 != 0)
             } else {
-                return Ok(None);
+                return None;
             };
             let base = match size {
                 1 => 0x3d000000,
@@ -341,7 +337,7 @@ impl Operation {
             };
             (address, size, load, None, base | (u32::from(load) << 22))
         };
-        Self {
+        Some(Self {
             pc,
             address,
             rn,
@@ -357,9 +353,7 @@ impl Operation {
             atomic: None,
             opcode: Some(opcode),
             code: None,
-        }
-        .publish()
-        .map(Some)
+        })
     }
     pub fn compile(memory: &impl CpuMemory, pc: u64) -> Result<Option<Self>, CpuFault> {
         Self::compile_for_features(memory, pc, crate::features::profile().allowed)
@@ -372,8 +366,11 @@ impl Operation {
         let word = memory
             .fetch_u32(pc)
             .map_err(|error| CpuFault::Memory { pc, error })?;
-        if let Some(op) = Self::compile_compatibility(word, pc)? {
-            return Ok(Some(op));
+        Self::decode(word, pc, host).map(Self::publish).transpose()
+    }
+    pub(super) fn decode(word: u32, pc: u64, host: trames_execution::Features) -> Option<Self> {
+        if let Some(op) = Self::decode_compatibility(word, pc) {
+            return Some(op);
         }
         let maintenance = match word & !31 {
             0xd50b7420 => Some(Maintenance::Zero),
@@ -382,7 +379,7 @@ impl Operation {
         };
         if let Some(operation) = maintenance {
             let zero = operation == Maintenance::Zero;
-            return Self {
+            return Some(Self {
                 pc,
                 address: if zero {
                     Address::CacheLine
@@ -402,17 +399,15 @@ impl Operation {
                 atomic: None,
                 opcode: zero.then_some(0xa9007c1f),
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         if word & (1 << 26) != 0 {
-            return Self::compile_vector(word, pc);
+            return Self::decode_vector(word, pc, host);
         }
         let rt = (word & 31) as usize;
         let rn = ((word >> 5) & 31) as usize;
         if !crate::features::permits(host, word) {
-            return Ok(None);
+            return None;
         }
         let cas_pair = word & 0xbfa07c00 == 0x08207c00;
         let cas = word & 0x3fa07c00 == 0x08a07c00;
@@ -420,9 +415,9 @@ impl Operation {
         if cas_pair || cas || rmw {
             let source = ((word >> 16) & 31) as usize;
             if cas_pair && (source % 2 != 0 || rt % 2 != 0) || rmw && (word >> 12) & 15 > 8 {
-                return Ok(None);
+                return None;
             }
-            return Self {
+            return Some(Self {
                 pc,
                 address: Address::Offset(0),
                 rn,
@@ -449,16 +444,14 @@ impl Operation {
                 }),
                 opcode: Some(word & !0x1f03ff),
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         if matches!(word & 0xff20fc00, 0x19208000 | 0x19201000 | 0x19203000) {
             let second = ((word >> 16) & 31) as usize;
             if rt == 31 || second == 31 || rt == second {
-                return Ok(None);
+                return None;
             }
-            return Self {
+            return Some(Self {
                 pc,
                 address: Address::Offset(0),
                 rn,
@@ -474,9 +467,7 @@ impl Operation {
                 atomic: Some(Atomic::RmwPair),
                 opcode: Some(word & !0x1f03ff),
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         let pair_exclusive = matches!(word & 0x3f600000, 0x08600000 | 0x08200000);
         let single_load = matches!(word & 0x3ffffc00, 0x085f7c00 | 0x085ffc00);
@@ -489,9 +480,9 @@ impl Operation {
                 || status != 31
                     && (load || status == rn || status == rt || pair_exclusive && status == second)
             {
-                return Ok(None);
+                return None;
             }
-            return Self {
+            return Some(Self {
                 pc,
                 address: Address::Offset(0),
                 rn,
@@ -513,19 +504,17 @@ impl Operation {
                 // ordinary alias loan that can bypass monitor publication.
                 opcode: None,
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         if word & 0x3ffffc00 == 0x38bfc000 || word & 0x3f200c00 == 0x19000000 {
             let unscaled = word & 0x3f200c00 == 0x19000000;
             let size = 1usize << (word >> 30);
             let opc = if unscaled { (word >> 22) & 3 } else { 1 };
             if opc == 2 && size == 8 || opc == 3 && size >= 4 {
-                return Ok(None);
+                return None;
             }
             let load = opc != 0;
-            return Self {
+            return Some(Self {
                 pc,
                 rn,
                 rt,
@@ -547,16 +536,14 @@ impl Operation {
                     (word & !(if unscaled { 0x1ff3ff } else { 0x3ff })) | u32::from(!load),
                 ),
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         if matches!(
             word & 0x3ffffc00,
             0x08dffc00 | 0x089ffc00 | 0x08df7c00 | 0x089f7c00
         ) {
             let load = word & (1 << 22) != 0;
-            return Self {
+            return Some(Self {
                 pc,
                 address: Address::Offset(0),
                 rn,
@@ -572,9 +559,7 @@ impl Operation {
                 atomic: None,
                 opcode: Some((word & !0x3ff) | u32::from(!load)),
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         if word & 0x3a000000 == 0x28000000 {
             let opc = word >> 30;
@@ -583,7 +568,7 @@ impl Operation {
                 0 => 4,
                 2 => 8,
                 1 if load => 4,
-                _ => return Ok(None),
+                _ => return None,
             };
             let second = ((word >> 10) & 31) as usize;
             let mode = (word >> 23) & 3;
@@ -591,7 +576,7 @@ impl Operation {
                 || (load && rt == second)
                 || (opc == 1 && mode == 0)
             {
-                return Ok(None);
+                return None;
             }
             let offset = signed(((word >> 15) & 127) as u64, 7).wrapping_mul(element as u64);
             let address = match mode {
@@ -611,7 +596,7 @@ impl Operation {
                 opcode &= !(1 << 24);
             } // preserve non-temporal hint
             opcode |= if load { 1 << 10 } else { (2 << 10) | 1 };
-            return Self {
+            return Some(Self {
                 pc,
                 address,
                 rn,
@@ -627,9 +612,7 @@ impl Operation {
                 atomic: None,
                 opcode: Some(opcode),
                 code: None,
-            }
-            .publish()
-            .map(Some);
+            });
         }
         let class = word & 0x3b000000;
         let (address, size, opc) = if class == 0x18000000 {
@@ -643,14 +626,22 @@ impl Operation {
             let size = 1usize << (word >> 30);
             let opc = (word >> 22) & 3;
             if size >= 4 && opc == 3 {
-                return Ok(None);
+                return None;
+            }
+            if size == 8
+                && opc == 2
+                && word & (1 << 21) == 0
+                && class == 0x38000000
+                && word & 0xc00 != 0
+            {
+                return None;
             }
             let address = if class == 0x39000000 {
                 Address::Offset(((word >> 10) & 4095) as u64 * size as u64)
             } else if word & (1 << 21) != 0 {
                 let option = (word >> 13) & 7;
                 if (word >> 10) & 3 != 2 || !matches!(option, 2 | 3 | 6 | 7) {
-                    return Ok(None);
+                    return None;
                 }
                 Address::Register {
                     reg: ((word >> 16) & 31) as usize,
@@ -664,7 +655,7 @@ impl Operation {
             } else {
                 let offset = signed(((word >> 12) & 511) as u64, 9);
                 match (word >> 10) & 3 {
-                    1 | 3 if rn != 31 && rn == rt => return Ok(None),
+                    1 | 3 if rn != 31 && rn == rt => return None,
                     1 => Address::Post(offset),
                     3 => Address::Pre(offset),
                     _ => Address::Offset(offset), // LDTR/STTR have the same EL0 data permissions.
@@ -672,7 +663,7 @@ impl Operation {
             };
             (address, size, if size == 8 && opc == 2 { 4 } else { opc })
         } else {
-            return Ok(None);
+            return None;
         };
         let load = opc != 0;
         let opcode = match (size, opc) {
@@ -690,9 +681,9 @@ impl Operation {
             (4, 2) => Some(0xb9800000),
             (1, 3) => Some(0x39c00000),
             (2, 3) => Some(0x79c00000),
-            _ => return Ok(None),
+            _ => return None,
         };
-        Self {
+        Some(Self {
             pc,
             address,
             rn,
@@ -708,9 +699,7 @@ impl Operation {
             atomic: None,
             opcode,
             code: None,
-        }
-        .publish()
-        .map(Some)
+        })
     }
     fn publish(mut self) -> Result<Self, CpuFault> {
         if let Some(exclusive) = self.exclusive {
@@ -1304,3 +1293,7 @@ mod special_memory_tests {
         assert_eq!(count, 72);
     }
 }
+
+#[cfg(test)]
+#[path = "memory_codegen_tests.rs"]
+mod codegen_tests;

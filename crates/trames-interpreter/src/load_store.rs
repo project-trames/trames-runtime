@@ -3,6 +3,32 @@ use super::{sign_extend, Cpu, CpuFault};
 use std::sync::atomic::Ordering;
 use trames_memory::{CpuMemory, MemoryError};
 
+/// Complete A64 load/store primary groups. Used only for cold classification;
+/// owning an error does not enable an unavailable architectural extension.
+pub fn owns_encoding(word: u32) -> bool {
+    word & 0x0a000000 == 0x08000000
+}
+
+/// The existing native profile selects UNDEF for overlapping pair destinations.
+/// Non-temporal LDPSW is unallocated. Decode these before any data access.
+pub(crate) fn rejects_pair(word: u32) -> bool {
+    let vector = word & (1 << 26) != 0;
+    let load = word & (1 << 22) != 0;
+    let rt = word & 31;
+    let rn = (word >> 5) & 31;
+    let second = (word >> 10) & 31;
+    let mode = (word >> 23) & 3;
+    load && rt == second
+        || !vector
+            && (matches!(mode, 1 | 3) && rn != 31 && (rn == rt || rn == second)
+                || word >> 30 == 1 && mode == 0)
+}
+
+/// Only the unscaled PRFUM mode is allocated in this encoding family.
+pub(crate) fn rejects_prefetch(word: u32) -> bool {
+    word & 0xffe00000 == 0xf8800000 && word & 0xc00 != 0
+}
+
 #[inline]
 pub(super) fn read_operand(
     memory: &impl CpuMemory,
@@ -307,7 +333,9 @@ impl Cpu {
             }
             let second = ((ins >> 10) & 31) as usize;
             let status = ((ins >> 16) & 31) as usize;
-            if status != 31 && (load || status == rn || status == rt || status == second) {
+            if load && rt == second
+                || status != 31 && (load || status == rn || status == rt || status == second)
+            {
                 return Err(invalid());
             }
             let address = self.reg(rn, true);
@@ -315,9 +343,6 @@ impl Cpu {
                 return Err(fault(MemoryError::Alignment(address)));
             }
             if load {
-                if rt == second {
-                    return Err(invalid());
-                }
                 let mut bytes = [0; 16];
                 let token = memory
                     .exclusive_read(address, &mut bytes[..size * 2])
@@ -464,9 +489,7 @@ impl Cpu {
             let rt2 = ((ins >> 10) & 31) as usize;
             let mode = (ins >> 23) & 3;
             let writeback = mode == 1 || mode == 3;
-            if !vector
-                && ((writeback && rn != 31 && (rn == rt || rn == rt2)) || (load && rt == rt2))
-            {
+            if rejects_pair(ins) {
                 return Err(invalid());
             }
             let base = self.reg(rn, true);
@@ -523,6 +546,9 @@ impl Cpu {
             };
             let load = if vector { opc & 1 != 0 } else { opc != 0 };
             if !vector && (size == 8 || size == 4) && opc == 3 {
+                return Err(invalid());
+            }
+            if rejects_prefetch(ins) {
                 return Err(invalid());
             }
             let base = self.reg(rn, true);
