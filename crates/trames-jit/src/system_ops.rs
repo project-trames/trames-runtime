@@ -47,39 +47,7 @@ pub(super) fn barrier(word: u32) -> bool {
     matches!(word & 0xfffff0ff, 0xd503309f | 0xd50330bf | 0xd50330df) || word == 0xd50330ff
 }
 pub(super) fn hint(word: u32) -> bool {
-    matches!(
-        word,
-        0xd503201f
-            | 0xd503203f
-            | 0xd503205f
-            | 0xd503207f
-            | 0xd503209f
-            | 0xd50320bf
-            | 0xd50320df
-            | 0xd50320ff
-            | 0xd503221f
-            | 0xd503229f
-            | 0xd503211f
-            | 0xd503215f
-            | 0xd503219f
-            | 0xd50321df
-            | 0xd503231f
-            | 0xd503235f
-            | 0xd503239f
-            | 0xd50323df
-            | 0xd503241f
-            | 0xd503245f
-            | 0xd503249f
-            | 0xd50324df
-            | 0xd503251f
-            | 0xd503233f
-            | 0xd503237f
-            | 0xd50323bf
-            | 0xd50323ff
-            | 0xd50322df
-            | 0xd503225f
-            | 0xd503227f
-    ) || matches!(word & !31, 0xd5031000 | 0xd5031020)
+    trames_interpreter::system::hint(word)
 }
 
 #[derive(Clone, Copy)]

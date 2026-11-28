@@ -136,6 +136,15 @@ Compilation, Linux execution and Android app-UID/device acceptance are distinct.
   lookup forms remain outside the unadvertised scalable-state ABI. See
   [LUT validation](../validation/jit-lut-20261128.md).
 
+- Entire fixed-state system encoding/error category: all 16,777,216 words in
+  `0xD5xxxxxx` have an independent 1,060-word admitted profile or an unchanged-state
+  reference instruction fault. All 128 HINT values now retain the existing
+  disabled-extension profile, correcting 98 formerly rejected backward-compatible
+  hints. Unknown and privileged system accesses use the original direct negative
+  cache, with no interpreter entry, hot preflight or host control-state exposure.
+  Whole-state, callback, reservation, cold/warm invalidation and original machine
+  code identity are recorded in [validation](../validation/jit-system-encoding-20261128.md).
+
 LSE128 is exposed only when the process host provides it. LS64 and full hardware
 PAC/BTI/MTE remain unadvertised without their required shared-CPU/memory ownership.
 This does not change the interpreter-only backend's compatibility policy. New
@@ -152,11 +161,11 @@ This is not a claim of every host ISA extension or every future encoding.
    SETG needs allocation-tag ownership. These capabilities remain unadvertised;
    do not substitute software extension state or interpret them as simpler ops.
 2. The generic one-instruction interpreter entry remains for encodings not
-   recognized outside the closed scalar, fixed-width FP/AdvSIMD and owned control/exception
-   spaces; it can report an
+   recognized outside the closed scalar, fixed-width FP/AdvSIMD, complete system-byte
+   and owned control/exception spaces; it can report an
    instruction fault rather than successfully execute an instruction. Scalar
    groups 5/8/9/13, FP/AdvSIMD groups 7/15 and the audited owned control/exception
-   selectors now diagnose those errors directly. This is not full host-ISA
+   selectors and every `0xD5xxxxxx` word now diagnose those errors directly. This is not full host-ISA
    coverage, and the selector audit does not enumerate all operand/literal bits.
    Changed execution epochs now retry/yield natively, not through that fallback.
    Abstract ordered/atomic embeddings now retain their own fence/transaction

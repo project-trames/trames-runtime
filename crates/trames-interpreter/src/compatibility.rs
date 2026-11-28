@@ -96,12 +96,8 @@ impl Cpu {
             self.put(rd, value, true, true); // ADDG/SUBG: ignore tag increment.
             return Ok(Some(next));
         }
-        if matches!(ins, 0xd503207f)
-            || matches!(ins & 0xffffffe0, 0xd5031000 | 0xd5031020)
-            || matches!(ins, 0xd50320df | 0xd50322df | 0xd503225f | 0xd503227f)
-        {
-            // WFI/WFxT allow spurious wakeups; the normal scheduler still yields.
-            // DGH/CLRBHB do not change architectural registers or guest memory.
+        if crate::system::hint(ins) {
+            // Keep guest authentication/control hints off host state.
             return Ok(Some(next));
         }
         // Allocation-tag loads/stores use tag zero. Zeroing and writeback are

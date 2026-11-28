@@ -1,0 +1,14 @@
+UTC 2026-11-28T12:42:51.480358+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--lib', 'every_system_word', '--', '--nocapture']
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-system-encoding-baseline-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 3.56s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-system-encoding-baseline-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+Baseline D5: 1060 declared profile words, 16776156 original unchanged-state faults
+test native::system_encoding_tests::every_system_word_is_admitted_or_an_original_unchanged_state_instruction_fault ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.95s
+
+
+EXIT 0 ELAPSED 4.529385546018602

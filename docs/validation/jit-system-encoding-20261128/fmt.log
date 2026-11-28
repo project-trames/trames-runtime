@@ -1,0 +1,4 @@
+UTC 2026-11-28T12:39:28.103615+00:00
+COMMAND ['cargo', 'fmt', '--all', '--check']
+
+EXIT 0 ELAPSED 2.667791292

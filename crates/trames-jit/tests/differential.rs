@@ -4276,3 +4276,6 @@ mod vector_encoding_category;
 
 #[path = "support/lut_category.rs"]
 mod lut_category;
+
+#[path = "support/system_encoding_category.rs"]
+mod system_encoding_category;

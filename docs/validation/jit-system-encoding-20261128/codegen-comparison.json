@@ -1,0 +1,8 @@
+{
+  "layouts": "LAYOUT 192 152 264 120",
+  "unchanged_programs": 2406,
+  "current_programs": 2700,
+  "new_programs": 294,
+  "shared_words_sha256": "7771fcd66f5fa258143fb45dd36a4b25bd474dc298705fbe9ad96b98fab0f02c",
+  "comparison": "Every old system word and mode has byte-for-byte identical native code, without address normalization."
+}

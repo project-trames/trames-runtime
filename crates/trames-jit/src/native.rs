@@ -600,6 +600,7 @@ impl Cache {
                         if scalar::owns(word)
                             || crate::vector_ops::owns(word)
                             || trames_interpreter::control::owns_encoding(word)
+                            || trames_interpreter::system::owns_encoding(word)
                         {
                             Some(Box::new(MemoryOps::Instruction(word)))
                         } else {
@@ -3661,3 +3662,7 @@ mod vector_codegen_tests;
 #[cfg(test)]
 #[path = "lut_codegen_tests.rs"]
 mod lut_codegen_tests;
+
+#[cfg(test)]
+#[path = "system_encoding_tests.rs"]
+mod system_encoding_tests;

@@ -523,13 +523,21 @@ without requiring data-read permission, preserving the runtime's existing
 instruction-epoch coherency. Ordinary hardware-ordering memories execute guest
 barriers directly; other embeddings use their existing fence callback.
 
-Architectural hints preserve the existing guest profile, including permitted
-spurious WFx wakeups and unadvertised PAC/BTI/GCS hint behavior. They do not wait
-on host events, authenticate host LR or allocate extension state. Reached
+All 128 architectural HINT immediates preserve the existing guest profile,
+including backward-compatible NOP behavior for unallocated hints and permitted
+spurious WFx wakeups. Authentication/BTI/GCS/profiling extensions remain disabled;
+these hints do not act on host LR, control state or events, or allocate extension
+state. Every system-byte encoding (`0xD5xxxxxx`) has a cold native/profile or
+original instruction-fault classification. Unknown/privileged system accesses
+reuse the existing negative cache, instruction identity and page permissions,
+without interpreter entry or an additional native hot check. Reached
 BRK/HLT is cached typed metadata, never emitted as a host trap. Current native-
 call opt-ins and x16/x17 are consulted at that boundary; its instruction does
 not retire, and disabled calls produce the original guest trap. Metadata shares
 the existing optional node storage, so ordinary nodes/entries do not grow.
+
+[Complete system encoding-space verification](../validation/jit-system-encoding-20261128.md)
+also covers every system-byte word and all HINT immediates.
 
 [Category verification and frozen CPU measurements](../validation/jit-system-20261128.md)
 cover exact slice budgets, live-bank pressure, callback restoration, permissions,

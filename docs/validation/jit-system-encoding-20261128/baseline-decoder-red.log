@@ -1,0 +1,22 @@
+UTC 2026-11-28T12:37:59.259447+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', '--test', 'differential', 'unrecognized_system_words', '--', '--nocapture']
+    Finished `release` profile [optimized] target(s) in 0.11s
+     Running tests/differential.rs (/mnt/trames-output/jit-system-encoding-baseline-target/release/build/trames-jit/de3dcead58910df6/out/differential-de3dcead58910df6)
+
+running 1 test
+
+thread 'system_encoding_category::unrecognized_system_words_fault_without_entering_the_interpreter_and_keep_page_authority' (378269) panicked at crates/trames-jit/tests/support/system_encoding_category.rs:58:9:
+extra decoder page query: interpreter fault entry
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test system_encoding_category::unrecognized_system_words_fault_without_entering_the_interpreter_and_keep_page_authority ... FAILED
+
+failures:
+
+failures:
+    system_encoding_category::unrecognized_system_words_fault_without_entering_the_interpreter_and_keep_page_authority
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 145 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p trames-jit --test differential`
+
+EXIT 101 ELAPSED 0.1369411570194643

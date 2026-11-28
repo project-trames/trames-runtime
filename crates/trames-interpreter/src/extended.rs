@@ -439,40 +439,10 @@ impl Cpu {
             memory
                 .check_translation(self.x(rd))
                 .map_err(|error| CpuFault::Memory { pc, error })?;
-        } else if matches!(ins & 0xfffff0ff, 0xd503309f | 0xd50330bf | 0xd50330df)
-            || matches!(
-                ins,
-                0xd503203f
-                    | 0xd503205f
-                    | 0xd503209f
-                    | 0xd50320bf
-                    | 0xd503221f
-                    | 0xd503229f
-                    | 0xd503211f
-                    | 0xd503215f
-                    | 0xd503219f
-                    | 0xd50321df
-                    | 0xd503231f
-                    | 0xd503235f
-                    | 0xd503239f
-                    | 0xd50323df
-                    | 0xd503241f
-                    | 0xd503245f
-                    | 0xd503249f
-                    | 0xd50324df
-                    | 0xd503251f // CHKFEAT: GCS disabled, HINT preserves X16.
-                    | 0xd503233f
-                    | 0xd503237f
-                    | 0xd50323bf
-                    | 0xd50323ff
-                    | 0xd50320ff
-            )
-        {
+        } else if matches!(ins & 0xfffff0ff, 0xd503309f | 0xd50330bf | 0xd50330df) {
             // Conservatively use a full host fence for all architectural DMB/DSB
             // domains/types and ISB. Hints do not receive an invented barrier.
-            if matches!(ins & 0xfffff0ff, 0xd503309f | 0xd50330bf | 0xd50330df) {
-                memory.fence(std::sync::atomic::Ordering::SeqCst);
-            }
+            memory.fence(std::sync::atomic::Ordering::SeqCst);
         } else if ins & 0xbfe0fc00 == 0x0e000400 {
             // DUP vector from a selected vector lane, including source aliases.
             let imm5 = (ins >> 16) & 31;

@@ -1,0 +1,32 @@
+UTC 2026-11-28T12:41:10.266635+00:00
+COMMAND ['cargo', 'test', '-p', 'trames-jit', '--features', 'native-aarch64', '--release', '--locked', 'system', '--', '--nocapture']
+   Compiling trames-interpreter v1.3.0 (/mnt/trames-output/jit-system-encoding-source/crates/trames-interpreter)
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/jit-system-encoding-source/crates/trames-jit)
+    Finished `release` profile [optimized] target(s) in 9.92s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-system-encoding-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 2 tests
+System native code receipt: 2700 programs
+test native::system_encoding_tests::admitted_system_code_keeps_native_words_and_original_layouts ... ok
+Complete D5 byte: 1060 admitted, 16776156 original unchanged-state faults
+test native::system_encoding_tests::every_system_word_is_admitted_or_an_original_unchanged_state_instruction_fault ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 39 filtered out; finished in 0.95s
+
+     Running tests/differential.rs (/mnt/trames-output/jit-system-encoding-linux-target/release/build/trames-jit/de3dcead58910df6/out/differential-de3dcead58910df6)
+
+running 7 tests
+test fp_vector_blocks_return_cleanly_to_existing_memory_and_system_boundaries ... ok
+test system_encoding_category::all_system_counter_random_operands_preserve_unrelated_banks_or_exact_host_rejection ... ok
+test system_register_category_uses_existing_guest_fields_and_preserves_live_banks ... ok
+test system_encoding_category::every_system_hint_is_a_state_preserving_native_boundary_in_the_current_profile ... ok
+System cold/warm/page-invalidation rejected words: 3767
+test system_encoding_category::unrecognized_system_words_fault_without_entering_the_interpreter_and_keep_page_authority ... ok
+test system_encoding_category::rejected_system_words_retire_dirty_prefixes_and_hints_preserve_original_reservations ... ok
+System profile dirty-prefix/callback/budget programs: 7524
+test system_encoding_category::full_system_profile_preserves_dirty_banks_callbacks_and_precise_budget_boundaries ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 139 filtered out; finished in 4.04s
+
+
+EXIT 0 ELAPSED 14.943260580010246
