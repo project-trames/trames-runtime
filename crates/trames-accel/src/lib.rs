@@ -9,6 +9,6 @@ pub mod glibc;
 pub mod integer;
 pub mod native;
 pub mod numeric;
-mod strings;
 pub mod streams;
+mod strings;
 pub use trames_bridge::hash::{Registry, ABI_VERSION, MAX_INPUT};
