@@ -4404,6 +4404,20 @@ fn warm_memory_blocks_reuse_hardware_page_loans_within_one_cpu_borrow() {
             "{:?}",
             engine.memory_stats()
         );
+        // Warm conditional edges need at most one entry lookup and two
+        // direction changes, independent of this thousand-iteration loop.
+        let lookups = engine.link_stats().lookups;
+        cpu.set_pc(0x1000);
+        cpu.set_x(1, 1000);
+        assert!(matches!(
+            cpu.run_slice(&mut engine, &mut view, 10000),
+            SliceOutcome::Syscall { instructions } if instructions == if scalar_bridge { 8001 } else { 6001 }
+        ));
+        assert!(
+            engine.link_stats().lookups - lookups <= 3,
+            "{:?}",
+            engine.link_stats()
+        );
         // A new CPU entry cannot reuse the preceding borrow's page pointers.
         drop(view);
         memory.commit_parallel().unwrap();
@@ -4421,7 +4435,7 @@ fn warm_memory_blocks_reuse_hardware_page_loans_within_one_cpu_borrow() {
         ));
         assert_eq!(cpu.x(2), 42);
         if scalar_bridge {
-            assert_eq!(cpu.x(9), 2000);
+            assert_eq!(cpu.x(9), 3000);
             assert_eq!(view.read_array::<8>(0x40008).unwrap(), 42u64.to_le_bytes());
         } else {
             assert_eq!(cpu.x(3), 53);
@@ -4456,4 +4470,43 @@ fn warm_memory_blocks_reuse_hardware_page_loans_within_one_cpu_borrow() {
             assert_eq!(cpu.fault_retired(), 5);
         }
     }
+}
+
+#[test]
+fn one_mib_separated_buffers_keep_hardware_page_loans_warm() {
+    if !NATIVE_COMPILED {
+        return;
+    }
+    let mut memory = memory(&[
+        0xf9400002, // ldr x2,[x0]
+        0xf9400023, // ldr x3,[x1]
+        0x8b030042, // add x2,x2,x3
+        0xf1000484, // subs x4,x4,#1
+        0x54ffff81, // b.ne start
+        0xd4000001,
+    ]);
+    memory.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+    memory.map_anonymous_live(0x140000, PAGE_SIZE).unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    // SAFETY: one CPU owns the frozen source and these private byte ranges.
+    assert!(unsafe { view.try_exclusive_private() });
+    view.write_array(0x40000, 11u64.to_le_bytes()).unwrap();
+    view.write_array(0x140000, 23u64.to_le_bytes()).unwrap();
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(0, 0x40000);
+    cpu.set_x(1, 0x140000);
+    cpu.set_x(4, 1000);
+    let mut engine = Engine::default();
+    assert!(matches!(
+        cpu.run_slice(&mut engine, &mut view, 10000),
+        SliceOutcome::Syscall { instructions: 5001 }
+    ));
+    assert_eq!((cpu.x(2), cpu.x(3)), (34, 23));
+    assert_eq!(engine.stats.fallback_instructions, 0);
+    assert!(
+        engine.memory_stats().hardware >= 1998,
+        "{:?}",
+        engine.memory_stats()
+    );
 }

@@ -311,6 +311,11 @@ struct OperandPage {
     write: usize,
     reserved: usize,
 }
+// Same folded VPN index as emitted below. One MiB-separated buffers no longer
+// continually evict one another; the full page tag and separate rights remain.
+fn operand_slot(base: u64) -> usize {
+    (((base ^ (base >> 6)) / PAGE_SIZE) as usize) & 63
+}
 impl OperandPage {
     const EMPTY: Self = Self {
         tag: u64::MAX,
@@ -381,7 +386,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
                     // only bounded scalar accesses until the next helper/return.
                     if let Some(page) = unsafe { memory.cpu_native_page(address, !op.load) } {
                         frame.direct.admit(&page, frame.read_only, frame.width);
-                        frame.pages[(page.base / PAGE_SIZE) as usize & 63] = OperandPage {
+                        frame.pages[operand_slot(page.base)] = OperandPage {
                             tag: page.base,
                             read: page.read,
                             write: page.write,
@@ -1277,6 +1282,9 @@ impl Cache {
                 || fused.frame.syscall != 0
                 || completed == 0
                 || fused.frame.remaining == 0
+                // A chained entry can exhaust its next full-block budget after
+                // retiring a prefix. That ABI return has no successor owner.
+                || fused.frame.last_slot == NO_SLOT
                 || !fused.stable
             {
                 break;
@@ -1288,15 +1296,31 @@ impl Cache {
                 break;
             }
             let pc = fused.frame.pc;
-            let key = (
-                pc,
-                BLOCK_LIMIT.min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4),
-                self.node(current).unwrap().key.2,
-            );
-            let Some(next) = self.cold.index.get(&key).copied() else {
-                break;
+            // A scalar entry can follow native scalar links before returning.
+            // Cache the successor of the block that actually returned, rather
+            // than the entry block. Handles retain the existing generation and
+            // canonical-target proof; a conditional branch still checks its PC.
+            let source = self.handle(fused.frame.last_slot as usize);
+            let predicted = self
+                .node(source)
+                .unwrap()
+                .next
+                .filter(|next| self.node(*next).is_some_and(|node| node.key.0 == pc));
+            let next = if let Some(next) = predicted {
+                next
+            } else {
+                let key = (
+                    pc,
+                    BLOCK_LIMIT.min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4),
+                    self.node(source).unwrap().key.2,
+                );
+                self.links_stats.lookups += 1;
+                let Some(slot) = self.cold.index.get(&key).copied() else {
+                    break;
+                };
+                self.handle(slot)
             };
-            let node = self.nodes[next].as_ref().unwrap();
+            let node = self.node(next).unwrap();
             let Some(target) = node.block.as_ref().filter(|target| {
                 node.checked == fused.checked
                     && target.instructions <= fused.frame.remaining
@@ -1322,8 +1346,15 @@ impl Cache {
                 fused.read_only = target.read_only_memory;
                 fused.width = target.memory_width;
             }
-            self.referenced[next].set(true);
-            current = self.handle(next);
+            if self.node(source).unwrap().next != Some(next) {
+                // A metadata continuation can cross pages. Never leave an old
+                // scalar native jump/tail paired with a different successor.
+                self.links[source.slot] = 0;
+                self.tails[source.slot] = 0;
+                self.nodes[source.slot].as_mut().unwrap().next = Some(next);
+            }
+            self.referenced[next.slot].set(true);
+            current = next;
         }
         let fused = unsafe { &mut *pointer };
         // Reborrow the CPU only after native return. Passing a fresh &mut Cpu
@@ -2353,8 +2384,12 @@ impl Assembler {
         branch(&mut self.words, page_jump, page_start);
         self.words.push(0xd3400000 | (11 << 10) | (17 << 5) | 10);
         self.words.push(0xcb0a022a);
+        // eor x11,x17,x17,lsr #6; ubfx x11,x11,#12,#6.
+        // Only the cache set changes; this adds no permission/alignment branch.
         self.words
-            .push(0xd3400000 | (12 << 16) | (17 << 10) | (17 << 5) | 11);
+            .push(0xca400000 | (17 << 16) | (6 << 10) | (17 << 5) | 11);
+        self.words
+            .push(0xd3400000 | (12 << 16) | (17 << 10) | (11 << 5) | 11);
         self.words.push(0x8b0b160b);
         self.words.push(0x9103016b); // page cache now begins at frame+192
         load(&mut self.words, 13, 11, 0);
@@ -3889,6 +3924,88 @@ mod tests {
         cpu.pc = 0x1000;
         assert_eq!(cache.execute(&mut cpu, &mut m, 64).unwrap().blocks, 2);
     }
+    #[test]
+    fn memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block() {
+        let mut words = vec![
+            0xf9400002, 0x91000442, 0x14000006, 0xd503201f, 0xf9400403, 0xf1000421, 0x54ffff41,
+            0xd4000001, 0x91000529, 0x14000001, 0x9100054a, 0x17fffff9,
+        ];
+        words.resize(17, 0xd503201f);
+        words[16] = 0xd4000001;
+        let mut memory = memory(&words);
+        memory.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        // SAFETY: one CPU owns these private bytes for this whole view.
+        assert!(unsafe { view.try_exclusive_private() });
+        view.write_array(0x40000, 11u64.to_le_bytes()).unwrap();
+        view.write_array(0x40008, 23u64.to_le_bytes()).unwrap();
+        let mut cache = Cache::default();
+        let mut cpu = Cpu::new(0x1020, 0);
+        assert_eq!(
+            cache.execute(&mut cpu, &mut view, 2).unwrap().instructions,
+            2
+        );
+        let scalar = cache.hot.unwrap();
+        assert_eq!(
+            cache.execute(&mut cpu, &mut view, 2).unwrap().instructions,
+            2
+        );
+        let native_edge = cache.links[scalar.slot];
+        assert_ne!(native_edge, 0);
+        let (checked, mode) = cache.active.unwrap();
+        let target = cache.lookup(&view, 0x1010, 64, mode, checked).unwrap();
+        cache.lookup(&view, 0x101c, 64, mode, checked).unwrap();
+        cpu.pc = 0x1000;
+        cpu.set_x(0, 0x40000);
+        cpu.set_x(1, 1000);
+        cpu.set_x(9, 0);
+        cpu.set_x(10, 0);
+        // The linked scalar successor does not fit: the native ABI returns
+        // NO_SLOT after a nonempty prefix. The remaining unit of budget belongs
+        // to the outer exact-prefix path, not a remembered source edge.
+        let partial = cache.execute(&mut cpu, &mut view, 6).unwrap();
+        assert!(partial.exit == Exit::Continue);
+        assert_eq!((partial.instructions, cpu.pc), (5, 0x1028));
+        let exact = cache.execute(&mut cpu, &mut view, 1).unwrap();
+        assert_eq!((exact.instructions, cpu.pc, cpu.x(10)), (1, 0x102c, 1));
+        cpu.pc = 0x1000;
+        cpu.set_x(1, 1000);
+        cpu.set_x(9, 0);
+        cpu.set_x(10, 0);
+        let run = cache.execute(&mut cpu, &mut view, 20000).unwrap();
+        assert!(run.exit == Exit::Syscall);
+        assert_eq!(
+            (run.instructions, cpu.x(2), cpu.x(3), cpu.x(9), cpu.x(10)),
+            (10001, 12, 23, 1000, 1000)
+        );
+        assert_eq!(cache.links[scalar.slot], native_edge);
+        let source = cache.handle(cache.cold.index[&(0x1000, 64, mode)]);
+        assert_eq!(
+            cache
+                .node(source)
+                .unwrap()
+                .next
+                .map(|h| cache.node(h).unwrap().key.0),
+            Some(0x1020)
+        );
+        // An evicted target can be reused for unrelated code in the same view.
+        // The remembered handle must not execute that replacement generation.
+        cache.remove(target.slot);
+        cache.cold.victim = target.slot;
+        cpu.pc = 0x1040;
+        assert!(cache.execute(&mut cpu, &mut view, 64).unwrap().exit == Exit::Syscall);
+        assert_eq!(cache.hot.unwrap().slot, target.slot);
+        cpu.pc = 0x1000;
+        cpu.set_x(1, 1);
+        let run = cache.execute(&mut cpu, &mut view, 100).unwrap();
+        assert!(run.exit == Exit::Continue);
+        assert_eq!((run.instructions, cpu.pc), (7, 0x1010));
+        let run = cache.execute(&mut cpu, &mut view, 100).unwrap();
+        assert!(run.exit == Exit::Syscall);
+        assert_eq!((run.instructions, cpu.x(3)), (4, 23));
+    }
+
     #[test]
     fn memory_edges_remain_metadata_only_and_reject_evicted_generations() {
         let mut m = memory(&[0x14000004, 0, 0, 0, 0xf9400020]);

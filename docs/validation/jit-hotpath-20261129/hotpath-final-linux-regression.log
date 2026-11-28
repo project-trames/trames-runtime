@@ -1,0 +1,582 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-jit/7cac8ca8f412a804/out/trames_jit-7cac8ca8f412a804)
+
+running 56 tests
+test memory_ops::codegen_tests::memory_fragments_and_decoded_operands_keep_original_native_code ... ok
+test features::tests::extension_gates_are_cold_and_do_not_gain_emulated_support ... ok
+test features::tests::untranslated_extensions_cannot_escape_host_isa_gates ... ok
+test native::control_category_tests::control_generated_code_receipt ... ok
+test features::tests::lut_requires_both_existing_asimd_and_real_host_lut_without_software_advertisement ... ok
+test features::tests::process_profile_never_advertises_software_only_or_unowned_state ... ok
+test native::exclusive::tests::both_native_fault_fixups_preserve_the_exact_retired_prefix_and_host_frame ... ok
+test native::exclusive::tests::window_allocator_hoists_every_frame_read_outside_the_hardware_monitor ... ok
+test memory_ops::special_memory_tests::llvm_lse128_fixture_keeps_two_independent_inout_registers_and_real_opcodes ... ok
+test native::fallback_audit_tests::complete_remaining_words_are_original_reference_instruction_faults ... ignored, complete remaining 1,191,182,336-word reference audit; run optimized explicitly
+test native::fallback_audit_tests::native_engine_excludes_interpreter_resources_and_errors_retain_original_tokens ... ok
+test native::control_category_tests::every_cmpbr_selector_matches_llvm_admission_and_retains_real_opcode ... ok
+test native::memory_encoding_tests::complete_load_store_words_have_native_or_original_fault_classification ... ignored, complete 1,073,741,824-word audit; run explicitly in release
+test features::tests::limited_ordering_uses_an_explicit_safe_host_gate_and_ls64_owns_no_device_contract ... ok
+test memory_ops::special_memory_tests::independent_ordered_atomic_matrix_compiles_opaque_callbacks_without_data_access ... ok
+test native::memory_encoding_tests::direct_decode_fault_preserves_the_exact_existing_reservation_token ... ok
+test native::memory_encoding_tests::reserved_load_store_corrections_are_sigill_on_actual_hardware ... ignored, complete reserved-word hardware acceptance; run explicitly in release
+test native::mops::protected_tests::failed_checked_publication_restores_the_first_unpublished_instruction_checkpoint ... ok
+test native::mops::protected_tests::protected_four_kib_fragments_keep_exact_bytes_on_four_sixteen_and_sixty_four_kib_guards ... ok
+test native::mops::recovery_tests::recovery_consumes_real_data_abort_address_and_access_without_tls_or_cpu_copies ... ok
+test native::mops::tests::llvm_mops_fixture_and_resume_entries_keep_consecutive_real_stages ... ok
+test native::mops::tests::memory_translation_reads_both_real_architectural_progress_formats ... ok
+test native::mops::tests::native_mops_stage_fragments_preserve_real_register_and_nzcv_progress ... ok
+test native::lut_codegen_tests::lut_hardware_opcodes_keep_fields_without_helpers_and_do_not_grow_native_layouts ... ok
+test native::scalar::tests::cold_scalar_encoding_admission ... ok
+test native::scalar::tests::ignored_high_multiply_fields_never_bind_the_unused_register ... ok
+test native::scalar_codegen_tests::scalar_generated_code_receipt ... ok
+test native::system_encoding_tests::admitted_system_code_keeps_native_words_and_original_layouts ... ok
+test native::scalar::tests::every_untranslated_scalar_selector_is_an_original_reference_instruction_fault ... ok
+test native::control_category_tests::untranslated_owned_control_selectors_are_original_reference_faults ... ok
+test native::tests::direct_entries_preserve_native_callee_registers_on_every_return ... ok
+test native::tests::dynamic_library_working_set_stays_compiled_after_warmup ... ok
+test native::tests::eviction_revokes_native_edges_before_rx_unmap_and_generations_reject_reuse ... ok
+test native::tests::fp_blocks_preserve_aapcs64_callee_vector_registers ... ok
+test native::tests::guarded_entries_reject_changed_epochs_without_retirement_or_host_svc ... ok
+test native::tests::hardware_admission_preserves_scalar_syscall_tail_cells ... ok
+test native::tests::high_cache_slots_preserve_dynamic_links_and_syscall_tails ... ok
+test native::fallback_audit_tests::all_remaining_selectors_are_original_reference_instruction_faults ... ok
+test native::tests::identical_memory_helpers_share_rx_ownership_and_retire_after_last_user ... ok
+test native::tests::memory_edges_remain_metadata_only_and_reject_evicted_generations ... ok
+test native::tests::lse_and_rcpc_lower_to_one_original_hardware_instruction ... ok
+test native::tests::memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block ... ok
+test native::tests::relaxed_counter_reads_do_not_acquire_implicit_instruction_barriers ... ok
+test native::tests::pair_ordered_and_barrier_lowerings_preserve_hardware_opcodes ... ok
+test native::tests::structure_register_groups_reuse_packed_bindings_without_emitted_traffic ... ok
+test native::tests::vector_register_bindings_are_reused_inside_the_compiled_block ... ok
+test native::vector_codegen_tests::vector_generated_code_receipt ... ok
+test native::tests::scheduling_prefixes_keep_exact_retirement_without_polluting_the_working_set ... ok
+test vector_ops::arithmetic_audit::cold_encoding_admission_can_be_audited_without_executing_guest_words ... ok
+test vector_ops::arithmetic_audit::every_frozen_arithmetic_form_requires_all_of_its_cold_host_capabilities ... ok
+test native::memory_encoding_tests::load_store_primary_selectors_have_native_or_original_fault_classification ... ok
+test vector_ops::encoding_tests::entire_fp_simd_selector_space_has_native_or_original_fault_classification ... ok
+test native::tests::cold_code_stream_does_not_evict_a_repeatedly_used_block ... ok
+test native::system_encoding_tests::every_system_word_is_admitted_or_an_original_unchanged_state_instruction_fault ... ok
+test vector_ops::encoding_tests::every_admitted_fp_simd_selector_executes_natively_or_rejects_absent_host_features ... ok
+test native::memory_encoding_tests::every_admitted_load_store_selector_executes_native_fragments_with_exact_state_and_memory_effects has been running for over 60 seconds
+test native::memory_encoding_tests::every_admitted_load_store_selector_executes_native_fragments_with_exact_state_and_memory_effects ... ok
+
+test result: ok. 53 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 108.32s
+
+     Running tests/differential.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-jit/4e6edc5c3b4e5d7a/out/differential-4e6edc5c3b4e5d7a)
+
+running 157 tests
+test adjacent_syscalls_always_return_to_runtime_between_entries ... ok
+test a_running_fp_loop_observes_parallel_code_publication_at_its_block_guard ... ok
+test affine_runs_join_only_adjacent_admitted_pages_and_never_bridge_holes ... ok
+test abstract_memory_category::abstract_cas_publishes_only_successful_transactions_in_the_original_reservation_domain ... ok
+test architectural_counter_category_and_clock_samples_share_the_host_domain ... ok
+test affine_address_reuse_rechecks_changed_bases_indices_sp_and_operand_width ... ok
+test abstract_memory_category::missing_host_extensions_fault_before_abstract_provider_data_callbacks ... ok
+test arithmetic_category::complete_native_arithmetic_forms_have_a_reference_oracle ... ok
+test backing_callbacks_see_host_fp_environment_and_cannot_pollute_guest_status ... ok
+test baseline_precision_conversions_preserve_alternative_half_and_flush_rules ... ok
+test branch_link_fault_accounting_and_page_boundary ... ok
+test cache_maintenance_barrier_and_hint_category_keeps_precise_memory_semantics ... ok
+test cached_native_call_rechecks_current_opt_ins_and_instruction_identity ... ok
+test compatibility_category::compatibility_memory_faults_keep_dirty_prefixes_destinations_writeback_and_partial_bytes ... ok
+test arithmetic_category::arithmetic_dirty_banks_and_status_publish_precisely_before_memory_faults ... ok
+test compatibility_category::compatibility_register_lowering_survives_full_caller_saved_pressure_and_fp_memory_mixing ... ok
+test compatibility_category::masked_pointer_and_zeroing_memory_reuse_native_aliases_after_warmup ... ok
+test compatibility_category::tag_alignment_faults_after_a_reused_unaligned_data_alias_preserve_the_first_store ... ok
+test compatibility_category::compatibility_pointer_arithmetic_covers_sign_boundaries_flags_aliases_and_sp ... ok
+test compatibility_category::zero_tag_permission_checks_do_not_publish_data_writes_but_zeroing_and_stgp_do ... ok
+test compiled_syscalls_publish_arguments_once_and_resume_without_replay ... ok
+test complete_crypto_category_preserves_accumulators_aliases_and_exact_boundaries ... ok
+test complete_move_and_crypto_blocks_preserve_pressure_helpers_and_dynamic_pc ... ok
+test conditional_and_register_branches_preserve_flags_links_and_aliases ... ok
+test conditional_countdown_links_and_retires_exactly_without_fallback ... ok
+test control_category::control_targets_preserve_dirty_prefixes_memory_callbacks_budgets_and_link_aliases ... ok
+test compatibility_category::whole_llvm_compatibility_category_matches_state_memory_and_retirement_in_all_modes ... ok
+test control_category::extension_reached_fault_retires_exact_prefix_without_changing_cpu_banks ... ok
+test control_category::extension_target_fault_and_code_permission_changes_rejoin_original_authority ... ok
+test control_category::native_extension_loops_keep_flags_exact_budgets_and_syscall_resumption ... ok
+test control_category::every_control_encoding_matches_independent_whole_state_or_reached_host_rejection ... ok
+test counter_frequency_tracks_elapsed_time_across_worker_threads ... ok
+test crc_and_flag_extensions_use_native_lowerings_with_exact_nzcv ... ok
+test cross_page_targets_remain_unlinked ... ok
+test dirty_eviction_source_aliases_and_deferred_flags_match_interpreter ... ok
+test exclusive_category::closed_window_misalignment_uses_hardware_recovery_and_original_fault_boundary ... ok
+test exclusive_category::clrex_entire_option_category_clears_existing_monitor_without_interpreter ... ok
+test abstract_memory_category::all_llvm_abstract_ordered_and_atomic_forms_preserve_canonical_callbacks_without_fallback ... ok
+test exclusive_category::entire_exclusive_category_preserves_all_state_bytes_and_slice_budgets ... ok
+test exclusive_category::exclusive_monitor_survives_helpers_and_task_migration_but_rejects_aba ... ok
+test exclusive_category::exclusive_zero_registers_aliases_pressure_and_unmatched_stores_remain_native ... ok
+test exclusive_category::exclusive_faults_have_precise_pc_retirement_and_no_status_writeback ... ok
+test exclusive_category::promoted_serial_pages_and_warm_cache_budget_cuts_reenter_hardware_windows ... ok
+test exclusive_category::revoked_exclusive_aliases_rejoin_checked_faults_with_exact_prefix_and_monitor ... ok
+test exclusive_category::shared_exclusive_retry_loops_preserve_updates_without_a_new_algorithm_lock ... ok
+test exclusive_reservation_survives_native_block_and_slice ... ok
+test execution_boundary_category::a_cooperative_invalidation_exit_preserves_the_original_exclusive_reservation ... ok
+test exclusive_category::independent_llvm_exclusive_encodings_keep_all_register_aliases_native ... ok
+test execution_boundary_category::guest_self_modification_revalidates_memory_helper_exits_in_all_execution_modes ... ok
+test execution_boundary_category::repeated_invalidation_yields_after_two_empty_entries_then_resumes_exactly ... ok
+test execution_boundary_category::repeated_target_invalidation_yields_only_the_committed_prefix_then_resumes ... ok
+test execution_boundary_category::empty_native_entries_preserve_every_architectural_nzcv_combination ... ok
+test execution_boundary_category::stale_linked_scalar_entries_reuse_unchanged_pages_without_interpreter_fetch_or_retirement ... ok
+test execution_boundary_category::retry_after_a_dirty_prefix_preserves_yield_syscall_native_call_and_fault_totals ... ok
+test fp_cached_code_and_status_are_revalidated_after_instruction_replacement ... ok
+test fp_entries_preserve_host_environment_on_yield_syscall_and_guest_fault ... ok
+test fp_neon_hot_loops_keep_exact_budgets_without_per_instruction_entry ... ok
+test fp_vector_blocks_return_cleanly_to_existing_memory_and_system_boundaries ... ok
+test fused_memory_faults_publish_the_exact_dirty_prefix_and_do_not_replay ... ok
+test execution_boundary_category::stale_vector_checked_hardware_and_mixed_entries_retry_all_epoch_channels_without_interpreter ... ok
+test guest_release_acquire_publishes_canonical_data_between_workers ... ok
+test hardware_alias_loans_end_at_permissions_replacement_fork_and_worker_boundaries ... ok
+test hardware_alias_loop_preserves_state_and_canonical_bytes ... ok
+test hardware_alias_readonly_and_sparse_pages_share_the_frozen_memory_model ... ok
+test fused_memory_loops_keep_state_and_retirement_at_every_budget ... ok
+test hardware_faults_rejoin_checked_access_with_exact_cpu_state ... ok
+test host_extensions_are_direct_when_present_and_sigill_when_absent ... ok
+test integer_blocks_preserve_exact_state_and_budgets ... ok
+test invalidation_rechecks_code_permissions_replacements_and_spaces ... ok
+test hardware_alias_scalar_forms_keep_live_bindings_flags_and_writeback ... ok
+test lazy_private_heap_loops_use_hardware_without_checked_memory_bridges ... ok
+test linked_loop_keeps_exact_budgets_and_avoids_native_reentry ... ok
+test lse_and_rcpc_alias_loops_stay_native_at_slice_boundaries ... ok
+test lse_rmw_widths_ordering_and_register_aliases_match_reference ... ok
+test lut_category::all_lut_packed_index_values_and_table_destination_aliases_match_independent_bytes ... ok
+test control_category::original_invalid_control_forms_fault_without_interpreter_or_warm_fetches_and_revalidate_code_changes ... ok
+test lut_category::lut_missing_host_faults_retire_only_dirty_prefix_and_preserve_original_reservations ... ok
+test lut_category::lut_raw_host_capability_is_passed_through_to_native_cpu ... ok
+test lut_category::lut_syscall_resumption_and_guest_authorized_code_changes_keep_original_authority ... ok
+test lane_structures_preserve_untouched_bits_and_replicates_clear_upper_halves ... ok
+test maintenance_only_checks_translation_and_zeroes_one_guest_cache_line ... ok
+test memory_embeddings_without_epoch_capability_never_follow_native_links ... ok
+test memory_encoding_category::decode_fault_keeps_the_original_reservation_for_explicit_cpu_resumption ... ok
+test abstract_memory_category::abstract_ordered_and_atomic_faults_keep_fence_and_publication_order ... ok
+test arithmetic_category::complete_arithmetic_encoding_category_matches_reference_without_fallback ... ok
+test memory_faults_cross_page_and_writeback_are_precise ... ok
+test mixed_vector_loads_do_not_publish_a_new_destination_before_a_guest_fault ... ok
+test mixed_vector_loops_reuse_hardware_addresses_without_interpreter_or_bridge_hits ... ok
+test mixed_vector_memory_evictions_and_helper_reloads_preserve_every_live_bank ... ok
+test mops_category::absent_mops_faults_at_reached_pc_without_interpreter_entry ... ok
+test mops_category::entire_mops_copy_move_set_options_preserve_banks_bytes_and_slice_budgets ... ok
+test mops_category::mops_memory_faults_publish_the_real_stage_dirty_prefix_and_original_error ... ok
+test mops_category::mops_overlap_zero_fill_and_long_cooperative_progress_use_real_stages ... ok
+test mops_category::mops_preserves_independent_top_bytes_and_zero_length_ignores_unmapped_operands ... ok
+test mops_category::mops_writes_share_the_original_reservation_domain_without_clearing_read_only_tokens ... ok
+test mops_category::revoked_private_mops_aliases_rejoin_checked_transport_without_interpreter_entry ... ok
+test lut_category::lut_tables_repack_dirty_banks_and_preserve_callbacks_budgets_and_fault_prefixes ... ok
+test native_cas_and_casp_match_success_failure_pairs_and_alias_pressure ... ok
+test multiple_structures_keep_arrangements_interleaving_wrapped_lists_and_writeback ... ok
+test native_full_store_does_not_read_a_staging_only_backing ... ok
+test native_memory_reserves_scratch_registers_even_when_slots_are_free ... ok
+test native_neon_integer_float_accumulators_and_qc_match_reference ... ok
+test native_fp_special_values_rounding_and_sticky_status_match_reference ... ok
+test native_store_invalidates_exclusives_and_cached_code_in_memory_and_views ... ok
+test native_vectors_evict_dirty_registers_and_preserve_v31_and_dynamic_pc ... ok
+test no_fallback_category::all_native_error_nodes_survive_eviction_and_zero_budget_does_not_decode ... ok
+test no_fallback_category::compile_selected_interpreter_configuration_retains_its_original_execution ... ok
+test no_fallback_category::native_unknown_faults_after_a_page_edge_retire_only_the_reached_prefix ... ok
+test memory_encoding_category::rejected_memory_words_fault_directly_in_cold_and_warm_caches_with_original_page_authority ... ok
+test memory_encoding_category::memory_decode_errors_keep_dirty_registers_callback_progress_and_valid_neighbors_native ... ok
+test one_mib_separated_buffers_keep_hardware_page_loans_warm ... ok
+test ordered_transfers_barriers_and_checked_faults_match_reference ... ok
+test no_fallback_category::remaining_encodings_fault_from_native_cache_without_any_interpreter_entry ... ok
+test native_scalar_fp_arithmetic_flags_conversions_and_aliases_match_reference ... ok
+test pairs_and_ordered_loops_use_hardware_aliases_with_exact_budgets ... ok
+test parallel_code_write_breaks_a_running_native_chain_at_its_epoch_guard ... ok
+test parallel_code_write_interrupts_a_running_fused_memory_loop ... ok
+test pending_native_exit_and_parallel_view_keep_dispatch_boundaries ... ok
+test random_register_category_publishes_architectural_success_flags ... ok
+test no_fallback_category::unowned_faults_keep_dirty_banks_memory_callbacks_and_exact_prefix_retirement ... ok
+test register_cache_uses_one_load_and_writeback_for_a_chain ... ok
+test reserved_structure_encodings_keep_reached_pc_faults ... ok
+test rcpc_loads_signed_unscaled_and_release_stores_match_reference ... ok
+test paired_integer_transfers_match_reference_including_aliases_and_writeback ... ok
+test paired_vector_transfers_keep_one_operand_and_precise_writeback ... ok
+test scalar_alias_pressure_long_products_and_sink_registers_match_reference ... ok
+test scalar_flags_sp_and_bit_operations_are_native_and_match_reference ... ok
+test scalar_memory_address_modes_widths_signs_and_register_aliases_match_reference ... ok
+test scalar_view_borrows_match_reference_and_preserve_fork_cow ... ok
+test separate_native_load_and_store_do_not_make_guest_rmw_atomic ... ok
+test shared_native_ldadd_is_atomic_without_a_new_synchronization_path ... ok
+test scalar_category::original_invalid_scalar_forms_fault_without_interpreter_or_warm_fetches_and_revalidate_code_changes ... ok
+test special_memory_category::host_lse128_forms_preserve_independent_inout_registers_sp_bases_and_atomic_bytes ... ok
+test special_memory_category::unadvertised_lse128_ls64_and_unowned_tag_setting_mops_fault_before_emulation ... ok
+test structure_groups_survive_dirty_repacking_cross_pages_and_precise_faults ... ok
+test structure_neon_loops_reuse_aliases_without_fallback_or_staging ... ok
+test syscall_at_page_end_and_reserved_exception_encodings_keep_precise_faults ... ok
+test syscall_continuations_use_current_arguments_and_revalidate_code_changes ... ok
+test system_encoding_category::all_system_counter_random_operands_preserve_unrelated_banks_or_exact_host_rejection ... ok
+test system_encoding_category::every_system_hint_is_a_state_preserving_native_boundary_in_the_current_profile ... ok
+test arithmetic_category::complete_arithmetic_aliases_survive_low_register_relocation_helpers_and_faults ... ok
+test system_encoding_category::rejected_system_words_retire_dirty_prefixes_and_hints_preserve_original_reservations ... ok
+test system_encoding_category::unrecognized_system_words_fault_without_entering_the_interpreter_and_keep_page_authority ... ok
+test system_register_category_uses_existing_guest_fields_and_preserves_live_banks ... ok
+test table_lookup_category_keeps_all_table_registers_and_aliases_live ... ok
+test trap_and_native_call_category_caches_boundaries_without_interpreter_entry ... ok
+test unavailable_crypto_extensions_fault_before_any_interpreter_implementation ... ok
+test simd_copy_permute_and_immediate_category_matches_reference ... ok
+test vector_encoding_category::corrected_vector_errors_preserve_dirty_fp_gpr_flags_memory_prefix_and_retirement ... ok
+test vector_encoding_category::all_sampled_fp_simd_errors_fault_directly_and_revalidate_without_decoder_entry ... ok
+test warm_memory_blocks_reuse_hardware_page_loans_within_one_cpu_borrow ... ok
+test vector_memory_widths_address_modes_and_register_namespaces_match_reference ... ok
+test whitelist_encoding_corpus_matches_interpreter ... ok
+test system_encoding_category::full_system_profile_preserves_dirty_banks_callbacks_and_precise_budget_boundaries ... ok
+test lut_category::full_lut_encoding_space_runs_real_host_instructions_or_exact_host_rejections has been running for over 60 seconds
+test scalar_category::scalar_aliases_and_dirty_register_pressure_survive_single_step_and_memory_callbacks ... ok
+test scalar_category::every_llvm_scalar_selector_executes_or_rejects_absent_host_features_without_fallback has been running for over 60 seconds
+test scalar_category::every_llvm_scalar_selector_executes_or_rejects_absent_host_features_without_fallback ... ok
+test lut_category::full_lut_encoding_space_runs_real_host_instructions_or_exact_host_rejections ... ok
+
+test result: ok. 157 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 180.36s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-memory/8a52338a6f8dff58/out/trames_memory-8a52338a6f8dff58)
+
+running 297 tests
+test anonymous::native_tests::native_policy_withdrawal_requires_join_and_invalidates_snapshot_admission ... ok
+test anonymous::native_tests::native_range_admission_keeps_strict_quotas_and_existing_pages_authoritative ... ok
+test anonymous::live_tests::live_range_tokens_survive_other_snapshot_refreshes_and_retirement ... ok
+test anonymous::live_tests::live_additions_after_unmapping_a_reservation_reach_refreshed_views ... ok
+test anonymous::live_tests::live_anonymous_additions_reach_running_views_without_rebuilding_old_frames ... ok
+test anonymous::native_tests::native_range_retirement_waits_for_retained_views_and_reuse_is_zero ... ok
+test anonymous::live_tests::live_additions_keep_one_store_across_concurrent_software_atomics ... ok
+test anonymous::tests::remap_keeps_unreached_peer_store_canonical_across_incremental_updates ... ok
+test anonymous::tests::huge_accessible_vmas_keep_sparse_metadata_and_precise_faults ... ok
+test anonymous::tests::sparse_discard_and_retained_views_release_quota_after_handoff ... ok
+test anonymous::tests::retained_sparse_generation_publishes_late_writes_and_deferred_retirement ... ok
+test anonymous::native_tests::cgroup_policy_preserves_populated_native_bytes_and_charges_only_new_pages ... ok
+test anonymous::tests::sparse_fork_with_retained_writer_copies_only_reached_bytes ... ok
+test anonymous::tests::sparse_remap_grows_zeroes_and_preserves_mapping_and_fork_isolation ... ok
+test anonymous::tests::sparse_partial_unmap_releases_only_removed_bytes_and_fork_stays_cow ... ok
+test anonymous::tests::sparse_precharged_zero_fork_cannot_be_modified_by_later_parent_worker ... ok
+test backing::tests::failed_remap_is_atomic_and_success_preserves_bytes_and_zero_grows ... ok
+test anonymous::tests::sparse_views_share_canonical_bytes_across_snapshot_generations ... ok
+test backing::tests::fork_shares_anonymous_bytes_but_not_protections_or_mapping_table ... ok
+test backing::tests::shared_alias_retains_original_offset_bytes_and_mapping_locks ... ok
+test anonymous::native_tests::native_ranges_share_late_bytes_and_never_charge_unreached_addresses ... ok
+test cgroup_memory::cache_tests::an_existing_root_cache_page_is_not_recharged_to_a_migrated_reader ... ok
+test cgroup_memory::cache_tests::failed_private_cow_preserves_the_cache_owner_and_can_retry_after_a_live_limit_change ... ok
+test cgroup_memory::cache_tests::private_first_write_charges_the_actual_writer_in_all_shared_memory_access_paths ... ok
+test anonymous::tests::sparse_shared_views_keep_atomic_updates_and_publish_one_vm_generation ... ok
+test cgroup_memory::cache_tests::a_first_access_private_write_accounts_for_both_cache_and_cow_storage ... ok
+test cgroup_memory::cache_tests::shared_aliases_and_fork_keep_one_first_owner_until_the_original_cache_page_dies ... ok
+test cgroup_memory::cow_tests::an_exclusive_survivor_keeps_its_original_charge_after_migration ... ok
+test cgroup_memory::cow_tests::a_root_owned_fork_page_still_charges_a_new_private_copy_after_migration ... ok
+test cgroup_memory::reclaim::tests::cancelled_and_completed_checkpoint_requests_do_not_resubmit_an_unchanged_mm ... ok
+test cgroup_memory::reclaim::tests::retiring_the_original_mm_finishes_waiters_without_retaining_memory_or_group ... ok
+test cgroup_memory::cow_tests::failed_fork_does_not_revoke_retained_permissions_or_leak_tentative_leases ... ok
+test cgroup_memory::reservation::tests::ancestor_rejection_rolls_back_whole_extent_without_page_descriptors ... ok
+test cgroup_memory::cow_tests::retained_paid_cpu_and_hardware_mappings_reenter_cow_admission ... ok
+test cgroup_memory::cow_tests::fork_shares_physical_ownership_and_only_cow_charges_the_writer ... ok
+test cgroup_memory::reservation::tests::zero_extents_keep_first_owner_and_retire_only_unpinned_slices ... ok
+test cgroup_memory::tests::accepted_work_keeps_its_group_but_reports_pressure_to_original_task ... ok
+test cgroup_memory::tests::active_queries_follow_live_migration_without_changing_frozen_charge_ownership ... ok
+test cgroup_memory::tests::physical_byte_pins_outlive_cache_invalidation_and_aliases_keep_one_owner ... ok
+test cgroup_memory::tests::raising_high_wakes_admission_without_completing_original_writeback ... ok
+test cgroup_memory::tests::root_snapshot_does_not_inherit_the_delivering_workers_group ... ok
+test cgroup_memory::tests::a_failed_hierarchical_charge_rolls_back_and_reports_its_limit ... ok
+test cgroup_memory::writeback::tests::dirty_generations_coalesce_cancel_and_fail_without_faking_released_bytes ... ok
+test cpu_memory::tests::serial_exclusive_zero_load_preserves_demand_zero_accounting_and_cpu_alias ... ok
+test cpu_memory::tests::external_chunks_share_worker_reservations_permissions_and_dirty_publication ... ok
+test cgroup_memory::tests::resident_pages_keep_the_controller_that_accepted_them ... ok
+test fault_accounting::tests::first_write_and_child_cow_count_but_resident_accesses_do_not ... ok
+test cpu_memory::tests::serial_reservations_track_granules_aba_native_writes_and_fork_cow ... ok
+test cpu_memory::tests::trusted_backings_borrow_once_and_unknown_read_callbacks_can_reenter ... ok
+test fork_tests::fork_copies_pages_on_write_and_keeps_protection_independent ... ok
+test fork_tests::instruction_revision_tracks_shared_code_but_not_data_writes ... ok
+test hardware_shared::file::tests::fd_survives_page_capabilities_and_device_alignment_keeps_cpu_granules ... ok
+test hardware_shared::tests::canonical_export_gates_reads_writes_and_releases_region_ownership ... ok
+test fork_tests::shared_vm_updates_mappings_bytes_and_revision_but_fork_is_private ... ok
+test hardware_shared::file::tests::owned_file_alias_retains_original_bytes_across_logical_truncate ... ok
+test hardware_shared::tests::explicit_shared_mapping_keeps_external_aliases_and_opaque_exports_refused ... ok
+test hardware_shared::tests::hardware_publication_benchmark ... ignored, hardware publication timing; run with --release --nocapture
+test anonymous::tests::local_unmap_prunes_only_changed_addresses_in_large_resident_vmas ... ok
+test hardware_shared::tests::entering_hardware_mode_cannot_reuse_a_software_snapshot_token ... ok
+test hardware_shared::tests::hardware_metadata_does_not_require_read_access_or_hide_code_changes ... ok
+test hardware_shared::tests::hardware_write_word_preserves_an_accepted_prefix_when_a_later_member_faults ... ok
+test hardware_shared::tests::hardware_write_words_preserve_provider_publication_and_mapping_lifetime ... ok
+test hardware_shared::tests::ordinary_raw_transfers_never_enter_a_hardware_byte_borrow ... ok
+test hardware_shared::tests::hardware_view_versions_separate_mapping_and_joined_publication ... ok
+test hardware_shared::tests::pinned_bytes_follow_canonical_hardware_storage_and_keep_the_borrow_gate ... ok
+test hardware_shared::tests::private_hardware_ram_is_canonical_without_per_page_fake_dirty_writes ... ok
+test hardware_shared::tests::private_hardware_code_does_not_invent_joined_instruction_changes ... ok
+test hardware_shared::tests::mapping_deltas_are_bounded_and_write_indices_reject_stale_membership ... ok
+test imported::tests::external_publication_invalidates_serial_worker_code_and_exclusive_tokens ... ok
+test imported::tests::hardware_data_publication_uses_one_allocation_epoch_and_preserves_reservations ... ok
+test imported::tests::import_checks_complete_geometry_and_permissions_before_replacing_bytes ... ok
+test imported::tests::imported_bytes_are_canonical_for_cpu_views_fork_and_retained_lifetimes ... ok
+test imported::tests::safe_mapping_clones_share_one_borrow_domain_across_memories ... ok
+test imported::tests::stable_data_domains_skip_byte_version_scans_but_executable_pages_stay_live ... ok
+test layout::tests::cancellation_and_overlapping_writers_keep_original_exclusion_and_wakeups ... ok
+test layout::tests::original_publications_and_retained_generations_delay_only_their_backing ... ok
+test locking::tests::overlapping_locks_keep_cow_data_and_relocated_policy_but_forks_start_unlocked ... ok
+test cgroup_memory::reservation::tests::concurrent_last_slice_drop_and_extent_retirement_refund_once ... ok
+test mmu::cache::tests::common_windows_do_not_conflict_and_collisions_replace_only_their_slot ... ok
+test mm_control::tests::cancelled_controls_do_not_run_and_retired_originals_do_not_mutate_new_images ... ok
+test mmu::fault::esr_tests::optional_esr_metadata_accepts_real_record_order_and_bounds ... ok
+test mmu::host::android_alias_tests::bionic_syscall_alias_shares_bytes_and_keeps_source_after_drop ... ok
+test mmu::host::native_range::tests::canonical_aliases_and_staging_keep_guards_and_reset_physical_ownership ... ok
+test mmu::host::native_range::tests::variable_operands_share_the_original_budget_and_release_on_failure ... ok
+test mmu::host::tests::physical_and_cpu_reservations_are_separate_bounded_and_released ... ok
+test mmu::tests::actual_cpu_alias_obeys_hardware_protections_and_keeps_kernel_bytes_coherent ... ok
+test mmu::tests::cached_cpu_aliases_are_revoked_before_fork_remap_and_page_reuse ... ok
+test mmu::tests::cached_missing_windows_are_invalidated_before_later_mapping_or_fork_write ... ok
+test hardware_shared::tests::readiness_race_never_loses_or_replays_a_wakeup ... ok
+test mmu::tests::fork_remap_discard_and_native_calls_never_leave_stale_hardware_aliases ... ok
+test mmu::tests::forked_untouched_parallel_pages_stay_sparse_when_host_groups_relocate ... ok
+test mmu::tests::hardware_admission_keeps_software_cpu_windows_disabled_across_mapping_writes_and_fork ... ok
+test mmu::tests::host_group_relocation_refreshes_unchanged_parallel_neighbors ... ok
+test mmu::tests::native_cow_promotion_invalidates_cached_neighbor_pages ... ok
+test hardware_shared::tests::retaining_live_hardware_storage_never_borrows_its_bytes ... ok
+test mmu::tests::reclaim_retires_cached_frames_after_the_last_execution_view ... ok
+test mmu::tests::direct_mapped_pages_keep_conflicts_and_retained_worker_snapshots_separate ... ok
+test mmu::tests::reclaim_waits_for_fork_byte_owners_and_not_the_whole_window ... ok
+test mmu::tests::retired_and_empty_cpu_windows_release_va_without_dropping_fork_bytes ... ok
+test mmu::tests::signal_probe_child ... ok
+test mmu::tests::sixteen_kib_host_groups_demote_and_recover_without_permission_leaks ... ok
+test mmu::tests::software_only_host_groups_do_not_rebuild_on_each_store ... ok
+test mmu::tests::software_zero_publication_keeps_coordinator_reads_coherent ... ok
+test mmu::tests::sparse_large_vma_reaches_only_one_host_granule_and_keeps_cpu_aliases ... ok
+test mmu::tests::partial_unmap_reclaims_empty_host_granules_and_reuse_is_zeroed ... ok
+
+running 1 test
+test mmu::tests::unavailable_host_window_stays_on_checked_software_until_a_mapping_boundary ... ok
+test mmu::tests::untouched_worker_pages_release_physical_va_on_fork ... ok
+test mmu::tests::worker_cpu_aliases_native_bytes_and_dirty_publication_share_one_region_protocol ... ok
+test mmu::worker::tests::executor_pools_share_windows_without_reusing_live_slots ... ok
+test mmu::worker::tests::a_reused_worker_slot_zeroes_retired_data ... ok
+test mmu::worker::tests::frozen_views_own_no_unused_ram_and_release_the_last_demoted_window ... ok
+test native_access::tests::backing_aliases_snapshot_source_and_private_pages_detach_on_write ... ok
+test mmu::worker::tests::pruning_and_other_spaces_do_not_wait_for_an_allocating_window ... ok
+test native_access::tests::direct_shared_borrows_preserve_alias_fork_code_and_parallel_visibility ... ok
+test native_access::tests::page_borrows_reuse_owned_bytes_and_preserve_cpu_faults_without_false_cow ... ok
+test native_access::tests::scoped_borrows_reach_real_pages_and_preserve_cow_shared_vm_and_code_tokens ... ok
+test native_code::tests::concurrent_publishers_reserve_distinct_sites ... ok
+test native_code::tests::lookup_survives_collisions_and_retired_holes ... ok
+test native_exclusive::tests::callback_failure_preserves_the_existing_memory_monitor_and_canonical_bytes ... ok
+test native_exclusive::tests::unaligned_transport_preserves_width_and_never_publishes_a_failed_store ... ok
+test ordered::tests::ordered_operands_borrow_aligned_bytes_and_stage_incongruent_providers ... ok
+test ownership_tests::clone_vm_roots_share_structural_changes_after_executor_handoff ... ok
+test mmu::host::tests::sparse_cpu_aliases_do_not_exhaust_a_one_gib_guest_workload ... ok
+test ownership_tests::execution_views_never_inflate_fork_byte_ownership ... ok
+test ownership_tests::complete_forked_address_spaces_move_between_executors ... ok
+test ownership_tests::moved_fork_bytes_keep_physical_slots_alive_after_original_mm_exit ... ok
+test ownership_tests::structural_admission_keeps_actual_root_counts_and_never_locks_view_bytes ... ok
+test page_fault_tests::a_pending_hardware_export_never_allocates_or_imports_a_shadow_page ... ok
+test page_fault_tests::deferred_pages_retry_the_same_resource_through_root_and_retained_worker_views ... ok
+test page_fault_tests::independent_waiters_and_cancellation_cannot_steal_another_actors_notification ... ok
+test page_fault_tests::resource_faults_keep_all_ancestor_notifications_and_a_live_deadline ... ok
+test page_fault_tests::root_and_native_preflight_preserve_precise_pending_addresses_and_terminal_errors ... ok
+test parallel::exclusive::all_snapshot_generations_count_towards_admission_and_clones_start_guarded ... ok
+test parallel::exclusive::fresh_zero_snapshots_are_private_without_publishing_mutable_bytes_to_the_root ... ok
+test parallel::exclusive::lazy_cpu_aliases_coalesce_small_vmas_and_keep_unpaid_zeros_unallocated ... ok
+test parallel::exclusive::lazy_private_admission_preserves_fork_isolation ... ok
+test parallel::exclusive::lazy_private_pages_skip_region_locks_until_a_pin_or_peer_requires_them ... ok
+test parallel::exclusive::native_unwind_ends_private_borrows_and_keeps_dirty_and_monitor_effects ... ok
+test parallel::exclusive::pin_registration_invalidates_cached_private_ownership_without_rebuilding_other_pages ... ok
+test parallel::exclusive::private_cpu_native_and_exclusives_skip_locks_and_publish_on_handoff ... ok
+test parallel::exclusive::raw_bulk_merges_real_mapping_runs_and_preserves_overlapping_moves ... ok
+test parallel::exclusive::retained_readonly_fork_storage_is_not_mistaken_for_unique_bytes ... ok
+test parallel::exclusive::shared_backings_remain_atomic_across_private_vm_epochs ... ok
+test parallel::exclusive::unrelated_deferred_files_do_not_disable_resident_private_cpu_aliases ... ok
+test hardware_shared::tests::large_contiguous_vma_changes_keep_a_compact_hardware_journal ... ok
+test parallel::layout_tests::cold_aliases_forks_and_private_file_views_cannot_publish_during_mutation ... ok
+test parallel::layout_tests::incremental_unmap_and_replacement_update_backing_admission_membership ... ok
+test parallel::layout_tests::layout_waits_for_commit_and_every_retained_view_generation ... ok
+test parallel::layout_tests::writeback_selection_preflights_holes_and_never_materializes_anonymous_or_private_bytes ... ok
+test parallel::layout_tests::writeback_capture_retains_original_shared_backings_across_unmap_and_replacement ... ok
+test parallel::native::tests::a_new_coordinator_registry_rejoins_cached_fork_shared_aliases ... ok
+test parallel::native::tests::backing_alias_moves_snapshot_source_and_pair_reads_lock_once ... ok
+test ownership_tests::fork_byte_owners_detach_and_retire_on_independent_threads ... ok
+test parallel::native::tests::full_page_reservation_epochs_preserve_partial_granules_and_wrap ... ok
+test parallel::native::tests::directional_moves_code_tokens_and_fork_cow_match_owned_memory ... ok
+test parallel::native::tests::disjoint_native_page_guards_overlap_and_opposite_pair_orders_finish ... ok
+test parallel::native::tests::independent_atomic_pairs_share_one_page_without_torn_reads ... ok
+test parallel::observation::tests::descriptor_residency_observation_never_loads_deferred_backing_bytes ... ok
+test parallel::native::tests::native_and_cpu_scalar_reads_share_permissions_tags_and_cross_page_faults ... ok
+test parallel::observation::tests::observations_follow_original_live_additions_and_other_actor_writes ... ok
+test parallel::observation::tests::observations_skip_unreached_anonymous_ranges_and_inaccessible_reservations ... ok
+test parallel::page::tests::ordinary_writes_need_no_exclusive_table_and_late_monitors_observe_aba ... ok
+test parallel::page::tests::disjoint_regions_progress_while_a_peer_borrows_the_same_page ... ok
+test parallel::page::tests::overlapping_masks_publish_bytes_and_unwind_releases_the_guard ... ok
+test parallel::page::tests::readonly_guard_keeps_region_ownership_and_the_compact_layout ... ok
+test parallel::page::tests::software_zero_pages_allocate_only_on_first_write ... ok
+test parallel::page::tests::unpublished_bytes_keep_one_allocation_and_switch_to_guarded_publication ... ok
+test parallel::readonly::admission_rejects_missing_external_or_mismatched_snapshot_views ... ok
+test parallel::readonly::readonly_epochs_keep_shared_backing_and_retained_fork_pages_guarded ... ok
+test parallel::readonly::readonly_native_unwind_and_joined_permission_changes_preserve_monitor_lifetimes ... ok
+test parallel::readonly::concurrent_cpu_native_reads_and_monitors_need_no_region_lock_but_rw_stays_atomic ... ok
+test parallel::registry::tests::racing_candidates_publish_once_without_holding_membership_during_creation ... ok
+test parallel::registry::tests::concurrent_preparations_keep_original_frames_code_epoch_and_cached_snapshot ... ok
+test parallel::page::tests::native_queue_publication_orders_payload_and_acknowledgement ... ok
+test parallel::retirement::fork_with_a_retained_borrow_keeps_late_parent_backing_writes ... ok
+test parallel::retirement::retained_private_parent_and_child_diverge_after_fork ... ok
+test parallel::retirement::retired_publication_keeps_new_dirty_bits_until_the_last_borrow_returns ... ok
+test parallel::sharing::a_private_file_copy_rejoins_shared_storage_after_its_first_cow_write ... ok
+test parallel::sharing::cached_views_after_fork_detach_private_bytes_but_shared_vm_never_does ... ok
+test parallel::sharing::fork_with_a_retained_writer_cannot_mutate_the_child_snapshot ... ok
+test parallel::registry::tests::separate_executors_keep_one_deferred_source_without_paging_in_during_preparation ... ok
+test parallel::sharing::native_and_coordinator_exclusives_share_monitors_and_alias_pair_guards ... ok
+test parallel::sharing::retired_views_keep_reused_slots_with_live_neighbors_and_snapshot_generations ... ok
+test parallel::sharing::futex_keys_match_owner_aliases_and_forks_and_follow_incremental_mapping_changes ... ok
+test parallel::sharing::coordinator_and_four_workers_share_one_allocation_and_atomic_domain ... ok
+test parallel::snapshot::tests::committed_worker_code_writes_refresh_their_frame_metadata ... ok
+test parallel::snapshot::tests::backing_epochs_refresh_only_backed_pages_and_preserve_aliases_and_cow ... ok
+test parallel::snapshot::tests::hardware_chunk_versions_survive_journal_expiry_without_retaining_holes ... ok
+test parallel::snapshot::tests::retained_views_keep_frozen_mappings_when_root_slots_are_reused ... ok
+test parallel::snapshot::tests::shared_anonymous_epochs_keep_stable_frames_for_unrelated_and_data_only_changes ... ok
+test parallel::snapshot::tests::unversioned_provider_storage_replacement_keeps_the_conservative_refresh ... ok
+test parallel::tests::acquire_release_publication_and_page_code_tokens_reach_peers ... ok
+test parallel::tests::cached_hardware_metadata_keeps_live_residency_and_fresh_epoch_permissions ... ok
+test parallel::tests::commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes ... ok
+test parallel::tests::coordinator_aba_and_native_stores_invalidate_a_worker_reservation ... ok
+test parallel::tests::exclusives_detect_aba_but_allow_an_unrelated_granule ... ok
+test parallel::tests::hardware_admission_accepts_canonical_pins_and_retained_unmapped_bytes ... ok
+test parallel::tests::hardware_chunk_cache_does_not_hide_live_additions_or_first_touch_stamps ... ok
+test parallel::tests::hardware_metadata_contention_probe ... ignored, fixed-work metadata contention diagnostic, not a timing gate
+test parallel::tests::immutable_code_ignores_unrelated_live_code_epochs ... ok
+test native_access::tests::direct_moves_match_a_snapshot_for_overlapping_and_unaligned_page_ranges ... ok
+test parallel::tests::refreshing_unreached_deferred_pages_preserves_shared_and_private_sources ... ok
+test parallel::tests::remapping_changes_reservation_identity_and_cross_page_faults_have_no_effect ... ok
+test parallel::tests::retained_views_publish_after_an_unrelated_backing_epoch_refresh ... ok
+test parallel::tests::shared_backing_aliases_are_one_transaction_domain_and_fork_cow_stays_private ... ok
+test parallel::tests::racing_rmw_and_shared_vm_publish_every_increment ... ok
+test pinned::tests::pinned_code_writes_invalidate_tokens_and_ranges_are_bounded ... ok
+test parallel::tests::sparse_publication_survives_frame_reuse_and_repeated_worker_epochs ... ok
+test pinned::tests::pinned_metadata_arrays_cross_page_fragments_without_heap_allocation ... ok
+test pinned::tests::pinned_page_is_not_reused_by_partial_remap_and_views_keep_coherent_bytes ... ok
+test pinned::tests::pins_follow_physical_bytes_across_mremap_and_clone_vm ... ok
+test pinned::tests::pinned_private_pages_survive_fork_unmap_replacement_and_protection ... ok
+test pinned::tests::read_pin_keeps_original_cow_and_arena_bytes_through_fork_unmap_and_reuse ... ok
+test pinned::tests::read_pin_supports_readonly_pages_without_widening_guest_permissions ... ok
+test pressure::tests::a_scan_wakeup_does_not_restart_the_original_admission_deadline ... ok
+test pressure::tests::an_empty_original_mm_scan_does_not_create_a_ready_retry_loop ... ok
+test pressure::tests::hardware_completion_and_cancellation_release_original_stall_leases ... ok
+test pinned::tests::shared_pin_transfers_across_threads_and_keeps_residency_until_last_owner ... ok
+test pressure::tests::host_availability_is_not_a_quota ... ok
+test pressure::tests::idle_scheduling_never_locks_psi_and_first_stall_uses_the_live_cpu_state ... ok
+test pressure::tests::host_monitor_keeps_ordinary_imports_direct_but_still_observes_native_stalls ... ok
+test pressure::tests::native_waits_keep_per_cpu_some_full_time_and_cancel_without_retaining_tasks ... ok
+test pressure::tests::merged_average_intervals_match_per_transition_decay_and_flush_at_observation ... ok
+test pressure::tests::ordinary_host_releases_do_not_wake_psi_but_bounded_quota_release_does ... ok
+test pressure::tests::repeated_readiness_checks_cannot_postpone_the_original_psi_deadline ... ok
+test parallel::snapshot::tests::mapping_churn_updates_only_changed_pages_and_reuses_root_slots ... ok
+test pressure::tests::scheduling_and_ready_checks_never_reenter_scheduler_notification ... ok
+test anonymous::tests::fragmented_vmas_use_direct_retirement_and_incremental_snapshot_updates ... ok
+test pressure::tests::scan_retry_preserves_the_stall_and_cancellation_clears_it_at_the_original_actor ... ok
+test pressure::tests::original_budget_stalls_without_charging_then_resumes_after_real_release ... ok
+test proc_maps::tests::names_cross_protection_boundaries_and_apply_on_both_sides_of_a_hole ... ok
+test proc_maps::tests::virtual_data_and_stack_follow_mapping_changes_without_faulting_pages ... ok
+test proc_maps::tests::names_follow_aliases_remaps_and_fork_without_changing_memory_access ... ok
+test process_release::tests::private_reap_releases_actual_storage_preserves_fork_and_is_idempotent ... ok
+test process_transfer::tests::cancelled_or_retired_requests_cannot_write_into_the_next_image ... ok
+test process_transfer::tests::forced_read_ignores_page_read_protection_and_keeps_exact_partial_results ... ok
+test process_transfer::tests::forced_write_keeps_partial_progress_and_completes_offset_before_waking ... ok
+test process_transfer::tests::ptrace_force_keeps_protection_cow_and_instruction_identity ... ok
+test process_transfer::tests::transfer_checks_current_pages_and_preserves_fork_cow_and_partial_results ... ok
+test pressure::tests::trigger_credentials_windows_rate_limit_and_timed_stalls_follow_original_resources ... ok
+test read_export::tests::invalidation_and_retirement_notify_without_a_service_or_poller ... ok
+test read_export::tests::bounded_live_reads_coalesce_and_only_reactivate_after_real_demand ... ok
+test read_export::tests::mapping_protection_replacement_and_failed_mutations_use_original_virtual_page ... ok
+test read_export::tests::multiple_page_dependencies_publish_one_activation_request ... ok
+test read_export::tests::original_mm_identity_and_pending_read_survive_decoder_wrap_and_waker_rebind ... ok
+test read_export::tests::root_drop_retirement_and_fork_do_not_retain_or_retarget_old_bytes ... ok
+
+running 1 test
+test report::tests::image_ranges_are_shared_metadata_without_guest_byte_authority_or_residency ... ok
+test read_export::tests::private_cow_reader_revalidates_truncate_and_regrowth_without_unmapping ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 296 filtered out; finished in 0.00s
+
+test read_export::tests::private_cow_reader_revalidates_truncate_and_regrowth_without_unmapping ... ok
+test raw::tests::exact_copies_preserve_unaligned_ranges_and_neighbors ... ok
+test report::tests::mapping_report_publication_benchmark ... ignored, layout publication timing; run with --release --nocapture
+test report::tests::jit_writes_and_residency_preserve_published_layout_until_mapping_changes ... ok
+test report::tests::mapping_generation_wrap_keeps_original_observers_and_updates_layout ... ok
+test report::tests::published_layout_retains_compact_value_across_materialization_fork_and_failed_edits ... ok
+test report::tests::proc_chunk_distinguishes_shmem_from_private_cow_on_owner_and_cpu_views ... ok
+test report::tests::rerunning_an_exited_image_does_not_revive_its_original_report ... ok
+test report::tests::remote_metadata_reports_live_residency_without_becoming_a_byte_actor ... ok
+test report::tests::retired_report_is_dead_while_an_accepted_guarded_view_keeps_physical_memory ... ok
+test reservations::tests::large_reservation_commit_split_fork_share_and_failed_commit_are_atomic ... ok
+test residency::overcommit_tests::untouched_accessible_mappings_and_protection_do_not_spend_ram_quota ... ok
+test residency::tests::fork_charges_written_pages_and_zero_cow_is_independent ... ok
+test residency::tests::concurrent_first_stores_share_charges_and_enforce_the_total_before_effects ... ok
+test residency::tests::fork_of_read_only_sparse_zeros_does_not_consume_the_resident_budget ... ok
+test residency::tests::native_worker_and_independent_vm_compete_for_the_same_total ... ok
+test residency::tests::zero_mapping_native_write_discard_remap_and_quota_follow_reached_pages ... ok
+test slots::tests::growth_keeps_existing_slots_in_place_and_pairs_cross_chunks ... ok
+test smaps::tests::shmem_proportional_residency_follows_mapping_lifetimes ... ok
+test smaps::tests::sparse_census_never_populates_or_pins_pages_and_tracks_fork_and_cow ... ok
+test tests::borrowed_c_strings_keep_page_boundaries_tags_and_shared_vm_permissions ... ok
+test tests::c_strings_obey_bounds_and_accept_non_utf8 ... ok
+test residency::tests::fork_quota_race_rolls_back_child_charges_and_preserves_parent_custody ... ok
+test tests::cross_page_write_is_atomic_on_fault ... ok
+test tests::fixed_mapping_failure_preserves_existing_bytes ... ok
+test tests::fixed_operands_match_generic_access_across_pages_and_faults ... ok
+test tests::free_range_search_skips_only_conflicting_pages ... ok
+test tests::mapped_pages_are_zeroed_and_reads_cross_boundaries ... ok
+test tests::optimized_access_preserves_fault_atomicity_and_execute_only_pages ... ok
+test tests::overflow_overlap_and_limit_are_rejected ... ok
+test tests::page_code_tokens_preserve_unrelated_code_and_track_wrap_shared_and_failed_writes ... ok
+test tests::permissions_are_separate_and_protection_is_atomic ... ok
+test tests::unmap_holes_and_remapping_zeroes_old_data ... ok
+test userfault::tests::an_unregistered_or_closed_probe_does_not_lock_ordinary_memory_accesses ... ok
+test userfault::tests::cancellation_last_close_unmap_and_original_mm_retirement_never_leave_a_fault_parked ... ok
+test userfault::tests::eager_copy_follows_migration_while_an_accepted_fault_keeps_its_original_owner ... ok
+test tests::cached_frames_reuse_slots_without_stale_bytes_permissions_or_false_cow ... ok
+test userfault::tests::fork_unregistered_remap_and_discard_keep_linux_missing_boundaries ... ok
+test userfault::tests::unregister_capability_covers_other_contexts_in_the_original_mm ... ok
+test userfault::tests::original_views_copy_dontwake_and_zero_page_share_real_storage ... ok
+test userfault::tests::user_only_rejects_kernel_copies_and_shared_mm_preserves_original_registration ... ok
+test vma_policy::tests::dofork_and_wipe_keep_parent_data_and_wipe_again_in_grandchildren ... ok
+test vma_policy::tests::fork_excludes_resident_anonymous_and_reserved_ranges_before_charging_child ... ok
+test vma_policy::tests::numa_ranges_survive_fork_and_remap_and_exclude_replacement_pages ... ok
+test vma_policy::tests::remap_moves_and_extends_policy_but_replacement_mapping_clears_it ... ok
+test vma_policy::tests::shared_mm_has_one_policy_and_worker_view_defers_mutation_before_effects ... ok
+test reservations::tests::metadata_budget_and_commit_failures_preserve_reservations ... ok
+test parallel::snapshot::tests::hardware_chunk_stamps_cover_interval_overflow_and_stay_absent_in_software_views ... ok
+test report::tests::compact_layout_matches_page_and_reservation_oracle_across_virtual_edits ... ok
+
+running 1 test
+test mmu::tests::signal_probe_child ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 296 filtered out; finished in 0.00s
+
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+test mmu::tests::unrelated_host_faults_preserve_queryable_host_signal_behavior ... ok
+
+test result: ok. 294 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 4.43s
+
+     Running tests/metadata_allocations.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-memory/426d013fb8cf3049/out/metadata_allocations-426d013fb8cf3049)
+
+running 2 tests
+test untouched_gib_mapping_and_worker_snapshots_have_bounded_total_metadata ... ok
+test large_sparse_vm_fork_and_worker_publication_use_small_allocations ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/translation.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-memory/0498be8b83ea89bd/out/translation-0498be8b83ea89bd)
+
+running 4 tests
+test resident_cow_discard_remap_and_frame_growth_revoke_old_translations ... ok
+test tags_empty_entries_address_limit_and_cross_page_faults_preserve_effects ... ok
+test warmed_backing_and_private_copy_still_fault_after_truncation ... ok
+test warming_one_access_does_not_grant_another_and_protect_revokes_permissions ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trames_memory
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Checking trames-jit v1.3.0 (/mnt/trames-output/android-workspace-runtime/crates/trames-jit)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.56s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s

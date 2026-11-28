@@ -1,0 +1,22 @@
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/android-workspace-runtime/crates/trames-jit)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.88s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-jit/7cac8ca8f412a804/out/trames_jit-7cac8ca8f412a804)
+
+running 1 test
+test native::tests::memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block ... FAILED
+
+failures:
+
+---- native::tests::memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block stdout ----
+
+thread 'native::tests::memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block' (462775) panicked at crates/trames-jit/src/native.rs:499:25:
+index out of bounds: the len is 32768 but the index is 32768
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    native::tests::memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p trames-jit --lib`

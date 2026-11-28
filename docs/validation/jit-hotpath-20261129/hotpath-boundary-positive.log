@@ -1,0 +1,17 @@
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/android-workspace-runtime/crates/trames-jit)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.52s
+     Running unittests src/lib.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-jit/7cac8ca8f412a804/out/trames_jit-7cac8ca8f412a804)
+
+running 1 test
+test native::tests::memory_runner_keeps_native_scalar_edges_and_uses_the_actual_returning_block ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.00s
+
+   Compiling trames-jit v1.3.0 (/mnt/trames-output/android-workspace-runtime/crates/trames-jit)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.50s
+     Running tests/differential.rs (/mnt/trames-output/jit-hotpath-linux-target/debug/build/trames-jit/4e6edc5c3b4e5d7a/out/differential-4e6edc5c3b4e5d7a)
+
+running 1 test
+test one_mib_separated_buffers_keep_hardware_page_loans_warm ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 156 filtered out; finished in 0.00s

@@ -516,6 +516,15 @@ enum Binding {
     },
 }
 impl Binding {
+    // A capability query borrows the existing owner. Resolving/retaining an
+    // allocation context is needed for accepted work, not for this boolean.
+    fn active(&self) -> bool {
+        match self {
+            Self::Root => false,
+            Self::Live(target) => target.controlled(),
+            Self::Frozen { group, .. } => group.is_some(),
+        }
+    }
     fn resolve(&self) -> Option<(Arc<CgroupMemoryTarget>, Option<Arc<MemoryCgroup>>)> {
         match self {
             Self::Root => None,
@@ -668,12 +677,7 @@ impl CgroupMemoryTarget {
     /// Short file paths use this before effects so pressure can retain the
     /// original request instead of escaping through an errno-only interface.
     pub fn active() -> bool {
-        SOURCE.with(|s| {
-            s.borrow()
-                .as_ref()
-                .and_then(Binding::resolve)
-                .is_some_and(|(_, group)| group.is_some())
-        })
+        SOURCE.with(|s| s.borrow().as_ref().is_some_and(Binding::active))
     }
     pub(super) fn charge_page() -> Result<Option<Arc<MemoryCgroup>>, MemoryError> {
         Self::charge_bytes(PAGE_SIZE as usize)
@@ -979,6 +983,36 @@ mod cow_tests;
 mod tests {
     use super::*;
     use crate::{Memory, Permissions};
+
+    #[test]
+    fn active_queries_follow_live_migration_without_changing_frozen_charge_ownership() {
+        let target = Arc::new(CgroupMemoryTarget::default());
+        let _live = target.scope();
+        assert!(!CgroupMemoryTarget::active());
+        let root = CgroupMemoryContext::capture();
+        let group = MemoryCgroup::new(None);
+        target.set(Some(group.clone()));
+        assert!(CgroupMemoryTarget::active());
+        let accepted = CgroupMemoryContext::capture();
+        target.set(None);
+        assert!(!CgroupMemoryTarget::active());
+        {
+            let _root = root.enter();
+            assert!(!CgroupMemoryTarget::active());
+            let _page = CgroupPageCharge::new(CgroupMemoryKind::Anonymous).unwrap();
+            assert_eq!(group.current(), 0);
+        }
+        {
+            let _accepted = accepted.enter();
+            assert!(CgroupMemoryTarget::active());
+            let _page = CgroupPageCharge::new(CgroupMemoryKind::Anonymous).unwrap();
+            assert_eq!(group.current(), PAGE_SIZE as usize);
+        }
+        assert!(!CgroupMemoryTarget::active());
+        assert_eq!(group.current(), 0);
+        target.set(Some(group));
+        assert!(CgroupMemoryTarget::active());
+    }
 
     #[test]
     fn raising_high_wakes_admission_without_completing_original_writeback() {

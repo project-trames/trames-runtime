@@ -1,0 +1,48 @@
+{
+  "date": "2026-11-29",
+  "runtime_base": "95851b771c241797f4c4ed591fe342631251a9a0",
+  "runtime_source_sha256": {
+    "crates/trames-jit/src/native.rs": "95be563e8adf2add3e51a75de37dad0c7870a5e28445ea10c179953a539fff6f",
+    "crates/trames-jit/tests/differential.rs": "a590623be63c26f9a56f2a5f1a9765feaaba4a5deecba4a815807879068628b4",
+    "crates/trames-memory/src/cgroup_memory.rs": "8e79b5b91cfcf3a0e039a8ece7efb9651af7d058f7c3a734d9fa29eaa1e022cb",
+    "crates/trames-memory/src/lib.rs": "00fa8b23f5ee5883816507d86c6a70fac7359b2e80f33e617475c8d542006bfc"
+  },
+  "tests": {
+    "linux_jit_unit": {
+      "passed": 53,
+      "ignored": 3
+    },
+    "linux_jit_differential": {
+      "passed": 157
+    },
+    "linux_memory_native": {
+      "passed": 294,
+      "ignored": 3,
+      "integration_passed": 6
+    },
+    "apple_memory_native": {
+      "passed": 290,
+      "ignored": 3,
+      "integration_passed": 6
+    },
+    "apple_memory_default": {
+      "passed": 281,
+      "ignored": 3,
+      "integration_passed": 6
+    },
+    "strict_clippy": [
+      "linux-jit-native",
+      "linux-memory-native",
+      "apple-memory-native"
+    ]
+  },
+  "negative_control": "Native linked partial-budget NO_SLOT return reproduces index 32768 panic without ABI guard; corrected regression passes.",
+  "evidence_sha256": {
+    "hotpath-boundary-negative.log": "48b90edc521e59981e3e835db67905ef75ad854941e0f0fe7a561db2a32175ed",
+    "hotpath-boundary-positive.log": "9d7cc1e175da68e57115e997be858fdf5287d904e5749295e62ee837a53da453",
+    "hotpath-final-apple-clippy.log": "87b3aba4d5de9e8e9f609abb4d0e61f8c90905d1765645a6c31f133662eabdf6",
+    "hotpath-final-linux-regression.log": "0b868fa0904d606ca77c8a457adad71a278ba4435a85ad7adc43e5c50a228a7a",
+    "hotpath-final-memory-apple.log": "5c03e43467e4869d3695269bdd9a1f14b44947c64a005348a6ad9fc83ddd51f0"
+  },
+  "evidence_normalization": "Workspace paths abbreviated; console trailing whitespace and blank EOF lines removed."
+}

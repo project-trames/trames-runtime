@@ -255,7 +255,11 @@ impl Translation {
     }
     #[inline]
     fn slot(base: u64) -> usize {
-        (base / PAGE_SIZE) as usize & (TRANSLATION_SLOTS - 1)
+        // Fold the next VPN bits into the set index: aligned buffers one MiB
+        // apart must not evict each other on every access. Full tags and rights
+        // still decide hits; capacity, storage and invalidation stay unchanged.
+        let mixed = base ^ (base >> TRANSLATION_SLOTS.trailing_zeros());
+        (mixed / PAGE_SIZE) as usize & (TRANSLATION_SLOTS - 1)
     }
     /// # Safety
     /// This entry is from the caller's live TLB, and offset..offset+N is inside
@@ -1775,15 +1779,19 @@ mod tests {
         memory.read(0, &mut bytes).unwrap();
         assert_eq!(&bytes, b"first");
         // A colliding translation and a reused slab index cannot alias an old mapping.
+        assert_eq!(
+            Translation::slot(0),
+            Translation::slot(PAGE_SIZE * (TRANSLATION_SLOTS as u64 + 1))
+        );
         memory
             .map(
-                PAGE_SIZE * TRANSLATION_SLOTS as u64,
+                PAGE_SIZE * (TRANSLATION_SLOTS as u64 + 1),
                 PAGE_SIZE,
                 Permissions::RW,
             )
             .unwrap();
         memory
-            .write(PAGE_SIZE * TRANSLATION_SLOTS as u64, b"other")
+            .write(PAGE_SIZE * (TRANSLATION_SLOTS as u64 + 1), b"other")
             .unwrap();
         memory.read(0, &mut bytes).unwrap();
         assert_eq!(&bytes, b"first");
