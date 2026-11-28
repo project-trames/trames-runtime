@@ -13,10 +13,29 @@ static ZERO: [u8; PAGE] = [0; PAGE];
 
 /// Byte cells are never exposed without a matching, live range guard. The Box
 /// stays at one allocation for the lifetime of every guard and borrowed slice.
+struct ZeroPage {
+    storage: OnceLock<ZeroBytes>,
+    #[cfg(feature = "native-code")]
+    slot: Option<std::sync::Arc<crate::mmu::Slot>>,
+}
+enum ZeroBytes {
+    Heap(Box<[UnsafeCell<u8>; PAGE]>),
+    #[cfg(feature = "native-code")]
+    Mapped(std::sync::Arc<crate::mmu::Slot>),
+}
+impl ZeroBytes {
+    fn pointer(&self) -> *const UnsafeCell<u8> {
+        match self {
+            Self::Heap(bytes) => bytes.as_ptr(),
+            #[cfg(feature = "native-code")]
+            Self::Mapped(slot) => slot.pointer().cast(),
+        }
+    }
+}
 enum Bytes {
     Hardware(std::sync::Arc<dyn crate::HardwareStorage>),
     Heap(Box<[UnsafeCell<u8>; PAGE]>),
-    Zero(OnceLock<Box<[UnsafeCell<u8>; PAGE]>>),
+    Zero(ZeroPage),
     External {
         pointer: usize,
         _owner: std::sync::Arc<dyn Send + Sync>,
@@ -32,11 +51,18 @@ impl Bytes {
     fn write_ptr(&self, unmaterialized: &AtomicBool) -> *mut u8 {
         if let Self::Zero(bytes) = self {
             bytes
+                .storage
                 .get_or_init(|| {
+                    #[cfg(feature = "native-code")]
+                    if let Some(slot) = &bytes.slot {
+                        slot.initialize_zero();
+                        unmaterialized.store(false, Ordering::Relaxed);
+                        return ZeroBytes::Mapped(slot.clone());
+                    }
                     unmaterialized.store(false, Ordering::Relaxed);
-                    Box::new(std::array::from_fn(|_| UnsafeCell::new(0)))
+                    ZeroBytes::Heap(Box::new(std::array::from_fn(|_| UnsafeCell::new(0))))
                 })
-                .as_ptr()
+                .pointer()
                 .cast::<u8>()
                 .cast_mut()
         } else {
@@ -48,8 +74,9 @@ impl Bytes {
             Self::Hardware(storage) => storage.pointer().cast(),
             Self::Heap(bytes) => bytes.as_ptr(),
             Self::Zero(bytes) => bytes
+                .storage
                 .get()
-                .map_or(ZERO.as_ptr().cast(), |bytes| bytes.as_ptr()),
+                .map_or(ZERO.as_ptr().cast(), ZeroBytes::pointer),
             Self::External { pointer, .. } => *pointer as *const UnsafeCell<u8>,
             Self::Mapped { owner, offset, .. } => {
                 owner.kernel.as_ptr().wrapping_add(*offset).cast()
@@ -172,6 +199,15 @@ impl MutablePage {
         };
         storage.page_resident()
     }
+    // Cold classification; actual unlocked access also requires private epoch
+    // admission and proof that no external byte owner retains this page.
+    pub(crate) fn owns_private_storage(&self) -> bool {
+        let _regions = self.lock_regions(u64::MAX);
+        matches!(
+            self.storage(),
+            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }
+        )
+    }
     /// Retain a previously exported owner without touching guest bytes, paging
     /// in a source or revoking hardware access. Cold translation reuse only.
     pub(crate) fn retained_hardware(&self) -> Option<std::sync::Arc<dyn crate::HardwareStorage>> {
@@ -267,7 +303,7 @@ impl MutablePage {
             storage
         } else {
             allocate(
-                if matches!(self.storage(), Bytes::Zero(bytes) if bytes.get().is_none()) {
+                if matches!(self.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_none()) {
                     None
                 } else {
                     Some(guard.read(0, PAGE))
@@ -471,13 +507,17 @@ impl MutablePage {
     }
     /// A shared logical zero page stays unallocated until its first write.
     pub fn zero() -> Self {
-        Self::with_storage(Bytes::Zero(OnceLock::new()))
+        Self::with_storage(Bytes::Zero(ZeroPage {
+            storage: OnceLock::new(),
+            #[cfg(feature = "native-code")]
+            slot: None,
+        }))
     }
     pub fn new(bytes: [u8; PAGE]) -> Self {
         Self::with_storage(Bytes::Heap(Box::new(bytes.map(UnsafeCell::new))))
     }
     fn with_storage(bytes: Bytes) -> Self {
-        let unmaterialized = matches!(&bytes, Bytes::Zero(storage) if storage.get().is_none());
+        let unmaterialized = matches!(&bytes, Bytes::Zero(zero) if zero.storage.get().is_none());
         Self {
             resource: None,
             external_revision: None,
@@ -504,6 +544,16 @@ impl MutablePage {
         })
     }
     pub(super) fn new_zero(slot: Option<std::sync::Arc<crate::mmu::Slot>>) -> Self {
+        #[cfg(feature = "native-code")]
+        {
+            // Reserve geometry without faulting in unpaid zeros. The same
+            // OnceLock as heap zeros initializes it after write admission.
+            Self::with_storage(Bytes::Zero(ZeroPage {
+                storage: OnceLock::new(),
+                slot,
+            }))
+        }
+        #[cfg(not(feature = "native-code"))]
         if let Some(slot) = slot {
             slot.initialize_zero();
             Self::with_storage(Bytes::Mapped {
@@ -518,6 +568,11 @@ impl MutablePage {
     pub(crate) fn physical(&self) -> Option<(&std::sync::Arc<crate::mmu::host::Mapping>, usize)> {
         match self.storage() {
             Bytes::Mapped { owner, offset, .. } => Some((owner, *offset)),
+            #[cfg(feature = "native-code")]
+            Bytes::Zero(zero) => match zero.storage.get()? {
+                ZeroBytes::Mapped(slot) => Some((&slot.owner, slot.offset)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -683,6 +738,14 @@ impl<'a> Guard<'a> {
     fn covers(&self, offset: usize, len: usize) {
         assert_eq!(mask(offset, len) & !self.mask, 0, "unguarded byte range");
     }
+    /// Initialize paid native zero geometry without changing guest bytes. The
+    /// existing OnceLock allows simultaneous immutable readers during setup.
+    #[cfg(feature = "native-code")]
+    pub(crate) fn prepare_native_zero(&self) {
+        if matches!(self.page().storage(), Bytes::Zero(zero) if zero.slot.is_some()) {
+            self.page().storage().write_ptr(&self.page().unmaterialized);
+        }
+    }
     /// Mapping geometry only; no byte reference crosses page allocations.
     /// Private epoch admission keeps all matching pages stable until the
     /// synchronous native call ends. Guarded/shared pages cannot use this API.
@@ -691,6 +754,14 @@ impl<'a> Guard<'a> {
             return None;
         }
         match self.page().storage() {
+            #[cfg(feature = "native-code")]
+            Bytes::Zero(zero) => match zero.storage.get()? {
+                ZeroBytes::Mapped(slot) => {
+                    let (base, len) = slot.owner.native_allocation();
+                    Some((base, len, slot.offset + offset))
+                }
+                _ => None,
+            },
             Bytes::Mapped {
                 owner,
                 offset: page,
@@ -972,13 +1043,13 @@ mod tests {
     fn software_zero_pages_allocate_only_on_first_write() {
         let page = MutablePage::zero();
         page.with_read(0, PAGE, |bytes| assert!(bytes.iter().all(|&b| b == 0)));
-        assert!(matches!(page.storage(), Bytes::Zero(bytes) if bytes.get().is_none()));
+        assert!(matches!(page.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_none()));
         page.with_write(64, 8, |bytes| bytes.fill(42));
         page.with_read(0, PAGE, |bytes| {
             assert_eq!(&bytes[64..72], &[42; 8]);
             assert!(bytes[..64].iter().chain(&bytes[72..]).all(|&b| b == 0));
         });
-        assert!(matches!(page.storage(), Bytes::Zero(bytes) if bytes.get().is_some()));
+        assert!(matches!(page.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_some()));
     }
     #[test]
     fn ordinary_writes_need_no_exclusive_table_and_late_monitors_observe_aba() {

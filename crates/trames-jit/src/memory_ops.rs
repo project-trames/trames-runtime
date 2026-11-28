@@ -68,7 +68,7 @@ pub(super) struct Operation {
     pub(super) atomic: Option<Atomic>,
     pub(super) exclusive: Option<Exclusive>,
     pub(super) opcode: Option<u32>,
-    code: Option<Code>, // PRFM is an architecturally optional hint, no read.
+    code: Option<std::rc::Rc<Code>>, // PRFM is an architecturally optional hint, no read.
 }
 fn signed(value: u64, bits: u32) -> u64 {
     ((value << (64 - bits)) as i64 >> (64 - bits)) as u64
@@ -725,7 +725,7 @@ impl Operation {
             }
             words.push(0xd65f03c0);
             self.code = Some(
-                Code::publish(&words)
+                Code::shared(&words)
                     .map_err(|e| CpuFault::Host(format!("JIT exclusive publication: {e}")))?,
             );
             return Ok(self);
@@ -740,7 +740,7 @@ impl Operation {
                     let mut words = vec![0xd503245f];
                     words.extend((0..self.size / 16).map(|i| 0xa9007c1f | ((i as u32 * 2) << 15)));
                     words.push(0xd65f03c0);
-                    Code::publish(&words)
+                    Code::shared(&words)
                 } else if self.vector {
                     let mut words = vec![0xd503245f];
                     let registers = self.vector_registers();
@@ -764,10 +764,10 @@ impl Operation {
                         }
                     }
                     words.push(0xd65f03c0);
-                    Code::publish(&words)
+                    Code::shared(&words)
                 } else if matches!(self.atomic, Some(Atomic::RmwPair)) {
                     // Two independent in/out registers, not an even CASP pair.
-                    Code::publish(&[
+                    Code::shared(&[
                         0xd503245f,
                         0xa9400c22,
                         word | (3 << 16) | 2,
@@ -797,9 +797,9 @@ impl Operation {
                         words.push(0xaa0303e1);
                     }
                     words.push(0xd65f03c0);
-                    Code::publish(&words)
+                    Code::shared(&words)
                 } else {
-                    Code::publish(&[0xd503245f, word, 0xd65f03c0])
+                    Code::shared(&[0xd503245f, word, 0xd65f03c0])
                 }
             })
             .transpose()
@@ -824,7 +824,7 @@ impl Operation {
         self.pc
     }
     pub fn host_words(&self) -> u64 {
-        self.code.as_ref().map_or(0, Code::word_count)
+        self.code.as_deref().map_or(0, Code::word_count)
     }
     pub(super) fn operand(&self, cpu: &Cpu) -> (u64, Option<u64>) {
         let base = if self.base_register() == 32 {

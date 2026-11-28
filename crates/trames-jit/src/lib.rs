@@ -62,6 +62,10 @@ pub const NATIVE_COMPILED: bool = cfg!(all(
     any(target_os = "linux", target_os = "android")
 ));
 
+/// Worker-private translated block bound. Interpreter-only builds allocate no
+/// executable cache; consumers can use this constant for cold resource tests.
+pub const NATIVE_CACHE_CAPACITY: usize = if NATIVE_COMPILED { 32768 } else { 0 };
+
 #[derive(Clone, Debug, Default)]
 pub struct Cpu {
     inner: trames_interpreter::Cpu,

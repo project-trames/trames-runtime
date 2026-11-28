@@ -28,8 +28,15 @@ impl Store {
         })
     }
     pub fn get(&self, base: u64) -> Arc<Resident> {
+        self.get_with_slot(base, || None)
+    }
+    pub fn get_with_slot(
+        &self,
+        base: u64,
+        slot: impl FnOnce() -> Option<Arc<crate::mmu::Slot>>,
+    ) -> Arc<Resident> {
         if self.native.is_some() {
-            return self.get_native(base);
+            return self.get_native(base, slot);
         }
         self.pages[((base / PAGE_SIZE) & 15) as usize]
             .lock()
@@ -37,14 +44,18 @@ impl Store {
             .entry(base)
             .or_insert_with(|| {
                 Arc::new(Resident {
-                    bytes: Arc::new(SharedPage::from_owned(PageBytes::Zero, None)),
+                    bytes: Arc::new(SharedPage::from_owned(PageBytes::Zero, slot())),
                     charge: Charge::new(&self.account),
                 })
             })
             .clone()
     }
     #[inline(never)]
-    fn get_native(&self, base: u64) -> Arc<Resident> {
+    fn get_native(
+        &self,
+        base: u64,
+        slot: impl FnOnce() -> Option<Arc<crate::mmu::Slot>>,
+    ) -> Arc<Resident> {
         // An existing canonical page already excludes competing range admission.
         // Its retained Arc needs only the page shard, not the range index lock.
         if let Some(resident) = self.lookup(base) {
@@ -71,7 +82,7 @@ impl Store {
                     })
                 } else {
                     Arc::new(Resident {
-                        bytes: Arc::new(SharedPage::from_owned(PageBytes::Zero, None)),
+                        bytes: Arc::new(SharedPage::from_owned(PageBytes::Zero, slot())),
                         charge: Charge::new(&self.account),
                     })
                 }

@@ -97,6 +97,90 @@ impl Pool {
     }
 }
 
+/// Insertion-only CPU aliases for lazily reached 4 KiB anonymous pages. Each
+/// alias is installed before its pointer is published through Frame::lazy_cpu;
+/// live aliases' PTEs are never replaced. Joined checkpoints can retire/recreate
+/// Frames. Larger host granules
+/// retain the original checked path.
+#[cfg(feature = "native-code")]
+pub(crate) struct Lazy {
+    windows: Mutex<BTreeMap<u64, Weak<host::CpuMapping>>>,
+    granule: usize,
+}
+#[cfg(feature = "native-code")]
+impl Default for Lazy {
+    fn default() -> Self {
+        Self {
+            windows: Default::default(),
+            granule: host::page_size().unwrap_or(0),
+        }
+    }
+}
+#[cfg(feature = "native-code")]
+pub(crate) struct LazyPage {
+    owner: Arc<host::CpuMapping>,
+    offset: usize,
+}
+#[cfg(feature = "native-code")]
+impl LazyPage {
+    pub fn address(&self) -> usize {
+        self.owner.cpu.as_ptr().wrapping_add(self.offset) as usize
+    }
+}
+#[cfg(feature = "native-code")]
+impl Lazy {
+    pub fn available(&self) -> bool {
+        self.granule == P
+    }
+    pub fn prune(&self) {
+        self.windows
+            .lock()
+            .retain(|_, owner| owner.strong_count() != 0);
+    }
+    // The caller has proved private owned storage. Frame::lazy_cpu serializes
+    // installation once per Frame; the window lock only serializes cold alias
+    // insertion. A joined replacement has no borrower of the retired page.
+    pub fn page(
+        &self,
+        address: u64,
+        bytes: &crate::SharedPage,
+        permissions: Permissions,
+    ) -> Option<LazyPage> {
+        if !self.available() || permissions.execute || !permissions.read {
+            return None;
+        }
+        let (physical, at) = bytes.physical()?;
+        let base = address & !(WINDOW as u64 - 1);
+        let offset = (address - base) as usize;
+        let mut windows = self.windows.lock();
+        let owner = if let Some(owner) = windows.get(&base).and_then(Weak::upgrade) {
+            owner
+        } else {
+            let owner = Arc::new(host::CpuMapping::new()?);
+            windows.insert(base, Arc::downgrade(&owner));
+            owner
+        };
+        if !owner.alias(offset, physical, at, P)
+            || !owner.protect(
+                offset,
+                P,
+                libc::PROT_READ
+                    | if permissions.write {
+                        libc::PROT_WRITE
+                    } else {
+                        0
+                    },
+            )
+        {
+            return None;
+        }
+        Some(LazyPage {
+            owner: owner.clone(),
+            offset,
+        })
+    }
+}
+
 /// Only mapping/checkpoint code mutates this object. A View retains its whole
 /// Snapshot, so published windows are immutable until every worker is joined.
 pub(crate) struct Frozen {

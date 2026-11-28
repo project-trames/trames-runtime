@@ -1,0 +1,65 @@
+{
+  "baseline_runtime": "805a1761ddfc2cff63cf73a9216c872e06d223a4",
+  "baseline_android": "10df278fc193515c7da4c1f00bb1a30b1d51c5c9",
+  "command_scope": "Existing Alpine only. No new environment or emulator.",
+  "results": {
+    "memory_native_apple": {
+      "passed": 289,
+      "ignored": 3
+    },
+    "memory_native_arm64_linux": {
+      "passed": 293,
+      "ignored": 3
+    },
+    "memory_interpreter_apple": {
+      "passed": 280,
+      "ignored": 3
+    },
+    "resolver_apple": {
+      "passed": 2
+    },
+    "resolver_arm64_linux": {
+      "passed": 2
+    },
+    "strict_clippy": [
+      "memory native Apple",
+      "Android core selected JIT graph Apple",
+      "memory native ARM64 Linux",
+      "JIT native ARM64 Linux",
+      "Android core JIT ARM64 Linux"
+    ],
+    "feature_isolation": "default interpreter excludes JIT and native fixups; explicit JIT selects native-code",
+    "third_party": "139 Rust packages; 117 original notice texts; pinned terminal hashes unchanged",
+    "upstream_autocrlf": "69 files byte-identical after core.autocrlf=true forced checkout; allocator generation passed",
+    "jit_native_arm64_linux": {
+      "unit_passed": 52,
+      "unit_ignored": 3,
+      "integration_passed": 156,
+      "failed": 0
+    },
+    "jit_native_strict_clippy": "passed"
+  },
+  "commands": [
+    "cargo test --locked -p trames-memory --features native-code",
+    "cargo test --locked -p trames-memory",
+    "cargo test --locked -p trames-jit --features native-aarch64 --lib --test differential",
+    "cargo clippy --locked -p trames-memory --features native-code --all-targets -- -D warnings",
+    "cargo clippy --locked -p trames-jit --features native-aarch64 --all-targets -- -D warnings",
+    "cargo test --locked -p trames-android-core --features jit resolver",
+    "cargo clippy --locked -p trames-android-core --features jit --all-targets -- -D warnings"
+  ],
+  "limits": [
+    "Apple native-code memory is a 16 KiB host build/test, not Android 16 KiB acceptance.",
+    "Three long ignored JIT audits are not rerun; prior unchanged instruction audit results are reused.",
+    "Performance observations are one physical phone and network, not KVM parity."
+  ],
+  "evidence_sha256": {
+    "jit-native-linux.log": "9506c6f87df3741253e10c06d52a5a9c3ba7b64ee6c8cecffa5ce2c74496018e",
+    "memory-apple-clippy.log": "bb3ef4b31fa3c7dd75a3aa7e2e58b74345b48280b4e62c657a4e9ff69bf8d7fa",
+    "memory-apple.log": "cd648634d9f1df4881edeb2d45a9e914180fcac9b3e94883842ea7937c204398",
+    "memory-interpreter.log": "c715c7dec00571033a967a1b1eb07605d958417c49fbb6def6dc88518668d86e",
+    "memory-linux.log": "24988fa4947b5bf97f24dc477ae0825cced596fea14a7e5ae3b9248b189f81ab",
+    "source-files.json": "5efa69b6b1f352856f0739a7c214412021174bbb1b1409598dee291004098264",
+    "upstream-crlf.log": "06dc8bf2443eb7a60694ecbd3787d2040de6c6f782a26d04a02a191bc34f70a6"
+  }
+}

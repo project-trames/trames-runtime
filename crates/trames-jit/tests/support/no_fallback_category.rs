@@ -209,8 +209,10 @@ fn all_native_error_nodes_survive_eviction_and_zero_budget_does_not_decode() {
     if !NATIVE_COMPILED {
         return;
     }
-    let mut m = memory(&[]);
-    install(&mut m, &[0u32; 130]);
+    let blocks = trames_jit::NATIVE_CACHE_CAPACITY + 2;
+    let length = (blocks * 4).div_ceil(PAGE_SIZE as usize) as u64 * PAGE_SIZE;
+    let mut m = Memory::default();
+    m.map(0x1000, length, Permissions::RX).unwrap();
     let state = initial();
     let mut c = Cpu::new(0, 0);
     c.restore_architectural_state(&state);
@@ -221,7 +223,7 @@ fn all_native_error_nodes_survive_eviction_and_zero_budget_does_not_decode() {
     ));
     assert_eq!(e.compilation_stats().blocks, 0);
     assert_eq!(c.architectural_state(), state);
-    for i in 0..130 {
+    for i in 0..blocks as u64 {
         c.set_pc(0x1000 + i * 4);
         assert!(matches!(
             c.run_slice(&mut e, &mut m, 1),

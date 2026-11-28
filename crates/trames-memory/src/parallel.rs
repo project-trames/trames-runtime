@@ -299,8 +299,23 @@ pub(super) struct Frame {
     dynamic_code: bool,
     // Bit 0: unique private storage. Bit 1: also immutable for this snapshot.
     private_access: u8,
+    #[cfg(feature = "native-code")]
+    lazy_cpu: std::sync::OnceLock<Option<mmu::LazyPage>>,
 }
 impl Frame {
+    fn lazy_cpu_address(&self) -> usize {
+        #[cfg(feature = "native-code")]
+        {
+            self.lazy_cpu
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(0, mmu::LazyPage::address)
+        }
+        #[cfg(not(feature = "native-code"))]
+        {
+            0
+        }
+    }
     fn refresh_content_metadata(&self, page: &Page) {
         self.proc_anonymous
             .store(page.proc_anonymous(), Ordering::Relaxed);
@@ -583,6 +598,8 @@ fn prepare_frame(
         .then(|| page.backing.as_ref()?.object.hardware_write_epoch())
         .flatten();
     Some(Frame {
+        #[cfg(feature = "native-code")]
+        lazy_cpu: std::sync::OnceLock::new(),
         base,
         root_frame,
         backed: page
@@ -921,7 +938,7 @@ impl View {
                     pointer | crate::anonymous::TOKEN,
                     frame.permissions,
                     false,
-                    0,
+                    frame.lazy_cpu_address(),
                 );
                 if frame.charge.write_ready() {
                     entry.tag |= Translation::RESIDENT;
@@ -1272,7 +1289,11 @@ impl CpuMemory for View {
     fn cpu_native_available(&self) -> bool {
         self.private_mode != PrivateMode::Guarded
             && !self.hardware_mode
-            && !self.async_faults_possible()
+            // Async file mappings elsewhere do not affect an exported resident
+            // private page. cpu_native_page rejects backed/unpaid/error frames;
+            // their misses still use the original checked Pending path.
+            && !self.snapshot.account.pressure_possible()
+            && !crate::CgroupMemoryTarget::active()
             && !self.userfaults_active()
     }
     #[cfg(feature = "native-code")]
@@ -1289,14 +1310,31 @@ impl CpuMemory for View {
             .operand_translation(base, if write { Access::Write } else { Access::Read })
             .ok()?;
         let frame = self.snapshot.frame_token(entry.frame);
-        if entry.cpu == 0
-            || frame.permissions.execute
+        if frame.permissions.execute
             || self.snapshot.backed_pages.contains(&base)
             || frame.error.is_some()
             || !frame.charge.write_ready()
             || (frame.bytes.constant.is_none()
                 && self.private_mode as u8 & frame.private_access == 0)
         {
+            return None;
+        }
+        let cpu = if entry.cpu != 0 {
+            entry.cpu
+        } else if frame.root_frame == usize::MAX {
+            {
+                let guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                guard.prepare_native_zero();
+            }
+            frame
+                .lazy_cpu
+                .get_or_init(|| self.snapshot.anonymous.cpu_page(frame))
+                .as_ref()
+                .map_or(0, mmu::LazyPage::address)
+        } else {
+            0
+        };
+        if cpu == 0 {
             return None;
         }
         let writable =
@@ -1311,8 +1349,8 @@ impl CpuMemory for View {
         }
         Some(crate::NativePage {
             base,
-            read: if frame.permissions.read { entry.cpu } else { 0 },
-            write: if writable { entry.cpu } else { 0 },
+            read: if frame.permissions.read { cpu } else { 0 },
+            write: if writable { cpu } else { 0 },
         })
     }
     #[cfg(feature = "native-code")]
@@ -1937,8 +1975,12 @@ impl Memory {
                 }
             }
         }
-        let anonymous =
-            anonymous::Anonymous::freeze(self, registry.code_epoch.clone(), registry.hardware);
+        let anonymous = anonymous::Anonymous::freeze(
+            self,
+            registry.code_epoch.clone(),
+            registry.hardware,
+            &registry.mmu,
+        );
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
             account: self.account.clone(),

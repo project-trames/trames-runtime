@@ -391,3 +391,205 @@ fn fresh_zero_snapshots_are_private_without_publishing_mutable_bytes_to_the_root
     assert_eq!(parent.read_array::<8>(0x40000).unwrap(), [0; 8]);
     assert_eq!(child.read_array::<8>(0x40000).unwrap(), [0x5a; 8]);
 }
+
+#[test]
+fn lazy_private_pages_skip_region_locks_until_a_pin_or_peer_requires_them() {
+    let mut memory = Memory::default();
+    memory.map_anonymous_live(0x40000, 2 * PAGE_SIZE).unwrap();
+    let mut registry = Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    admit(&mut view);
+    view.write_array(0x40000, 123u64.to_le_bytes()).unwrap();
+    let frame = view.frame(0x40000, Access::Write).unwrap();
+    let before = frame.bytes.mutable().unwrap().acquisitions();
+    assert!(view.frame_guard(frame, 0, 8).is_exclusive());
+    assert_eq!(view.read_array::<8>(0x40000).unwrap(), 123u64.to_le_bytes());
+    view.write_array(0x40000, 456u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        view.frame(0x40000, Access::Read)
+            .unwrap()
+            .bytes
+            .mutable()
+            .unwrap()
+            .acquisitions(),
+        before
+    );
+    drop(view);
+    memory.commit_parallel().unwrap();
+    let pin = memory.pin_rw(0x40000, 8).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    admit(&mut view);
+    let frame = view.frame(0x40000, Access::Read).unwrap();
+    assert!(!view.frame_guard(frame, 0, 8).is_exclusive());
+    pin.write(0, &789u64.to_le_bytes()).unwrap();
+    assert_eq!(view.read_array::<8>(0x40000).unwrap(), 789u64.to_le_bytes());
+    drop(view);
+    drop(pin);
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    let mut b = a.clone();
+    // SAFETY: these are all actors, and the coordinator stays quiescent.
+    assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+    let frame = a.frame(0x41000, Access::Write).unwrap();
+    assert!(!a.frame_guard(frame, 0, 8).is_exclusive());
+}
+
+#[test]
+fn lazy_private_admission_preserves_fork_isolation() {
+    let mut parent = Memory::default();
+    parent.map_anonymous_live(0x40000, 2 * PAGE_SIZE).unwrap();
+    let mut registry = Registry::default();
+    let mut view = parent.parallel_view(&mut registry).unwrap();
+    admit(&mut view);
+    view.write_array(0x40000, [7; 8]).unwrap();
+    drop(view);
+    parent.commit_parallel().unwrap();
+    let mut child = parent.clone();
+    for (index, memory) in [&mut parent, &mut child].into_iter().enumerate() {
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        admit(&mut view);
+        assert_eq!(view.read_array::<8>(0x40000).unwrap(), [7; 8]);
+        view.write_array(0x41000, [index as u8 + 1; 8]).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+    }
+    assert_eq!(parent.read_array::<8>(0x41000).unwrap(), [1; 8]);
+    assert_eq!(child.read_array::<8>(0x41000).unwrap(), [2; 8]);
+    child.write_array(0x40000, [9; 8]).unwrap();
+    assert_eq!(parent.read_array::<8>(0x40000).unwrap(), [7; 8]);
+}
+
+#[cfg(feature = "native-code")]
+#[test]
+fn unrelated_deferred_files_do_not_disable_resident_private_cpu_aliases() {
+    struct Source {
+        page: Arc<SharedPage>,
+        loads: AtomicU64,
+        wait: Arc<crate::PageWait>,
+    }
+    impl PageSource for Source {
+        fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
+            self.loads.fetch_add(1, Ordering::Relaxed);
+            if !self.wait.ready() {
+                return Err(self.wait.fault(0x80000));
+            }
+            Ok(self.page.clone())
+        }
+    }
+    struct Backing(Arc<Source>);
+    impl PageBacking for Backing {
+        fn parallel_key(&self) -> Option<(u64, u64)> {
+            Some((self.0.page.identity, 0))
+        }
+        fn page_source(&self) -> Option<Arc<dyn PageSource>> {
+            Some(self.0.clone())
+        }
+        fn check(&self, _: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn read(&self, _: usize, _: &mut [u8]) -> Result<(), MemoryError> {
+            panic!("source owns reads")
+        }
+        fn write(&self, _: usize, _: &[u8]) -> Result<(), MemoryError> {
+            Err(MemoryError::BackingIo(95))
+        }
+        fn sync(&self) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn version(&self) -> u64 {
+            0
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+        fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+            Err(MemoryError::InvalidRange)
+        }
+    }
+    let source = Arc::new(Source {
+        page: Arc::new(SharedPage::new([42; PAGE_SIZE as usize])),
+        loads: AtomicU64::new(0),
+        wait: Arc::new(crate::PageWait::default()),
+    });
+    let mut memory = Memory::default();
+    let span = crate::host_mapping_granule().max(PAGE_SIZE as usize);
+    memory.map(0x40000, span as u64, Permissions::RW).unwrap();
+    memory
+        .fill_with(0x40000, span, |bytes| bytes.fill(7))
+        .unwrap();
+    memory
+        .map_backed(
+            0x80000,
+            vec![Arc::new(Backing(source.clone()))],
+            true,
+            Permissions::R,
+            false,
+        )
+        .unwrap();
+    let mut registry = Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    admit(&mut view);
+    assert!(view.snapshot.async_sources);
+    assert!(view.cpu_native_available());
+    // SAFETY: only inspect the current loan's protected addresses. No raw byte
+    // reference or native instruction survives another CpuMemory call.
+    let private = unsafe { view.cpu_native_page(0x40000, true) }.unwrap();
+    assert_ne!(private.read, 0);
+    assert_ne!(private.write, 0);
+    assert!(unsafe { view.cpu_native_page(0x80000, false) }.is_none());
+    assert_eq!(source.loads.load(Ordering::Relaxed), 0);
+    let Err(MemoryError::Pending(fault)) = view.read_array::<8>(0x80000) else {
+        panic!("original page wait must survive native admission");
+    };
+    assert_eq!(fault.address, 0x80000);
+    assert!(Arc::ptr_eq(&fault.wait, &source.wait));
+    source.wait.finish();
+    assert_eq!(view.read_array::<8>(0x80000).unwrap(), [42; 8]);
+    assert_eq!(source.loads.load(Ordering::Relaxed), 2);
+    assert!(unsafe { view.cpu_native_page(0x80000, false) }.is_none());
+}
+
+#[cfg(feature = "native-code")]
+#[test]
+fn lazy_cpu_aliases_coalesce_small_vmas_and_keep_unpaid_zeros_unallocated() {
+    let mut memory = Memory::new(16 * PAGE_SIZE as usize);
+    for index in 0..17 {
+        memory
+            .map_anonymous_live(0x40000 + index * PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+    }
+    let mut registry = Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    admit(&mut view);
+    let mut addresses = Vec::new();
+    for index in 0..16 {
+        let base = 0x40000 + index * PAGE_SIZE;
+        view.write_array(base, (index + 1).to_le_bytes()).unwrap();
+        if crate::host_mapping_granule() == PAGE_SIZE as usize {
+            // SAFETY: private paid page, native store within this export loan.
+            let page = unsafe { view.cpu_native_page(base, true) }.unwrap();
+            unsafe {
+                (page.write as *mut u64).write(100 + index);
+            }
+            addresses.push(page.write);
+            assert_eq!(
+                view.read_array::<8>(base).unwrap(),
+                (100 + index).to_le_bytes()
+            );
+        }
+    }
+    assert!(addresses
+        .windows(2)
+        .all(|pair| pair[1] - pair[0] == PAGE_SIZE as usize));
+    let unpaid = 0x50000;
+    assert_eq!(view.write_array(unpaid, [1; 8]), Err(MemoryError::Limit));
+    assert_eq!(view.read_array::<8>(unpaid).unwrap(), [0; 8]);
+    assert!(view
+        .frame(unpaid, Access::Read)
+        .unwrap()
+        .bytes
+        .mutable()
+        .unwrap()
+        .physical()
+        .is_none());
+    assert!(unsafe { view.cpu_native_page(unpaid, false) }.is_none());
+}

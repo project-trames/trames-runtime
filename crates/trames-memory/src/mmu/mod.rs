@@ -18,6 +18,8 @@ use std::{
     sync::Arc,
 };
 pub(crate) use worker::{Frozen, Pool, Slot};
+#[cfg(feature = "native-code")]
+pub(crate) use worker::{Lazy, LazyPage};
 #[cfg(test)]
 mod tests;
 

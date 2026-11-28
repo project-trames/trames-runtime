@@ -1,0 +1,17 @@
+{
+  ".gitattributes": "872df1d5a4aaa854415d27623ee47e8c0376b198fc8608b55eb4059106cb0e08",
+  "crates/trames-jit/src/lib.rs": "4aa05f81f2baab7df5ba0c614005b5f59215476bbd1c8baa394cbffd0c614e08",
+  "crates/trames-jit/src/memory_ops.rs": "5d25ccfc5b93c0a04c67fcddef308c80cb5d72f2e645ffa5a3b6634b932e4d10",
+  "crates/trames-jit/src/native.rs": "51eefad78cd8dfeee34f843dc6ccefe796c3b81445d45b5a472d74567e7c6f36",
+  "crates/trames-jit/tests/differential.rs": "2cb1b28584ebaf3e69a401890159de79b03066ac96c62f6efe80d25e7173cc5f",
+  "crates/trames-jit/tests/support/no_fallback_category.rs": "479bb654b5614144f3539db57c87418551ba08a981cbf940b2b21d3f7ac74ec8",
+  "crates/trames-memory/src/anonymous.rs": "a553704fde29a74a965607af2a3e73d15c5a9a4fc6ba4fa5bba3dfd5bd7216ac",
+  "crates/trames-memory/src/mmu/host.rs": "84f45bc61b14b142d2a178c83a2b7d3317dadbacc6df2a8eaeea138caa72ef0f",
+  "crates/trames-memory/src/mmu/mod.rs": "558b5e374e237a4064729a59f1fc2342b8604e260221bcbbc1abb24e633cf10f",
+  "crates/trames-memory/src/mmu/worker.rs": "eed882747c33683faa50b1ee8f8d97ed2c19e1db596140809ced17f78fab4afd",
+  "crates/trames-memory/src/native_code.rs": "018b6235f75ca392425c4be6d0d0670da647360d59d43c7fce4689a99f3dadf5",
+  "crates/trames-memory/src/parallel.rs": "204a99336400c8209ab7ad172bb1e9aced1e1cd734e16ad0eea883dc901f6499",
+  "crates/trames-memory/src/parallel/anonymous.rs": "73664061119e91de43c9ef817aa84a1f618055ba03c8af77798883b0af4cc7c4",
+  "crates/trames-memory/src/parallel/exclusive.rs": "269fd2a6423e207347f4639265222641e07b65a06de1d19948d2e9f2781062c6",
+  "crates/trames-memory/src/parallel/page.rs": "94237e1227782ff91bdf332d37eeb61c16847cdd46f3c8a00690b07b16fab37f"
+}

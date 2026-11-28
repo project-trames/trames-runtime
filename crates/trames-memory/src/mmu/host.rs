@@ -64,7 +64,8 @@ pub(super) struct CpuMapping {
     registration: usize,
     _reservation: Reservation,
 }
-// SAFETY: frozen views outlive workers and are edited only after join.
+// SAFETY: frozen views outlive workers. Existing pages are edited after join;
+// Lazy installs a disjoint host granule before publishing its alias pointer.
 unsafe impl Send for CpuMapping {}
 unsafe impl Sync for CpuMapping {}
 

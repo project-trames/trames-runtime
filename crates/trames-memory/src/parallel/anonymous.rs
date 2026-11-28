@@ -20,6 +20,12 @@ pub(crate) struct Anonymous {
     pub(super) native_allowed: bool,
     chunks: Mutex<BTreeMap<u64, u64>>,
     executable_ranges: usize,
+    #[cfg(feature = "native-code")]
+    mmu: mmu::Pool,
+    #[cfg(feature = "native-code")]
+    space: u64,
+    #[cfg(feature = "native-code")]
+    cpu: mmu::Lazy,
 }
 /// Insert-only range publication. Heap Range/Frame addresses stay owned
 /// until every Snapshot using this generation retires. There is no removal,
@@ -58,6 +64,14 @@ impl Additions {
     }
 }
 impl Anonymous {
+    #[cfg(feature = "native-code")]
+    pub(super) fn cpu_page(&self, frame: &Frame) -> Option<mmu::LazyPage> {
+        if self.hardware {
+            return None;
+        }
+        self.cpu
+            .page(frame.base, frame.bytes.mutable()?, frame.permissions)
+    }
     pub(super) fn mapped_at_or_after(&self, address: u64) -> bool {
         self.ranges
             .last_key_value()
@@ -89,7 +103,12 @@ impl Anonymous {
                 .unwrap_or_else(|| Arc::new(std::array::from_fn(|_| Mutex::new(BTreeMap::new())))),
         }
     }
-    pub(super) fn freeze(memory: &Memory, epoch: Arc<AtomicU64>, hardware: bool) -> Self {
+    pub(super) fn freeze(
+        memory: &Memory,
+        epoch: Arc<AtomicU64>,
+        hardware: bool,
+        _mmu: &mmu::Pool,
+    ) -> Self {
         let ranges: BTreeMap<_, _> = memory
             .anonymous
             .ranges
@@ -98,6 +117,12 @@ impl Anonymous {
             .collect();
         let executable_ranges = ranges.values().filter(|r| r.permissions.execute).count();
         Self {
+            #[cfg(feature = "native-code")]
+            mmu: _mmu.clone(),
+            #[cfg(feature = "native-code")]
+            space: memory.identity,
+            #[cfg(feature = "native-code")]
+            cpu: mmu::Lazy::default(),
             live: memory.anonymous.live.clone(),
             ranges,
             executable_ranges,
@@ -125,6 +150,8 @@ impl Anonymous {
         changes: &[std::ops::Range<u64>],
     ) {
         self.prune_against(current, changes);
+        #[cfg(feature = "native-code")]
+        self.cpu.prune();
         self.live = current.live.clone();
         let mut windows: Vec<std::ops::Range<u64>> = Vec::new();
         for change in changes {
@@ -368,13 +395,28 @@ impl Anonymous {
                     .entry(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)
                     .or_insert_with(new_backing_identity);
             }
+            #[cfg(feature = "native-code")]
+            let resident = r.store.get_with_slot(base, || {
+                (!self.hardware && self.cpu.available() && !r.permissions.execute)
+                    .then(|| self.mmu.slot(self.space, base))
+                    .flatten()
+            });
+            #[cfg(not(feature = "native-code"))]
             let resident = r.store.get(base);
+            // This store is private to the VM: fork adopts reached pages and
+            // gives unreached child ranges a new store. Existing coordinator
+            // wrappers/pins retain another Arc and stay guarded. Registering a
+            // later pin materializes this address into the root frame table.
+            let private =
+                Arc::strong_count(&resident.bytes) == 1 && resident.bytes.owns_private_storage();
             let storage = resident.bytes.clone();
             let bytes = Arc::new(ConcurrentPage::shared(storage, self.code_epoch.clone()));
             bytes
                 .executable
                 .store(r.permissions.execute, Ordering::Relaxed);
             Arc::new(Frame {
+                #[cfg(feature = "native-code")]
+                lazy_cpu: std::sync::OnceLock::new(),
                 write_error: None,
                 base,
                 root_frame: usize::MAX,
@@ -396,7 +438,16 @@ impl Anonymous {
                 hardware_write_epoch: None,
                 backed: false,
                 dynamic_code: r.permissions.execute && r.permissions.write,
-                private_access: 0,
+                private_access: if private {
+                    PrivateMode::Exclusive as u8
+                        | if !r.permissions.write {
+                            PrivateMode::ReadOnly as u8
+                        } else {
+                            0
+                        }
+                } else {
+                    0
+                },
             })
         });
         let pointer = Arc::as_ptr(frame);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Worker-private RX blocks and stable RW links. No guest code is patched.
 use crate::{CompilationStats, LinkStats};
-use std::{collections::BTreeMap, marker::PhantomData, rc::Rc, sync::atomic::Ordering};
+use std::{cell::Cell, collections::BTreeMap, marker::PhantomData, rc::Rc, sync::atomic::Ordering};
 use trames_engine::CpuFault;
 use trames_interpreter::Cpu;
 #[path = "compatibility.rs"]
@@ -26,7 +26,15 @@ mod mops;
 type Identity = (u64, u64, u64);
 type Key = (u64, u64, u8);
 const BLOCK_LIMIT: u64 = 64;
-const CACHE_LIMIT: usize = 128;
+// A dynamically linked libc/TLS/package-manager working set exceeds 128
+// blocks. Keep RX storage bounded while retaining that ordinary hot code.
+const CACHE_LIMIT: usize = crate::NATIVE_CACHE_CAPACITY;
+// Cold ADD/LDR link encoding supports every cache slot.
+const _: () = assert!((CACHE_LIMIT - 1) * 8 / 4096 < 1 << 12);
+// Exact-budget prefixes are transient scheduling fragments, not another
+// executable working set. One reserved slot keeps them out of ordinary eviction.
+const PREFIX_SLOT: usize = CACHE_LIMIT - 1;
+const _: () = assert!(PREFIX_SLOT > 0);
 const NO_SLOT: u64 = CACHE_LIMIT as u64;
 const CHAIN_ENTRY: usize = 16;
 // Hardware-only entry preserves x19..x23 and initializes affine operands before
@@ -426,7 +434,8 @@ struct Cold {
 }
 pub(super) struct Cache {
     cold: Box<Cold>,
-    nodes: Box<[Option<Node>; CACHE_LIMIT]>,
+    nodes: Box<[Option<Box<Node>>; CACHE_LIMIT]>,
+    referenced: Box<[Cell<bool>; CACHE_LIMIT]>,
     // Addresses never move; only this worker writes cells, between native calls.
     links: Box<[usize; CACHE_LIMIT]>,
     tails: Box<[usize; CACHE_LIMIT]>,
@@ -440,10 +449,23 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             cold: Box::default(),
-            nodes: Box::new(std::array::from_fn(|_| None)),
-            links: Box::new([0; CACHE_LIMIT]),
-            tails: Box::new([0; CACHE_LIMIT]),
-            link_pcs: Box::new([0; CACHE_LIMIT]),
+            // SAFETY: Option<Box<Node>> has the guaranteed null-pointer niche;
+            // zero initializes every slot to None. Nodes are allocated only on
+            // compilation, so an idle worker does not touch the full bound.
+            nodes: unsafe { Box::new_zeroed().assume_init() },
+            referenced: Box::new(std::array::from_fn(|_| Cell::new(false))),
+            links: vec![0; CACHE_LIMIT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("fixed cache length")),
+            tails: vec![0; CACHE_LIMIT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("fixed cache length")),
+            link_pcs: vec![0; CACHE_LIMIT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("fixed cache length")),
             active: None,
             hot: None,
             last: None,
@@ -463,7 +485,7 @@ impl Cache {
     }
     fn node(&self, handle: Handle) -> Option<&Node> {
         self.nodes[handle.slot]
-            .as_ref()
+            .as_deref()
             .filter(|node| node.generation == handle.generation)
     }
     fn handle(&self, slot: usize) -> Handle {
@@ -486,7 +508,13 @@ impl Cache {
     fn remove(&mut self, slot: usize) {
         if let Some(node) = self.nodes[slot].take() {
             self.cold.index.remove(&node.key);
-            if let Some(block) = &node.block {
+            if let Some(block) = node
+                .block
+                .as_ref()
+                .filter(|block| !block.has_memory && slot != PREFIX_SLOT)
+            {
+                // Helper-bearing blocks have metadata-only edges: connect()
+                // never publishes a native incoming link to these entries.
                 let entry = block.entry();
                 let scalar = block.scalar_entry();
                 for link in self.tails.iter_mut() {
@@ -504,6 +532,7 @@ impl Cache {
             }
             self.links[slot] = 0;
             self.tails[slot] = 0;
+            self.referenced[slot].set(false);
             // node.next handles carry generations, so stale continuations cannot
             // resurrect an evicted slot even if mmap reuses the same host VA.
             drop(node);
@@ -554,12 +583,14 @@ impl Cache {
         if let Some(slot) = slot {
             let node = self.nodes[slot].as_ref().expect("indexed code slot");
             if node.checked == checked {
+                self.referenced[slot].set(true);
                 return Ok(self.handle(slot));
             }
             let page = memory
                 .instruction_page_identity(pc)
                 .map_err(|error| CpuFault::Memory { pc, error })?;
             if node.page == page {
+                self.referenced[slot].set(true);
                 self.nodes[slot].as_mut().unwrap().checked = checked;
                 return Ok(self.handle(slot));
             }
@@ -568,15 +599,19 @@ impl Cache {
         let page = memory
             .instruction_page_identity(pc)
             .map_err(|error| CpuFault::Memory { pc, error })?;
+        let prefix =
+            mode & 8 != 0 && limit < BLOCK_LIMIT.min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4);
         let slot = slot.unwrap_or_else(|| {
-            self.nodes
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
-                    let slot = self.cold.victim;
-                    self.cold.victim = (self.cold.victim + 1) % CACHE_LIMIT;
-                    slot
-                })
+            if prefix {
+                return PREFIX_SLOT;
+            }
+            loop {
+                let slot = self.cold.victim;
+                self.cold.victim = (slot + 1) % PREFIX_SLOT;
+                if self.nodes[slot].is_none() || !self.referenced[slot].replace(false) {
+                    break slot;
+                }
+            }
         });
         self.remove(slot);
         let (block, memory_op) = if let Some(plan) = mops::Plan::compile(memory, pc, limit)? {
@@ -619,7 +654,7 @@ impl Cache {
             .serial
             .checked_add(1)
             .expect("worker code generation exhausted");
-        self.nodes[slot] = Some(Node {
+        self.nodes[slot] = Some(Box::new(Node {
             key,
             checked,
             page,
@@ -627,7 +662,7 @@ impl Cache {
             block,
             memory: memory_op,
             next: None,
-        });
+        }));
         self.cold.index.insert(key, slot);
         Ok(self.handle(slot))
     }
@@ -709,6 +744,7 @@ impl Cache {
                     })
                     && node.checked == memory.instruction_identity()
                 {
+                    self.referenced[handle.slot].set(true);
                     let block = node.block.as_ref().unwrap();
                     unsafe {
                         block
@@ -819,6 +855,7 @@ impl Cache {
             .filter(|n| n.checked == memory.instruction_identity())
             .and_then(|n| n.memory.as_deref().and_then(MemoryOps::single))
         {
+            self.referenced[self.hot.unwrap().slot].set(true);
             let direct = op.execute(cpu, memory)?;
             self.cold.memory.instructions += 1;
             self.cold.memory.staged += u64::from(!direct);
@@ -888,6 +925,7 @@ impl Cache {
                 })
             });
         let handle = if let Some(target) = resume {
+            self.referenced[target.slot].set(true);
             if source
                 .and_then(|h| self.node(h))
                 .and_then(|n| n.block.as_ref())
@@ -908,6 +946,7 @@ impl Cache {
                     && node.instructions() <= budget
             })
         }) {
+            self.referenced[hot.slot].set(true);
             hot
         } else {
             self.lookup(memory, pc, limit, mode, checked)?
@@ -1205,24 +1244,87 @@ impl Cache {
         handle: Handle,
         pointer: *mut MemoryFrame<M>,
     ) -> Result<Executed, CpuFault> {
-        let block_length = self
-            .node(handle)
-            .unwrap()
-            .block
-            .as_ref()
-            .unwrap()
-            .instructions;
-        // The mixed pointer derives from the whole allocation, before any
-        // prefix reference. Its tail remains reachable by the typed FP helper.
-        unsafe {
-            self.node(handle)
-                .unwrap()
-                .block
-                .as_ref()
-                .unwrap()
-                .code
-                .call_memory_block((*pointer).registers, pointer)
-        };
+        // Keep admitted page loans inside this one Memory/CPU borrow while
+        // entering already compiled compatible blocks. No pointer survives the
+        // runner, a syscall, an exclusive window, or a checked identity change.
+        let mut current = handle;
+        let initial = self.node(handle).unwrap().block.as_ref().unwrap();
+        let vector = initial.has_vector;
+        let hardware = initial.has_hardware;
+        let mut entries = 0;
+        let mut memory_entries = 0;
+        let mut memory_blocks = 0;
+        let mut fault_blocks;
+        loop {
+            let block = self.node(current).unwrap().block.as_ref().unwrap();
+            let length = block.instructions;
+            let has_memory = block.has_memory;
+            let before_remaining = unsafe { (*pointer).frame.remaining };
+            let before_blocks = unsafe { (*pointer).frame.blocks };
+            // The mixed pointer derives from the whole allocation, before any
+            // prefix reference. Its tail stays reachable by the typed FP helper.
+            unsafe { block.code.call_memory_block((*pointer).registers, pointer) };
+            entries += 1;
+            memory_entries += u64::from(has_memory);
+            let fused = unsafe { &mut *pointer };
+            // Each AAPCS64 entry starts its local block count at zero.
+            let completed = fused.frame.blocks;
+            memory_blocks += if has_memory { completed } else { 0 };
+            fused.frame.blocks += before_blocks;
+            let consumed = before_remaining - fused.frame.remaining;
+            fault_blocks = fused.frame.blocks + u64::from(consumed > completed * length);
+            if fused.fault.is_some()
+                || fused.frame.syscall != 0
+                || completed == 0
+                || fused.frame.remaining == 0
+                || !fused.stable
+            {
+                break;
+            }
+            // Metadata-only observations preserve cpu_native_page loans. Misses
+            // and prefix compilation return to the ordinary dispatch boundary.
+            let memory = unsafe { &*fused.memory };
+            if memory.instruction_identity() != fused.checked {
+                break;
+            }
+            let pc = fused.frame.pc;
+            let key = (
+                pc,
+                BLOCK_LIMIT.min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4),
+                self.node(current).unwrap().key.2,
+            );
+            let Some(next) = self.cold.index.get(&key).copied() else {
+                break;
+            };
+            let node = self.nodes[next].as_ref().unwrap();
+            let Some(target) = node.block.as_ref().filter(|target| {
+                node.checked == fused.checked
+                    && target.instructions <= fused.frame.remaining
+                    && if target.has_memory {
+                        target.has_vector == vector
+                            && target.has_hardware == hardware
+                            && (!vector || node.memory.is_some())
+                    } else {
+                        // Scalar entries share the same register/frame ABI.
+                        // Vector frames repurpose link_pcs for vector storage.
+                        !vector && !target.has_vector
+                    }
+            }) else {
+                break;
+            };
+            if target.has_memory
+                && (target.read_only_memory != fused.read_only
+                    || target.memory_width != fused.width)
+            {
+                // Page entries retain separate read/write rights. The affine
+                // union additionally depends on this block's direction/width.
+                fused.direct = DirectRegion::EMPTY;
+                fused.read_only = target.read_only_memory;
+                fused.width = target.memory_width;
+            }
+            self.referenced[next].set(true);
+            current = self.handle(next);
+        }
         let fused = unsafe { &mut *pointer };
         // Reborrow the CPU only after native return. Passing a fresh &mut Cpu
         // into this runner would invalidate the previously derived bank loans.
@@ -1231,10 +1333,10 @@ impl Cache {
         self.cold.memory.hardware += fused.hits + fused.direct_hits;
         self.cold.memory.direct += fused.direct_hits;
         self.cold.memory.staged += fused.stats.staged;
-        self.cold.memory.fused_entries += 1;
-        self.cold.memory.fused_blocks += fused.frame.blocks;
-        self.links_stats.entries += 1;
-        self.links_stats.linked_blocks += fused.frame.blocks.saturating_sub(1);
+        self.cold.memory.fused_entries += memory_entries;
+        self.cold.memory.fused_blocks += memory_blocks;
+        self.links_stats.entries += entries;
+        self.links_stats.linked_blocks += fused.frame.blocks.saturating_sub(entries);
         cpu.pc = fused.frame.pc;
         cpu.sp = fused.frame.sp;
         cpu.set_nzcv((fused.frame.nzcv >> 28) as u32);
@@ -1242,9 +1344,7 @@ impl Cache {
             // Consumed only on the wrapper's fault path. The established scalar
             // return ABI and hot counters acquire no memory-specific result tag.
             let instructions = budget - fused.frame.remaining;
-            let blocks =
-                fused.frame.blocks + u64::from(instructions > fused.frame.blocks * block_length);
-            self.cold.fault_progress = (instructions, blocks);
+            self.cold.fault_progress = (instructions, fault_blocks);
             return Err(error);
         }
         if fused.frame.last_slot < NO_SLOT {
@@ -2470,6 +2570,18 @@ impl Assembler {
 fn load(words: &mut Vec<u32>, rt: u32, rn: u32, offset: u32) {
     words.push(0xf9400000 | ((offset / 8) << 10) | (rn << 5) | rt);
 }
+// Slot selection happens during compilation. High cells need one address ADD,
+// not a runtime bounds/feature branch, and small-slot code stays unchanged.
+fn link_load(words: &mut Vec<u32>, rt: u32, rn: u32, slot: usize) {
+    let offset = slot as u32 * 8;
+    if offset < 32768 {
+        load(words, rt, rn, offset);
+    } else {
+        let high = (offset & !32767) >> 12;
+        words.push(0x91400000 | (high << 10) | (rn << 5) | rt);
+        load(words, rt, rt, offset & 32767);
+    }
+}
 fn store(words: &mut Vec<u32>, rt: u32, offset: u32) {
     words.push(0xf9000000 | ((offset / 8) << 10) | (16 << 5) | rt);
 }
@@ -2588,14 +2700,14 @@ fn render(
         }
         if dynamic && !vector_context {
             load(&mut words, 11, 16, 96);
-            load(&mut words, 11, 11, slot as u32 * 8);
+            link_load(&mut words, 11, 11, slot);
             words.push(0xeb0b023f); // cmp selected guest PC (x17), cached edge PC (x11)
             done.push(words.len());
             words.push(0x54000001); // b.ne actual-PC exit
         }
         if !vector_context {
             load(&mut words, 17, 16, 40);
-            load(&mut words, 17, 17, slot as u32 * 8);
+            link_load(&mut words, 17, 17, slot);
             done.push(words.len());
             words.push(0xb4000011);
             words.push(0xd61f0220);
@@ -3005,7 +3117,7 @@ fn compile_body(
         tail_offset = words.len() * 4;
         words.extend_from_slice(&[0xd503245f, 0xaa0103f0]);
         words.extend_from_slice(&body);
-        load(&mut words, 17, 16, slot as u32 * 8);
+        link_load(&mut words, 17, 16, slot);
         words.push(0xd61f0220);
     } else {
         tail_offset = 0;
@@ -3052,7 +3164,27 @@ pub(super) struct PairValues {
     pub first: u64,
     pub second: u64,
 }
+thread_local! {
+    static MEMORY_CODE: std::cell::RefCell<std::collections::HashMap<Box<[u32]>, std::rc::Weak<Code>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
 impl Code {
+    pub(super) fn shared(words: &[u32]) -> std::io::Result<Rc<Self>> {
+        MEMORY_CODE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(code) = cache.get(words).and_then(std::rc::Weak::upgrade) {
+                return Ok(code);
+            }
+            if cache.len() >= 1024 {
+                cache.retain(|_, code| code.strong_count() != 0);
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+            }
+            let code = Rc::new(Self::publish(words)?);
+            cache.insert(words.into(), Rc::downgrade(&code));
+            Ok(code)
+        })
+    }
     pub(super) fn publish(words: &[u32]) -> std::io::Result<Self> {
         Self::publish_fixups(words, &[])
     }
@@ -3246,6 +3378,157 @@ unsafe fn flush(start: usize, length: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_library_working_set_stays_compiled_after_warmup() {
+        const BLOCKS: usize = 512;
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(0x1000, (BLOCKS * 8) as u64, trames_memory::Permissions::RW)
+            .unwrap();
+        for index in 0..BLOCKS {
+            memory
+                .write_array(0x1000 + index as u64 * 8, 0x91000400u32.to_le_bytes())
+                .unwrap();
+            memory
+                .write_array(0x1004 + index as u64 * 8, 0xd4000001u32.to_le_bytes())
+                .unwrap();
+        }
+        memory
+            .protect(0x1000, (BLOCKS * 8) as u64, trames_memory::Permissions::RX)
+            .unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        let mut cache = Cache::default();
+        for _ in 0..3 {
+            for index in 0..BLOCKS {
+                cpu.pc = 0x1000 + index as u64 * 8;
+                let run = cache.execute(&mut cpu, &mut memory, 64).unwrap();
+                assert_eq!(run.instructions, 2);
+                assert!(run.exit == Exit::Syscall);
+            }
+            assert_eq!(cache.compilation_stats().blocks, BLOCKS as u64);
+        }
+        assert_eq!(cpu.x(0), (3 * BLOCKS) as u64);
+    }
+
+    #[test]
+    fn cold_code_stream_does_not_evict_a_repeatedly_used_block() {
+        let blocks = CACHE_LIMIT + 32;
+        let length = ((blocks + 1) * 8).div_ceil(PAGE_SIZE as usize) as u64 * PAGE_SIZE;
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(0x1000, length, trames_memory::Permissions::RW)
+            .unwrap();
+        for index in 0..=blocks {
+            memory
+                .write_array(0x1000 + index as u64 * 8, 0x91000400u32.to_le_bytes())
+                .unwrap();
+            memory
+                .write_array(0x1004 + index as u64 * 8, 0xd4000001u32.to_le_bytes())
+                .unwrap();
+        }
+        memory
+            .protect(0x1000, length, trames_memory::Permissions::RX)
+            .unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        let mut cache = Cache::default();
+        cache.execute(&mut cpu, &mut memory, 64).unwrap();
+        for index in 1..=blocks {
+            cpu.pc = 0x1000 + index as u64 * 8;
+            cache.execute(&mut cpu, &mut memory, 64).unwrap();
+            if index % 16 == 0 {
+                let before = cache.compilation_stats().blocks;
+                cpu.pc = 0x1000;
+                cache.execute(&mut cpu, &mut memory, 64).unwrap();
+                assert_eq!(
+                    cache.compilation_stats().blocks,
+                    before,
+                    "hot block at cold entry {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scheduling_prefixes_keep_exact_retirement_without_polluting_the_working_set() {
+        const BLOCKS: usize = 80;
+        let length = (BLOCKS * 256) as u64;
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(0x1000, length, trames_memory::Permissions::RW)
+            .unwrap();
+        for index in 0..BLOCKS * 64 {
+            memory
+                .write_array(0x1000 + index as u64 * 4, 0x91000400u32.to_le_bytes())
+                .unwrap();
+        }
+        memory
+            .protect(0x1000, length, trames_memory::Permissions::RX)
+            .unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        let mut cache = Cache::default();
+        let mut retired = 0;
+        for index in 0..BLOCKS {
+            let base = 0x1000 + index as u64 * 256;
+            cpu.pc = base;
+            assert_eq!(
+                cache
+                    .execute(&mut cpu, &mut memory, 64)
+                    .unwrap()
+                    .instructions,
+                64
+            );
+            retired += 64;
+            for budget in [1, 2, 7, 31, 63] {
+                cpu.pc = base;
+                assert_eq!(
+                    cache
+                        .execute(&mut cpu, &mut memory, budget)
+                        .unwrap()
+                        .instructions,
+                    budget
+                );
+                assert_eq!(cpu.pc, base + budget * 4);
+                retired += budget;
+            }
+        }
+        assert_eq!(cpu.x(0), retired);
+        assert!(cache.cold.index.len() <= BLOCKS + 1);
+    }
+
+    #[test]
+    fn high_cache_slots_preserve_dynamic_links_and_syscall_tails() {
+        for first in [0x14000004, 0xd61f0000] {
+            let mut memory = memory(&[first, 0, 0, 0, 0xd4000001]);
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(0, 0x1010);
+            let mut cache = Cache::default();
+            cache.cold.victim = PREFIX_SLOT - 2;
+            cache.execute(&mut cpu, &mut memory, 64).unwrap();
+            let source = cache.hot.unwrap();
+            assert!(source.slot > 4095);
+            assert!(cache.execute(&mut cpu, &mut memory, 64).unwrap().exit == Exit::Syscall);
+            cpu.pc = 0x1000;
+            let run = cache.execute(&mut cpu, &mut memory, 64).unwrap();
+            assert_eq!(run.instructions, 2);
+            assert!(run.exit == Exit::Syscall);
+            assert_eq!(cpu.pc, 0x1014);
+        }
+    }
+
+    #[test]
+    fn identical_memory_helpers_share_rx_ownership_and_retire_after_last_user() {
+        let words = [0xd503245f, 0xf9400000, 0xd65f03c0];
+        let first = Code::shared(&words).unwrap();
+        let pointer = first.pointer;
+        let retained = Rc::downgrade(&first);
+        let second = Code::shared(&words).unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        drop(first);
+        assert_eq!(second.pointer, pointer);
+        drop(second);
+        assert!(retained.upgrade().is_none());
+    }
 
     #[test]
     fn structure_register_groups_reuse_packed_bindings_without_emitted_traffic() {
@@ -3590,6 +3873,7 @@ mod tests {
         );
         assert_ne!(cache.links[source.slot], 0);
         cache.remove(target.slot);
+        cache.cold.victim = target.slot; // exercise reuse independently of replacement policy
         assert_eq!(cache.links[source.slot], 0);
         assert!(cache.node(target).is_none());
         cpu.pc = 0x1000;
@@ -3630,6 +3914,7 @@ mod tests {
         assert_eq!(cache.node(source).unwrap().next, Some(target));
         assert_eq!(cache.links[source.slot], 0); // The fragment uses a different ABI.
         cache.remove(target.slot);
+        cache.cold.victim = target.slot;
         assert!(cache.node(target).is_none());
         cpu.pc = 0x1000;
         let branch = cache.execute(&mut cpu, &mut m, 64).unwrap();

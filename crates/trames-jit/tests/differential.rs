@@ -4285,3 +4285,175 @@ mod memory_encoding_category;
 
 #[path = "support/no_fallback_category.rs"]
 mod no_fallback_category;
+
+#[test]
+fn lazy_private_heap_loops_use_hardware_without_checked_memory_bridges() {
+    if !NATIVE_COMPILED {
+        return;
+    }
+    let mut memory = memory(&[
+        0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+    ]);
+    memory.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    // SAFETY: this is the only execution actor and its source stays quiescent.
+    assert!(unsafe { view.try_exclusive_private() });
+    // Read-first calloc/malloc metadata keeps a deferred physical slot so its
+    // later first write can use the same hardware path without allocating RAM
+    // for the earlier logical-zero read.
+    assert_eq!(view.read_array::<8>(0x40000).unwrap(), [0; 8]);
+    view.write_array(0x40000, 0u64.to_le_bytes()).unwrap();
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(1, 0x40000);
+    cpu.set_x(2, 1024);
+    let mut engine = Engine::default();
+    assert!(matches!(
+        cpu.run_slice(&mut engine, &mut view, 10000),
+        SliceOutcome::Syscall { instructions: 5121 }
+    ));
+    assert_eq!(
+        view.read_array::<8>(0x40000).unwrap(),
+        1024u64.to_le_bytes()
+    );
+    assert_eq!(engine.stats.fallback_instructions, 0);
+    assert!(
+        engine.memory_stats().hardware >= 2046,
+        "{:?}",
+        engine.memory_stats()
+    );
+    drop(view);
+    memory.commit_parallel().unwrap();
+    memory.protect(0x40000, PAGE_SIZE, Permissions::R).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    // SAFETY: the previous loan/actor ended before changing permissions.
+    assert!(unsafe { view.try_exclusive_private() });
+    assert!(unsafe { view.cpu_native_page(0x40000, true) }.is_none());
+    assert!(matches!(
+        view.write_array(0x40000, [0; 8]),
+        Err(trames_memory::MemoryError::Permission { .. })
+    ));
+    drop(view);
+    memory.commit_parallel().unwrap();
+    memory.unmap(0x40000, PAGE_SIZE).unwrap();
+    memory.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    // SAFETY: source/mapping edits ended; this is again the only actor.
+    assert!(unsafe { view.try_exclusive_private() });
+    view.write_array(0x40000, 42u64.to_le_bytes()).unwrap();
+    cpu.set_pc(0x1000);
+    cpu.set_x(2, 1);
+    assert!(matches!(
+        cpu.run_slice(&mut engine, &mut view, 10000),
+        SliceOutcome::Syscall { instructions: 6 }
+    ));
+    assert_eq!(view.read_array::<8>(0x40000).unwrap(), 43u64.to_le_bytes());
+}
+
+#[test]
+fn warm_memory_blocks_reuse_hardware_page_loans_within_one_cpu_borrow() {
+    if !NATIVE_COMPILED {
+        return;
+    }
+    for scalar_bridge in [false, true] {
+        let mut memory = memory(&[
+            0xf9400002, // ldr x2, [x0]
+            0x91000442, // add x2, x2, #1
+            if scalar_bridge {
+                0x14000006
+            } else {
+                0x14000002
+            }, // b scalar/second
+            0xd503201f,
+            if scalar_bridge {
+                0xf9000402
+            } else {
+                0xf9400403
+            }, // str x2 / ldr x3
+            0xf1000421, // subs x1, x1, #1
+            0x54ffff41, // b.ne first
+            0xd4000001,
+            0x91000529, // scalar: add x9, x9, #1
+            0x17fffffb, // b second
+        ]);
+        memory.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        // SAFETY: one CPU owns the frozen source and all its private bytes.
+        assert!(unsafe { view.try_exclusive_private() });
+        view.write_array(0x40000, 11u64.to_le_bytes()).unwrap();
+        view.write_array(0x40008, 23u64.to_le_bytes()).unwrap();
+        let mut cpu = Cpu::new(0x1000, 0x2ff0);
+        cpu.set_x(0, 0x40000);
+        cpu.set_x(1, 1000);
+        let mut engine = Engine::default();
+        assert!(matches!(
+            cpu.run_slice(&mut engine, &mut view, 10000),
+            SliceOutcome::Syscall { instructions } if instructions == if scalar_bridge { 8001 } else { 6001 }
+        ));
+        assert_eq!(cpu.x(2), 12);
+        if scalar_bridge {
+            assert_eq!(cpu.x(9), 1000);
+            assert_eq!(view.read_array::<8>(0x40008).unwrap(), 12u64.to_le_bytes());
+        } else {
+            assert_eq!(cpu.x(3), 23);
+        }
+        assert_eq!(engine.stats.fallback_instructions, 0);
+        assert!(
+            engine.memory_stats().hardware >= 1997,
+            "{:?}",
+            engine.memory_stats()
+        );
+        // A new CPU entry cannot reuse the preceding borrow's page pointers.
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.unmap(0x40000, PAGE_SIZE).unwrap();
+        memory.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        assert!(unsafe { view.try_exclusive_private() });
+        view.write_array(0x40000, 41u64.to_le_bytes()).unwrap();
+        view.write_array(0x40008, 53u64.to_le_bytes()).unwrap();
+        cpu.set_pc(0x1000);
+        cpu.set_x(1, 1000);
+        assert!(matches!(
+            cpu.run_slice(&mut engine, &mut view, 10000),
+            SliceOutcome::Syscall { instructions } if instructions == if scalar_bridge { 8001 } else { 6001 }
+        ));
+        assert_eq!(cpu.x(2), 42);
+        if scalar_bridge {
+            assert_eq!(cpu.x(9), 2000);
+            assert_eq!(view.read_array::<8>(0x40008).unwrap(), 42u64.to_le_bytes());
+        } else {
+            assert_eq!(cpu.x(3), 53);
+        }
+        for budget in 1..=10 {
+            cpu.set_pc(0x1000);
+            cpu.set_x(1, 1000);
+            assert!(matches!(
+                cpu.run_slice(&mut engine, &mut view, budget),
+                SliceOutcome::Yield { instructions } if instructions == budget
+            ));
+        }
+        if scalar_bridge {
+            drop(view);
+            memory.commit_parallel().unwrap();
+            memory.protect(0x40000, PAGE_SIZE, Permissions::R).unwrap();
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            // SAFETY: one actor after the joined permission change.
+            assert!(unsafe { view.try_exclusive_private() });
+            cpu.set_pc(0x1000);
+            cpu.set_x(1, 1000);
+            assert!(matches!(
+                cpu.run_slice(&mut engine, &mut view, 100),
+                SliceOutcome::Fault(trames_engine::CpuFault::Memory {
+                    pc: 0x1010,
+                    error: trames_memory::MemoryError::Permission {
+                        access: trames_memory::Access::Write,
+                        ..
+                    }
+                })
+            ));
+            assert_eq!(cpu.fault_retired(), 5);
+        }
+    }
+}

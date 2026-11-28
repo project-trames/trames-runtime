@@ -59,7 +59,9 @@ pub struct NativePage {
     pub write: usize,
 }
 
-const SLOTS: usize = 65536;
+// Bounded metadata for several worker-private native working sets. Hash lookup
+// touches the actual site, not every lower-numbered slot during publication.
+const SLOTS: usize = 1 << 20;
 struct Site {
     pc: AtomicUsize,
     recovery: AtomicUsize,
@@ -72,6 +74,33 @@ static SITES: [Site; SLOTS] = [const {
         fault_registers: AtomicUsize::new(0),
     }
 }; SLOTS];
+
+// Native PCs are normally page-aligned allocations plus small instruction
+// offsets. Mix the full address so separate RX pages do not share one bucket.
+fn bucket(pc: usize, count: usize) -> usize {
+    let mixed = (pc as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    ((mixed ^ (mixed >> 32)) as usize) % count
+}
+fn claim(sites: &[Site], pc: usize) -> Option<usize> {
+    let start = bucket(pc, sites.len());
+    (0..sites.len())
+        .map(|offset| (start + offset) % sites.len())
+        .find(|&slot| {
+            sites[slot]
+                .pc
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        })
+}
+fn find_site(sites: &[Site], pc: usize) -> Option<&Site> {
+    let start = bucket(pc, sites.len());
+    (0..sites.len()).find_map(|offset| {
+        let site = &sites[(start + offset) % sites.len()];
+        // Retirement clears slots. An empty slot cannot terminate this search:
+        // a colliding live owner may follow a retired one.
+        (site.pc.load(Ordering::Acquire) == pc && pc > 1).then_some(site)
+    })
+}
 
 /// Publication/retirement happens on the code owner's thread, outside signal
 /// handling. The handler reads only lock-free atomics, never heap metadata.
@@ -139,11 +168,7 @@ impl NativeCodeFixups {
             if pc <= 1 || recovery == 0 {
                 return Err(std::io::Error::other("invalid native fault site"));
             }
-            let Some(slot) = SITES.iter().position(|site| {
-                site.pc
-                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            }) else {
+            let Some(slot) = claim(&SITES, pc) else {
                 return Err(std::io::Error::other("native fault table full"));
             };
             SITES[slot].recovery.store(recovery, Ordering::Relaxed);
@@ -169,11 +194,84 @@ pub(crate) struct Recovery {
     pub access: Option<usize>,
 }
 pub(crate) fn recovery(pc: usize) -> Option<Recovery> {
-    SITES.iter().find_map(|site| {
-        (site.pc.load(Ordering::Acquire) == pc && pc > 1).then(|| Recovery {
-            pc: site.recovery.load(Ordering::Relaxed),
-            address: (site.fault_registers.load(Ordering::Relaxed) & 255).checked_sub(1),
-            access: ((site.fault_registers.load(Ordering::Relaxed) >> 8) & 255).checked_sub(1),
-        })
+    find_site(&SITES, pc).map(|site| Recovery {
+        pc: site.recovery.load(Ordering::Relaxed),
+        address: (site.fault_registers.load(Ordering::Relaxed) & 255).checked_sub(1),
+        access: ((site.fault_registers.load(Ordering::Relaxed) >> 8) & 255).checked_sub(1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site() -> Site {
+        Site {
+            pc: AtomicUsize::new(0),
+            recovery: AtomicUsize::new(0),
+            fault_registers: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn lookup_survives_collisions_and_retired_holes() {
+        let sites = std::array::from_fn::<_, 4, _>(|_| site());
+        let first = 0x700000001234usize;
+        let second = (first + 4..)
+            .step_by(4)
+            .find(|&pc| bucket(pc, sites.len()) == bucket(first, sites.len()))
+            .unwrap();
+        let a = claim(&sites, first).unwrap();
+        sites[a].pc.store(first, Ordering::Release);
+        let b = claim(&sites, second).unwrap();
+        sites[b].recovery.store(99, Ordering::Relaxed);
+        sites[b].pc.store(second, Ordering::Release);
+        assert_ne!(a, b);
+        assert_eq!(
+            find_site(&sites, second)
+                .unwrap()
+                .recovery
+                .load(Ordering::Relaxed),
+            99
+        );
+        sites[a].pc.store(0, Ordering::Release);
+        assert!(find_site(&sites, first).is_none());
+        assert!(find_site(&sites, second).is_some());
+        assert_eq!(claim(&sites, first), Some(a));
+        for _ in 0..2 {
+            assert!(claim(&sites, first).is_some());
+        }
+        assert_eq!(claim(&sites, first), None);
+    }
+
+    #[test]
+    fn concurrent_publishers_reserve_distinct_sites() {
+        let sites = std::array::from_fn::<_, 512, _>(|_| site());
+        let all = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|worker| {
+                    let sites = &sites;
+                    scope.spawn(move || {
+                        (worker * 128..(worker + 1) * 128)
+                            .map(|index| {
+                                let pc = 0x700000000004 + index * 4096;
+                                let slot = claim(sites, pc).unwrap();
+                                sites[slot].pc.store(pc, Ordering::Release);
+                                slot
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        assert_eq!(all.len(), sites.len());
+        assert_eq!(claim(&sites, 0x1000), None);
+        for index in 0..512 {
+            assert!(find_site(&sites, 0x700000000004 + index * 4096).is_some());
+        }
+    }
 }
