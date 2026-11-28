@@ -7,8 +7,8 @@ OUTPUT=ROOT/'target/guest-cli';OUTPUT.mkdir(parents=True,exist_ok=True)
 def source_hash():
     paths=[ROOT/'Cargo.lock',ROOT/'rust-toolchain.toml']+sorted((ROOT/'crates/trames-control').rglob('*.rs'))+[ROOT/'crates/trames-control/Cargo.toml']
     h=hashlib.sha256()
-    for p in sorted(paths):
-        if p.is_file():h.update(str(p.relative_to(ROOT)).encode()+b'\0'+p.read_bytes())
+    for p in sorted(paths,key=lambda p:p.relative_to(ROOT).as_posix()):
+        if p.is_file():h.update(p.relative_to(ROOT).as_posix().encode()+b'\0'+p.read_bytes())
     return h.hexdigest()
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 binary=OUTPUT/'trames';record=OUTPUT/'manifest.json'

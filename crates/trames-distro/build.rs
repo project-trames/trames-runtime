@@ -27,12 +27,27 @@ fn main() {
         }
     }
     scan(&root.join("crates/trames-control/src"), &mut paths);
-    paths.sort();
+    // The Python producer uses POSIX relative names. Windows joins/read_dir
+    // can otherwise mix both separators and disagree on identical source bytes.
+    let mut paths: Vec<_> = paths
+        .into_iter()
+        .map(|p| {
+            let name = p
+                .strip_prefix(&root)
+                .unwrap()
+                .iter()
+                .map(|part| part.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
+            (name, p)
+        })
+        .collect();
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
-    for p in paths {
+    for (name, p) in paths {
         if p.is_file() {
             println!("cargo:rerun-if-changed={}", p.display());
-            hash.update(p.strip_prefix(&root).unwrap().to_str().unwrap().as_bytes());
+            hash.update(name.as_bytes());
             hash.update([0]);
             hash.update(fs::read(p).unwrap());
         }
