@@ -858,13 +858,24 @@ impl Interface {
                 }
                 #[cfg(feature = "socket-tcp")]
                 Socket::Tcp(socket) => {
+                    let classes = [socket.traffic_class(false), socket.traffic_class(true)];
                     let meta = PacketMeta {
                         mark: socket.mark,
                         ipv4_clear_df: !socket.ipv4_dont_fragment(),
                         ..PacketMeta::default()
                     };
                     socket.dispatch(&mut self.inner, |inner, (ip, tcp)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp)))
+                        let class = classes[usize::from(match ip.src_addr() {
+                            #[cfg(feature = "proto-ipv4")]
+                            IpAddress::Ipv4(_) => false,
+                            #[cfg(feature = "proto-ipv6")]
+                            IpAddress::Ipv6(_) => true,
+                        })];
+                        respond(
+                            inner,
+                            meta,
+                            Packet::new(ip, IpPayload::Tcp(tcp)).with_reply_class(class),
+                        )
                     })
                 }
                 #[cfg(feature = "socket-dhcpv4")]

@@ -1624,3 +1624,5 @@ mod packet_tests;
 
 #[cfg(test)]
 mod ethernet_tests;
+#[cfg(test)]
+mod qos_tests;

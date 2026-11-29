@@ -1927,6 +1927,19 @@ impl Socket {
         let mut i = self.network.0.fabric.0.borrow_mut();
         let mut state = self.state.borrow_mut();
         match (level, name) {
+            (0, 1) | (41, 67) if self.kind == 1 && (level == 0 || self.family == 10) => {
+                let class = if level == 41 {
+                    if !(-1..=255).contains(&value) {
+                        return Err(NetError(22));
+                    }
+                    value.max(0) as u8
+                } else {
+                    value as u8
+                };
+                // ECN is transport state, not an application QoS choice.
+                let fields = &mut state.udp_options[usize::from(level == 41)].fields;
+                fields.traffic_class = Some((class & !3) | (fields.traffic_class.unwrap_or(0) & 3));
+            }
             (0, 10) if matches!(self.kind, 1 | 2) => {
                 let policy = Ipv4Pmtu::parse(value)?;
                 if self.kind == 1 {
@@ -2192,6 +2205,13 @@ impl Socket {
             for h in &state.handles {
                 let s = n.sockets.get_mut::<tcp::Socket>(*h);
                 match (level, name) {
+                    (0, 1) | (41, 67) => s.set_traffic_class(
+                        level == 41,
+                        state.udp_options[usize::from(level == 41)]
+                            .fields
+                            .traffic_class
+                            .unwrap_or(0),
+                    ),
                     (0, 2) | (41, 16) => s.set_hop_limit(Some(state.hop_limit)),
                     (6, 1) => {
                         s.set_nagle_enabled(!state.nodelay);
@@ -2383,6 +2403,15 @@ impl Socket {
             });
         }
         let state = self.state.borrow();
+        if self.kind == 1
+            && ((level, name) == (0, 1) || (level, name) == (41, 67) && self.family == 10)
+        {
+            return Ok(state.udp_options[usize::from(level == 41)]
+                .fields
+                .traffic_class
+                .unwrap_or(0)
+                .into());
+        }
         if level == 0 && matches!(self.kind, 1 | 2) {
             match name {
                 10 => return Ok(state.ipv4_pmtu as i32),

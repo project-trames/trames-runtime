@@ -446,6 +446,8 @@ pub struct Socket<'a> {
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// Independent IPv4 TOS and IPv6 traffic class, including passive opens.
+    traffic_class: [u8; 2],
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
@@ -587,6 +589,7 @@ impl<'a> Socket<'a> {
             orphaned: false,
             keep_alive: None,
             hop_limit: None,
+            traffic_class: [0; 2],
             listen_endpoint: IpListenEndpoint::default(),
             #[cfg(feature = "std")]
             receive_filter: None,
@@ -971,6 +974,16 @@ impl<'a> Socket<'a> {
             // until the next packet, unless we wind up the timer explicitly.
             self.timer.set_keep_alive();
         }
+    }
+
+    /// Return the outgoing traffic class for the selected IP family.
+    pub fn traffic_class(&self, ipv6: bool) -> u8 {
+        self.traffic_class[usize::from(ipv6)]
+    }
+
+    /// Set the outgoing traffic class for the selected IP family.
+    pub fn set_traffic_class(&mut self, ipv6: bool, value: u8) {
+        self.traffic_class[usize::from(ipv6)] = value;
     }
 
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.

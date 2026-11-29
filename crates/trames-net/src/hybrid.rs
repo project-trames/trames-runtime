@@ -737,11 +737,20 @@ mod tests {
             .unwrap();
         assert_eq!(socket.get_option(6, 1), Ok(1));
         // Exercise the actual lazy branch creation/replay used by routing.
+        let control = socket.direct_control().unwrap();
+        assert!(control.supports_operation(208, 0, 1));
+        assert!(control.supports_operation(209, 0, 1));
+        control
+            .set_option_bytes(0, 1, &187i32.to_le_bytes())
+            .unwrap();
+        assert_eq!(control.get_option(0, 1), Ok(184));
         let guest = hybrid.guest().unwrap();
         assert_eq!(guest.get_option(6, 1), Ok(1));
+        assert_eq!(guest.get_option(0, 1), Ok(184));
         hybrid.path.set(Path::Guest);
         assert!(socket.direct_control().is_none());
         assert_eq!(socket.get_option(6, 1), Ok(1));
+        assert_eq!(socket.get_option(0, 1), Ok(184));
     }
 
     #[test]

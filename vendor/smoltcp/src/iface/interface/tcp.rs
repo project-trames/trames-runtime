@@ -60,9 +60,19 @@ impl InterfaceInner {
                 continue;
             }
             let mark = socket.mark;
+            let class = socket.traffic_class(match ip_repr.src_addr() {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddress::Ipv4(_) => false,
+                #[cfg(feature = "proto-ipv6")]
+                IpAddress::Ipv6(_) => true,
+            });
             return socket
                 .process_wire(self, &ip_repr, &tcp_repr, ip_payload)
-                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)).with_reply_mark(mark));
+                .map(|(ip, tcp)| {
+                    Packet::new(ip, IpPayload::Tcp(tcp))
+                        .with_reply_mark(mark)
+                        .with_reply_class(class)
+                });
         }
         if let Some(((priority, _), handle)) = listener {
             // Backpressure belongs to the best matching listener group. A full
@@ -72,9 +82,19 @@ impl InterfaceInner {
             }
             let socket = sockets.get_mut::<Socket>(handle);
             let mark = socket.mark;
+            let class = socket.traffic_class(match ip_repr.src_addr() {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddress::Ipv4(_) => false,
+                #[cfg(feature = "proto-ipv6")]
+                IpAddress::Ipv6(_) => true,
+            });
             return socket
                 .process_wire(self, &ip_repr, &tcp_repr, ip_payload)
-                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)).with_reply_mark(mark));
+                .map(|(ip, tcp)| {
+                    Packet::new(ip, IpPayload::Tcp(tcp))
+                        .with_reply_mark(mark)
+                        .with_reply_class(class)
+                });
         }
 
         // A full accept queue drops new SYNs. An existing four-tuple has

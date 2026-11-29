@@ -18,6 +18,57 @@ fn create(d: &DirectSyscalls, m: &mut Memory) -> u32 {
         .unwrap() as u32
 }
 #[test]
+fn tcp_qos_scalar_abi_matches_linux_for_native_and_virtual_controls() {
+    for virtual_socket in [false, true] {
+        let mut v = Vfs::default();
+        if virtual_socket {
+            v.configure_local_fabric(trames_net::NetworkMode::Loopback)
+                .unwrap();
+        } else {
+            v.configure_network(trames_net::NetworkMode::Loopback)
+                .unwrap();
+        }
+        let direct = DirectSyscalls::default()
+            .with_network(v.direct_network())
+            .with_resources(v.descriptor_factory());
+        let mut m = memory();
+        let fd = create(&direct, &mut m) as u64;
+        for (length, pointer, value, expected) in [
+            (4, 0x1300, 187i32, 184i32),
+            (1, 0x1300, 75, 72),
+            (2, 0x1300, 0x1234, 52),
+            (0, 0x9000, 0, 0),
+        ] {
+            m.write(0x1300, &value.to_le_bytes()).unwrap();
+            assert_eq!(
+                direct.invoke_socket_control(208, [fd, 0, 1, pointer, length, 0], &mut m),
+                Some(Ok(0))
+            );
+            for (capacity, count) in [(0u32, 0u32), (1, 1), (2, 1), (3, 1), (4, 4), (8, 4)] {
+                m.write(0x1400, &capacity.to_le_bytes()).unwrap();
+                m.write(0x1500, &[0x55; 8]).unwrap();
+                assert_eq!(
+                    direct.invoke_socket_control(209, [fd, 0, 1, 0x1500, 0x1400, 0], &mut m),
+                    Some(Ok(0))
+                );
+                assert_eq!(m.read_array::<4>(0x1400).unwrap(), count.to_le_bytes());
+                let output = m.read_array::<8>(0x1500).unwrap();
+                assert_eq!(
+                    &output[..count as usize],
+                    &expected.to_le_bytes()[..count as usize]
+                );
+                assert!(output[count as usize..].iter().all(|&b| b == 0x55));
+            }
+        }
+        assert_eq!(
+            direct.invoke_socket_control(208, [fd, 0, 1, 0x9000, 1, 0], &mut m),
+            Some(Err(Errno(14)))
+        );
+        assert_eq!(v.socket_fd(fd as u32).unwrap().get_option(0, 1), Ok(0));
+        v.close(fd as u32).unwrap();
+    }
+}
+#[test]
 fn native_and_virtual_full_socket_controls_publish_accept_to_existing_captures() {
     for virtual_socket in [false, true] {
         let mut v = Vfs::default();

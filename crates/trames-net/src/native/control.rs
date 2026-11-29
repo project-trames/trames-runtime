@@ -73,10 +73,10 @@ impl DirectControl {
             204 | 205 | 210 => true,
             208 => matches!(
                 (level, name),
-                (1, 2 | 6..=9 | 13) | (6, 1 | 4..=6) | (0, 2) | (41, 16 | 26)
+                (1, 2 | 6..=9 | 13) | (6, 1 | 4..=6) | (0, 1 | 2) | (41, 16 | 26 | 67)
             ),
             209 => {
-                matches!((level, name), (1, 2..=4 | 7..=9 | 13 | 30 | 38 | 39) | (6, 1 | 4..=6 | 11) | (41, 26))
+                matches!((level, name), (1, 2..=4 | 7..=9 | 13 | 30 | 38 | 39) | (6, 1 | 4..=6 | 11) | (0, 1) | (41, 26 | 67))
             }
             _ => false,
         }
@@ -155,6 +155,27 @@ impl Endpoint {
         value: i32,
     ) -> Result<()> {
         let result = match (level, name) {
+            (0, 1) => {
+                let socket = self.control();
+                let tos = if kind == 1 {
+                    (value as u8 & !3) | (socket.tos_v4().map_err(from_io)? as u8 & 3)
+                } else {
+                    value as u8
+                };
+                socket.set_tos_v4(tos.into())
+            }
+            (41, 67) if family == 10 => {
+                if !(-1..=255).contains(&value) {
+                    return Err(NetError(22));
+                }
+                let class = value.max(0) as u8;
+                let class = if kind == 1 {
+                    (class & !3) | (self.traffic_class_v6()? as u8 & 3)
+                } else {
+                    class
+                };
+                return self.set_traffic_class_v6(class);
+            }
             (1, 2) => self.control().set_reuse_address(value != 0),
             (1, 6) => self.control().set_broadcast(value != 0),
             (0, 2) if family == 2 && (1..=255).contains(&value) => {
@@ -220,6 +241,8 @@ impl Endpoint {
     }
     pub(super) fn get_option(&self, family: u32, kind: u32, level: u32, name: u32) -> Result<i32> {
         match (level, name) {
+            (0, 1) => self.control().tos_v4().map(|v| v as i32).map_err(from_io),
+            (41, 67) if family == 10 => self.traffic_class_v6(),
             (1, 2) => Ok(i32::from(self.control().reuse_address().map_err(from_io)?)),
             (1, 10) => Ok(i32::from(
                 self.control().out_of_band_inline().map_err(from_io)?,
@@ -252,11 +275,102 @@ impl Endpoint {
     pub(super) fn nodelay(&self) -> Result<i32> {
         self.control().tcp_nodelay().map(i32::from).map_err(from_io)
     }
+
+    // socket2 does not expose IPV6_TCLASS on iOS. Use the native ABI here on
+    // every host, keeping guest option numbers out of the host call.
+    fn traffic_class_v6(&self) -> Result<i32> {
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: the retained descriptor and the initialized integer buffer
+        // remain live throughout this synchronous host query.
+        let result = unsafe {
+            libc::getsockopt(
+                self.as_fd().as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        if result == -1 {
+            Err(from_io(io::Error::last_os_error()))
+        } else {
+            Ok(value.max(0))
+        }
+    }
+    fn set_traffic_class_v6(&self, value: u8) -> Result<()> {
+        let value = libc::c_int::from(value);
+        // SAFETY: setsockopt borrows this local host integer for the call only.
+        let result = unsafe {
+            libc::setsockopt(
+                self.as_fd().as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result == -1 {
+            Err(from_io(io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tcp_qos_controls_update_the_original_host_socket_and_inherit_on_accept() {
+        for (family, address, level, name) in [(2, "127.0.0.1:0", 0, 1), (10, "[::1]:0", 41, 67)] {
+            let network = Network::new(NetworkMode::Loopback);
+            let server = network.socket(family, 1, 0).unwrap();
+            server.set_option(level, name, 187).unwrap();
+            assert_eq!(server.get_option(level, name), Ok(184));
+            if family == 2 {
+                assert_eq!(server.native.control().tos_v4().unwrap(), 184);
+            } else {
+                assert_eq!(server.native.traffic_class_v6(), Ok(184));
+                assert_eq!(server.set_option(level, name, -2), Err(NetError(22)));
+                assert_eq!(server.set_option(level, name, 256), Err(NetError(22)));
+            }
+            server.bind(address.parse().unwrap()).unwrap();
+            server.listen(2).unwrap();
+            let client = network.socket(family, 1, 0).unwrap();
+            assert!(matches!(
+                client.connect(server.local_addr().unwrap()),
+                Ok(()) | Err(NetError(115))
+            ));
+            let until = Instant::now() + Duration::from_secs(3);
+            let peer = loop {
+                match server.accept() {
+                    Ok((peer, _)) => break peer,
+                    Err(NetError(11)) if Instant::now() < until => {
+                        std::thread::yield_now();
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            assert_eq!(peer.get_option(level, name), Ok(184));
+            let control = peer.direct_control().unwrap();
+            assert!(control.supports_operation(208, level, name));
+            assert!(control.supports_operation(209, level, name));
+            control
+                .set_option_bytes(level, name, &0x4bi32.to_le_bytes())
+                .unwrap();
+            assert_eq!(control.get_option(level, name), Ok(0x48));
+            assert_eq!(peer.get_option(level, name), Ok(0x48));
+            peer.set_option(level, name, -1).unwrap();
+            assert_eq!(
+                peer.get_option(level, name),
+                Ok(if family == 2 { 252 } else { 0 })
+            );
+            let udp = network.socket(family, 2, 0).unwrap();
+            udp.set_option(level, name, 187).unwrap();
+            assert_eq!(udp.get_option(level, name), Ok(187));
+        }
+    }
     #[test]
     fn captured_so_error_uses_policy_published_after_control_admission() {
         use crate::nftables::tests::{batch, chain, table};

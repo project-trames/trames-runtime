@@ -7,10 +7,19 @@ use smoltcp::wire::{
     IpProtocol, IpRepr, Ipv4Repr, Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
 };
 const FLOWS: usize = 64;
+fn set_tcp_class(socket: &native::Socket, class: u8) -> Result<()> {
+    let (level, name) = if socket.get_option(1, 39)? == 2 {
+        (0, 1)
+    } else {
+        (41, 67)
+    };
+    socket.set_option(level, name, class.into())
+}
 struct TcpFlow {
     node: u64,
     tuple: Tuple,
     native: Arc<native::Socket>,
+    traffic_class: u8,
     handle: Option<SocketHandle>,
     syn: Option<Vec<u8>>,
     owner: Weak<SocketMeta>,
@@ -217,6 +226,11 @@ impl Gateway {
             return self.node.port.receive_packet(p);
         }
         if h.protocol == 6 && h.first {
+            let traffic_class = if dest.is_ipv4() {
+                p[1]
+            } else {
+                p[0] << 4 | p[1] >> 4
+            } & !3;
             let Ok(t) = TcpPacket::new_checked(&p[h.offset..]) else {
                 return false;
             };
@@ -242,6 +256,9 @@ impl Gateway {
                 if native.set_option(1, 10, 1).is_err() {
                     return false;
                 }
+                if set_tcp_class(&native, traffic_class).is_err() {
+                    return false;
+                }
                 match native.connect(actual) {
                     Ok(()) | Err(NetError(115)) => {}
                     Err(e) => {
@@ -258,6 +275,7 @@ impl Gateway {
                     node: key,
                     tuple,
                     native,
+                    traffic_class,
                     handle: None,
                     syn: Some(p),
                     owner,
@@ -267,7 +285,17 @@ impl Gateway {
                 });
                 return true;
             }
-            if let Some(f) = self.tcp.iter().find(|f| f.node == key && f.tuple == tuple) {
+            if let Some(f) = self
+                .tcp
+                .iter_mut()
+                .find(|f| f.node == key && f.tuple == tuple)
+            {
+                if f.traffic_class != traffic_class {
+                    if set_tcp_class(&f.native, traffic_class).is_err() {
+                        return false;
+                    }
+                    f.traffic_class = traffic_class;
+                }
                 if f.handle.is_none() {
                     return true;
                 }
@@ -449,6 +477,7 @@ impl Gateway {
                             destination: local,
                         },
                         native,
+                        traffic_class: 0,
                         handle: Some(handle),
                         syn: None,
                         owner,
@@ -1104,6 +1133,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tcp_qos_reaches_native_gateway_before_connect_and_after_update() {
+        use std::io::Read;
+        for (family, virtual_ip, host_ip, level, name) in [
+            (2, "198.18.0.1", "127.0.0.1", 0, 1),
+            (10, "2001:db8::1", "::1", 41, 67),
+        ] {
+            let listener =
+                std::net::TcpListener::bind(SocketAddr::new(host_ip.parse().unwrap(), 0)).unwrap();
+            let fabric = Fabric::new().unwrap();
+            fabric
+                .map_host_ip(virtual_ip.parse().unwrap(), host_ip.parse().unwrap())
+                .unwrap();
+            let network =
+                crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+            let client = network.socket(family, 1, 0).unwrap();
+            client.set_option(level, name, 187).unwrap();
+            assert_eq!(
+                client.connect(SocketAddr::new(
+                    virtual_ip.parse().unwrap(),
+                    listener.local_addr().unwrap().port()
+                )),
+                Err(NetError(115))
+            );
+            until(&client, || {
+                if client.connect_complete()? {
+                    Ok(())
+                } else {
+                    Err(NetError(11))
+                }
+            });
+            let (mut host, _) = listener.accept().unwrap();
+            host.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            assert_eq!(
+                fabric.0.borrow().gateway.tcp[0]
+                    .native
+                    .get_option(level, name),
+                Ok(184)
+            );
+            client.set_option(level, name, 0x4b).unwrap();
+            assert_eq!(until(&client, || client.send(b"qos", 0, None)), 3);
+            fabric.tick();
+            let mut bytes = [0; 3];
+            host.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"qos");
+            assert_eq!(
+                fabric.0.borrow().gateway.tcp[0]
+                    .native
+                    .get_option(level, name),
+                Ok(0x48)
+            );
+        }
+    }
     #[test]
     fn live_tcp_backpressure_survives_idle_sweep_and_orphan_is_reaped() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

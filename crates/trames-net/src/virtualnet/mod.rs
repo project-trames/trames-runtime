@@ -541,6 +541,9 @@ impl State {
         socket.set_max_segment(self.max_segment);
         socket.set_quick_ack(self.quick_ack);
         socket.set_hop_limit(Some(self.hop_limit));
+        for (index, options) in self.udp_options.iter().enumerate() {
+            socket.set_traffic_class(index == 1, options.fields.traffic_class.unwrap_or(0));
+        }
         if self.keepalive {
             socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
                 self.keep_idle as u64,
