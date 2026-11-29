@@ -492,7 +492,7 @@ impl Memory {
         // unpaid zero page, userfault or software-only 16K permission group.
         if entry.cpu == 0
             || page.backing.is_some()
-            || page.permissions.execute
+            || (page.permissions.execute && (write || exclusive))
             || !page.charge.write_ready()
             || std::sync::Arc::strong_count(&page.bytes) != 1
             || page

@@ -20,6 +20,9 @@ mod scalar_codegen_tests;
 
 #[path = "affine_loop.rs"]
 mod affine_loop;
+#[path = "code_arena.rs"]
+mod code_arena;
+use code_arena::Arena as CodeArena;
 #[path = "exclusive.rs"]
 mod exclusive;
 #[path = "mops.rs"]
@@ -42,6 +45,10 @@ const CHAIN_ENTRY: usize = 16;
 // Hardware-only entry preserves x19..x23 and initializes affine operands before
 // its backedge marker. Scalar/SVC entry layout stays unchanged.
 const DIRECT_CHAIN_ENTRY: usize = 40;
+// A compression/hash working set exceeds 64 pages. A wider folded set index
+// uses the same emitted instructions, without an extra probe or rights check.
+const OPERAND_PAGES: usize = 512;
+const _: () = assert!(OPERAND_PAGES.is_power_of_two() && OPERAND_PAGES <= 512);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Handle {
@@ -56,6 +63,9 @@ struct Node {
     block: Option<Block>,
     memory: Option<Box<MemoryOps>>,
     next: Option<Handle>,
+    // A target owns its shape-reset entry. Conditional predecessors can change
+    // their selected edge without allocating/publishing more executable code.
+    memory_entry: Option<Box<Code>>,
     affine_loop: Option<Box<affine_loop::Loop>>,
 }
 impl Node {
@@ -169,14 +179,42 @@ impl Block {
         self.code.pointer as usize + self.fast_offset
     }
     fn shares_memory_frame(&self, other: &Self) -> bool {
-        self.has_memory
-            && other.has_memory
-            && !self.has_vector
+        !self.has_vector
             && !other.has_vector
             && self.has_hardware == other.has_hardware
-            && (!self.has_hardware
-                || (self.read_only_memory == other.read_only_memory
-                    && self.memory_width == other.memory_width))
+            && (self.has_hardware || (self.has_memory && other.has_memory))
+    }
+    fn needs_memory_entry(&self, target: &Self) -> bool {
+        self.has_hardware
+            && target.has_memory
+            && (!self.has_memory
+                || self.read_only_memory != target.read_only_memory
+                || self.memory_width != target.memory_width)
+    }
+    fn memory_entry(&self, arena: &CodeArena) -> std::io::Result<Box<Code>> {
+        // Direction/width belong to the affine descriptor, not the typed helper
+        // ABI. Invalidate only that descriptor; page loans retain their separate
+        // read/write rights. x14/x15, NZCV, the bank, and the existing AAPCS64
+        // stack frame pass through unchanged. The target resets its own address
+        // proof before executing any guest instruction.
+        let mut words = vec![0xd50324df, 0x92800013, 0xaa1f03f4, 0xaa1f03f5];
+        store(&mut words, 19, 160);
+        store(&mut words, 20, 168);
+        store(&mut words, 21, 176);
+        constant(&mut words, 17, self.memory_width as u64);
+        store(
+            &mut words,
+            17,
+            std::mem::offset_of!(MemoryFrame<()>, width) as u32,
+        );
+        constant(&mut words, 17, u64::from(self.read_only_memory));
+        let offset = std::mem::offset_of!(MemoryFrame<()>, read_only) as u32;
+        words.push(0x91400000 | ((offset >> 12) << 10) | (16 << 5) | 10);
+        words.push(0x39000000 | ((offset & 4095) << 10) | (10 << 5) | 17);
+        constant(&mut words, 17, self.entry() as u64);
+        words.push(0xd61f0220);
+        // SAFETY: connect publishes only after this cache's native call returned.
+        unsafe { arena.publish(&words, &[]) }.map(Box::new)
     }
 }
 pub(super) struct Executed {
@@ -225,8 +263,8 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, nzcv) == 112);
 };
 
-/// Extra state exists only for helper-bearing blocks. The original scalar/SVC
-/// frame, ABI and hot path stay unchanged. All pointers are entry-scoped; no data
+/// Extra state exists only for memory-capable chain entries. Scalar/SVC fast
+/// entry ABI stays unchanged. All pointers are entry-scoped; no data
 /// address or Memory/View borrow is retained in the compiled cache.
 #[repr(C)]
 struct MemoryFrame<M> {
@@ -238,7 +276,10 @@ struct MemoryFrame<M> {
     hits: u64,
     direct: DirectRegion,
     direct_hits: u64,
-    pages: [OperandPage; 64],
+    pages: [OperandPage; OPERAND_PAGES],
+    // Unstable Memory can retain only its most recent export. Clearing that
+    // exact slot drops every old loan without scanning the larger stable cache.
+    last_export: usize,
     stable: bool,
     read_only: bool,
     width: usize,
@@ -270,6 +311,7 @@ struct MixedFrame<M> {
     floating: Floating,
 }
 const FLOATING: u32 = std::mem::offset_of!(MixedFrame<()>, floating) as u32;
+const _: () = assert!(FLOATING + 24 < 32768);
 /// A connected union of already exported pages, never an assertion about holes.
 /// `last` is the final legal start offset for the block's widest memory operand.
 #[repr(C)]
@@ -329,7 +371,7 @@ struct OperandPage {
 // Same folded VPN index as emitted below. One MiB-separated buffers no longer
 // continually evict one another; the full page tag and separate rights remain.
 fn operand_slot(base: u64) -> usize {
-    (((base ^ (base >> 6)) / PAGE_SIZE) as usize) & 63
+    (((base ^ (base >> 6)) / PAGE_SIZE) as usize) & (OPERAND_PAGES - 1)
 }
 impl OperandPage {
     const EMPTY: Self = Self {
@@ -379,7 +421,14 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
     // all earlier loans before reborrowing Memory; only this call's final export
     // survives. Stores also populate the read slot after actual write admission.
     if HARDWARE && (!frame.stable || op.exclusive.is_some()) {
-        frame.pages.fill(OperandPage::EMPTY);
+        if frame.stable {
+            frame.pages.fill(OperandPage::EMPTY);
+        } else {
+            // SAFETY: starts at zero and is assigned only operand_slot(), whose
+            // power-of-two mask is bounded by this exact array length. Every
+            // unstable helper clears that sole earlier export before reborrow.
+            unsafe { *frame.pages.get_unchecked_mut(frame.last_export) = OperandPage::EMPTY };
+        }
         frame.direct = DirectRegion::EMPTY;
     }
     let address = if HARDWARE {
@@ -402,12 +451,14 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
                     // only bounded scalar accesses until the next helper/return.
                     if let Some(page) = unsafe { memory.cpu_native_page(address, !op.load) } {
                         frame.direct.admit(&page, frame.read_only, frame.width);
-                        frame.pages[operand_slot(page.base)] = OperandPage {
+                        let slot = operand_slot(page.base);
+                        frame.pages[slot] = OperandPage {
                             tag: page.base,
                             read: page.read,
                             write: page.write,
                             reserved: 0,
                         };
+                        frame.last_export = slot;
                     }
                 }
                 1
@@ -446,6 +497,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
 
 #[derive(Default)]
 struct Cold {
+    code_arena: CodeArena,
     index: BTreeMap<Key, usize>,
     serial: u64,
     victim: usize,
@@ -523,12 +575,28 @@ impl Cache {
         self.tails.fill(0);
         for node in self.nodes.iter_mut().flatten() {
             node.next = None;
+            node.memory_entry = None;
         }
         self.last = None;
     }
     fn remove(&mut self, slot: usize) {
         if let Some(node) = self.nodes[slot].take() {
             self.cold.index.remove(&node.key);
+            let removed = Handle {
+                slot,
+                generation: node.generation,
+            };
+            // Adapter addresses differ from target.entry(). Revoke by the
+            // generation-bearing owner handle before either RX mapping drops.
+            for (source, predecessor) in self.nodes.iter_mut().enumerate() {
+                if let Some(predecessor) = predecessor.as_mut() {
+                    if predecessor.next == Some(removed) {
+                        self.links[source] = 0;
+                        self.tails[source] = 0;
+                        predecessor.next = None;
+                    }
+                }
+            }
             if let Some(block) = node.block.as_ref().filter(|_| slot != PREFIX_SLOT) {
                 let entry = block.entry();
                 if !block.has_memory {
@@ -635,7 +703,18 @@ impl Cache {
             (None, Some(Box::new(MemoryOps::Mops(plan))))
         } else if let Some(window) = exclusive::Window::compile(memory, pc, limit, mode)? {
             (None, Some(Box::new(MemoryOps::Window(Box::new(window)))))
-        } else if let Some(compiled) = compile(memory, pc, limit, slot, mode)? {
+        } else if let Some(compiled) = compile_body(
+            memory,
+            pc,
+            limit,
+            slot,
+            mode,
+            crate::features::profile().allowed,
+            CompileContext {
+                arena: Some(&self.cold.code_arena),
+                ..Default::default()
+            },
+        )? {
             (Some(compiled.block), compiled.memory)
         } else {
             let word = memory
@@ -682,6 +761,7 @@ impl Cache {
             block,
             memory: memory_op,
             next: None,
+            memory_entry: None,
             affine_loop,
         }));
         self.cold.index.insert(key, slot);
@@ -706,30 +786,52 @@ impl Cache {
             || a.checked != checked
             || b.checked != checked
             || a.key.2 != b.key.2
-            || a.page != b.page
             || !a.accepts(b.key.0)
-            || a.key.0 / PAGE_SIZE != b.key.0 / PAGE_SIZE
             // Budget-cut prefixes remain usable for exact stepping, but must
             // never replace a full-block hot edge with a shorter fragment.
             || b.key.1 != BLOCK_LIMIT.min((PAGE_SIZE - (b.key.0 & (PAGE_SIZE - 1))) / 4)
         {
             return;
         }
+        // Both canonical targets were checked against this same whole-mm
+        // instruction identity and epoch mask. The existing native guards cover
+        // every in-borrow change across pages too; page tokens remain a cold
+        // lookup/recompilation optimization, not a native-chain ABI boundary.
         let (Some(from), Some(to)) = (&a.block, &b.block) else {
-            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
             self.links[source.slot] = 0;
             self.tails[source.slot] = 0;
+            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
             return;
         };
-        if (from.has_memory || to.has_memory) && !from.shares_memory_frame(to) {
-            // A smaller scalar frame, another helper ABI/FP bank, or different
-            // affine direction/width must return to its typed Rust boundary.
-            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
+        if (from.has_memory || to.has_memory || from.has_hardware || to.has_hardware)
+            && !from.shares_memory_frame(to)
+        {
+            // A smaller scalar frame or another helper ABI/FP bank still needs
+            // its typed Rust boundary.
             self.links[source.slot] = 0;
             self.tails[source.slot] = 0;
+            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
             return;
         }
         let entry = to.entry();
+        let adapt = from.needs_memory_entry(to);
+        let new_entry = if adapt && b.memory_entry.is_none() {
+            match to.memory_entry(&self.cold.code_arena) {
+                Ok(entry) => Some(entry),
+                Err(_) => return, // Optional optimization; retain the old edge.
+            }
+        } else {
+            None
+        };
+        let entry = if adapt {
+            new_entry
+                .as_ref()
+                .or(b.memory_entry.as_ref())
+                .unwrap()
+                .pointer as usize
+        } else {
+            entry
+        };
         let tail = if !from.has_memory
             && !to.has_memory
             && a.key.2 & !16 == 8
@@ -743,7 +845,15 @@ impl Cache {
         } else {
             0
         };
-        self.nodes[source.slot].as_mut().unwrap().next = Some(target);
+        if let Some(entry) = new_entry {
+            self.cold.compilation.host_words += entry.word_count();
+            self.nodes[target.slot].as_mut().unwrap().memory_entry = Some(entry);
+        }
+        // This worker alone selects the edge. The target keeps the shared
+        // adapter alive even when another branch outcome temporarily replaces it.
+        self.links[source.slot] = 0;
+        let node = self.nodes[source.slot].as_mut().unwrap();
+        node.next = Some(target);
         self.links[source.slot] = entry;
         self.link_pcs[source.slot] = self.nodes[target.slot].as_ref().unwrap().key.0;
         self.tails[source.slot] = tail;
@@ -804,8 +914,8 @@ impl Cache {
                                     .is_some_and(|epochs| epochs.0.iter().all(Option::is_none))
                                 && node.checked == memory.instruction_identity()
                             {
-                                // Both blocks are fixed, same-page, stable for
-                                // this borrow, and end in SVC. One native tail
+                                // Both blocks are fixed and globally checked,
+                                // stable for this borrow, and end in SVC. One native tail
                                 // jump needs no variable-budget chain frame.
                                 let resumed =
                                     self.last.and_then(|h| self.node(h)).is_some_and(|n| {
@@ -1102,7 +1212,7 @@ impl Cache {
         };
         // SAFETY: slots/code remain owned and unchanged until this call returns.
         // Epoch references are borrowed from this live Memory/View. Native jumps
-        // use only installed same-page entries, never a guest-provided pointer.
+        // use only globally checked owned entries, never a guest-provided pointer.
         if block.has_memory {
             if block.has_vector {
                 if self.node(handle).unwrap().memory.is_some() {
@@ -1110,6 +1220,12 @@ impl Cache {
                 }
                 return self.execute_vector_block(cpu, budget, handle, frame);
             }
+            return self.execute_memory_block(cpu, memory, budget, handle, frame);
+        }
+        if block.has_hardware && !block.syscall && self.links[handle.slot] != 0 {
+            // Hardware-mode integer chains use the same outer 48-byte host
+            // frame as memory blocks. A live native edge may reach either kind;
+            // lone scalar/SVC fast entries below still need only Frame's prefix.
             return self.execute_memory_block(cpu, memory, budget, handle, frame);
         }
         if block.syscall || self.links[handle.slot] == 0 {
@@ -1244,7 +1360,8 @@ impl Cache {
             hits: 0,
             direct: DirectRegion::EMPTY,
             direct_hits: 0,
-            pages: [OperandPage::EMPTY; 64],
+            pages: [OperandPage::EMPTY; OPERAND_PAGES],
+            last_export: 0,
             stable: memory.cpu_native_stable(),
             read_only: block.read_only_memory,
             width: block.memory_width,
@@ -1307,21 +1424,16 @@ impl Cache {
         let vector = initial.has_vector;
         let hardware = initial.has_hardware;
         let mut entries = 0;
-        let mut memory_entries = 0;
-        let mut memory_blocks = 0;
         loop {
             let block = self.node(current).unwrap().block.as_ref().unwrap();
-            let has_memory = block.has_memory;
             let before_blocks = unsafe { (*pointer).frame.blocks };
             // The mixed pointer derives from the whole allocation, before any
             // prefix reference. Its tail stays reachable by the typed FP helper.
             unsafe { block.code.call_memory_block((*pointer).registers, pointer) };
             entries += 1;
-            memory_entries += u64::from(has_memory);
             let fused = unsafe { &mut *pointer };
             // Each AAPCS64 entry starts its local block count at zero.
             let completed = fused.frame.blocks;
-            memory_blocks += if has_memory { completed } else { 0 };
             fused.frame.blocks += before_blocks;
             if fused.fault.is_some()
                 || fused.frame.syscall != 0
@@ -1410,8 +1522,8 @@ impl Cache {
         self.cold.memory.hardware += fused.hits + fused.direct_hits;
         self.cold.memory.direct += fused.direct_hits;
         self.cold.memory.staged += fused.stats.staged;
-        self.cold.memory.fused_entries += memory_entries;
-        self.cold.memory.fused_blocks += memory_blocks;
+        self.cold.memory.fused_entries += entries;
+        self.cold.memory.fused_blocks += fused.frame.blocks;
         self.links_stats.entries += entries;
         self.links_stats.linked_blocks += fused.frame.blocks.saturating_sub(entries);
         cpu.pc = fused.frame.pc;
@@ -2456,12 +2568,12 @@ impl Assembler {
         branch(&mut self.words, page_jump, page_start);
         self.words.push(0xd3400000 | (11 << 10) | (17 << 5) | 10);
         self.words.push(0xcb0a022a);
-        // eor x11,x17,x17,lsr #6; ubfx x11,x11,#12,#6.
+        // eor x11,x17,x17,lsr #6; ubfx x11,x11,#12,#log2(OPERAND_PAGES).
         // Only the cache set changes; this adds no permission/alignment branch.
         self.words
             .push(0xca400000 | (17 << 16) | (6 << 10) | (17 << 5) | 11);
         self.words
-            .push(0xd3400000 | (12 << 16) | (17 << 10) | (11 << 5) | 11);
+            .push(0xd3400000 | (12 << 16) | ((11 + OPERAND_PAGES.ilog2()) << 10) | (11 << 5) | 11);
         self.words.push(0x8b0b160b);
         self.words.push(0x9103016b); // page cache now begins at frame+192
         load(&mut self.words, 13, 11, 0);
@@ -2891,6 +3003,7 @@ fn select_pc(code: &mut Assembler, test: u32, fall: u64, taken: u64) {
     code.words[done] |= (end - done) as u32;
 }
 
+#[cfg(test)]
 fn compile(
     memory: &impl CpuMemory,
     start: u64,
@@ -2907,6 +3020,7 @@ fn compile(
         crate::features::profile().allowed,
     )
 }
+#[cfg(test)]
 fn compile_with_features(
     memory: &impl CpuMemory,
     start: u64,
@@ -2927,6 +3041,7 @@ fn compile_with_features(
 }
 #[derive(Clone, Copy, Default)]
 struct CompileContext<'a> {
+    arena: Option<&'a CodeArena>,
     floating: bool,
     window: Option<&'a exclusive::Plan>,
     preloads: Option<u64>,
@@ -2940,6 +3055,7 @@ fn compile_body(
     host: trames_execution::Features,
     context: CompileContext<'_>,
 ) -> Result<Option<Compiled>, CpuFault> {
+    let arena = context.arena;
     let mut code = Assembler::new();
     code.direct = mode & 16 != 0;
     code.floating = context.floating;
@@ -3192,7 +3308,11 @@ fn compile_body(
     }
     let has_vector = code.floating;
     let (body, mut traffic, context) = code.finish();
-    let has_hardware = !memory_sites.is_empty() && mode & 16 != 0;
+    // All non-FP blocks in a hardware-alias mode share one native frame ABI.
+    // A scalar block may be entered from a memory block and vice versa, so its
+    // guarded native entry must balance the same host frame on every exit.
+    // Its independent scalar/SVC fast entry is still emitted below unchanged.
+    let has_hardware = mode & 16 != 0 && (!memory_sites.is_empty() || !has_vector);
     let read_only_memory = memory_ops.iter().all(|op| op.load || op.opcode.is_none());
     let memory_width = memory_ops
         .iter()
@@ -3243,7 +3363,11 @@ fn compile_body(
     Ok(Some(Compiled {
         memory: (!memory_ops.is_empty()).then(|| Box::new(MemoryOps::Fused(memory_ops))),
         block: Block {
-            code: Code::publish_fixups(&words, &fixups)
+            code: arena
+                .map_or_else(
+                    || Code::publish_fixups(&words, &fixups),
+                    |arena| unsafe { arena.publish(&words, &fixups) },
+                )
                 .map_err(|error| CpuFault::Host(format!("JIT code publication: {error}")))?,
             has_memory: !memory_sites.is_empty() || has_vector,
             has_vector,
@@ -3266,9 +3390,9 @@ fn compile_body(
 /// are released on eviction/worker drop. No Rust allocation becomes executable.
 pub(super) struct Code {
     pointer: *mut libc::c_void,
-    length: usize,
     words: usize,
     fixups: Option<trames_memory::NativeCodeFixups>,
+    _owner: Rc<code_arena::Page>,
     _thread: PhantomData<Rc<()>>,
 }
 #[repr(C)]
@@ -3301,52 +3425,10 @@ impl Code {
         Self::publish_fixups(words, &[])
     }
     fn publish_fixups(words: &[u32], fixups: &[(usize, usize)]) -> std::io::Result<Self> {
-        // SAFETY: sysconf has no memory arguments; host page size is cold-path.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page <= 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let length = (words.len() * 4).div_ceil(page as usize) * page as usize;
-        // SAFETY: anonymous private pages, no caller-owned range or descriptor.
-        let pointer = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if pointer == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut mapping = Self {
-            pointer,
-            length,
-            words: words.len(),
-            fixups: None,
-            _thread: PhantomData,
-        };
-        // SAFETY: this fresh RW mapping has capacity for all words. No execution
-        // is possible until cache maintenance and the RX transition complete.
-        unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), pointer.cast(), words.len());
-            flush(pointer as usize, words.len() * 4);
-            if libc::mprotect(pointer, length, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        if !fixups.is_empty() {
-            let pairs: Vec<_> = fixups
-                .iter()
-                .map(|&(pc, recovery)| (pointer as usize + pc, pointer as usize + recovery))
-                .collect();
-            // SAFETY: exact emitted scalar sites and local slow continuations;
-            // mapping is thread-affine and token retires before its RX storage.
-            mapping.fixups = Some(unsafe { trames_memory::NativeCodeFixups::register(&pairs) }?);
-        }
-        Ok(mapping)
+        // Independent leaf helpers/standalone compiler tests do not share an
+        // arena with a potentially suspended parent native frame.
+        // SAFETY: a fresh independent arena has no running or suspended frame.
+        unsafe { CodeArena::default().publish(words, fixups) }
     }
     unsafe fn call_window(&self, registers: *mut u64, frame: &mut Frame) -> u64 {
         let function: unsafe extern "C" fn(*mut u64, *mut Frame) -> u64 =
@@ -3458,9 +3540,7 @@ impl Code {
 impl Drop for Code {
     fn drop(&mut self) {
         drop(self.fixups.take());
-        unsafe {
-            libc::munmap(self.pointer, self.length);
-        }
+        // The page outlives every fragment, including this retired site's token.
     }
 }
 unsafe fn flush(start: usize, length: usize) {
@@ -3855,7 +3935,8 @@ mod tests {
                 hits: 0,
                 direct: DirectRegion::EMPTY,
                 direct_hits: 0,
-                pages: [OperandPage::EMPTY; 64],
+                pages: [OperandPage::EMPTY; OPERAND_PAGES],
+                last_export: 0,
                 stable: false,
                 read_only: true,
                 width: 8,
@@ -4084,7 +4165,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_edges_to_memory_remain_metadata_only_and_reject_evicted_generations() {
+    fn hardware_scalar_edges_to_memory_chain_and_reject_evicted_generations() {
         let mut m = memory(&[0x14000004, 0, 0, 0, 0xf9400020]);
         m.map(0x2000, PAGE_SIZE, trames_memory::Permissions::RW)
             .unwrap();
@@ -4106,7 +4187,7 @@ mod tests {
                 .has_memory
         );
         assert_eq!(cache.node(source).unwrap().next, Some(target));
-        assert_eq!(cache.links[source.slot], 0); // The fragment uses a different ABI.
+        assert_ne!(cache.links[source.slot], 0);
         cache.remove(target.slot);
         cache.cold.victim = target.slot;
         assert!(cache.node(target).is_none());
@@ -4118,7 +4199,7 @@ mod tests {
         assert_eq!(replacement.slot, target.slot);
         assert_ne!(replacement.generation, target.generation);
         assert_eq!((cpu.x(0), cpu.pc), (99, 0x1014));
-        assert_eq!(cache.links[source.slot], 0);
+        assert_ne!(cache.links[source.slot], 0);
     }
 }
 

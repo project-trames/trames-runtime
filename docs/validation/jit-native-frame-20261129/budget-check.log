@@ -1,0 +1,13 @@
+FAIL memory-hot               guarded  104.432x / 1.30x
+FAIL memory-hot               private  2.367x / 1.30x
+FAIL memory-hot               readonly 141.785x / 1.30x
+FAIL memory-hot               serial   2.367x / 1.30x
+FAIL memory-stream-512k       guarded  148.661x / 1.30x
+PASS memory-stream-512k       private  1.089x / 1.30x
+FAIL memory-stream-512k       readonly 205.302x / 1.30x
+PASS memory-stream-512k       serial   1.068x / 1.30x
+FAIL memory-two-blocks        guarded  304.277x / 1.30x
+PASS memory-two-blocks        private  1.006x / 1.30x
+FAIL memory-two-blocks        readonly 410.006x / 1.30x
+PASS memory-two-blocks        serial   1.006x / 1.30x
+Memory budget NOT met

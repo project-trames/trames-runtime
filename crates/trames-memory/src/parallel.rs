@@ -1310,7 +1310,10 @@ impl CpuMemory for View {
             .operand_translation(base, if write { Access::Write } else { Access::Read })
             .ok()?;
         let frame = self.snapshot.frame_token(entry.frame);
-        if frame.permissions.execute
+        // Executable bytes are ordinary readable data when guest R is set.
+        // Never export an executable write: it must publish the code epoch at
+        // the canonical store boundary before another compiled instruction.
+        if (frame.permissions.execute && write)
             || self.snapshot.backed_pages.contains(&base)
             || frame.error.is_some()
             || !frame.charge.write_ready()

@@ -593,3 +593,69 @@ fn lazy_cpu_aliases_coalesce_small_vmas_and_keep_unpaid_zeros_unallocated() {
         .is_none());
     assert!(unsafe { view.cpu_native_page(unpaid, false) }.is_none());
 }
+
+#[cfg(feature = "native-code")]
+#[test]
+fn executable_data_exports_keep_read_and_code_write_authority_separate() {
+    use crate::CpuMemory;
+    let base = 0x40000;
+    let span = crate::host_mapping_granule().max(PAGE_SIZE as usize) as u64;
+    for permissions in [
+        Permissions::RX,
+        Permissions {
+            read: true,
+            write: true,
+            execute: true,
+        },
+    ] {
+        let mut memory = Memory::default();
+        memory.map(base, span, Permissions::RW).unwrap();
+        memory
+            .fill_with(base, span as usize, |bytes| bytes.fill(0x37))
+            .unwrap();
+        memory.protect(base, span, permissions).unwrap();
+        {
+            // SAFETY: unique serial owner and an exact protected read loan.
+            let page = unsafe { memory.cpu_native_page(base, false) }.unwrap();
+            assert_ne!(page.read, 0);
+            assert_eq!(page.write, 0);
+            assert_eq!(
+                unsafe { (page.read as *const u64).read() },
+                0x3737373737373737
+            );
+        }
+        assert!(unsafe { memory.cpu_native_page(base, true) }.is_none());
+        assert!(unsafe { memory.cpu_exclusive_page(base, 8) }.is_none());
+        let mut registry = Registry::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        admit(&mut view);
+        {
+            // SAFETY: frozen private view; code/data reads share original R.
+            let page = unsafe { view.cpu_native_page(base, false) }.unwrap();
+            assert_ne!(page.read, 0);
+            assert_eq!(page.write, 0);
+            assert_eq!(
+                unsafe { (page.read as *const u64).read() },
+                0x3737373737373737
+            );
+        }
+        assert!(unsafe { view.cpu_native_page(base, true) }.is_none());
+        assert!(unsafe { view.cpu_exclusive_page(base, 8) }.is_none());
+        let checked = view.instruction_identity();
+        if permissions.write {
+            view.write_array(base, [0x71; 8]).unwrap();
+            assert_ne!(view.instruction_identity(), checked);
+            {
+                let page = unsafe { view.cpu_native_page(base, false) }.unwrap();
+                assert_eq!(
+                    unsafe { (page.read as *const u64).read() },
+                    0x7171717171717171
+                );
+                assert_eq!(page.write, 0);
+            }
+        } else {
+            assert!(view.write_array(base, [0x71; 8]).is_err());
+            assert_eq!(view.instruction_identity(), checked);
+        }
+    }
+}

@@ -2616,7 +2616,7 @@ fn syscall_continuations_use_current_arguments_and_revalidate_code_changes() {
 }
 
 #[test]
-fn cross_page_targets_remain_unlinked() {
+fn cross_page_links_keep_budget_code_and_execute_permission_boundaries() {
     let mut m = memory(&[0x14000400]);
     m.write_array(0x2000, 0xd4000001u32.to_le_bytes()).unwrap();
     m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
@@ -2626,7 +2626,31 @@ fn cross_page_targets_remain_unlinked() {
         c.set_pc(0x1000);
         assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 2));
     }
-    assert_eq!(e.link_stats().linked_blocks, 0);
+    if NATIVE_COMPILED {
+        assert!(e.link_stats().linked_blocks >= 7);
+    }
+    c.set_pc(0x1000);
+    assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 1)), ("yield", 1));
+    assert_eq!(c.pc(), 0x2000);
+    assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 1)), ("syscall", 1));
+
+    m.protect(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x2000, 0x91004400u32.to_le_bytes()).unwrap(); // ADD x0,x0,#17
+    m.write_array(0x2004, 0xd4000001u32.to_le_bytes()).unwrap();
+    m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+    c.set_pc(0x1000);
+    c.set_x(0, 0);
+    assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 3));
+    assert_eq!((c.pc(), c.x(0)), (0x2008, 17));
+
+    m.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
+    c.set_pc(0x1000);
+    c.set_x(0, 0);
+    assert!(matches!(
+        c.run_slice(&mut e, &mut m, 64),
+        SliceOutcome::Fault(_)
+    ));
+    assert_eq!((c.pc(), c.x(0), c.fault_retired()), (0x2000, 0, 1));
 }
 
 #[test]

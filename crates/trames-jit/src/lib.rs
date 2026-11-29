@@ -113,14 +113,16 @@ pub struct LinkStats {
     pub syscall_resumes: u64,
     pub lookups: u64,
 }
-/// Diagnostics updated only by native memory fragments, never scalar/SVC exits.
+/// Diagnostics for native memory fragments and their compatible execution chains.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryStats {
     /// Closed private LL/SC windows executed without a Rust helper between them.
     pub exclusive_windows: u64,
     pub instructions: u64,
     pub staged: u64,
+    /// C entries through the shared memory-capable frame (including scalar links).
     pub fused_entries: u64,
+    /// All blocks in those chains; no extra hot counter distinguishes scalar links.
     pub fused_blocks: u64,
     /// Inline scalar/paired/ordered access through a protected CPU alias.
     pub hardware: u64,

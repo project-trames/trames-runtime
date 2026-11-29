@@ -43,7 +43,7 @@ fn run(cache: &mut Cache, cpu: &mut Cpu, memory: &mut impl CpuMemory, budget: u6
 }
 
 #[test]
-fn compatible_memory_edges_retain_page_loans_without_rust_block_entries() {
+fn compatible_memory_entrys_retain_page_loans_without_rust_block_entries() {
     let mut memory = memory(&[
         0xf9400020, 0x91000400, 0xf9000020, 0x14000005, 0xd503201f, 0xd503201f, 0xd503201f,
         0xd503201f, 0xf9400060, 0x91000c00, 0xf9000060, 0xf1000442, 0x54fffe81, 0xd4000001,
@@ -79,7 +79,7 @@ fn compatible_memory_edges_retain_page_loans_without_rust_block_entries() {
 }
 
 #[test]
-fn incoming_memory_edge_clears_another_blocks_invariant_address_proof() {
+fn incoming_memory_entry_clears_another_blocks_invariant_address_proof() {
     let mut memory = memory(&[
         0xf9400060, 0xf9000060, 0xf9400060, 0x14000005, 0xd503201f, 0xd503201f, 0xd503201f,
         0xd503201f, 0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
@@ -109,12 +109,41 @@ fn incoming_memory_edge_clears_another_blocks_invariant_address_proof() {
 }
 
 #[test]
-fn incompatible_memory_frames_and_scalar_entries_keep_metadata_edges() {
+fn fp_memory_frames_keep_metadata_edges() {
+    let mut words = vec![0xf9400020, 0xf9000020, 0x14000006];
+    words.resize(8, 0xd503201f);
+    words.extend([0x3dc00020, 0x3d800020, 0xd4000001]);
+    let memory = memory(&words);
+    let mut cache = Cache::default();
+    let (from, to) = link(&mut cache, &memory, 0x1000, 0x1020);
+    assert_eq!(cache.node(from).unwrap().next, Some(to));
+    assert_eq!(cache.links[from.slot], 0);
+    cache.connect(to, from, memory.instruction_identity());
+    assert_eq!(cache.links[to.slot], 0);
+    assert!(cache.tails.iter().all(|&entry| entry == 0));
+}
+
+#[test]
+fn guarded_scalar_entries_keep_their_smaller_frame_and_metadata_edges() {
+    let mut memory = memory(&[
+        0xf9400020, 0xf9000020, 0x14000006, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
+        0xd503201f, 0x91000400, 0xd4000001,
+    ]);
+    let mut registry = Default::default();
+    let view = memory.parallel_view(&mut registry).unwrap();
+    assert!(!view.cpu_native_available());
+    let mut cache = Cache::default();
+    let (from, to) = link(&mut cache, &view, 0x1000, 0x1020);
+    assert_eq!(cache.node(from).unwrap().next, Some(to));
+    assert_eq!(cache.links[from.slot], 0);
+}
+
+#[test]
+fn evicting_memory_targets_revokes_native_edges_before_rx_storage_reuse() {
     for target in [
-        vec![0xf9400020, 0xd4000001],             // read-only affine region
-        vec![0xb9400020, 0xb9000020, 0xd4000001], // different width
-        vec![0x3dc00020, 0x3d800020, 0xd4000001], // FP/SIMD frame
-        vec![0x91000400, 0xd4000001],             // smaller scalar frame
+        [0xf9400020, 0xf9000020, 0xd4000001],
+        [0xb9400020, 0xb9000020, 0xd4000001],
+        [0xf9400020, 0xf9400020, 0xd4000001],
     ] {
         let mut words = vec![0xf9400020, 0xf9000020, 0x14000006];
         words.resize(8, 0xd503201f);
@@ -122,33 +151,325 @@ fn incompatible_memory_frames_and_scalar_entries_keep_metadata_edges() {
         let memory = memory(&words);
         let mut cache = Cache::default();
         let (from, to) = link(&mut cache, &memory, 0x1000, 0x1020);
-        assert_eq!(cache.node(from).unwrap().next, Some(to));
+        assert_ne!(cache.links[from.slot], 0);
+        cache.remove(to.slot);
         assert_eq!(cache.links[from.slot], 0);
-        cache.connect(to, from, memory.instruction_identity());
-        assert_eq!(cache.links[to.slot], 0);
-        assert!(cache.tails.iter().all(|&entry| entry == 0));
+        assert!(cache.node(from).unwrap().memory_entry.is_none());
+        assert!(cache.node(from).unwrap().next.is_none());
+        assert!(cache.node(to).is_none());
+        cache.cold.victim = to.slot;
+        let replacement = cache
+            .lookup(&memory, 0x1024, 64, 24, memory.instruction_identity())
+            .unwrap();
+        assert_eq!(replacement.slot, to.slot);
+        assert_ne!(replacement.generation, to.generation);
+        assert_eq!(cache.links[from.slot], 0);
+    }
+}
+
+fn mixed_width_words() -> Vec<u32> {
+    let mut words = vec![0xd503201f; 22];
+    words[..4].copy_from_slice(&[0xf9400020, 0x91000400, 0xf9000020, 0x14000005]);
+    words[8..11].copy_from_slice(&[0x39400064, 0x8b0400a5, 0x14000006]);
+    words[16..22].copy_from_slice(&[
+        0x79400066, 0x110004c6, 0x79000066, 0xf1000442, 0x54fffd81, 0xd4000001,
+    ]);
+    words
+}
+
+#[test]
+fn alternating_edges_reuse_the_targets_published_shape_entry() {
+    let mut words = vec![0xd503201f; 20];
+    words[..3].copy_from_slice(&[0xf9400020, 0xf9000020, 0xd61f0100]);
+    words[8..10].copy_from_slice(&[0x39400064, 0x17fffff7]);
+    words[16..19].copy_from_slice(&[0xb9400066, 0xb9000066, 0x17ffffee]);
+    let memory = memory(&words);
+    let mut cache = Cache::default();
+    let (source, a) = link(&mut cache, &memory, 0x1000, 0x1020);
+    let a_entry = cache.links[source.slot];
+    let (_, b) = link(&mut cache, &memory, 0x1000, 0x1040);
+    let b_entry = cache.links[source.slot];
+    assert_ne!(a_entry, b_entry);
+    let published_words = cache.compilation_stats().host_words;
+    for _ in 0..100 {
+        cache.connect(source, a, memory.instruction_identity());
+        assert_eq!(cache.links[source.slot], a_entry);
+        cache.connect(source, b, memory.instruction_identity());
+        assert_eq!(cache.links[source.slot], b_entry);
+    }
+    assert_eq!(cache.compilation_stats().host_words, published_words);
+    cache.remove(a.slot);
+    // B is still selected; retiring another cached shape must not revoke it.
+    assert_eq!(cache.links[source.slot], b_entry);
+    cache.remove(b.slot);
+    assert_eq!(cache.links[source.slot], 0);
+}
+
+#[test]
+fn native_memory_edges_cross_code_pages_under_the_same_global_identity() {
+    let first = [0xf9400020, 0x91000400, 0xf9000020, 0x140003fd];
+    let second: [u32; 6] = [
+        0xb9400060, 0x11000c00, 0xb9000060, 0xf1000442, 0x54ff7f81, 0xd4000001,
+    ];
+    let make = || {
+        let mut m = memory(&first);
+        m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        for (i, word) in second.iter().enumerate() {
+            m.write_array(0x2000 + i as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+        m
+    };
+    for budget in [1, 7, 64, 20000] {
+        let mut actual = make();
+        let mut expected = make();
+        let mut registry = Default::default();
+        let mut view = actual.parallel_view(&mut registry).unwrap();
+        // SAFETY: this test owns every mm root and its sole View.
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+        let mut cache = Cache::default();
+        let (a, b) = link(&mut cache, &view, 0x1000, 0x2000);
+        assert_ne!(cache.node(a).unwrap().page, cache.node(b).unwrap().page);
+        link(&mut cache, &view, 0x2000, 0x1000);
+        assert_ne!(cache.links[a.slot], 0);
+        assert_ne!(cache.links[b.slot], 0);
+        cache.active = Some((view.instruction_identity(), 24));
+        let mut cpu = Cpu::new(0x1000, 0x40010);
+        cpu.set_x(1, 0x40000);
+        cpu.set_x(3, 0x41000);
+        cpu.set_x(2, 1000);
+        cpu.set_nzcv(0xb);
+        let mut reference = cpu.clone();
+        let mut retired = 0;
+        loop {
+            let run = cache.execute(&mut cpu, &mut view, budget).unwrap();
+            assert!(run.instructions > 0 && run.instructions <= budget);
+            reference.run_slice(&mut expected, run.instructions);
+            retired += run.instructions;
+            assert_eq!(cpu.architectural_state(), reference.architectural_state());
+            for address in [0x40000, 0x41000] {
+                assert_eq!(
+                    view.read_array::<16>(address).unwrap(),
+                    expected.read_array::<16>(address).unwrap()
+                );
+            }
+            if run.exit == Exit::Syscall {
+                break;
+            }
+        }
+        assert_eq!(retired, 9001);
+        if budget == 20000 {
+            assert!(cache.links_stats.entries <= 3);
+        }
     }
 }
 
 #[test]
-fn evicting_memory_targets_revokes_native_edges_before_rx_storage_reuse() {
-    let mut words = vec![0xf9400020, 0xf9000020, 0x14000006];
-    words.resize(8, 0xd503201f);
-    words.extend([0xf9400020, 0xf9000020, 0xd4000001]);
-    let memory = memory(&words);
-    let mut cache = Cache::default();
-    let (from, to) = link(&mut cache, &memory, 0x1000, 0x1020);
-    assert_ne!(cache.links[from.slot], 0);
-    cache.remove(to.slot);
-    assert_eq!(cache.links[from.slot], 0);
-    assert!(cache.node(to).is_none());
-    cache.cold.victim = to.slot;
-    let replacement = cache
-        .lookup(&memory, 0x1024, 64, 24, memory.instruction_identity())
+fn a_code_store_revokes_cross_page_links_before_running_a_changed_target() {
+    let mut memory = memory(&[0xb94000a6, 0xb90000a4, 0x140003fe]); // read code, write code, B 0x2000
+    memory
+        .map(
+            0x2000,
+            PAGE_SIZE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: true,
+            },
+        )
         .unwrap();
-    assert_eq!(replacement.slot, to.slot);
-    assert_ne!(replacement.generation, to.generation);
-    assert_eq!(cache.links[from.slot], 0);
+    memory
+        .write_array(0x2000, 0x91000400u32.to_le_bytes())
+        .unwrap(); // old ADD #1
+    memory
+        .write_array(0x2004, 0xd4000001u32.to_le_bytes())
+        .unwrap();
+    let mut cpu = Cpu::new(0x1000, 0);
+    cpu.set_x(0, 10);
+    cpu.set_x(4, 0x91001c00);
+    cpu.set_x(5, 0x2000); // new ADD #7
+    let mut cache = Cache::default();
+    let (from, to) = link(&mut cache, &memory, 0x1000, 0x2000);
+    assert_ne!(cache.links[from.slot], 0);
+    let checked = memory.instruction_identity();
+    cache.active = Some((checked, 24));
+    assert_eq!(run(&mut cache, &mut cpu, &mut memory, 64), 5);
+    assert_ne!(memory.instruction_identity(), checked);
+    assert_eq!((cpu.x(0), cpu.pc), (17, 0x2008));
+    assert_eq!(cpu.x(6), 0x91000400);
+    assert!(cache.node(to).is_none());
+    assert_eq!(
+        cache.nodes[to.slot].as_ref().unwrap().checked,
+        memory.instruction_identity()
+    );
+    assert_eq!(
+        memory.read_array::<4>(0x2000).unwrap(),
+        0x91001c00u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn executable_constant_tables_use_hardware_reads_without_code_write_admission() {
+    let mut memory = memory(&[0xb9400020, 0x8b0000a5, 0xf1000442, 0x54ffffa1, 0xd4000001]);
+    memory.write_array(0x40000, 17u32.to_le_bytes()).unwrap();
+    memory.protect(0x40000, PAGE_SIZE, Permissions::RX).unwrap();
+    let mut registry = Default::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    // SAFETY: this test owns every mm root and its sole View.
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+    let mut cache = Cache::default();
+    link(&mut cache, &view, 0x1000, 0x1000);
+    let checked = view.instruction_identity();
+    cache.active = Some((checked, 24));
+    let mut cpu = Cpu::new(0x1000, 0);
+    cpu.set_x(1, 0x40000);
+    cpu.set_x(2, 1000);
+    assert_eq!(run(&mut cache, &mut cpu, &mut view, 10000), 4001);
+    assert_eq!(cpu.x(5), 17000);
+    assert_eq!(view.instruction_identity(), checked);
+    assert_eq!(cache.memory_stats().instructions, 1000);
+    assert!(cache.memory_stats().hardware >= 999);
+    assert!(cache.memory_stats().direct >= 999);
+    assert_eq!(view.read_array::<4>(0x40000).unwrap(), 17u32.to_le_bytes());
+    assert!(view.write_array(0x40000, [0; 4]).is_err());
+}
+
+#[test]
+fn unstable_helpers_drop_the_sole_prior_export_without_scanning_the_page_cache() {
+    let mut memory = memory(&[0xf9400020, 0xf9000020, 0xd4000001]);
+    assert!(!memory.cpu_native_stable());
+    let load = crate::memory_ops::Operation::compile(&memory, 0x1000)
+        .unwrap()
+        .unwrap();
+    let store = crate::memory_ops::Operation::compile(&memory, 0x1004)
+        .unwrap()
+        .unwrap();
+    let mut cache = Cache::default();
+    let checked = memory.instruction_identity();
+    let from = cache.lookup(&memory, 0x1000, 64, 24, checked).unwrap();
+    let mut cpu = Cpu::new(0x1000, 0);
+    let frame = Frame {
+        remaining: 64,
+        blocks: 0,
+        pc: 0x1000,
+        syscall: 0,
+        last_slot: NO_SLOT,
+        links: cache.links.as_ptr(),
+        epochs: [std::ptr::null(); 3],
+        expected: [0; 3],
+        link_pcs: cache.link_pcs.as_ptr(),
+        sp: 0,
+        nzcv: 0,
+    };
+    let mut fused = cache.memory_frame::<_, false>(&mut cpu, &mut memory, from, frame);
+    for address in [0x40000, 0x41000, 0x40000, 0x41000] {
+        for op in [&load, &store] {
+            // SAFETY: the test owns the exact typed frame, CPU and Memory.
+            // No native code or old register-bank loan is accessed while the
+            // helper reborrows them and refreshes its register pointer.
+            unsafe {
+                (*fused.cpu).set_x(1, address);
+                assert_eq!(memory_access::<_, true, false>(&mut fused, op, 64, 0, 0), 1);
+            }
+            assert_eq!(fused.last_export, operand_slot(address));
+            assert_eq!(fused.pages.iter().filter(|p| p.tag != u64::MAX).count(), 1);
+            assert_eq!(fused.pages[fused.last_export].tag, address);
+        }
+    }
+}
+
+#[test]
+fn hardware_edges_change_width_and_direction_inside_one_native_frame() {
+    let mut actual = memory(&mixed_width_words());
+    let mut registry = Default::default();
+    let mut view = actual.parallel_view(&mut registry).unwrap();
+    // SAFETY: this test owns every mm root and its sole View.
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+    let mut expected = memory(&mixed_width_words());
+    let mut reference = Cpu::new(0x1000, 0x40010);
+    reference.set_x(1, 0x40000);
+    reference.set_x(2, 1000);
+    reference.set_x(3, 0x41000);
+    reference.set_nzcv(0xb);
+    let mut cpu = reference.clone();
+    let mut cache = Cache::default();
+    for (from, to) in [(0x1000, 0x1020), (0x1020, 0x1040), (0x1040, 0x1000)] {
+        let (from, to) = link(&mut cache, &view, from, to);
+        let node = cache.node(to).unwrap();
+        assert!(node.memory_entry.is_some());
+        assert_ne!(
+            cache.links[from.slot],
+            cache.node(to).unwrap().block.as_ref().unwrap().entry()
+        );
+    }
+    cache.active = Some((view.instruction_identity(), 24));
+    assert_eq!(run(&mut cache, &mut cpu, &mut view, 20000), 12001);
+    assert!(matches!(
+        reference.run_slice(&mut expected, 20000),
+        SliceOutcome::Syscall {
+            instructions: 12001
+        }
+    ));
+    assert_eq!(cpu.architectural_state(), reference.architectural_state());
+    for address in [0x40000, 0x41000] {
+        assert_eq!(
+            view.read_array::<16>(address).unwrap(),
+            expected.read_array::<16>(address).unwrap()
+        );
+    }
+    // All three unlike descriptors chain natively; only the final conditional
+    // fallthrough/SVC may return to the runner. No per-block C entry survives.
+    assert!(cache.links_stats.entries <= 3);
+    assert!(cache.links_stats.linked_blocks >= 2998);
+    assert!(cache.cold.memory.hardware > 4900);
+    cache.unlink_all();
+    assert!(cache
+        .nodes
+        .iter()
+        .flatten()
+        .all(|node| node.memory_entry.is_none()));
+}
+
+#[test]
+fn mixed_hardware_edges_keep_exact_state_at_every_short_slice_boundary() {
+    for budget in (1..=25).chain([64]) {
+        let mut actual = memory(&mixed_width_words());
+        let mut expected = memory(&mixed_width_words());
+        let mut registry = Default::default();
+        let mut view = actual.parallel_view(&mut registry).unwrap();
+        // SAFETY: this test owns every mm root and its sole View.
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+        let mut engine = crate::Engine::default();
+        let mut reference = Cpu::new(0x1000, 0x40010);
+        reference.set_x(1, 0x40000);
+        reference.set_x(2, 3);
+        reference.set_x(3, 0x41000);
+        reference.set_nzcv(0xb);
+        let mut cpu = crate::Cpu::new(0, 0);
+        cpu.restore_architectural_state(&reference.architectural_state());
+        loop {
+            let a = cpu.run_slice(&mut engine, &mut view, budget);
+            let b = reference.run_slice(&mut expected, budget);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "budget={budget}");
+            assert_eq!(
+                cpu.architectural_state(),
+                reference.architectural_state(),
+                "budget={budget}"
+            );
+            for address in [0x40000, 0x41000] {
+                assert_eq!(
+                    view.read_array::<16>(address).unwrap(),
+                    expected.read_array::<16>(address).unwrap()
+                );
+            }
+            if matches!(a, SliceOutcome::Syscall { .. }) {
+                break;
+            }
+            assert!(matches!(a, SliceOutcome::Yield { .. }));
+        }
+        assert_eq!(engine.stats.fallback_instructions, 0);
+    }
 }
 
 #[test]
@@ -267,14 +588,26 @@ fn warm_memory_links_keep_exact_state_at_every_short_slice_boundary() {
 
 #[test]
 fn chained_memory_returns_balance_the_host_frame_on_success_budget_and_fault() {
-    for (hardware, path) in [false, true]
-        .into_iter()
-        .flat_map(|h| (0..3).map(move |p| (h, p)))
-    {
-        let mut memory = memory(&[
+    for (hardware, path, variant, scalar_source) in [false, true].into_iter().flat_map(|h| {
+        (0..3).flat_map(move |p| (0..4).flat_map(move |v| [false, true].map(move |s| (h, p, v, s))))
+    }) {
+        if ((scalar_source || variant == 3) && !hardware) || (path == 2 && variant == 3) {
+            continue;
+        }
+        let mut words = vec![
             0xf9400060, 0xf9000060, 0x14000006, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
-            0xd503201f, 0xf9400020, 0xf9000020, 0xd4000001,
-        ]);
+            0xd503201f,
+        ];
+        if scalar_source {
+            words[..2].copy_from_slice(&[0x91000400, 0x91000063]);
+        }
+        words.extend(match variant {
+            0 => [0xf9400020, 0xf9000020, 0xd4000001],
+            1 => [0xb9400020, 0xb9000020, 0xd4000001],
+            2 => [0x39400020, 0x39400020, 0xd4000001],
+            _ => [0x91000400, 0x910004a5, 0xd4000001],
+        });
+        let mut memory = memory(&words);
         let mut registry = Default::default();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         // SAFETY: this test owns every mm root and its sole View.

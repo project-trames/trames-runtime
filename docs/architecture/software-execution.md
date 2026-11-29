@@ -80,7 +80,7 @@ no memory/epoch pointers after returning. An epoch change unwinds the chain and
 invalidates links before revalidation. Mapping/permission changes between
 entries use the existing checked memory identities.
 
-A terminal SVC preserves its lightweight scalar entry. For stable same-page code,
+A terminal SVC preserves its lightweight scalar entry. For globally checked frozen code,
 a fixed ordinary block followed by an SVC block can tail-jump directly into the
 latter's scalar entry when the complete pair fits the budget. Mutable code keeps
 per-block epoch guards. Every SVC still returns to the ordinary Runtime syscall
@@ -124,7 +124,7 @@ is introduced.
 A dynamic block publishes its selected guest PC and follows its stable RW link
 only if that PC matches the resolved edge. Register branches never jump to a
 raw guest address as host code. Cold resolution still enforces checked identity,
-same-page ownership, canonical budgets and generation handles. Both conditional
+whole-mm code ownership, canonical budgets and generation handles. Both conditional
 outcomes remain exact; repeated loop edges chain natively, while a different
 outcome returns to normal lookup. Original guest bytes and published RX words
 remain unchanged.
@@ -170,14 +170,14 @@ Same-block backedges stay inside the native entry through the existing budget
 and epoch guards. LDR and STR still release independent borrows: merging code
 never makes their read/modify/write algorithm atomic. Unknown epoch embeddings
 retain the existing single-access path. Helper-bearing blocks keep a separate
-entry-frame ABI. Cold links may connect two memory GPR blocks with the same
-helper/frame ABI under the existing same-page, code-generation and canonical-target
-rules. Hardware-alias blocks additionally match affine direction and maximum
-operand width; guarded helper blocks retain their original per-operation borrows
-and can use different widths. Such jumps share the entry's balanced AAPCS64
+entry-frame ABI. Cold links connect GPR blocks under their common helper/frame
+ABI, whole-mm code identity and canonical-target rules. Hardware-mode integer
+blocks share that ABI, and cached target entries handle changes in affine
+direction or maximum width. Guarded helper blocks retain their original
+per-operation borrows. Such jumps share the entry's balanced AAPCS64
 frame and any valid page loans; hardware entries reset a preceding block's
 effective-address proof, while a verified self-backedge retains its own.
-Scalar/FP frame transitions and incompatible memory blocks retain typed Rust
+Software-mode scalar/FP frame transitions and incompatible memory blocks retain typed Rust
 boundaries. Incoming native links are revoked before any RX target is evicted.
 Boxed decoded operands remain stable and worker-owned
 until the code node is evicted. The existing node/block limits bound the cache.
@@ -209,13 +209,20 @@ the shared memory model; the remaining guest address is compared in full, never
 masked into a host arena or a different guest page.
 
 Cold entry admission selects this lowering. Direct Memory exports only unique,
-resident, anonymous, non-executable pages with a protected alias, and discards
+resident, anonymous pages with a protected alias, and discards
 all operands before the next checked helper. Frozen worker Views retain operands
 across scalar helpers only under existing private-epoch admission: one actor can
 read/write eligible private pages; multiple actors may read immutable pages.
 Shared writable/COW pages, backing providers, unpaid pages, userfault/async policy
 and software-only host-page groups decline. The existing checked lowering stays
 available, including its permissions, independent read/store borrows and staging.
+
+Guest-readable executable pages may supply read-only exports too: RX constant
+tables are ordinary data reads. Guest R remains required, and an executable page
+never supplies a write or exclusive alias, including RWX pages. Code stores keep
+their canonical publication/epoch boundary, revoke old compiled links and cannot
+gain write admission from an earlier native read. Backing, residency, ownership
+and large-host-page constraints apply equally to these reads.
 
 A successful checked store admits further writes and publishes private-page dirty
 fragments/reservation invalidation once before returning the alias. No write
@@ -244,8 +251,9 @@ page size remains 4 KiB. iPad/interpreter builds do not enable `native-code` or
 compile the JIT/executable allocator. The scalar/SVC frame and tail fast path
 remain separate from the larger helper frame.
 
-`MemoryStats::hardware` counts actual inline accesses; other public instruction,
-staging and fused-entry counts retain their meanings. See
+`MemoryStats::hardware` counts actual inline accesses. Instruction/staging counts
+remain access counts; fused-entry/block diagnostics include scalar links that
+run under the shared memory-capable frame described below. See
 [hardware-memory validation](../validation/jit-hardware-memory-20261128.md).
 
 See [fusion validation and complete measurements](../validation/jit-memory-fusion-20261127.md).
@@ -282,9 +290,10 @@ the final proof must cover the first operand width. First entry and helper
 recovery have x23=0 and recheck. This is a cold proof; it adds no per-instruction
 ISA probes, register-version counters, new CPU state or synchronization.
 
-Hardware-memory entries save x19..x23 in a balanced 48-byte AAPCS64 frame and
-restore them on normal, helper/fault, epoch and budget returns. Scalar/SVC entries
-retain their original frame/layout and tail path. Exact native fault recovery
+Hardware-mode guarded GPR entries save x19..x23 in a balanced 48-byte AAPCS64
+frame and restore them on normal, helper/fault, epoch and budget returns. Their
+independent scalar/SVC fast entries retain their original layout and tail path.
+Guarded software-memory mode retains its smaller scalar frame. Exact native fault recovery
 sites cover reused addresses as well as region/page-cache accesses; all routes
 preserve guest NZCV and retire result/SP/base changes only after success.
 
@@ -319,6 +328,75 @@ while other memory classes and real gzip do not. The
 measured scope and remaining work. `scripts/check-jit-host-cost.py` checks the
 recorded memory budget offline and currently reports failure for the whole
 matrix; it adds no product runtime checks.
+
+### Shared native GPR frame and cached shape entries
+
+In hardware-alias modes, guarded integer and memory blocks share the same
+outer native frame, helper ABI and chain entry. Memory-to-integer and
+integer-to-memory edges can remain in generated code. A lone scalar block or
+terminal SVC still takes its independent fast entry; it does not initialize the
+larger memory frame. FP/SIMD scopes and software-memory scalar frames retain
+their original typed boundaries.
+
+Different memory widths and load-only/mixed directions are descriptor shapes,
+not incompatible helper ABIs. A target-owned W^X shape entry clears the old
+affine union and initializes its width/direction before tail-jumping to the
+normal guarded entry. Scalar predecessors use it because they may inherit any
+earlier descriptor. Page-cache loans retain their independent read/write rights;
+the target clears its own invariant-address proof. Register state, NZCV, budget,
+epoch guards and the existing host stack stay live without a C return.
+
+Each target publishes this entry at most once while cached. Switching a
+conditional predecessor's selected edge reuses the same target entry, with no
+allocation, cache flush or executable-page permission change. Eviction revokes
+all incoming body/shape links before either RX mapping is unmapped; generation
+handles prevent stale metadata continuations from reviving replacement slots.
+No borrowed alias pointer is retained by a shape entry. See the
+[correctness and application measurements](../validation/jit-native-frame-20261129.md).
+
+Native links may cross guest code pages. Both full canonical blocks must have
+been checked against the same whole-mm instruction identity and epoch mask.
+`CpuMemory::instruction_epochs` covers every possible in-borrow identity change;
+existing native guards and helper identity exits apply across pages equally.
+Per-page tokens still avoid cold recompilation of an unchanged page, and code
+writes, mapping changes, exact-budget prefixes and typed FP boundaries retain
+their original behavior. No additional hot code-identity check is introduced.
+
+The folded operand page cache has 512 entries instead of 64 (16 KiB of rows per
+memory-capable frame). The generated probe widens the same UBFX index and adds
+no instruction or rights check. Each row still has its complete guest page tag
+and separate read/write aliases. Stable View loans retain this cache within the
+runner. Unstable Memory retains at most its most recent export: a helper clears
+that exact slot before reborrowing, rather than scanning the enlarged array.
+An exclusive helper under a stable View still drops all earlier loans.
+
+### Packed executable fragments
+
+Each native cache owns a code arena. Small main blocks and their cached shape
+entries share host pages with 64-byte fragment alignment, rather than each tiny
+fragment starting at the same offset in a separate page. Large fragments keep
+dedicated mappings; the original worst-case bound of one host page per surviving
+small fragment is unchanged. This arena contains translated host instructions;
+it does not reserve guest virtual addresses or change guest pointers/bytes.
+
+Publication happens only while that cache has no executing or suspended native
+frame. Lookup and connect occur before entry or after the complete native return;
+independent/reentrant engines have different arenas, and standalone leaf helpers
+keep independent mappings. Rc ownership makes code thread-affine. No entry-time
+test, global lock, coordinator or runtime feature dispatch is added.
+
+Appending temporarily changes the quiescent page from RX to RW, writes only its
+unpublished tail, publishes the new instruction range and restores RX before
+returning. Existing words and function addresses never change; no mapping is
+writable and executable together. A failed append restores RX and falls back to
+a new page. If an existing page cannot regain RX even on the restoration retry,
+the allocator aborts instead of returning callable NX handles. The tests inject
+a recoverable RX failure and verify old code still executes with RX protection.
+
+Every fragment retains its own exact fault-site token and a page owner. Eviction
+revokes incoming links, retires that fragment's token and drops its owner; the
+mapping is unmapped after the final fragment. Weak arena cursors do not retain
+evicted pages, and large mappings never pin small survivors.
 
 ### Paired and ordered native memory
 

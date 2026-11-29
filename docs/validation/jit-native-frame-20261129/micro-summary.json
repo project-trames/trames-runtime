@@ -1,0 +1,322 @@
+[
+  {
+    "backend": "native",
+    "mode": "direct",
+    "workload": "integer-33",
+    "median_ns": 1750229.5,
+    "process_medians_ns": [
+      1764064,
+      1744855,
+      1741104,
+      1762146,
+      1741480,
+      1737562,
+      1755604,
+      1768729
+    ]
+  },
+  {
+    "backend": "native",
+    "mode": "direct",
+    "workload": "memory-hot",
+    "median_ns": 80980.0,
+    "process_medians_ns": [
+      54793,
+      191461,
+      55334,
+      110543,
+      54793,
+      106626,
+      191419,
+      54834
+    ]
+  },
+  {
+    "backend": "native",
+    "mode": "direct",
+    "workload": "memory-two-blocks",
+    "median_ns": 14333.0,
+    "process_medians_ns": [
+      14542,
+      14334,
+      14333,
+      14333,
+      14333,
+      13709,
+      14334,
+      14333
+    ]
+  },
+  {
+    "backend": "native",
+    "mode": "direct",
+    "workload": "memory-stream-512k",
+    "median_ns": 14334.0,
+    "process_medians_ns": [
+      14334,
+      14375,
+      13750,
+      14333,
+      15000,
+      14375,
+      14334,
+      14333
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "serial",
+    "workload": "integer-33",
+    "median_ns": 1757792.5,
+    "process_medians_ns": [
+      1756106,
+      1758397,
+      1757855,
+      1757730,
+      1761729,
+      1757605,
+      1771604,
+      1757270
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "guarded",
+    "workload": "integer-33",
+    "median_ns": 1756750.0,
+    "process_medians_ns": [
+      1755606,
+      1756938,
+      1754646,
+      1766605,
+      1757854,
+      1743146,
+      1757562,
+      1756562
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "private",
+    "workload": "integer-33",
+    "median_ns": 1757709.0,
+    "process_medians_ns": [
+      1748230,
+      1762731,
+      1770147,
+      1757522,
+      1751021,
+      1768938,
+      1746562,
+      1757896
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "readonly",
+    "workload": "integer-33",
+    "median_ns": 1759897.0,
+    "process_medians_ns": [
+      1762439,
+      1738897,
+      1756897,
+      1757355,
+      1771813,
+      1764105,
+      1765854,
+      1735645
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "serial",
+    "workload": "memory-hot",
+    "median_ns": 191689.5,
+    "process_medians_ns": [
+      199794,
+      191669,
+      191711,
+      191669,
+      191627,
+      191710,
+      191669,
+      202336
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "guarded",
+    "workload": "memory-hot",
+    "median_ns": 8456915.0,
+    "process_medians_ns": [
+      8741443,
+      8502065,
+      8420145,
+      8349977,
+      8401810,
+      8493685,
+      8345015,
+      8594351
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "private",
+    "workload": "memory-hot",
+    "median_ns": 191669.0,
+    "process_medians_ns": [
+      191669,
+      191627,
+      191711,
+      69126,
+      192836,
+      191627,
+      191669,
+      191710
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "readonly",
+    "workload": "memory-hot",
+    "median_ns": 11481743.5,
+    "process_medians_ns": [
+      11583104,
+      11460268,
+      11468974,
+      11425973,
+      11494513,
+      11508012,
+      11392384,
+      11555052
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "serial",
+    "workload": "memory-two-blocks",
+    "median_ns": 14417.0,
+    "process_medians_ns": [
+      14417,
+      29334,
+      14417,
+      15167,
+      14417,
+      14417,
+      14458,
+      14375
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "guarded",
+    "workload": "memory-two-blocks",
+    "median_ns": 4361199.5,
+    "process_medians_ns": [
+      4247179,
+      4322887,
+      4399512,
+      4200760,
+      4418220,
+      4470678,
+      4253133,
+      4488261
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "private",
+    "workload": "memory-two-blocks",
+    "median_ns": 14417.0,
+    "process_medians_ns": [
+      14375,
+      14417,
+      14416,
+      14500,
+      29292,
+      14417,
+      14542,
+      14376
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "readonly",
+    "workload": "memory-two-blocks",
+    "median_ns": 5876613.5,
+    "process_medians_ns": [
+      5862657,
+      5942033,
+      5970615,
+      5770987,
+      5890570,
+      5931863,
+      5844944,
+      5856360
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "serial",
+    "workload": "memory-stream-512k",
+    "median_ns": 15312.0,
+    "process_medians_ns": [
+      15250,
+      16708,
+      15250,
+      15333,
+      15333,
+      15250,
+      15334,
+      15291
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "guarded",
+    "workload": "memory-stream-512k",
+    "median_ns": 2130901.0,
+    "process_medians_ns": [
+      2118444,
+      2178319,
+      2183860,
+      2128276,
+      2133526,
+      2118858,
+      2117233,
+      2154567
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "private",
+    "workload": "memory-stream-512k",
+    "median_ns": 15604.5,
+    "process_medians_ns": [
+      15625,
+      14917,
+      15625,
+      15625,
+      15626,
+      15584,
+      15583,
+      15584
+    ]
+  },
+  {
+    "backend": "jit",
+    "mode": "readonly",
+    "workload": "memory-stream-512k",
+    "median_ns": 2942806.0,
+    "process_medians_ns": [
+      2967037,
+      2905952,
+      2921369,
+      2949328,
+      2971994,
+      2981411,
+      2886867,
+      2936284
+    ]
+  }
+]

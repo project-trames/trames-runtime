@@ -1,0 +1,56 @@
+{
+  "records": 31,
+  "memory": {
+    "exclusive_windows": 0,
+    "instructions": 1374146451,
+    "staged": 9,
+    "fused_entries": 106605766,
+    "fused_blocks": 1068498242,
+    "hardware": 1351387397,
+    "direct": 74643029
+  },
+  "links": {
+    "entries": 106712596,
+    "linked_blocks": 961892476,
+    "syscall_resumes": 10027,
+    "lookups": 106908940
+  },
+  "returns": [
+    544,
+    1813,
+    0,
+    0,
+    2852,
+    248,
+    19169843,
+    1831494,
+    5420,
+    5826,
+    0,
+    0,
+    30238,
+    9356,
+    83618998,
+    1458778
+  ],
+  "exports": [
+    22759399,
+    0,
+    0,
+    0,
+    26201,
+    7350965,
+    203967,
+    15178266
+  ],
+  "export_indexes": [
+    "attempts",
+    "executable write",
+    "backed",
+    "error",
+    "write readiness",
+    "private owner unavailable",
+    "CPU alias unavailable",
+    "success"
+  ]
+}
