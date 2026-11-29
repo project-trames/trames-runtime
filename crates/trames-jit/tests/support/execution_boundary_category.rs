@@ -256,7 +256,10 @@ fn stale_linked_scalar_entries_reuse_unchanged_pages_without_interpreter_fetch_o
                 "revalidation needs no decoder for an unchanged page"
             );
             assert_eq!(engine.compilation_stats().blocks, blocks);
-            assert!(engine.link_stats().entries - entries >= 3);
+            // One empty invalidation attempt plus a successful native entry.
+            // The resident ABI can now keep both scalar iterations in that
+            // entry; it no longer needs an extra block-boundary C return.
+            assert!(engine.link_stats().entries - entries >= 2);
             assert_text(&m.memory, &words);
         }
     }

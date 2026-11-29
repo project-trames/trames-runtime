@@ -262,6 +262,7 @@ pub(super) fn finish(
             has_vector: false,
             has_hardware: false,
             counts_memory: false,
+            pinned: false,
             unified: false,
             instructions: count,
             next_pc: next,

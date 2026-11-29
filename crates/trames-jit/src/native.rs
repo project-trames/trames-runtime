@@ -27,6 +27,8 @@ use code_arena::Arena as CodeArena;
 mod exclusive;
 #[path = "mops.rs"]
 mod mops;
+#[path = "pinned.rs"]
+mod pinned;
 #[path = "session.rs"]
 mod session;
 
@@ -44,11 +46,11 @@ const PREFIX_SLOT: usize = CACHE_LIMIT - 1;
 const _: () = assert!(PREFIX_SLOT > 0);
 const NO_SLOT: u64 = CACHE_LIMIT as u64;
 const IBTC_SLOTS: usize = 512;
-// The two ABI classes own independent tables until lazy FP/frame unification.
+// Legacy scalar/memory and pinned entries have independent target tables.
 const IBTC_BASE: usize = CACHE_LIMIT * 2;
-const LINK_WORDS: usize = IBTC_BASE + IBTC_SLOTS * 2 * 2;
-fn ibtc_slot(pc: u64, counted: bool) -> usize {
-    IBTC_BASE + (usize::from(counted) * IBTC_SLOTS + (pc as usize >> 2) % IBTC_SLOTS) * 2
+const LINK_WORDS: usize = IBTC_BASE + IBTC_SLOTS * 2 * 3;
+fn ibtc_class_slot(pc: u64, class: usize) -> usize {
+    IBTC_BASE + (class * IBTC_SLOTS + (pc as usize >> 2) % IBTC_SLOTS) * 2
 }
 fn empty_links() -> Box<[usize; LINK_WORDS]> {
     let mut links: Box<[usize; LINK_WORDS]> = vec![0; LINK_WORDS]
@@ -108,6 +110,7 @@ struct Block {
     has_hardware: bool,
     counts_memory: bool,
     unified: bool,
+    pinned: bool,
     instructions: u64,
     next_pc: u64,
     syscall: bool,
@@ -188,16 +191,28 @@ impl Block {
     }
     fn entry(&self) -> usize {
         self.code.pointer as usize
-            + if self.counts_memory {
+            + if self.pinned {
+                0
+            } else if self.counts_memory {
                 DIRECT_CHAIN_ENTRY
             } else {
                 CHAIN_ENTRY
             }
     }
+    fn has_scalar_fast(&self) -> bool {
+        if self.pinned {
+            self.fast_offset != 0
+        } else {
+            !self.has_memory
+        }
+    }
     fn scalar_entry(&self) -> usize {
         self.code.pointer as usize + self.fast_offset
     }
     fn shares_memory_frame(&self, other: &Self) -> bool {
+        if self.pinned || other.pinned {
+            return self.pinned && other.pinned;
+        }
         if self.unified && other.unified {
             return true;
         }
@@ -205,6 +220,13 @@ impl Block {
             && !other.has_vector
             && self.has_hardware == other.has_hardware
             && (self.has_hardware || (self.has_memory && other.has_memory))
+    }
+    fn abi_class(&self) -> usize {
+        if self.pinned {
+            2
+        } else {
+            usize::from(self.counts_memory)
+        }
     }
 }
 pub(super) struct Executed {
@@ -558,7 +580,7 @@ impl Cache {
                 }
             }
             if let Some(block) = &node.block {
-                let row = ibtc_slot(node.key.0, block.counts_memory);
+                let row = ibtc_class_slot(node.key.0, block.abi_class());
                 if self.links[row] == node.key.0 as usize && self.links[row + 1] == block.entry() {
                     self.links[row] = usize::MAX;
                     self.links[row + 1] = 0;
@@ -587,7 +609,7 @@ impl Cache {
         let (pc, entry, row) = (
             node.key.0,
             block.entry(),
-            ibtc_slot(node.key.0, block.counts_memory),
+            ibtc_class_slot(node.key.0, block.abi_class()),
         );
         self.links[row] = pc as usize;
         self.links[row + 1] = entry;
@@ -675,6 +697,10 @@ impl Cache {
             (None, Some(Box::new(MemoryOps::Mops(plan))))
         } else if let Some(window) = exclusive::Window::compile(memory, pc, limit, mode)? {
             (None, Some(Box::new(MemoryOps::Window(Box::new(window)))))
+        } else if let Some(compiled) =
+            pinned::compile(memory, pc, limit, slot, mode, &self.cold.code_arena)?
+        {
+            (Some(compiled.block), compiled.memory)
         } else if let Some(compiled) = compile_body(
             memory,
             pc,
@@ -811,8 +837,8 @@ impl Cache {
             return;
         }
         let entry = to.entry();
-        let tail = if !from.has_memory
-            && !to.has_memory
+        let tail = if from.has_scalar_fast()
+            && to.has_scalar_fast()
             && a.key.2 & !16 == 8
             && !from.syscall
             && to.syscall
@@ -1193,6 +1219,28 @@ impl Cache {
             }
             unreachable!("compiled native node has code or a typed descriptor");
         };
+        if block.pinned && block.syscall && !block.context {
+            // A separately generated C entry keeps terminal scalar/SVC work
+            // as cheap as before; the pinned entry still serves native links.
+            unsafe {
+                block
+                    .code
+                    .call_scalar(block.fast_offset, cpu.native_register_pointers().0);
+            }
+            cpu.pc = block.next_pc;
+            let instructions = block.instructions;
+            self.last = Some(handle);
+            self.links_stats.entries += 1;
+            self.cold.session.invalidate();
+            return Ok(Executed {
+                instructions,
+                blocks: 1,
+                exit: Exit::Syscall,
+            });
+        }
+        if block.pinned {
+            return pinned::execute(self, cpu, memory, budget, handle, &frame);
+        }
         // SAFETY: slots/code remain owned and unchanged until this call returns.
         // Epoch references are borrowed from this live Memory/View. Native jumps
         // use only globally checked owned entries, never a guest-provided pointer.
@@ -1499,6 +1547,9 @@ impl Cache {
             let Some(_) = node.block.as_ref().filter(|target| {
                 node.checked == fused.checked
                     && target.instructions <= fused.frame.remaining
+                    // This runner owns a legacy frame. A cold continuation is
+                    // just as ABI-sensitive as its generated direct link.
+                    && !target.pinned
                     && if UNIFIED {
                         target.unified
                     } else if target.has_memory {
@@ -3390,6 +3441,7 @@ fn compile_body(
             has_vector,
             has_hardware,
             counts_memory: unified || has_hardware || !memory_sites.is_empty(),
+            pinned: false,
             unified,
             instructions: count,
             next_pc: next,

@@ -1229,6 +1229,26 @@ fn backing_callbacks_see_host_fp_environment_and_cannot_pollute_guest_status() {
     fn host_noise() {
         unsafe {
             std::arch::asm!("fmov s0,#1.0","movi v1.16b,#0","fdiv s0,s0,s1",out("v0") _,out("v1") _,options(nostack,preserves_flags));
+            // AAPCS64 preserves only d8..d15. Deliberately destroy all high
+            // halves across this real backing/Rust helper, including v31.
+            std::arch::asm!(
+                "movi v2.16b,#0xa5", "movi v3.16b,#0xa5", "movi v4.16b,#0xa5",
+                "movi v5.16b,#0xa5", "movi v6.16b,#0xa5", "movi v7.16b,#0xa5",
+                "movi v8.16b,#0xa5", "movi v9.16b,#0xa5", "movi v10.16b,#0xa5",
+                "movi v11.16b,#0xa5", "movi v12.16b,#0xa5", "movi v13.16b,#0xa5",
+                "movi v14.16b,#0xa5", "movi v15.16b,#0xa5", "movi v16.16b,#0xa5",
+                "movi v17.16b,#0xa5", "movi v18.16b,#0xa5", "movi v19.16b,#0xa5",
+                "movi v20.16b,#0xa5", "movi v21.16b,#0xa5", "movi v22.16b,#0xa5",
+                "movi v23.16b,#0xa5", "movi v24.16b,#0xa5", "movi v25.16b,#0xa5",
+                "movi v26.16b,#0xa5", "movi v27.16b,#0xa5", "movi v28.16b,#0xa5",
+                "movi v29.16b,#0xa5", "movi v30.16b,#0xa5", "movi v31.16b,#0xa5",
+                out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _,
+                out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _,
+                out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _,
+                out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _,
+                out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack,preserves_flags));
         }
     }
     struct Backing {
@@ -1313,6 +1333,13 @@ fn backing_callbacks_see_host_fp_environment_and_cannot_pollute_guest_status() {
         }
         assert_eq!(after_tls, before_tls);
         assert_eq!(environment(), (1 << 22, 0x10));
+        for reg in (1..32).filter(|&reg| reg != 20) {
+            assert_eq!(
+                c.architectural_state().vectors[reg],
+                s.vectors[reg],
+                "v{reg}"
+            );
+        }
         assert_eq!(c.architectural_state().fpsr, if clear { 0 } else { 6 });
         if clear {
             assert_eq!(c.x(5), 0);

@@ -12,6 +12,7 @@ pub(super) struct Session {
     filled: RefCell<Vec<u16>>,
     depth: Cell<u32>,
     frame: Box<UnsafeCell<MaybeUninit<MixedFrame<()>>>>,
+    pinned: Box<UnsafeCell<MaybeUninit<super::pinned::Frame<()>>>>,
     #[cfg(debug_assertions)]
     frame_active: Cell<bool>,
 }
@@ -22,6 +23,7 @@ impl Default for Session {
             filled: RefCell::new(Vec::with_capacity(OPERAND_PAGES * 2)),
             depth: Cell::new(0),
             frame: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
+            pinned: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
             #[cfg(debug_assertions)]
             frame_active: Cell::new(false),
         }
@@ -97,6 +99,35 @@ impl Session {
             pointer,
         }
     }
+    /// Same exclusive worker/frame contract as frame(). Every active frame
+    /// uses exactly one of the two ABI slots; their debug lease is shared.
+    pub unsafe fn pinned_frame<M>(
+        session: &Rc<Self>,
+        value: super::pinned::Frame<M>,
+    ) -> PinnedLoan<M> {
+        const {
+            assert!(
+                std::mem::size_of::<super::pinned::Frame<M>>()
+                    == std::mem::size_of::<super::pinned::Frame<()>>()
+            );
+        }
+        const {
+            assert!(
+                std::mem::align_of::<super::pinned::Frame<M>>()
+                    == std::mem::align_of::<super::pinned::Frame<()>>()
+            );
+        }
+        #[cfg(debug_assertions)]
+        debug_assert!(!session.frame_active.replace(true));
+        let pointer = session.pinned.get().cast::<super::pinned::Frame<M>>();
+        unsafe {
+            pointer.write(value);
+        }
+        PinnedLoan {
+            _session: Rc::clone(session),
+            pointer,
+        }
+    }
     pub fn borrow(session: &Rc<Self>) -> Borrow {
         session.invalidate();
         session.depth.set(session.depth.get() + 1);
@@ -131,6 +162,31 @@ impl<M> Drop for FrameLoan<M> {
             std::ptr::addr_of_mut!((*self.pointer).memory.frame.link_pcs).write(std::ptr::null());
             std::ptr::addr_of_mut!((*self.pointer).memory.frame.epochs)
                 .write([std::ptr::null(); 3]);
+        }
+        #[cfg(debug_assertions)]
+        self._session.frame_active.set(false);
+    }
+}
+pub(super) struct PinnedLoan<M> {
+    _session: Rc<Session>,
+    pointer: *mut super::pinned::Frame<M>,
+}
+impl<M> PinnedLoan<M> {
+    pub fn pointer(&self) -> *mut super::pinned::Frame<M> {
+        self.pointer
+    }
+}
+impl<M> Drop for PinnedLoan<M> {
+    fn drop(&mut self) {
+        unsafe {
+            self.pointer.drop_in_place();
+            std::ptr::addr_of_mut!((*self.pointer).cpu).write(std::ptr::null_mut());
+            std::ptr::addr_of_mut!((*self.pointer).memory).write(std::ptr::null_mut());
+            std::ptr::addr_of_mut!((*self.pointer).registers).write(std::ptr::null_mut());
+            std::ptr::addr_of_mut!((*self.pointer).vectors).write(std::ptr::null_mut());
+            std::ptr::addr_of_mut!((*self.pointer).epochs).write([std::ptr::null(); 3]);
+            std::ptr::addr_of_mut!((*self.pointer).links).write(std::ptr::null());
+            std::ptr::addr_of_mut!((*self.pointer).operation).write(std::ptr::null());
         }
         #[cfg(debug_assertions)]
         self._session.frame_active.set(false);

@@ -718,3 +718,54 @@ not a production dependency. The interpreter oracle also fixes scalar SSHR's
 early dispatch and adds scalar S/D floating mask comparisons, retaining its
 existing architectural banks. Apple/iPad keep the interpreter build graph.
 [Full verification and measurements](../validation/jit-arithmetic-20261128.md).
+
+
+### Resident native ABI (Phase 2)
+
+Epoch-capable Linux/Android embeddings now lower ordinary scalar, vector, system,
+compatibility and memory blocks into one worker-private resident ABI. Host
+x0–x15 and x19–x23 keep their matching guest registers; x27/x28/x29 hold guest
+x29/x30/SP. Host x24 holds the remaining signed chunk budget, x25 the frame,
+and x26 the read bias table (the write table is 8192 bytes later). Only x16,
+x17 and x30 are scratch. Host x18 and the real aligned host SP retain their
+platform roles. Guest x16/x17/x18/x24–x28 occupy the leading, 64-byte-aligned
+cache line and load/store only when an instruction names them. The shared scalar
+decoder changes physical operands, never arithmetic semantics.
+
+Guest NZCV remains live in hardware across blocks and ordinary TLB probes.
+Each block uses non-setting SUB x24,#count and TBNZ bit63; its cold short-budget
+exit restores the debit and names the exact prefix PC. Unsigned public budgets
+are chunked at i64::MAX before native entry. Guest FP/NEON uses identity v0–v31
+once lazily activated. The outer AAPCS64 trampoline saves host x19–x30 and low
+d8–d15 in a balanced 160-byte stack frame. Every Rust memory helper saves and
+reloads **all 32 full-width q registers**, all guest GPRs, SP and NZCV; host
+FPCR/FPSR is restored before the callback and before native return. Provider FP
+noise cannot become guest status. Bank pointers are refreshed after the last
+canonical CPU access. The eight cold GPRs are already in the native frame.
+
+A separate indirect-cache class prevents legacy C/frame entries from being
+called with this ABI; exact source generations still revoke native links before
+RX release. Single scalar/SVC C fast entries and their short syscall tails remain
+available at the Rust boundary. Embeddings without epoch capability, typed
+closed exclusive windows and MOPS keep their existing execution boundaries.
+Non-window exclusives use the original canonical typed callback within the
+resident ABI, including its existing reservation token; no new state model is
+introduced. Cold Rust continuations obey the same ABI class as native links. There is
+no generic interpreter fallback in a native build. Temporary legacy codegen is
+also retained for standalone native fragments and those explicitly typed paths.
+
+Each resident frame uses its own stable Session slot and RAII borrowed-pointer
+erasure. Slots cannot overlap with the legacy frame; the exclusivity assertion
+is debug-only and generic layout assertions are compile-time. Native fault
+fixups branch to typed cold stubs before destination/base writeback. A checked
+successful access resumes after its original instruction; fault/identity exits
+publish the precise completed prefix. No guest executable byte is changed.
+
+Architectural hot-register and NZCV spills at block boundaries are gone. Exact
+published diagnostics still require three metadata instructions per scalar
+block or four per memory-containing block (LDP, two non-setting ADDs, STP),
+using the three scratch registers; there is no per-access hot counter store.
+Consequently literal zero total boundary loads/stores is not claimed. Region
+aggregation and shared-page loans remain subsequent phases. Functional and
+matched performance evidence is in
+[Phase 2 acceptance](../validation/jit-phase2-pinned-20261129.md).

@@ -620,48 +620,27 @@ fn chained_memory_returns_balance_the_host_frame_on_success_budget_and_fault() {
         let mut cache = Cache::default();
         let (from, _) = link(&mut cache, &view, 0x1000, 0x1020);
         assert_ne!(cache.links[from.slot], 0);
-        let code = cache
-            .node(from)
-            .unwrap()
-            .block
-            .as_ref()
-            .unwrap()
-            .code
-            .pointer;
+        assert!(cache.node(from).unwrap().block.as_ref().unwrap().pinned);
+        cache.active = Some((
+            view.instruction_identity(),
+            8 | if hardware { 16 } else { 0 },
+        ));
         let mut cpu = Cpu::new(0x1000, 0);
         cpu.set_x(1, if path == 2 { 0xdead0000 } else { 0x40000 });
         cpu.set_x(3, 0x41000);
-        let frame = Frame {
-            remaining: if path == 1 { 4 } else { 64 },
-            blocks: 0,
-            pc: 0x1000,
-            syscall: 0,
-            last_slot: NO_SLOT,
-            links: cache.links.as_ptr(),
-            epochs: [std::ptr::null(); 3],
-            expected: [0; 3],
-            link_pcs: cache.link_pcs.as_ptr(),
-            sp: 0,
-            nzcv: 0,
+        // Unit execution wraps the actual pinned trampoline with canaries for
+        // every host callee-saved GPR/vector and the untouched platform x18.
+        let result = cache.execute(&mut cpu, &mut view, if path == 1 { 4 } else { 64 });
+        assert_eq!(result.is_err(), path == 2);
+        let blocks = match result {
+            Ok(executed) => {
+                assert_eq!(executed.exit == Exit::Syscall, path == 0);
+                executed.blocks
+            }
+            Err(_) => cache.cold.fault_progress.1,
         };
-        let mut fused = cache.memory_frame::<_, false>(&mut cpu, &mut view, from, frame);
-        let mut observed = [19u64, 20, 21, 22, 23];
-        // SAFETY: exact typed entry/frame, all code/data owners remain live,
-        // and no Rust CPU access occurs during the balanced assembly call.
-        unsafe {
-            std::arch::asm!(
-                "stp x19,x30,[sp,#-16]!", "mov x19,#19", "blr x9",
-                "str x19,[x24]", "ldp x19,x30,[sp],#16",
-                in("x9") code, in("x0") fused.registers, in("x1") &mut fused,
-                in("x24") observed.as_mut_ptr(), inlateout("x20") observed[1],
-                inlateout("x21") observed[2], inlateout("x22") observed[3],
-                inlateout("x23") observed[4], clobber_abi("C"));
-        }
-        assert_eq!(observed, [19, 20, 21, 22, 23]);
-        assert_eq!(fused.frame.blocks, if path == 0 { 2 } else { 1 });
-        assert_eq!(fused.frame.pc, if path == 0 { 0x102c } else { 0x1020 });
-        assert_eq!(fused.fault.is_some(), path == 2);
-        assert_eq!(fused.frame.syscall, u64::from(path == 0));
+        assert_eq!(blocks, if path == 0 { 2 } else { 1 });
+        assert_eq!(cpu.pc, if path == 0 { 0x102c } else { 0x1020 });
     }
 }
 
@@ -909,8 +888,8 @@ fn indirect_targets_survive_alternation_and_revoke_before_rx_retirement() {
         );
         assert_eq!(cache.links_stats.entries - before, 1);
     }
-    let row_a = ibtc_slot(0x1020, true);
-    let row_b = ibtc_slot(0x1040, true);
+    let row_a = ibtc_class_slot(0x1020, 2);
+    let row_b = ibtc_class_slot(0x1040, 2);
     let b_entry = cache.links[row_b + 1];
     assert_ne!(b_entry, 0);
     cache.remove(a.slot);

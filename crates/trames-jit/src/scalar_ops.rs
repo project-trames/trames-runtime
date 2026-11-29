@@ -133,7 +133,37 @@ pub(super) fn decode(word: u32) -> Option<Operation> {
         None
     }
 }
-pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
+/// The decoder is shared by local and pinned native ABIs; only physical
+/// operands/flag residency differ. No alternate instruction semantics.
+pub(super) trait Lower {
+    fn words(&mut self) -> &mut Vec<u32>;
+    fn read(&mut self, guest: u32, avoid: u32) -> u32;
+    fn output(&mut self, guest: u32, avoid: u32) -> u32;
+    fn constant(&mut self, guest: u32, value: u64);
+    fn flags_read(&mut self);
+    fn flags_written(&mut self);
+}
+impl Lower for Assembler {
+    fn words(&mut self) -> &mut Vec<u32> {
+        &mut self.words
+    }
+    fn read(&mut self, guest: u32, avoid: u32) -> u32 {
+        self.read(guest, avoid)
+    }
+    fn output(&mut self, guest: u32, avoid: u32) -> u32 {
+        self.output(guest, avoid)
+    }
+    fn constant(&mut self, guest: u32, value: u64) {
+        self.constant(guest, value);
+    }
+    fn flags_read(&mut self) {
+        self.flags_read();
+    }
+    fn flags_written(&mut self) {
+        self.flags_written();
+    }
+}
+pub(super) fn emit(code: &mut impl Lower, word: u32, pc: u64) -> bool {
     let Some(operation) = decode(word) else {
         return false;
     };
@@ -147,7 +177,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let lhs = code.read(rn, 0);
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
         }
         Operation::Move => {
@@ -156,12 +186,12 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
                 code.read(rd, 0);
             }
             let dest = code.output(rd, 0);
-            code.words.push((word & !31) | dest);
+            code.words().push((word & !31) | dest);
         }
         Operation::AddImmediate => {
             let lhs = code.read(sp_register(rn), 0);
             let dest = code.output(if flags { rd } else { sp_register(rd) }, 1 << lhs);
-            code.words.push((word & !0x3ff) | (lhs << 5) | dest);
+            code.words().push((word & !0x3ff) | (lhs << 5) | dest);
             if flags {
                 code.flags_written();
             }
@@ -170,7 +200,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let lhs = code.read(rn, 0);
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
             if flags {
                 code.flags_written();
@@ -190,7 +220,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             } else {
                 word
             };
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
             if flags {
                 code.flags_written();
@@ -200,7 +230,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let lhs = code.read(rn, 0);
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
             if (word >> 29) & 3 == 3 {
                 code.flags_written();
@@ -210,7 +240,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let lhs = code.read(rn, 0);
             let writes_flags = (word >> 29) & 3 == 3;
             let dest = code.output(if writes_flags { rd } else { sp_register(rd) }, 1 << lhs);
-            code.words.push((word & !0x3ff) | (lhs << 5) | dest);
+            code.words().push((word & !0x3ff) | (lhs << 5) | dest);
             if writes_flags {
                 code.flags_written();
             }
@@ -222,13 +252,13 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
                 code.read(rd, 1 << lhs);
             }
             let dest = code.output(rd, 1 << lhs);
-            code.words.push((word & !0x3ff) | (lhs << 5) | dest);
+            code.words().push((word & !0x3ff) | (lhs << 5) | dest);
         }
         Operation::Extract => {
             let lhs = code.read(rn, 0);
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
         }
         Operation::Select => {
@@ -236,7 +266,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
             code.flags_read();
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
         }
         Operation::Compare => {
@@ -247,7 +277,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
                 rm
             };
             code.flags_read();
-            code.words
+            code.words()
                 .push((word & !0x1f03e0) | (rhs << 16) | (lhs << 5));
             code.flags_written();
         }
@@ -256,7 +286,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
             code.flags_read();
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
             if flags {
                 code.flags_written();
@@ -274,7 +304,7 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             let rhs = code.read(rm, 1 << lhs);
             let addend = code.read(ra, (1 << lhs) | (1 << rhs));
             let dest = code.output(rd, (1 << lhs) | (1 << rhs) | (1 << addend));
-            code.words
+            code.words()
                 .push((word & !0x1f7fff) | (rhs << 16) | (addend << 10) | (lhs << 5) | dest);
         }
         Operation::MinMax => {
@@ -287,40 +317,40 @@ pub(super) fn emit(code: &mut Assembler, word: u32, pc: u64) -> bool {
             };
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
             let mask = if immediate { 0x3ff } else { 0x1f03ff };
-            code.words
+            code.words()
                 .push((word & !mask) | (if immediate { 0 } else { rhs << 16 }) | (lhs << 5) | dest);
         }
         Operation::Binary => {
             let lhs = code.read(rn, 0);
             let rhs = code.read(rm, 1 << lhs);
             let dest = code.output(rd, (1 << lhs) | (1 << rhs));
-            code.words
+            code.words()
                 .push((word & !0x1f03ff) | (rhs << 16) | (lhs << 5) | dest);
         }
         Operation::Unary => {
             let lhs = code.read(rn, 0);
             let dest = code.output(rd, 1 << lhs);
-            code.words.push((word & !0x3ff) | (lhs << 5) | dest);
+            code.words().push((word & !0x3ff) | (lhs << 5) | dest);
         }
         Operation::Flags => {
             code.flags_read();
-            code.words.push(word);
+            code.words().push(word);
             code.flags_written();
         }
         Operation::FlagValue => {
             let source = code.read(rn, 0);
             code.flags_read();
-            code.words.push((word & !0x3e0) | (source << 5));
+            code.words().push((word & !0x3e0) | (source << 5));
             code.flags_written();
         }
         Operation::ReadNzcv => {
             let dest = code.output(rd, 0);
             code.flags_read();
-            code.words.push(0xd53b4200 | dest);
+            code.words().push(0xd53b4200 | dest);
         }
         Operation::WriteNzcv => {
             let value = code.read(rd, 0);
-            code.words.push(0xd51b4200 | value);
+            code.words().push(0xd51b4200 | value);
             code.flags_written();
         }
         Operation::Address => {

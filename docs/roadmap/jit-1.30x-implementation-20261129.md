@@ -10,7 +10,10 @@ platform and performance evidence per phase. The whole budget remains open.
   conditional edges, indirect target cache and unified lazy FP scopes.
   [Final acceptance](../validation/jit-phase1-session-20261129.md): gzip 5.414x /
   5.493x native, about 60% less elapsed time; whole memory budget still fails.
-- Phase 2 pending: pinned GPR/vector ABI and flag-preserving budget guards.
+- Phase 2 implemented: fixed 24-GPR / 32-vector / hardware-NZCV ABI,
+  non-setting budget guards and typed cold helper bridges. Host ABI, full vector
+  high halves, exact prefixes and Session slot erasure are covered. Acceptance
+  and matched measurements: [Phase 2 receipt](../validation/jit-phase2-pinned-20261129.md).
 - Phase 3 pending: bounded CFG regions, same-base grouping, bounded indexed
   loans and controlled loop-layout experiments.
 - Phase 4 pending: canonical shared-page raw region protocol and bounded loans,
@@ -65,3 +68,33 @@ Phase 1 details:
 - Shared-memory code is unchanged in this phase. Reuse its prior Apple/Linux
   validation. Phase 4 sanitizer coverage must account for emitted/inline assembly;
   the input's "TSan 100%" statement is not an established result.
+
+
+Phase 2 details:
+
+- The fixed map follows the owner table exactly. Eight cold GPRs occupy one
+  64-byte-aligned leading cache line; hot operands emit their original arithmetic
+  directly. Scalar decode/lowering shares one semantic implementation with the
+  legacy emitter through compile-time operand/flag methods.
+- A 160-byte balanced outer assembly frame saves host x19–x30 and d8–d15.
+  x18 is untouched. Guest vectors use their identity registers; every actual
+  Rust helper preserves all 32 full-width q registers when active, restores host
+  FP controls/status first and refreshes canonical CPU bank pointers afterward.
+- Block/ordinary-memory paths never save/restore NZCV. SUB/TBNZ budget guards
+  and cold debit restoration preserve flags and exact partial budgets, including
+  public u64 budgets above i64::MAX. Memory writeback remains after successful
+  access. The amended AND/ADD range proof is unchanged.
+- A separate IBTC ABI class and matching cold-continuation eligibility keep
+  resident entries distinct from temporary legacy paths. A real gzip run found
+  the initial legacy runner's overbroad unified-frame continuation; both the
+  mismatch and non-window exclusive-to-RET path now have dedicated regressions.
+  Closed hardware LL/SC windows/MOPS stay typed; non-window exclusives use the
+  same original native callback and reservation token within the resident ABI.
+- Pure scalar/SVC C fast entries and tails remain available. No-epoch providers
+  retain their original embedding behavior. Slot exclusivity is debug-only;
+  layout/generic ABI checks are compile-time; test-only host canaries are absent
+  from production.
+- The full register map reserves x24 for budget. Exact exported diagnostics use
+  three metadata instructions per scalar block or four per memory-containing
+  block; no per-access hot store or architectural hot-register/NZCV boundary
+  spill remains. Region aggregation in Phase 3 can amortize these diagnostics.
