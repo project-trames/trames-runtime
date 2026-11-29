@@ -23,6 +23,10 @@ fn link(cache: &mut Cache, memory: &impl CpuMemory, from: u64, to: u64) -> (Hand
     let mode = 8 | if memory.cpu_native_available() { 16 } else { 0 };
     let from = cache.lookup(memory, from, 64, mode, checked).unwrap();
     let to = cache.lookup(memory, to, 64, mode, checked).unwrap();
+    // These tests exercise the original block/link ABI. Affine trace execution
+    // and its state/fault boundaries are covered in affine_loop::tests.
+    cache.nodes[from.slot].as_mut().unwrap().affine_loop = None;
+    cache.nodes[to.slot].as_mut().unwrap().affine_loop = None;
     cache.connect(from, to, checked);
     (from, to)
 }
@@ -49,6 +53,8 @@ fn compatible_memory_edges_retain_page_loans_without_rust_block_entries() {
     // SAFETY: this test owns every mm root and its sole View.
     assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
     let mut cache = Cache::default();
+    link(&mut cache, &view, 0x1000, 0x1020);
+    cache.active = Some((view.instruction_identity(), 24));
     let mut cpu = Cpu::new(0x1000, 0);
     for repetition in 1..=3 {
         cpu.pc = 0x1000;

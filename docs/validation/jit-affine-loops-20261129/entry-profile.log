@@ -1,0 +1,17 @@
+    Finished `release` profile [optimized] target(s) in 0.11s
+     Running unittests src/lib.rs (/mnt/trames-output/affine-loop-linux-target/release/build/trames-jit/8036540d47d34293/out/trames_jit-8036540d47d34293)
+
+running 1 test
+complete_code_words=[d503245f, a9be53f3, a9015bf5, aa0103f0, f9403e13, f9404214, d503201f, d503201f, d503201f, d503201f, d503201f, d503201f, f9400001, f9400802, f9403a11, d51b4211, f9400261, 91000421, f9000261, f9400281, 91000c21, f9000281, f1000442, 54ffff21, d2800031, f9000a11, f9000001, f9000802, d53b420b, f9003a0b, d2800000, a9415bf5, a8c253f3, d65f03c0, f9000001, f9000802, d53b420b, f9003a0b, d2800020, a9415bf5, a8c253f3, d65f03c0, f9000001, f9000802, d53b420b, f9003a0b, d2800040, a9415bf5, a8c253f3, d65f03c0, f9000001, f9000802, d53b420b, f9003a0b, d2800060, a9415bf5, a8c253f3, d65f03c0, f9000001, f9000802, d53b420b, f9003a0b, d2800080, a9415bf5, a8c253f3, d65f03c0]
+lane=same-code-heap median_ns=48308 samples_ns=[48349, 48183, 48141, 53930, 48141, 48266, 48267, 48224, 48141, 48267, 48308, 48058, 48267, 50516, 51515, 68464, 50890, 50932, 50974, 50890]
+lane=same-code-alias median_ns=48224 samples_ns=[48183, 48266, 48183, 48224, 66049, 49682, 48183, 48266, 48183, 48266, 48183, 48266, 48183, 48225, 48141, 48183, 48266, 48141, 48267, 48142]
+lane=product-trace-entry median_ns=48225 samples_ns=[48975, 48225, 48225, 48184, 48225, 48266, 48308, 48183, 48225, 48266, 48225, 48225, 48225, 48308, 48225, 48184, 48225, 48349, 52264, 67923]
+test native::affine_loop::tests::profile_native_heap_alias_and_entry_costs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 0.78s
+
+     Running tests/differential.rs (/mnt/trames-output/affine-loop-linux-target/release/build/trames-jit/de3dcead58910df6/out/differential-de3dcead58910df6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.00s

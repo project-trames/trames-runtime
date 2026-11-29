@@ -18,6 +18,8 @@ mod scalar;
 #[path = "scalar_codegen_tests.rs"]
 mod scalar_codegen_tests;
 
+#[path = "affine_loop.rs"]
+mod affine_loop;
 #[path = "exclusive.rs"]
 mod exclusive;
 #[path = "mops.rs"]
@@ -54,6 +56,7 @@ struct Node {
     block: Option<Block>,
     memory: Option<Box<MemoryOps>>,
     next: Option<Handle>,
+    affine_loop: Option<Box<affine_loop::Loop>>,
 }
 impl Node {
     fn instructions(&self) -> u64 {
@@ -668,6 +671,9 @@ impl Cache {
             .serial
             .checked_add(1)
             .expect("worker code generation exhausted");
+        let affine_loop = affine_loop::Loop::compile(memory, pc, limit, mode)?;
+        self.cold.compilation.host_words +=
+            affine_loop.as_ref().map_or(0, |trace| trace.host_words());
         self.nodes[slot] = Some(Box::new(Node {
             key,
             checked,
@@ -676,6 +682,7 @@ impl Cache {
             block,
             memory: memory_op,
             next: None,
+            affine_loop,
         }));
         self.cold.index.insert(key, slot);
         Ok(self.handle(slot))
@@ -971,6 +978,38 @@ impl Cache {
             self.connect(source, handle, checked);
         }
         self.hot = Some(handle);
+        // A cold pass through the ordinary blocks prepares resident aliases and
+        // establishes this edge. The optional trace then borrows its complete
+        // affine operands once, with no access helper/counter inside its loop.
+        if let Some(trace) = self
+            .node(handle)
+            .filter(|n| n.next.is_some())
+            .and_then(|n| n.affine_loop.as_deref())
+        {
+            match trace.execute(cpu, memory, budget) {
+                Ok(Some(run)) => {
+                    self.cold.memory.instructions += run.accesses;
+                    self.cold.memory.hardware += run.hardware;
+                    self.cold.memory.direct += run.hardware;
+                    self.cold.memory.staged += run.staged;
+                    self.cold.memory.fused_entries += 1;
+                    self.cold.memory.fused_blocks += run.iterations;
+                    self.last = Some(handle);
+                    self.links_stats.entries += 1;
+                    self.links_stats.linked_blocks += run.iterations.saturating_sub(1);
+                    return Ok(Executed {
+                        instructions: run.instructions,
+                        blocks: run.iterations,
+                        exit: Exit::Continue,
+                    });
+                }
+                Ok(None) => {}
+                Err((retired, blocks, fault)) => {
+                    self.cold.fault_progress = (retired, blocks);
+                    return Err(fault);
+                }
+            }
+        }
         let Some(block) = self.node(handle).and_then(|n| n.block.as_ref()) else {
             if let Some(op) = self
                 .node(handle)
@@ -1687,10 +1726,15 @@ struct LoopOperand {
 /// host stack/LR and obey AAPCS64; no live guest vector binding crosses a helper.
 /// Host x18/TLS and callee-saved state remain preserved on return.
 /// Bindings do not survive block exit, so worker/task migration needs no flush.
+/// Helper-free affine traces instead keep the bank in x23 and bind x0..x12;
+/// their cold reserved mask protects native address bases throughout the loop.
 #[derive(Clone)]
 struct Assembler {
     words: Vec<u32>,
     bindings: [Option<Binding>; 13],
+    binding_base: u32,
+    register_bank: u32,
+    reserved: u32,
     hosts: [u8; 33],
     context: bool,
     flags_live: bool,
@@ -1712,6 +1756,9 @@ impl Assembler {
         Self {
             words: Vec::new(),
             bindings: [None; 13],
+            binding_base: 1,
+            register_bank: 0,
+            reserved: 0,
             hosts: [u8::MAX; 33],
             context: false,
             flags_live: false,
@@ -1733,15 +1780,20 @@ impl Assembler {
         if binding.dirty {
             self.window_spill |= self.monitor;
             if binding.guest == 32 {
-                store(&mut self.words, slot as u32 + 1, 104);
+                store(&mut self.words, slot as u32 + self.binding_base, 104);
             } else {
-                self.words
-                    .push(0xf9000000 | (binding.guest << 10) | (slot as u32 + 1));
+                self.words.push(
+                    0xf9000000
+                        | (binding.guest << 10)
+                        | (self.register_bank << 5)
+                        | (slot as u32 + self.binding_base),
+                );
             }
             self.traffic.register_stores += 1;
         }
     }
     fn bind(&mut self, guest: u32, avoid: u32, read: bool) -> u32 {
+        let avoid = avoid | self.reserved;
         if guest == 31 {
             return 31;
         } // architectural zero, never a frame slot
@@ -1750,16 +1802,23 @@ impl Assembler {
         let slot = if existing != u8::MAX {
             existing as usize
         } else {
-            let slot = self
-                .bindings
-                .iter()
-                .enumerate()
-                .find_map(|(i, b)| (b.is_none() && avoid & (1 << (i + 1)) == 0).then_some(i))
+            let preferred = (self.binding_base == 0
+                && guest < 13
+                && self.bindings[guest as usize].is_none()
+                && avoid & (1 << guest) == 0)
+                .then_some(guest as usize);
+            let slot = preferred
+                .or_else(|| {
+                    self.bindings.iter().enumerate().find_map(|(i, b)| {
+                        (b.is_none() && avoid & (1 << (i as u32 + self.binding_base)) == 0)
+                            .then_some(i)
+                    })
+                })
                 .unwrap_or_else(|| {
                     self.bindings
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| avoid & (1 << (i + 1)) == 0)
+                        .filter(|(i, _)| avoid & (1 << (*i as u32 + self.binding_base)) == 0)
                         .min_by_key(|(_, b)| b.expect("occupied register").used)
                         .expect("native operand bindings fit the caller-saved bank")
                         .0
@@ -1774,11 +1833,15 @@ impl Assembler {
                     self.window_spill = true;
                 }
                 if guest == 32 {
-                    load(&mut self.words, slot as u32 + 1, 16, 104);
+                    load(&mut self.words, slot as u32 + self.binding_base, 16, 104);
                     self.context = true;
                 } else {
-                    self.words
-                        .push(0xf9400000 | (guest << 10) | (slot as u32 + 1));
+                    self.words.push(
+                        0xf9400000
+                            | (guest << 10)
+                            | (self.register_bank << 5)
+                            | (slot as u32 + self.binding_base),
+                    );
                 }
                 self.traffic.register_loads += 1;
             }
@@ -1794,21 +1857,22 @@ impl Assembler {
         let binding = self.bindings[slot].as_mut().expect("bound register");
         binding.used = self.clock;
         binding.dirty |= !read;
-        slot as u32 + 1
+        slot as u32 + self.binding_base
     }
     fn read(&mut self, guest: u32, avoid: u32) -> u32 {
         self.bind(guest, avoid, true)
     }
     fn scratch(&mut self, avoid: u32) -> u32 {
+        let avoid = avoid | self.reserved;
         let slot = (0..13)
-            .filter(|slot| avoid & (1 << (slot + 1)) == 0)
+            .filter(|slot| avoid & (1 << (*slot as u32 + self.binding_base)) == 0)
             .min_by_key(|&slot| self.bindings[slot].map_or(0, |b| b.used + 1))
             .expect("caller-saved scratch register");
         if let Some(binding) = self.bindings[slot].take() {
             self.store(slot, binding);
             self.hosts[binding.guest as usize] = u8::MAX;
         }
-        slot as u32 + 1
+        slot as u32 + self.binding_base
     }
     fn output(&mut self, guest: u32, avoid: u32) -> u32 {
         if guest != 31 {

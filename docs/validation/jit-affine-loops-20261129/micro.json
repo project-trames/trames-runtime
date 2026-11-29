@@ -1,0 +1,3033 @@
+{
+  "binary_sha256": "2d2d40989da2741fcff5c6f041ada7f628dbda3a95e52fa27f935a01d0162810",
+  "cycles": 8,
+  "samples_per_cell": 5,
+  "warmup_ms": 250,
+  "virtual_cpu": 2,
+  "records": [
+    {
+      "cycle": 0,
+      "position": 0,
+      "backend": "native",
+      "start_unix_ns": 1795942000702608000,
+      "end_unix_ns": 1795942001721814000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1736139,
+          "samples_ns": [
+            1794472,
+            1740764,
+            1729514,
+            1736139,
+            1731681
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191455,
+          "samples_ns": [
+            191455,
+            191456,
+            192372,
+            54791,
+            55708
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14334,
+          "samples_ns": [
+            15958,
+            14375,
+            14334,
+            14333,
+            14291
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 13750,
+          "samples_ns": [
+            13709,
+            13750,
+            13750,
+            13708,
+            20958
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 0,
+      "position": 1,
+      "backend": "jit",
+      "start_unix_ns": 1795942001722056000,
+      "end_unix_ns": 1795942005973954000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1731556,
+          "samples_ns": [
+            1726097,
+            1731556,
+            1734556,
+            1734514,
+            1720472
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1742055,
+          "samples_ns": [
+            1732680,
+            1742055,
+            1837887,
+            1763013,
+            1735473
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1760930,
+          "samples_ns": [
+            1734597,
+            1716514,
+            1760930,
+            1784097,
+            1853637
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 2052175,
+          "samples_ns": [
+            2169716,
+            2175757,
+            1917470,
+            2013301,
+            2052175
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191622,
+          "samples_ns": [
+            191622,
+            55749,
+            86374,
+            199039,
+            191622
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8359699,
+          "samples_ns": [
+            8359699,
+            8283534,
+            8288535,
+            8379991,
+            8412282
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191663,
+          "samples_ns": [
+            164372,
+            191663,
+            191664,
+            54874,
+            191664
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11210821,
+          "samples_ns": [
+            11258695,
+            11297861,
+            11150280,
+            11210613,
+            11210821
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14417,
+          "samples_ns": [
+            14291,
+            14417,
+            14458,
+            14416,
+            14417
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4242807,
+          "samples_ns": [
+            4200600,
+            4242807,
+            4344931,
+            4239057,
+            4261223
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 13791,
+          "samples_ns": [
+            13791,
+            13750,
+            13791,
+            13875,
+            13792
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 5797324,
+          "samples_ns": [
+            5861197,
+            5797324,
+            5804532,
+            5758949,
+            5753824
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14583,
+          "samples_ns": [
+            14583,
+            14541,
+            14584,
+            14583,
+            14583
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2129632,
+          "samples_ns": [
+            2101508,
+            2172965,
+            2129632,
+            2138383,
+            2114300
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14958,
+          "samples_ns": [
+            14958,
+            17374,
+            14917,
+            14875,
+            14958
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2936703,
+          "samples_ns": [
+            2977494,
+            2904786,
+            2978161,
+            2936703,
+            2902036
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 1,
+      "position": 0,
+      "backend": "jit",
+      "start_unix_ns": 1795942005974169000,
+      "end_unix_ns": 1795942010234467000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1739681,
+          "samples_ns": [
+            1777180,
+            1739681,
+            1745264,
+            1719931,
+            1734597
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734514,
+          "samples_ns": [
+            1734889,
+            1763430,
+            1732431,
+            1734514,
+            1716597
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1749264,
+          "samples_ns": [
+            1734430,
+            1747597,
+            1757805,
+            1816805,
+            1749264
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734972,
+          "samples_ns": [
+            1878595,
+            1740764,
+            1716639,
+            1734680,
+            1734972
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191664,
+          "samples_ns": [
+            191664,
+            196956,
+            54999,
+            191664,
+            191663
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8365740,
+          "samples_ns": [
+            8365740,
+            8369491,
+            8240284,
+            8404740,
+            8260450
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191705,
+          "samples_ns": [
+            167789,
+            191706,
+            191622,
+            191705,
+            191705
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11251235,
+          "samples_ns": [
+            11298776,
+            11182862,
+            11400691,
+            11192944,
+            11251235
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14625,
+          "samples_ns": [
+            14625,
+            14624,
+            14667,
+            14625,
+            14624
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4620592,
+          "samples_ns": [
+            4688883,
+            4494720,
+            4613134,
+            4620592,
+            5082043
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14416,
+          "samples_ns": [
+            14416,
+            14417,
+            14374,
+            14458,
+            14375
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 5814115,
+          "samples_ns": [
+            5814115,
+            5841322,
+            5725282,
+            5822406,
+            5786448
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14625,
+          "samples_ns": [
+            14625,
+            14625,
+            14625,
+            14583,
+            14583
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2132882,
+          "samples_ns": [
+            2128716,
+            2132882,
+            2115883,
+            2134049,
+            2199757
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14916,
+          "samples_ns": [
+            14916,
+            14958,
+            14916,
+            14875,
+            14958
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2998243,
+          "samples_ns": [
+            2998243,
+            2995744,
+            2995827,
+            3045867,
+            3025326
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 1,
+      "position": 1,
+      "backend": "native",
+      "start_unix_ns": 1795942010234690000,
+      "end_unix_ns": 1795942011253892000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734764,
+          "samples_ns": [
+            1742097,
+            1775054,
+            1734764,
+            1734097,
+            1734013
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191414,
+          "samples_ns": [
+            54791,
+            191664,
+            191414,
+            191496,
+            176081
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14333,
+          "samples_ns": [
+            14291,
+            14333,
+            14375,
+            14334,
+            14292
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14458,
+          "samples_ns": [
+            14583,
+            14500,
+            14458,
+            14458,
+            14458
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 2,
+      "position": 0,
+      "backend": "native",
+      "start_unix_ns": 1795942011254131000,
+      "end_unix_ns": 1795942012272769000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734764,
+          "samples_ns": [
+            1840345,
+            1734764,
+            1734889,
+            1734181,
+            1734222
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 54832,
+          "samples_ns": [
+            54790,
+            191580,
+            191538,
+            54832,
+            54791
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14333,
+          "samples_ns": [
+            14333,
+            14333,
+            14333,
+            15541,
+            14708
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 13709,
+          "samples_ns": [
+            16125,
+            13708,
+            13749,
+            13709,
+            13708
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 2,
+      "position": 1,
+      "backend": "jit",
+      "start_unix_ns": 1795942012272990000,
+      "end_unix_ns": 1795942016523845000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734806,
+          "samples_ns": [
+            1757638,
+            1738722,
+            1734806,
+            1726389,
+            1733805
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1746555,
+          "samples_ns": [
+            1764596,
+            1746555,
+            1765304,
+            1744430,
+            1734638
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735681,
+          "samples_ns": [
+            1735681,
+            1738847,
+            1716556,
+            1734514,
+            1752305
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734847,
+          "samples_ns": [
+            1799221,
+            1762888,
+            1734847,
+            1734722,
+            1732139
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191663,
+          "samples_ns": [
+            191664,
+            192289,
+            99790,
+            54874,
+            191663
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8303573,
+          "samples_ns": [
+            8275949,
+            8303573,
+            8346989,
+            8309074,
+            8289823
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191706,
+          "samples_ns": [
+            229454,
+            191706,
+            191705,
+            191622,
+            204955
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11352565,
+          "samples_ns": [
+            11352565,
+            11305982,
+            11295067,
+            11458356,
+            11378440
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 13791,
+          "samples_ns": [
+            13833,
+            13791,
+            13750,
+            13791,
+            13792
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4220223,
+          "samples_ns": [
+            4196723,
+            4334180,
+            4220223,
+            4200931,
+            4228222
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14416,
+          "samples_ns": [
+            14417,
+            14375,
+            14416,
+            14459,
+            14416
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 5821030,
+          "samples_ns": [
+            5750739,
+            5821030,
+            5816280,
+            5950528,
+            5864279
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14624,
+          "samples_ns": [
+            14625,
+            14666,
+            14583,
+            14624,
+            14583
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2095924,
+          "samples_ns": [
+            2126674,
+            2110757,
+            2095133,
+            2093633,
+            2095924
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 15625,
+          "samples_ns": [
+            15625,
+            15625,
+            15666,
+            15583,
+            15624
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2882828,
+          "samples_ns": [
+            2922077,
+            2998284,
+            2869203,
+            2850621,
+            2882828
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 3,
+      "position": 0,
+      "backend": "jit",
+      "start_unix_ns": 1795942016524091000,
+      "end_unix_ns": 1795942020783588000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734805,
+          "samples_ns": [
+            1734805,
+            1722430,
+            1772471,
+            1734639,
+            1745430
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1781429,
+          "samples_ns": [
+            1716472,
+            1821096,
+            1850844,
+            1781429,
+            1717930
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734680,
+          "samples_ns": [
+            1734971,
+            1722263,
+            1747471,
+            1734680,
+            1734264
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1736180,
+          "samples_ns": [
+            1734638,
+            1755096,
+            1749680,
+            1736180,
+            1734597
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191705,
+          "samples_ns": [
+            191705,
+            192789,
+            78040,
+            54790,
+            191706
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8298781,
+          "samples_ns": [
+            8395946,
+            8284698,
+            8298781,
+            8267907,
+            8331405
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191663,
+          "samples_ns": [
+            191663,
+            76874,
+            191497,
+            191789,
+            191663
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11338022,
+          "samples_ns": [
+            11165859,
+            11353856,
+            11468979,
+            11336898,
+            11338022
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14417,
+          "samples_ns": [
+            14375,
+            14417,
+            14374,
+            14417,
+            14500
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4286180,
+          "samples_ns": [
+            4313763,
+            4282221,
+            4283972,
+            4286180,
+            4374762
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 13792,
+          "samples_ns": [
+            13791,
+            13874,
+            13792,
+            13833,
+            13791
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 6133192,
+          "samples_ns": [
+            6133192,
+            6106775,
+            6037776,
+            6202065,
+            6323897
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 15250,
+          "samples_ns": [
+            15249,
+            15292,
+            15250,
+            15291,
+            15250
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2147631,
+          "samples_ns": [
+            2147631,
+            2132798,
+            2175589,
+            2130548,
+            2156423
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14917,
+          "samples_ns": [
+            14917,
+            14958,
+            14999,
+            14916,
+            14916
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2919910,
+          "samples_ns": [
+            2914202,
+            2924868,
+            2915535,
+            2919910,
+            3053950
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 3,
+      "position": 1,
+      "backend": "native",
+      "start_unix_ns": 1795942020783814000,
+      "end_unix_ns": 1795942021802454000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734138,
+          "samples_ns": [
+            1716014,
+            1734930,
+            1840178,
+            1734138,
+            1717555
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 54749,
+          "samples_ns": [
+            54749,
+            54749,
+            191413,
+            54791,
+            54749
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14333,
+          "samples_ns": [
+            14292,
+            14333,
+            14416,
+            14333,
+            14250
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 13708,
+          "samples_ns": [
+            13708,
+            13708,
+            13708,
+            13708,
+            13708
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 4,
+      "position": 0,
+      "backend": "native",
+      "start_unix_ns": 1795942021802657000,
+      "end_unix_ns": 1795942022821239000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1733930,
+          "samples_ns": [
+            1733596,
+            1766263,
+            1736305,
+            1716097,
+            1733930
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 54833,
+          "samples_ns": [
+            54833,
+            172789,
+            126789,
+            54833,
+            54790
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14333,
+          "samples_ns": [
+            14334,
+            14333,
+            14291,
+            14333,
+            14375
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 13749,
+          "samples_ns": [
+            13749,
+            13708,
+            13749,
+            13709,
+            13749
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 4,
+      "position": 1,
+      "backend": "jit",
+      "start_unix_ns": 1795942022821455000,
+      "end_unix_ns": 1795942027069581000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1737013,
+          "samples_ns": [
+            1815970,
+            1758555,
+            1727888,
+            1737013,
+            1734680
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1734680,
+          "samples_ns": [
+            1731888,
+            1735554,
+            1716471,
+            1734680,
+            1838845
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1733763,
+          "samples_ns": [
+            1733763,
+            1732305,
+            1734679,
+            1726055,
+            1754637
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1739472,
+          "samples_ns": [
+            1766721,
+            1717721,
+            1773762,
+            1739472,
+            1734430
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191747,
+          "samples_ns": [
+            191747,
+            207747,
+            191747,
+            191622,
+            191663
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8547567,
+          "samples_ns": [
+            8516651,
+            8547567,
+            8574567,
+            8456110,
+            8615232
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191622,
+          "samples_ns": [
+            173372,
+            191621,
+            191747,
+            191622,
+            191664
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11561558,
+          "samples_ns": [
+            11658224,
+            11192856,
+            11292313,
+            11561558,
+            11764347
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 13792,
+          "samples_ns": [
+            13791,
+            13791,
+            13792,
+            13833,
+            13833
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4485926,
+          "samples_ns": [
+            4155223,
+            4288638,
+            4689339,
+            4485926,
+            4537758
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14416,
+          "samples_ns": [
+            14417,
+            14416,
+            14416,
+            14417,
+            14416
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 5959235,
+          "samples_ns": [
+            5920152,
+            6107899,
+            5887111,
+            6142315,
+            5959235
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14625,
+          "samples_ns": [
+            14624,
+            14625,
+            14625,
+            14625,
+            14541
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2129349,
+          "samples_ns": [
+            2205310,
+            2129349,
+            2121433,
+            2230894,
+            2106765
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14964,
+          "samples_ns": [
+            14964,
+            15880,
+            34096,
+            14922,
+            14964
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2948802,
+          "samples_ns": [
+            2952553,
+            2898824,
+            2899950,
+            2948802,
+            2978187
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 5,
+      "position": 0,
+      "backend": "jit",
+      "start_unix_ns": 1795942027069809000,
+      "end_unix_ns": 1795942031316763000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735477,
+          "samples_ns": [
+            1734351,
+            1772448,
+            1735477,
+            1731016,
+            1743438
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1745438,
+          "samples_ns": [
+            1746648,
+            1744855,
+            1773116,
+            1745438,
+            1736018
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735183,
+          "samples_ns": [
+            1718510,
+            1738392,
+            1735183,
+            1735891,
+            1717176
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735641,
+          "samples_ns": [
+            1735141,
+            1769486,
+            1778657,
+            1735641,
+            1735349
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191738,
+          "samples_ns": [
+            191738,
+            192196,
+            102204,
+            191737,
+            191738
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8720680,
+          "samples_ns": [
+            8511560,
+            8720680,
+            10642431,
+            8474880,
+            9264964
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191738,
+          "samples_ns": [
+            200240,
+            191863,
+            191738,
+            54895,
+            191737
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11612190,
+          "samples_ns": [
+            11551834,
+            11466594,
+            11641409,
+            11712059,
+            11612190
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 15589,
+          "samples_ns": [
+            15589,
+            14547,
+            14547,
+            32929,
+            16006
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4403871,
+          "samples_ns": [
+            4360021,
+            4393366,
+            4430797,
+            4403871,
+            4501114
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14506,
+          "samples_ns": [
+            15756,
+            14547,
+            14506,
+            13796,
+            13797
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 6017831,
+          "samples_ns": [
+            6028418,
+            6017831,
+            6006910,
+            5933675,
+            6073644
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 15297,
+          "samples_ns": [
+            15339,
+            15256,
+            15298,
+            15297,
+            15297
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2133657,
+          "samples_ns": [
+            2131907,
+            2133657,
+            2152956,
+            2115234,
+            2162707
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14922,
+          "samples_ns": [
+            14922,
+            15006,
+            14922,
+            14922,
+            14922
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2964416,
+          "samples_ns": [
+            2929570,
+            2927570,
+            2965750,
+            2964416,
+            3083710
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 5,
+      "position": 1,
+      "backend": "native",
+      "start_unix_ns": 1795942031316992000,
+      "end_unix_ns": 1795942032335857000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1828085,
+          "samples_ns": [
+            1810494,
+            1827918,
+            1828418,
+            1898651,
+            1828085
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 54812,
+          "samples_ns": [
+            54811,
+            54811,
+            54812,
+            54812,
+            191611
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14339,
+          "samples_ns": [
+            14339,
+            14297,
+            14338,
+            14381,
+            14339
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14464,
+          "samples_ns": [
+            15006,
+            14464,
+            16131,
+            14338,
+            14338
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 6,
+      "position": 0,
+      "backend": "native",
+      "start_unix_ns": 1795942032336103000,
+      "end_unix_ns": 1795942033353972000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1732631,
+          "samples_ns": [
+            1716541,
+            1734590,
+            1779856,
+            1732631,
+            1720126
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 54812,
+          "samples_ns": [
+            72610,
+            56145,
+            54770,
+            54812,
+            54811
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14339,
+          "samples_ns": [
+            14381,
+            14339,
+            14297,
+            14339,
+            14338
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 13713,
+          "samples_ns": [
+            13713,
+            13672,
+            13755,
+            13713,
+            13796
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 6,
+      "position": 1,
+      "backend": "jit",
+      "start_unix_ns": 1795942033354187000,
+      "end_unix_ns": 1795942037593272000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1737088,
+          "samples_ns": [
+            1889352,
+            1718165,
+            1750302,
+            1737088,
+            1735463
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735335,
+          "samples_ns": [
+            1734085,
+            1735335,
+            1738420,
+            1717287,
+            1830369
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735293,
+          "samples_ns": [
+            1717287,
+            1735293,
+            1735294,
+            1736253,
+            1722456
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1736252,
+          "samples_ns": [
+            1732876,
+            1736252,
+            1737211,
+            1763053,
+            1724248
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 201573,
+          "samples_ns": [
+            201573,
+            123628,
+            202406,
+            202865,
+            105080
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8394688,
+          "samples_ns": [
+            8394688,
+            8431535,
+            8434452,
+            8362634,
+            8346838
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191485,
+          "samples_ns": [
+            191736,
+            191403,
+            191778,
+            170603,
+            191485
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11415192,
+          "samples_ns": [
+            11340248,
+            11415192,
+            11449579,
+            11325326,
+            11447329
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 13838,
+          "samples_ns": [
+            13797,
+            13839,
+            13796,
+            13838,
+            13838
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4261986,
+          "samples_ns": [
+            4280326,
+            4360606,
+            4261986,
+            4231559,
+            4260986
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 15463,
+          "samples_ns": [
+            31720,
+            16214,
+            15463,
+            14380,
+            14422
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 5874065,
+          "samples_ns": [
+            5845888,
+            5874065,
+            5900866,
+            5970766,
+            5851098
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 15338,
+          "samples_ns": [
+            15214,
+            15338,
+            15714,
+            16798,
+            15298
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2169942,
+          "samples_ns": [
+            2219001,
+            2176027,
+            2169942,
+            2146392,
+            2165857
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14922,
+          "samples_ns": [
+            14922,
+            14880,
+            14964,
+            14922,
+            14963
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2895993,
+          "samples_ns": [
+            2944302,
+            2895993,
+            2891200,
+            2889115,
+            2901120
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 7,
+      "position": 0,
+      "backend": "jit",
+      "start_unix_ns": 1795942037593523000,
+      "end_unix_ns": 1795942041828455000,
+      "rows": [
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1743829,
+          "samples_ns": [
+            1743829,
+            1735618,
+            1747121,
+            1718278,
+            1749164
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1762627,
+          "samples_ns": [
+            1795473,
+            1762627,
+            1859328,
+            1739035,
+            1743370
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1745163,
+          "samples_ns": [
+            1741453,
+            1745163,
+            1747330,
+            1746038,
+            1718070
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1735618,
+          "samples_ns": [
+            1777675,
+            1735326,
+            1722113,
+            1735618,
+            1741286
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191735,
+          "samples_ns": [
+            194736,
+            103412,
+            191776,
+            191735,
+            191526
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 8432449,
+          "samples_ns": [
+            8626434,
+            8381347,
+            8592506,
+            8432449,
+            8425030
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 191734,
+          "samples_ns": [
+            191777,
+            191692,
+            191734,
+            160432,
+            191776
+          ],
+          "memory": 2621440,
+          "hardware": 2621440,
+          "direct": 2621440
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 11336688,
+          "samples_ns": [
+            11368907,
+            11263786,
+            11336688,
+            11367823,
+            11330185
+          ],
+          "memory": 2621440,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 14422,
+          "samples_ns": [
+            14464,
+            14422,
+            14380,
+            14380,
+            14422
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 4352996,
+          "samples_ns": [
+            4393636,
+            4320485,
+            4352996,
+            4348120,
+            4367543
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 16089,
+          "samples_ns": [
+            15463,
+            16422,
+            16339,
+            16089,
+            15797
+          ],
+          "memory": 1310720,
+          "hardware": 1310720,
+          "direct": 1310720
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 5841231,
+          "samples_ns": [
+            5880828,
+            5745572,
+            5887664,
+            5841231,
+            5831307
+          ],
+          "memory": 1310720,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "serial",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14630,
+          "samples_ns": [
+            14630,
+            14630,
+            15339,
+            14588,
+            14588
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "guarded",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2148006,
+          "samples_ns": [
+            2148006,
+            2143963,
+            2162678,
+            2142921,
+            2193939
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "jit",
+          "mode": "private",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14963,
+          "samples_ns": [
+            14839,
+            17465,
+            14922,
+            14964,
+            14963
+          ],
+          "memory": 655360,
+          "hardware": 655360,
+          "direct": 655360
+        },
+        {
+          "backend": "jit",
+          "mode": "readonly",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 2958329,
+          "samples_ns": [
+            3043359,
+            2946700,
+            2958329,
+            2929194,
+            3007638
+          ],
+          "memory": 655360,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    },
+    {
+      "cycle": 7,
+      "position": 1,
+      "backend": "native",
+      "start_unix_ns": 1795942041828653000,
+      "end_unix_ns": 1795942042845625000,
+      "rows": [
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "integer-33",
+          "iterations": 262144,
+          "body_instructions": 8650752,
+          "median_ns": 1744571,
+          "samples_ns": [
+            1716602,
+            1733691,
+            1747280,
+            1774248,
+            1744571
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-hot",
+          "iterations": 262144,
+          "body_instructions": 1310720,
+          "median_ns": 57937,
+          "samples_ns": [
+            57937,
+            77777,
+            194651,
+            54811,
+            54811
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-two-blocks",
+          "iterations": 65536,
+          "body_instructions": 589824,
+          "median_ns": 13713,
+          "samples_ns": [
+            13754,
+            13713,
+            13671,
+            13713,
+            13838
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        },
+        {
+          "backend": "native",
+          "mode": "direct",
+          "workload": "memory-stream-512k",
+          "iterations": 65536,
+          "body_instructions": 327680,
+          "median_ns": 14338,
+          "samples_ns": [
+            14380,
+            14338,
+            14338,
+            14297,
+            14297
+          ],
+          "memory": 0,
+          "hardware": 0,
+          "direct": 0
+        }
+      ]
+    }
+  ]
+}

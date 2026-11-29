@@ -1,0 +1,63 @@
+{
+  "baseline_runtime": "da42d30537a1c4dd04d0bafc202658092ce035ac",
+  "baseline_android": "e99559c9b624cb89521fb0525cf07b48dda8dfc0",
+  "performance_budget": 1.3,
+  "overall_goal_met": false,
+  "host": "Apple M6 / Mac18,5 / macOS 27.0.1 / 24 GiB",
+  "comparison_host": "existing ARM64 Linux VM: 6 vCPU / 8 GiB / kernel 7.0.0-44-generic / 4 KiB pages",
+  "virtual_cpu_affinity": 2,
+  "physical_cpu_affinity": false,
+  "warmup_ms_per_micro_cell": 250,
+  "micro_samples_per_cell": 5,
+  "micro_cycles": 8,
+  "micro_aggregation": "median of eight process medians",
+  "gzip_samples_per_case": 4,
+  "gzip_discard_first": true,
+  "gzip_native_aggregation": "median of six bracketed samples",
+  "guest_resources": "2 CPU / 512 MiB; compute thunks disabled",
+  "no_concurrent_batch_compilers": true,
+  "no_phone_access": true,
+  "source_sha256": {
+    "crates/trames-jit/src/native.rs": "f7a291de29db511d63113ff7ca373326dce1e4fa6db0fceada1067916c6e4856",
+    "crates/trames-jit/src/affine_loop.rs": "1c5f5ec3d89fafefd3f0a595a97e12a5878547a59c2828c3fc6168f3c61b6515",
+    "crates/trames-jit/src/affine_loop_tests.rs": "c5b64c93d5adbddd446281ab124df81461dac339bc6708d12afb876a697d5f08",
+    "crates/trames-jit/src/memory_ops.rs": "7cc48fc497239246ff6464c9e0ddc55e4641843f3227563a2193427cfa0a4e04",
+    "crates/trames-jit/src/native_memory_chain_tests.rs": "3ee127972448a7d0a0d4bdd70233d04ed2e1e14ef042019f397879f6c0eea88a",
+    "crates/trames-memory/src/cpu_memory.rs": "ec7f1986d27abf7b8f5b97eb31bc2d6a7b6bd244ff6809fbcddb89c425b1bb94",
+    "crates/trames-memory/src/parallel.rs": "c10270f4d4d5242513048d233988475b26defdd4499d605411a86f77e2661b92",
+    "scripts/check-jit-host-cost.py": "013136eed6e7cb6bca90efceb46b6d0fb8d6de748d8c9a3963272ae61f4811a2"
+  },
+  "binaries_sha256": {
+    "micro": "2d2d40989da2741fcff5c6f041ada7f628dbda3a95e52fa27f935a01d0162810",
+    "candidate_binary_sha256": "d339d028181e19554a2a9b7de0be2f3bba5af6a38488c9d65562b2e2dfade7a2",
+    "baseline_binary_sha256": "757e2057d062c5389060e78903485a2420aafe386adc1796a3f48937e9e0c236"
+  },
+  "checks": {
+    "linux": "67 unit + 158 differential passed in release; 4 deliberate ignored tests including manual profile",
+    "apple": "153 differential passed; native JIT remains cfg-excluded",
+    "android": "aarch64-linux-android all-targets check passed",
+    "clippy": "Apple and Linux strict all-targets passed",
+    "features": "default interpreter and opt-in JIT isolation passed",
+    "notices": "unchanged dependency inputs verified",
+    "android_product_probe": "passed on AArch64 Linux with final production engine"
+  },
+  "files_sha256": {
+    "budget-check.log": "eaf8ed758a029a5c9dcf08a764999bf17a104da0721d5b453b3b0dba677116fd",
+    "checks.txt.gz": "7beccb549f436f8cd75f616594cc529b5a46fc0e410ca8f04455c3b811a71b80",
+    "cohort.py": "777783235345a2efb4415dee9f8bf7b624f0eba4f4e3dc8c1866f210a46ff7b2",
+    "entry-profile-controls.log": "0a2f9f42431cb3dcaeefc5d79b377617a42f8d72078e7d854e0fdb5ccc5fe42c",
+    "entry-profile.log": "b6bcfaa6a48dba632fa2bb9335847563f0f998485e9b0f9fdb74baabcc7f9ff7",
+    "gzip-profile-summary.json": "805fe907bfba316478c680c84756422a37696932f046366a157ce5de93142eaa",
+    "gzip-profile.log": "6a7cf4f6422055ca8ff3b43007934357bdf4eec9934a455b8ca60c1b6d1885d8",
+    "micro-summary.json": "3f861dbba0e1167eeb944f603b2871df8670e5cc6f07f999ee842851007ad326",
+    "micro.json": "631ffbd9ba9bbcd4f11dcda010939ebbb218bb23c78e759dc1d49f30aee9853a",
+    "profile-instrumentation.patch.gz": "2e88ec3a4a5037aa496c90dab6b4bfd78a2a8b5d9544652c6b6d4240774f85fa"
+  },
+  "profiling": {
+    "scope": "whole disposable application fixture, including shell, timer, gzip and output hash utilities",
+    "compile_time_only_temporary_patch": true,
+    "production_source_restored_exactly": true,
+    "binary_sha256": "d5112e61322baa83b62565701a4ce798f1fff5cefa2b1cedac956a888762a647",
+    "timings_used_for_acceptance": false
+  }
+}

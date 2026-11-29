@@ -1355,7 +1355,11 @@ impl CpuMemory for View {
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
-        unsafe { crate::cpu_memory::native_span(self, address, len, write) }
+        unsafe { crate::cpu_memory::native_span(self, address, len, !write, write) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { crate::cpu_memory::native_span(self, address, len, true, true) }
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::NativePage> {

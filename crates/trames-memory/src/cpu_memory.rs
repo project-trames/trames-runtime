@@ -70,6 +70,7 @@ pub(crate) unsafe fn native_span<M: CpuMemory + ?Sized>(
     memory: &mut M,
     address: u64,
     len: usize,
+    read: bool,
     write: bool,
 ) -> Option<usize> {
     let address = address & 0x00ff_ffff_ffff_ffff;
@@ -82,7 +83,7 @@ pub(crate) unsafe fn native_span<M: CpuMemory + ?Sized>(
     while page < end {
         let exported = unsafe { memory.cpu_native_page(page, write) }?;
         let pointer = if write { exported.write } else { exported.read };
-        if pointer == 0 || exported.base != page {
+        if pointer == 0 || (read && exported.read != pointer) || exported.base != page {
             return None;
         }
         let start = *first.get_or_insert(pointer);
@@ -236,6 +237,15 @@ pub trait CpuMemory {
         _len: usize,
         _write: bool,
     ) -> Option<usize> {
+        None
+    }
+    /// Export one resident contiguous span with both guest read and prepared
+    /// write rights. The same protected alias must satisfy both permissions.
+    ///
+    /// # Safety
+    /// The cpu_native_span loan contract applies unchanged to this span.
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_read_write_span(&mut self, _address: u64, _len: usize) -> Option<usize> {
         None
     }
     /// Admit one closed, same-address native LL/SC window on already resident
@@ -760,7 +770,11 @@ impl CpuMemory for Memory {
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
-        unsafe { native_span(self, address, len, write) }
+        unsafe { native_span(self, address, len, !write, write) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { native_span(self, address, len, true, true) }
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::NativePage> {

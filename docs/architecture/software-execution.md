@@ -294,6 +294,32 @@ without adding another increment per access. `CompilationStats::address_reuses`
 counts emitted reuse sites, not dynamic executions. The original counters and
 JNI layout remain unchanged. See [affine validation and full measurements](../validation/jit-affine-memory-20261128.md).
 
+### Borrowed affine loop traces
+
+The memory performance acceptance target is approximately 1.30x native elapsed
+time. Eligible frozen-code loops now borrow their complete resident affine spans
+once per entry and keep register values/flags inside the native loop. They reuse
+the scalar lowerer and original memory/control words, including forward splits;
+no guest executable is patched. Mixed spans require both original guest read
+and prepared write rights on the same protected alias. Loan boundaries, COW,
+dirty/reservation publication, natural alignment and 4 KiB guest-page containment
+remain part of admission. No helper, diagnostic increment or register-frame
+round trip occurs on each access. Faults publish the exact loop-carried prefix
+before the original checked retry, and exact budget chunks retain the true
+guest counter/NZCV before any return.
+
+This is optional cold compilation for same-code-page integer/memory loops with
+an empty instruction-epoch mask, fixed/strided bases and no spilling or opaque
+callbacks. Other control flow, dynamic code, vector/atomic/exclusive operations,
+unready/fragmented spans and writable multi-View ownership use their existing
+paths. It adds no extension state, memory fence, coordinator or algorithm lock.
+The product-wide 1.30x goal remains open: two-block/stream private loops meet it,
+while other memory classes and real gzip do not. The
+[validation and raw records](../validation/jit-affine-loops-20261129.md) state the
+measured scope and remaining work. `scripts/check-jit-host-cost.py` checks the
+recorded memory budget offline and currently reports failure for the whole
+matrix; it adds no product runtime checks.
+
 ### Paired and ordered native memory
 
 Integer LDP/STP (W/X), LDPSW and LDNP/STNP share the scalar page/affine/address

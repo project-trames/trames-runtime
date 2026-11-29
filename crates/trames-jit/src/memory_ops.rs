@@ -53,6 +53,7 @@ pub(super) struct Structure {
     pub registers: usize,
     pub preserve: bool,
 }
+#[derive(Clone)]
 pub(super) struct Operation {
     pc: u64,
     pub(super) address: Address,
