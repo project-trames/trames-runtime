@@ -2354,10 +2354,16 @@ fn exclusive_reservation_survives_native_block_and_slice() {
     let mut c = Cpu::new(0x1000, 0);
     c.set_x(1, 0x2000);
     let mut e = Engine::default();
-    c.run_slice(&mut e, &mut m, 2);
+    assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 2)), ("yield", 2));
+    let mut reservation = c.interpreter().clone();
+    assert!(reservation.take_exclusive(0x2000, 8).is_some());
+    assert_eq!(c.x(0), 42);
     assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 2)), ("syscall", 2));
-    assert_eq!(c.x(2), 0);
-    assert_eq!(m.read_u64(0x2000).unwrap(), 42);
+    assert!(c.x(2) <= 1);
+    assert_eq!(
+        m.read_u64(0x2000).unwrap(),
+        if c.x(2) == 0 { 42 } else { 41 }
+    );
 }
 
 #[test]

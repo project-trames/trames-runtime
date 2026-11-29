@@ -34,76 +34,96 @@ fn run(cpu: &mut Cpu, engine: &mut Engine, memory: &mut impl CpuMemory, budget: 
     panic!("exclusive sequence did not terminate");
 }
 
+// One SC attempt may fail after a host exception/context switch. Replay that
+// architectural outcome in the reference, then compare every bank and byte.
+// This does not mask other register differences or force production retries.
+pub(super) fn compare_exclusive_sequence(
+    words: &[u32],
+    state: &Aarch64State,
+    before_store: u64,
+    status: usize,
+    budget: u64,
+    mode: u8,
+) -> Engine {
+    let mut actual = Cpu::new(0, 0);
+    actual.restore_architectural_state(state);
+    let mut m = memory(words);
+    m.map(0x10000, hardware_span(), Permissions::RW).unwrap();
+    let original = [0x95; 32];
+    m.write(0x10000, &original).unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    let mut view = (mode != 0).then(|| m.parallel_view(&mut registry).unwrap());
+    if mode == 2 {
+        // SAFETY: this test owns the only view and all of its private mappings.
+        assert!(unsafe {
+            trames_memory::parallel::View::try_private_epoch(&mut [view.as_mut().unwrap()])
+        });
+    }
+    let mut engine = Engine::default();
+    let retired = if let Some(view) = &mut view {
+        run(&mut actual, &mut engine, view, budget)
+    } else {
+        run(&mut actual, &mut engine, &mut m, budget)
+    };
+    assert_eq!(retired, words.len() as u64, "{words:08x?}/{budget}/{mode}");
+    assert!(actual.x(status) <= 1, "{words:08x?}/{budget}/{mode}");
+    let mut reference = trames_interpreter::Cpu::new(0, 0);
+    reference.restore_architectural_state(state);
+    let mut expected = memory(words);
+    expected
+        .map(0x10000, hardware_span(), Permissions::RW)
+        .unwrap();
+    expected.write(0x10000, &original).unwrap();
+    assert!(matches!(
+        reference.run_slice(&mut expected, before_store),
+        SliceOutcome::Yield { instructions } if instructions == before_store
+    ));
+    if actual.x(status) != 0 {
+        reference.clear_exclusive();
+    }
+    assert!(matches!(
+        reference.run_slice(&mut expected, 64),
+        SliceOutcome::Syscall { instructions } if instructions == words.len() as u64 - before_store
+    ));
+    assert_eq!(
+        actual.architectural_state(),
+        reference.architectural_state(),
+        "{words:08x?}/{budget}/{mode}"
+    );
+    assert_eq!(actual.fault_retired(), reference.fault_retired());
+    let mut bytes = [0; 32];
+    if let Some(view) = &view {
+        view.read(0x10000, &mut bytes).unwrap();
+    } else {
+        m.read(0x10000, &mut bytes).unwrap();
+    }
+    assert_eq!(
+        bytes,
+        expected.read_array::<32>(0x10000).unwrap(),
+        "{words:08x?}/{budget}/{mode}"
+    );
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.fallback_instructions, 0);
+    }
+    engine
+}
+
 #[test]
 fn entire_exclusive_category_preserves_all_state_bytes_and_slice_budgets() {
-    // Real SC is allowed to fail spuriously. Compare the complete state to the
-    // same architectural reference outcome (clear its reservation on failure).
-    for (lr, sc, width) in forms() {
+    for (lr, sc, _width) in forms() {
         let pair = lr & (1 << 21) != 0;
         for base in [1, 31] {
             for budget in [1, 2, 3, 4, 64] {
                 for mode in 0..3 {
-                    // serial, guarded worker, private epoch
                     let lr = lr | (base << 5) | if pair { 2 << 10 } else { 0 };
                     let sc = sc | (3 << 16) | (base << 5) | 4 | if pair { 5 << 10 } else { 0 };
-                    let words = [lr, 0x9a0800e6, sc, 0xd4000001]; // adc x6,x7,x8
+                    let words = [lr, 0x9a0800e6, sc, 0xd4000001];
                     let mut state = initial();
                     state.registers[1] = 0x10000;
                     state.sp = 0x10000;
                     state.registers[3] = 0xfeed;
-                    let mut actual = Cpu::new(0, 0);
-                    actual.restore_architectural_state(&state);
-                    let mut m = memory(&words);
-                    m.map(0x10000, hardware_span(), Permissions::RW).unwrap();
-                    let original = [0x95; 32];
-                    m.write(0x10000, &original).unwrap();
-                    let mut registry = trames_memory::parallel::Registry::default();
-                    let mut view = (mode != 0).then(|| m.parallel_view(&mut registry).unwrap());
-                    if mode == 2 {
-                        assert!(unsafe {
-                            trames_memory::parallel::View::try_private_epoch(&mut [view
-                                .as_mut()
-                                .unwrap()])
-                        });
-                    }
-                    let mut engine = Engine::default();
-                    let retired = if let Some(view) = &mut view {
-                        run(&mut actual, &mut engine, view, budget)
-                    } else {
-                        run(&mut actual, &mut engine, &mut m, budget)
-                    };
-                    assert_eq!(retired, 4, "{lr:08x}/{sc:08x} budget={budget}");
-                    assert!(actual.x(3) <= 1);
-                    let mut reference = trames_interpreter::Cpu::new(0, 0);
-                    reference.restore_architectural_state(&state);
-                    let mut expected = memory(&words);
-                    expected
-                        .map(0x10000, hardware_span(), Permissions::RW)
-                        .unwrap();
-                    expected.write(0x10000, &original).unwrap();
-                    reference.run_slice(&mut expected, 2);
-                    if actual.x(3) != 0 {
-                        reference.clear_exclusive();
-                    }
-                    reference.run_slice(&mut expected, 64);
-                    assert_eq!(
-                        actual.architectural_state(),
-                        reference.architectural_state(),
-                        "{lr:08x}/{sc:08x} mode={mode} budget={budget}"
-                    );
-                    let mut bytes = [0; 32];
-                    if let Some(view) = &view {
-                        view.read(0x10000, &mut bytes).unwrap();
-                    } else {
-                        m.read(0x10000, &mut bytes).unwrap();
-                    }
-                    assert_eq!(
-                        bytes,
-                        expected.read_array::<32>(0x10000).unwrap(),
-                        "width={width}"
-                    );
+                    let engine = compare_exclusive_sequence(&words, &state, 2, 3, budget, mode);
                     if NATIVE_COMPILED {
-                        assert_eq!(engine.stats.fallback_instructions, 0);
                         if mode != 1 && budget >= 3 {
                             assert!(engine.memory_stats().exclusive_windows > 0);
                         }

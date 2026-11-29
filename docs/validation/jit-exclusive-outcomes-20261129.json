@@ -1,0 +1,41 @@
+{
+  "date": "2026-11-29",
+  "runtime_base": "9ad182c7b90e32d518ef659482c6c114c5c2b9b1",
+  "production_changed": false,
+  "source_sha256": {
+    "crates/trames-jit/tests/differential.rs": "85bd411f4c8593cc9c2589bf3ead936b43f6eefe67b4b86d32d56f9532f9b666",
+    "crates/trames-jit/tests/support/exclusive_category.rs": "9c940afcf53a0809b9d454444f6585504bd602a82421da135b2d04a4b390d00e",
+    "crates/trames-jit/tests/support/system_encoding_category.rs": "5f59c1ecc57db4205f86810a5f4687cd3ca2f3a4d5dfa9266804cff481a54cac"
+  },
+  "log_sha256": {
+    "stxr-full-linux.log": "08cb478fa61f401193b58416dd5c95854a2a8e35939e0dd91e05a32d29ed015d",
+    "stxr-full-apple.log": "b1b7461fd2d7a67d973f760aca3fa59ce8b979dedf24d6cb97e974cd0ca501e8",
+    "stxr-system-exclusive-linux.log": "0d73d6b5e4c5f62846979d4036de5671287e37e00a587838bc7210b1aefce49a",
+    "stxr-system-apple.log": "d4dc94435eb4f5a37c811e8e871298b9fb2c2c7667e3645895a620bc109488e8",
+    "stxr-exclusive-apple.log": "6b49f386f7f3809c0c03c216c74836122c4de29a4c7bea051758ee87abcd499c",
+    "stxr-repeat-linux.log": "a902f29a26c1bfa4f71bb45c8f305f3db9fad4ff5b788021172a70142f889945",
+    "stxr-slice-linux.log": "51b65c29e27d3fc464d217dfa506a1ec81647f295474792bde13c7238cf396ba",
+    "stxr-slice-apple.log": "b456ada7b624f0c06ba873df2aff327759e4d4c5561b2a31a3e1c1854b50afac",
+    "stxr-clippy-linux.log": "4c042f15916c013fa23122c2699981ee2a0f79b49428752679ea2d277844dae9",
+    "stxr-clippy-linux-final.log": "78f7be6fa6320508ad5bfa7fc57117e474b6d22c9cd1e7779dddee551f2e098b"
+  },
+  "results": {
+    "linux_jit_unit": {
+      "passed": 53,
+      "ignored": 3
+    },
+    "linux_differential": {
+      "passed": 158
+    },
+    "apple_differential": {
+      "passed": 153
+    },
+    "linux_repeated_original_failure": {
+      "passed": 12,
+      "concurrent_processes": 4
+    },
+    "additional_slice_test": "passed on Linux and Apple after replacing the same strict STXR-success assumption",
+    "strict_linux_clippy": "passed"
+  },
+  "scope_note": "Full suites contain the two category-file changes; the subsequently adjusted single slice test was rebuilt and passed separately on each platform. Production sources are unchanged."
+}

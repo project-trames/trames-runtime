@@ -318,8 +318,78 @@ fn rejected_system_words_retire_dirty_prefixes_and_hints_preserve_original_reser
         state.registers[2] = 0x10000;
         for budget in [1, 64] {
             for mode in [0, 1, 2] {
-                let e = compare_memory_sequence_mode(&words, &state, budget, mode);
+                let e = super::exclusive_category::compare_exclusive_sequence(
+                    &words, &state, 2, 1, budget, mode,
+                );
                 assert_eq!(e.stats.fallback_instructions, 0);
+                // Change the stored value so a reported failure must also keep
+                // the old bytes. CLREX deterministically covers that outcome.
+                for clear in [false, true] {
+                    let mut dirty = vec![words[0], words[1], 0x91000400];
+                    if clear {
+                        dirty.push(0xd5033f5f);
+                    }
+                    let before_store = dirty.len() as u64;
+                    dirty.extend_from_slice(&words[2..]);
+                    let e = super::exclusive_category::compare_exclusive_sequence(
+                        &dirty,
+                        &state,
+                        before_store,
+                        1,
+                        budget,
+                        mode,
+                    );
+                    assert_eq!(e.stats.fallback_instructions, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hints_keep_the_original_guest_reservation_token_across_slice_boundaries() {
+    for immediate in 0..128 {
+        for mode in [0, 1, 2] {
+            let word = 0xd503201f | (immediate << 5);
+            let mut m = memory(&[0xc85f7c40, word, 0xd4000001]);
+            m.map(0x10000, hardware_span(), Permissions::RW).unwrap();
+            m.write_array(0x10000, 17u64.to_le_bytes()).unwrap();
+            let mut registry = trames_memory::parallel::Registry::default();
+            let mut view = (mode != 0).then(|| m.parallel_view(&mut registry).unwrap());
+            if mode == 2 {
+                // SAFETY: this test owns the only view and its private pages.
+                assert!(unsafe {
+                    trames_memory::parallel::View::try_private_epoch(&mut [view.as_mut().unwrap()])
+                });
+            }
+            let mut cpu = Cpu::new(0x1000, 0x2ff0);
+            cpu.set_x(2, 0x10000);
+            let mut engine = Engine::default();
+            let loaded = if let Some(view) = &mut view {
+                cpu.run_slice(&mut engine, view, 1)
+            } else {
+                cpu.run_slice(&mut engine, &mut m, 1)
+            };
+            assert!(matches!(loaded, SliceOutcome::Yield { instructions: 1 }));
+            let mut before = cpu.interpreter().clone();
+            let token = before.take_exclusive(0x10000, 8).unwrap();
+            let mut expected = cpu.architectural_state();
+            expected.pc += 4;
+            let hinted = if let Some(view) = &mut view {
+                cpu.run_slice(&mut engine, view, 1)
+            } else {
+                cpu.run_slice(&mut engine, &mut m, 1)
+            };
+            assert!(matches!(hinted, SliceOutcome::Yield { instructions: 1 }));
+            let mut after = cpu.interpreter().clone();
+            assert_eq!(
+                after.take_exclusive(0x10000, 8),
+                Some(token),
+                "{word:x}/{mode}"
+            );
+            assert_eq!(cpu.architectural_state(), expected, "{word:x}/{mode}");
+            if NATIVE_COMPILED {
+                assert_eq!(engine.stats.fallback_instructions, 0);
             }
         }
     }
