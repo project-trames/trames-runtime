@@ -1,0 +1,226 @@
+{
+  "date": "2026-11-29",
+  "baseline_runtime": "d608ab26b2e284f370eb33faf0cb9d57fc97bc9b",
+  "baseline_native_sha256": "95be563e8adf2add3e51a75de37dad0c7870a5e28445ea10c179953a539fff6f",
+  "source_sha256": {
+    "crates/trames-jit/src/native.rs": "5e097ef21345e6139a8b5329ab336383c54de2a1ce26676f24b21d8681775b6b",
+    "crates/trames-jit/src/native_memory_chain_tests.rs": "2c57a0707afe79c5c9864d9205f313c922e1ca9e59592c00eab59dc6a3c9750d",
+    "crates/trames-jit/examples/memory-blocks.rs": "45a2adbaf9efd65a7f865786980383961842f2f743593912f45471b2d730692b"
+  },
+  "host": {
+    "kernel": "7.0.0-44-generic",
+    "machine": "aarch64",
+    "page_size": 4096,
+    "pinned_cpu": 2
+  },
+  "results": {
+    "linux_jit_unit_passed": 61,
+    "linux_jit_unit_ignored": 3,
+    "linux_differential_passed": 158,
+    "linux_release_new_regressions_passed": 8,
+    "apple_differential_passed": 153,
+    "strict_clippy_linux_and_apple": "passed",
+    "negative_controls_rejected": 3,
+    "phone_run": "stopped at owner request; no completed score"
+  },
+  "binary_sha256": {
+    "baseline": "6ecf84ab468b083ee9f68cb241d337e79d50eba303532920d968507370aac9ba",
+    "candidate": "5b40372919f1407f0fc9411d3045b19d7a58cf3937e86c9e55e4739096862b1f"
+  },
+  "log_sha256": {
+    "memory-chain-final-full-linux.log": "bd6dcb248b9f620524386d664c2c7d37c798b4666f1e4e6ac333d3eaea6989c3",
+    "memory-chain-release-focused-linux.log": "bcc37fb8143c382fea847eacbcb2821dd541bead2924ea283e602224488e9f07",
+    "memory-chain-linux-clippy.log": "460f12fadd347d21299a81549af7839bcc09b50c4212cc702467aed057832605",
+    "memory-chain-apple-clippy.log": "920cf2e983b025c6671cc2554b47dd244439d7427775ed48c0579411ca51dbfc",
+    "memory-chain-apple-differential.log": "f8552b971d15155fc23dff0a5a15dbd86d81eb989dce304894163dca44e270f5",
+    "memory-chain-negative-proof-reset.log": "6f9e727bc6ee9814e19a685f7cc826a506bab1fa0d0f6e3924de1b45b819f35d",
+    "memory-chain-negative-eviction.log": "df7f6157ddd732940eebc6b70f43451aba3726105fc294b8dbb69702a5205149",
+    "memory-chain-negative-fault-prefix.log": "3fddd5086a13ae7680d2c7242028fcdbf07a3fa210f3d40f5e76cfe8e2592a3b"
+  },
+  "summary": {
+    "serial": {
+      "baseline_ns": 18414891.5,
+      "candidate_ns": 186399.5,
+      "speedup": 98.79260137500368,
+      "latency_reduction_percent": 98.98777845093467,
+      "process_median_ranges": {
+        "baseline": [
+          18180178,
+          19257824
+        ],
+        "candidate": [
+          157670,
+          208004
+        ]
+      },
+      "counters": {
+        "baseline": {
+          "entries": [
+            786438
+          ],
+          "linked_blocks": [
+            0
+          ],
+          "hardware": [
+            0
+          ],
+          "direct": [
+            0
+          ]
+        },
+        "candidate": {
+          "entries": [
+            19
+          ],
+          "linked_blocks": [
+            786419
+          ],
+          "hardware": [
+            1572838
+          ],
+          "direct": [
+            1572838
+          ]
+        }
+      }
+    },
+    "guarded": {
+      "baseline_ns": 12897224.5,
+      "candidate_ns": 4460042.5,
+      "speedup": 2.8917268165045513,
+      "latency_reduction_percent": 65.41858676647831,
+      "process_median_ranges": {
+        "baseline": [
+          12634031,
+          13985807
+        ],
+        "candidate": [
+          4305040,
+          4905135
+        ]
+      },
+      "counters": {
+        "baseline": {
+          "entries": [
+            786438
+          ],
+          "linked_blocks": [
+            0
+          ],
+          "hardware": [
+            0
+          ],
+          "direct": [
+            0
+          ]
+        },
+        "candidate": {
+          "entries": [
+            19
+          ],
+          "linked_blocks": [
+            786419
+          ],
+          "hardware": [
+            0
+          ],
+          "direct": [
+            0
+          ]
+        }
+      }
+    },
+    "private": {
+      "baseline_ns": 749743.5,
+      "candidate_ns": 184399.5,
+      "speedup": 4.0658651460551685,
+      "latency_reduction_percent": 75.40498850606907,
+      "process_median_ranges": {
+        "baseline": [
+          744931,
+          837100
+        ],
+        "candidate": [
+          145836,
+          217587
+        ]
+      },
+      "counters": {
+        "baseline": {
+          "entries": [
+            786438
+          ],
+          "linked_blocks": [
+            0
+          ],
+          "hardware": [
+            1572850
+          ],
+          "direct": [
+            1572850
+          ]
+        },
+        "candidate": {
+          "entries": [
+            19
+          ],
+          "linked_blocks": [
+            786419
+          ],
+          "hardware": [
+            1572850
+          ],
+          "direct": [
+            1572850
+          ]
+        }
+      }
+    },
+    "readonly": {
+      "baseline_ns": 6737398.5,
+      "candidate_ns": 6120075.0,
+      "speedup": 1.1008686168061665,
+      "latency_reduction_percent": 9.162638962204772,
+      "process_median_ranges": {
+        "baseline": [
+          6483415,
+          7256054
+        ],
+        "candidate": [
+          5907279,
+          6720127
+        ]
+      },
+      "counters": {
+        "baseline": {
+          "entries": [
+            786438
+          ],
+          "linked_blocks": [
+            0
+          ],
+          "hardware": [
+            0
+          ],
+          "direct": [
+            0
+          ]
+        },
+        "candidate": {
+          "entries": [
+            19
+          ],
+          "linked_blocks": [
+            786419
+          ],
+          "hardware": [
+            0
+          ],
+          "direct": [
+            0
+          ]
+        }
+      }
+    }
+  }
+}

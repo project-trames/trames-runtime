@@ -39,7 +39,7 @@ const NO_SLOT: u64 = CACHE_LIMIT as u64;
 const CHAIN_ENTRY: usize = 16;
 // Hardware-only entry preserves x19..x23 and initializes affine operands before
 // its backedge marker. Scalar/SVC entry layout stays unchanged.
-const DIRECT_CHAIN_ENTRY: usize = 44;
+const DIRECT_CHAIN_ENTRY: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Handle {
@@ -165,6 +165,16 @@ impl Block {
     fn scalar_entry(&self) -> usize {
         self.code.pointer as usize + self.fast_offset
     }
+    fn shares_memory_frame(&self, other: &Self) -> bool {
+        self.has_memory
+            && other.has_memory
+            && !self.has_vector
+            && !other.has_vector
+            && self.has_hardware == other.has_hardware
+            && (!self.has_hardware
+                || (self.read_only_memory == other.read_only_memory
+                    && self.memory_width == other.memory_width))
+    }
 }
 pub(super) struct Executed {
     pub instructions: u64,
@@ -230,7 +240,9 @@ struct MemoryFrame<M> {
     read_only: bool,
     width: usize,
     checked: Identity,
-    fault: Option<CpuFault>,
+    // Whether a fault retired a prefix of its actual block. Block lengths may
+    // differ along a native chain, so entry-length arithmetic cannot infer it.
+    fault: Option<(CpuFault, bool)>,
     stats: crate::MemoryStats,
 }
 /// Only FP/SIMD entries carry this pointer; the 120-byte scalar/SVC frame and
@@ -345,6 +357,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
     operation: *const crate::memory_ops::Operation,
     remaining: u64,
     blocks: u64,
+    before: u64,
 ) -> u64 {
     // SAFETY: generated entry receives this exact monomorphized frame/helper.
     // CPU bindings have been flushed; both typed mutable borrows are exclusive
@@ -402,7 +415,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
             }
         }
         Err(error) => {
-            frame.fault = Some(error);
+            frame.fault = Some((error, before != 0));
             frame.frame.remaining = remaining;
             frame.frame.blocks = blocks;
             0
@@ -513,18 +526,14 @@ impl Cache {
     fn remove(&mut self, slot: usize) {
         if let Some(node) = self.nodes[slot].take() {
             self.cold.index.remove(&node.key);
-            if let Some(block) = node
-                .block
-                .as_ref()
-                .filter(|block| !block.has_memory && slot != PREFIX_SLOT)
-            {
-                // Helper-bearing blocks have metadata-only edges: connect()
-                // never publishes a native incoming link to these entries.
+            if let Some(block) = node.block.as_ref().filter(|_| slot != PREFIX_SLOT) {
                 let entry = block.entry();
-                let scalar = block.scalar_entry();
-                for link in self.tails.iter_mut() {
-                    if *link == scalar {
-                        *link = 0;
+                if !block.has_memory {
+                    let scalar = block.scalar_entry();
+                    for link in self.tails.iter_mut() {
+                        if *link == scalar {
+                            *link = 0;
+                        }
                     }
                 }
 
@@ -705,16 +714,18 @@ impl Cache {
             self.tails[source.slot] = 0;
             return;
         };
-        if from.has_memory || to.has_memory {
-            // Helper-bearing entries need a larger, typed frame. Their edges
-            // remain generation-checked metadata, never ordinary native jumps.
+        if (from.has_memory || to.has_memory) && !from.shares_memory_frame(to) {
+            // A smaller scalar frame, another helper ABI/FP bank, or different
+            // affine direction/width must return to its typed Rust boundary.
             self.nodes[source.slot].as_mut().unwrap().next = Some(target);
             self.links[source.slot] = 0;
             self.tails[source.slot] = 0;
             return;
         }
         let entry = to.entry();
-        let tail = if a.key.2 & !16 == 8
+        let tail = if !from.has_memory
+            && !to.has_memory
+            && a.key.2 & !16 == 8
             && !from.syscall
             && to.syscall
             && !from.context
@@ -1259,12 +1270,9 @@ impl Cache {
         let mut entries = 0;
         let mut memory_entries = 0;
         let mut memory_blocks = 0;
-        let mut fault_blocks;
         loop {
             let block = self.node(current).unwrap().block.as_ref().unwrap();
-            let length = block.instructions;
             let has_memory = block.has_memory;
-            let before_remaining = unsafe { (*pointer).frame.remaining };
             let before_blocks = unsafe { (*pointer).frame.blocks };
             // The mixed pointer derives from the whole allocation, before any
             // prefix reference. Its tail stays reachable by the typed FP helper.
@@ -1276,8 +1284,6 @@ impl Cache {
             let completed = fused.frame.blocks;
             memory_blocks += if has_memory { completed } else { 0 };
             fused.frame.blocks += before_blocks;
-            let consumed = before_remaining - fused.frame.remaining;
-            fault_blocks = fused.frame.blocks + u64::from(consumed > completed * length);
             if fused.fault.is_some()
                 || fused.frame.syscall != 0
                 || completed == 0
@@ -1347,11 +1353,12 @@ impl Cache {
                 fused.width = target.memory_width;
             }
             if self.node(source).unwrap().next != Some(next) {
-                // A metadata continuation can cross pages. Never leave an old
-                // scalar native jump/tail paired with a different successor.
+                // Metadata continuations can cross pages or frame types.
+                // Revoke an earlier native target before selecting this edge.
                 self.links[source.slot] = 0;
                 self.tails[source.slot] = 0;
                 self.nodes[source.slot].as_mut().unwrap().next = Some(next);
+                self.connect(source, next, fused.checked);
             }
             self.referenced[next.slot].set(true);
             current = next;
@@ -1371,11 +1378,11 @@ impl Cache {
         cpu.pc = fused.frame.pc;
         cpu.sp = fused.frame.sp;
         cpu.set_nzcv((fused.frame.nzcv >> 28) as u32);
-        if let Some(error) = fused.fault.take() {
+        if let Some((error, prefix)) = fused.fault.take() {
             // Consumed only on the wrapper's fault path. The established scalar
             // return ABI and hot counters acquire no memory-specific result tag.
             let instructions = budget - fused.frame.remaining;
-            self.cold.fault_progress = (instructions, fault_blocks);
+            self.cold.fault_progress = (instructions, fused.frame.blocks + u64::from(prefix));
             return Err(error);
         }
         if fused.frame.last_slot < NO_SLOT {
@@ -2144,6 +2151,7 @@ impl Assembler {
         let adjust = self.words.len();
         self.words.push(0x910001e2); // x2 = remaining budget at this instruction
         self.words.push(0xaa0e03e3); // x3 = completed blocks
+        constant(&mut self.words, 4, before); // fault prefix of this exact block
         load(&mut self.words, 17, 16, 120);
         self.words.push(0xd63f0220); // blr helper
         self.words.extend_from_slice(&[
@@ -2672,11 +2680,10 @@ fn render(
         load(&mut words, 19, 16, 160);
         load(&mut words, 20, 16, 168);
         load(&mut words, 21, 16, 176);
-        words.push(0xaa1f03f7);
     }
-    let chain = words.len();
+    let incoming = words.len();
     debug_assert_eq!(
-        chain * 4,
+        incoming * 4,
         if direct {
             DIRECT_CHAIN_ENTRY
         } else {
@@ -2684,6 +2691,12 @@ fn render(
         }
     );
     words.push(0xd50324df);
+    if direct {
+        // Another block may retain a different effective address in x22/x23.
+        // Keep page/affine loans, but only a self-backedge may reuse that proof.
+        words.push(0xaa1f03f7);
+    }
+    let chain = words.len();
     let mut guards = Vec::new();
     for i in 0..3 {
         if mask & (1 << i) == 0 {
@@ -4007,7 +4020,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_edges_remain_metadata_only_and_reject_evicted_generations() {
+    fn scalar_edges_to_memory_remain_metadata_only_and_reject_evicted_generations() {
         let mut m = memory(&[0x14000004, 0, 0, 0, 0xf9400020]);
         m.map(0x2000, PAGE_SIZE, trames_memory::Permissions::RW)
             .unwrap();
@@ -4064,3 +4077,7 @@ mod memory_encoding_tests;
 #[cfg(test)]
 #[path = "fallback_audit_tests.rs"]
 mod fallback_audit_tests;
+
+#[cfg(test)]
+#[path = "native_memory_chain_tests.rs"]
+mod native_memory_chain_tests;

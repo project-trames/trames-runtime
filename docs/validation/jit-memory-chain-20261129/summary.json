@@ -1,0 +1,186 @@
+{
+  "serial": {
+    "baseline_ns": 18414891.5,
+    "candidate_ns": 186399.5,
+    "speedup": 98.79260137500368,
+    "latency_reduction_percent": 98.98777845093467,
+    "process_median_ranges": {
+      "baseline": [
+        18180178,
+        19257824
+      ],
+      "candidate": [
+        157670,
+        208004
+      ]
+    },
+    "counters": {
+      "baseline": {
+        "entries": [
+          786438
+        ],
+        "linked_blocks": [
+          0
+        ],
+        "hardware": [
+          0
+        ],
+        "direct": [
+          0
+        ]
+      },
+      "candidate": {
+        "entries": [
+          19
+        ],
+        "linked_blocks": [
+          786419
+        ],
+        "hardware": [
+          1572838
+        ],
+        "direct": [
+          1572838
+        ]
+      }
+    }
+  },
+  "guarded": {
+    "baseline_ns": 12897224.5,
+    "candidate_ns": 4460042.5,
+    "speedup": 2.8917268165045513,
+    "latency_reduction_percent": 65.41858676647831,
+    "process_median_ranges": {
+      "baseline": [
+        12634031,
+        13985807
+      ],
+      "candidate": [
+        4305040,
+        4905135
+      ]
+    },
+    "counters": {
+      "baseline": {
+        "entries": [
+          786438
+        ],
+        "linked_blocks": [
+          0
+        ],
+        "hardware": [
+          0
+        ],
+        "direct": [
+          0
+        ]
+      },
+      "candidate": {
+        "entries": [
+          19
+        ],
+        "linked_blocks": [
+          786419
+        ],
+        "hardware": [
+          0
+        ],
+        "direct": [
+          0
+        ]
+      }
+    }
+  },
+  "private": {
+    "baseline_ns": 749743.5,
+    "candidate_ns": 184399.5,
+    "speedup": 4.0658651460551685,
+    "latency_reduction_percent": 75.40498850606907,
+    "process_median_ranges": {
+      "baseline": [
+        744931,
+        837100
+      ],
+      "candidate": [
+        145836,
+        217587
+      ]
+    },
+    "counters": {
+      "baseline": {
+        "entries": [
+          786438
+        ],
+        "linked_blocks": [
+          0
+        ],
+        "hardware": [
+          1572850
+        ],
+        "direct": [
+          1572850
+        ]
+      },
+      "candidate": {
+        "entries": [
+          19
+        ],
+        "linked_blocks": [
+          786419
+        ],
+        "hardware": [
+          1572850
+        ],
+        "direct": [
+          1572850
+        ]
+      }
+    }
+  },
+  "readonly": {
+    "baseline_ns": 6737398.5,
+    "candidate_ns": 6120075.0,
+    "speedup": 1.1008686168061665,
+    "latency_reduction_percent": 9.162638962204772,
+    "process_median_ranges": {
+      "baseline": [
+        6483415,
+        7256054
+      ],
+      "candidate": [
+        5907279,
+        6720127
+      ]
+    },
+    "counters": {
+      "baseline": {
+        "entries": [
+          786438
+        ],
+        "linked_blocks": [
+          0
+        ],
+        "hardware": [
+          0
+        ],
+        "direct": [
+          0
+        ]
+      },
+      "candidate": {
+        "entries": [
+          19
+        ],
+        "linked_blocks": [
+          786419
+        ],
+        "hardware": [
+          0
+        ],
+        "direct": [
+          0
+        ]
+      }
+    }
+  }
+}

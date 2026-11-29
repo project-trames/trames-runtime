@@ -170,9 +170,22 @@ Same-block backedges stay inside the native entry through the existing budget
 and epoch guards. LDR and STR still release independent borrows: merging code
 never makes their read/modify/write algorithm atomic. Unknown epoch embeddings
 retain the existing single-access path. Helper-bearing blocks keep a separate
-entry-frame ABI; generation-checked metadata edges can point to them, but ordinary
-native machine links cannot. Boxed decoded operands remain stable and worker-owned
+entry-frame ABI. Cold links may connect two memory GPR blocks with the same
+helper/frame ABI under the existing same-page, code-generation and canonical-target
+rules. Hardware-alias blocks additionally match affine direction and maximum
+operand width; guarded helper blocks retain their original per-operation borrows
+and can use different widths. Such jumps share the entry's balanced AAPCS64
+frame and any valid page loans; hardware entries reset a preceding block's
+effective-address proof, while a verified self-backedge retains its own.
+Scalar/FP frame transitions and incompatible memory blocks retain typed Rust
+boundaries. Incoming native links are revoked before any RX target is evicted.
+Boxed decoded operands remain stable and worker-owned
 until the code node is evicted. The existing node/block limits bound the cache.
+
+The helper's cold fault return records whether its actual block retired a
+prefix. A chain may contain different block lengths, so its precise fault/block
+progress is not inferred from the first block's length. The emitted slow call
+passes that compile-time prefix; successful inline accesses add no new checks.
 
 Cold indices, compilation totals and memory diagnostics are kept outside the hot
 entry state. Steady-state short SVC hits bypass the general block result path;

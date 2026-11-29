@@ -1,0 +1,23 @@
+{
+  "results": [
+    {
+      "case": "proof-reset",
+      "test": "incoming_memory_edge_clears_another_blocks_invariant_address_proof",
+      "recompiled": true,
+      "failed_as_expected": true
+    },
+    {
+      "case": "eviction",
+      "test": "evicting_memory_targets_revokes_native_edges_before_rx_storage_reuse",
+      "recompiled": true,
+      "failed_as_expected": true
+    },
+    {
+      "case": "fault-prefix",
+      "test": "variable_length_native_memory_chains_report_the_actual_faulting_prefix",
+      "recompiled": true,
+      "failed_as_expected": true
+    }
+  ],
+  "restored_source_sha256": "5e097ef21345e6139a8b5329ab336383c54de2a1ce26676f24b21d8681775b6b"
+}

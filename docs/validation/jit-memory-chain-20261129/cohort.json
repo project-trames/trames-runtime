@@ -1,0 +1,828 @@
+{
+  "kernel": "7.0.0-44-generic",
+  "machine": "aarch64",
+  "page_size": 4096,
+  "pinned_cpu": 2,
+  "sha256": {
+    "baseline": "6ecf84ab468b083ee9f68cb241d337e79d50eba303532920d968507370aac9ba",
+    "candidate": "5b40372919f1407f0fc9411d3045b19d7a58cf3937e86c9e55e4739096862b1f"
+  },
+  "records": [
+    {
+      "pair": 0,
+      "position": 0,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18425808,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 13973432,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 748890,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6483415,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 0,
+      "position": 1,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 161544,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4444292,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 199587,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 5907279,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 1,
+      "position": 0,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 157670,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4399416,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 184337,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6052324,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 1,
+      "position": 1,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18661438,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 13985807,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 837100,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 7256054,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "position": 0,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 19257824,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 12955913,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 756181,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6808671,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "position": 1,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 188712,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4866759,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 173795,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6694377,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 3,
+      "position": 0,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 208004,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4905135,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 187503,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6462414,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 3,
+      "position": 1,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18524435,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 12638532,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 744931,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6736669,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 4,
+      "position": 0,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18180178,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 12634031,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 747014,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6689419,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 4,
+      "position": 1,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 186212,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4305040,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 145836,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6720127,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 5,
+      "position": 0,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 186462,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4476668,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 217587,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6001406,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 5,
+      "position": 1,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18311640,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 12875120,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 750597,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6935756,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 6,
+      "position": 0,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18333889,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 12919329,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 745514,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6738128,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 6,
+      "position": 1,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 192420,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4405751,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 184462,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6187826,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 7,
+      "position": 0,
+      "lane": "candidate",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 186337,
+          "memory": 1572864,
+          "hardware": 1572838,
+          "direct": 1572838,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 4475793,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 172753,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 5922904,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 19,
+          "linked_blocks": 786419,
+          "fallback": 0
+        }
+      ]
+    },
+    {
+      "pair": 7,
+      "position": 1,
+      "lane": "baseline",
+      "rows": [
+        {
+          "workload": "two-memory-blocks",
+          "mode": "serial",
+          "median_ns": 18403975,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "guarded",
+          "median_ns": 12854452,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "private",
+          "median_ns": 774348,
+          "memory": 1572864,
+          "hardware": 1572850,
+          "direct": 1572850,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        },
+        {
+          "workload": "two-memory-blocks",
+          "mode": "readonly",
+          "median_ns": 6656126,
+          "memory": 1572864,
+          "hardware": 0,
+          "direct": 0,
+          "entries": 786438,
+          "linked_blocks": 0,
+          "fallback": 0
+        }
+      ]
+    }
+  ]
+}
