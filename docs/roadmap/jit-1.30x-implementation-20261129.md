@@ -19,8 +19,11 @@ platform and performance evidence per phase. The whole budget remains open.
   [Acceptance](../validation/jit-cooperative-budget-20261129.md): gzip 3.117x /
   3.009x native, 43.46% / 46.74% less elapsed than the resident-ABI baseline;
   optional diagnostic mode costs about 5.9%. The 1.30x gate remains open.
-- Phase 3 pending: bounded CFG regions, same-base grouping, bounded indexed
-  loans and controlled loop-layout experiments.
+- Phase 3 mechanisms implemented and enabled by default: bounded CFG regions,
+  same-base grouping, bounded indexed loans and loop alignment. Real-workload
+  performance and coverage gaps remain open. Owner requires investigating
+  negative results while keeping planned optimizations enabled.
+  [Evidence and deviations](../validation/jit-regions-20261130.md).
 - Phase 4 pending: canonical shared-page raw region protocol and bounded loans,
   including sanitizer-aware concurrency acceptance.
 

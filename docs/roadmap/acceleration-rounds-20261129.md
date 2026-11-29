@@ -1,7 +1,8 @@
 # Ordered acceleration rounds — 2026-11-29
 
 Owner sequence: finish the amended JIT count policy, then JIT Phases 3 and 4,
-then interpreter Phases 1–4, then thunking/Vulkan Phases 0–5. Each delivery round
+then interpreter Phases 1–4, then thunking/Vulkan Phases 0–5, then Memory
+Phases 0–5, then VFS Phases 0–4. Each delivery round
 advances one phase. Every phase needs implementation, focused tests, applicable
 Apple/Linux/Android checks, measured overheads and a main commit with paired
 pins. Configurable optimization choices belong in the environment flags. A
@@ -20,6 +21,12 @@ its phase; these hashes identify the versions inspected for this count revision:
 - `interpreter-acceleration-plan.md`: `91613e3f7f83afed986c9678ed8104c0c3a46cfcc42320ab13916bc311d3bde5`
 - `thunking-vulkan-acceleration-plan.md`: `de24cfc88be5e00040e0ff1d9d05689a7bdbc36df63d8ff8b15a5c3f9639698e`
 
+Owner added these later inputs on 2026-11-30; implementation order above is
+unchanged within earlier rounds:
+
+- `memory-acceleration-plan.md`: `333474906bd39ff9cf9e99efbffcf0e673a0e5da2d8662c794f8e3dfd8e1d004`
+- `vfs-acceleration-plan.md`: `f9470298fbabbbe09266838889d2fa1e8a9abe80928325f19d87999e13546221`
+
 ## Delivery status
 
 - JIT Phase 1: delivered; prior measurements/limits remain in its receipt.
@@ -32,10 +39,14 @@ its phase; these hashes identify the versions inspected for this count revision:
   43.46% / 46.74% to 3.117x / 3.009x native; diagnostic mode adds about 5.9%.
   The whole 1.30x memory gate still fails (4 pass / 8 fail). Evidence:
   [budget receipt](../validation/jit-cooperative-budget-20261129.md).
-- JIT Phase 3: pending full bounded CFG discovery, internal native branches,
-  backedge/exit-only approximate budgeting, same-base groups, bounded-index loans,
-  and controlled alignment. Per-basic-block SUB/TBNZ is still present until this
-  phase; it is not claimed removed by the Phase 2.2 amendment.
+- JIT Phase 3: bounded CFGs, backedge/exit-only approximate budgets, same-base
+  groups, bounded-index loans and aligned loop headers implemented behind
+  `jit_regions=true`, enabled by default as requested. Negative performance
+  results must be investigated and recorded, not handled by disabling features.
+  Real-workload and full 1.30x acceptance remain open.
+  See [implementation, regressions and measurements](../validation/jit-regions-20261130.md).
+  Local/dynamic-bound coverage, outer-entry-only loan admission and unmatched
+  performance targets remain open; this is not a claim that the JIT goal is done.
 - JIT Phase 4: pending canonical shared-page inline region gates and bounded batch
   leases, including concurrency/sanitizer-aware evidence and the whole 1.30x gate.
 - Interpreter Phase 1: pending software data bias TLB and frameless memory handlers.
@@ -48,12 +59,17 @@ its phase; these hashes identify the versions inspected for this count revision:
 - Thunk/Vulkan Phase 3: pending compact command tape and allocation acceptance.
 - Thunk/Vulkan Phase 4: pending internal fence pooling and submission scope summaries.
 - Thunk/Vulkan Phase 5: pending native stub fusion and in-slice calls across engines.
+- Memory Phases 0–5: pending baselines, 16KiB native exports, TLB/signal costs,
+  View/anonymous miss paths, shared scalar metadata and source structure.
+- VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
+  policy, hostfs lookup, read-buffer/path-cache reuse and lock/source structure.
 
 ## Precision policy and known scope
 
 Production scheduling credit is approximate and may finish at a whole-block
-boundary. A positive slice shorter than one block can overrun by at most 63
-instructions; zero credit cannot execute. Debugger stepping and explicitly hard
+boundary. The default path can overrun a short positive entry by at most 63
+instructions; optional regions can overrun the lifted positive credit by at most
+192 estimated instructions. Zero credit cannot execute. Debugger stepping and explicitly hard
 quota/test entry points retain exact retirement. CPU PC, faulting instruction,
 register state and delayed memory writeback remain precise in every policy.
 

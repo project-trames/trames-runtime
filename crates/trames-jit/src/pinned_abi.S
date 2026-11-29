@@ -182,11 +182,12 @@ trames_jit_pinned_fp_enter:
 1:  ret
 .size trames_jit_pinned_fp_enter,.-trames_jit_pinned_fp_enter
 
+.macro PINNED_HELPER name, callback
 .p2align 4
-.globl trames_jit_pinned_helper
-.hidden trames_jit_pinned_helper
-.type trames_jit_pinned_helper,%function
-trames_jit_pinned_helper:
+.globl \name
+.hidden \name
+.type \name,%function
+\name:
     .cfi_startproc
     bti c
     stp x30,xzr,[sp,#-16]!
@@ -198,9 +199,8 @@ trames_jit_pinned_helper:
     SAVE_VECTORS
 1:  HOST_FP
     mov x0,x25
-    ldr x16,[x25,#{helper}]
+    ldr x16,[x25,#\callback]
     blr x16
-    // Provider FP noise is neither guest state nor an outer host scope change.
     HOST_FP
     ldr x17,[x25,#{fp_active}]
     cbz x17,2f
@@ -209,4 +209,7 @@ trames_jit_pinned_helper:
     ldp x30,xzr,[sp],#16
     ret
     .cfi_endproc
-.size trames_jit_pinned_helper,.-trames_jit_pinned_helper
+.size \name,.-\name
+.endm
+PINNED_HELPER trames_jit_pinned_helper,{helper}
+PINNED_HELPER trames_jit_pinned_region_helper,{region_helper}

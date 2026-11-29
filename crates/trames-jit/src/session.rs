@@ -187,6 +187,7 @@ impl<M> Drop for PinnedLoan<M> {
             std::ptr::addr_of_mut!((*self.pointer).epochs).write([std::ptr::null(); 3]);
             std::ptr::addr_of_mut!((*self.pointer).links).write(std::ptr::null());
             std::ptr::addr_of_mut!((*self.pointer).operation).write(std::ptr::null());
+            std::ptr::addr_of_mut!((*self.pointer).biases).write([0; 4]);
         }
         #[cfg(debug_assertions)]
         self._session.frame_active.set(false);

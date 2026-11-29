@@ -291,6 +291,7 @@ fn cooperative_quantum_never_compiles_a_budget_prefix() {
     cpu.set_x(2, u64::MAX);
     let mut engine = crate::Engine::default();
     engine.set_statistics(false);
+    engine.native.region_options.0 = false;
     for _ in 0..8 {
         assert!(matches!(
             cpu.run_scheduled(&mut engine, &mut view, 65_537, false),
@@ -409,6 +410,7 @@ fn explicit_precision_choice_survives_clone_and_exec() {
     parent.set_execution_options(trames_engine::ExecutionOptions {
         statistics: false,
         cooperative: false,
+        ..Default::default()
     });
     let mut inherited = crate::Cpu::new(0x1000, 0);
     inherited.inherit_exec(&parent);

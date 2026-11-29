@@ -774,7 +774,7 @@ from a real zero. Cold compiler and typed-boundary bookkeeping remain.
 Ordinary unbounded Session workers use cooperative whole-block credits with a
 65,536-instruction poll quantum. Remaining positive credit smaller than the next
 full block returns to the worker without compiling a prefix; the worker refunds
-that tail and requests fresh credit. Only a positive slice initially shorter
+that tail and requests fresh credit. Without region compilation, only a positive slice initially shorter
 than one block can overrun (by at most 63 instructions); zero credit cannot run.
 Host credit consumption saturates, including accepted NativeCall HLTs, so such
 an overrun cannot underflow the following host boundary. CPU PC, original fault,
@@ -789,8 +789,82 @@ and W^X protection are unchanged. `flags.jit_cooperative=false` requests the
 precise scheduling path; clone/exec preserve the task's flags. Apple/non-JIT
 engines ignore the optional choices through their existing static backend path.
 
-Single-block SUB/TBNZ guards remain two instructions; Phase 3 owns removing
-forward-block budget updates and amortizing backedges/exits. Region aggregation
-and shared-page loans remain subsequent phases. Functional and
-matched performance evidence is in
+Single-block SUB/TBNZ guards remain two instructions in the exact/diagnostic
+compiler. Ordinary mode-24 execution can instead use the bounded region compiler
+below. Shared-page loans remain Phase 4. Earlier evidence is retained in
 [Phase 2 acceptance](../validation/jit-phase2-pinned-20261129.md).
+
+### Cooperative native regions
+
+`region.rs` discovers at most 16 basic-block leaders and 192 guest instructions,
+including both conditional successors and multiple 4 KiB code pages. An oversized
+narrow-branch displacement declines at compilation to ordinary native blocks. It stops
+before SVC, typed boundaries, exclusive/atomic/ordered operations and MOPS.
+The scalar/vector/system lowerer and resident register ABI are shared with the
+single-block compiler. Reverse postorder keeps diamond joins forward; internal
+edges use native relative branches, with no forward-block budget/diagnostic
+updates. CMPBR's narrow displacement uses a nearby branch island. Direct branches
+to the next emitted instruction disappear. Detected loop heads are 32-byte
+aligned within the arena's 64-byte-aligned fragments; the existing affine loop
+already aligns its header to 64 bytes.
+
+A must analysis tracks actual FP activation across the CFG. Untaken FP
+successors do not load the vector bank. Proven-active internal edges bypass the
+activation probe, including aligned loop backedges.
+
+Only backward cycle cuts and external exits emit non-setting SUB/TBNZ. Static
+mean forward distances estimate unequal paths; backedges subtract the target
+prefix so loop-invariant entry work is not charged repeatedly. Numeric credits
+and `fault_retired` in this production policy are approximate. Original PC,
+registers, flags, memory effects and writeback/fault order are precise. A region
+can overrun the lifted positive entry credit by at most 192 estimated instructions
+(`max(request,64) + 192` bounds the reported slice credit); credit saturation is
+unchanged. Zero requests do not execute. Exact APIs, ptrace/hard quotas and enabled
+per-block diagnostics use the original exact compiler. Policy changes revoke
+all approximate links before an exact entry.
+
+Adjacent same-base constant-offset operations spanning at most 256 bytes share
+one Bias-TLB probe and an x30 anchor. Intervening native arithmetic is allowed
+only when compile-time operand writes leave the base unchanged and scratch
+allocation leaves x30 intact. Cold GPR and vector/pair data are supported. A
+failed probe executes a per-instruction cold copy, including its ordinary TLB
+hits rather than forcing the first access into a helper. A late hardware fault retries
+only that instruction and continues its cold suffix, without replaying earlier
+stores. Mixed read/write groups require the existing equal R/W alias row. Unscaled
+byte offsets select imm9 at compilation when a scaled immediate cannot represent
+the exact address; integer and vector widths share that rule.
+
+Local dominating UXTB/UXTH/UBFX and constant AND/known-bound AND definitions can
+prove indexed spans up to 1 MiB. Up to four hot bases must stay unchanged and be
+used only as address bases throughout the region. A cold outer native entry tries
+the existing protected span exports (mixed rights use read_write_span). Success
+selects a second private native version, biases those physical base registers
+once and emits original register-indexed memory words. Every external/budget
+exit restores the bases. Every cold memory miss/hardware fault restores all bases
+and jumps to the ordinary version at the same guest PC before any Rust callback.
+Decline discards prior exports and runs the ordinary region, with no interpreter
+entry or guest-memory rewriting. Canonical CPU banks never contain biased bases
+at a Rust boundary; Frame drop erases bias metadata. Native links enter the
+ordinary region version, so span admission is currently limited to outer entries.
+Regions with index loans use ordinary single-access fallback code rather than
+also duplicating grouped fallbacks. Cross-BB/dynamic-mask bounds and cold bases
+remain conservative declines, not speculative unchecked pointer exports.
+
+The first two distinct external fixed exits reuse the two generation-owned link
+cells. Other fixed exits and register targets use the existing pinned IBTC; cold
+resumption refreshes colliding dynamic rows. Before promotion, the old BB arms
+are detached so cells cannot retain the wrong target PC. Additional IBTC exits
+cost more instructions than a fixed cell. Compatible existing incoming edges are promoted
+individually; cold compilation does not clear all cache links. Any whole-mm
+instruction identity change recompiles an affected cached region, even when its
+root page token is unchanged. RX publication stays quiescent W^X and never
+rewrites loaded guest bytes.
+
+Environment `[flags]` defaults `jit_regions`, `jit_memory_groups`,
+`jit_index_spans`, and `jit_loop_alignment` to true. Negative performance
+results are investigated with controlled flag ablations, not default disablement. Choices affect cold compilation,
+not per-instruction checks. They require cooperative execution with diagnostics
+off; `jit_cooperative=false` or debugger precision wins. Android applies these
+through the common ExecutionOptions hook; Apple/interpreter graphs do not gain a
+JIT dependency. `run_cooperative_slice` exposes the same policy to a borrowing
+embedding/benchmark; bounded `run_slice` remains exact.

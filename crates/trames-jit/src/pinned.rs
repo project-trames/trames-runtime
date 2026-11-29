@@ -15,9 +15,13 @@ pub(super) struct Frame<M> {
     pub memory: *mut M,
     pub tlb: *mut OperandPage,
     pub helper: usize,
+    pub region_helper: usize,
+    pub overrun: u64,
+    pub biases: [u64; 4],
     pub leave: usize,
     pub ensure_fp: usize,
     pub bridge: usize,
+    pub region_bridge: usize,
     pub entry: usize,
     pub remaining: u64,
     pub pc: u64,
@@ -52,6 +56,8 @@ macro_rules! offset {
         std::mem::offset_of!(Frame<()>, $field) as u32
     };
 }
+#[path = "region.rs"]
+pub(super) mod region;
 const _: () = {
     assert!(offset!(cold) == 0);
     assert!(std::mem::align_of::<Frame<()>>() == 64);
@@ -63,7 +69,8 @@ const _: () = {
 std::arch::global_asm!(include_str!("pinned_abi.S"),
     registers=const offset!(registers), vectors=const offset!(vectors),
     remaining=const offset!(remaining), sp=const offset!(sp), nzcv=const offset!(nzcv),
-    entry=const offset!(entry), tlb=const offset!(tlb), helper=const offset!(helper),
+    entry=const offset!(entry), tlb=const offset!(tlb),
+    helper=const offset!(helper), region_helper=const offset!(region_helper),
     fp_active=const offset!(fp_active), guest_control=const offset!(guest_control),
     guest_status=const offset!(guest_status), host_control=const offset!(host_control),
     host_status=const offset!(host_status),
@@ -74,6 +81,7 @@ unsafe extern "C" {
     fn trames_jit_pinned_leave();
     fn trames_jit_pinned_fp_enter();
     fn trames_jit_pinned_helper();
+    fn trames_jit_pinned_region_helper();
 }
 #[cfg(test)]
 std::arch::global_asm!(include_str!("pinned_canary.S"));
@@ -112,6 +120,9 @@ struct Emit {
     temps: [Option<Temp>; 3],
     traffic: CompilationStats,
     floating: bool,
+    reads: u64,
+    writes: u64,
+    clobbers: u32,
     sites: Vec<Site>,
 }
 impl Emit {
@@ -121,6 +132,9 @@ impl Emit {
             temps: [None; 3],
             traffic: Default::default(),
             floating: false,
+            reads: 0,
+            writes: 0,
+            clobbers: 0,
             sites: Vec::new(),
         }
     }
@@ -138,6 +152,11 @@ impl Emit {
         self.temps = [None; 3];
     }
     fn operand(&mut self, guest: u32, avoid: u32, read: bool) -> u32 {
+        if read {
+            self.reads |= 1u64 << guest;
+        } else {
+            self.writes |= 1u64 << guest;
+        }
         if let Some(reg) = hot(guest) {
             return reg;
         }
@@ -167,6 +186,7 @@ impl Emit {
             get(&mut self.words, TEMPS[i], cold_offset(guest));
             self.traffic.register_loads += 1;
         }
+        self.clobbers |= 1 << TEMPS[i];
         self.temps[i] = Some(Temp {
             guest: Some(guest),
             dirty: !read,
@@ -336,6 +356,7 @@ impl Emit {
             .enumerate()
             .find_map(|(i, t)| (t.is_none() && avoid & (1 << TEMPS[i]) == 0).then_some(i))
             .expect("three native scratch registers");
+        self.clobbers |= 1 << TEMPS[i];
         self.temps[i] = Some(Temp {
             guest: None,
             dirty: false,
@@ -475,6 +496,79 @@ impl Emit {
                 self.release(value);
             }
         }
+    }
+
+    fn instruction(&mut self, word: u32, pc: u64, memory: &impl CpuMemory) -> Option<Option<End>> {
+        let next = pc.wrapping_add(4);
+        let mut end = End::Fixed(next);
+        let terminal = if let Some(branch) = self.compatibility(word, pc) {
+            if let Some(branch) = branch {
+                end = branch;
+                true
+            } else {
+                false
+            }
+        } else if let Some(op) = crate::vector_ops::decode(word) {
+            self.vector(word, op);
+            false
+        } else if let Some(op) = crate::system_ops::register(word) {
+            self.system(word, op);
+            false
+        } else if scalar::emit(self, word, pc)
+            || crate::system_ops::hint(word)
+            || word == 0xd503201f
+        {
+            false
+        } else if crate::system_ops::barrier(word) && memory.cpu_hardware_ordering() {
+            self.words.push(word);
+            false
+        } else if word & 0x7c000000 == 0x14000000 {
+            if word >> 31 != 0 {
+                self.constant(30, next);
+            }
+            end = End::Fixed(pc.wrapping_add(signed((word & 0x3ffffff) as u64, 26) << 2));
+            true
+        } else if matches!(word & 0xfffffc1f, 0xd61f0000 | 0xd63f0000 | 0xd65f0000) {
+            end = End::Register {
+                reg: (word >> 5) & 31,
+                link: (word & 0xfffffc1f == 0xd63f0000).then_some(next),
+                masked: false,
+            };
+            true
+        } else if word & 0xff000000 == 0x54000000 {
+            end = End::Choice {
+                word,
+                fall: next,
+                taken: pc.wrapping_add(signed(((word >> 5) & 0x7ffff) as u64, 19) << 2),
+            };
+            true
+        } else if word & 0x7e000000 == 0x34000000 || word & 0x7e000000 == 0x36000000 {
+            let bit = word & 0x7e000000 == 0x36000000;
+            let off = if bit {
+                signed(((word >> 5) & 0x3fff) as u64, 14)
+            } else {
+                signed(((word >> 5) & 0x7ffff) as u64, 19)
+            };
+            end = End::Choice {
+                word,
+                fall: next,
+                taken: pc.wrapping_add(off << 2),
+            };
+            true
+        } else if let Some(c) = trames_interpreter::control::CompareBranch::decode(word) {
+            end = End::Choice {
+                word,
+                fall: next,
+                taken: pc.wrapping_add(c.offset as i64 as u64),
+            };
+            true
+        } else if word & 0xffe0001f == 0xd4000001 {
+            end = End::Syscall(next);
+            true
+        } else {
+            return None;
+        };
+        Some(terminal.then_some(end))
     }
     fn memory(
         &mut self,
@@ -1016,70 +1110,13 @@ pub(super) fn compile(
             break;
         }
         let next = pc.wrapping_add(4);
-        let terminal = if let Some(branch) = e.compatibility(word, pc) {
-            if let Some(branch) = branch {
+        let terminal = if let Some(decoded) = e.instruction(word, pc, memory) {
+            if let Some(branch) = decoded {
                 end = branch;
                 true
             } else {
                 false
             }
-        } else if let Some(op) = crate::vector_ops::decode(word) {
-            e.vector(word, op);
-            false
-        } else if let Some(op) = crate::system_ops::register(word) {
-            e.system(word, op);
-            false
-        } else if scalar::emit(&mut e, word, pc)
-            || crate::system_ops::hint(word)
-            || word == 0xd503201f
-        {
-            false
-        } else if crate::system_ops::barrier(word) && memory.cpu_hardware_ordering() {
-            e.words.push(word);
-            false
-        } else if word & 0x7c000000 == 0x14000000 {
-            if word >> 31 != 0 {
-                e.constant(30, next);
-            }
-            end = End::Fixed(pc.wrapping_add(signed((word & 0x3ffffff) as u64, 26) << 2));
-            true
-        } else if matches!(word & 0xfffffc1f, 0xd61f0000 | 0xd63f0000 | 0xd65f0000) {
-            end = End::Register {
-                reg: (word >> 5) & 31,
-                link: (word & 0xfffffc1f == 0xd63f0000).then_some(next),
-                masked: false,
-            };
-            true
-        } else if word & 0xff000000 == 0x54000000 {
-            end = End::Choice {
-                word,
-                fall: next,
-                taken: pc.wrapping_add(signed(((word >> 5) & 0x7ffff) as u64, 19) << 2),
-            };
-            true
-        } else if word & 0x7e000000 == 0x34000000 || word & 0x7e000000 == 0x36000000 {
-            let bit = word & 0x7e000000 == 0x36000000;
-            let off = if bit {
-                signed(((word >> 5) & 0x3fff) as u64, 14)
-            } else {
-                signed(((word >> 5) & 0x7ffff) as u64, 19)
-            };
-            end = End::Choice {
-                word,
-                fall: next,
-                taken: pc.wrapping_add(off << 2),
-            };
-            true
-        } else if let Some(c) = trames_interpreter::control::CompareBranch::decode(word) {
-            end = End::Choice {
-                word,
-                fall: next,
-                taken: pc.wrapping_add(c.offset as i64 as u64),
-            };
-            true
-        } else if word & 0xffe0001f == 0xd4000001 {
-            end = End::Syscall(next);
-            true
         } else if let Some(op) = crate::memory_ops::Operation::compile(memory, pc)? {
             if (op.ordered || op.atomic.is_some()) && !memory.cpu_hardware_ordering() {
                 break;
@@ -1158,7 +1195,12 @@ pub(super) fn compile(
         },
     }))
 }
-unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool, const STATISTICS: bool>(
+unsafe extern "C" fn access<
+    M: CpuMemory,
+    const HARDWARE: bool,
+    const STATISTICS: bool,
+    const DEFERRED: bool,
+>(
     pointer: *mut Frame<M>,
 ) {
     let f = unsafe { &mut *pointer };
@@ -1199,7 +1241,11 @@ unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool, const STATISTICS
                     f.accesses += f.before_memory + 1;
                     f.blocks += 1;
                 }
-                f.remaining += f.after - 1;
+                if DEFERRED {
+                    debit(f, f.before + 1);
+                } else {
+                    f.remaining += f.after - 1;
+                }
                 0
             }
         }
@@ -1208,7 +1254,11 @@ unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool, const STATISTICS
                 f.accesses += f.before_memory;
                 f.blocks += u64::from(f.before != 0);
             }
-            f.remaining += f.after;
+            if DEFERRED {
+                debit(f, f.before);
+            } else {
+                f.remaining += f.after;
+            }
             f.fault = Some(error);
             0
         }
@@ -1223,6 +1273,10 @@ unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool, const STATISTICS
     let (registers, vectors) = cpu.native_register_pointers();
     f.registers = registers;
     f.vectors = vectors;
+}
+fn debit<M>(f: &mut Frame<M>, amount: u64) {
+    f.overrun += amount.saturating_sub(f.remaining);
+    f.remaining = f.remaining.saturating_sub(amount);
 }
 fn prepare<M: CpuMemory>(
     cache: &Cache,
@@ -1254,14 +1308,18 @@ fn prepare<M: CpuMemory>(
             cache.node(handle).unwrap().key.2 & 16 != 0,
             cache.statistics,
         ) {
-            (true, true) => access::<M, true, true> as *const () as usize,
-            (true, false) => access::<M, true, false> as *const () as usize,
-            (false, true) => access::<M, false, true> as *const () as usize,
-            (false, false) => access::<M, false, false> as *const () as usize,
+            (true, true) => access::<M, true, true, false> as *const () as usize,
+            (true, false) => access::<M, true, false, false> as *const () as usize,
+            (false, true) => access::<M, false, true, false> as *const () as usize,
+            (false, false) => access::<M, false, false, false> as *const () as usize,
         },
+        region_helper: access::<M, true, false, true> as *const () as usize,
+        overrun: 0,
+        biases: [0; 4],
         leave: trames_jit_pinned_leave as *const () as usize,
         ensure_fp: trames_jit_pinned_fp_enter as *const () as usize,
         bridge: trames_jit_pinned_helper as *const () as usize,
+        region_bridge: trames_jit_pinned_region_helper as *const () as usize,
         entry: 0,
         remaining,
         pc,
@@ -1308,7 +1366,25 @@ pub(super) fn execute<M: CpuMemory>(
     let mut current = handle;
     let mut entries = 0;
     loop {
-        let entry = cache.node(current).unwrap().block.as_ref().unwrap().entry();
+        let mut entry = cache.entry(current);
+        if cache.cooperative {
+            if let Some(region) = cache.node(current).and_then(|n| n.region.as_deref()) {
+                let f = unsafe { &mut *p };
+                let memory = unsafe { &mut *f.memory };
+                let cpu = unsafe { &mut *f.cpu };
+                cpu.sp = f.sp;
+                if region.spans() != 0 {
+                    cache.cold.session.invalidate();
+                }
+                if let Some((fast, biases)) = region.borrow(cpu, memory) {
+                    entry = fast;
+                    f.biases = biases;
+                }
+                let (registers, vectors) = cpu.native_register_pointers();
+                f.registers = registers;
+                f.vectors = vectors;
+            }
+        }
         unsafe {
             #[cfg(not(test))]
             trames_jit_pinned_enter(p.cast(), entry);
@@ -1377,7 +1453,7 @@ pub(super) fn execute<M: CpuMemory>(
         cache.cold.memory.fused_entries += entries;
         cache.cold.memory.fused_blocks += frame.blocks;
     }
-    let instructions = chunk - frame.remaining;
+    let instructions = chunk - frame.remaining + frame.overrun;
     if frame.last_slot < NO_SLOT {
         cache.last = Some(cache.handle(frame.last_slot as usize));
     }

@@ -135,12 +135,37 @@ fn native(work: &Work) {
     emit("native", "direct", work, samples, (0, 0, 0), false);
 }
 trait Bench: Backend {
+    fn configure(_: &mut Self) {}
+    fn execute(
+        cpu: &mut Self,
+        engine: &mut Self::Engine,
+        memory: &mut impl CpuMemory,
+        budget: u64,
+    ) -> SliceOutcome;
     fn statistics(_: &Self::Engine) -> bool {
         false
     }
     fn counters(engine: &Self::Engine) -> (u64, u64, u64);
 }
 impl Bench for trames_jit::Cpu {
+    fn configure(cpu: &mut Self) {
+        let enabled = |name| std::env::var(name).map_or(true, |v| v != "0");
+        cpu.set_execution_options(trames_engine::ExecutionOptions {
+            regions: enabled("TRAMES_JIT_REGIONS"),
+            memory_groups: enabled("TRAMES_JIT_GROUPS"),
+            index_spans: enabled("TRAMES_JIT_SPANS"),
+            loop_alignment: enabled("TRAMES_JIT_ALIGNMENT"),
+            ..Default::default()
+        });
+    }
+    fn execute(
+        cpu: &mut Self,
+        engine: &mut Self::Engine,
+        memory: &mut impl CpuMemory,
+        budget: u64,
+    ) -> SliceOutcome {
+        cpu.run_cooperative_slice(engine, memory, budget)
+    }
     fn statistics(engine: &Self::Engine) -> bool {
         engine.statistics_enabled()
     }
@@ -151,6 +176,14 @@ impl Bench for trames_jit::Cpu {
     }
 }
 impl Bench for trames_interpreter::Cpu {
+    fn execute(
+        cpu: &mut Self,
+        engine: &mut Self::Engine,
+        memory: &mut impl CpuMemory,
+        budget: u64,
+    ) -> SliceOutcome {
+        cpu.run_with_engine(engine, memory, budget)
+    }
     fn counters(_: &Self::Engine) -> (u64, u64, u64) {
         (0, 0, 0)
     }
@@ -186,6 +219,7 @@ fn software<C: Bench>(work: &Work, mode: &str, backend: &str) {
         });
     }
     let mut cpu = C::new(CODE, 0);
+    C::configure(&mut cpu);
     let mut engine = C::Engine::default();
     let mut samples = Vec::new();
     let warmed = Instant::now() + Duration::from_millis(250);
@@ -205,9 +239,9 @@ fn software<C: Bench>(work: &Work, mode: &str, backend: &str) {
         cpu.set_x(3, DATA + 256);
         let begin = Instant::now();
         let outcome = if let Some(v) = &mut view {
-            cpu.run_parallel(&mut engine, v, 16_777_216)
+            C::execute(&mut cpu, &mut engine, v, 16_777_216)
         } else {
-            cpu.run(&mut engine, &mut memory, 16_777_216)
+            C::execute(&mut cpu, &mut engine, &mut memory, 16_777_216)
         };
         let time = begin.elapsed().as_nanos();
         assert!(

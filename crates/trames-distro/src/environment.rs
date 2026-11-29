@@ -393,12 +393,20 @@ pub struct Flags {
     pub jit_stats: bool,
     /// Whole-block scheduling for ordinary sessions; debugger precision wins.
     pub jit_cooperative: bool,
+    pub jit_regions: bool,
+    pub jit_memory_groups: bool,
+    pub jit_loop_alignment: bool,
+    pub jit_index_spans: bool,
 }
 impl Default for Flags {
     fn default() -> Self {
         Self {
             jit_stats: false,
             jit_cooperative: true,
+            jit_regions: true,
+            jit_memory_groups: true,
+            jit_loop_alignment: true,
+            jit_index_spans: true,
         }
     }
 }
@@ -906,13 +914,26 @@ mod tests {
         let original = Manifest::default();
         assert!(!original.flags.jit_stats);
         assert!(original.flags.jit_cooperative);
+        assert!(original.flags.jit_regions);
+        assert!(
+            original.flags.jit_memory_groups
+                && original.flags.jit_index_spans
+                && original.flags.jit_loop_alignment
+        );
         let config: Manifest =
-            decode("[flags]\njit_stats = true\njit_cooperative = false\n").unwrap();
+            decode("[flags]\njit_stats = true\njit_cooperative = false\njit_regions = true\njit_memory_groups = false\njit_index_spans = false\njit_loop_alignment = false\n").unwrap();
         assert!(config.flags.jit_stats);
         assert!(!config.flags.jit_cooperative);
+        assert!(config.flags.jit_regions);
         let again: Manifest = decode(&encode(&config).unwrap()).unwrap();
         assert!(again.flags.jit_stats);
         assert!(!again.flags.jit_cooperative);
+        assert!(
+            again.flags.jit_regions
+                && !again.flags.jit_memory_groups
+                && !again.flags.jit_index_spans
+                && !again.flags.jit_loop_alignment
+        );
         assert!(!Grant::default().effective(&again.interop).host_exec.enabled);
     }
 

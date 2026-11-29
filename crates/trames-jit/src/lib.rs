@@ -105,6 +105,11 @@ pub struct CompilationStats {
     pub register_stores: u64,
     /// Native sites that can reuse a previously checked unchanged guest address.
     pub address_reuses: u64,
+    pub regions: u64,
+    pub region_blocks: u64,
+    pub region_instructions: u64,
+    pub memory_groups: u64,
+    pub index_spans: u64,
 }
 /// Execution/link counters; per-instruction guest memory accesses are unchanged.
 #[derive(Clone, Copy, Default, Debug)]
@@ -238,6 +243,17 @@ impl Cpu {
         // Same slice borrow as the interpreter; no new global/resource lock.
         self.run_borrowed::<true, false>(engine, &mut *memory.cpu_slice(), budget)
     }
+    /// Approximate production scheduling for embeddings with an existing memory
+    /// borrow. Debuggers and hard instruction limits use run_slice instead.
+    pub fn run_cooperative_slice(
+        &mut self,
+        engine: &mut Engine,
+        memory: &mut impl CpuMemory,
+        budget: u64,
+    ) -> SliceOutcome {
+        self.fault_retired = 0;
+        self.run_borrowed::<true, true>(engine, &mut *memory.cpu_slice(), budget)
+    }
     fn run_borrowed<const RETRY: bool, const COOPERATIVE: bool>(
         &mut self,
         engine: &mut Engine,
@@ -251,7 +267,7 @@ impl Cpu {
         ))]
         let _native_session = {
             if let Some(options) = self.execution {
-                engine.native.set_statistics(options.statistics);
+                engine.native.set_options(options);
             }
             engine.native.borrowed_session()
         };

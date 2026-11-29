@@ -99,12 +99,20 @@ pub use trames_execution::ExecutionInterrupt;
 pub struct ExecutionOptions {
     pub statistics: bool,
     pub cooperative: bool,
+    pub regions: bool,
+    pub memory_groups: bool,
+    pub loop_alignment: bool,
+    pub index_spans: bool,
 }
 impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
             statistics: false,
             cooperative: true,
+            regions: true,
+            memory_groups: true,
+            loop_alignment: true,
+            index_spans: true,
         }
     }
 }

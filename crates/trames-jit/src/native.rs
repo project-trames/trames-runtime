@@ -88,6 +88,8 @@ struct Node {
     edge_indices: [usize; 2],
     incoming: Vec<(Handle, u8)>,
     affine_loop: Option<Box<affine_loop::Loop>>,
+    region: Option<Box<pinned::region::Region>>,
+    region_attempted: bool,
 }
 impl Node {
     fn instructions(&self) -> u64 {
@@ -458,6 +460,8 @@ struct Cold {
 }
 pub(super) struct Cache {
     statistics: bool,
+    region_options: (bool, bool, bool, bool),
+    cooperative: bool,
     cold: Box<Cold>,
     nodes: Box<[Option<Box<Node>>; CACHE_LIMIT]>,
     referenced: Box<[Cell<bool>; CACHE_LIMIT]>,
@@ -474,6 +478,8 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             statistics: crate::statistics_from_environment().unwrap_or(cfg!(test)),
+            region_options: (true, true, true, true),
+            cooperative: false,
             cold: Box::default(),
             // SAFETY: Option<Box<Node>> has the guaranteed null-pointer niche;
             // zero initializes every slot to None. Nodes are allocated only on
@@ -505,9 +511,38 @@ impl Cache {
             // Code shape is fixed at compilation, never checked by guest code.
             *self = Self {
                 statistics: enabled,
+                region_options: self.region_options,
                 ..Self::default()
             };
         }
+    }
+    pub(super) fn set_options(&mut self, options: trames_engine::ExecutionOptions) {
+        let regions = (
+            options.regions,
+            options.memory_groups,
+            options.loop_alignment,
+            options.index_spans,
+        );
+        if self.region_options != regions {
+            *self = Self {
+                statistics: options.statistics,
+                region_options: regions,
+                ..Default::default()
+            };
+        }
+        self.set_statistics(options.statistics);
+    }
+    fn entry(&self, handle: Handle) -> usize {
+        let node = self.node(handle).unwrap();
+        if self.cooperative {
+            if let Some(region) = &node.region {
+                return region.entry();
+            }
+        }
+        node.block.as_ref().unwrap().entry()
+    }
+    fn accepts(&self, node: &Node, pc: u64) -> bool {
+        (self.cooperative && node.region.is_some()) || node.accepts(pc)
     }
     pub(super) fn borrowed_session(&self) -> session::Borrow {
         session::Session::borrow(&self.cold.session)
@@ -600,7 +635,13 @@ impl Cache {
             }
             if let Some(block) = &node.block {
                 let row = ibtc_class_slot(node.key.0, block.abi_class());
-                if self.links[row] == node.key.0 as usize && self.links[row + 1] == block.entry() {
+                if self.links[row] == node.key.0 as usize
+                    && (self.links[row + 1] == block.entry()
+                        || node
+                            .region
+                            .as_ref()
+                            .is_some_and(|r| self.links[row + 1] == r.entry()))
+                {
                     self.links[row] = usize::MAX;
                     self.links[row + 1] = 0;
                 }
@@ -637,7 +678,7 @@ impl Cache {
         };
         let (pc, entry, row) = (
             node.key.0,
-            block.entry(),
+            self.entry(handle),
             ibtc_class_slot(node.key.0, block.abi_class()),
         );
         self.links[row] = pc as usize;
@@ -695,7 +736,7 @@ impl Cache {
             let page = memory
                 .instruction_page_identity(pc)
                 .map_err(|error| CpuFault::Memory { pc, error })?;
-            if node.page == page {
+            if node.page == page && node.region.is_none() {
                 self.referenced[slot].set(true);
                 self.nodes[slot].as_mut().unwrap().checked = checked;
                 return Ok(self.handle(slot));
@@ -815,6 +856,8 @@ impl Cache {
             edge_indices: [0; 2],
             incoming: Vec::new(),
             affine_loop,
+            region: None,
+            region_attempted: false,
         }));
         self.cold.index.insert(key, slot);
         Ok(self.handle(slot))
@@ -851,17 +894,31 @@ impl Cache {
             || a.checked != checked
             || b.checked != checked
             || a.key.2 != b.key.2
-            || !a.accepts(b.key.0)
+            || !self.accepts(a, b.key.0)
             // Budget-cut prefixes remain usable for exact stepping, but must
             // never replace a full-block hot edge with a shorter fragment.
             || b.key.1 != BLOCK_LIMIT.min((PAGE_SIZE - (b.key.0 & (PAGE_SIZE - 1))) / 4)
         {
             return;
         }
+        let region_edge = if self.cooperative {
+            a.region
+                .as_ref()
+                .map(|r| r.exits.iter().position(|&pc| pc == b.key.0))
+        } else {
+            None
+        };
+        if region_edge == Some(None) {
+            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
+            self.remember_indirect(target, checked);
+            return;
+        }
         let edge =
-            usize::from(a.block.as_ref().is_some_and(
-                |block| matches!(block.flow, Flow::Choice(taken) if taken == b.key.0),
-            ));
+            region_edge.flatten().unwrap_or_else(|| {
+                usize::from(a.block.as_ref().is_some_and(
+                    |block| matches!(block.flow, Flow::Choice(taken) if taken == b.key.0),
+                ))
+            });
         let index = source.slot + edge * CACHE_LIMIT;
         if a.edges[edge] == Some(target) && self.links[index] != 0 {
             return;
@@ -886,7 +943,7 @@ impl Cache {
             self.remember_edge(source, target, edge);
             return;
         }
-        let entry = to.entry();
+        let entry = self.entry(target);
         let tail = if from.has_scalar_fast()
             && to.has_scalar_fast()
             && a.key.2 & !16 == 8
@@ -1029,6 +1086,10 @@ impl Cache {
         budget: u64,
     ) -> Result<Executed, CpuFault> {
         let pc = cpu.pc;
+        if self.cooperative == PRECISE {
+            self.unlink_all();
+            self.cooperative = !PRECISE;
+        }
         if let Some(target) = self
             .last
             .and_then(|h| self.node(h))
@@ -1113,12 +1174,12 @@ impl Cache {
         }
         let source = self.last.take().filter(|handle| {
             self.node(*handle)
-                .is_some_and(|node| node.checked == checked && node.accepts(pc))
+                .is_some_and(|node| node.checked == checked && self.accepts(node, pc))
         });
         let resume = source
             .and_then(|h| self.node(h))
             .filter(|n| n.checked == checked)
-            .and_then(|n| n.accepts(pc).then_some(n.next).flatten())
+            .and_then(|n| self.accepts(n, pc).then_some(n.next).flatten())
             .filter(|h| {
                 self.node(*h).is_some_and(|n| {
                     n.checked == checked
@@ -1197,6 +1258,72 @@ impl Cache {
                     return Err(fault);
                 }
             }
+        }
+        if !PRECISE
+            && !self.statistics
+            && self.region_options.0
+            && mode == 24
+            && self.node(handle).is_some_and(|n| {
+                !n.region_attempted
+                    && n.block
+                        .as_ref()
+                        .is_some_and(|b| b.pinned && (!b.syscall || b.context))
+            })
+        {
+            self.cold.session.invalidate();
+            let region = pinned::region::compile(
+                memory,
+                pc,
+                handle.slot,
+                &self.cold.code_arena,
+                self.region_options.1,
+                self.region_options.2,
+                self.region_options.3,
+            )?;
+            self.cold.compilation.host_words += region.as_ref().map_or(0, |r| r.host_words());
+            if let Some(r) = &region {
+                self.cold.compilation.regions += 1;
+                self.cold.compilation.region_blocks += r.blocks as u64;
+                self.cold.compilation.region_instructions += r.instructions as u64;
+                self.cold.compilation.memory_groups += r.groups as u64;
+                self.cold.compilation.index_spans += r.spans() as u64;
+            }
+            if region.is_some() {
+                // Regional fixed exits need not be the original BB's arms.
+                for edge in 0..2 {
+                    let node = self.node(handle).unwrap();
+                    if let Some(target) = node.edges[edge] {
+                        self.detach_incoming(handle, edge, target, node.edge_indices[edge]);
+                        self.nodes[handle.slot].as_mut().unwrap().edges[edge] = None;
+                    }
+                    self.links[handle.slot + edge * CACHE_LIMIT] = 0;
+                }
+                self.tails[handle.slot] = 0;
+            }
+            let node = self.nodes[handle.slot].as_mut().unwrap();
+            node.region = region.map(Box::new);
+            node.region_attempted = true;
+            node.next = None;
+            // Existing normal owners remain callable. Promote only already
+            // compatible, generation-owned incoming links, rather than clearing
+            // the entire 32K cache and its warmed edges at each cold compile.
+            if node.region.is_some() {
+                let incoming = node.incoming.clone();
+                let entry = self.entry(handle);
+                for (source, edge) in incoming {
+                    if self
+                        .node(source)
+                        .is_some_and(|n| n.edges[edge as usize] == Some(handle))
+                    {
+                        let index = source.slot + edge as usize * CACHE_LIMIT;
+                        if self.links[index] != 0 {
+                            self.links[index] = entry;
+                            self.tails[source.slot] = 0;
+                        }
+                    }
+                }
+            }
+            self.remember_indirect(handle, checked);
         }
         let Some(block) = self.node(handle).and_then(|n| n.block.as_ref()) else {
             self.cold.session.invalidate();
