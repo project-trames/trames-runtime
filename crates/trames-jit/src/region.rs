@@ -6,23 +6,79 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const MAX_BLOCKS: usize = 16;
 const MAX_INSNS: usize = 192;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bound {
+    Constant(u64),
+    Register { reg: u32, wide: bool },
+}
+#[derive(Clone, Copy)]
+struct Extent {
+    bound: Bound,
+    shift: u32,
+    size: usize,
+}
 #[derive(Clone)]
 struct Span {
     base: u32,
-    len: usize,
+    ranges: Vec<Extent>,
+    sites: Vec<u64>,
+    bias_base: bool,
     read: bool,
     write: bool,
 }
+fn span_end(bound: u64, shift: u32, size: usize) -> Option<u64> {
+    bound
+        .checked_mul(1u64.checked_shl(shift)?)?
+        .checked_add(size as u64)
+}
+fn bound_base(spans: &[Span]) -> Option<u32> {
+    spans.iter().find(|s| !s.bias_base).map(|s| s.base)
+}
 fn bias(words: &mut Vec<u32>, spans: &[Span], undo: bool) {
     for (i, span) in spans.iter().enumerate() {
-        let base = hot(span.base).unwrap();
-        get(words, 16, offset!(biases) + i as u32 * 8);
-        words.push((if undo { 0xcb000000 } else { 0x8b000000 }) | (16 << 16) | (base << 5) | base);
+        if span.bias_base {
+            let base = hot(span.base).unwrap();
+            get(words, 16, offset!(biases) + i as u32 * 8);
+            words.push(
+                (if undo { 0xcb000000 } else { 0x8b000000 }) | (16 << 16) | (base << 5) | base,
+            );
+        }
+    }
+    if let Some(base) = bound_base(spans) {
+        get(
+            words,
+            26,
+            if undo {
+                offset!(tlb)
+            } else {
+                offset!(span_bases) + spans.iter().position(|s| s.base == base).unwrap() as u32 * 8
+            },
+        );
     }
 }
-fn indexed_memory(e: &mut Emit, op: &crate::memory_ops::Operation, word: u32, before: u64) {
+fn indexed_memory(
+    e: &mut Emit,
+    op: &crate::memory_ops::Operation,
+    word: u32,
+    before: u64,
+    spans: &[Span],
+) {
     let crate::memory_ops::Address::Register { reg, .. } = op.address else {
         unreachable!()
+    };
+    let span = spans
+        .iter()
+        .position(|s| s.base == op.base_register())
+        .unwrap();
+    let base = if spans[span].bias_base {
+        hot(op.base_register()).unwrap()
+    } else {
+        if bound_base(spans) == Some(op.base_register()) {
+            26
+        } else {
+            get(&mut e.words, 30, offset!(span_bases) + span as u32 * 8);
+            30
+        }
     };
     let index = guest(&mut e.words, reg as u32, 16);
     let rt = if op.vector {
@@ -32,7 +88,7 @@ fn indexed_memory(e: &mut Emit, op: &crate::memory_ops::Operation, word: u32, be
     } else {
         guest(&mut e.words, op.rt as u32, 17)
     };
-    let native = (word & !0x1f03ff) | (index << 16) | (hot(op.base_register()).unwrap() << 5) | rt;
+    let native = (word & !0x1f03ff) | (index << 16) | (base << 5) | rt;
     let at = e.words.len();
     e.words.push(native);
     if op.load && !op.vector {
@@ -84,118 +140,353 @@ fn immediate_mask(word: u32) -> Option<u64> {
     }
     Some(result)
 }
-fn analyse_spans(insns: &[Instruction], leaders: &BTreeSet<u64>) -> Vec<Span> {
+type Bounds = [Option<Bound>; 33];
+fn written(insn: &Instruction) -> u64 {
     use crate::memory_ops::Address;
-    let mut bounds = [None; 33];
-    bounds[31] = Some(0u64);
-    let mut candidates: BTreeMap<u32, Span> = BTreeMap::new();
-    let mut rejected = 0u64;
-    for insn in insns {
-        if leaders.contains(&insn.pc) {
-            bounds = [None; 33];
-            bounds[31] = Some(0);
+    let mut mask = insn.emit.writes;
+    if let Some(op) = &insn.operation {
+        if op.load && !op.vector {
+            mask |= 1 << op.rt;
+            if let Some(r) = op.second {
+                mask |= 1 << r;
+            }
         }
+        if matches!(
+            op.address,
+            Address::Pre(_)
+                | Address::Post(_)
+                | Address::PostRegister(_)
+                | Address::Pointer { mode: 1 | 3, .. }
+        ) {
+            mask |= 1u64 << op.base_register();
+        }
+    }
+    if matches!(insn.end, Some(End::Register { link: Some(_), .. })) {
+        mask |= 1 << 30;
+    }
+    mask & !(1 << 31)
+}
+fn transfer(insn: &Instruction, mut bounds: Bounds, invariant: u64) -> Bounds {
+    let word = insn.word;
+    let rd = (word & 31) as usize;
+    let rn = ((word >> 5) & 31) as usize;
+    let rm = ((word >> 16) & 31) as usize;
+    let old = bounds;
+    let writes = written(insn);
+    for (r, b) in bounds.iter_mut().enumerate() {
+        if writes & (1u64 << r) != 0 {
+            *b = None;
+        }
+    }
+    if let Some(op) = &insn.operation {
+        if op.load
+            && !op.vector
+            && op.second.is_none()
+            && op.opcode.is_some_and(|w| (w >> 22) & 3 == 1)
+            && op.size <= 2
+        {
+            bounds[op.rt] = Some(Bound::Constant((1u64 << (op.size * 8)) - 1));
+        }
+    }
+    let mut next = None;
+    if word & 0x7f800000 == 0x53000000 {
+        let r = (word >> 16) & 63;
+        let n = (word >> 10) & 63;
+        let width = if word >> 31 == 0 { 32 } else { 64 };
+        let low_mask = |bits| u64::MAX >> (64 - bits);
+        next = if n >= r {
+            let maximum = low_mask(n - r + 1);
+            Some(Bound::Constant(match old[rn] {
+                Some(Bound::Constant(v)) => (v >> r).min(maximum),
+                _ => maximum,
+            }))
+        } else {
+            let maximum = low_mask(n + 1);
+            let input = match old[rn] {
+                Some(Bound::Constant(v)) => v.min(maximum),
+                _ => maximum,
+            };
+            Some(Bound::Constant(input << (width - r)))
+        };
+    } else if matches!(word & 0x7f800000, 0x12000000 | 0x72000000) {
+        next = immediate_mask(word).map(Bound::Constant);
+    } else if matches!(word & 0x7f200000, 0x0a000000 | 0x6a000000) && word & 0x00c0fc00 == 0 {
+        next = match (old[rn], old[rm]) {
+            (Some(Bound::Constant(a)), Some(Bound::Constant(b))) => Some(Bound::Constant(a.min(b))),
+            (Some(a), _) | (_, Some(a)) => Some(a),
+            _ => None,
+        };
+        if next.is_none() || matches!(next,Some(Bound::Constant(n)) if n>=1024*1024) {
+            for r in [rm, rn] {
+                if r != 31 && invariant & (1u64 << r) != 0 {
+                    next = Some(Bound::Register {
+                        reg: r as u32,
+                        wide: word >> 31 != 0,
+                    });
+                    break;
+                }
+            }
+        }
+    } else if word & 0x7fe0ffe0 == 0x2a0003e0 {
+        // MOV Wd,Wm / MOV Xd,Xm (ORR with ZR, without a shift).
+        next = old[rm];
+    } else if word & 0xfffffc00 == 0x93407c00 {
+        // SXTW preserves a proven nonnegative 32-bit bound.
+        next = old[rn].filter(|b| matches!(b, Bound::Constant(v) if *v < 1 << 31));
+    }
+    if rd != 31 && insn.emit.writes & (1u64 << rd) != 0 {
+        bounds[rd] = next;
+    }
+    bounds[31] = Some(Bound::Constant(0));
+    bounds
+}
+fn bound_states(
+    insns: &[Instruction],
+    known: &BTreeMap<u64, usize>,
+    invariant: u64,
+) -> Vec<Bounds> {
+    let mut initial = [None; 33];
+    initial[31] = Some(Bound::Constant(0));
+    let mut input = vec![None; insns.len()];
+    input[0] = Some(initial);
+    let mut queue = VecDeque::from([0]);
+    while let Some(i) = queue.pop_front() {
+        let output = transfer(&insns[i], input[i].unwrap(), invariant);
+        for pc in successors(&insns[i]) {
+            if let Some(&j) = known.get(&pc) {
+                let merged = if let Some(mut prev) = input[j] {
+                    for r in 0..33 {
+                        prev[r] = match (prev[r], output[r]) {
+                            (Some(Bound::Constant(a)), Some(Bound::Constant(b))) => {
+                                Some(Bound::Constant(a.max(b)))
+                            }
+                            (a, b) if a == b => a,
+                            _ => None,
+                        };
+                    }
+                    prev
+                } else {
+                    output
+                };
+                if input[j] != Some(merged) {
+                    input[j] = Some(merged);
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+    input.into_iter().map(|s| s.unwrap_or(initial)).collect()
+}
+fn analyse_spans(insns: &[Instruction], known: &BTreeMap<u64, usize>) -> Vec<Span> {
+    use crate::memory_ops::Address;
+    let writes = insns.iter().fold(0, |w, i| w | written(i));
+    let bounds = bound_states(insns, known, !writes);
+    let mut candidates: BTreeMap<u32, Span> = BTreeMap::new();
+    let mut original = 0;
+    for (i, insn) in insns.iter().enumerate() {
         if let Some(op) = &insn.operation {
             let base = op.base_register();
             match op.address {
                 Address::Register { reg, .. } | Address::PostRegister(reg) => {
-                    rejected |= 1u64 << reg
+                    original |= 1u64 << reg
                 }
                 _ => {}
             }
-            let bound = if let Address::Register { reg, option, shift } = op.address {
-                bounds[reg]
-                    .filter(|&x| !matches!(option, 6 | 7) || x < i32::MAX as u64)
-                    .and_then(|x| x.checked_shl(shift))
-                    .and_then(|x| x.checked_add(op.size as u64))
+            let extent = if let Address::Register { reg, option, shift } = op.address {
+                bounds[i][reg]
+                    .filter(|b| match b {
+                        Bound::Constant(n) => !matches!(option, 6 | 7) || *n < i32::MAX as u64,
+                        Bound::Register { .. } => !matches!(option, 6 | 7),
+                    })
+                    .map(|bound| Extent {
+                        bound,
+                        shift,
+                        size: op.size,
+                    })
             } else {
                 None
             };
-            if let Some(len) = bound.filter(|&n| n <= 1024 * 1024 && n != 0 && hot(base).is_some())
-            {
+            if let Some(extent) = extent.filter(|e| match e.bound {
+                Bound::Constant(n) => {
+                    span_end(n, e.shift, e.size).is_some_and(|n| n <= 1024 * 1024)
+                }
+                Bound::Register { .. } => e.shift < 20,
+            }) {
                 let span = candidates.entry(base).or_insert(Span {
                     base,
-                    len: 0,
+                    ranges: Vec::new(),
+                    sites: Vec::new(),
+                    bias_base: false,
                     read: false,
                     write: false,
                 });
-                span.len = span.len.max(len as usize);
+                span.ranges.push(extent);
+                span.sites.push(insn.pc);
                 span.read |= op.load;
                 span.write |= !op.load;
             } else {
-                rejected |= 1u64 << base;
-            }
-            if matches!(
-                op.address,
-                Address::Pre(_)
-                    | Address::Post(_)
-                    | Address::PostRegister(_)
-                    | Address::Pointer { mode: 1 | 3, .. }
-            ) {
-                bounds[base as usize] = None;
+                original |= 1u64 << base;
             }
             if !op.vector {
-                if op.load {
-                    bounds[op.rt] = None;
-                    if let Some(r) = op.second {
-                        bounds[r] = None;
-                    }
-                }
-                // A biased base may never escape as stored guest data.
-                rejected |= 1u64 << op.rt;
+                original |= 1u64 << op.rt;
                 if let Some(r) = op.second {
-                    rejected |= 1u64 << r;
+                    original |= 1u64 << r;
                 }
             }
         }
-        rejected |= insn.emit.reads | insn.emit.writes;
+        original |= insn.emit.reads;
         match insn.end {
-            Some(End::Register { reg, .. }) => rejected |= 1u64 << reg,
+            Some(End::Register { reg, .. }) => original |= 1u64 << reg,
             Some(End::Choice { word, .. }) => {
                 if let Some(c) = trames_interpreter::control::CompareBranch::decode(word) {
-                    rejected |= 1u64 << c.register;
+                    original |= 1u64 << c.register;
                     if !c.immediate() {
-                        rejected |= 1u64 << c.operand;
+                        original |= 1u64 << c.operand;
                     }
                 } else if word & 0xff000000 != 0x54000000 {
-                    rejected |= 1u64 << (word & 31);
+                    original |= 1u64 << (word & 31);
                 }
             }
             _ => {}
         }
-        let word = insn.word;
-        let rd = (word & 31) as usize;
-        let mut next = None;
-        // UBFM/UBFX/UXTB/UXTH definitions dominate the following indexed use
-        // within this BB. Cross-BB guesses and unbounded dynamic masks decline.
-        if word & 0x7f800000 == 0x53000000 {
-            let r = (word >> 16) & 63;
-            let s = (word >> 10) & 63;
-            if s >= r && s - r < 20 {
-                next = Some((1u64 << (s - r + 1)) - 1);
-            }
-        } else if word & 0x7f800000 == 0x12000000 {
-            next = immediate_mask(word);
-        } else if word & 0x7f200000 == 0x0a000000 && word & 0x00c0fc00 == 0 {
-            next = bounds[((word >> 5) & 31) as usize]
-                .into_iter()
-                .chain(bounds[((word >> 16) & 31) as usize])
-                .min();
-        }
-        for (r, bound) in bounds.iter_mut().enumerate().take(31) {
-            if insn.emit.writes & (1u64 << r) != 0 {
-                *bound = None;
-            }
-        }
-        if rd != 31 && insn.emit.writes & (1u64 << rd) != 0 {
-            bounds[rd] = next;
-        }
     }
     candidates
         .into_values()
-        .filter(|s| rejected & (1u64 << s.base) == 0)
+        .filter(|s| writes & (1u64 << s.base) == 0)
+        .map(|mut s| {
+            s.bias_base = hot(s.base).is_some() && original & (1u64 << s.base) == 0;
+            s
+        })
         .take(4)
         .collect()
+}
+pub(in crate::native) struct SpanPlan {
+    spans: Vec<Span>,
+    cache: Rc<SpanCache>,
+    entry: Cell<usize>,
+    pub(super) pc: u64,
+    #[cfg(test)]
+    admitted: Cell<u64>,
+}
+#[derive(Clone, Copy)]
+struct SpanLoan {
+    bases: [u64; 4],
+    lengths: [usize; 4],
+    biases: [u64; 4],
+}
+#[derive(Default)]
+pub(in crate::native) struct SpanCache {
+    loan: Cell<Option<SpanLoan>>,
+    pub(in crate::native) registered: Cell<bool>,
+}
+impl SpanCache {
+    pub(in crate::native) fn invalidate(&self) {
+        self.loan.set(None);
+        self.registered.set(false);
+    }
+}
+impl SpanPlan {
+    pub(super) fn host_bases(&self, cpu: &Cpu, biases: [u64; 4]) -> [u64; 4] {
+        let mut bases = [0; 4];
+        for (i, span) in self.spans.iter().enumerate() {
+            let base = if span.base == 32 {
+                cpu.sp
+            } else {
+                cpu.x(span.base as usize)
+            };
+            bases[i] = base.wrapping_add(biases[i]);
+        }
+        bases
+    }
+    #[cfg(test)]
+    pub(super) fn borrow(
+        &self,
+        cpu: &Cpu,
+        memory: &mut impl CpuMemory,
+    ) -> Option<(usize, [u64; 4])> {
+        self.borrow_with(cpu, memory, None)
+    }
+    pub(super) fn cached_borrow(
+        &self,
+        cpu: &Cpu,
+        memory: &mut impl CpuMemory,
+        session: &session::Session,
+    ) -> Option<(usize, [u64; 4])> {
+        self.borrow_with(cpu, memory, Some(session))
+    }
+    fn borrow_with(
+        &self,
+        cpu: &Cpu,
+        memory: &mut impl CpuMemory,
+        session: Option<&session::Session>,
+    ) -> Option<(usize, [u64; 4])> {
+        let entry = self.entry.get();
+        if entry == 0 {
+            return None;
+        }
+        let mut bases = [0; 4];
+        let mut lengths = [0; 4];
+        for (i, span) in self.spans.iter().enumerate() {
+            let base = if span.base == 32 {
+                cpu.sp
+            } else {
+                cpu.x(span.base as usize)
+            };
+            let mut len = 0;
+            for range in &span.ranges {
+                let bound = match range.bound {
+                    Bound::Constant(n) => n,
+                    Bound::Register { reg, wide } => {
+                        let n = cpu.x(reg as usize);
+                        if wide {
+                            n
+                        } else {
+                            n as u32 as u64
+                        }
+                    }
+                };
+                let end = span_end(bound, range.shift, range.size)?;
+                if end > 1024 * 1024 {
+                    return None;
+                }
+                len = len.max(end as usize);
+            }
+            bases[i] = base;
+            lengths[i] = len;
+        }
+        if session.is_some() {
+            if let Some(loan) = self.cache.loan.get() {
+                if loan.bases == bases && lengths.iter().zip(loan.lengths).all(|(&n, old)| n <= old)
+                {
+                    return Some((entry, loan.biases));
+                }
+            }
+        }
+        let mut biases = [0; 4];
+        for (i, span) in self.spans.iter().enumerate() {
+            let base = bases[i];
+            let clean = base & 0x00ff_ffff_ffff_ffff;
+            let pointer = unsafe {
+                if span.read && span.write {
+                    memory.cpu_native_read_write_span(clean, lengths[i])
+                } else {
+                    memory.cpu_native_span(clean, lengths[i], span.write)
+                }
+            }?;
+            biases[i] = (pointer as u64).wrapping_sub(base);
+        }
+        if let Some(session) = session {
+            session.retain_span(&self.cache);
+            self.cache.loan.set(Some(SpanLoan {
+                bases,
+                lengths,
+                biases,
+            }));
+        }
+        #[cfg(test)]
+        self.admitted.set(self.admitted.get() + 1);
+        Some((entry, biases))
+    }
 }
 
 pub(in crate::native) struct Region {
@@ -207,7 +498,7 @@ pub(in crate::native) struct Region {
     pub instructions: usize,
     pub groups: usize,
     pub exits: Vec<u64>,
-    spans: Vec<Span>,
+    plan: Box<SpanPlan>,
     fast: Option<Box<Region>>,
 }
 impl Region {
@@ -218,32 +509,15 @@ impl Region {
         self.code.words as u64 + self.fast.as_ref().map_or(0, |r| r.host_words())
     }
     pub(in crate::native) fn spans(&self) -> usize {
-        self.spans.len()
+        self.plan.spans.len()
     }
+    #[cfg(test)]
     pub(in crate::native) fn borrow(
         &self,
         cpu: &Cpu,
         memory: &mut impl CpuMemory,
     ) -> Option<(usize, [u64; 4])> {
-        let entry = self.fast.as_ref()?.entry();
-        let mut biases = [0; 4];
-        for (i, span) in self.spans.iter().enumerate() {
-            let base = if span.base == 32 {
-                cpu.sp
-            } else {
-                cpu.x(span.base as usize)
-            };
-            let clean = base & 0x00ff_ffff_ffff_ffff;
-            let pointer = unsafe {
-                if span.read && span.write {
-                    memory.cpu_native_read_write_span(clean, span.len)
-                } else {
-                    memory.cpu_native_span(clean, span.len, span.write)
-                }
-            }?;
-            biases[i] = (pointer as u64).wrapping_sub(base);
-        }
-        Some((entry, biases))
+        self.plan.borrow(cpu, memory)
     }
 }
 struct Instruction {
@@ -377,6 +651,13 @@ fn indirect(words: &mut Vec<u32>, slot: usize) {
     jump(words, empty, cold);
     leave(words, None, slot as u64, false);
 }
+struct ColdGroup {
+    miss: usize,
+    words: Vec<u32>,
+    sites: Vec<Site>,
+    fast_faults: Vec<usize>,
+    resume: usize,
+}
 struct Edge {
     at: usize,
     source: usize,
@@ -410,6 +691,11 @@ fn order(
     out.push(i);
 }
 
+#[derive(Clone, Copy)]
+struct Fast<'a> {
+    spans: &'a [Span],
+    resumes: &'a BTreeMap<u64, usize>,
+}
 pub(in crate::native) fn compile(
     memory: &impl CpuMemory,
     start: u64,
@@ -430,7 +716,7 @@ fn build(
     groups: bool,
     align: bool,
     indexed: bool,
-    fast: Option<(&[Span], &BTreeMap<u64, usize>)>,
+    fast: Option<Fast<'_>>,
 ) -> Result<Option<Region>, CpuFault> {
     let mut instructions = Vec::new();
     let mut known = BTreeMap::new();
@@ -458,7 +744,9 @@ fn build(
                     break;
                 }
                 (decoded, None)
-            } else if let Ok(Some(op)) = crate::memory_ops::Operation::compile(memory, pc) {
+            } else if let Ok(Some(op)) =
+                crate::memory_ops::Operation::for_word(word, pc, crate::features::profile().allowed)
+            {
                 if op.exclusive.is_some()
                     || op.atomic.is_some()
                     || op.ordered
@@ -508,6 +796,35 @@ fn build(
     }
     if instructions.len() < 2 || !known.contains_key(&start) {
         return Ok(None);
+    }
+    // For a loop-root region, retain exactly the discovered SCC containing the
+    // root. Exit-only tails must not destroy invariants of the natural loop.
+    // Every discovered node is reachable from start, so reverse reachability
+    // identifies this SCC without another forward traversal.
+    let mut predecessors = vec![Vec::new(); instructions.len()];
+    for (i, insn) in instructions.iter().enumerate() {
+        for pc in successors(insn) {
+            if let Some(&j) = known.get(&pc) {
+                predecessors[j].push(i);
+            }
+        }
+    }
+    let root = known[&start];
+    if !predecessors[root].is_empty() {
+        let mut retained = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(i) = pending.pop() {
+            if retained.insert(instructions[i].pc) {
+                pending.extend_from_slice(&predecessors[i]);
+            }
+        }
+        instructions.retain(|i| retained.contains(&i.pc));
+        known = instructions
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.pc, i))
+            .collect();
+        leaders.retain(|pc| retained.contains(pc));
     }
     // Reverse postorder puts diamond joins after both predecessors. A backward
     // layout edge is then a cycle cut, rather than an artificial charge at the
@@ -560,14 +877,38 @@ fn build(
             }
         }
     }
-    let spans = if indexed {
-        analyse_spans(&instructions, &leaders)
+    // Admission belongs to an actual loop root, not an acyclic table lookup or
+    // an untaken inner-loop successor. Observed backedges promote inner roots
+    // separately; their internal iterations then bypass this boundary.
+    let spans = if indexed && loop_heads.contains(&start) {
+        analyse_spans(&instructions, &known)
     } else {
         Vec::new()
     };
-    let active = fast.map_or(&[][..], |(spans, _)| spans);
-    let groups = groups && spans.is_empty() && fast.is_none();
+    let plan = Box::new(SpanPlan {
+        spans,
+        cache: Rc::default(),
+        entry: Cell::new(0),
+        pc: start,
+        #[cfg(test)]
+        admitted: Cell::new(0),
+    });
+    let active = fast.map_or(&[][..], |f| f.spans);
+    let groups = groups && plan.spans.is_empty() && fast.is_none();
     let mut words = vec![0xd50324df];
+    if fast.is_none() && !plan.spans.is_empty() {
+        constant(&mut words, 16, (&*plan as *const SpanPlan) as usize as u64);
+        put(&mut words, 16, 25, offset!(span_plan));
+        get(&mut words, 16, offset!(span_bridge));
+        words.push(0xd63f0200);
+        get(&mut words, 16, offset!(span_entry));
+        let miss = words.len();
+        words.push(0xb4000010);
+        words.push(0xd61f0200);
+        let ordinary = words.len();
+        jump(&mut words, miss, ordinary);
+    }
+
     let (fp_before, fp_after) = fp_states(&instructions, &known);
     let mut fp_guards = Vec::new();
     bias(&mut words, active, false);
@@ -576,6 +917,7 @@ fn build(
     let mut budgets = Vec::new();
     let mut edges = Vec::new();
     let mut sites = Vec::new();
+    let mut cold_groups = Vec::new();
     let mut operations = Vec::new();
     let mut group_count = 0;
     let mut i = 0;
@@ -593,7 +935,7 @@ fn build(
                 &leaders,
                 &distance[i..],
                 &mut words,
-                &mut sites,
+                &mut cold_groups,
                 FpEntry {
                     guards: &mut fp_guards,
                     active: fp_before[i],
@@ -634,10 +976,21 @@ fn build(
         );
         let mut body = Emit::new();
         if let Some(op) = &insn.operation {
-            if fast.is_some() && active.iter().any(|s| s.base == op.base_register()) {
-                indexed_memory(&mut body, op, insn.word, distance[i] - 1);
+            if fast.is_some() && active.iter().any(|s| s.sites.contains(&insn.pc)) {
+                indexed_memory(&mut body, op, insn.word, distance[i] - 1, active);
             } else {
+                if bound_base(active).is_some() {
+                    get(&mut body.words, 26, offset!(tlb));
+                }
                 body.memory(op, distance[i] - 1, 0, true);
+                if let Some(base) = bound_base(active) {
+                    get(
+                        &mut body.words,
+                        26,
+                        offset!(span_bases)
+                            + active.iter().position(|s| s.base == base).unwrap() as u32 * 8,
+                    );
+                }
             }
         } else {
             body.words.extend_from_slice(&insn.emit.words);
@@ -733,7 +1086,7 @@ fn build(
     for edge in &edges {
         if !labels.get(&edge.pc).is_some_and(|&p| p != usize::MAX)
             && !exits.contains(&edge.pc)
-            && exits.len() < 2
+            && exits.len() < LINK_ARMS
         {
             exits.push(edge.pc);
         }
@@ -789,6 +1142,21 @@ fn build(
             }
         }
     }
+    // Group fallback streams are never on a hot fall-through path.
+    for group in cold_groups {
+        let base = words.len();
+        patch(&mut words, group.miss, base);
+        words.extend_from_slice(&group.words);
+        for (mut site, fast) in group.sites.into_iter().zip(group.fast_faults) {
+            for at in site.misses.iter_mut().chain(&mut site.faults) {
+                *at += base;
+            }
+            site.resume += base;
+            site.faults.push(fast);
+            sites.push(site);
+        }
+        branch(&mut words, group.resume);
+    }
     for at in fp_guards {
         let cold = words.len();
         jump(&mut words, at, cold);
@@ -808,6 +1176,7 @@ fn build(
         leave(&mut words, pc, NO_SLOT, false);
     }
     let mut fixups = Vec::new();
+    let mut resumes = BTreeMap::new();
     for site in sites {
         let cold = words.len();
         for at in site.misses {
@@ -816,14 +1185,37 @@ fn build(
         for at in site.faults {
             fixups.push((at * 4, cold * 4));
         }
-        if let Some((_, normal)) = fast {
+        let pc = unsafe { &*site.op }.pc();
+        resumes.insert(pc, site.resume);
+        if let Some(fast) = fast {
             bias(&mut words, active, true);
-            let pc = unsafe { &*site.op }.pc();
+            for (field, value) in [
+                (offset!(operation), site.op as usize as u64),
+                (offset!(before), site.before),
+            ] {
+                constant(&mut words, 16, value);
+                put(&mut words, 16, 25, field);
+            }
+            get(&mut words, 16, offset!(span_access_bridge));
+            words.push(0xd63f0200);
+            get(&mut words, 16, offset!(resume));
+            let stop = words.len();
+            words.push(0xb4000010);
+            let plain = words.len();
+            words.push(0x37080010);
+            bias(&mut words, active, false);
+            branch(&mut words, site.resume);
+            let target = words.len();
+            jump(&mut words, plain, target);
             constant(
                 &mut words,
                 16,
-                *normal.get(&pc).expect("ordinary region instruction") as u64,
+                *fast.resumes.get(&pc).expect("ordinary memory continuation") as u64,
             );
+            words.push(0xd61f0200);
+            let target = words.len();
+            jump(&mut words, stop, target);
+            get(&mut words, 16, offset!(leave));
             words.push(0xd61f0200);
             continue;
         }
@@ -852,12 +1244,11 @@ fn build(
     }
     let code = unsafe { arena.publish(&words, &fixups) }
         .map_err(|e| CpuFault::Host(format!("JIT region publication: {e}")))?;
-    let labels: BTreeMap<_, _> = labels
+    let resumes: BTreeMap<_, _> = resumes
         .into_iter()
-        .filter(|(_, offset)| *offset != usize::MAX)
         .map(|(pc, offset)| (pc, code.pointer as usize + offset * 4))
         .collect();
-    let fast_code = if fast.is_none() && !spans.is_empty() {
+    let fast_code = if fast.is_none() && !plan.spans.is_empty() {
         build(
             memory,
             start,
@@ -866,15 +1257,21 @@ fn build(
             false,
             align,
             false,
-            Some((&spans, &labels)),
+            Some(Fast {
+                spans: &plan.spans,
+                resumes: &resumes,
+            }),
         )?
         .map(Box::new)
     } else {
         None
     };
+    if let Some(code) = &fast_code {
+        plan.entry.set(code.entry());
+    }
     Ok(Some(Region {
         code,
-        spans,
+        plan,
         fast: fast_code,
         _operations: operations,
         blocks: leaders.len(),
@@ -903,7 +1300,7 @@ fn coalesce(
     leaders: &BTreeSet<u64>,
     distance: &[u64],
     words: &mut Vec<u32>,
-    sites: &mut Vec<Site>,
+    cold_groups: &mut Vec<ColdGroup>,
     fp: FpEntry<'_>,
 ) -> Option<(usize, usize, usize)> {
     use crate::memory_ops::Address;
@@ -911,6 +1308,7 @@ fn coalesce(
     let base = first.base_register();
     let usable = |op: &crate::memory_ops::Operation| {
         matches!(op.address, Address::Offset(_))
+            && op.load == first.load
             && op.base_register() == base
             && op.structure.is_none()
             && op.opcode.is_some()
@@ -1041,32 +1439,34 @@ fn coalesce(
             }
         }
     }
-    let skip = words.len();
-    words.push(0x14000000);
-    // Cold copy has exact per-instruction fault recovery and never replays a
-    // preceding successful store, even when a later operation faults.
+    let resume = words.len();
+    let mut cold = Vec::new();
+    let mut cold_sites = Vec::new();
+    let mut faults = Vec::new();
     for (i, insn) in insns[..n].iter().enumerate() {
         let Some(op) = insn.operation.as_ref() else {
-            words.extend_from_slice(&insn.emit.words);
+            cold.extend_from_slice(&insn.emit.words);
             continue;
         };
         let mut e = Emit::new();
         e.memory(op, distance[i] - 1, 0, true);
-        let offset = words.len();
-        if i == 0 {
-            patch(words, miss, offset);
-        }
-        words.append(&mut e.words);
+        let offset = cold.len();
+        cold.append(&mut e.words);
         let mut site = e.sites.pop().unwrap();
         for at in site.misses.iter_mut().chain(&mut site.faults) {
             *at += offset;
         }
         site.resume += offset;
-        site.faults.push(fast_faults[i].unwrap());
-        sites.push(site);
+        cold_sites.push(site);
+        faults.push(fast_faults[i].unwrap());
     }
-    let join = words.len();
-    patch(words, skip, join);
+    cold_groups.push(ColdGroup {
+        miss,
+        words: cold,
+        sites: cold_sites,
+        fast_faults: faults,
+        resume,
+    });
     Some((n, 1, body))
 }
 

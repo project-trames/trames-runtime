@@ -16,8 +16,15 @@ pub(super) struct Frame<M> {
     pub tlb: *mut OperandPage,
     pub helper: usize,
     pub region_helper: usize,
+    pub span_helper: usize,
+    pub span_access: usize,
+    pub span_access_bridge: usize,
+    pub span_bridge: usize,
+    pub span_plan: *const region::SpanPlan,
+    pub span_entry: usize,
     pub overrun: u64,
     pub biases: [u64; 4],
+    pub span_bases: [u64; 4],
     pub leave: usize,
     pub ensure_fp: usize,
     pub bridge: usize,
@@ -71,6 +78,7 @@ std::arch::global_asm!(include_str!("pinned_abi.S"),
     remaining=const offset!(remaining), sp=const offset!(sp), nzcv=const offset!(nzcv),
     entry=const offset!(entry), tlb=const offset!(tlb),
     helper=const offset!(helper), region_helper=const offset!(region_helper),
+    span_helper=const offset!(span_helper), span_access=const offset!(span_access),
     fp_active=const offset!(fp_active), guest_control=const offset!(guest_control),
     guest_status=const offset!(guest_status), host_control=const offset!(host_control),
     host_status=const offset!(host_status),
@@ -82,6 +90,8 @@ unsafe extern "C" {
     fn trames_jit_pinned_fp_enter();
     fn trames_jit_pinned_helper();
     fn trames_jit_pinned_region_helper();
+    fn trames_jit_pinned_span_helper();
+    fn trames_jit_pinned_span_access();
 }
 #[cfg(test)]
 std::arch::global_asm!(include_str!("pinned_canary.S"));
@@ -1274,6 +1284,57 @@ unsafe extern "C" fn access<
     f.registers = registers;
     f.vectors = vectors;
 }
+unsafe extern "C" fn access_spans<M: CpuMemory>(pointer: *mut Frame<M>) {
+    unsafe { access::<M, true, false, true>(pointer) };
+    let f = unsafe { &mut *pointer };
+    if f.resume == 0 {
+        return;
+    }
+    let cpu = unsafe { &mut *f.cpu };
+    let memory = unsafe { &mut *f.memory };
+    let plan = unsafe { &*f.span_plan };
+    if let Some((_, biases)) = plan.cached_borrow(cpu, memory, unsafe { &*f.session }) {
+        f.biases = biases;
+        f.span_bases = plan.host_bases(cpu, biases);
+    } else {
+        f.resume = 2;
+        f.biases = [0; 4];
+        f.span_bases = [0; 4];
+        if !f.stable {
+            unsafe { &*f.session }.invalidate();
+        }
+    }
+    f.cold = COLD.map(|r| cpu.x(r as usize));
+    let (registers, vectors) = cpu.native_register_pointers();
+    f.registers = registers;
+    f.vectors = vectors;
+}
+unsafe extern "C" fn admit_spans<M: CpuMemory>(pointer: *mut Frame<M>) {
+    let f = unsafe { &mut *pointer };
+    let cpu = unsafe { &mut *f.cpu };
+    let memory = unsafe { &mut *f.memory };
+    let plan = unsafe { &*f.span_plan };
+    cpu.pc = plan.pc;
+    cpu.sp = f.sp;
+    cpu.set_nzcv((f.nzcv >> 28) as u32);
+    cpu.fpsr |= f.guest_status as u32 & 0x0800009f;
+    if let Some((entry, biases)) = plan.cached_borrow(cpu, memory, unsafe { &*f.session }) {
+        f.span_entry = entry;
+        f.biases = biases;
+        f.span_bases = plan.host_bases(cpu, biases);
+    } else {
+        f.span_entry = 0;
+        f.biases = [0; 4];
+        f.span_bases = [0; 4];
+        if !f.stable {
+            unsafe { &*f.session }.invalidate();
+        }
+    }
+    f.cold = COLD.map(|r| cpu.x(r as usize));
+    let (registers, vectors) = cpu.native_register_pointers();
+    f.registers = registers;
+    f.vectors = vectors;
+}
 fn debit<M>(f: &mut Frame<M>, amount: u64) {
     f.overrun += amount.saturating_sub(f.remaining);
     f.remaining = f.remaining.saturating_sub(amount);
@@ -1314,8 +1375,15 @@ fn prepare<M: CpuMemory>(
             (false, false) => access::<M, false, false, false> as *const () as usize,
         },
         region_helper: access::<M, true, false, true> as *const () as usize,
+        span_helper: admit_spans::<M> as *const () as usize,
+        span_access: access_spans::<M> as *const () as usize,
+        span_access_bridge: trames_jit_pinned_span_access as *const () as usize,
+        span_bridge: trames_jit_pinned_span_helper as *const () as usize,
+        span_plan: std::ptr::null(),
+        span_entry: 0,
         overrun: 0,
         biases: [0; 4],
+        span_bases: [0; 4],
         leave: trames_jit_pinned_leave as *const () as usize,
         ensure_fp: trames_jit_pinned_fp_enter as *const () as usize,
         bridge: trames_jit_pinned_helper as *const () as usize,
@@ -1366,25 +1434,7 @@ pub(super) fn execute<M: CpuMemory>(
     let mut current = handle;
     let mut entries = 0;
     loop {
-        let mut entry = cache.entry(current);
-        if cache.cooperative {
-            if let Some(region) = cache.node(current).and_then(|n| n.region.as_deref()) {
-                let f = unsafe { &mut *p };
-                let memory = unsafe { &mut *f.memory };
-                let cpu = unsafe { &mut *f.cpu };
-                cpu.sp = f.sp;
-                if region.spans() != 0 {
-                    cache.cold.session.invalidate();
-                }
-                if let Some((fast, biases)) = region.borrow(cpu, memory) {
-                    entry = fast;
-                    f.biases = biases;
-                }
-                let (registers, vectors) = cpu.native_register_pointers();
-                f.registers = registers;
-                f.vectors = vectors;
-            }
-        }
+        let entry = cache.entry(current);
         unsafe {
             #[cfg(not(test))]
             trames_jit_pinned_enter(p.cast(), entry);

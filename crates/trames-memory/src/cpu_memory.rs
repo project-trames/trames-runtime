@@ -217,6 +217,10 @@ pub trait CpuMemory {
     /// The caller may access only this guest page through the returned alias,
     /// with the admitted read/write rights until its next non-admitted call. No
     /// guest exclusive operation or native callback may overlap that interval.
+    /// Read-only instruction fetch in an immutable instruction scope (no code,
+    /// backing or external-change epoch) also preserves exports: it cannot
+    /// relocate already resident data storage. Native-capable implementations
+    /// must keep that read-only fetch contract.
     /// Never retain an export across CPU entries, mapping edits or a syscall.
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_page(&mut self, _address: u64, _write: bool) -> Option<crate::NativePage> {
@@ -228,8 +232,10 @@ pub trait CpuMemory {
     ///
     /// # Safety
     /// The cpu_native_page loan contract applies to the entire returned span.
-    /// Further exports are permitted; discard all pointers on a decline before
-    /// any checked provider access, mapping change, syscall or slice exit.
+    /// Further exports are permitted. A declined attempt discards its partial
+    /// span; in a frozen cpu_native_stable View existing page exports remain
+    /// valid. Otherwise discard earlier exports before checked provider access.
+    /// No span survives a mapping change, syscall or slice exit.
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_span(
         &mut self,

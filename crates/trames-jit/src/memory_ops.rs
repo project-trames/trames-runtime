@@ -359,6 +359,13 @@ impl Operation {
     pub fn compile(memory: &impl CpuMemory, pc: u64) -> Result<Option<Self>, CpuFault> {
         Self::compile_for_features(memory, pc, crate::features::profile().allowed)
     }
+    pub(super) fn for_word(
+        word: u32,
+        pc: u64,
+        host: trames_execution::Features,
+    ) -> Result<Option<Self>, CpuFault> {
+        Self::decode(word, pc, host).map(Self::publish).transpose()
+    }
     fn compile_for_features(
         memory: &impl CpuMemory,
         pc: u64,
@@ -367,7 +374,7 @@ impl Operation {
         let word = memory
             .fetch_u32(pc)
             .map_err(|error| CpuFault::Memory { pc, error })?;
-        Self::decode(word, pc, host).map(Self::publish).transpose()
+        Self::for_word(word, pc, host)
     }
     pub(super) fn decode(word: u32, pc: u64, host: trames_execution::Features) -> Option<Self> {
         if let Some(op) = Self::decode_compatibility(word, pc) {

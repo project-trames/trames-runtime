@@ -841,7 +841,10 @@ fn both_conditional_edges_stay_warm_and_eviction_revokes_only_its_owned_arm() {
     link(&mut cache, &memory, 0x1004, 0x1040);
     link(&mut cache, &memory, 0x1020, 0x1040);
     cache.active = Some((checked, 24));
-    assert_eq!(cache.node(source).unwrap().edges, [Some(fall), Some(taken)]);
+    assert_eq!(
+        cache.node(source).unwrap().edges,
+        [Some(fall), Some(taken), None, None]
+    );
     assert_ne!(cache.links[source.slot], 0);
     let taken_entry = cache.links[source.slot + CACHE_LIMIT];
     assert_ne!(taken_entry, 0);
@@ -858,7 +861,10 @@ fn both_conditional_edges_stay_warm_and_eviction_revokes_only_its_owned_arm() {
     cache.remove(fall.slot);
     assert_eq!(cache.links[source.slot], 0);
     assert_eq!(cache.links[source.slot + CACHE_LIMIT], taken_entry);
-    assert_eq!(cache.node(source).unwrap().edges, [None, Some(taken)]);
+    assert_eq!(
+        cache.node(source).unwrap().edges,
+        [None, Some(taken), None, None]
+    );
     cache.remove(taken.slot);
     assert_eq!(cache.links[source.slot + CACHE_LIMIT], 0);
     assert!(cache.node(source).unwrap().incoming.is_empty());

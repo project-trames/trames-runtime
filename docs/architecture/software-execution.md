@@ -796,12 +796,22 @@ below. Shared-page loans remain Phase 4. Earlier evidence is retained in
 
 ### Cooperative native regions
 
+Cold blocks remain single-block code. A Node is eligible for promotion after 16
+observed outer entries, or an actually traversed backward edge marks its target
+hot. Internal self-loops are observed when a bounded native slice returns to
+its root. There is no generated hot execution counter. Read-only region
+discovery preserves existing Data TLB rows; actual instruction identity changes
+and ordinary provider boundaries still revoke them.
+
 `region.rs` discovers at most 16 basic-block leaders and 192 guest instructions,
 including both conditional successors and multiple 4 KiB code pages. An oversized
 narrow-branch displacement declines at compilation to ordinary native blocks. It stops
 before SVC, typed boundaries, exclusive/atomic/ordered operations and MOPS.
 The scalar/vector/system lowerer and resident register ABI are shared with the
-single-block compiler. Reverse postorder keeps diamond joins forward; internal
+single-block compiler. For a root with a discovered backedge, reverse
+reachability retains its strongly connected loop component; exit-only tails
+become external edges and cannot invalidate loop invariants. Non-loop regions
+retain their bounded forward CFG. Reverse postorder keeps diamond joins forward; internal
 edges use native relative branches, with no forward-block budget/diagnostic
 updates. CMPBR's narrow displacement uses a nearby branch island. Direct branches
 to the next emitted instruction disappear. Detected loop heads are 32-byte
@@ -823,34 +833,63 @@ unchanged. Zero requests do not execute. Exact APIs, ptrace/hard quotas and enab
 per-block diagnostics use the original exact compiler. Policy changes revoke
 all approximate links before an exact entry.
 
-Adjacent same-base constant-offset operations spanning at most 256 bytes share
+Adjacent same-base, same-direction constant-offset operations spanning at most 256 bytes share
 one Bias-TLB probe and an x30 anchor. Intervening native arithmetic is allowed
 only when compile-time operand writes leave the base unchanged and scratch
 allocation leaves x30 intact. Cold GPR and vector/pair data are supported. A
 failed probe executes a per-instruction cold copy, including its ordinary TLB
 hits rather than forcing the first access into a helper. A late hardware fault retries
 only that instruction and continues its cold suffix, without replaying earlier
-stores. Mixed read/write groups require the existing equal R/W alias row. Unscaled
+stores. The complete cold copies live after the CFG, so a successful group
+falls directly into the next hot instruction without a skip branch or code hole.
+Read groups use read rows; write groups use write rows. Mixed directions retain
+individual operations. Unscaled
 byte offsets select imm9 at compilation when a scaled immediate cannot represent
 the exact address; integer and vector widths share that rule.
 
-Local dominating UXTB/UXTH/UBFX and constant AND/known-bound AND definitions can
-prove indexed spans up to 1 MiB. Up to four hot bases must stay unchanged and be
-used only as address bases throughout the region. A cold outer native entry tries
-the existing protected span exports (mixed rights use read_write_span). Success
-selects a second private native version, biases those physical base registers
-once and emits original register-indexed memory words. Every external/budget
-exit restores the bases. Every cold memory miss/hardware fault restores all bases
-and jumps to the ordinary version at the same guest PC before any Rust callback.
-Decline discards prior exports and runs the ordinary region, with no interpreter
-entry or guest-memory rewriting. Canonical CPU banks never contain biased bases
-at a Rust boundary; Frame drop erases bias metadata. Native links enter the
-ordinary region version, so span admission is currently limited to outer entries.
-Regions with index loans use ordinary single-access fallback code rather than
-also duplicating grouped fallbacks. Cross-BB/dynamic-mask bounds and cold bases
-remain conservative declines, not speculative unchecked pointer exports.
+A forward fixed-point bounds analysis propagates unsigned byte/halfword loads,
+UXTB/UXTH/UBFX, logical shifts, register copies, nonnegative SXTW,
+constant masks and AND/ANDS definitions across basic
+blocks. Joins retain a bound only when every predecessor proves it; merged
+constant bounds use their maximum. Invariant register masks can size a span
+once at admission, including 64 KiB halfword arrays. Checked multiplication and
+addition reject extent overflow. Up to four invariant bases can admit protected
+spans up to 1 MiB each. Each proven access is recorded separately; unknown
+indices and constant-offset accesses retain ordinary probes. Mixed rights use the
+existing read_write_span export.
 
-The first two distinct external fixed exits reuse the two generation-owned link
+Only regions whose root belongs to an internal cycle receive a span variant; acyclic
+regions retain ordinary native probes, avoiding admission callbacks on short
+table lookups. Every such loop entry, including native static/IBTC chains, reaches a cold admission
+bridge. Success selects a second private native version and biases its bases
+once; internal backedges bypass admission. A hot base used only by proven
+indexed accesses can be biased in place. Bases also used by pointer arithmetic,
+store data, branch operands or unbounded accesses keep their original guest
+value. Their admitted host pointers live in Frame: the first occupies x26,
+others load through x30. Cold bases use the same bound-pointer scheme. Non-span
+operations restore x26's TLB role for their probe. Native indexed words need no
+TLB lookup. All external/budget exits restore original guest bases.
+
+Repeated entries reuse an admitted span only inside the same worker Session
+borrow, with matching guest bases and contained lengths. Canonical exports still
+own rights, contiguity and COW decisions. Session invalidation erases the per-plan
+biases with its page rows; Rc metadata owners make region eviction safe, and
+amortized retirement bounds metadata under long-slice churn. No span pointer
+persists across borrowed slices. This is entry-side metadata, with no extra
+instruction in native memory loops.
+
+A cold miss or hardware fault restores every base before the canonical access.
+If the access succeeds, spans are reacquired and execution resumes after that
+operation in the fast version. Decline resumes after it in the ordinary version;
+completed stores and writeback are never replayed. Failure/code invalidation
+leaves at the exact original PC with canonical state. A declined partial loan
+is discarded; frozen stable View page exports retain their existing validity,
+while other providers invalidate before checked access. Canonical CPU banks
+never contain biased bases at Rust boundaries. Frame drop erases borrowed plan
+and bias metadata. No guest executable bytes change. Indexed regions retain
+single-access fallback code rather than also duplicating grouped streams.
+
+The first four distinct external fixed exits reuse four generation-owned link
 cells. Other fixed exits and register targets use the existing pinned IBTC; cold
 resumption refreshes colliding dynamic rows. Before promotion, the old BB arms
 are detached so cells cannot retain the wrong target PC. Additional IBTC exits

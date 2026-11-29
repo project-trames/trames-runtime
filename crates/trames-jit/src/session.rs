@@ -10,6 +10,7 @@ use std::{
 pub(super) struct Session {
     pages: Box<UnsafeCell<[OperandPage; OPERAND_PAGES * 2]>>,
     filled: RefCell<Vec<u16>>,
+    spans: RefCell<Vec<Rc<super::pinned::region::SpanCache>>>,
     depth: Cell<u32>,
     frame: Box<UnsafeCell<MaybeUninit<MixedFrame<()>>>>,
     pinned: Box<UnsafeCell<MaybeUninit<super::pinned::Frame<()>>>>,
@@ -21,6 +22,7 @@ impl Default for Session {
         Self {
             pages: Box::new(UnsafeCell::new([OperandPage::EMPTY; OPERAND_PAGES * 2])),
             filled: RefCell::new(Vec::with_capacity(OPERAND_PAGES * 2)),
+            spans: RefCell::new(Vec::new()),
             depth: Cell::new(0),
             frame: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
             pinned: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
@@ -34,12 +36,29 @@ impl Session {
         self.pages.get().cast()
     }
     pub fn invalidate(&self) {
+        for span in self.spans.borrow_mut().drain(..) {
+            span.invalidate();
+        }
         for slot in self.filled.borrow_mut().drain(..) {
             // SAFETY: indices come only from the bounded mask in admit; the
             // worker is outside native execution, or paused in its own helper.
             unsafe {
                 self.pages().add(slot as usize).write(OperandPage::EMPTY);
             }
+        }
+    }
+    pub fn retain_span(&self, span: &Rc<super::pinned::region::SpanCache>) {
+        if !span.registered.replace(true) {
+            // Keep the metadata owner alive even if its region is evicted.
+            // invalidate erases every bias before this borrowed slice ends.
+            let mut spans = self.spans.borrow_mut();
+            if spans.len() >= super::CACHE_LIMIT * 2 {
+                // A very long slice can churn through more regions than the
+                // bounded code cache. Retire evicted metadata in amortized
+                // batches instead of retaining one allocation per old region.
+                spans.retain(|slot| Rc::strong_count(slot) > 1);
+            }
+            spans.push(Rc::clone(span));
         }
     }
     pub fn admit(&self, page: trames_memory::NativePage) {
@@ -188,6 +207,9 @@ impl<M> Drop for PinnedLoan<M> {
             std::ptr::addr_of_mut!((*self.pointer).links).write(std::ptr::null());
             std::ptr::addr_of_mut!((*self.pointer).operation).write(std::ptr::null());
             std::ptr::addr_of_mut!((*self.pointer).biases).write([0; 4]);
+            std::ptr::addr_of_mut!((*self.pointer).span_bases).write([0; 4]);
+            std::ptr::addr_of_mut!((*self.pointer).span_plan).write(std::ptr::null());
+            std::ptr::addr_of_mut!((*self.pointer).span_entry).write(0);
         }
         #[cfg(debug_assertions)]
         self._session.frame_active.set(false);

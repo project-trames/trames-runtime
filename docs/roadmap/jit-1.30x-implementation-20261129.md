@@ -23,7 +23,11 @@ platform and performance evidence per phase. The whole budget remains open.
   same-base grouping, bounded indexed loans and loop alignment. Real-workload
   performance and coverage gaps remain open. Owner requires investigating
   negative results while keeping planned optimizations enabled.
-  [Evidence and deviations](../validation/jit-regions-20261130.md).
+  [Initial evidence](../validation/jit-regions-20261130.md). The follow-up adds
+  observed heat promotion, fully out-of-line same-direction group fallbacks,
+  cross-BB bounds/invariant masks and cold bases, native-chain span admission
+  with post-miss rejoining, and four owned fixed exits.
+  [Follow-up evidence](../validation/jit-regions-followup-20261130.md).
 - Phase 4 pending: canonical shared-page raw region protocol and bounded loans,
   including sanitizer-aware concurrency acceptance.
 

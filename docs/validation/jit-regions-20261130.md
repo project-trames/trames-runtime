@@ -1,5 +1,8 @@
 # JIT Phase 3 region experiment — 2026-11-30
 
+Historical first Phase 3 cohort; the [hot-head/span follow-up](jit-regions-followup-20261130.md)
+supersedes the implementation limitations and adds a new matched cohort.
+
 The bounded region compiler is implemented and configurable. **It is enabled by default** as requested by the owner. Negative
 real-workload results are recorded and investigated with all planned
 optimizations retained. The overall JIT 1.30x goal, interpreter, thunk/Vulkan, Memory and VFS rounds

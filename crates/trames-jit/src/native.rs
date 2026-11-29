@@ -47,8 +47,11 @@ const _: () = assert!(PREFIX_SLOT > 0);
 const NO_SLOT: u64 = CACHE_LIMIT as u64;
 const IBTC_SLOTS: usize = 512;
 // Legacy scalar/memory and pinned entries have independent target tables.
-const IBTC_BASE: usize = CACHE_LIMIT * 2;
+const LINK_ARMS: usize = 4;
+const REGION_HEAT: u16 = 16;
+const IBTC_BASE: usize = CACHE_LIMIT * LINK_ARMS;
 const LINK_WORDS: usize = IBTC_BASE + IBTC_SLOTS * 2 * 3;
+const _: () = assert!(LINK_WORDS * 8 / 4096 < 1 << 12);
 fn ibtc_class_slot(pc: u64, class: usize) -> usize {
     IBTC_BASE + (class * IBTC_SLOTS + (pc as usize >> 2) % IBTC_SLOTS) * 2
 }
@@ -84,12 +87,15 @@ struct Node {
     block: Option<Block>,
     memory: Option<Box<MemoryOps>>,
     next: Option<Handle>,
-    edges: [Option<Handle>; 2],
-    edge_indices: [usize; 2],
+    edges: [Option<Handle>; LINK_ARMS],
+    edge_indices: [usize; LINK_ARMS],
     incoming: Vec<(Handle, u8)>,
     affine_loop: Option<Box<affine_loop::Loop>>,
     region: Option<Box<pinned::region::Region>>,
     region_attempted: bool,
+    executions: u16,
+    loop_target: Option<u64>,
+    loop_head: bool,
 }
 impl Node {
     fn instructions(&self) -> u64 {
@@ -583,7 +589,7 @@ impl Cache {
         self.tails.fill(0);
         for node in self.nodes.iter_mut().flatten() {
             node.next = None;
-            node.edges = [None; 2];
+            node.edges = [None; LINK_ARMS];
             node.incoming.clear();
         }
         self.last = None;
@@ -602,7 +608,7 @@ impl Cache {
             let source = self.handle(slot);
             // Detach outgoing records while the source is still indexed, so a
             // swap-moved record of its other arm can update its backreference.
-            for edge in 0..2 {
+            for edge in 0..LINK_ARMS {
                 let node = self.node(source).unwrap();
                 if let Some(target) = node.edges[edge] {
                     let index = node.edge_indices[edge];
@@ -646,8 +652,9 @@ impl Cache {
                     self.links[row + 1] = 0;
                 }
             }
-            self.links[slot] = 0;
-            self.links[slot + CACHE_LIMIT] = 0;
+            for edge in 0..LINK_ARMS {
+                self.links[slot + edge * CACHE_LIMIT] = 0;
+            }
             self.tails[slot] = 0;
             self.referenced[slot].set(false);
             // node.next handles carry generations, so stale continuations cannot
@@ -656,7 +663,7 @@ impl Cache {
                 // Exact stepping retains bounded executable owners. Switching a
                 // cached prefix needs no publication, unmapping or TLB flush.
                 node.next = None;
-                node.edges = [None; 2];
+                node.edges = [None; LINK_ARMS];
                 node.incoming.clear();
                 self.cold.prefixes.insert(node.key, node);
                 if self.cold.prefixes.len() > 256 {
@@ -844,6 +851,21 @@ impl Cache {
         let affine_loop = affine_loop::Loop::compile(memory, pc, limit, mode)?;
         self.cold.compilation.host_words +=
             affine_loop.as_ref().map_or(0, |trace| trace.host_words());
+        let loop_target = block.as_ref().and_then(|b| {
+            let last = pc.wrapping_add(b.instructions.saturating_sub(1) * 4);
+            match b.flow {
+                Flow::Choice(target) if target <= last => Some(target),
+                Flow::Fixed
+                    if b.next_pc <= last
+                        && memory
+                            .fetch_u32(last)
+                            .is_ok_and(|w| w & 0xfc000000 == 0x14000000) =>
+                {
+                    Some(b.next_pc)
+                }
+                _ => None,
+            }
+        });
         self.nodes[slot] = Some(Box::new(Node {
             key,
             checked,
@@ -852,12 +874,15 @@ impl Cache {
             block,
             memory: memory_op,
             next: None,
-            edges: [None; 2],
-            edge_indices: [0; 2],
+            edges: [None; LINK_ARMS],
+            edge_indices: [0; LINK_ARMS],
             incoming: Vec::new(),
             affine_loop,
             region: None,
             region_attempted: false,
+            executions: 0,
+            loop_target,
+            loop_head: false,
         }));
         self.cold.index.insert(key, slot);
         Ok(self.handle(slot))
@@ -901,6 +926,11 @@ impl Cache {
         {
             return;
         }
+        if a.loop_target == Some(b.key.0) {
+            self.nodes[target.slot].as_mut().unwrap().loop_head = true;
+        }
+        let a = self.node(source).unwrap();
+        let b = self.node(target).unwrap();
         let region_edge = if self.cooperative {
             a.region
                 .as_ref()
@@ -1226,6 +1256,10 @@ impl Cache {
                 exit: Exit::Yield,
             });
         }
+        if !PRECISE {
+            let node = self.nodes[handle.slot].as_mut().unwrap();
+            node.executions = node.executions.saturating_add(1);
+        }
         // A cold pass through the ordinary blocks prepares resident aliases and
         // establishes this edge. The optional trace then borrows its complete
         // affine operands once, with no access helper/counter inside its loop.
@@ -1265,12 +1299,12 @@ impl Cache {
             && mode == 24
             && self.node(handle).is_some_and(|n| {
                 !n.region_attempted
+                    && (n.executions >= REGION_HEAT || n.loop_head)
                     && n.block
                         .as_ref()
                         .is_some_and(|b| b.pinned && (!b.syscall || b.context))
             })
         {
-            self.cold.session.invalidate();
             let region = pinned::region::compile(
                 memory,
                 pc,
@@ -1290,7 +1324,7 @@ impl Cache {
             }
             if region.is_some() {
                 // Regional fixed exits need not be the original BB's arms.
-                for edge in 0..2 {
+                for edge in 0..LINK_ARMS {
                     let node = self.node(handle).unwrap();
                     if let Some(target) = node.edges[edge] {
                         self.detach_incoming(handle, edge, target, node.edge_indices[edge]);
@@ -1440,7 +1474,14 @@ impl Cache {
             });
         }
         if block.pinned {
-            return pinned::execute(self, cpu, memory, budget, handle, &frame);
+            let result = pinned::execute(self, cpu, memory, budget, handle, &frame);
+            if !PRECISE && result.as_ref().is_ok_and(|r| r.instructions != 0) {
+                let node = self.nodes[handle.slot].as_mut().unwrap();
+                if cpu.pc == node.key.0 && node.loop_target == Some(node.key.0) {
+                    node.loop_head = true;
+                }
+            }
+            return result;
         }
         // SAFETY: slots/code remain owned and unchanged until this call returns.
         // Epoch references are borrowed from this live Memory/View. Native jumps

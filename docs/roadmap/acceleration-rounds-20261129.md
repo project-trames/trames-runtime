@@ -45,8 +45,10 @@ unchanged within earlier rounds:
   results must be investigated and recorded, not handled by disabling features.
   Real-workload and full 1.30x acceptance remain open.
   See [implementation, regressions and measurements](../validation/jit-regions-20261130.md).
-  Local/dynamic-bound coverage, outer-entry-only loan admission and unmatched
-  performance targets remain open; this is not a claim that the JIT goal is done.
+  Follow-up implements heat promotion, tail cold streams, cross-BB/dynamic-mask
+  bounds, cold bases, native-chain span admission/rejoining and four fixed exits.
+  [Follow-up receipt](../validation/jit-regions-followup-20261130.md) records
+  the remaining measured gap; this is not a claim that the JIT goal is done.
 - JIT Phase 4: pending canonical shared-page inline region gates and bounded batch
   leases, including concurrency/sanitizer-aware evidence and the whole 1.30x gate.
 - Interpreter Phase 1: pending software data bias TLB and frameless memory handlers.

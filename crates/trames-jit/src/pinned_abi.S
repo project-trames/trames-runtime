@@ -190,7 +190,9 @@ trames_jit_pinned_fp_enter:
 \name:
     .cfi_startproc
     bti c
-    stp x30,xzr,[sp,#-16]!
+    // Linux Rust/libc may allocate caller-saved x18. Keep the embedding's
+    // platform register intact with the already required 16-byte helper slot.
+    stp x30,x18,[sp,#-16]!
     .cfi_def_cfa_offset 176
     .cfi_offset x30,-176
     SAVE_GPRS
@@ -206,10 +208,14 @@ trames_jit_pinned_fp_enter:
     cbz x17,2f
     LOAD_VECTORS
 2:  LOAD_GPRS
-    ldp x30,xzr,[sp],#16
+    ldp x30,x18,[sp],#16
     ret
     .cfi_endproc
 .size \name,.-\name
 .endm
 PINNED_HELPER trames_jit_pinned_helper,{helper}
 PINNED_HELPER trames_jit_pinned_region_helper,{region_helper}
+
+PINNED_HELPER trames_jit_pinned_span_helper,{span_helper}
+
+PINNED_HELPER trames_jit_pinned_span_access,{span_access}
