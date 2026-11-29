@@ -744,13 +744,21 @@ mod tests {
             .set_option_bytes(0, 1, &187i32.to_le_bytes())
             .unwrap();
         assert_eq!(control.get_option(0, 1), Ok(184));
+        assert!(control.supports_operation(208, 1, 15));
+        assert!(control.supports_operation(209, 1, 15));
+        control
+            .set_option_bytes(1, 15, &1i32.to_le_bytes())
+            .unwrap();
+        assert_eq!(control.get_option(1, 15), Ok(1));
         let guest = hybrid.guest().unwrap();
         assert_eq!(guest.get_option(6, 1), Ok(1));
         assert_eq!(guest.get_option(0, 1), Ok(184));
+        assert_eq!(guest.get_option(1, 15), Ok(1));
         hybrid.path.set(Path::Guest);
         assert!(socket.direct_control().is_none());
         assert_eq!(socket.get_option(6, 1), Ok(1));
         assert_eq!(socket.get_option(0, 1), Ok(184));
+        assert_eq!(socket.get_option(1, 15), Ok(1));
     }
 
     #[test]
