@@ -18,6 +18,75 @@ fn create(d: &DirectSyscalls, m: &mut Memory) -> u32 {
         .unwrap() as u32
 }
 #[test]
+fn reuseport_socket_control_abi_preserves_scalar_and_error_semantics() {
+    for virtual_socket in [false, true] {
+        let mut v = Vfs::default();
+        if virtual_socket {
+            v.configure_local_fabric(trames_net::NetworkMode::Loopback)
+                .unwrap();
+        } else {
+            v.configure_network(trames_net::NetworkMode::Loopback)
+                .unwrap();
+        }
+        let direct = DirectSyscalls::default()
+            .with_network(v.direct_network())
+            .with_resources(v.descriptor_factory());
+        let mut m = memory();
+        for family in [2, 10] {
+            for kind in [1, 2] {
+                let fd = direct
+                    .invoke_creation(
+                        198,
+                        [family, kind | u64::from(O_NONBLOCK), 0, 0, 0, 0],
+                        &mut m,
+                    )
+                    .unwrap()
+                    .unwrap();
+                for value in [-1i32, 0, 42] {
+                    m.write(0x1300, &value.to_le_bytes()).unwrap();
+                    assert_eq!(
+                        direct.invoke_socket_control(208, [fd, 1, 15, 0x1300, 4, 0], &mut m),
+                        Some(Ok(0))
+                    );
+                    for capacity in [0u32, 1, 3, 4, 8] {
+                        m.write(0x1400, &capacity.to_le_bytes()).unwrap();
+                        m.write(0x1500, &[0x55; 8]).unwrap();
+                        assert_eq!(
+                            direct.invoke_socket_control(
+                                209,
+                                [fd, 1, 15, 0x1500, 0x1400, 0],
+                                &mut m
+                            ),
+                            Some(Ok(0))
+                        );
+                        let count = capacity.min(4) as usize;
+                        assert_eq!(
+                            m.read_array::<4>(0x1400).unwrap(),
+                            (count as u32).to_le_bytes()
+                        );
+                        let bytes = m.read_array::<8>(0x1500).unwrap();
+                        assert_eq!(
+                            &bytes[..count],
+                            &i32::from(value != 0).to_le_bytes()[..count]
+                        );
+                        assert!(bytes[count..].iter().all(|&b| b == 0x55));
+                    }
+                }
+                assert_eq!(
+                    direct.invoke_socket_control(208, [fd, 1, 15, 0x9000, 3, 0], &mut m),
+                    Some(Err(Errno(22)))
+                );
+                assert_eq!(
+                    direct.invoke_socket_control(208, [fd, 1, 15, 0x9000, 4, 0], &mut m),
+                    Some(Err(Errno(14)))
+                );
+                assert_eq!(v.socket_fd(fd as u32).unwrap().get_option(1, 15), Ok(1));
+                v.close(fd as u32).unwrap();
+            }
+        }
+    }
+}
+#[test]
 fn tcp_qos_scalar_abi_matches_linux_for_native_and_virtual_controls() {
     for virtual_socket in [false, true] {
         let mut v = Vfs::default();

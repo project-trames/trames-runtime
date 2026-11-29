@@ -73,10 +73,10 @@ impl DirectControl {
             204 | 205 | 210 => true,
             208 => matches!(
                 (level, name),
-                (1, 2 | 6..=9 | 13) | (6, 1 | 4..=6) | (0, 1 | 2) | (41, 16 | 26 | 67)
+                (1, 2 | 6..=9 | 13 | 15) | (6, 1 | 4..=6) | (0, 1 | 2) | (41, 16 | 26 | 67)
             ),
             209 => {
-                matches!((level, name), (1, 2..=4 | 7..=9 | 13 | 30 | 38 | 39) | (6, 1 | 4..=6 | 11) | (0, 1) | (41, 26 | 67))
+                matches!((level, name), (1, 2..=4 | 7..=9 | 13 | 15 | 30 | 38 | 39) | (6, 1 | 4..=6 | 11) | (0, 1) | (41, 26 | 67))
             }
             _ => false,
         }
@@ -177,6 +177,7 @@ impl Endpoint {
                 return self.set_traffic_class_v6(class);
             }
             (1, 2) => self.control().set_reuse_address(value != 0),
+            (1, 15) => self.control().set_reuse_port(value != 0),
             (1, 6) => self.control().set_broadcast(value != 0),
             (0, 2) if family == 2 && (1..=255).contains(&value) => {
                 self.control().set_ttl_v4(value as u32)
@@ -244,6 +245,7 @@ impl Endpoint {
             (0, 1) => self.control().tos_v4().map(|v| v as i32).map_err(from_io),
             (41, 67) if family == 10 => self.traffic_class_v6(),
             (1, 2) => Ok(i32::from(self.control().reuse_address().map_err(from_io)?)),
+            (1, 15) => Ok(i32::from(self.control().reuse_port().map_err(from_io)?)),
             (1, 10) => Ok(i32::from(
                 self.control().out_of_band_inline().map_err(from_io)?,
             )),
@@ -321,6 +323,44 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuseport_changes_original_transport_and_allows_shared_tcp_udp_bindings() {
+        for (family, address) in [(2, "127.0.0.1:0"), (10, "[::1]:0")] {
+            for kind in [1, 2] {
+                let network = Network::new(NetworkMode::Loopback);
+                let first = network.socket(family, kind, 0).unwrap();
+                let second = network.socket(family, kind, 0).unwrap();
+                assert_eq!(first.get_option(1, 15), Ok(0));
+                for value in [-1i32, 0, 1] {
+                    if let Some(control) = first.direct_control() {
+                        assert!(control.supports_operation(208, 1, 15));
+                        assert!(control.supports_operation(209, 1, 15));
+                        control
+                            .set_option_bytes(1, 15, &value.to_le_bytes())
+                            .unwrap();
+                        assert_eq!(control.get_option(1, 15), Ok(i32::from(value != 0)));
+                    } else {
+                        first.set_option(1, 15, value).unwrap();
+                    }
+                    assert_eq!(first.native.control().reuse_port().unwrap(), value != 0);
+                    assert_eq!(first.get_option(1, 15), Ok(i32::from(value != 0)));
+                }
+                first.bind(address.parse().unwrap()).unwrap();
+                if kind == 1 {
+                    first.listen(4).unwrap();
+                }
+                let address = first.local_addr().unwrap();
+                assert_eq!(second.bind(address), Err(NetError(98)));
+                second.set_option(1, 15, 1).unwrap();
+                second.bind(address).unwrap();
+                if kind == 1 {
+                    second.listen(4).unwrap();
+                }
+                let outsider = network.socket(family, kind, 0).unwrap();
+                assert_eq!(outsider.bind(address), Err(NetError(98)));
+            }
+        }
+    }
     #[test]
     fn tcp_qos_controls_update_the_original_host_socket_and_inherit_on_accept() {
         for (family, address, level, name) in [(2, "127.0.0.1:0", 0, 1), (10, "[::1]:0", 41, 67)] {
