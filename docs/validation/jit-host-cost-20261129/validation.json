@@ -1,0 +1,14 @@
+{
+  "format_runtime": "passed",
+  "format_android": "passed",
+  "feature_isolation": "passed: default interpreter; explicit optional JIT",
+  "notices_runtime": "passed: 178 dependencies / 126 notices",
+  "notices_android": "passed: 139 dependencies / 117 notices",
+  "timed_memory_counter_deltas": "all rows exact",
+  "fallback": "asserted zero inside every warm/timed JIT run",
+  "original_loop_byte_sequences": "exactly once in both native symbols",
+  "disposable_fixtures": "none remained in VM /tmp after final app cohort",
+  "runtime_production_files": "byte-identical to measured main",
+  "android_production_files": "byte-identical to measured main",
+  "measurement_timing": "micro and app cohorts sequential; compilers stopped before final cohorts"
+}

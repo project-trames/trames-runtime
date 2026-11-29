@@ -1,0 +1,22 @@
+{
+  "mac": {
+    "native_function_start": "0x10000a4ec",
+    "native_function_bytes": 532,
+    "original_loop_sequences": {
+      "integer-33": 1,
+      "memory-hot": 1,
+      "memory-two-blocks": 1,
+      "memory-stream-512k": 1
+    }
+  },
+  "vm": {
+    "native_function_start": "0x261a4",
+    "native_function_bytes": 532,
+    "original_loop_sequences": {
+      "integer-33": 1,
+      "memory-hot": 1,
+      "memory-two-blocks": 1,
+      "memory-stream-512k": 1
+    }
+  }
+}

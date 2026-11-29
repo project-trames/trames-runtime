@@ -1,0 +1,90 @@
+{
+  "measured_runtime_commit": "9c30800573ec96c605b7456e86622d7ca68738fa",
+  "measured_android_commit": "ed88e1357d6773ddab07f062f24b0cd0858d32cb",
+  "production_changed": false,
+  "host": {
+    "model": "Mac18,5",
+    "cpu": "Apple M6",
+    "cpus": 12,
+    "memory_bytes": 25769803776,
+    "macos": "27.0.1 (26A434)",
+    "page_size": 16384
+  },
+  "vm": {
+    "cpus": 6,
+    "memory_gib": 8,
+    "page_size": 4096,
+    "architecture": "aarch64",
+    "backend": "existing Apple Virtualization.framework VM",
+    "kernel": "7.0.0-44-generic",
+    "virtual_cpu_affinity": 2,
+    "physical_core_pinned": false
+  },
+  "no_phone_access": true,
+  "micro_cohort": {
+    "processes": 16,
+    "lane_orders": [
+      [
+        "mac-native",
+        "vm-native",
+        "vm-interpreter",
+        "vm-jit"
+      ],
+      [
+        "vm-native",
+        "vm-jit",
+        "mac-native",
+        "vm-interpreter"
+      ],
+      [
+        "vm-jit",
+        "vm-interpreter",
+        "vm-native",
+        "mac-native"
+      ],
+      [
+        "vm-interpreter",
+        "mac-native",
+        "vm-jit",
+        "vm-native"
+      ]
+    ],
+    "warmup_ms_per_cell": 250,
+    "samples_per_cell": 5,
+    "median_of_process_medians": true,
+    "compilers_concurrent": false
+  },
+  "application_cohort": {
+    "lane_order": [
+      "native-before",
+      "jit",
+      "interpreter",
+      "native-after"
+    ],
+    "samples_per_case_per_lane": 4,
+    "discard_first_sample_per_case": true,
+    "guest_cpus": 2,
+    "guest_memory_mib": 512,
+    "native_compute_thunks": false,
+    "timer_in_guest": true,
+    "application_startup_included": false,
+    "compression_spawn_exec_io_and_wait_included": true,
+    "native_file_location": "shared /mnt/trames-output/host-cost-20261129/native-files",
+    "guest_environment_root": "disposable /tmp/trames-host-cost-PID-NONCE",
+    "compilers_concurrent": false
+  },
+  "source_sha256": {
+    "crates/trames-jit/examples/host-cost.rs": "5a330fb41f30d5843cd0dee9b75425aea498e45bd1497bdcca9bdb60f936045b"
+  },
+  "files_sha256": {
+    "micro-summary.json": "c3e2e057e1c927c631936fcd62fdbfeaa098a3561886100785acf23655ca2f2e",
+    "checks.txt.gz": "52461897d1d8f5ee0e5455accf1f4c8490d5b09e0ab9e5e1c503fbf6c9d3d8cb",
+    "validation.json": "fd81fe8cb86f5f225ba43b079262e0c06652e5647ac2192a07d2a2d6064bcc1c",
+    "micro-final.json": "6a534a631f4b4164fd418cca030cefa62fd049a59f368abf442d8f47501b3c27",
+    "native-code-audit.json": "6cd87b77aad33c3f5b83180158e9b111db02c11aa0a5cce41dbe33efbcd2526f"
+  },
+  "binaries_sha256": {
+    "host-cost:host-cost-apple-target": "346b1b8ab31f31214f849842ac232247410772505b6537624d4d104aae74ac04",
+    "host-cost:host-cost-linux-target": "7f5baf69a0121a7ab3758604aee0e4b885be7fab5d0902611c491c2b3606ab1a"
+  }
+}
