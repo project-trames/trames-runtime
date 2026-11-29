@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use std::sync::atomic::AtomicU64;
+use trames_execution::Registers as _;
 use trames_memory::{Memory, Permissions};
 
 fn memory() -> Memory {
@@ -45,7 +46,7 @@ fn hot_scalar_words_are_in_place_and_guards_never_touch_nzcv() {
         (e.traffic.register_loads, e.traffic.register_stores),
         (0, 0)
     );
-    let (words, _, _) = render(e, 0x1000, 3, 0, 15, End::Fixed(0x1000));
+    let (words, _, _) = render(e, 0x1000, 3, 0, 15, End::Fixed(0x1000), true);
     assert!(words
         .windows(2)
         .any(|x| x[0] == 0xd1000f18 && x[1] & !0x7ffe0 == 0xb7f80018));
@@ -255,4 +256,170 @@ fn non_window_exclusive_blocks_keep_the_same_resident_entry() {
         (4, 0x1028, 0, 7)
     );
     assert!(result.exit == Exit::Continue);
+}
+
+#[test]
+fn diagnostic_code_is_absent_when_statistics_are_disabled() {
+    for (stats, expected_extra) in [(false, 0), (true, 3)] {
+        let mut e = Emit::new();
+        assert!(scalar::emit(&mut e, 0x91000400, 0x1000));
+        e.finish_instruction();
+        let (words, _, _) = render(e, 0x1000, 1, 0, 8, End::Fixed(0x1000), stats);
+        let budget = words.iter().position(|&w| w == 0xd1000718).unwrap();
+        // SUB, TBNZ, original ADD, optional diagnostics, native loop branch.
+        assert_eq!(words[budget + 2], 0x91000400);
+        assert_eq!(words[budget + 3 + expected_extra] & 0xfc000000, 0x14000000);
+    }
+}
+#[test]
+fn cooperative_quantum_never_compiles_a_budget_prefix() {
+    use trames_engine::Cpu as _;
+    let mut m = memory();
+    m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    for (i, w) in [0x91000400u32, 0x91000610, 0xf1000442, 0x54ffffa1]
+        .into_iter()
+        .enumerate()
+    {
+        m.write_array(0x1000 + i as u64 * 4, w.to_le_bytes())
+            .unwrap();
+    }
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    let mut registry = Default::default();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+    let mut cpu = crate::Cpu::new(0x1000, 0);
+    cpu.set_x(2, u64::MAX);
+    let mut engine = crate::Engine::default();
+    engine.set_statistics(false);
+    for _ in 0..8 {
+        assert!(matches!(
+            cpu.run_scheduled(&mut engine, &mut view, 65_537, false),
+            trames_engine::SliceOutcome::Yield {
+                instructions: 65_536
+            }
+        ));
+        assert_eq!(engine.compilation_stats().blocks, 1);
+        assert!(engine.native.nodes[PREFIX_SLOT].is_none());
+        assert!(engine.native.cold.prefixes.is_empty());
+    }
+    assert_eq!(cpu.x(0), 8 * 16_384);
+    assert!(!engine.statistics_enabled());
+    assert_eq!(engine.memory_stats().instructions, 0);
+    // An explicitly precise/single-step entry still retires exactly one word.
+    let before = cpu.x(0);
+    assert!(matches!(
+        cpu.run_scheduled(&mut engine, &mut view, 1, true),
+        trames_engine::SliceOutcome::Yield { instructions: 1 }
+    ));
+    assert_eq!(cpu.x(0), before + 1);
+    assert_eq!(cpu.pc(), 0x1004);
+}
+#[test]
+fn cached_exact_prefixes_reuse_rx_without_invalidating_warm_rows() {
+    let mut m = memory();
+    let mut cache = Cache::default();
+    let _slice = cache.borrowed_session();
+    let mut cpu = Cpu::new(0x1000, 0);
+    let mut entries = Vec::new();
+    for pc in [0x1000, 0x1004] {
+        cpu.pc = pc;
+        assert_eq!(cache.execute(&mut cpu, &mut m, 1).unwrap().instructions, 1);
+        entries.push(
+            cache.nodes[PREFIX_SLOT]
+                .as_ref()
+                .unwrap()
+                .block
+                .as_ref()
+                .unwrap()
+                .entry(),
+        );
+    }
+    let compilations = cache.compilation_stats().blocks;
+    for (i, pc) in [0x1000, 0x1004, 0x1000, 0x1004].into_iter().enumerate() {
+        // A metadata-only fake loan, never dereferenced by these scalar words.
+        cache.cold.session.admit(trames_memory::NativePage {
+            base: 0x40000,
+            read: 0x80000,
+            write: 0x80000,
+        });
+        cpu.pc = pc;
+        cache.execute(&mut cpu, &mut m, 1).unwrap();
+        assert_eq!(
+            cache.nodes[PREFIX_SLOT]
+                .as_ref()
+                .unwrap()
+                .block
+                .as_ref()
+                .unwrap()
+                .entry(),
+            entries[i % 2]
+        );
+        assert_eq!(cache.compilation_stats().blocks, compilations);
+        assert_eq!(
+            unsafe { (*cache.cold.session.pages().add(operand_slot(0x40000))).tag },
+            0x40000
+        );
+    }
+    m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x1000, 0x91000800u32.to_le_bytes()).unwrap();
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    cpu.pc = 0x1000;
+    let before = cpu.x(0);
+    cache.execute(&mut cpu, &mut m, 1).unwrap();
+    assert_eq!(cpu.x(0), before + 2);
+}
+
+#[test]
+fn prefix_cache_is_bounded_and_old_generations_do_not_resurrect() {
+    let mut m = memory();
+    m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    for i in 0..PAGE_SIZE / 4 {
+        m.write_array(0x1000 + i * 4, 0xd503201fu32.to_le_bytes())
+            .unwrap();
+    }
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    let checked = m.instruction_identity();
+    let mut cache = Cache::default();
+    let first = cache.lookup(&m, 0x1000, 1, 24, checked).unwrap();
+    for i in 1..300 {
+        cache.lookup(&m, 0x1000 + i * 4, 1, 24, checked).unwrap();
+    }
+    assert!(cache.cold.prefixes.len() <= 256);
+    assert!(cache.node(first).is_none());
+    let again = cache.lookup(&m, 0x1000, 1, 24, checked).unwrap();
+    assert_ne!(first.generation, again.generation);
+    assert_eq!(cache.cold.index.len(), 301);
+}
+#[test]
+fn explicit_precision_choice_survives_clone_and_exec() {
+    use trames_engine::Cpu as _;
+    let mut m = memory();
+    m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    for (i, w) in [0x91000400u32, 0x91000610, 0xf1000442, 0x54ffffa1]
+        .into_iter()
+        .enumerate()
+    {
+        m.write_array(0x1000 + i as u64 * 4, w.to_le_bytes())
+            .unwrap();
+    }
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    let mut r = Default::default();
+    let mut v = m.parallel_view(&mut r).unwrap();
+    let mut parent = crate::Cpu::new(0x1000, 0);
+    parent.set_execution_options(trames_engine::ExecutionOptions {
+        statistics: false,
+        cooperative: false,
+    });
+    let mut inherited = crate::Cpu::new(0x1000, 0);
+    inherited.inherit_exec(&parent);
+    for mut cpu in [parent.clone(), inherited] {
+        cpu.set_x(2, u64::MAX);
+        let mut e = crate::Engine::default();
+        assert!(matches!(
+            cpu.run_scheduled(&mut e, &mut v, 1, false),
+            trames_engine::SliceOutcome::Yield { instructions: 1 }
+        ));
+        assert_eq!(cpu.pc(), 0x1004);
+        assert_eq!(cpu.x(0), 1);
+    }
 }

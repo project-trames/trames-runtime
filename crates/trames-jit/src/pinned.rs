@@ -799,6 +799,7 @@ fn render(
     slot: usize,
     mode: u8,
     end: End,
+    statistics: bool,
 ) -> (Vec<u32>, CompilationStats, Vec<(usize, usize)>) {
     let mut words = vec![0xd50324df];
     if e.floating {
@@ -823,7 +824,9 @@ fn render(
     words.push(0xb7f80018); // tbnz x24,#63
     let body = words.len();
     words.append(&mut e.words);
-    counters(&mut words, e.sites.len());
+    if statistics {
+        counters(&mut words, e.sites.len());
+    }
     match end {
         End::Fixed(pc) => {
             if pc == start {
@@ -988,6 +991,7 @@ pub(super) fn compile(
     slot: usize,
     mode: u8,
     arena: &CodeArena,
+    statistics: bool,
 ) -> Result<Option<Compiled>, CpuFault> {
     if mode & 8 == 0 {
         return Ok(None);
@@ -1111,7 +1115,7 @@ pub(super) fn compile(
     } else {
         None
     };
-    let (mut words, mut traffic, fixups) = render(e, start, count, slot, mode, end);
+    let (mut words, mut traffic, fixups) = render(e, start, count, slot, mode, end, statistics);
     let (mut fast_offset, mut tail_offset, mut context) = (0, 0, true);
     if let Some((body, stats, uses_context)) = fast {
         fast_offset = words.len() * 4;
@@ -1154,7 +1158,9 @@ pub(super) fn compile(
         },
     }))
 }
-unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool>(pointer: *mut Frame<M>) {
+unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool, const STATISTICS: bool>(
+    pointer: *mut Frame<M>,
+) {
     let f = unsafe { &mut *pointer };
     let cpu = unsafe { &mut *f.cpu };
     let memory = unsafe { &mut *f.memory };
@@ -1173,8 +1179,10 @@ unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool>(pointer: *mut Fr
     };
     f.resume = match op.execute(cpu, memory) {
         Ok(direct) => {
-            f.slow += 1;
-            f.staged += u64::from(!direct);
+            if STATISTICS {
+                f.slow += 1;
+                f.staged += u64::from(!direct);
+            }
             if memory.instruction_identity() == f.checked {
                 if HARDWARE
                     && op.opcode.is_some()
@@ -1187,15 +1195,19 @@ unsafe extern "C" fn access<M: CpuMemory, const HARDWARE: bool>(pointer: *mut Fr
                 1
             } else {
                 unsafe { &*f.session }.invalidate();
-                f.accesses += f.before_memory + 1;
-                f.blocks += 1;
+                if STATISTICS {
+                    f.accesses += f.before_memory + 1;
+                    f.blocks += 1;
+                }
                 f.remaining += f.after - 1;
                 0
             }
         }
         Err(error) => {
-            f.accesses += f.before_memory;
-            f.blocks += u64::from(f.before != 0);
+            if STATISTICS {
+                f.accesses += f.before_memory;
+                f.blocks += u64::from(f.before != 0);
+            }
             f.remaining += f.after;
             f.fault = Some(error);
             0
@@ -1238,10 +1250,14 @@ fn prepare<M: CpuMemory>(
         cpu: cpu_pointer,
         memory: memory as *mut M,
         tlb: cache.cold.session.pages(),
-        helper: if cache.node(handle).unwrap().key.2 & 16 != 0 {
-            access::<M, true> as *const () as usize
-        } else {
-            access::<M, false> as *const () as usize
+        helper: match (
+            cache.node(handle).unwrap().key.2 & 16 != 0,
+            cache.statistics,
+        ) {
+            (true, true) => access::<M, true, true> as *const () as usize,
+            (true, false) => access::<M, true, false> as *const () as usize,
+            (false, true) => access::<M, false, true> as *const () as usize,
+            (false, false) => access::<M, false, false> as *const () as usize,
         },
         leave: trames_jit_pinned_leave as *const () as usize,
         ensure_fp: trames_jit_pinned_fp_enter as *const () as usize,
@@ -1351,14 +1367,16 @@ pub(super) fn execute<M: CpuMemory>(
     cpu.sp = frame.sp;
     cpu.set_nzcv((frame.nzcv >> 28) as u32);
     cpu.fpsr |= frame.guest_status as u32 & 0x0800009f;
-    cache.links_stats.entries += entries;
-    cache.links_stats.linked_blocks += frame.blocks.saturating_sub(entries);
-    cache.cold.memory.instructions += frame.accesses;
-    cache.cold.memory.hardware += frame.accesses - frame.slow;
-    cache.cold.memory.direct += frame.accesses - frame.slow;
-    cache.cold.memory.staged += frame.staged;
-    cache.cold.memory.fused_entries += entries;
-    cache.cold.memory.fused_blocks += frame.blocks;
+    if cache.statistics {
+        cache.links_stats.entries += entries;
+        cache.links_stats.linked_blocks += frame.blocks.saturating_sub(entries);
+        cache.cold.memory.instructions += frame.accesses;
+        cache.cold.memory.hardware += frame.accesses - frame.slow;
+        cache.cold.memory.direct += frame.accesses - frame.slow;
+        cache.cold.memory.staged += frame.staged;
+        cache.cold.memory.fused_entries += entries;
+        cache.cold.memory.fused_blocks += frame.blocks;
+    }
     let instructions = chunk - frame.remaining;
     if frame.last_slot < NO_SLOT {
         cache.last = Some(cache.handle(frame.last_slot as usize));

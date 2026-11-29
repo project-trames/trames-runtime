@@ -70,6 +70,7 @@ pub const NATIVE_CACHE_CAPACITY: usize = if NATIVE_COMPILED { 32768 } else { 0 }
 pub struct Cpu {
     inner: trames_interpreter::Cpu,
     fault_retired: u64,
+    execution: Option<trames_engine::ExecutionOptions>,
 }
 #[derive(Default)]
 pub struct Engine {
@@ -130,6 +131,39 @@ pub struct MemoryStats {
     pub direct: u64,
 }
 impl Engine {
+    /// Changes generated code only at the cold configuration boundary.
+    pub fn set_statistics(&mut self, enabled: bool) {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        self.native.set_statistics(enabled);
+        #[cfg(not(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        )))]
+        let _ = enabled;
+    }
+    pub fn statistics_enabled(&self) -> bool {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        {
+            self.native.statistics()
+        }
+        #[cfg(not(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        )))]
+        {
+            false
+        }
+    }
     pub fn memory_stats(&self) -> MemoryStats {
         #[cfg(all(
             feature = "native-aarch64",
@@ -155,7 +189,11 @@ impl Engine {
             any(target_os = "linux", target_os = "android")
         ))]
         {
-            self.native.links_stats
+            if self.native.statistics() {
+                self.native.links_stats
+            } else {
+                Default::default()
+            }
         }
         #[cfg(not(all(
             feature = "native-aarch64",
@@ -198,9 +236,9 @@ impl Cpu {
     ) -> SliceOutcome {
         self.fault_retired = 0;
         // Same slice borrow as the interpreter; no new global/resource lock.
-        self.run_borrowed::<true>(engine, &mut *memory.cpu_slice(), budget)
+        self.run_borrowed::<true, false>(engine, &mut *memory.cpu_slice(), budget)
     }
-    fn run_borrowed<const RETRY: bool>(
+    fn run_borrowed<const RETRY: bool, const COOPERATIVE: bool>(
         &mut self,
         engine: &mut Engine,
         memory: &mut impl CpuMemory,
@@ -211,7 +249,22 @@ impl Cpu {
             target_arch = "aarch64",
             any(target_os = "linux", target_os = "android")
         ))]
-        let _native_session = engine.native.borrowed_session();
+        let _native_session = {
+            if let Some(options) = self.execution {
+                engine.native.set_statistics(options.statistics);
+            }
+            engine.native.borrowed_session()
+        };
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        let budget = if COOPERATIVE && budget != 0 {
+            budget.max(native::BLOCK_LIMIT)
+        } else {
+            budget
+        };
         let mut retired = 0;
         while retired < budget {
             #[cfg(all(
@@ -238,10 +291,15 @@ impl Cpu {
                 target_arch = "aarch64",
                 any(target_os = "linux", target_os = "android")
             ))]
-            match engine
-                .native
-                .execute(&mut self.inner, memory, budget - retired)
-            {
+            match if COOPERATIVE {
+                engine
+                    .native
+                    .execute_cooperative(&mut self.inner, memory, budget - retired)
+            } else {
+                engine
+                    .native
+                    .execute(&mut self.inner, memory, budget - retired)
+            } {
                 Ok(exit) => {
                     retired += exit.instructions;
                     engine.stats.native_blocks += exit.blocks;
@@ -262,7 +320,9 @@ impl Cpu {
                             // The retry limit is monomorphized: no hot local
                             // counter/flag, and at most one cold extra entry.
                             if RETRY {
-                                return self.retry_invalidated(engine, memory, budget, retired);
+                                return self.retry_invalidated::<COOPERATIVE>(
+                                    engine, memory, budget, retired,
+                                );
                             }
                             return SliceOutcome::Yield {
                                 instructions: retired,
@@ -351,7 +411,7 @@ impl Cpu {
     ))]
     #[cold]
     #[inline(never)]
-    fn retry_invalidated(
+    fn retry_invalidated<const COOPERATIVE: bool>(
         &mut self,
         engine: &mut Engine,
         memory: &mut impl CpuMemory,
@@ -361,7 +421,7 @@ impl Cpu {
         // All epoch/data/FP loans ended with the previous native return. Keep
         // the original slice custody and CPU banks; do not copy task state or
         // request another slice borrow. Continued invalidation yields its slot.
-        match self.run_borrowed::<false>(engine, memory, budget - retired) {
+        match self.run_borrowed::<false, COOPERATIVE>(engine, memory, budget - retired) {
             SliceOutcome::Yield { instructions } => SliceOutcome::Yield {
                 instructions: retired + instructions,
             },
@@ -448,6 +508,7 @@ impl Backend for Cpu {
         Self {
             inner: trames_interpreter::Cpu::new(pc, sp),
             fault_retired: 0,
+            execution: None,
         }
     }
     fn counter_frequency() -> u64 {
@@ -470,6 +531,21 @@ impl Backend for Cpu {
     }
     fn restore_architectural_state(&mut self, state: &Aarch64State) {
         self.inner.restore_architectural_state(state);
+    }
+    fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        let options = trames_engine::ExecutionOptions {
+            statistics: statistics_from_environment().unwrap_or(options.statistics),
+            ..options
+        };
+        self.execution = Some(options);
+    }
+    fn inherit_exec(&mut self, parent: &Self) {
+        self.execution = parent.execution;
     }
     fn set_native_calls(&mut self, enabled: bool) {
         self.inner.set_native_calls(enabled);
@@ -502,5 +578,42 @@ impl Backend for Cpu {
         budget: u64,
     ) -> SliceOutcome {
         self.run_slice(engine, memory, budget)
+    }
+    fn run_scheduled(
+        &mut self,
+        engine: &mut Engine,
+        memory: &mut View,
+        budget: u64,
+        precise: bool,
+    ) -> SliceOutcome {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if !precise && self.execution.unwrap_or_default().cooperative {
+            self.fault_retired = 0;
+            return self.run_borrowed::<true, true>(engine, &mut *memory.cpu_slice(), budget);
+        }
+        #[cfg(not(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        )))]
+        let _ = precise;
+        self.run_slice(engine, memory, budget)
+    }
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn statistics_from_environment() -> Option<bool> {
+    match std::env::var("TRAMES_JIT_STATS").ok()?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
     }
 }

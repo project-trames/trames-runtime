@@ -14,6 +14,11 @@ platform and performance evidence per phase. The whole budget remains open.
   non-setting budget guards and typed cold helper bridges. Host ABI, full vector
   high halves, exact prefixes and Session slot erasure are covered. Acceptance
   and matched measurements: [Phase 2 receipt](../validation/jit-phase2-pinned-20261129.md).
+- Phase 2.2 amendment delivered: default-off generated diagnostics, cooperative
+  ordinary-session credits, 65,536 polls and bounded exact-prefix reuse.
+  [Acceptance](../validation/jit-cooperative-budget-20261129.md): gzip 3.117x /
+  3.009x native, 43.46% / 46.74% less elapsed than the resident-ABI baseline;
+  optional diagnostic mode costs about 5.9%. The 1.30x gate remains open.
 - Phase 3 pending: bounded CFG regions, same-base grouping, bounded indexed
   loans and controlled loop-layout experiments.
 - Phase 4 pending: canonical shared-page raw region protocol and bounded loans,
@@ -98,3 +103,10 @@ Phase 2 details:
   three metadata instructions per scalar block or four per memory-containing
   block; no per-access hot store or architectural hot-register/NZCV boundary
   spill remains. Region aggregation in Phase 3 can amortize these diagnostics.
+
+
+The owner's updated count policy supersedes the Phase 2 always-on diagnostic
+accounting described above. Exact retirement remains available for stepping and
+hard-budget acceptance, while ordinary unbounded workers yield at full blocks.
+The [ordered full goal](acceleration-rounds-20261129.md) also retains all later
+interpreter and thunk/Vulkan phases; this amendment does not complete them.

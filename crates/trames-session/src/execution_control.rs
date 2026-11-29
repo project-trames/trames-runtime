@@ -23,6 +23,7 @@ pub(crate) struct Control {
     wake: std::sync::OnceLock<std::sync::Arc<trames_linux::HostWake>>,
     pub(crate) remaining: AtomicU64,
     terminal_budget: bool,
+    precise: bool,
 }
 impl Control {
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -35,6 +36,7 @@ impl Control {
             wake: Default::default(),
             remaining: AtomicU64::new(budget),
             terminal_budget: terminal_budget && budget != u64::MAX,
+            precise: budget != u64::MAX,
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -86,6 +88,9 @@ impl Control {
     pub(crate) fn refund(&self, instructions: u64) {
         self.remaining.fetch_add(instructions, Ordering::Relaxed);
     }
+    pub(crate) fn precise_budget(&self) -> bool {
+        self.precise
+    }
     pub(crate) fn claim(&self) -> Option<u64> {
         if self.stopped() {
             return None;
@@ -112,5 +117,24 @@ impl Control {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(crate) fn stop(&self) {
         self.handoff();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hard_limits_remain_precise_and_free_sessions_reclaim_partial_credit() {
+        let unlimited = Control::with_budget(u64::MAX, false);
+        assert!(!unlimited.precise_budget());
+        assert_eq!(unlimited.claim(), Some(65_536));
+        unlimited.refund(3);
+        assert_eq!(unlimited.claim(), Some(65_536));
+        let finite = Control::with_budget(65_539, true);
+        assert!(finite.precise_budget());
+        assert_eq!(finite.claim(), Some(65_536));
+        assert_eq!(finite.claim(), Some(3));
+        assert_eq!(finite.claim(), None);
+        assert!(!finite.budget_ready());
     }
 }

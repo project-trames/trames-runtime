@@ -388,6 +388,22 @@ impl Default for Image {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct Flags {
+    /// Emit optional per-block native diagnostics; normally no generated cost.
+    pub jit_stats: bool,
+    /// Whole-block scheduling for ordinary sessions; debugger precision wins.
+    pub jit_cooperative: bool,
+}
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            jit_stats: false,
+            jit_cooperative: true,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
     pub environment: Identity,
@@ -396,6 +412,7 @@ pub struct Manifest {
     pub kernel: Kernel,
     pub network: Network,
     pub components: Components,
+    pub flags: Flags,
     pub boot: Boot,
     pub session: Session,
     pub display: Display,
@@ -412,6 +429,7 @@ impl Default for Manifest {
             kernel: Default::default(),
             network: Default::default(),
             components: Default::default(),
+            flags: Default::default(),
             boot: Default::default(),
             session: Default::default(),
             display: Default::default(),
@@ -883,6 +901,21 @@ pub fn control_info(c: &Manifest, g: &Grant, platform: &str) -> serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn execution_flags_default_to_throughput_and_roundtrip_without_host_grants() {
+        let original = Manifest::default();
+        assert!(!original.flags.jit_stats);
+        assert!(original.flags.jit_cooperative);
+        let config: Manifest =
+            decode("[flags]\njit_stats = true\njit_cooperative = false\n").unwrap();
+        assert!(config.flags.jit_stats);
+        assert!(!config.flags.jit_cooperative);
+        let again: Manifest = decode(&encode(&config).unwrap()).unwrap();
+        assert!(again.flags.jit_stats);
+        assert!(!again.flags.jit_cooperative);
+        assert!(!Grant::default().effective(&again.interop).host_exec.enabled);
+    }
+
     #[test]
     fn owner_defaults_allow_but_imported_config_cannot_authorize_itself() {
         let c = Manifest::default();

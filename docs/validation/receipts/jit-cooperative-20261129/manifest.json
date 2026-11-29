@@ -1,0 +1,293 @@
+{
+  "schema": 1,
+  "date": "2026-11-29",
+  "runtime_base": "0aa4fc9e1b72273b4d10e17fd5e16fb7169935cd",
+  "android_base": "22df145",
+  "runtime_source_sha256": {
+    "crates/trames-distro/src/environment.rs": "07bb1adee9a2ff0d65c9a54c5cb6050a7bf02fb480bebd9e2f7078e29f9cf3e7",
+    "crates/trames-engine/src/lib.rs": "acc7e41d8117589d74826fc4a75bdfad233022875f3849222c7c4553ab69da91",
+    "crates/trames-jit/examples/host-cost.rs": "5a3879a38458c62b0f16c5d865912b2455e3e3bf028f3ef9c96c618b20d26dbf",
+    "crates/trames-jit/src/lib.rs": "1dde603de26821039fe4b197a045d103160caee244503c56df862a9fbe679ed3",
+    "crates/trames-jit/src/native.rs": "103b2150b0c9737dc6dd24f349cdb0c635f80d686fbceb7fd4db28db416b6aa4",
+    "crates/trames-jit/src/pinned.rs": "bb7112d3d9415fafc810957838ac3ad17f173fb76638935d788265ad7fdf1d7a",
+    "crates/trames-jit/src/pinned_tests.rs": "fdb60ea0a9c85ea9018bd5f913fb44283903f3ac6172cb41491a23bd3cd52e6e",
+    "crates/trames-jit/tests/differential.rs": "cfe974fd7f120ebb0d8702e77ec2b09fc5ec36873b4d9ab84d3079e2ecea0e28",
+    "crates/trames-session/src/execution_control.rs": "c2e642327527c6d04db696fe0e3c4d724a6b63e6f7e01772e5575d009df5af8a",
+    "crates/trames-session/src/workers.rs": "cc2ff9a58bcbed529cf47c0d024146b288396085c571e7a4161ee113e685dcdc"
+  },
+  "android_source_sha256": {
+    "crates/trames-android-core/src/abstract_memory_probe.rs": "bd147a98be356858c6f00fc73cd4eab49b2adadd6aac097e6a3f1d1d0fb1a87f",
+    "crates/trames-android-core/src/application.rs": "6ddccd3e70765a6b695862f04a89d8c6960307f28c24559d3309b3ee7e6011e8",
+    "crates/trames-android-core/src/control_category_probe.rs": "f649494d05b1d7f8699b26f8d4645870aa9c72560e989deeae85a3e43f22259a",
+    "crates/trames-android-core/src/lib.rs": "20cedce5764dd988d0427837d3ad09aea89e4385a2d28cdee7a408d4e391b728",
+    "crates/trames-android-core/src/lut_probe.rs": "774615b611cff5f36a9c895666fbe52696597fd69a1053e2cca52fc8bcc4ef3a",
+    "crates/trames-android-core/src/memory_encoding_probe.rs": "5200843fbd91920acbbda45a15c96d5d653b2e95d0ce74f2c491c0fdabfb0573",
+    "crates/trames-android-core/src/no_fallback_probe.rs": "11cced7fbeb0a1f5af2fd161711f3ef5bd65ec6ff5b4b253ac6335903cd663a7",
+    "crates/trames-android-core/src/scalar_category_probe.rs": "e47dc10289969ee88f0be792aed57133c531c44031baa639f980293902bd7bd3",
+    "crates/trames-android-core/src/system_encoding_probe.rs": "f5945ad35deb768788451d22b34c3455efef80653738744a6069d165526d958e",
+    "crates/trames-android-core/src/vector_encoding_probe.rs": "17bece4c189f8c1a8f26f7abedafda6bf9859271feaf95c277c5c23700b96425"
+  },
+  "binaries": {
+    "host-app-jit": {
+      "sha256": "fcf3a96544c9fc8670fb316175c49c1938a7aaa746a09e5b4bb7023963368670",
+      "bytes": 24893816
+    },
+    "host-cost-micro": {
+      "sha256": "938868c4b9e2acbddaf68fc20443d9bbb51c8e16507088ae6dd386510f06f677",
+      "bytes": 2826632
+    },
+    "sources.json": {
+      "sha256": "3a7e7a7bac0b14f82fc31a523c701b8e2a3768fc5591b8107d878a7fcd7ac20e",
+      "bytes": 1100
+    },
+    "measure.py": {
+      "sha256": "a8695353983af9bde7736fdf879f32b8bb0dc600fa08a54951bc277713500fb4",
+      "bytes": 4673
+    }
+  },
+  "baseline_frozen": {
+    "runtime": "0aa4fc9e",
+    "app_sha256": "a1cdb27281b2503dca5811909999e37cef9a76fbbe2b4cf28aa0dbb403fb43db",
+    "micro_sha256": "8bbe4148faffb5113033eaad7067897d06b42eba14791209382ca54da135b7b8"
+  },
+  "platform": {
+    "execution": "existing Mac AArch64 Linux VM",
+    "guest_and_host_linux_page": 4096,
+    "vcpu": 6,
+    "memory_gib": 8,
+    "timed_virtual_cpu": 2,
+    "physical_placement_frequency_pinned": false
+  },
+  "policy": {
+    "timed_statistics": false,
+    "cooperative": true,
+    "poll_instructions": 65536,
+    "prefix_cache_max_inactive": 256,
+    "explicit_precise_api_retained": true,
+    "generic_interpreter_fallback_compiled_out": true
+  },
+  "checks": {
+    "linux_unit_passed": 102,
+    "linux_unit_ignored": 4,
+    "linux_differential_passed": 159,
+    "apple_default_differential_passed": 154,
+    "environment_tests_apple": 10,
+    "environment_tests_linux": 1,
+    "targeted_worker_control_tests": 5,
+    "android_jit_and_core_check": true,
+    "ios_cpu_check": true,
+    "strict_apple_linux_clippy": true,
+    "diagnostic_matrix_exact_memory_totals": true
+  },
+  "gzip": [
+    {
+      "copies": 1,
+      "input_bytes": 919304,
+      "medians_ns": {
+        "native": 34590240.0,
+        "baseline": 190676229.5,
+        "candidate": 107804458.5
+      },
+      "candidate_over_native": 3.1166149324202435,
+      "baseline_over_native": 5.512428635938924,
+      "elapsed_reduction": 0.4346203573319557,
+      "output_bytes": 517581,
+      "output_sha256": "cd0171216d1797c63d08de4b2890b9a8a26ed8f57175c8ecf31d74cab22dfca1"
+    },
+    {
+      "copies": 4,
+      "input_bytes": 3677216,
+      "medians_ns": {
+        "native": 130763939.0,
+        "baseline": 738774458.0,
+        "candidate": 393451667.0
+      },
+      "candidate_over_native": 3.0088698001059755,
+      "baseline_over_native": 5.649680360271191,
+      "elapsed_reduction": 0.4674265430546328,
+      "output_bytes": 2070447,
+      "output_sha256": "c75e9c8d27eff840f5a063e8b3b08af917c3053e0242e2317c9377c8afd3e004"
+    }
+  ],
+  "stats_ablation": [
+    {
+      "copies": 1,
+      "medians_ns": {
+        "off": 105736000.0,
+        "on": 111961958.5
+      },
+      "stats_on_over_off": 1.058882107323901
+    },
+    {
+      "copies": 4,
+      "medians_ns": {
+        "off": 395266729.5,
+        "on": 418643896.0
+      },
+      "stats_on_over_off": 1.0591427629883532
+    }
+  ],
+  "micro": [
+    {
+      "workload": "integer-33",
+      "mode": "serial",
+      "native_ns": 1734711.5,
+      "baseline_ns": 1735357.5,
+      "candidate_ns": 1740795.5,
+      "candidate_over_native": 1.0035072114296815,
+      "candidate_over_baseline": 1.003133648254034
+    },
+    {
+      "workload": "integer-33",
+      "mode": "private",
+      "native_ns": 1734711.5,
+      "baseline_ns": 1738440.5,
+      "candidate_ns": 1734836.5,
+      "candidate_over_native": 1.000072058091504,
+      "candidate_over_baseline": 0.9979268775664165
+    },
+    {
+      "workload": "integer-33",
+      "mode": "guarded",
+      "native_ns": 1734711.5,
+      "baseline_ns": 1735191.0,
+      "candidate_ns": 1737295.5,
+      "candidate_over_native": 1.0014895848675702,
+      "candidate_over_baseline": 1.0012128347830296
+    },
+    {
+      "workload": "integer-33",
+      "mode": "readonly",
+      "native_ns": 1734711.5,
+      "baseline_ns": 1734358.0,
+      "candidate_ns": 1733711.5,
+      "candidate_over_native": 0.9994235352679682,
+      "candidate_over_baseline": 0.9996272395895196
+    },
+    {
+      "workload": "memory-hot",
+      "mode": "serial",
+      "native_ns": 54832.0,
+      "baseline_ns": 191558.5,
+      "candidate_ns": 191641.5,
+      "candidate_over_native": 3.495066749343449,
+      "candidate_over_baseline": 1.0004332880034037
+    },
+    {
+      "workload": "memory-hot",
+      "mode": "private",
+      "native_ns": 54832.0,
+      "baseline_ns": 191642.0,
+      "candidate_ns": 191642.0,
+      "candidate_over_native": 3.4950758681062153,
+      "candidate_over_baseline": 1.0
+    },
+    {
+      "workload": "memory-hot",
+      "mode": "guarded",
+      "native_ns": 54832.0,
+      "baseline_ns": 11831843.0,
+      "candidate_ns": 11770136.0,
+      "candidate_over_native": 214.65815582141815,
+      "candidate_over_baseline": 0.9947846671055388
+    },
+    {
+      "workload": "memory-hot",
+      "mode": "readonly",
+      "native_ns": 54832.0,
+      "baseline_ns": 13903442.5,
+      "candidate_ns": 13738008.5,
+      "candidate_over_native": 250.5472807849431,
+      "candidate_over_baseline": 0.9881012202553432
+    },
+    {
+      "workload": "memory-two-blocks",
+      "mode": "serial",
+      "native_ns": 14333.0,
+      "baseline_ns": 14416.0,
+      "candidate_ns": 14416.0,
+      "candidate_over_native": 1.0057908323449383,
+      "candidate_over_baseline": 1.0
+    },
+    {
+      "workload": "memory-two-blocks",
+      "mode": "private",
+      "native_ns": 14333.0,
+      "baseline_ns": 14416.5,
+      "candidate_ns": 14416.0,
+      "candidate_over_native": 1.0057908323449383,
+      "candidate_over_baseline": 0.9999653175181216
+    },
+    {
+      "workload": "memory-two-blocks",
+      "mode": "guarded",
+      "native_ns": 14333.0,
+      "baseline_ns": 5963347.5,
+      "candidate_ns": 5927827.5,
+      "candidate_over_native": 413.5789785808972,
+      "candidate_over_baseline": 0.9940436139265739
+    },
+    {
+      "workload": "memory-two-blocks",
+      "mode": "readonly",
+      "native_ns": 14333.0,
+      "baseline_ns": 7020115.5,
+      "candidate_ns": 6820120.0,
+      "candidate_over_native": 475.8333914742203,
+      "candidate_over_baseline": 0.971511081263549
+    },
+    {
+      "workload": "memory-stream-512k",
+      "mode": "serial",
+      "native_ns": 13728.5,
+      "baseline_ns": 14937.5,
+      "candidate_ns": 15249.5,
+      "candidate_over_native": 1.1107914193101942,
+      "candidate_over_baseline": 1.020887029288703
+    },
+    {
+      "workload": "memory-stream-512k",
+      "mode": "private",
+      "native_ns": 13728.5,
+      "baseline_ns": 15625.0,
+      "candidate_ns": 15624.5,
+      "candidate_over_native": 1.1381068579961393,
+      "candidate_over_baseline": 0.999968
+    },
+    {
+      "workload": "memory-stream-512k",
+      "mode": "guarded",
+      "native_ns": 13728.5,
+      "baseline_ns": 2984726.5,
+      "candidate_ns": 2983642.5,
+      "candidate_over_native": 217.33201005208144,
+      "candidate_over_baseline": 0.9996368176447658
+    },
+    {
+      "workload": "memory-stream-512k",
+      "mode": "readonly",
+      "native_ns": 13728.5,
+      "baseline_ns": 3521776.5,
+      "candidate_ns": 3448194.5,
+      "candidate_over_native": 251.17052117857014,
+      "candidate_over_baseline": 0.9791065673815473
+    }
+  ],
+  "memory_gate": {
+    "limit": 1.3,
+    "passed": 4,
+    "failed": 8,
+    "exit": 1,
+    "accepted": false
+  },
+  "files": {
+    "checks.json.gz": {
+      "bytes": 20154,
+      "sha256": "7dfb636006b44afcc5e952ff3a4bbdf2f02fa1c4e6ec7aae7202fe5ed61c933f"
+    },
+    "samples.json.gz": {
+      "bytes": 22192,
+      "sha256": "f62e0467bc43919ddb1ea7c67e4955f0a9f7595322c9a7897cdcc121f036caa7"
+    }
+  }
+}

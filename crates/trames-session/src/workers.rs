@@ -17,7 +17,7 @@ use trames_memory::parallel::View;
 
 /// Local interpreter polls, not scheduler quanta. Completing one of these does
 /// not send a message, wait for peers, or give up the CPU or memory view.
-pub(crate) const POLL_INSTRUCTIONS: u64 = 16_384;
+pub(crate) const POLL_INSTRUCTIONS: u64 = 65_536;
 
 pub(crate) use crate::execution_control::Control;
 
@@ -950,7 +950,7 @@ impl<C: Cpu> Starter<C> {
                                 let epoch = epoch.as_ref().expect("GPU cohort wait");
                                 match pending.progress(work.gpu.as_ref().expect("GPU authority"), work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed)) {
                                     crate::gpu::Attempt::Complete(Ok(value)) => {
-                                        if !accepted { instructions += 1; credit -= 1; }
+                                        if !accepted { instructions += 1; credit = credit.saturating_sub(1); }
                                         work.cpu.set_x(0, value.value); work.cpu.set_x(1, u64::from(value.fallback)); work.cpu.set_pc(call.pc + 4);
                                         continue;
                                     }
@@ -958,12 +958,12 @@ impl<C: Cpu> Starter<C> {
                                         break native_fault(error, call.pc, trames_vulkan::PROFILE, 1, &mut rejected_native);
                                     }
                                     crate::gpu::Attempt::Blocked(pending) => {
-                                        if !accepted && pending.compile.is_some() { instructions += 1; credit -= 1; }
+                                        if !accepted && pending.compile.is_some() { instructions += 1; credit = credit.saturating_sub(1); }
                                         parked_gpu = Some(pending); break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     crate::gpu::Attempt::Checkpoint => {
                                         assert!(!accepted, "cannot replay an accepted GPU compile");
-                                        credit -= 1;
+                                        credit = credit.saturating_sub(1);
                                         vm_checkpoint = source_native(work, Some(epoch));
                                         break SliceOutcome::NativeCall { instructions: 0, pc: call.pc, module: trames_vulkan::PROFILE, function: 1 };
                                     }
@@ -1146,10 +1146,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 if let Some(perf)=&perf_execution {perf.kernel(false);}
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
                                 let perf_run_at=(C::EXACT_INSTRUCTIONS && perf_budget.is_some()).then(Instant::now);
-                                let result = work.cpu.run_parallel(
+                                let result = work.cpu.run_scheduled(
                                     &mut engine,
                                     work.memory.as_deref_mut().expect("worker view"),
                                     budget,
+                                    stepping || work.control.precise_budget(),
                                 );
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
                                     perf_pacing.observe(*instructions,at.elapsed());
@@ -1181,7 +1182,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             pressure_progress |= retired != 0;
                             let retired = if already_accounted { 0 } else { retired };
                             instructions += retired;
-                            credit -= retired;
+                            credit = credit.saturating_sub(retired);
                             if profile_native_overlap {
                                 if let Some(epoch) = &epoch { epoch.progress.fetch_add(retired, Ordering::Relaxed); }
                             }
@@ -1269,10 +1270,10 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                                 crate::gpu::Attempt::Blocked(pending) => {
                                                     // An accepted asynchronous request owns its HLT
                                                     // retirement now, exactly like a blocking SVC.
-                                                    if pending.compile.is_some() { instructions += 1; credit -= 1; }
+                                                    if pending.compile.is_some() { instructions += 1; credit = credit.saturating_sub(1); }
                                                     parked_gpu = Some(pending); break SliceOutcome::Yield { instructions: 0 };
                                                 }
-                                                crate::gpu::Attempt::Checkpoint => { credit -= 1; vm_checkpoint = source_native(work, Some(epoch)); break result; }
+                                                crate::gpu::Attempt::Checkpoint => { credit = credit.saturating_sub(1); vm_checkpoint = source_native(work, Some(epoch)); break result; }
                                             }
                                         } else {
                                             let (value, transfers) = authority.context.invoke(work.memory.as_deref_mut().expect("worker view"), args[0], args[1], args[2], None);
@@ -1306,7 +1307,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         work.cpu.set_x(1, u64::from(value.fallback));
                                         work.cpu.set_pc(pc + 4);
                                         instructions += 1;
-                                        credit -= 1;
+                                        credit = credit.saturating_sub(1);
                                         if stepping && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(||work.cpu.architectural_state())) {
                                             maintenance=true;break SliceOutcome::Yield {instructions:0};
                                         }
@@ -1316,7 +1317,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         // Reserve the pending HLT before effects.
                                         // Original task/mm custody runs the cold
                                         // body on an existing source executor.
-                                        credit -= 1;
+                                        credit = credit.saturating_sub(1);
                                         vm_checkpoint = source_native(work, epoch.as_deref());
                                         break result;
                                     }
@@ -1349,6 +1350,16 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         break SliceOutcome::Fault(fault);
                                     }
                                 }
+                            }
+                            if !stepping && !work.control.precise_budget()
+                                && matches!(result, SliceOutcome::Yield { instructions } if instructions != 0)
+                            {
+                                // A cooperative backend retired complete blocks.
+                                // Return unused credit and request a fresh quantum;
+                                // no tiny prefix or VM checkpoint is needed.
+                                work.control.refund(credit);
+                                credit = 0;
+                                continue;
                             }
                             if !matches!(result,
                                 SliceOutcome::Yield { instructions } if !C::EXACT_INSTRUCTIONS || instructions == budget
@@ -1395,7 +1406,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                     // immediately, before the coordinator receives this message.
                     if thread_exit.is_none() && !maintenance && parked.is_none() && parked_hardware.is_none() && parked_io.is_none() && parked_gpu.is_none() && !yielded && !vm_checkpoint {
                         if epoch.as_ref().is_some_and(|epoch| epoch.source_lifecycle()) && matches!(outcome, Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })) {
-                            if matches!(outcome, Some(SliceOutcome::NativeCall { .. })) { credit -= 1; }
+                            if matches!(outcome, Some(SliceOutcome::NativeCall { .. })) { credit = credit.saturating_sub(1); }
                             vm_checkpoint = true;
                         } else if let Some(epoch) = epoch.as_ref().filter(|epoch| epoch.source_session()) {
                             if matches!(outcome, Some(SliceOutcome::Yield { .. })) { yielded = true; }
@@ -5162,7 +5173,7 @@ mod tests {
         assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
         assert_eq!(done.instructions, 200_001);
         assert_eq!(done.cpu.x(0), 0);
-        assert!(done.chunks > 10);
+        assert!(done.chunks >= 4);
         assert_eq!(pool.active.load(Ordering::Relaxed), 0);
     }
 

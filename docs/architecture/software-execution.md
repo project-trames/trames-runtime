@@ -761,11 +761,36 @@ fixups branch to typed cold stubs before destination/base writeback. A checked
 successful access resumes after its original instruction; fault/identity exits
 publish the precise completed prefix. No guest executable byte is changed.
 
-Architectural hot-register and NZCV spills at block boundaries are gone. Exact
-published diagnostics still require three metadata instructions per scalar
-block or four per memory-containing block (LDP, two non-setting ADDs, STP),
-using the three scratch registers; there is no per-access hot counter store.
-Consequently literal zero total boundary loads/stores is not claimed. Region
-aggregation and shared-page loans remain subsequent phases. Functional and
+Architectural hot-register and NZCV spills at block boundaries are gone.
+Per-block diagnostic updates are now opt-in at cold compilation. With
+`TRAMES_JIT_STATS=1` or the environment's `flags.jit_stats`, scalar blocks emit
+three metadata instructions and memory blocks four (LDP, two non-setting ADDs,
+STP). Default production code omits these updates completely. The helper's
+statistics variant is also selected before native entry, with no statistics
+branch inside a guest instruction/access. Memory/link diagnostic getters return
+zero when disabled; `statistics_enabled()` distinguishes unavailable counters
+from a real zero. Cold compiler and typed-boundary bookkeeping remain.
+
+Ordinary unbounded Session workers use cooperative whole-block credits with a
+65,536-instruction poll quantum. Remaining positive credit smaller than the next
+full block returns to the worker without compiling a prefix; the worker refunds
+that tail and requests fresh credit. Only a positive slice initially shorter
+than one block can overrun (by at most 63 instructions); zero credit cannot run.
+Host credit consumption saturates, including accepted NativeCall HLTs, so such
+an overrun cannot underflow the following host boundary. CPU PC, original fault,
+register results and delayed writeback remain precise. Ptrace stepping and
+explicit hard-budget/test entry points keep exact instruction retirement.
+
+Exact-prefix misses compile through the separate budget slot; up to 256 inactive
+prefix owners are retained by key/page identity. Reuse revokes old links, assigns
+a fresh generation and rechecks the original page token, without republishing
+RX code or invalidating live operand rows. Eviction remains bounded. Guest bytes
+and W^X protection are unchanged. `flags.jit_cooperative=false` requests the
+precise scheduling path; clone/exec preserve the task's flags. Apple/non-JIT
+engines ignore the optional choices through their existing static backend path.
+
+Single-block SUB/TBNZ guards remain two instructions; Phase 3 owns removing
+forward-block budget updates and amortizing backedges/exits. Region aggregation
+and shared-page loans remain subsequent phases. Functional and
 matched performance evidence is in
 [Phase 2 acceptance](../validation/jit-phase2-pinned-20261129.md).

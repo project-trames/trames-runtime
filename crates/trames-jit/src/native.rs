@@ -34,7 +34,7 @@ mod session;
 
 type Identity = (u64, u64, u64);
 type Key = (u64, u64, u8);
-const BLOCK_LIMIT: u64 = 64;
+pub(super) const BLOCK_LIMIT: u64 = 64;
 // A dynamically linked libc/TLS/package-manager working set exceeds 128
 // blocks. Keep RX storage bounded while retaining that ordinary hot code.
 const CACHE_LIMIT: usize = crate::NATIVE_CACHE_CAPACITY;
@@ -454,8 +454,10 @@ struct Cold {
     fault_progress: (u64, u64),
     memory: crate::MemoryStats,
     compilation: CompilationStats,
+    prefixes: BTreeMap<Key, Box<Node>>,
 }
 pub(super) struct Cache {
+    statistics: bool,
     cold: Box<Cold>,
     nodes: Box<[Option<Box<Node>>; CACHE_LIMIT]>,
     referenced: Box<[Cell<bool>; CACHE_LIMIT]>,
@@ -471,6 +473,7 @@ pub(super) struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Self {
+            statistics: crate::statistics_from_environment().unwrap_or(cfg!(test)),
             cold: Box::default(),
             // SAFETY: Option<Box<Node>> has the guaranteed null-pointer niche;
             // zero initializes every slot to None. Nodes are allocated only on
@@ -494,11 +497,27 @@ impl Default for Cache {
     }
 }
 impl Cache {
+    pub(super) fn statistics(&self) -> bool {
+        self.statistics
+    }
+    pub(super) fn set_statistics(&mut self, enabled: bool) {
+        if self.statistics != enabled {
+            // Code shape is fixed at compilation, never checked by guest code.
+            *self = Self {
+                statistics: enabled,
+                ..Self::default()
+            };
+        }
+    }
     pub(super) fn borrowed_session(&self) -> session::Borrow {
         session::Session::borrow(&self.cold.session)
     }
     pub(super) fn memory_stats(&self) -> crate::MemoryStats {
-        self.cold.memory
+        if self.statistics {
+            self.cold.memory
+        } else {
+            Default::default()
+        }
     }
     pub(super) fn compilation_stats(&self) -> CompilationStats {
         self.cold.compilation
@@ -557,7 +576,7 @@ impl Cache {
                 }
             }
         }
-        if let Some(node) = self.nodes[slot].take() {
+        if let Some(mut node) = self.nodes[slot].take() {
             self.cold.index.remove(&node.key);
             let removed = Handle {
                 slot,
@@ -592,7 +611,17 @@ impl Cache {
             self.referenced[slot].set(false);
             // node.next handles carry generations, so stale continuations cannot
             // resurrect an evicted slot even if mmap reuses the same host VA.
-            drop(node);
+            if slot == PREFIX_SLOT {
+                // Exact stepping retains bounded executable owners. Switching a
+                // cached prefix needs no publication, unmapping or TLB flush.
+                node.next = None;
+                node.edges = [None; 2];
+                node.incoming.clear();
+                self.cold.prefixes.insert(node.key, node);
+                if self.cold.prefixes.len() > 256 {
+                    self.cold.prefixes.pop_first();
+                }
+            }
         }
     }
     fn remember_indirect(&mut self, handle: Handle, checked: Identity) {
@@ -691,15 +720,36 @@ impl Cache {
             }
         });
         self.remove(slot);
+        if prefix {
+            if let Some(mut node) = self.cold.prefixes.remove(&key).filter(|n| n.page == page) {
+                self.cold.serial = self
+                    .cold
+                    .serial
+                    .checked_add(1)
+                    .expect("worker code generation exhausted");
+                node.checked = checked;
+                node.generation = self.cold.serial;
+                self.nodes[slot] = Some(node);
+                self.cold.index.insert(key, slot);
+                self.referenced[slot].set(true);
+                return Ok(self.handle(slot));
+            }
+        }
         // Cold fetch/decode can reach providers. Old data loans end before it.
         self.cold.session.invalidate();
         let (block, memory_op) = if let Some(plan) = mops::Plan::compile(memory, pc, limit)? {
             (None, Some(Box::new(MemoryOps::Mops(plan))))
         } else if let Some(window) = exclusive::Window::compile(memory, pc, limit, mode)? {
             (None, Some(Box::new(MemoryOps::Window(Box::new(window)))))
-        } else if let Some(compiled) =
-            pinned::compile(memory, pc, limit, slot, mode, &self.cold.code_arena)?
-        {
+        } else if let Some(compiled) = pinned::compile(
+            memory,
+            pc,
+            limit,
+            slot,
+            mode,
+            &self.cold.code_arena,
+            self.statistics,
+        )? {
             (Some(compiled.block), compiled.memory)
         } else if let Some(compiled) = compile_body(
             memory,
@@ -900,6 +950,23 @@ impl Cache {
         memory: &mut M,
         budget: u64,
     ) -> Result<Executed, CpuFault> {
+        self.execute_policy::<M, true>(cpu, memory, budget)
+    }
+    pub(super) fn execute_cooperative<M: CpuMemory>(
+        &mut self,
+        cpu: &mut Cpu,
+        memory: &mut M,
+        budget: u64,
+    ) -> Result<Executed, CpuFault> {
+        self.execute_policy::<M, false>(cpu, memory, budget)
+    }
+    #[inline(always)]
+    fn execute_policy<M: CpuMemory, const PRECISE: bool>(
+        &mut self,
+        cpu: &mut Cpu,
+        memory: &mut M,
+        budget: u64,
+    ) -> Result<Executed, CpuFault> {
         #[cfg(test)]
         let _standalone_session = (!self.cold.session.active()).then(|| self.borrowed_session());
         let pc = cpu.pc;
@@ -950,12 +1017,12 @@ impl Cache {
                 }
             }
         }
-        self.execute_blocks(cpu, memory, budget)
+        self.execute_blocks::<M, PRECISE>(cpu, memory, budget)
     }
     // General lookup/compilation and the 120-byte chain frame are unnecessary
     // for steady-state short syscall entries. Keep them beyond the fast entry.
     #[inline(never)]
-    fn execute_blocks<M: CpuMemory>(
+    fn execute_blocks<M: CpuMemory, const PRECISE: bool>(
         &mut self,
         cpu: &mut Cpu,
         memory: &mut M,
@@ -1003,7 +1070,7 @@ impl Cache {
                 exit: Exit::Continue,
             });
         }
-        let limit = budget
+        let limit = if PRECISE { budget } else { BLOCK_LIMIT }
             .min(BLOCK_LIMIT)
             .min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4);
         let epochs = memory.instruction_epochs();
@@ -1091,6 +1158,13 @@ impl Cache {
             self.connect(source, handle, checked);
         }
         self.hot = Some(handle);
+        if !PRECISE && self.node(handle).unwrap().instructions() > budget {
+            return Ok(Executed {
+                instructions: 0,
+                blocks: 0,
+                exit: Exit::Yield,
+            });
+        }
         // A cold pass through the ordinary blocks prepares resident aliases and
         // establishes this edge. The optional trace then borrows its complete
         // affine operands once, with no access helper/counter inside its loop.

@@ -100,11 +100,18 @@ fn native_body(_: &Work, _: &mut [u64]) -> u64 {
     unreachable!("native A64 body requires AArch64")
 }
 
-fn emit(backend: &str, mode: &str, work: &Work, mut samples: Vec<u128>, counters: (u64, u64, u64)) {
+fn emit(
+    backend: &str,
+    mode: &str,
+    work: &Work,
+    mut samples: Vec<u128>,
+    counters: (u64, u64, u64),
+    statistics: bool,
+) {
     let raw = samples.clone();
     samples.sort_unstable();
-    println!("{{\"backend\":\"{backend}\",\"mode\":\"{mode}\",\"workload\":\"{}\",\"iterations\":{},\"body_instructions\":{},\"median_ns\":{},\"samples_ns\":{:?},\"memory\":{},\"hardware\":{},\"direct\":{}}}",
-        work.name, work.iterations,work.iterations*work.instructions,samples[2],raw,counters.0,counters.1,counters.2);
+    println!("{{\"backend\":\"{backend}\",\"mode\":\"{mode}\",\"workload\":\"{}\",\"iterations\":{},\"body_instructions\":{},\"median_ns\":{},\"samples_ns\":{:?},\"memory\":{},\"hardware\":{},\"direct\":{},\"statistics\":{}}}",
+        work.name, work.iterations,work.iterations*work.instructions,samples[2],raw,counters.0,counters.1,counters.2,statistics);
 }
 fn native(work: &Work) {
     let mut data = vec![0u64; work.data_words];
@@ -125,12 +132,18 @@ fn native(work: &Work) {
             samples.push(time);
         }
     }
-    emit("native", "direct", work, samples, (0, 0, 0));
+    emit("native", "direct", work, samples, (0, 0, 0), false);
 }
 trait Bench: Backend {
+    fn statistics(_: &Self::Engine) -> bool {
+        false
+    }
     fn counters(engine: &Self::Engine) -> (u64, u64, u64);
 }
 impl Bench for trames_jit::Cpu {
+    fn statistics(engine: &Self::Engine) -> bool {
+        engine.statistics_enabled()
+    }
     fn counters(engine: &Self::Engine) -> (u64, u64, u64) {
         assert_eq!(engine.stats.fallback_instructions, 0);
         let m = engine.memory_stats();
@@ -228,7 +241,7 @@ fn software<C: Bench>(work: &Work, mode: &str, backend: &str) {
             totals.2 += after.2 - before.2;
         }
     }
-    emit(backend, mode, work, samples, totals);
+    emit(backend, mode, work, samples, totals, C::statistics(&engine));
 }
 fn main() {
     let backend = std::env::args().nth(1).unwrap_or_else(|| "native".into());

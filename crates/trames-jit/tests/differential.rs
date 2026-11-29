@@ -66,6 +66,15 @@ fn compare_memory_sequence_mode(
     budget: u64,
     mode: u8,
 ) -> Engine {
+    compare_memory_sequence_statistics(words, state, budget, mode, None)
+}
+fn compare_memory_sequence_statistics(
+    words: &[u32],
+    state: &Aarch64State,
+    budget: u64,
+    mode: u8,
+    statistics: Option<bool>,
+) -> Engine {
     let parallel = mode != 0;
     let mut a = memory(words);
     let mut b = memory(words);
@@ -81,6 +90,9 @@ fn compare_memory_sequence_mode(
     expected.restore_architectural_state(state);
     actual.restore_architectural_state(state);
     let mut engine = Engine::default();
+    if let Some(enabled) = statistics {
+        engine.set_statistics(enabled);
+    }
     let mut ra = trames_memory::parallel::Registry::default();
     let mut rb = trames_memory::parallel::Registry::default();
     let mut va = parallel.then(|| a.parallel_view(&mut ra).unwrap());
@@ -4565,4 +4577,29 @@ fn one_mib_separated_buffers_keep_hardware_page_loans_warm() {
         "{:?}",
         engine.memory_stats()
     );
+}
+
+#[test]
+fn disabled_statistics_keep_exact_architecture_callbacks_and_fault_prefixes() {
+    for mode in 0..3 {
+        for budget in [1, 2, 3, 64] {
+            for words in [
+                vec![0xf9400020, 0xb1000400, 0xf9000020, 0xd4000001],
+                vec![0x3dc00028, 0x4e28d508, 0x3d800028, 0xd4000001],
+                vec![0xb1000400, 0xf8408c20, 0xd4000001],
+            ] {
+                let mut state = initial();
+                state.registers[1] = 0x10000;
+                let e =
+                    compare_memory_sequence_statistics(&words, &state, budget, mode, Some(false));
+                assert!(!e.statistics_enabled());
+                assert_eq!(e.memory_stats().instructions, 0);
+                if NATIVE_COMPILED {
+                    assert_eq!(e.stats.fallback_instructions, 0);
+                }
+                state.registers[1] = 0x10000 + hardware_span() - 4;
+                compare_memory_sequence_statistics(&words, &state, budget, mode, Some(false));
+            }
+        }
+    }
 }

@@ -93,6 +93,22 @@ pub struct ClockSample {
 
 pub use trames_execution::ExecutionInterrupt;
 
+/// Cold embedding choices. Backends that do not use these optimizations ignore
+/// them at compile time; neither flag adds an ordinary instruction/access check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionOptions {
+    pub statistics: bool,
+    pub cooperative: bool,
+}
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        Self {
+            statistics: false,
+            cooperative: true,
+        }
+    }
+}
+
 /// Movable task state is separate from the host-thread-affine execution engine.
 /// Engines are created on the thread that executes them and never sent to a
 /// worker. Interpreter states retain their decoder and deferred flags in place.
@@ -175,6 +191,7 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// Exact engines use a one-instruction budget; hardware engines arm their
     /// architectural single-step exception through this task-local hook.
     fn set_single_step(&mut self, _enabled: bool) {}
+    fn set_execution_options(&mut self, _: ExecutionOptions) {}
     fn clear_exclusive(&mut self);
     fn fault_retired(&self) -> u64;
     fn decode_stats(&self) -> DecodeStats;
@@ -214,4 +231,15 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
         memory: &mut View,
         budget: u64,
     ) -> SliceOutcome;
+    /// Scheduling credit in an unbounded session may end at a whole-block
+    /// boundary. Finite limits and debugger stepping always request precision.
+    fn run_scheduled(
+        &mut self,
+        engine: &mut Self::Engine,
+        memory: &mut View,
+        budget: u64,
+        _precise: bool,
+    ) -> SliceOutcome {
+        self.run_parallel(engine, memory, budget)
+    }
 }
