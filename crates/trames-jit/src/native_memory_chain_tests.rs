@@ -725,47 +725,50 @@ fn one_slice_keeps_warm_aliases_across_native_returns_and_svc_retires_them() {
 
 #[test]
 fn bias_hits_preserve_all_guest_flags_and_exact_memory_retirement() {
-    // LDRB; ADC (reads C without changing flags); STRB; SUB (not SUBS); CBNZ; SVC.
-    let words = [
-        0x39400020, 0x9a000063, 0x39000020, 0xd1000442, 0xb5ffff82, 0xd4000001,
-    ];
-    for flags in 0..16 {
-        for budget in (1..=25).chain([64]) {
-            let mut actual = memory(&words);
-            let mut expected = memory(&words);
-            actual.write_array(0x40000, [7u8]).unwrap();
-            expected.write_array(0x40000, [7u8]).unwrap();
-            let mut registry = Default::default();
-            let mut view = actual.parallel_view(&mut registry).unwrap();
-            // SAFETY: sole view and mm root are exclusively owned by this test.
-            assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
-            let mut reference = Cpu::new(0x1000, 0);
-            reference.set_x(1, 0x40000);
-            reference.set_x(2, 7);
-            reference.set_nzcv(flags);
-            let mut cpu = crate::Cpu::new(0, 0);
-            cpu.restore_architectural_state(&reference.architectural_state());
-            let mut engine = crate::Engine::default();
-            loop {
-                let a = cpu.run_slice(&mut engine, &mut view, budget);
-                let b = reference.run_slice(&mut expected, budget);
-                assert_eq!(
-                    format!("{a:?}"),
-                    format!("{b:?}"),
-                    "flags={flags},budget={budget}"
-                );
-                assert_eq!(
-                    cpu.architectural_state(),
-                    reference.architectural_state(),
-                    "flags={flags},budget={budget}"
-                );
-                if matches!(a, SliceOutcome::Syscall { .. }) {
-                    break;
+    // Cover the short byte probe and the new in-place mask on a wide probe.
+    // ADC reads C; neither the stores nor SUB (not SUBS) may change NZCV.
+    for (load, store) in [(0x39400020, 0x39000020), (0xf9400020, 0xf9000020)] {
+        let words = [load, 0x9a000063, store, 0xd1000442, 0xb5ffff82, 0xd4000001];
+        for flags in 0..16 {
+            for budget in (1..=25).chain([64]) {
+                let mut actual = memory(&words);
+                let mut expected = memory(&words);
+                actual.write_array(0x40000, [7u8]).unwrap();
+                expected.write_array(0x40000, [7u8]).unwrap();
+                let mut registry = Default::default();
+                let mut view = actual.parallel_view(&mut registry).unwrap();
+                // SAFETY: sole view and mm root are exclusively owned by this test.
+                assert!(unsafe {
+                    trames_memory::parallel::View::try_private_epoch(&mut [&mut view])
+                });
+                let mut reference = Cpu::new(0x1000, 0);
+                reference.set_x(1, 0x40000);
+                reference.set_x(2, 7);
+                reference.set_nzcv(flags);
+                let mut cpu = crate::Cpu::new(0, 0);
+                cpu.restore_architectural_state(&reference.architectural_state());
+                let mut engine = crate::Engine::default();
+                loop {
+                    let a = cpu.run_slice(&mut engine, &mut view, budget);
+                    let b = reference.run_slice(&mut expected, budget);
+                    assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "flags={flags},budget={budget}"
+                    );
+                    assert_eq!(
+                        cpu.architectural_state(),
+                        reference.architectural_state(),
+                        "flags={flags},budget={budget}"
+                    );
+                    if matches!(a, SliceOutcome::Syscall { .. }) {
+                        break;
+                    }
+                    assert!(matches!(a, SliceOutcome::Yield { .. }));
                 }
-                assert!(matches!(a, SliceOutcome::Yield { .. }));
+                assert_eq!(engine.memory_stats().instructions, 14);
+                assert_eq!(engine.stats.fallback_instructions, 0);
             }
-            assert_eq!(engine.memory_stats().instructions, 14);
-            assert_eq!(engine.stats.fallback_instructions, 0);
         }
     }
 }
@@ -808,6 +811,39 @@ fn adjacent_colliding_tag_cannot_admit_an_unmapped_page_tail() {
             assert_eq!(cache.memory_stats().hardware, 0);
             std::hint::black_box(bytes);
         }
+    }
+}
+
+#[test]
+fn range_probe_masks_multi_byte_deltas_in_place_and_keeps_bytes_short() {
+    for (word, size) in [
+        (0x39400020, 1),
+        (0x79400020, 2),
+        (0xb9400020, 4),
+        (0xf9400020, 8),
+        (0x3dc00020, 16),
+    ] {
+        let memory = memory(&[word, 0xd4000001]);
+        let compiled = compile(&memory, 0x1000, 64, 0, 24).unwrap().unwrap();
+        let words = unsafe {
+            std::slice::from_raw_parts(
+                compiled.block.code.pointer.cast::<u32>(),
+                compiled.block.code.word_count() as usize,
+            )
+        };
+        let start = words.iter().position(|&word| word == 0xcb0a022a).unwrap();
+        let shift = if size == 1 {
+            assert!(!words.contains(&0x9240f94a));
+            start + 1
+        } else {
+            // Exactly two flag-preserving instructions, both writing x10;
+            // the old second live delta in x11 is no longer required.
+            assert_eq!(words[start + 1], 0x9240f94a);
+            assert_eq!(words[start + 2], 0x9100014a | ((size - 1) << 10));
+            start + 3
+        };
+        assert_eq!(words[shift], 0xd34cfd4a); // lsr x10,x10,#12
+        assert_eq!(words[shift + 1] & 0xff00001f, 0xb500000a); // cbnz x10
     }
 }
 

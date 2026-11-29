@@ -1,0 +1,5 @@
+{
+  "crates/trames-jit/src/native.rs": "0de5d85a857989c9f7b8ba5db2ddb3b7791327289f0bf0aea5fc1ba156290573",
+  "crates/trames-jit/src/session.rs": "f98c5b96ce68ba65765099867710d68f37f9242417910c7ed5d3eb3a93e81edf",
+  "crates/trames-jit/src/native_memory_chain_tests.rs": "50e191c4e724430cc743f565abdeab8986dcc9ea098f08d40fbdc9edc0c2b0ef"
+}

@@ -2,6 +2,10 @@
 
 [Owner plan](../roadmap/jit-1.30x-owner-plan-20261129.md) / [implementation ledger](../roadmap/jit-1.30x-implementation-20261129.md).
 
+This receipt describes checkpoint `336f85dd` (the OR-of-endpoints variant).
+The [in-place AND/ADD follow-up](jit-bias-mask-20261129.md) supersedes that
+sequence; the raw timing samples below retain their original code identity.
+
 Phase 1 is implemented and functionally validated. The complete **1.30x budget remains NOT met**; Phases 2–4 remain open. No phone, emulator, APK or Geekbench score is involved.
 
 ## Delivered behavior

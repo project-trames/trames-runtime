@@ -227,7 +227,12 @@ mod tests {
     fn folded_tags_and_page_tail_ranges_cannot_wrap_into_false_hits() {
         let hit = |address: u64, tag: u64, size: u64| {
             let start = address.wrapping_sub(tag);
-            (start | start.wrapping_add(size - 1)) >> 12 == 0
+            let end = if size == 1 {
+                start
+            } else {
+                (start & 0x7fff_ffff_ffff_ffff).wrapping_add(size - 1)
+            };
+            end >> 12 == 0
         };
         // Regression against the proposed adjacent-page non-collision proof:
         // a long VPN carry flips both halves of the folded index identically.
@@ -255,6 +260,41 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn masked_delta_matches_exact_bounds_for_every_native_width() {
+        let check = |address: u64, tag: u64, size: u64| {
+            let delta = address.wrapping_sub(tag);
+            let guarded = if size == 1 {
+                delta
+            } else {
+                (delta & 0x7fff_ffff_ffff_ffff).wrapping_add(size - 1)
+            };
+            // Independent, non-wrapping interval oracle. Also retain the old
+            // two-endpoint proof as a cross-check while changing the lowering.
+            let expected = address >= tag && address as u128 + size as u128 <= tag as u128 + 4096;
+            assert_eq!(guarded >> 12 == 0, expected, "{address:x}/{tag:x}/{size}");
+            assert_eq!(
+                guarded >> 12 == 0,
+                (delta | delta.wrapping_add(size - 1)) >> 12 == 0
+            );
+        };
+        for tag in [0, 4096, 0x1ffff000, 0x20000000, (1u64 << 56) - 4096] {
+            for offset in -64..=4160 {
+                let address = tag as i128 + offset;
+                if (0..1i128 << 56).contains(&address) {
+                    for size in 1..=64 {
+                        check(address as u64, tag, size);
+                    }
+                    check(address as u64, tag, 256);
+                }
+            }
+        }
+        for address in [0, 4095, 0x1fffffff, 0x20000000, (1 << 56) - 1] {
+            for size in 1..=64 {
+                check(address, OperandPage::EMPTY.tag, size);
             }
         }
     }

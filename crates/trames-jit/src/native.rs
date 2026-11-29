@@ -2473,8 +2473,9 @@ impl Assembler {
         }
         // All range/hash operations preserve live guest NZCV. Folded hashes CAN
         // collide on adjacent pages after a long VPN carry. For multi-byte
-        // operands OR both endpoints, preventing underflow from wrapping into
-        // a false hit. Byte accesses need only their start; EMPTY is >2^56.
+        // operands clear delta's bit 63 before adding size-1. A negative delta
+        // stays >=2^63-2^57, so its end cannot wrap into a false hit. This uses
+        // one delta register; byte accesses omit both extra instructions.
         self.words.push(0xd3400000 | (55 << 10) | (17 << 5) | 17);
         self.words
             .push(0xca400000 | (17 << 16) | (9 << 10) | (17 << 5) | 11);
@@ -2488,8 +2489,8 @@ impl Assembler {
         self.words.push(0xa940356a); // ldp x10,x13,[x11] (tag,bias)
         self.words.push(0xcb0a022a); // delta = clean_addr - tag
         if op.size > 1 {
-            self.words.push(0x9100014b | (((op.size - 1) as u32) << 10)); // end delta
-            self.words.push(0xaa0b014a); // orr x10,x10,x11 (both endpoints)
+            self.words.push(0x9240f94a); // and x10,x10,#0x7fff_ffff_ffff_ffff
+            self.words.push(0x9100014a | (((op.size - 1) as u32) << 10)); // end delta, in place
         }
         self.words.push(0xd34cfd4a); // lsr x10,x10,#12
         let mut misses = vec![self.words.len()];

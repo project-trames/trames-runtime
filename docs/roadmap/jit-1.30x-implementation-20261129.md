@@ -35,11 +35,12 @@ Implementation clarifications:
 - Shared-region contention cannot clear another actor's bits. Reuse the current
   bounded wait/release protocol and physical-identity ordering.
 
-- The input's adjacent-page hash proof is false: guest pages `0x1ffff000`
-  and `0x20000000` both map to slot 256. Multi-byte probes OR start/end
-  deltas before the shift/test (one extra flag-preserving OR, no extra branch).
-  Byte probes keep the single start delta. This prevents a page-tail underflow
-  from wrapping into a false hit against the next page's tag.
+- The initial input's adjacent-page hash proof was false: guest pages
+  `0x1ffff000` and `0x20000000` both map to slot 256. Phase 1 used an OR of
+  start/end deltas. The [owner amendment](jit-1.30x-bias-tlb-amendment-20261129.md)
+  now clears delta bit 63 before adding size-1 in place: the same two
+  flag-preserving instructions, without a second live delta. Byte probes
+  still omit both instructions. This is the current emitted solution.
 
 Phase 1 details:
 
