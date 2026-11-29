@@ -27,6 +27,8 @@ use code_arena::Arena as CodeArena;
 mod exclusive;
 #[path = "mops.rs"]
 mod mops;
+#[path = "session.rs"]
+mod session;
 
 type Identity = (u64, u64, u64);
 type Key = (u64, u64, u8);
@@ -41,10 +43,27 @@ const _: () = assert!((CACHE_LIMIT - 1) * 8 / 4096 < 1 << 12);
 const PREFIX_SLOT: usize = CACHE_LIMIT - 1;
 const _: () = assert!(PREFIX_SLOT > 0);
 const NO_SLOT: u64 = CACHE_LIMIT as u64;
+const IBTC_SLOTS: usize = 512;
+// The two ABI classes own independent tables until lazy FP/frame unification.
+const IBTC_BASE: usize = CACHE_LIMIT * 2;
+const LINK_WORDS: usize = IBTC_BASE + IBTC_SLOTS * 2 * 2;
+fn ibtc_slot(pc: u64, counted: bool) -> usize {
+    IBTC_BASE + (usize::from(counted) * IBTC_SLOTS + (pc as usize >> 2) % IBTC_SLOTS) * 2
+}
+fn empty_links() -> Box<[usize; LINK_WORDS]> {
+    let mut links: Box<[usize; LINK_WORDS]> = vec![0; LINK_WORDS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("fixed link length"));
+    for tag in (IBTC_BASE..LINK_WORDS).step_by(2) {
+        links[tag] = usize::MAX;
+    }
+    links
+}
 const CHAIN_ENTRY: usize = 16;
-// Hardware-only entry preserves x19..x23 and initializes affine operands before
-// its backedge marker. Scalar/SVC entry layout stays unchanged.
-const DIRECT_CHAIN_ENTRY: usize = 40;
+// Memory-capable entries preserve the aggregate count in x24, paired with
+// x23 to retain a 16-byte host frame. Scalar/SVC fast entries stay independent.
+const DIRECT_CHAIN_ENTRY: usize = 24;
 // A compression/hash working set exceeds 64 pages. A wider folded set index
 // uses the same emitted instructions, without an extra probe or rights check.
 const OPERAND_PAGES: usize = 512;
@@ -63,9 +82,9 @@ struct Node {
     block: Option<Block>,
     memory: Option<Box<MemoryOps>>,
     next: Option<Handle>,
-    // A target owns its shape-reset entry. Conditional predecessors can change
-    // their selected edge without allocating/publishing more executable code.
-    memory_entry: Option<Box<Code>>,
+    edges: [Option<Handle>; 2],
+    edge_indices: [usize; 2],
+    incoming: Vec<(Handle, u8)>,
     affine_loop: Option<Box<affine_loop::Loop>>,
 }
 impl Node {
@@ -87,8 +106,8 @@ struct Block {
     has_memory: bool,
     has_vector: bool,
     has_hardware: bool,
-    read_only_memory: bool,
-    memory_width: usize,
+    counts_memory: bool,
+    unified: bool,
     instructions: u64,
     next_pc: u64,
     syscall: bool,
@@ -169,7 +188,7 @@ impl Block {
     }
     fn entry(&self) -> usize {
         self.code.pointer as usize
-            + if self.has_hardware {
+            + if self.counts_memory {
                 DIRECT_CHAIN_ENTRY
             } else {
                 CHAIN_ENTRY
@@ -179,42 +198,13 @@ impl Block {
         self.code.pointer as usize + self.fast_offset
     }
     fn shares_memory_frame(&self, other: &Self) -> bool {
+        if self.unified && other.unified {
+            return true;
+        }
         !self.has_vector
             && !other.has_vector
             && self.has_hardware == other.has_hardware
             && (self.has_hardware || (self.has_memory && other.has_memory))
-    }
-    fn needs_memory_entry(&self, target: &Self) -> bool {
-        self.has_hardware
-            && target.has_memory
-            && (!self.has_memory
-                || self.read_only_memory != target.read_only_memory
-                || self.memory_width != target.memory_width)
-    }
-    fn memory_entry(&self, arena: &CodeArena) -> std::io::Result<Box<Code>> {
-        // Direction/width belong to the affine descriptor, not the typed helper
-        // ABI. Invalidate only that descriptor; page loans retain their separate
-        // read/write rights. x14/x15, NZCV, the bank, and the existing AAPCS64
-        // stack frame pass through unchanged. The target resets its own address
-        // proof before executing any guest instruction.
-        let mut words = vec![0xd50324df, 0x92800013, 0xaa1f03f4, 0xaa1f03f5];
-        store(&mut words, 19, 160);
-        store(&mut words, 20, 168);
-        store(&mut words, 21, 176);
-        constant(&mut words, 17, self.memory_width as u64);
-        store(
-            &mut words,
-            17,
-            std::mem::offset_of!(MemoryFrame<()>, width) as u32,
-        );
-        constant(&mut words, 17, u64::from(self.read_only_memory));
-        let offset = std::mem::offset_of!(MemoryFrame<()>, read_only) as u32;
-        words.push(0x91400000 | ((offset >> 12) << 10) | (16 << 5) | 10);
-        words.push(0x39000000 | ((offset & 4095) << 10) | (10 << 5) | 17);
-        constant(&mut words, 17, self.entry() as u64);
-        words.push(0xd61f0220);
-        // SAFETY: connect publishes only after this cache's native call returned.
-        unsafe { arena.publish(&words, &[]) }.map(Box::new)
     }
 }
 pub(super) struct Executed {
@@ -265,7 +255,7 @@ const _: () = {
 
 /// Extra state exists only for memory-capable chain entries. Scalar/SVC fast
 /// entry ABI stays unchanged. All pointers are entry-scoped; no data
-/// address or Memory/View borrow is retained in the compiled cache.
+/// address outlives the enclosing run_borrowed slice in the compiled cache.
 #[repr(C)]
 struct MemoryFrame<M> {
     frame: Frame,
@@ -274,20 +264,16 @@ struct MemoryFrame<M> {
     memory: *mut M,
     registers: *mut u64,
     hits: u64,
-    direct: DirectRegion,
-    direct_hits: u64,
-    pages: [OperandPage; OPERAND_PAGES],
-    // Unstable Memory can retain only its most recent export. Clearing that
-    // exact slot drops every old loan without scanning the larger stable cache.
-    last_export: usize,
+    pages: *mut OperandPage,
+    session: *const session::Session,
     stable: bool,
-    read_only: bool,
-    width: usize,
     checked: Identity,
     // Whether a fault retired a prefix of its actual block. Block lengths may
     // differ along a native chain, so entry-length arithmetic cannot infer it.
     fault: Option<(CpuFault, bool)>,
     stats: crate::MemoryStats,
+    fp_active: u64,
+    fp_resume: u64,
 }
 /// Only FP/SIMD entries carry this pointer; the 120-byte scalar/SVC frame and
 /// existing memory-frame offsets remain unchanged.
@@ -310,92 +296,45 @@ struct MixedFrame<M> {
     memory: MemoryFrame<M>,
     floating: Floating,
 }
+const FP_ACTIVE: u32 = std::mem::offset_of!(MemoryFrame<()>, fp_active) as u32;
+const FP_RESUME: u32 = std::mem::offset_of!(MemoryFrame<()>, fp_resume) as u32;
 const FLOATING: u32 = std::mem::offset_of!(MixedFrame<()>, floating) as u32;
 const _: () = assert!(FLOATING + 24 < 32768);
-/// A connected union of already exported pages, never an assertion about holes.
-/// `last` is the final legal start offset for the block's widest memory operand.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DirectRegion {
-    base: u64,
-    last: u64,
-    bias: usize,
-}
-impl DirectRegion {
-    // Guest TBI-clean addresses are <2^56, so wrapping_sub(MAX) is always >0.
-    const EMPTY: Self = Self {
-        base: u64::MAX,
-        last: 0,
-        bias: 0,
-    };
-    fn admit(&mut self, page: &trames_memory::NativePage, read_only: bool, width: usize) {
-        let pointer = if read_only {
-            page.read
-        } else if page.read == page.write {
-            page.write
-        } else {
-            0
-        };
-        if pointer == 0 {
-            return;
-        }
-        let bias = pointer.wrapping_sub(page.base as usize);
-        let mut base = page.base;
-        let mut end = base + PAGE_SIZE;
-        if self.base != u64::MAX && self.bias == bias {
-            let old_end = self.base + self.last + width as u64;
-            if base <= old_end && self.base <= end {
-                base = base.min(self.base);
-                end = end.max(old_end);
-                if end - base > 1024 * 1024 {
-                    base = page.base;
-                    end = base + PAGE_SIZE;
-                }
-            }
-        }
-        *self = Self {
-            base,
-            last: end - base - width as u64,
-            bias,
-        };
-    }
-}
-#[repr(C)]
+/// Two compact tables, read then write. Tags alone encode admission; no
+/// nullable alias test is needed after the range proof in generated code.
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct OperandPage {
     tag: u64,
-    read: usize,
-    write: usize,
-    reserved: usize,
+    bias: u64,
 }
-// Same folded VPN index as emitted below. One MiB-separated buffers no longer
-// continually evict one another; the full page tag and separate rights remain.
 fn operand_slot(base: u64) -> usize {
-    (((base ^ (base >> 6)) / PAGE_SIZE) as usize) & (OPERAND_PAGES - 1)
+    (((base >> 12) ^ (base >> 21)) as usize) & (OPERAND_PAGES - 1)
 }
 impl OperandPage {
     const EMPTY: Self = Self {
-        tag: u64::MAX,
-        read: 0,
-        write: 0,
-        reserved: 0,
+        tag: 1 << 57,
+        bias: 0,
     };
 }
 const _: () = {
     assert!(std::mem::offset_of!(MemoryFrame<()>, helper) == 120);
     assert!(std::mem::offset_of!(MemoryFrame<()>, registers) == 144);
     assert!(std::mem::offset_of!(MemoryFrame<()>, hits) == 152);
-    assert!(std::mem::offset_of!(MemoryFrame<()>, direct) == 160);
-    assert!(std::mem::offset_of!(MemoryFrame<()>, direct_hits) == 184);
-    assert!(std::mem::offset_of!(MemoryFrame<()>, pages) == 192);
-    assert!(std::mem::size_of::<DirectRegion>() == 24);
-    assert!(std::mem::size_of::<OperandPage>() == 32);
+    assert!(std::mem::offset_of!(MemoryFrame<()>, pages) == 160);
+    assert!(std::mem::size_of::<OperandPage>() == 16);
 };
 struct MemorySite {
     adjust: usize,
     stop: usize,
     before: u64,
     fixups: Vec<(usize, usize)>,
+    cold: Option<ColdMemory>,
+}
+struct ColdMemory {
+    words: Vec<u32>,
+    misses: Vec<usize>,
+    resume: usize,
 }
 unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP: bool>(
     pointer: *mut MemoryFrame<M>,
@@ -403,6 +342,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
     remaining: u64,
     blocks: u64,
     before: u64,
+    before_memory: u64,
 ) -> u64 {
     // SAFETY: generated entry receives this exact monomorphized frame/helper.
     // CPU bindings have been flushed; both typed mutable borrows are exclusive
@@ -421,15 +361,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
     // all earlier loans before reborrowing Memory; only this call's final export
     // survives. Stores also populate the read slot after actual write admission.
     if HARDWARE && (!frame.stable || op.exclusive.is_some()) {
-        if frame.stable {
-            frame.pages.fill(OperandPage::EMPTY);
-        } else {
-            // SAFETY: starts at zero and is assigned only operand_slot(), whose
-            // power-of-two mask is bounded by this exact array length. Every
-            // unstable helper clears that sole earlier export before reborrow.
-            unsafe { *frame.pages.get_unchecked_mut(frame.last_export) = OperandPage::EMPTY };
-        }
-        frame.direct = DirectRegion::EMPTY;
+        unsafe { &*frame.session }.invalidate();
     }
     let address = if HARDWARE {
         op.operand(cpu).0 & 0x00ff_ffff_ffff_ffff
@@ -450,25 +382,20 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
                     // SAFETY: prior loans are gone; native execution performs
                     // only bounded scalar accesses until the next helper/return.
                     if let Some(page) = unsafe { memory.cpu_native_page(address, !op.load) } {
-                        frame.direct.admit(&page, frame.read_only, frame.width);
-                        let slot = operand_slot(page.base);
-                        frame.pages[slot] = OperandPage {
-                            tag: page.base,
-                            read: page.read,
-                            write: page.write,
-                            reserved: 0,
-                        };
-                        frame.last_export = slot;
+                        unsafe { &*frame.session }.admit(page);
                     }
                 }
                 1
             } else {
+                unsafe { &*frame.session }.invalidate();
+                frame.hits += before_memory + 1;
                 frame.frame.remaining = remaining - 1;
                 frame.frame.blocks = blocks + 1;
                 0
             }
         }
         Err(error) => {
+            frame.hits += before_memory;
             frame.fault = Some((error, before != 0));
             frame.frame.remaining = remaining;
             frame.frame.blocks = blocks;
@@ -498,6 +425,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
 #[derive(Default)]
 struct Cold {
     code_arena: CodeArena,
+    session: Rc<session::Session>,
     index: BTreeMap<Key, usize>,
     serial: u64,
     victim: usize,
@@ -510,7 +438,7 @@ pub(super) struct Cache {
     nodes: Box<[Option<Box<Node>>; CACHE_LIMIT]>,
     referenced: Box<[Cell<bool>; CACHE_LIMIT]>,
     // Addresses never move; only this worker writes cells, between native calls.
-    links: Box<[usize; CACHE_LIMIT]>,
+    links: Box<[usize; LINK_WORDS]>,
     tails: Box<[usize; CACHE_LIMIT]>,
     link_pcs: Box<[u64; CACHE_LIMIT]>,
     active: Option<(Identity, u8)>,
@@ -527,10 +455,7 @@ impl Default for Cache {
             // compilation, so an idle worker does not touch the full bound.
             nodes: unsafe { Box::new_zeroed().assume_init() },
             referenced: Box::new(std::array::from_fn(|_| Cell::new(false))),
-            links: vec![0; CACHE_LIMIT]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("fixed cache length")),
+            links: empty_links(),
             tails: vec![0; CACHE_LIMIT]
                 .into_boxed_slice()
                 .try_into()
@@ -547,6 +472,9 @@ impl Default for Cache {
     }
 }
 impl Cache {
+    pub(super) fn borrowed_session(&self) -> session::Borrow {
+        session::Session::borrow(&self.cold.session)
+    }
     pub(super) fn memory_stats(&self) -> crate::MemoryStats {
         self.cold.memory
     }
@@ -571,57 +499,98 @@ impl Cache {
         }
     }
     fn unlink_all(&mut self) {
+        self.cold.session.invalidate();
         self.links.fill(0);
+        for tag in (IBTC_BASE..LINK_WORDS).step_by(2) {
+            self.links[tag] = usize::MAX;
+        }
         self.tails.fill(0);
         for node in self.nodes.iter_mut().flatten() {
             node.next = None;
-            node.memory_entry = None;
+            node.edges = [None; 2];
+            node.incoming.clear();
         }
         self.last = None;
     }
+    fn detach_incoming(&mut self, source: Handle, edge: usize, target: Handle, index: usize) {
+        let incoming = &mut self.nodes[target.slot].as_mut().unwrap().incoming;
+        debug_assert_eq!(incoming[index], (source, edge as u8));
+        incoming.swap_remove(index);
+        let moved = incoming.get(index).copied();
+        if let Some((from, arm)) = moved {
+            self.nodes[from.slot].as_mut().unwrap().edge_indices[arm as usize] = index;
+        }
+    }
     fn remove(&mut self, slot: usize) {
+        if self.nodes[slot].is_some() {
+            let source = self.handle(slot);
+            // Detach outgoing records while the source is still indexed, so a
+            // swap-moved record of its other arm can update its backreference.
+            for edge in 0..2 {
+                let node = self.node(source).unwrap();
+                if let Some(target) = node.edges[edge] {
+                    let index = node.edge_indices[edge];
+                    self.detach_incoming(source, edge, target, index);
+                    self.nodes[slot].as_mut().unwrap().edges[edge] = None;
+                }
+            }
+        }
         if let Some(node) = self.nodes[slot].take() {
             self.cold.index.remove(&node.key);
             let removed = Handle {
                 slot,
                 generation: node.generation,
             };
-            // Adapter addresses differ from target.entry(). Revoke by the
-            // generation-bearing owner handle before either RX mapping drops.
-            for (source, predecessor) in self.nodes.iter_mut().enumerate() {
-                if let Some(predecessor) = predecessor.as_mut() {
-                    if predecessor.next == Some(removed) {
-                        self.links[source] = 0;
-                        self.tails[source] = 0;
-                        predecessor.next = None;
+            // Revoke exact owned edges before dropping their RX target. Source
+            // generations reject an incoming record left by an older occupant.
+            for (source, edge) in &node.incoming {
+                if self
+                    .node(*source)
+                    .is_some_and(|n| n.edges[*edge as usize] == Some(removed))
+                {
+                    self.links[source.slot + *edge as usize * CACHE_LIMIT] = 0;
+                    self.tails[source.slot] = 0;
+                    let source = self.nodes[source.slot].as_mut().unwrap();
+                    source.edges[*edge as usize] = None;
+                    if source.next == Some(removed) {
+                        source.next = None;
                     }
                 }
             }
-            if let Some(block) = node.block.as_ref().filter(|_| slot != PREFIX_SLOT) {
-                let entry = block.entry();
-                if !block.has_memory {
-                    let scalar = block.scalar_entry();
-                    for link in self.tails.iter_mut() {
-                        if *link == scalar {
-                            *link = 0;
-                        }
-                    }
-                }
-
-                // Revoke every incoming native edge before unmapping RX code.
-                for link in self.links.iter_mut() {
-                    if *link == entry {
-                        *link = 0;
-                    }
+            if let Some(block) = &node.block {
+                let row = ibtc_slot(node.key.0, block.counts_memory);
+                if self.links[row] == node.key.0 as usize && self.links[row + 1] == block.entry() {
+                    self.links[row] = usize::MAX;
+                    self.links[row + 1] = 0;
                 }
             }
             self.links[slot] = 0;
+            self.links[slot + CACHE_LIMIT] = 0;
             self.tails[slot] = 0;
             self.referenced[slot].set(false);
             // node.next handles carry generations, so stale continuations cannot
             // resurrect an evicted slot even if mmap reuses the same host VA.
             drop(node);
         }
+    }
+    fn remember_indirect(&mut self, handle: Handle, checked: Identity) {
+        let node = self.node(handle).unwrap();
+        if node.checked != checked
+            || node.key.2 & 8 == 0
+            || node.key.1 != BLOCK_LIMIT.min((PAGE_SIZE - (node.key.0 & (PAGE_SIZE - 1))) / 4)
+        {
+            return;
+        }
+        let Some(block) = node.block.as_ref().filter(|b| !b.has_vector || b.unified) else {
+            return;
+        };
+        let (pc, entry, row) = (
+            node.key.0,
+            block.entry(),
+            ibtc_slot(node.key.0, block.counts_memory),
+        );
+        self.links[row] = pc as usize;
+        self.links[row + 1] = entry;
     }
     fn lookup(
         &mut self,
@@ -643,6 +612,7 @@ impl Cache {
             .node(handle)
             .is_none_or(|node| node.instructions() <= limit)
         {
+            self.remember_indirect(handle, checked);
             return Ok(handle);
         }
         self.lookup_exact(memory, pc, limit, mode, checked)
@@ -699,6 +669,8 @@ impl Cache {
             }
         });
         self.remove(slot);
+        // Cold fetch/decode can reach providers. Old data loans end before it.
+        self.cold.session.invalidate();
         let (block, memory_op) = if let Some(plan) = mops::Plan::compile(memory, pc, limit)? {
             (None, Some(Box::new(MemoryOps::Mops(plan))))
         } else if let Some(window) = exclusive::Window::compile(memory, pc, limit, mode)? {
@@ -712,6 +684,8 @@ impl Cache {
             crate::features::profile().allowed,
             CompileContext {
                 arena: Some(&self.cold.code_arena),
+                indirect: true,
+                unified: true,
                 ..Default::default()
             },
         )? {
@@ -761,21 +735,36 @@ impl Cache {
             block,
             memory: memory_op,
             next: None,
-            memory_entry: None,
+            edges: [None; 2],
+            edge_indices: [0; 2],
+            incoming: Vec::new(),
             affine_loop,
         }));
         self.cold.index.insert(key, slot);
         Ok(self.handle(slot))
     }
-    fn connect(&mut self, source: Handle, target: Handle, checked: Identity) {
-        if self
-            .node(source)
-            .is_some_and(|node| node.next == Some(target))
-            && self.links[source.slot] != 0
-        {
-            return;
+    fn has_native_edge(&self, slot: usize) -> bool {
+        self.links[slot] != 0 || self.links[slot + CACHE_LIMIT] != 0
+    }
+    fn remember_edge(&mut self, source: Handle, target: Handle, edge: usize) {
+        let old = self.node(source).unwrap().edges[edge];
+        if old != Some(target) {
+            if let Some(old) = old.filter(|&h| self.node(h).is_some()) {
+                let index = self.node(source).unwrap().edge_indices[edge];
+                self.detach_incoming(source, edge, old, index);
+            }
+            let index = self.node(target).unwrap().incoming.len();
+            self.nodes[target.slot]
+                .as_mut()
+                .unwrap()
+                .incoming
+                .push((source, edge as u8));
+            self.nodes[source.slot].as_mut().unwrap().edge_indices[edge] = index;
+            self.nodes[source.slot].as_mut().unwrap().edges[edge] = Some(target);
         }
-
+        self.nodes[source.slot].as_mut().unwrap().next = Some(target);
+    }
+    fn connect(&mut self, source: Handle, target: Handle, checked: Identity) {
         let Some(a) = self.node(source) else {
             return;
         };
@@ -793,14 +782,22 @@ impl Cache {
         {
             return;
         }
+        let edge =
+            usize::from(a.block.as_ref().is_some_and(
+                |block| matches!(block.flow, Flow::Choice(taken) if taken == b.key.0),
+            ));
+        let index = source.slot + edge * CACHE_LIMIT;
+        if a.edges[edge] == Some(target) && self.links[index] != 0 {
+            return;
+        }
         // Both canonical targets were checked against this same whole-mm
         // instruction identity and epoch mask. The existing native guards cover
         // every in-borrow change across pages too; page tokens remain a cold
         // lookup/recompilation optimization, not a native-chain ABI boundary.
         let (Some(from), Some(to)) = (&a.block, &b.block) else {
-            self.links[source.slot] = 0;
+            self.links[index] = 0;
             self.tails[source.slot] = 0;
-            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
+            self.remember_edge(source, target, edge);
             return;
         };
         if (from.has_memory || to.has_memory || from.has_hardware || to.has_hardware)
@@ -808,30 +805,12 @@ impl Cache {
         {
             // A smaller scalar frame or another helper ABI/FP bank still needs
             // its typed Rust boundary.
-            self.links[source.slot] = 0;
+            self.links[index] = 0;
             self.tails[source.slot] = 0;
-            self.nodes[source.slot].as_mut().unwrap().next = Some(target);
+            self.remember_edge(source, target, edge);
             return;
         }
         let entry = to.entry();
-        let adapt = from.needs_memory_entry(to);
-        let new_entry = if adapt && b.memory_entry.is_none() {
-            match to.memory_entry(&self.cold.code_arena) {
-                Ok(entry) => Some(entry),
-                Err(_) => return, // Optional optimization; retain the old edge.
-            }
-        } else {
-            None
-        };
-        let entry = if adapt {
-            new_entry
-                .as_ref()
-                .or(b.memory_entry.as_ref())
-                .unwrap()
-                .pointer as usize
-        } else {
-            entry
-        };
         let tail = if !from.has_memory
             && !to.has_memory
             && a.key.2 & !16 == 8
@@ -845,16 +824,9 @@ impl Cache {
         } else {
             0
         };
-        if let Some(entry) = new_entry {
-            self.cold.compilation.host_words += entry.word_count();
-            self.nodes[target.slot].as_mut().unwrap().memory_entry = Some(entry);
-        }
-        // This worker alone selects the edge. The target keeps the shared
-        // adapter alive even when another branch outcome temporarily replaces it.
-        self.links[source.slot] = 0;
-        let node = self.nodes[source.slot].as_mut().unwrap();
-        node.next = Some(target);
-        self.links[source.slot] = entry;
+        self.links[index] = 0;
+        self.remember_edge(source, target, edge);
+        self.links[index] = entry;
         self.link_pcs[source.slot] = self.nodes[target.slot].as_ref().unwrap().key.0;
         self.tails[source.slot] = tail;
     }
@@ -888,6 +860,7 @@ impl Cache {
                     let instructions = block.instructions;
                     self.last = Some(handle);
                     self.links_stats.entries += 1;
+                    self.cold.session.invalidate();
                     return Some(instructions);
                 }
             }
@@ -901,6 +874,8 @@ impl Cache {
         memory: &mut M,
         budget: u64,
     ) -> Result<Executed, CpuFault> {
+        #[cfg(test)]
+        let _standalone_session = (!self.cold.session.active()).then(|| self.borrowed_session());
         let pc = cpu.pc;
         if let Some(handle) = self.hot {
             if let Some(node) = self.node(handle) {
@@ -937,6 +912,7 @@ impl Cache {
                                 self.links_stats.entries += 1;
                                 self.links_stats.linked_blocks += 1;
                                 self.links_stats.syscall_resumes += u64::from(resumed);
+                                self.cold.session.invalidate();
                                 return Ok(Executed {
                                     instructions,
                                     blocks: 2,
@@ -989,6 +965,7 @@ impl Cache {
             .and_then(|n| n.memory.as_deref().and_then(MemoryOps::single))
         {
             self.referenced[self.hot.unwrap().slot].set(true);
+            self.cold.session.invalidate();
             let direct = op.execute(cpu, memory)?;
             self.cold.memory.instructions += 1;
             self.cold.memory.staged += u64::from(!direct);
@@ -1096,6 +1073,7 @@ impl Cache {
             .filter(|n| n.next.is_some())
             .and_then(|n| n.affine_loop.as_deref())
         {
+            self.cold.session.invalidate();
             match trace.execute(cpu, memory, budget) {
                 Ok(Some(run)) => {
                     self.cold.memory.instructions += run.accesses;
@@ -1121,6 +1099,7 @@ impl Cache {
             }
         }
         let Some(block) = self.node(handle).and_then(|n| n.block.as_ref()) else {
+            self.cold.session.invalidate();
             if let Some(op) = self
                 .node(handle)
                 .and_then(|n| n.memory.as_deref().and_then(MemoryOps::single))
@@ -1128,6 +1107,7 @@ impl Cache {
                 // Native epoch references are not used by this single checked
                 // access. The mutable borrow may invalidate executable bytes;
                 // return to the ordinary identity boundary before any next op.
+                self.cold.session.invalidate();
                 let direct = op.execute(cpu, memory)?;
                 self.cold.memory.instructions += 1;
                 self.cold.memory.staged += u64::from(!direct);
@@ -1142,6 +1122,7 @@ impl Cache {
             if let Some(MemoryOps::Window(window)) =
                 self.node(handle).and_then(|n| n.memory.as_deref())
             {
+                self.cold.session.invalidate();
                 let result = window.execute(cpu, memory, &mut frame);
                 match result {
                     Ok(run) => {
@@ -1164,6 +1145,7 @@ impl Cache {
             }
             if let Some(MemoryOps::Mops(plan)) = self.node(handle).and_then(|n| n.memory.as_deref())
             {
+                self.cold.session.invalidate();
                 match plan.execute(cpu, memory) {
                     Ok(run) => {
                         self.cold.memory.instructions += run.instructions;
@@ -1190,6 +1172,7 @@ impl Cache {
                 self.node(handle).and_then(|n| n.memory.as_deref())
             {
                 let boundary = *boundary;
+                self.cold.session.invalidate();
                 if boundary.native_call(cpu) {
                     self.last = Some(handle);
                     return Ok(Executed {
@@ -1213,6 +1196,11 @@ impl Cache {
         // SAFETY: slots/code remain owned and unchanged until this call returns.
         // Epoch references are borrowed from this live Memory/View. Native jumps
         // use only globally checked owned entries, never a guest-provided pointer.
+        if block.unified
+            && (block.has_memory || (!block.syscall && self.has_native_edge(handle.slot)))
+        {
+            return self.execute_unified_block(cpu, memory, budget, handle, frame);
+        }
         if block.has_memory {
             if block.has_vector {
                 if self.node(handle).unwrap().memory.is_some() {
@@ -1222,13 +1210,13 @@ impl Cache {
             }
             return self.execute_memory_block(cpu, memory, budget, handle, frame);
         }
-        if block.has_hardware && !block.syscall && self.links[handle.slot] != 0 {
-            // Hardware-mode integer chains use the same outer 48-byte host
+        if block.has_hardware && !block.syscall && self.has_native_edge(handle.slot) {
+            // Hardware-mode integer chains use the same outer 16-byte host
             // frame as memory blocks. A live native edge may reach either kind;
             // lone scalar/SVC fast entries below still need only Frame's prefix.
             return self.execute_memory_block(cpu, memory, budget, handle, frame);
         }
-        if block.syscall || self.links[handle.slot] == 0 {
+        if block.syscall || !self.has_native_edge(handle.slot) {
             // Never pay chain-frame stores for an entry that cannot chain.
             unsafe {
                 if block.context {
@@ -1276,6 +1264,7 @@ impl Cache {
             instructions: budget - frame.remaining,
             blocks: frame.blocks,
             exit: if frame.syscall != 0 {
+                self.cold.session.invalidate();
                 Exit::Syscall
             } else {
                 Exit::Continue
@@ -1321,6 +1310,7 @@ impl Cache {
             instructions: budget - vector_frame.frame.remaining,
             blocks: vector_frame.frame.blocks,
             exit: if vector_frame.frame.syscall != 0 {
+                self.cold.session.invalidate();
                 Exit::Syscall
             } else {
                 Exit::Continue
@@ -1358,16 +1348,14 @@ impl Cache {
             memory: memory as *mut _,
             registers,
             hits: 0,
-            direct: DirectRegion::EMPTY,
-            direct_hits: 0,
-            pages: [OperandPage::EMPTY; OPERAND_PAGES],
-            last_export: 0,
+            pages: self.cold.session.pages(),
+            session: Rc::as_ptr(&self.cold.session),
             stable: memory.cpu_native_stable(),
-            read_only: block.read_only_memory,
-            width: block.memory_width,
             checked,
             fault: None,
             stats: crate::MemoryStats::default(),
+            fp_active: 0,
+            fp_resume: 0,
         }
     }
     // Keep extra frame/control state out of ordinary scalar and memory entries.
@@ -1381,7 +1369,7 @@ impl Cache {
         frame: Frame,
     ) -> Result<Executed, CpuFault> {
         let mut fused = self.memory_frame::<M, false>(cpu, memory, handle, frame);
-        self.run_memory_frame::<M>(budget, handle, &mut fused as *mut _)
+        self.run_memory_frame::<M, false>(budget, handle, &mut fused as *mut _)
     }
     #[inline(never)]
     fn execute_mixed_block<M: CpuMemory>(
@@ -1403,22 +1391,52 @@ impl Cache {
                 host_status,
             },
         };
-        let result =
-            self.run_memory_frame::<M>(budget, handle, (&mut mixed as *mut MixedFrame<M>).cast());
+        let result = self.run_memory_frame::<M, false>(
+            budget,
+            handle,
+            (&mut mixed as *mut MixedFrame<M>).cast(),
+        );
         cpu.fpsr |= trames_host_compute::status();
         drop(scope);
         result
     }
+    #[inline(never)]
+    fn execute_unified_block<M: CpuMemory>(
+        &mut self,
+        cpu: &mut Cpu,
+        memory: &mut M,
+        budget: u64,
+        handle: Handle,
+        frame: Frame,
+    ) -> Result<Executed, CpuFault> {
+        // Capture CPU state before deriving the native register-bank loan.
+        // Generated code enters lazily, and restores host FP state before every
+        // Rust helper AND every native return; no Rust Scope runs as guest.
+        let floating = Floating {
+            guest_control: (cpu.fpcr & 0x07c80000) as u64,
+            guest_status: (cpu.fpsr & 0x0800009f) as u64,
+            host_control: 0,
+            host_status: 0,
+        };
+        let mixed = MixedFrame {
+            memory: self.memory_frame::<M, true>(cpu, memory, handle, frame),
+            floating,
+        };
+        // SAFETY: &mut Cache excludes reentrant execution of this worker. Every
+        // native frame/runner has returned before retries or a fresh borrow.
+        let loan = unsafe { session::Session::frame(&self.cold.session, mixed) };
+        self.run_memory_frame::<M, true>(budget, handle, loan.pointer())
+    }
     #[inline]
-    fn run_memory_frame<M: CpuMemory>(
+    fn run_memory_frame<M: CpuMemory, const UNIFIED: bool>(
         &mut self,
         budget: u64,
         handle: Handle,
         pointer: *mut MemoryFrame<M>,
     ) -> Result<Executed, CpuFault> {
         // Keep admitted page loans inside this one Memory/CPU borrow while
-        // entering already compiled compatible blocks. No pointer survives the
-        // runner, a syscall, an exclusive window, or a checked identity change.
+        // entering already compiled compatible blocks. The slice guard retires
+        // aliases on SVC, invalidation, retry, unwind and final slice exit.
         let mut current = handle;
         let initial = self.node(handle).unwrap().block.as_ref().unwrap();
         let vector = initial.has_vector;
@@ -1478,10 +1496,12 @@ impl Cache {
                 self.handle(slot)
             };
             let node = self.node(next).unwrap();
-            let Some(target) = node.block.as_ref().filter(|target| {
+            let Some(_) = node.block.as_ref().filter(|target| {
                 node.checked == fused.checked
                     && target.instructions <= fused.frame.remaining
-                    && if target.has_memory {
+                    && if UNIFIED {
+                        target.unified
+                    } else if target.has_memory {
                         target.has_vector == vector
                             && target.has_hardware == hardware
                             && (!vector || node.memory.is_some())
@@ -1493,22 +1513,9 @@ impl Cache {
             }) else {
                 break;
             };
-            if target.has_memory
-                && (target.read_only_memory != fused.read_only
-                    || target.memory_width != fused.width)
-            {
-                // Page entries retain separate read/write rights. The affine
-                // union additionally depends on this block's direction/width.
-                fused.direct = DirectRegion::EMPTY;
-                fused.read_only = target.read_only_memory;
-                fused.width = target.memory_width;
-            }
             if self.node(source).unwrap().next != Some(next) {
                 // Metadata continuations can cross pages or frame types.
                 // Revoke an earlier native target before selecting this edge.
-                self.links[source.slot] = 0;
-                self.tails[source.slot] = 0;
-                self.nodes[source.slot].as_mut().unwrap().next = Some(next);
                 self.connect(source, next, fused.checked);
             }
             self.referenced[next.slot].set(true);
@@ -1518,9 +1525,16 @@ impl Cache {
         // Reborrow the CPU only after native return. Passing a fresh &mut Cpu
         // into this runner would invalidate the previously derived bank loans.
         let cpu = unsafe { &mut *fused.cpu };
-        self.cold.memory.instructions += fused.stats.instructions + fused.hits + fused.direct_hits;
-        self.cold.memory.hardware += fused.hits + fused.direct_hits;
-        self.cold.memory.direct += fused.direct_hits;
+        if UNIFIED {
+            // The generated return already restored host controls/status.
+            let floating =
+                unsafe { &*std::ptr::addr_of!((*pointer.cast::<MixedFrame<M>>()).floating) };
+            cpu.fpsr |= floating.guest_status as u32 & 0x0800009f;
+        }
+        self.cold.memory.instructions += fused.hits;
+        let hardware_hits = fused.hits - fused.stats.instructions;
+        self.cold.memory.hardware += hardware_hits;
+        self.cold.memory.direct += hardware_hits;
         self.cold.memory.staged += fused.stats.staged;
         self.cold.memory.fused_entries += entries;
         self.cold.memory.fused_blocks += fused.frame.blocks;
@@ -1550,6 +1564,7 @@ impl Cache {
             instructions: budget - fused.frame.remaining,
             blocks: fused.frame.blocks,
             exit: if fused.frame.syscall != 0 {
+                self.cold.session.invalidate();
                 Exit::Syscall
             } else {
                 Exit::Continue
@@ -1804,42 +1819,6 @@ impl Vectors {
         self.hosts.fill(u8::MAX);
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct OperandKey {
-    address: crate::memory_ops::Address,
-    base: usize,
-    version: u32,
-    index_version: u32,
-}
-impl OperandKey {
-    fn loop_invariant(self, versions: &[u32; 33]) -> bool {
-        if matches!(self.address, crate::memory_ops::Address::Literal(_)) {
-            return true;
-        }
-        self.version == 0
-            && self.index_version == 0
-            && versions[sp_register(self.base as u32) as usize] == 0
-            && match self.address {
-                crate::memory_ops::Address::Register { reg, .. } => versions[reg] == 0,
-                _ => true,
-            }
-    }
-}
-#[derive(Clone, Copy)]
-struct LoopOperand {
-    key: OperandKey,
-    width: usize,
-    branch: usize,
-    normal: usize,
-}
-/// Compile-time allocation only. Between helpers, x0 holds the register-frame
-/// argument; x1-x13 are caller-saved and x14/x15/x16 hold count/budget/context.
-/// Scalar bodies use no host stack or FP/SIMD state. Memory calls balance the
-/// host stack/LR and obey AAPCS64; no live guest vector binding crosses a helper.
-/// Host x18/TLS and callee-saved state remain preserved on return.
-/// Bindings do not survive block exit, so worker/task migration needs no flush.
-/// Helper-free affine traces instead keep the bank in x23 and bind x0..x12;
-/// their cold reserved mask protects native address bases throughout the loop.
 #[derive(Clone)]
 struct Assembler {
     words: Vec<u32>,
@@ -1853,12 +1832,10 @@ struct Assembler {
     flags_dirty: bool,
     clock: u32,
     traffic: CompilationStats,
-    direct: bool,
     versions: [u32; 33],
-    operand: Option<(OperandKey, usize)>,
-    first_operand: Option<LoopOperand>,
     vectors: Vectors,
     floating: bool,
+    unified: bool,
     monitor: bool,
     window_spill: bool,
     preloads: u64,
@@ -1877,12 +1854,10 @@ impl Assembler {
             flags_dirty: false,
             clock: 0,
             traffic: CompilationStats::default(),
-            direct: false,
             versions: [0; 33],
-            operand: None,
-            first_operand: None,
             vectors: Vectors::new(),
             floating: false,
+            unified: false,
             monitor: false,
             window_spill: false,
             preloads: 0,
@@ -2043,7 +2018,6 @@ impl Assembler {
         self.hosts.fill(u8::MAX);
         self.flags_live = false;
         self.flags_dirty = false;
-        self.operand = None;
     }
     fn vector(&mut self, word: u32, op: crate::vector_ops::Operation) {
         use crate::vector_ops::Form;
@@ -2307,10 +2281,17 @@ impl Assembler {
             }
         }
     }
-    fn memory(&mut self, op: &crate::memory_ops::Operation, before: u64) -> MemorySite {
+    fn memory(
+        &mut self,
+        op: &crate::memory_ops::Operation,
+        before: u64,
+        before_memory: u64,
+    ) -> MemorySite {
         self.flush();
         self.context = true;
-        if self.floating {
+        if self.unified {
+            fp_suspend(&mut self.words, true);
+        } else if self.floating {
             self.words.extend_from_slice(&[0xd53b440a, 0xd53b442b]);
             store(&mut self.words, 10, FLOATING);
             store(&mut self.words, 11, FLOATING + 8);
@@ -2322,12 +2303,14 @@ impl Assembler {
         // preserve only native entry context, budget/block counters and host LR.
         self.words
             .extend_from_slice(&[0xa9bd43e0, 0xa9013fee, 0xf90013fe]);
+        store(&mut self.words, 24, 152); // completed blocks, once per cold call
         self.words.push(0xaa1003e0); // x0 = extended frame
         constant(&mut self.words, 1, op as *const _ as usize as u64);
         let adjust = self.words.len();
         self.words.push(0x910001e2); // x2 = remaining budget at this instruction
         self.words.push(0xaa0e03e3); // x3 = completed blocks
         constant(&mut self.words, 4, before); // fault prefix of this exact block
+        constant(&mut self.words, 5, before_memory);
         load(&mut self.words, 17, 16, 120);
         self.words.push(0xd63f0220); // blr helper
         self.words.extend_from_slice(&[
@@ -2335,17 +2318,14 @@ impl Assembler {
             0xa9413fee, 0xf94013fe, 0xa8c343e0,
         ]);
         load(&mut self.words, 0, 16, 144); // refreshed CPU register reborrow
-        if self.floating {
+        if self.unified {
+            fp_activate(&mut self.words, false);
+        } else if self.floating {
             load(&mut self.words, 10, 16, FLOATING);
             load(&mut self.words, 11, 16, FLOATING + 8);
             self.words.extend_from_slice(&[0xd51b440a, 0xd51b442b]);
         }
-        if self.direct {
-            load(&mut self.words, 19, 16, 160);
-            load(&mut self.words, 20, 16, 168);
-            load(&mut self.words, 21, 16, 176);
-            self.words.push(0xaa1f03f7); // x23=0: a helper ends address reuse
-        }
+        load(&mut self.words, 24, 16, 152);
         let stop = self.words.len();
         self.words.push(0xb4000011); // cbz x17: precise fault/code-change exit
         MemorySite {
@@ -2353,9 +2333,15 @@ impl Assembler {
             stop,
             before,
             fixups: Vec::new(),
+            cold: None,
         }
     }
-    fn hardware_memory(&mut self, op: &crate::memory_ops::Operation, before: u64) -> MemorySite {
+    fn hardware_memory(
+        &mut self,
+        op: &crate::memory_ops::Operation,
+        before: u64,
+        before_memory: u64,
+    ) -> MemorySite {
         use crate::memory_ops::{Address, Atomic};
         let cas_pair = matches!(op.atomic, Some(Atomic::Cas { pair: true, .. }));
         let scratch: u32 = (1 << 10)
@@ -2370,33 +2356,6 @@ impl Assembler {
             }
         }
         self.context = true;
-        let address_key = match op.address {
-            Address::Pre(offset) => Address::Offset(offset),
-            Address::Post(_) | Address::PostRegister(_) => Address::Offset(0),
-            other => other,
-        };
-        let key = match address_key {
-            Address::Literal(_) => Some(OperandKey {
-                address: address_key,
-                base: 0,
-                version: 0,
-                index_version: 0,
-            }),
-            _ => Some(OperandKey {
-                address: address_key,
-                base: op.rn,
-                version: self.versions[op.base_register() as usize],
-                index_version: if let Address::Register { reg, .. } = address_key {
-                    self.versions[reg]
-                } else {
-                    0
-                },
-            }),
-        };
-        let reuse = key.is_some_and(|key| {
-            self.operand
-                .is_some_and(|(old, size)| old == key && size >= op.size)
-        });
         let base = if matches!(op.address, Address::Literal(_)) {
             31
         } else {
@@ -2492,38 +2451,6 @@ impl Assembler {
         };
         let prior = self.clone();
         let prior_stores = self.traffic.register_stores;
-        // All routes, including a reused address, publish the same precise NZCV
-        // recovery state before any comparison or possibly faulting instruction.
-        if self.flags_live {
-            self.words.push(0xd53b420c);
-        }
-        let mut reused_jump = None;
-        let mut normal = None;
-        let loop_candidate = before == 0 && self.first_operand.is_none();
-        if reuse || loop_candidate {
-            self.traffic.address_reuses += u64::from(reuse);
-            normal = Some(self.words.len());
-            // The first site's proof is enabled only after cold whole-block
-            // dataflow and the actual same-block backedge have been verified.
-            self.words.push(if reuse { 0xb4000017 } else { 0xb400001f });
-            self.words.push(0xaa1603f1); // x17 = retained protected address
-            self.words.push(0x9102e20b); // x11 = &direct_hits (frame+184)
-            reused_jump = Some(self.words.len());
-            self.words.push(0x14000000);
-        }
-        let normal_start = self.words.len();
-        if let Some(at) = normal {
-            branch(&mut self.words, at, normal_start);
-            if loop_candidate {
-                self.first_operand = key.map(|key| LoopOperand {
-                    key,
-                    width: op.size,
-                    branch: at,
-                    normal: normal_start,
-                });
-            }
-        }
-        self.words.push(0xaa1f03f7); // no proof survives a non-reused access
         match op.address {
             Address::CacheLine => self.words.push(0x927ae400 | (base << 5) | 17),
             Address::Literal(address) => constant(&mut self.words, 17, address),
@@ -2531,8 +2458,7 @@ impl Assembler {
                 0x8b200000 | (index << 16) | (option << 13) | (shift << 10) | (base << 5) | 17,
             ),
             Address::Offset(offset) | Address::Pre(offset) => {
-                constant(&mut self.words, 10, offset);
-                self.words.push(0x8b0a0000 | (base << 5) | 17);
+                effective_offset(&mut self.words, 17, base, offset);
             }
             Address::Post(_) | Address::PostRegister(_) => {
                 self.words.push(0xaa0003f1 | (base << 16))
@@ -2545,62 +2471,44 @@ impl Assembler {
                 }
             }
         }
-        // Shared guest TBI, followed by the existing one-page custody bound.
+        // All range/hash operations preserve live guest NZCV. Folded hashes CAN
+        // collide on adjacent pages after a long VPN carry. For multi-byte
+        // operands OR both endpoints, preventing underflow from wrapping into
+        // a false hit. Byte accesses need only their start; EMPTY is >2^56.
         self.words.push(0xd3400000 | (55 << 10) | (17 << 5) | 17);
-        // The native LDAR/STLR itself enforces the host's alignment rules; no
-        // software preflight or stricter guest-bug emulation on the hot path.
-        self.words.push(0xd3400000 | (11 << 10) | (17 << 5) | 10);
         self.words
-            .push(0xf100001f | (((4096 - op.size) as u32) << 10) | (10 << 5));
-        let mut misses = vec![self.words.len()];
-        self.words.push(0x54000008);
-        self.words.push(0xcb13022a); // x10 = guest address - direct base
-        self.words.push(0xeb14015f); // cmp offset,last legal start
-        let page_jump = self.words.len();
-        self.words.push(0x54000008);
-        self.words.push(0x8b150231); // x17 = guest address + direct bias
-        self.words.push(0xaa1103f6); // retained address x22
-        self.words.push(0xd2800037); // proof x23=1 (mixed blocks require RW admission)
-        self.words.push(0x9102e20b); // &direct_hits
-        let direct_jump = self.words.len();
-        self.words.push(0x14000000);
-        let page_start = self.words.len();
-        branch(&mut self.words, page_jump, page_start);
-        self.words.push(0xd3400000 | (11 << 10) | (17 << 5) | 10);
-        self.words.push(0xcb0a022a);
-        // eor x11,x17,x17,lsr #6; ubfx x11,x11,#12,#log2(OPERAND_PAGES).
-        // Only the cache set changes; this adds no permission/alignment branch.
-        self.words
-            .push(0xca400000 | (17 << 16) | (6 << 10) | (17 << 5) | 11);
+            .push(0xca400000 | (17 << 16) | (9 << 10) | (17 << 5) | 11);
         self.words
             .push(0xd3400000 | (12 << 16) | ((11 + OPERAND_PAGES.ilog2()) << 10) | (11 << 5) | 11);
-        self.words.push(0x8b0b160b);
-        self.words.push(0x9103016b); // page cache now begins at frame+192
-        load(&mut self.words, 13, 11, 0);
-        self.words.push(0xeb0a01bf);
-        misses.push(self.words.len());
-        self.words.push(0x54000001);
-        load(&mut self.words, 13, 11, if op.load { 8 } else { 16 });
-        misses.push(self.words.len());
-        self.words.push(0xb400000d);
-        self.words.push(0xcb0a0231);
-        self.words.push(0x8b1101b1);
-        self.words.push(0x9102620b); // &page-cache hits (frame+152)
-        let common = self.words.len();
-        self.words[direct_jump] |= (common - direct_jump) as u32;
-        if let Some(at) = reused_jump {
-            self.words[at] |= (common - at) as u32;
+        load(&mut self.words, 13, 16, 160);
+        self.words.push(0x8b0b11ab); // x11 = read_tlb + slot*16
+        if !op.load {
+            self.words.push(0x9140096b); // add x11,x11,#2,lsl #12
         }
+        self.words.push(0xa940356a); // ldp x10,x13,[x11] (tag,bias)
+        self.words.push(0xcb0a022a); // delta = clean_addr - tag
+        if op.size > 1 {
+            self.words.push(0x9100014b | (((op.size - 1) as u32) << 10)); // end delta
+            self.words.push(0xaa0b014a); // orr x10,x10,x11 (both endpoints)
+        }
+        self.words.push(0xd34cfd4a); // lsr x10,x10,#12
+        let mut misses = vec![self.words.len()];
+        self.words.push(0xb500000a); // cbnz x10,cold
         if op.maintenance == Some(crate::memory_ops::Maintenance::TagZero) {
-            // Only the existing tag-zero profile requires a 16-byte alignment
-            // fault. Plain STP does not enforce MTE granule alignment itself.
-            // Protected aliases preserve the guest's low granule bits.
-            self.words.push(0xf2400e3f); // tst x17,#15
+            self.words.push(0x92400e2a); // and x10,x17,#15; no NZCV pollution
             misses.push(self.words.len());
-            self.words.push(0x54000001);
+            self.words.push(0xb500000a);
         }
-        if self.flags_live {
-            self.words.push(0xd51b420c);
+        let register_offset = op.atomic.is_none()
+            && op.second.is_none()
+            && op.structure.is_none()
+            && op.maintenance.is_none()
+            && !op.ordered
+            && op
+                .opcode
+                .is_some_and(|word| word & 0x3b000000 == 0x39000000);
+        if !register_offset {
+            self.words.push(0x8b1101b1); // address = bias + clean_addr
         }
         let output = match op.atomic {
             Some(Atomic::Cas { compare, .. }) => Some(compare),
@@ -2662,9 +2570,8 @@ impl Assembler {
             source2
         };
         if cas_pair {
-            // Keep NZCV recovery in x12. CASP requires even consecutive register
-            // pairs, so reserve x6/x7 and x10/x11 only for this cold-chosen form.
-            self.words.push(0xaa0b03ed); // x13 keeps the selected hit counter
+            // CASP requires even consecutive register pairs. Reserve x6/x7
+            // and x10/x11 only for this cold-chosen form.
             for (dest, src) in [
                 (10, compare.unwrap()),
                 (11, compare2.unwrap()),
@@ -2698,20 +2605,23 @@ impl Assembler {
                 None if target2.is_some() => {
                     (op.opcode.unwrap() & !0x7fff) | (target2.unwrap() << 10) | (17 << 5) | target
                 }
+                None if register_offset => {
+                    (op.opcode.unwrap() & 0xffc00000 & !(1 << 24))
+                        | 0x00206800
+                        | (17 << 16)
+                        | (13 << 5)
+                        | target
+                }
                 None => (op.opcode.expect("scalar operand") & !0x3ff) | (17 << 5) | target,
             });
         }
         if cas_pair {
-            self.words.extend_from_slice(&[
-                0xaa0a03e0 | target,
-                0xaa0b03e0 | target2.unwrap(),
-                0xaa0d03eb,
-            ]);
+            self.words
+                .extend_from_slice(&[0xaa0a03e0 | target, 0xaa0b03e0 | target2.unwrap()]);
         }
         if let Address::Pre(offset) | Address::Post(offset) = op.address {
-            constant(&mut self.words, 10, offset);
             let target = self.output(sp_register(op.rn as u32), scratch | (1 << base));
-            self.words.push(0x8b0a0000 | (base << 5) | target);
+            effective_offset(&mut self.words, target, base, offset);
         }
         if let Address::PostRegister(_) = op.address {
             let target = self.output(
@@ -2731,20 +2641,10 @@ impl Assembler {
             let target = self.output(sp_register(op.rn as u32), scratch | (1 << base));
             self.words.push(0x8b0a01a0 | target);
         }
-        load(&mut self.words, 10, 11, 0);
-        self.words.push(0x9100054a);
-        self.words.push(0xf900016a); // increment the selected non-atomic diagnostic
-        let done = self.words.len();
-        self.words.push(0x14000000);
-        let slow_start = self.words.len();
+        let resume = self.words.len();
         let mut slow = prior;
         slow.words.clear();
-        if slow.flags_live {
-            slow.words.push(0xd51b420c);
-        }
-        let mut site = slow.memory(op, before);
-        site.adjust += slow_start;
-        site.stop += slow_start;
+        let mut site = slow.memory(op, before, before_memory);
         site.fixups = (0..if matches!(
             op.maintenance,
             Some(crate::memory_ops::Maintenance::Zero | crate::memory_ops::Maintenance::TagZero)
@@ -2753,30 +2653,29 @@ impl Assembler {
         } else {
             1
         })
-            .map(|i| (fault + i, slow_start))
+            .map(|i| (fault + i, 0))
             .collect();
-        self.words.extend(slow.words);
         self.traffic.register_stores += slow.traffic.register_stores - prior_stores;
         for (slot, binding) in self.bindings.iter().enumerate() {
             if let Some(binding) = binding {
                 if binding.guest == 32 {
-                    load(&mut self.words, slot as u32 + 1, 16, 104);
+                    load(&mut slow.words, slot as u32 + 1, 16, 104);
                 } else {
-                    load(&mut self.words, slot as u32 + 1, 0, binding.guest * 8);
+                    load(&mut slow.words, slot as u32 + 1, 0, binding.guest * 8);
                 }
             }
         }
-        self.vectors.reload(&mut self.words, &mut self.traffic);
+        self.vectors.reload(&mut slow.words, &mut self.traffic);
         if self.flags_live {
-            load(&mut self.words, 12, 16, 112);
-            self.words.push(0xd51b420c);
+            load(&mut slow.words, 12, 16, 112);
+            slow.words.push(0xd51b420c);
         }
-        let end = self.words.len();
-        self.words[done] |= (end - done) as u32;
-        for at in misses {
-            branch(&mut self.words, at, slow_start);
-        }
-        self.operand = key.map(|key| (key, op.size));
+        slow.words.push(0x14000000); // patched to the hot continuation
+        site.cold = Some(ColdMemory {
+            words: slow.words,
+            misses,
+            resume,
+        });
         site
     }
     fn finish(mut self) -> (Vec<u32>, CompilationStats, bool) {
@@ -2813,16 +2712,72 @@ fn constant(words: &mut Vec<u32>, rt: u32, value: u64) {
         }
     }
 }
+/// Cold encoding choice only; ordinary struct/stack offsets need one ADD/SUB.
+fn effective_offset(words: &mut Vec<u32>, dest: u32, base: u32, offset: u64) {
+    let signed = offset as i64;
+    let value = signed.unsigned_abs();
+    let shifted = value > 4095 && value & 4095 == 0;
+    let immediate = if shifted { value >> 12 } else { value };
+    if immediate <= 4095 {
+        words.push(
+            if signed < 0 { 0xd1000000 } else { 0x91000000 }
+                | ((shifted as u32) << 22)
+                | ((immediate as u32) << 10)
+                | (base << 5)
+                | dest,
+        );
+    } else {
+        constant(words, 10, offset);
+        words.push(0x8b0a0000 | (base << 5) | dest);
+    }
+}
 fn branch(words: &mut [u32], at: usize, target: usize) {
     words[at] |= (((target as i64 - at as i64) as u32) & 0x7ffff) << 5;
 }
-fn native_return(words: &mut Vec<u32>, direct: bool) {
-    if direct {
-        words.extend_from_slice(&[0xf94013f7, 0xa9415bf5, 0xa8c353f3]);
+fn fp_suspend(words: &mut Vec<u32>, resume: bool) {
+    load(words, 10, 16, FP_ACTIVE);
+    if resume {
+        store(words, 10, FP_RESUME);
+    }
+    let skip = words.len();
+    words.push(0xb400000a);
+    words.extend_from_slice(&[0xd53b440a, 0xd53b442b]);
+    store(words, 10, FLOATING);
+    store(words, 11, FLOATING + 8);
+    load(words, 10, 16, FLOATING + 16);
+    load(words, 11, 16, FLOATING + 24);
+    words.extend_from_slice(&[0xd51b440a, 0xd51b442b]);
+    store(words, 31, FP_ACTIVE);
+    let end = words.len();
+    branch(words, skip, end);
+}
+fn fp_activate(words: &mut Vec<u32>, first: bool) {
+    load(words, 10, 16, if first { FP_ACTIVE } else { FP_RESUME });
+    let skip = words.len();
+    words.push(if first { 0xb500000a } else { 0xb400000a });
+    if first {
+        words.extend_from_slice(&[0xd53b440a, 0xd53b442b]);
+        store(words, 10, FLOATING + 16);
+        store(words, 11, FLOATING + 24);
+    }
+    load(words, 10, 16, FLOATING);
+    load(words, 11, 16, FLOATING + 8);
+    words.extend_from_slice(&[0xd51b440a, 0xd51b442b, 0xd280002a]);
+    store(words, 10, FP_ACTIVE);
+    let end = words.len();
+    branch(words, skip, end);
+}
+fn native_return(words: &mut Vec<u32>, counted: bool, unified: bool) {
+    if unified {
+        fp_suspend(words, false);
+    }
+    if counted {
+        store(words, 24, 152);
+        words.push(0xa8c163f7); // ldp x23,x24,[sp],#16
     }
     words.push(0xd65f03c0);
 }
-fn exit(words: &mut Vec<u32>, pc: u64, slot: u64, syscall: bool, direct: bool) {
+fn exit(words: &mut Vec<u32>, pc: u64, slot: u64, syscall: bool, direct: bool, unified: bool) {
     constant(words, 17, pc);
     store(words, 17, 16);
     constant(words, 17, slot);
@@ -2833,7 +2788,7 @@ fn exit(words: &mut Vec<u32>, pc: u64, slot: u64, syscall: bool, direct: bool) {
     }
     store(words, 15, 0);
     store(words, 14, 8);
-    native_return(words, direct);
+    native_return(words, direct, unified);
 }
 fn render(
     body: &[u32],
@@ -2842,35 +2797,38 @@ fn render(
     count: u64,
     mask: u8,
     flow: Flow,
-    (memory, direct, vector_loop, vector_context): (&[MemorySite], bool, bool, bool),
-) -> (Vec<u32>, usize) {
+    (memory, direct, vector_loop, vector_context, indirect, unified): (
+        &[MemorySite],
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ),
+) -> (Vec<u32>, Vec<(usize, usize)>) {
+    let counted = direct || !memory.is_empty();
     let syscall = matches!(flow, Flow::Syscall);
     let dynamic = matches!(flow, Flow::Choice(_) | Flow::Register);
     let mut words = vec![0xd503245f];
-    if direct {
-        // One 48-byte AAPCS64 frame owns the affine-region/proof registers.
-        words.extend_from_slice(&[0xa9bd53f3, 0xa9015bf5, 0xf90013f7]);
+    if counted {
+        words.push(0xa9bf63f7); // stp x23,x24,[sp,#-16]!
     }
     words.extend_from_slice(&[0xaa0103f0, 0xf940020f, 0xaa1f03ee]);
-    if direct {
-        load(&mut words, 19, 16, 160);
-        load(&mut words, 20, 16, 168);
-        load(&mut words, 21, 16, 176);
+    if counted {
+        load(&mut words, 24, 16, 152);
     }
     let incoming = words.len();
     debug_assert_eq!(
         incoming * 4,
-        if direct {
+        if counted {
             DIRECT_CHAIN_ENTRY
         } else {
             CHAIN_ENTRY
         }
     );
     words.push(0xd50324df);
-    if direct {
-        // Another block may retain a different effective address in x22/x23.
-        // Keep page/affine loans, but only a self-backedge may reuse that proof.
-        words.push(0xaa1f03f7);
+    if unified && vector_context {
+        fp_activate(&mut words, true);
     }
     let chain = words.len();
     let mut guards = Vec::new();
@@ -2895,7 +2853,10 @@ fn render(
     words.push(0xd1000000 | ((count as u32) << 10) | (15 << 5) | 15);
     let body_start = words.len();
     words.extend_from_slice(body);
-    if dynamic {
+    if !memory.is_empty() {
+        words.push(0x91000318 | ((memory.len() as u32) << 10)); // add x24,x24,#mem_ops
+    }
+    if matches!(flow, Flow::Register) {
         store(&mut words, 17, 16);
     }
     words.push(0x91000000 | (1 << 10) | (14 << 5) | 14);
@@ -2903,67 +2864,123 @@ fn render(
     if !syscall {
         done.push(words.len());
         words.push(0xb400000f); // cbz budget
-        if !memory.is_empty() || vector_loop {
-            // Loop back through the existing budget/epoch guards. This keeps a
-            // general same-block loop inside one native entry; each memory
-            // instruction still takes its own scoped borrow and code check.
-            match flow {
-                Flow::Choice(taken) if taken == start => {
-                    constant(&mut words, 11, start);
-                    words.push(0xeb0b023f); // cmp selected PC, loop start
-                    let at = words.len();
-                    words.push(0x54000000); // b.eq guarded chain entry
-                    branch(&mut words, at, chain);
-                }
-                Flow::Fixed if next == start => {
-                    let offset = (chain as i64 - words.len() as i64) as u32;
-                    words.push(0x14000000 | (offset & 0x3ffffff));
-                }
-                _ => {}
+        if let Flow::Choice(taken) = flow {
+            if (!memory.is_empty() || vector_loop) && taken == start {
+                let at = words.len();
+                words.push(0xb5000011);
+                branch(&mut words, at, chain);
             }
-        }
-        if dynamic && !vector_context {
-            load(&mut words, 11, 16, 96);
-            link_load(&mut words, 11, 11, slot);
-            words.push(0xeb0b023f); // cmp selected guest PC (x17), cached edge PC (x11)
-            done.push(words.len());
-            words.push(0x54000001); // b.ne actual-PC exit
-        }
-        if !vector_context {
-            load(&mut words, 17, 16, 40);
-            link_load(&mut words, 17, 17, slot);
-            done.push(words.len());
-            words.push(0xb4000011);
-            words.push(0xd61f0220);
+            if !vector_context || unified {
+                let taken_at = words.len();
+                words.push(0xb5000011);
+                // Fallthrough slot is independent of the taken slot.
+                load(&mut words, 17, 16, 40);
+                link_load(&mut words, 17, 17, slot);
+                let fall_missing = words.len();
+                words.push(0xb4000011);
+                words.push(0xd61f0220);
+                let fall_exit = words.len();
+                exit(&mut words, next, slot as u64, false, counted, unified);
+                let taken_start = words.len();
+                branch(&mut words, taken_at, taken_start);
+                load(&mut words, 17, 16, 40);
+                link_load(&mut words, 17, 17, slot + CACHE_LIMIT);
+                let taken_missing = words.len();
+                words.push(0xb4000011);
+                words.push(0xd61f0220);
+                let taken_exit = words.len();
+                exit(&mut words, taken, slot as u64, false, counted, unified);
+                branch(&mut words, fall_missing, fall_exit);
+                branch(&mut words, taken_missing, taken_exit);
+            }
+        } else {
+            if (!memory.is_empty() || vector_loop) && next == start && matches!(flow, Flow::Fixed) {
+                let offset = (chain as i64 - words.len() as i64) as u32;
+                words.push(0x14000000 | (offset & 0x3ffffff));
+            }
+            if matches!(flow, Flow::Register) && (!vector_context || unified) && indirect {
+                // Exact guest PC was published before these scratch registers.
+                words.push(0xd3422a2b); // ubfx x11,x17,#2,#9
+                load(&mut words, 13, 16, 40);
+                let offset = (IBTC_BASE + usize::from(counted) * IBTC_SLOTS * 2) * 8;
+                words.push(0x914001ad | (((offset / 4096) as u32) << 10));
+                words.push(0x8b0b11ad); // &ibtc[index]
+                words.push(0xa94035ab); // ldp x11,x13,[x13] (pc,entry)
+                words.push(0xca0b022b); // eor x11,x17,x11; no guest flag changes
+                done.push(words.len());
+                words.push(0xb500000b);
+                // An empty tag is MAX, which an invalid guest BR may also name.
+                // Reject its null entry rather than branching into host VA 0.
+                done.push(words.len());
+                words.push(0xb400000d);
+                words.push(0xd61f01a0); // br x13 (owned canonical guarded entry)
+            } else {
+                if dynamic && (!vector_context || unified) {
+                    load(&mut words, 11, 16, 96);
+                    link_load(&mut words, 11, 11, slot);
+                    words.push(0xeb0b023f);
+                    done.push(words.len());
+                    words.push(0x54000001);
+                }
+                if !vector_context || unified {
+                    load(&mut words, 17, 16, 40);
+                    link_load(&mut words, 17, 17, slot);
+                    done.push(words.len());
+                    words.push(0xb4000011);
+                    words.push(0xd61f0220);
+                }
+            }
         }
     }
     let success = words.len();
+    if matches!(flow, Flow::Choice(_)) {
+        resolve_choice_pc(&mut words, next, flow);
+        store(&mut words, 17, 16);
+    }
     if dynamic {
         // The selected PC was published before link lookup could clobber x17.
         constant(&mut words, 17, slot as u64);
         store(&mut words, 17, 32);
         store(&mut words, 15, 0);
         store(&mut words, 14, 8);
-        native_return(&mut words, direct);
+        native_return(&mut words, counted, unified);
     } else {
-        exit(&mut words, next, slot as u64, syscall, direct);
+        exit(&mut words, next, slot as u64, syscall, counted, unified);
     }
     let failed = words.len();
-    exit(&mut words, start, NO_SLOT, false, direct);
+    exit(&mut words, start, NO_SLOT, false, counted, unified);
     for at in done {
         branch(&mut words, at, success);
     }
     for at in guards {
         branch(&mut words, at, failed);
     }
+    let mut fixups = Vec::new();
     if !memory.is_empty() {
         let stopped = words.len();
-        native_return(&mut words, direct); // helper published precise exit state
+        native_return(&mut words, counted, unified); // helper published precise state
         for site in memory {
-            branch(&mut words, body_start + site.stop, stopped);
+            if let Some(cold) = &site.cold {
+                let cold_start = words.len();
+                words.extend_from_slice(&cold.words);
+                for &at in &cold.misses {
+                    branch(&mut words, body_start + at, cold_start);
+                }
+                branch(&mut words, cold_start + site.stop, stopped);
+                let at = words.len() - 1;
+                words[at] |=
+                    ((body_start as i64 + cold.resume as i64 - at as i64) as u32) & 0x3ffffff;
+                fixups.extend(
+                    site.fixups
+                        .iter()
+                        .map(|&(pc, _)| ((body_start + pc) * 4, cold_start * 4)),
+                );
+            } else {
+                branch(&mut words, body_start + site.stop, stopped);
+            }
         }
     }
-    (words, body_start)
+    (words, fixups)
 }
 
 fn signed(value: u64, bits: u32) -> u64 {
@@ -2989,18 +3006,32 @@ fn logical_mask(n: u32, s: u32, _r: u32, wide: bool) -> bool {
     len >= 1 && s & ((1 << len) - 1) != (1 << len) - 1
 }
 
-fn select_pc(code: &mut Assembler, test: u32, fall: u64, taken: u64) {
+fn select_pc(code: &mut Assembler, test: u32, _fall: u64, _taken: u64) {
     code.context = true;
     let yes = code.words.len();
     code.words.push(test);
-    constant(&mut code.words, 17, fall);
+    constant(&mut code.words, 17, 0);
     let done = code.words.len();
     code.words.push(0x14000000);
     let target = code.words.len();
-    constant(&mut code.words, 17, taken);
+    constant(&mut code.words, 17, 1);
     let end = code.words.len();
     branch(&mut code.words, yes, target);
     code.words[done] |= (end - done) as u32;
+}
+fn resolve_choice_pc(words: &mut Vec<u32>, next: u64, flow: Flow) {
+    if let Flow::Choice(taken) = flow {
+        let yes = words.len();
+        words.push(0xb5000011);
+        constant(words, 17, next);
+        let done = words.len();
+        words.push(0x14000000);
+        let target = words.len();
+        constant(words, 17, taken);
+        let end = words.len();
+        branch(words, yes, target);
+        words[done] |= (end - done) as u32;
+    }
 }
 
 #[cfg(test)]
@@ -3043,6 +3074,8 @@ fn compile_with_features(
 struct CompileContext<'a> {
     arena: Option<&'a CodeArena>,
     floating: bool,
+    indirect: bool,
+    unified: bool,
     window: Option<&'a exclusive::Plan>,
     preloads: Option<u64>,
 }
@@ -3057,8 +3090,8 @@ fn compile_body(
 ) -> Result<Option<Compiled>, CpuFault> {
     let arena = context.arena;
     let mut code = Assembler::new();
-    code.direct = mode & 16 != 0;
     code.floating = context.floating;
+    code.unified = context.unified;
     if let Some(preloads) = context.preloads {
         for reg in 0..33 {
             if reg != 31 && preloads & (1 << reg) != 0 {
@@ -3247,9 +3280,9 @@ fn compile_body(
             code.floating |= op.vector;
             let op = Box::new(op);
             memory_sites.push(if mode & 16 != 0 && op.opcode.is_some() {
-                code.hardware_memory(&op, count)
+                code.hardware_memory(&op, count, memory_ops.len() as u64)
             } else {
-                code.memory(&op, count)
+                code.memory(&op, count, memory_ops.len() as u64)
             });
             memory_ops.push(op);
         } else {
@@ -3288,39 +3321,24 @@ fn compile_body(
         return exclusive::finish(code, load, store, next, count).map(Some);
     }
     let dynamic = matches!(flow, Flow::Choice(_) | Flow::Register);
-    if let Some(first) = code.first_operand {
-        let backedge = matches!(flow, Flow::Choice(taken) if taken == start)
-            || matches!(flow, Flow::Fixed if next == start);
-        if backedge
-            && first.key.loop_invariant(&code.versions)
-            && code
-                .operand
-                .is_some_and(|(key, size)| key == first.key && size >= first.width)
-        {
-            code.words[first.branch] = (code.words[first.branch] & !31) | 23;
-            code.traffic.address_reuses += 1;
+    for site in &mut memory_sites {
+        let words = if let Some(cold) = &mut site.cold {
+            &mut cold.words
         } else {
-            code.words[first.branch] = 0x14000000 | (first.normal - first.branch) as u32;
-        }
-    }
-    for site in &memory_sites {
-        code.words[site.adjust] |= ((count - site.before) as u32) << 10;
+            &mut code.words
+        };
+        words[site.adjust] |= ((count - site.before) as u32) << 10;
     }
     let has_vector = code.floating;
+    let indirect = context.indirect;
+    let unified = context.unified;
     let (body, mut traffic, context) = code.finish();
     // All non-FP blocks in a hardware-alias mode share one native frame ABI.
     // A scalar block may be entered from a memory block and vice versa, so its
     // guarded native entry must balance the same host frame on every exit.
     // Its independent scalar/SVC fast entry is still emitted below unchanged.
-    let has_hardware = mode & 16 != 0 && (!memory_sites.is_empty() || !has_vector);
-    let read_only_memory = memory_ops.iter().all(|op| op.load || op.opcode.is_none());
-    let memory_width = memory_ops
-        .iter()
-        .filter(|op| op.opcode.is_some())
-        .map(|op| op.size)
-        .max()
-        .unwrap_or(1);
-    let (mut words, body_start) = render(
+    let has_hardware = mode & 16 != 0 && (unified || !memory_sites.is_empty() || !has_vector);
+    let (mut words, fixups) = render(
         &body,
         (start, next),
         slot,
@@ -3329,9 +3347,11 @@ fn compile_body(
         flow,
         (
             &memory_sites,
-            has_hardware,
+            has_hardware || unified,
             has_vector && mode & 8 != 0,
             has_vector,
+            indirect,
+            unified,
         ),
     );
     let fast_offset = words.len() * 4;
@@ -3342,6 +3362,7 @@ fn compile_body(
             words.push(0xaa0103f0);
         } // ctx=x1; ordinary C scalar entry
         words.extend_from_slice(&body);
+        resolve_choice_pc(&mut words, next, flow);
         if dynamic {
             store(&mut words, 17, 16);
         }
@@ -3355,11 +3376,6 @@ fn compile_body(
         tail_offset = 0;
     }
     traffic.host_words = words.len() as u64;
-    let fixups: Vec<_> = memory_sites
-        .iter()
-        .flat_map(|site| site.fixups.iter().copied())
-        .map(|(pc, recovery)| ((body_start + pc) * 4, (body_start + recovery) * 4))
-        .collect();
     Ok(Some(Compiled {
         memory: (!memory_ops.is_empty()).then(|| Box::new(MemoryOps::Fused(memory_ops))),
         block: Block {
@@ -3372,8 +3388,8 @@ fn compile_body(
             has_memory: !memory_sites.is_empty() || has_vector,
             has_vector,
             has_hardware,
-            read_only_memory,
-            memory_width,
+            counts_memory: unified || has_hardware || !memory_sites.is_empty(),
+            unified,
             instructions: count,
             next_pc: next,
             syscall,
@@ -3753,7 +3769,7 @@ mod tests {
         let m = memory(&words);
         let b = compile(&m, 0x1000, 64, 0, 8).unwrap().unwrap();
         assert!(b.block.has_vector);
-        let links = [0usize; CACHE_LIMIT];
+        let links = [0usize; CACHE_LIMIT * 2];
         let mut vectors = [0u128; 32];
         vectors[1] = 2f64.to_bits() as u128;
         vectors[2] = 3f64.to_bits() as u128;
@@ -3860,7 +3876,7 @@ mod tests {
             assert_eq!(
                 words
                     .iter()
-                    .filter(|&&w| w & mask == op.opcode.unwrap() & mask)
+                    .filter(|&&w| w & mask == op.opcode.unwrap() & mask && (w >> 5) & 31 == 17)
                     .count(),
                 1,
                 "{word:08x}"
@@ -3914,7 +3930,7 @@ mod tests {
             m.write_array(0x2000, 42u64.to_le_bytes()).unwrap();
             let compiled = compile(&m, 0x1000, 64, 0, 8 | 16 | 1).unwrap().unwrap();
             let counter = AtomicU64::new(1);
-            let links = [0usize; CACHE_LIMIT];
+            let links = [0usize; CACHE_LIMIT * 2];
             let mut cpu = Cpu::new(0x1000, 0);
             cpu.set_x(1, 0x2000);
             let checked = m.instruction_identity();
@@ -3926,6 +3942,8 @@ mod tests {
             if path == 1 {
                 f.remaining = 0;
             }
+            let session = Rc::new(session::Session::default());
+            let _loan = session::Session::borrow(&session);
             let mut fused = MemoryFrame {
                 frame: f,
                 helper: memory_access::<Memory, true, false> as *const () as usize,
@@ -3933,16 +3951,14 @@ mod tests {
                 memory: &mut m,
                 registers,
                 hits: 0,
-                direct: DirectRegion::EMPTY,
-                direct_hits: 0,
-                pages: [OperandPage::EMPTY; OPERAND_PAGES],
-                last_export: 0,
+                pages: session.pages(),
+                session: Rc::as_ptr(&session),
                 stable: false,
-                read_only: true,
-                width: 8,
                 checked,
                 fault: None,
                 stats: crate::MemoryStats::default(),
+                fp_active: 0,
+                fp_resume: 0,
             };
             let mut observed = [19u64, 20, 21, 22, 23];
             // SAFETY: exact generated entry/frame ABI, original code and all
@@ -4000,7 +4016,7 @@ mod tests {
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         m
     }
-    fn frame(links: &[usize; CACHE_LIMIT]) -> Frame {
+    fn frame(links: &[usize; CACHE_LIMIT * 2]) -> Frame {
         Frame {
             remaining: 64,
             blocks: 0,
@@ -4018,7 +4034,7 @@ mod tests {
     #[test]
     fn guarded_entries_reject_changed_epochs_without_retirement_or_host_svc() {
         let m = memory(&[0x91000400, 0xd4000001]);
-        let links = [0usize; CACHE_LIMIT];
+        let links = [0usize; CACHE_LIMIT * 2];
         for index in 0..3 {
             let block = compile(&m, 0x1000, 64, 0, 8 | (1 << index))
                 .unwrap()

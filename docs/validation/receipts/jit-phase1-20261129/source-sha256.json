@@ -1,0 +1,8 @@
+{
+  "crates/trames-jit/src/native.rs": "5f422a9df7ee0b32e640a4860b632a4f4cb8f9ec090909dfa7f5c0a2aec5b474",
+  "crates/trames-jit/src/lib.rs": "b4da41d91b97e20ea5f7572fbed49c70e1da9ee1014a760d647d72164573f867",
+  "crates/trames-jit/src/session.rs": "40c46dfc71b3602bab3430b54b5a13a0df51a6d6288bfe3b350a4a27c4b90762",
+  "crates/trames-jit/src/exclusive.rs": "e3b1f0ef49851890e19259c458d90011e904f3dd1d5a8f15194b0819ccc8fef8",
+  "crates/trames-jit/src/native_memory_chain_tests.rs": "8b36b6d15495528a409edb2b0b24b0eeede1cdc1f86b5c544393b83ecbed6059",
+  "crates/trames-jit/tests/differential.rs": "5bbbfa21fda22bcc32346f87a890e7a359312563aca73cbe07772209f3e21b43"
+}

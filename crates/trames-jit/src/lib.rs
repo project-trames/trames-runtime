@@ -126,7 +126,7 @@ pub struct MemoryStats {
     pub fused_blocks: u64,
     /// Inline scalar/paired/ordered access through a protected CPU alias.
     pub hardware: u64,
-    /// Hardware accesses using the register-held affine region/address path.
+    /// Hardware accesses using a protected bias or register-held span/address.
     pub direct: u64,
 }
 impl Engine {
@@ -206,6 +206,12 @@ impl Cpu {
         memory: &mut impl CpuMemory,
         budget: u64,
     ) -> SliceOutcome {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        let _native_session = engine.native.borrowed_session();
         let mut retired = 0;
         while retired < budget {
             #[cfg(all(
