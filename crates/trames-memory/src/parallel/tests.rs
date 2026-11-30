@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cross-model source, sharing, reservation and epoch regressions.
+#[test]
+fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
+    use super::*;
+    struct Source(Arc<SharedPage>);
+    impl PageSource for Source {
+        fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
+            Ok(self.0.clone())
+        }
+    }
+    for private in [false, true] {
+        let source = Arc::new(SharedPage::new([7; PAGE_SIZE as usize]));
+        let page =
+            ConcurrentPage::deferred(1, Arc::new(Source(source.clone())), private, Arc::default());
+        assert!(page.mutable().is_none());
+        page.refresh(&[9; PAGE_SIZE as usize]).unwrap();
+        assert_eq!(Arc::ptr_eq(page.mutable().unwrap(), &source), !private);
+        assert_eq!(page.mutable().unwrap().lock(0, 1).read(0, 1), [9]);
+        assert_eq!(source.lock(0, 1).read(0, 1), [if private { 7 } else { 9 }]);
+    }
+    struct Failed;
+    impl PageSource for Failed {
+        fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
+            Err(MemoryError::BackingIo(5))
+        }
+    }
+    let page = ConcurrentPage::deferred(2, Arc::new(Failed), false, Arc::default());
+    assert_eq!(
+        page.refresh(&[0; PAGE_SIZE as usize]),
+        Err(MemoryError::BackingIo(5))
+    );
+    assert!(page.mutable().is_none());
+}
+use super::*;
+use std::sync::Barrier;
+
+#[test]
+fn cached_hardware_metadata_keeps_live_residency_and_fresh_epoch_permissions() {
+    let mut m = Memory::new(ADDRESS_LIMIT as usize);
+    m.map(0x1000000, 512 * PAGE_SIZE, Permissions::RW).unwrap();
+    m.prepare_hardware().unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware();
+    let mut a = m.parallel_view(&mut registry).unwrap();
+    a.enable_hardware();
+    let mut b = a.clone();
+    let before = a.hardware_page_info(0x1000000).unwrap();
+    assert!(!before.writable);
+    b.write(0x1000000, b"native peer").unwrap();
+    let after = a.hardware_page_info(0x1000000).unwrap();
+    assert!(after.writable);
+    assert_eq!(before.storage_id, after.storage_id);
+    assert_eq!(a.read_array::<11>(0x1000000).unwrap(), *b"native peer");
+    drop(a);
+    drop(b);
+    m.commit_parallel().unwrap();
+    m.protect(0x1000000, PAGE_SIZE, Permissions::R).unwrap();
+    let mut a = m.parallel_view(&mut registry).unwrap();
+    a.enable_hardware();
+    let info = a.hardware_page_info(0x1000000).unwrap();
+    assert_eq!(info.permissions, Permissions::R);
+    assert!(!info.writable);
+    assert!(matches!(
+        a.write(0x1000000, b"x"),
+        Err(MemoryError::Permission { .. })
+    ));
+}
+#[test]
+fn hardware_chunk_cache_does_not_hide_live_additions_or_first_touch_stamps() {
+    let mut m = Memory::new(ADDRESS_LIMIT as usize);
+    m.map(0x1000000, 512 * PAGE_SIZE, Permissions::RW).unwrap();
+    m.prepare_hardware().unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    view.enable_hardware();
+    let next = 0x1200000;
+    assert_eq!(view.hardware_mapping_chunk_version(next), None);
+    m.map_anonymous_live(next, 512 * PAGE_SIZE).unwrap();
+    let fallback = view.hardware_mapping_chunk_version(next).unwrap();
+    view.hardware_page_info(next).unwrap();
+    let reached = view.hardware_mapping_chunk_version(next).unwrap();
+    assert_ne!(fallback, reached);
+    for _ in 0..100 {
+        assert_eq!(view.hardware_mapping_chunk_version(next), Some(reached));
+    }
+    assert_eq!(m.resident_bytes(), 0);
+}
+
+#[test]
+#[ignore = "fixed-work metadata contention diagnostic, not a timing gate"]
+fn hardware_metadata_contention_probe() {
+    let cpus: usize = std::env::var("TRAMES_PROBE_CPUS")
+        .unwrap_or("12".into())
+        .parse()
+        .unwrap();
+    let rounds: u64 = std::env::var("TRAMES_PROBE_ROUNDS")
+        .unwrap_or("200000".into())
+        .parse()
+        .unwrap();
+    let mut memory = Memory::new(ADDRESS_LIMIT as usize);
+    memory
+        .map(0x1000000, 512 * PAGE_SIZE, Permissions::RW)
+        .unwrap();
+    memory.prepare_hardware().unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.enable_hardware();
+    let barrier = Arc::new(Barrier::new(cpus + 1));
+    let mut workers = Vec::new();
+    for id in 0..cpus {
+        let view = view.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut sum = 0;
+            for i in 0..rounds {
+                let address =
+                    std::hint::black_box(0x1000000 + ((i + id as u64 * 17) % 512) * PAGE_SIZE);
+                let info = view.hardware_page_info(address).unwrap();
+                assert!(view.retained_hardware_page(address).is_none());
+                let again = view.hardware_page_info(address).unwrap();
+                assert_eq!(info.storage_id, again.storage_id);
+                assert_eq!(info.permissions, Permissions::RW);
+                assert!(!info.writable);
+                assert!(view.hardware_mapping_chunk_version(address).is_some());
+                sum += u64::from(info.permissions.read) + u64::from(again.permissions.write);
+            }
+            sum
+        }));
+    }
+    barrier.wait();
+    let began = std::time::Instant::now();
+    let sum: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    assert_eq!(sum, cpus as u64 * rounds * 2);
+    assert_eq!(memory.resident_bytes(), 0);
+    println!(
+        "metadata_probe cpus={cpus} rounds={rounds} elapsed_us={} checksum={sum}",
+        began.elapsed().as_micros()
+    );
+}
+
+#[test]
+fn hardware_admission_accepts_canonical_pins_and_retained_unmapped_bytes() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+    memory.prepare_hardware().unwrap();
+
+    let pin = memory.pin_rw(0x1000, 16).unwrap();
+    memory.prepare_hardware().unwrap();
+    pin.write(0, b"live").unwrap();
+    assert_eq!(memory.read_array::<4>(0x1000).unwrap(), *b"live");
+    drop(pin);
+    // The weak registration remains, but no byte actor owns the old pin.
+    memory.prepare_hardware().unwrap();
+
+    let pin = memory.pin_rw(0x2000, 16).unwrap();
+    memory.unmap(0x2000, PAGE_SIZE).unwrap();
+    // An exported buffer can outlive its mapping without excluding an
+    // unrelated hardware address space from execution.
+    memory.prepare_hardware().unwrap();
+    pin.write(0, b"retained").unwrap();
+    assert_eq!(pin.read(0, 8).unwrap(), b"retained");
+}
+
+#[test]
+fn sparse_publication_survives_frame_reuse_and_repeated_worker_epochs() {
+    let mut memory = Memory::default();
+    memory
+        .map(0x1000, PAGE_SIZE * 257, Permissions::RW)
+        .unwrap();
+    // Reuse a low root-frame index for a high virtual address; publication
+    // must not confuse virtual table order with stable frame indices.
+    memory.unmap(0x2000, PAGE_SIZE).unwrap();
+    memory.map(0x400000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    let addresses = [0x1000, 0x41000, 0x81000, 0x101000, 0x400000];
+    for epoch in 1..=3u64 {
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let mut threads = Vec::new();
+        for address in addresses {
+            let mut view = view.clone();
+            threads.push(std::thread::spawn(move || {
+                view.write_array(address, epoch.to_le_bytes()).unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.commit_parallel().unwrap();
+        for address in addresses {
+            assert_eq!(memory.read_u64(address).unwrap(), epoch);
+        }
+        assert_eq!(memory.read_u64(0x5000).unwrap(), 0);
+    }
+}
+
+#[test]
+fn retained_views_publish_after_an_unrelated_backing_epoch_refresh() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    let mut earlier = memory.parallel_view(&mut registry).unwrap();
+    backing_changed();
+    let mut later = memory.parallel_view(&mut registry).unwrap();
+    earlier.write_array(0x1000, 7u64.to_le_bytes()).unwrap();
+    later.write_array(0x2000, 9u64.to_le_bytes()).unwrap();
+    drop((earlier, later));
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.read_u64(0x1000).unwrap(), 7);
+    assert_eq!(memory.read_u64(0x2000).unwrap(), 9);
+}
+
+#[test]
+fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
+    struct Backing {
+        bytes: std::sync::Mutex<[u8; 4096]>,
+        writes: std::sync::Mutex<Vec<(usize, usize)>>,
+        version: AtomicU64,
+        identity: u64,
+        fail_once: std::sync::atomic::AtomicBool,
+    }
+    impl PageBacking for Backing {
+        fn parallel_key(&self) -> Option<(u64, u64)> {
+            Some((self.identity, 0))
+        }
+        fn check(&self, _: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+            out.copy_from_slice(&self.bytes.lock().unwrap()[offset..offset + out.len()]);
+            Ok(())
+        }
+        fn write(&self, offset: usize, input: &[u8]) -> Result<(), MemoryError> {
+            if self.fail_once.swap(false, Ordering::Relaxed) {
+                return Err(MemoryError::BackingIo(5));
+            }
+            self.bytes.lock().unwrap()[offset..offset + input.len()].copy_from_slice(input);
+            self.writes.lock().unwrap().push((offset, input.len()));
+            self.version.fetch_add(1, Ordering::Relaxed);
+            backing_changed();
+            Ok(())
+        }
+        fn native_resident(&self) -> bool {
+            true
+        }
+        fn sync(&self) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn version(&self) -> u64 {
+            self.version.load(Ordering::Relaxed)
+        }
+        fn writable(&self) -> bool {
+            true
+        }
+        fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+            Err(MemoryError::InvalidRange)
+        }
+    }
+    let object = Arc::new(Backing {
+        bytes: std::sync::Mutex::new([0; 4096]),
+        writes: std::sync::Mutex::new(Vec::new()),
+        version: AtomicU64::new(0),
+        identity: new_backing_identity(),
+        fail_once: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut memory = Memory::default();
+    memory
+        .map_backed(0x1000, vec![object.clone()], true, Permissions::RW, false)
+        .unwrap();
+    memory
+        .map_backed(0x3000, vec![object.clone()], true, Permissions::RW, false)
+        .unwrap();
+    let mut registry = Registry::default();
+    let mut hardware = memory.parallel_view(&mut registry).unwrap();
+    hardware.enable_hardware();
+    // SAFETY: this isolated legacy backing has no native aliases or actors.
+    // It cannot export canonical shared bytes; no shadow may be published.
+    assert!(matches!(
+        unsafe {
+            hardware.export_hardware_page(0x1000, Access::Write, |_| {
+                panic!("legacy shared shadow must not allocate")
+            })
+        },
+        Err(MemoryError::BackingIo(95))
+    ));
+    drop(hardware);
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.fill_with(0x1000, 4096, |b| b.fill(1)).unwrap();
+    drop(view);
+    memory.commit_parallel().unwrap();
+    assert_eq!(*object.writes.lock().unwrap(), [(0, 4096)]);
+    object.writes.lock().unwrap().clear();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.fill_with(0x3000, 64, |b| b.fill(7)).unwrap();
+    view.fill_with(0x3080, 64, |b| b.fill(8)).unwrap();
+    drop(view);
+    // An independent backing alias can change a clean hole. Commit must
+    // retain it instead of publishing the old snapshot's whole page.
+    object.write(64, &[9; 64]).unwrap();
+    object.writes.lock().unwrap().clear();
+    memory.commit_parallel().unwrap();
+    assert_eq!(*object.writes.lock().unwrap(), [(0, 64), (128, 64)]);
+    assert_eq!(memory.read_array::<64>(0x1000).unwrap(), [7; 64]);
+    assert_eq!(memory.read_array::<64>(0x1040).unwrap(), [9; 64]);
+    assert_eq!(memory.read_array::<64>(0x1080).unwrap(), [8; 64]);
+    object.writes.lock().unwrap().clear();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.fill_with(0x1000, 128, |b| b.fill(2)).unwrap();
+    drop(view);
+    memory.commit_parallel().unwrap();
+    assert_eq!(*object.writes.lock().unwrap(), [(0, 128)]);
+    // A transient persistence failure must keep uncommitted fragments.
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.write_array(0x3020, 42u64.to_le_bytes()).unwrap();
+    drop(view);
+    object.fail_once.store(true, Ordering::Relaxed);
+    assert_eq!(memory.commit_parallel(), Err(MemoryError::BackingIo(5)));
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.read_u64(0x1020).unwrap(), 42);
+    // The dispatched wrapper can retire while a blocked, undispatched
+    // CLONE_VM task still owns this exact graph. Weak cohort custody must
+    // publish its legacy backing without adding an owner or retaining RAM.
+    let peer = memory.share();
+    let root = memory.shared_root().unwrap();
+    assert_eq!(memory.coordinator_ownership().1, 2);
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.write_array(0x3020, 99u64.to_le_bytes()).unwrap();
+    drop(view);
+    drop(memory);
+    assert_eq!(peer.coordinator_ownership().1, 1);
+    root.commit_parallel().unwrap();
+    assert_eq!(peer.read_u64(0x1020).unwrap(), 99);
+    assert_eq!(
+        u64::from_le_bytes(object.bytes.lock().unwrap()[32..40].try_into().unwrap()),
+        99
+    );
+    drop(peer);
+    assert!(root.0.upgrade().is_none());
+}
+#[test]
+fn immutable_code_ignores_unrelated_live_code_epochs() {
+    let mut immutable = Memory::default();
+    immutable.map(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    let mut mutable = Memory::default();
+    mutable
+        .map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions {
+                execute: true,
+                ..Permissions::RW
+            },
+        )
+        .unwrap();
+    let mut registry = Registry::default();
+    let a = immutable.parallel_view(&mut registry).unwrap();
+    let mut b = mutable.parallel_view(&mut registry).unwrap();
+    assert!(!a.snapshot.dynamic_code);
+    assert!(b.snapshot.dynamic_code);
+    let before = a.instruction_identity();
+    let mutable_before = b.instruction_identity();
+    b.write_array(0x1000, 0xd503201fu32.to_le_bytes()).unwrap();
+    assert_eq!(a.instruction_identity(), before);
+    assert_ne!(b.instruction_identity(), mutable_before);
+}
+#[test]
+fn racing_rmw_and_shared_vm_publish_every_increment() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut sibling = memory.share();
+    let mut registry = Registry::default();
+    let start = Arc::new(Barrier::new(4));
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let mut view = sibling.parallel_view(&mut registry).unwrap();
+        let start = start.clone();
+        workers.push(std::thread::spawn(move || {
+            start.wait();
+            for _ in 0..10000 {
+                view.atomic_update(0x1000, 8, |data| {
+                    let n = u64::from_le_bytes(data.try_into().unwrap());
+                    data.copy_from_slice(&(n + 1).to_le_bytes());
+                    ((), true)
+                })
+                .unwrap();
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.read_u64(0x1000).unwrap(), 40000);
+    assert_eq!(sibling.read_u64(0x1000).unwrap(), 40000);
+}
+#[test]
+fn exclusives_detect_aba_but_allow_an_unrelated_granule() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    let mut b = memory.parallel_view(&mut registry).unwrap();
+    let mut old = [0; 8];
+    let token = a.exclusive_read(0x1000, &mut old).unwrap();
+    b.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
+    b.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
+    assert!(
+        !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+            .unwrap()
+    );
+    let token = a.exclusive_read(0x1000, &mut old).unwrap();
+    b.write_array(0x1020, 3u64.to_le_bytes()).unwrap();
+    assert!(
+        a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+            .unwrap()
+    );
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.read_u64(0x1000).unwrap(), 2);
+    assert_eq!(memory.read_u64(0x1020).unwrap(), 3);
+}
+#[test]
+fn coordinator_aba_and_native_stores_invalidate_a_worker_reservation() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    let mut old = [0; 8];
+    let token = a.exclusive_read(0x1000, &mut old).unwrap();
+    drop(a);
+    memory.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
+    memory.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    assert!(
+        !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+            .unwrap()
+    );
+    let token = a.exclusive_read(0x1000, &mut old).unwrap();
+    drop(a);
+    memory.fill_with(0x1000, 8, |bytes| bytes.fill(0)).unwrap();
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    assert!(
+        !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+            .unwrap()
+    );
+}
+#[test]
+fn remapping_changes_reservation_identity_and_cross_page_faults_have_no_effect() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.map(0x2000, PAGE_SIZE, Permissions::R).unwrap();
+    let mut registry = Registry::default();
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    let mut bytes = [0; 8];
+    let token = a.exclusive_read(0x1000, &mut bytes).unwrap();
+    assert!(matches!(
+        a.write(0x1fff, &[1, 2]),
+        Err(MemoryError::Permission { .. })
+    ));
+    assert_eq!(a.read_array::<1>(0x1fff).unwrap(), [0]);
+    drop(a);
+    memory.unmap(0x1000, PAGE_SIZE).unwrap();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut a = memory.parallel_view(&mut registry).unwrap();
+    assert!(
+        !a.exclusive_write(0x1000, &1u64.to_le_bytes(), Some(token))
+            .unwrap()
+    );
+}
+#[test]
+fn shared_backing_aliases_are_one_transaction_domain_and_fork_cow_stays_private() {
+    let mut parent = Memory::default();
+    parent
+        .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
+        .unwrap();
+    parent.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut child = parent.clone();
+    let mut registry = Registry::default();
+    let p = parent.parallel_view(&mut registry).unwrap();
+    let c = child.parallel_view(&mut registry).unwrap();
+    // Only the concurrent views cross host-thread boundaries. The parent
+    // and child retain coordinator-local COW pages until joined commit.
+    std::thread::scope(|scope| {
+        for (mut view, private_value) in [(p, 3u64), (c, 4u64)] {
+            scope.spawn(move || {
+                view.atomic_update(0x1000, 8, |b| {
+                    let v = u64::from_le_bytes(b.try_into().unwrap());
+                    b.copy_from_slice(&(v + 1).to_le_bytes());
+                    ((), true)
+                })
+                .unwrap();
+                view.write_array(0x2000, private_value.to_le_bytes())
+                    .unwrap();
+            });
+        }
+    });
+    parent.commit_parallel().unwrap();
+    child.commit_parallel().unwrap();
+    assert_eq!(parent.read_u64(0x1000).unwrap(), 2);
+    assert_eq!(child.read_u64(0x1000).unwrap(), 2);
+    assert_eq!(parent.read_u64(0x2000).unwrap(), 3);
+    assert_eq!(child.read_u64(0x2000).unwrap(), 4);
+}
+#[test]
+fn acquire_release_publication_and_page_code_tokens_reach_peers() {
+    let mut memory = Memory::default();
+    memory
+        .map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions {
+                execute: true,
+                ..Permissions::RW
+            },
+        )
+        .unwrap();
+    memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    let mut writer = memory.parallel_view(&mut registry).unwrap();
+    let reader = memory.parallel_view(&mut registry).unwrap();
+    let before = reader.instruction_identity();
+    let page_before = reader.instruction_page_identity(0x1000).unwrap();
+    let started = Arc::new(Barrier::new(2));
+    let gate = started.clone();
+    let thread = std::thread::spawn(move || {
+        gate.wait();
+        writer
+            .write_array(0x1000, 0xd503201fu32.to_le_bytes())
+            .unwrap();
+        writer.fence(Ordering::Release);
+        writer.write_array(0x2000, 1u64.to_le_bytes()).unwrap();
+    });
+    started.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while reader.read_u64(0x2000).unwrap() == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    reader.fence(Ordering::Acquire);
+    assert_eq!(reader.fetch_u32(0x1000).unwrap(), 0xd503201f);
+    assert_ne!(reader.instruction_identity(), before);
+    assert_ne!(
+        reader.instruction_page_identity(0x1000).unwrap(),
+        page_before
+    );
+    thread.join().unwrap();
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.fetch_u32(0x1000).unwrap(), 0xd503201f);
+}

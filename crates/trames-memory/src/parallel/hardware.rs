@@ -138,3 +138,442 @@ impl View {
         self.operand_translation(address, Access::Read).unwrap().cpu
     }
 }
+
+impl View {
+    /// Called before dispatch; frozen CPU aliases are bypassed because physical
+    /// storage can be exported on demand under the original page region lock.
+    pub fn enable_hardware(&mut self) {
+        self.private_mode = PrivateMode::Guarded;
+        if !self.hardware_mode {
+            self.clear_tlb();
+        }
+        self.hardware_mode = true;
+    }
+    /// Mapping identity is independent of ordinary data writes. The second
+    /// token changes only at joined dirty publication, not at every CPU slice.
+    pub fn hardware_view_version(&self) -> (u64, u64) {
+        (
+            self.snapshot
+                .hardware_generation
+                .max(self.snapshot.account.cow_epoch()),
+            self.snapshot.hardware_writes.load(Ordering::Relaxed),
+        )
+    }
+    /// Deltas after a previously observed mapping token. None means history
+    /// expired or a full snapshot replacement: revalidate the cached mappings.
+    pub fn hardware_mapping_changes(&self, since: u64) -> Option<impl Iterator<Item = u64> + '_> {
+        Some(
+            self.hardware_mapping_ranges(since)?
+                .flat_map(|range| range.step_by(PAGE_SIZE as usize)),
+        )
+    }
+    /// Bounded interval journal for hardware backends. Intersect with cached
+    /// mappings rather than enumerating untouched pages in a large changed VMA.
+    /// Intervals from different updates can overlap or arrive out of order.
+    pub fn hardware_mapping_ranges(
+        &self,
+        since: u64,
+    ) -> Option<impl Iterator<Item = std::ops::Range<u64>> + '_> {
+        let changes = &self.snapshot.hardware_changes;
+        let cow = self.snapshot.account.cow_epoch();
+        let start = if cow > self.snapshot.hardware_generation {
+            if since != cow {
+                return None;
+            }
+            changes.len()
+        } else if since == self.snapshot.hardware_generation {
+            changes.len()
+        } else {
+            changes.iter().position(|change| change.before == since)?
+        };
+        Some(
+            changes
+                .iter()
+                .skip(start)
+                .flat_map(|change| change.ranges.iter().cloned()),
+        )
+    }
+    /// Persistent metadata stamp for the 2MiB chunk containing `address`.
+    /// Unlike the bounded interval journal this survives arbitrarily many joined
+    /// updates. None means no mapped page in the chunk. Full snapshot replacement
+    /// changes every live stamp; removed chunks retain no tombstone or RAM owner.
+    /// This is an invalidation hint only; page permissions/storage still come
+    /// from hardware_page_info. No guest byte is loaded, allocated or charged.
+    pub fn hardware_mapping_chunk_version(&self, address: u64) -> Option<u64> {
+        self.mapping_chunk_version(address)
+            .map(|version| version.max(self.snapshot.account.cow_epoch()))
+    }
+    pub(super) fn mapping_chunk_version(&self, address: u64) -> Option<u64> {
+        let chunk = address / crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        if let Some(&version) = self.snapshot.hardware_chunks.get(&chunk) {
+            return Some(version);
+        }
+        let cache = &self.hardware_chunks[(chunk & 15) as usize];
+        let (key, version) = cache.get();
+        if key == chunk {
+            return Some(version);
+        }
+        if let Some(version) = self.snapshot.anonymous.chunk_version(chunk) {
+            // Existing stamps are immutable while this View lives. First-touch
+            // inserts only other entries; joined changes create fresh Views.
+            // Never cache absence or the pre-materialization fallback stamp.
+            cache.set((chunk, version));
+            return Some(version);
+        }
+        let start = chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        self.snapshot
+            .anonymous
+            .overlaps(start, start + crate::HARDWARE_MAPPING_CHUNK_SIZE)
+            .then_some(self.snapshot.hardware_generation)
+    }
+    pub(super) fn cached_hardware_frame(&self, address: u64) -> Option<&Frame> {
+        if !self.hardware_mode {
+            return None;
+        }
+        let entry = self.translations.entry(address).get();
+        entry
+            .matches(address, Translation::VALID)
+            .then(|| self.snapshot.frame_token(entry.frame))
+    }
+    pub(super) fn remember_hardware_frame(&self, address: u64, frame: &Frame) {
+        if !self.hardware_mode {
+            return;
+        }
+        let token = self
+            .snapshot
+            .pages
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| {
+                let pointer = frame as *const Frame as usize;
+                debug_assert_eq!(pointer & crate::anonymous::TOKEN, 0);
+                pointer | crate::anonymous::TOKEN
+            });
+        let mut permissions = frame.permissions;
+        if frame.write_error.is_some() {
+            permissions.write = false;
+        }
+        let mut entry = Translation::new(address, token, permissions, false, 0);
+        if frame.charge.write_ready() {
+            entry.tag |= Translation::RESIDENT;
+        }
+        // Same frozen-snapshot ownership and permission bits as frame_slow.
+        // Dynamic residency, code and backing versions are read from Frame.
+        self.translations.entry(address).set(entry);
+    }
+    /// Existing hardware bytes only: no source load, RAM allocation, quota charge
+    /// or byte borrow. A fresh executor may prepare metadata for retained pages.
+    /// The result preserves this View's permission/EOF model.
+    pub fn retained_hardware_page(
+        &self,
+        address: u64,
+    ) -> Option<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo)> {
+        if !self.hardware_mode {
+            return None;
+        }
+        let frame = if let Some(frame) = self.cached_hardware_frame(address) {
+            frame
+        } else if let Some(&i) = self.snapshot.pages.get(&address) {
+            &self.snapshot.frames[i]
+        } else {
+            self.snapshot.anonymous.retained(address)?
+        };
+        if frame.error.is_some() || !frame.charge.resident() || !frame.hardware_shared_export {
+            return None;
+        }
+        let page = frame
+            .bytes
+            .mutable()
+            .or_else(|| frame.bytes.hardware_constant.get())?;
+        let storage = page.retained_hardware()?;
+        let info = Self::hardware_info(frame).ok()?;
+        self.remember_hardware_frame(address, frame);
+        Some((storage, info))
+    }
+    pub fn hardware_write_frame(
+        &self,
+        address: u64,
+    ) -> Result<crate::HardwareWriteFrame, MemoryError> {
+        let frame = self.frame(address, Access::Write)?;
+        if !frame.charge.write_ready() {
+            return Err(MemoryError::InvalidRange);
+        }
+        Ok(crate::HardwareWriteFrame {
+            vm: self.snapshot.identity,
+            base: frame.base,
+            root: frame.root_frame,
+            storage: frame
+                .bytes
+                .mutable()
+                .map_or(frame.bytes.identity, |bytes| bytes.identity),
+            publication: frame.hardware_track_writes,
+            epoch: frame.hardware_write_epoch.clone(),
+        })
+    }
+    pub fn mark_hardware_frame_write(
+        &self,
+        token: crate::HardwareWriteFrame,
+    ) -> Result<(), MemoryError> {
+        let frame = if let Some(frame) = self.cached_hardware_frame(token.base) {
+            frame
+        } else if token.root == usize::MAX {
+            self.snapshot
+                .anonymous
+                .metadata(token.base)?
+                .ok_or(MemoryError::InvalidRange)?
+        } else {
+            let position = self
+                .snapshot
+                .positions
+                .get(token.root)
+                .copied()
+                .flatten()
+                .ok_or(MemoryError::InvalidRange)?;
+            &self.snapshot.frames[position]
+        };
+        if token.vm != self.snapshot.identity
+            || token.base != frame.base
+            || token.storage
+                != frame
+                    .bytes
+                    .mutable()
+                    .map_or(frame.bytes.identity, |bytes| bytes.identity)
+            || !frame.permissions.write
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        if let Some(error) = &frame.error {
+            return Err(error.clone());
+        }
+        self.mark_hardware_frame(frame);
+        Ok(())
+    }
+    /// Publish the executing CPU's current writable shared bindings in compact
+    /// root-frame words. Mapping synchronization retires stale membership first.
+    /// Preserve the original before-run metadata timing; no deferred bytes or
+    /// whole-VM historical set. Host bounds/permissions still reject bad groups.
+    pub fn mark_hardware_write_word(&self, word: usize, bits: u64) -> Result<(), MemoryError> {
+        let dirty = self
+            .snapshot
+            .dirty_pages
+            .get(word)
+            .ok_or(MemoryError::InvalidRange)?;
+        struct Published<'a>(&'a AtomicU64, u64);
+        impl Drop for Published<'_> {
+            fn drop(&mut self) {
+                // Also retain an accepted prefix if a later member faults.
+                self.0.fetch_or(self.1, Ordering::Relaxed);
+            }
+        }
+        let mut published = Published(dirty, 0);
+        let mut remaining = bits;
+        while remaining != 0 {
+            let bit = remaining.trailing_zeros() as usize;
+            let position = self
+                .snapshot
+                .positions
+                .get(word * 64 + bit)
+                .copied()
+                .flatten()
+                .ok_or(MemoryError::InvalidRange)?;
+            let frame = &self.snapshot.frames[position];
+            if !frame.permissions.write || !frame.hardware_track_writes {
+                return Err(MemoryError::InvalidRange);
+            }
+            if let Some(error) = &frame.error {
+                return Err(error.clone());
+            }
+            frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+            frame.bytes.version().fetch_add(1, Ordering::Relaxed);
+            if frame.permissions.execute {
+                frame.bytes.code_epoch.fetch_add(1, Ordering::Release);
+            }
+            published.1 |= 1 << bit;
+            remaining &= remaining - 1;
+        }
+        Ok(())
+    }
+    pub fn hardware_page_info(&self, address: u64) -> Result<HardwarePageInfo, MemoryError> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidRange);
+        }
+        let frame = if let Some(frame) = self.cached_hardware_frame(address) {
+            frame
+        } else if let Some(&i) = self.snapshot.pages.get(&address) {
+            &self.snapshot.frames[i]
+        } else {
+            self.snapshot
+                .anonymous
+                .metadata(address)?
+                .ok_or(MemoryError::Unmapped(address))?
+        };
+        let info = Self::hardware_info(frame)?;
+        self.remember_hardware_frame(address, frame);
+        Ok(info)
+    }
+    pub(super) fn hardware_info(frame: &Frame) -> Result<HardwarePageInfo, MemoryError> {
+        if let Some(error) = &frame.error {
+            return Err(error.clone());
+        }
+        if !frame.hardware_shared_export {
+            return Err(MemoryError::BackingIo(95));
+        }
+        Ok(HardwarePageInfo {
+            permissions: frame.permissions,
+            storage_id: frame.bytes.identity,
+            instruction_revision: if frame.permissions.execute {
+                (frame.code_revision, frame.bytes.instruction_revision())
+            } else {
+                (0, 0)
+            },
+            backing_version: frame.backing_version.load(Ordering::Relaxed),
+            exclusive: false,
+            writable: frame.permissions.write
+                && frame.write_error.is_none()
+                && frame.charge.write_ready(),
+        })
+    }
+    pub fn mark_hardware_write(&self, address: u64) -> Result<(), MemoryError> {
+        let frame = self.frame(address, Access::Write)?;
+        self.mark_hardware_frame(frame);
+        Ok(())
+    }
+    /// An admitted writable private mapping may have stored directly into
+    /// canonical RAM. No per-page byte/monitor counter or copyback is needed.
+    /// Guest code stores retain their architectural IC/DC responsibility.
+    pub fn mark_hardware_private_writes(&self) {
+        self.snapshot
+            .hardware_private_dirty
+            .store(true, Ordering::Relaxed);
+    }
+    pub(super) fn mark_hardware_frame(&self, frame: &Frame) {
+        if let Some(epoch) = &frame.hardware_write_epoch {
+            epoch.fetch_add(1, Ordering::Relaxed);
+            self.mark_hardware_private_writes();
+            return;
+        }
+        if !frame.hardware_track_writes {
+            self.mark_hardware_private_writes();
+            return;
+        }
+        frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        frame.bytes.version().fetch_add(1, Ordering::Relaxed);
+        if frame.root_frame == usize::MAX {
+            self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
+        } else {
+            self.snapshot.dirty_pages[frame.root_frame / 64]
+                .fetch_or(1 << (frame.root_frame % 64), Ordering::Relaxed);
+        }
+        if frame.permissions.execute {
+            frame.bytes.code_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+    /// Immutable admission hint: bounded policies do no speculative range work
+    /// on their existing 4KiB fault path.
+    #[inline]
+    pub fn hardware_ranges_enabled(&self) -> bool {
+        self.snapshot.anonymous.native_allowed
+    }
+    /// Bind one untouched uniform anonymous chunk without creating its page
+    /// graph or touching its bytes. Only host-managed accounting can admit it.
+    ///
+    /// # Safety
+    /// Same hardware-only View/retained-storage contract as page exports. The
+    /// allocator supplies a fresh initialized demand-zero complete range.
+    pub unsafe fn export_hardware_range(
+        &self,
+        address: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
+        assert!(self.hardware_mode);
+        let len = crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        let base = address & !(len - 1);
+        Memory::end(base, len)?;
+        self.snapshot
+            .anonymous
+            .export_range(base, len as usize, Access::Write, allocate)
+    }
+    /// Export one admitted page from the same storage used by CPU/native/VFS.
+    ///
+    /// # Safety
+    /// Every execution View of this VM uses hardware mode; coordinator mapping
+    /// mutation and unpublished byte aliases are excluded until all Views join.
+    /// PinnedBuffer actors retain this same SharedPage and its region/hardware gate.
+    pub unsafe fn export_hardware_page(
+        &self,
+        address: u64,
+        access: Access,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+    ) -> Result<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo), MemoryError> {
+        // SAFETY: inherited frozen-view contract; legacy callers refuse external imports.
+        unsafe {
+            self.export_hardware_page_with_mapping(address, access, allocate, |_| {
+                Err(MemoryError::BackingIo(95))
+            })
+        }
+    }
+    /// Import stable file mappings without losing external display aliases.
+    ///
+    /// # Safety
+    /// Same frozen-view contract as export_hardware_page; the importer retains
+    /// and aliases the supplied allocation through the HardwareStorage gate.
+    pub unsafe fn export_hardware_page_with_mapping(
+        &self,
+        address: u64,
+        access: Access,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+        import: impl FnOnce(
+            crate::SharedMapping,
+        ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+    ) -> Result<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo), MemoryError> {
+        assert!(self.hardware_mode);
+        let frame = self.frame(address, access)?;
+        self.load_frame(frame, address)?;
+        if frame.backed {
+            frame.charge.ensure()?;
+        }
+        if !frame.hardware_shared_export {
+            return Err(MemoryError::BackingIo(95));
+        }
+        // A hardware export binds a real physical slot even for a zero read.
+        // Ordinary software zero reads remain allocation-free and uncharged.
+        if access == Access::Write {
+            self.ensure_resident(frame, address)?;
+        } else {
+            frame.charge.ensure()?;
+        }
+        let page = if let Some(page) = frame.bytes.mutable() {
+            page
+        } else {
+            frame.bytes.hardware_constant.get_or_init(|| {
+                Arc::new(SharedPage::new(
+                    frame.bytes.constant.as_ref().expect("constant frame")[..]
+                        .try_into()
+                        .unwrap(),
+                ))
+            })
+        };
+        // SAFETY: hardware mode bypasses every old protected native alias and
+        // retains only region-guarded byte actors for this frozen snapshot.
+        let storage = if self.hardware_ranges_enabled() {
+            unsafe {
+                page.export_hardware_with_mapping(
+                    |bytes| {
+                        frame.charge.promote_native()?;
+                        allocate(bytes)
+                    },
+                    |mapping| {
+                        frame.charge.promote_native()?;
+                        import(mapping)
+                    },
+                )
+            }?
+        } else {
+            unsafe { page.export_hardware_with_mapping(allocate, import) }?
+        };
+        if self.hardware_page_info(address)?.writable {
+            self.mark_hardware_write(address)?;
+        }
+        Ok((storage, self.hardware_page_info(address)?))
+    }
+}

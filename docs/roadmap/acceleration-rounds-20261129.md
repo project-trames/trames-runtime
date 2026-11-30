@@ -9,8 +9,13 @@ pins. Configurable optimization choices belong in the environment flags. A
 partial implementation or failed performance gate does not complete the round's
 full goal; document remaining requirements and continue the same sequence.
 
-The full goal is still **active**. No later phase is considered done from an
-earlier compatible implementation or a green test that does not exercise it.
+Owner scope update (2026-11-30): **this batch ends after Memory Phase 5 and the
+consolidated delivery/rollback documentation. VFS starts in the next owner
+round.** Earlier JIT/interpreter/thunk phases were delivered under the best-effort
+policy; their numerical misses remain open. No later phase is considered done
+from an earlier compatible implementation or a green test that does not exercise
+it. The final batch index is maintained in the product repository at
+`docs/validation/acceleration-round-summary-20261130.md`.
 
 ## Plan inputs
 
@@ -181,9 +186,19 @@ unchanged within earlier rounds:
   remains unmet; Apple B3 four-worker regresses 4.8%. Native/default memory, CPU,
   flags/products/iOS and TSan 86/96 cases pass. See
   [phase receipt](../validation/memory-phase4-20261130.md).
-- Memory Phase 5: pending hot/cold source structure and final cumulative receipt.
-- VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
-  policy, hostfs lookup, read-buffer/path-cache reuse and lock/source structure.
+- Memory Phase 5: delivered hot access/cold commit/hardware/test modules;
+  parallel.rs shrinks 3548 to 697 lines. All 161 audited function bodies match
+  Phase 4 after whitespace/cosmetic-comma normalization. Apple/Linux four-package
+  suites, strict Clippy and product/iOS checks pass. Fresh Phase-0/5 comparisons
+  give B2 Guarded/Exclusive time reductions 37–40% Apple / 37–39% Linux;
+  ReadOnly remains only 15–16%. B3 reaches 2.115x/2.372x Apple and
+  1.204x/1.686x Linux; B4 reaches 1.869x/1.356x and 2.124x/1.763x.
+  Original B3/B4 targets remain unmet on the final cohort. Lookup-only B5 is
+  below 2.5ns, not the full signal roundtrip (1746ns/573ns). See
+  [final memory receipt](../validation/memory-phase5-20261130.md).
+- VFS Phases 0–4: **not started; next owner round**, including the baseline.
+  Metadata/small-I/O baselines, logical WAL/deferred durability, hostfs lookup,
+  read-buffer/path-cache reuse and lock/source structure are outstanding.
 
 ## Precision policy and known scope
 
@@ -209,7 +224,8 @@ batch-owned build caches after freezing raw evidence and ELFs.
 
 ## Owner execution policy — 2026-11-30
 
-Continue one phase per delivery round in the sequence above. Functional and
+Continue one phase per delivery round within the currently authorized batch;
+the latest scope ends at Memory Phase 5. Functional and
 platform failures must be fixed before delivery. A measured performance miss is
 recorded with its cause and remaining work; it does not block entering the next
 phase or establish that the performance objective passed. Keep the planned

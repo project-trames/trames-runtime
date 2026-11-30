@@ -1,0 +1,1012 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Hot View access, checked CPU operands and bounded native admission.
+use super::*;
+
+impl View {
+    #[inline]
+    pub(super) fn page_guard<'a>(
+        &self,
+        bytes: &'a ConcurrentPage,
+        private_access: u8,
+        offset: usize,
+        len: usize,
+    ) -> page::Guard<'a> {
+        let storage = bytes.mutable().expect("mutable page");
+        let mode = self.private_mode as u8 & private_access;
+        if mode != 0 {
+            // SAFETY: admission proves exclusive or immutable epoch ownership;
+            // frame bits exclude other VMs and writable read-only admission.
+            unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
+        } else {
+            storage.lock(offset, len)
+        }
+    }
+    #[inline]
+    pub(super) fn page_guard_pair<'a>(
+        &self,
+        bytes: &'a ConcurrentPage,
+        private_access: u8,
+        a: usize,
+        b: usize,
+        len: usize,
+    ) -> page::Guard<'a> {
+        let storage = bytes.mutable().expect("mutable page");
+        let mode = self.private_mode as u8 & private_access;
+        if mode != 0 {
+            // SAFETY: same epoch/physical ownership proof for both subranges.
+            unsafe { storage.unlocked_pair(a, b, len, mode == PrivateMode::ReadOnly as u8) }
+        } else {
+            storage.lock_pair(a, b, len)
+        }
+    }
+    #[inline]
+    pub(super) fn frame_guard<'a>(
+        &self,
+        frame: &'a Frame,
+        offset: usize,
+        len: usize,
+    ) -> page::Guard<'a> {
+        self.page_guard(&frame.bytes, frame.private_access, offset, len)
+    }
+    #[inline]
+    pub(super) fn frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
+        let cached = self.translations.entry(base).get();
+        if cached.matches(base, Translation::access_bit(access)) {
+            // SAFETY: a view's snapshot owns an immutable frame slab and page
+            // table. Only successfully checked frames populate this view's
+            // private TLB. Snapshot refresh creates a new view with empty TLB.
+            return Ok(self.snapshot.frame_token(cached.frame));
+        }
+        self.frame_slow(address, access)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn frame_slow(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
+        let Some(&index) = self.snapshot.pages.get(&base) else {
+            if !self.snapshot.reservations.is_empty()
+                && self
+                    .snapshot
+                    .reservations
+                    .range(..=address)
+                    .next_back()
+                    .is_some_and(|(_, end)| address < *end)
+            {
+                return Err(MemoryError::Permission { address, access });
+            }
+            if let Some(frame) = self.snapshot.anonymous.get(address, access)? {
+                if let Some(faults) = &self.snapshot.userfaults {
+                    faults.check(address, access)?;
+                }
+                let pointer = frame as *const Frame as usize;
+                assert_eq!(pointer & crate::anonymous::TOKEN, 0);
+                let mut entry = Translation::new(
+                    base,
+                    pointer | crate::anonymous::TOKEN,
+                    frame.permissions,
+                    false,
+                    frame.lazy_cpu_address(),
+                );
+                if frame.charge.write_ready() {
+                    entry.tag |= Translation::RESIDENT;
+                }
+                self.translations.entry(base).set(entry);
+                return Ok(frame);
+            }
+            return Err(MemoryError::Unmapped(address));
+        };
+        let frame = &self.snapshot.frames[index];
+        if !frame.permissions.allows(access) {
+            return Err(MemoryError::Permission { address, access });
+        }
+        if let Some(error) = &frame.error {
+            return Err(match error {
+                MemoryError::Bus(_) => MemoryError::Bus(address),
+                other => other.clone(),
+            });
+        }
+        if access == Access::Write {
+            if let Some(error) = &frame.write_error {
+                return Err(error.clone().at_access(address));
+            }
+        }
+        if let Some(faults) = &self.snapshot.userfaults {
+            faults.check(address, access)?;
+        }
+        let mut permissions = frame.permissions;
+        if frame.write_error.is_some() {
+            permissions.write = false;
+        }
+        let mut entry = Translation::new(
+            base,
+            index,
+            permissions,
+            false,
+            if self.hardware_mode {
+                0
+            } else {
+                self.snapshot.mmu.page_alias(&self.mmu_cache, base)
+            },
+        );
+        if frame.charge.write_ready() {
+            entry.tag |= Translation::RESIDENT;
+        }
+        self.translations.entry(base).set(entry);
+        Ok(frame)
+    }
+    #[inline]
+    pub(super) fn reached(
+        &self,
+        address: u64,
+        len: usize,
+        access: Access,
+    ) -> Result<(&Frame, usize), MemoryError> {
+        Memory::end(address, len as u64)?;
+        let offset = (address % PAGE_SIZE) as usize;
+        if len > PAGE_SIZE as usize - offset {
+            return Err(MemoryError::InvalidRange);
+        }
+        let frame = self.frame(address, access)?;
+        self.load_frame(frame, address)?;
+        if frame.backed {
+            frame.charge.ensure()?;
+        }
+        if access != Access::Write {
+            frame.charge.note_zero_read();
+        }
+        Ok((frame, offset))
+    }
+    #[inline]
+    pub(super) fn read_fragment(&self, frame: &Frame, offset: usize, out: &mut [u8]) {
+        if let Some(bytes) = &frame.bytes.constant {
+            out.copy_from_slice(&bytes[offset..offset + out.len()]);
+        } else {
+            if self.hardware_mode {
+                frame
+                    .bytes
+                    .mutable()
+                    .expect("hardware page")
+                    .copy_read(offset, out);
+            } else {
+                let guard = self.frame_guard(frame, offset, out.len());
+                out.copy_from_slice(guard.read(offset, out.len()));
+            }
+        }
+    }
+    #[inline]
+    pub(super) fn changed(
+        &self,
+        frame: &Frame,
+        state: &mut page::Guard<'_>,
+        offset: usize,
+        len: usize,
+    ) {
+        frame.bytes.changed(
+            state,
+            offset,
+            len,
+            !self.snapshot.lazy_versions
+                || frame.has_backing
+                || self.snapshot.hardware
+                || self.hardware_mode,
+        );
+        if len != 0
+            && frame.root_frame == usize::MAX
+            && !self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
+        {
+            self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
+        }
+        if len != 0 && frame.root_frame != usize::MAX {
+            let word = &self.snapshot.dirty_pages[frame.root_frame / 64];
+            let bit = 1 << (frame.root_frame % 64);
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                if state.is_exclusive() {
+                    word.store(word.load(Ordering::Relaxed) | bit, Ordering::Relaxed);
+                } else {
+                    word.fetch_or(bit, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    #[inline]
+    pub(super) fn native_write_published(&self, frame: &Frame) -> bool {
+        self.snapshot.idempotent_exports
+            && !frame.permissions.execute
+            && frame.bytes.dirty.load(Ordering::Relaxed) == u64::MAX
+            && frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| !page.has_reservations())
+            && if frame.root_frame == usize::MAX {
+                self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
+            } else {
+                self.snapshot.dirty_pages[frame.root_frame / 64].load(Ordering::Relaxed)
+                    & (1 << (frame.root_frame % 64))
+                    != 0
+            }
+    }
+    pub(super) fn load_frame(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
+        if frame.backed && frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none() {
+            frame.charge.check_available()?;
+        }
+        frame.bytes.load().map_err(|e| e.at_access(address))
+    }
+    pub(super) fn ensure_resident(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
+        // Fork can revoke write admission on a retained immutable View. Recheck
+        // the same relaxed page state before reusing its paid translation.
+        let cell = &self.translations.entry(frame.base);
+        let mut entry = cell.get();
+        if entry.matches(frame.base, Translation::RESIDENT) && frame.charge.write_ready() {
+            return Ok(());
+        }
+        self.load_frame(frame, address)?;
+        frame.charge.ensure_write()?;
+        if entry.matches(frame.base, Translation::VALID) {
+            entry.tag |= Translation::RESIDENT;
+            cell.set(entry);
+        }
+        Ok(())
+    }
+    /// Mapping/EOF validation is complete before this private transport helper.
+    pub(super) fn copy_read(&self, mut address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
+        let mut done = 0;
+        while done < out.len() {
+            let frame = self.frame(address, Access::Read)?;
+            self.load_frame(frame, address)?;
+            if frame.backed {
+                frame.charge.ensure()?;
+            }
+            let offset = (address % PAGE_SIZE) as usize;
+            let len = (out.len() - done).min(PAGE_SIZE as usize - offset);
+            self.read_fragment(frame, offset, &mut out[done..done + len]);
+            frame.charge.note_zero_read();
+            done += len;
+            address += len as u64;
+        }
+        Ok(())
+    }
+    /// The CPU and native transport share page translation, permissions and
+    /// byte access. Native callers add only their backing-checkpoint admission.
+    /// The single-page path reaches the frame once; cross-page reads validate
+    /// every frame before exposing any bytes to either caller.
+    #[inline]
+    pub(super) fn read_checked<E: From<MemoryError>>(
+        &self,
+        address: u64,
+        out: &mut [u8],
+        admit: impl Fn(&Frame) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let address = address & 0x00ffffffffffffff;
+        if out.is_empty() {
+            Memory::end(address, 0)?;
+            return Ok(());
+        }
+        if out.len() <= (PAGE_SIZE - address % PAGE_SIZE) as usize {
+            let (frame, offset) = self.reached(address, out.len(), Access::Read)?;
+            admit(frame)?;
+            self.read_fragment(frame, offset, out);
+            return Ok(());
+        }
+        Memory::end(address, out.len() as u64)?;
+        let mut admission_error = None;
+        for at in
+            (address & !(PAGE_SIZE - 1)..address + out.len() as u64).step_by(PAGE_SIZE as usize)
+        {
+            // An earlier live-backing checkpoint must not hide a later CPU
+            // permission/EOF fault. Admission is reported after CPU validation.
+            let result = admit(self.frame(at.max(address), Access::Read)?);
+            if admission_error.is_none() {
+                admission_error = result.err();
+            }
+        }
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        self.copy_read(address, out)?;
+        Ok(())
+    }
+    pub(super) fn write_fragment(
+        &self,
+        frame: &Frame,
+        offset: usize,
+        input: &[u8],
+    ) -> Result<(), MemoryError> {
+        self.ensure_resident(frame, frame.base + offset as u64)?;
+        self.write_resident_fragment(frame, offset, input);
+        Ok(())
+    }
+    #[inline]
+    pub(super) fn write_resident_fragment(&self, frame: &Frame, offset: usize, input: &[u8]) {
+        if self.hardware_mode {
+            let mut raw = frame
+                .bytes
+                .mutable()
+                .expect("hardware page")
+                .raw_lock(offset, input.len());
+            raw.write_from(offset, input);
+            self.changed(frame, &mut raw.ownership, offset, input.len());
+        } else {
+            let mut guard = self.frame_guard(frame, offset, input.len());
+            guard.write(offset, input.len()).copy_from_slice(input);
+            self.changed(frame, &mut guard, offset, input.len());
+        }
+    }
+}
+
+impl View {
+    pub(crate) fn with_exclusive_read<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        _acquire: bool,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(T, u128, bool), MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        let (frame, offset) = self.reached(address, len, Access::Read)?;
+        if let Some(bytes) = &frame.bytes.constant {
+            return Ok((
+                operation(&bytes[offset..offset + len]),
+                (frame.bytes.identity as u128) << 64,
+                true,
+            ));
+        }
+        let guard = self.frame_guard(frame, offset, len);
+        let value = operation(guard.read(offset, len));
+        Ok((
+            value,
+            (frame.bytes.identity as u128) << 64 | guard.reservation(offset / 16) as u128,
+            true,
+        ))
+    }
+    pub(crate) fn with_exclusive_write(
+        &mut self,
+        address: u64,
+        len: usize,
+        token: Option<u128>,
+        _release: bool,
+        operation: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<(bool, bool), MemoryError> {
+        if token.is_none() {
+            return Ok((false, true));
+        }
+        let address = address & 0x00ffffffffffffff;
+        let (frame, offset) = self.reached(address, len, Access::Write)?;
+        let mut guard = self.frame_guard(frame, offset, len);
+        if token
+            != Some((frame.bytes.identity as u128) << 64 | guard.reservation(offset / 16) as u128)
+        {
+            return Ok((false, true));
+        }
+        self.ensure_resident(frame, address)?;
+        if !operation(guard.write(offset, len)) {
+            return Ok((false, true));
+        }
+        self.changed(frame, &mut guard, offset, len);
+        Ok((true, true))
+    }
+}
+
+impl CpuMemory for View {
+    fn interpreter_stable(&self) -> bool {
+        !self.hardware_mode && !self.userfaults_active()
+    }
+
+    fn interpreter_available(&self) -> bool {
+        self.private_mode != PrivateMode::Guarded
+            && !self.hardware_mode
+            && !self.userfaults_active()
+    }
+
+    unsafe fn interpreter_page(
+        &mut self,
+        address: u64,
+        write: bool,
+    ) -> Option<crate::InterpreterPage> {
+        if self.hardware_mode || self.userfaults_active() {
+            return None;
+        }
+        let base = address & 0x00ff_ffff_ffff_f000;
+        let frame = self
+            .frame(base, if write { Access::Write } else { Access::Read })
+            .ok()?;
+        if frame.backed
+            || frame.error.is_some()
+            || (!write && !frame.permissions.read)
+            || (write
+                && (!frame.permissions.write
+                    || frame.permissions.execute
+                    || frame.write_error.is_some()
+                    || !frame.charge.write_ready()
+                    || self.snapshot.account.pressure_possible()
+                    || crate::CgroupMemoryTarget::active()
+                    || self.private_mode != PrivateMode::Exclusive))
+        {
+            return None;
+        }
+        let mut stable = true;
+        let pointer = if let Some(bytes) = &frame.bytes.constant {
+            if write {
+                return None;
+            }
+            bytes.as_ptr().cast_mut()
+        } else {
+            if self.private_mode as u8 & frame.private_access == 0 {
+                return None;
+            }
+            let storage = frame.bytes.mutable()?;
+            if write {
+                if !self.native_write_published(frame) {
+                    let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                    self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
+                    // Materialize zero storage inside the canonical private guard.
+                    let _ = guard.write(0, PAGE_SIZE as usize);
+                }
+            } else {
+                frame.charge.note_zero_read();
+                // A writable zero page currently points at static ZERO. A
+                // checked store can materialize different bytes even when its
+                // later write export is declined (for example under pressure).
+                stable = !frame.permissions.write || !storage.unmaterialized_zero();
+            }
+            unsafe { storage.private_raw_base(write) }?
+        };
+        Some(crate::InterpreterPage {
+            base,
+            read: if frame.permissions.read {
+                pointer.cast_const()
+            } else {
+                std::ptr::null()
+            },
+            write: if write { pointer } else { std::ptr::null_mut() },
+            stable,
+        })
+    }
+
+    #[cfg(feature = "native-code")]
+    fn cpu_exclusive_read<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        acquire: bool,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(T, u128, bool), MemoryError> {
+        let ((value, aligned), token, direct) =
+            self.with_exclusive_read(address, len, acquire, |bytes| {
+                crate::native_exclusive::read(bytes, acquire, operation)
+            })?;
+        Ok((value, token, direct && aligned))
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_exclusive_write(
+        &mut self,
+        address: u64,
+        len: usize,
+        token: Option<u128>,
+        release: bool,
+        operation: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<(bool, bool), MemoryError> {
+        let mut aligned = true;
+        let (written, direct) =
+            self.with_exclusive_write(address, len, token, release, |bytes| {
+                let (result, is_aligned) =
+                    crate::native_exclusive::write(bytes, release, operation);
+                aligned = is_aligned;
+                result
+            })?;
+        Ok((written, direct && aligned))
+    }
+
+    #[cfg(feature = "native-code")]
+    fn cpu_atomic_chunk<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        _release: bool,
+        _acquire: bool,
+        operation: impl FnOnce(&mut [u8]) -> (T, bool),
+    ) -> Result<(T, bool), MemoryError> {
+        self.atomic_update(address, len, |bytes| {
+            let (value, written) = operation(bytes);
+            ((value, true), written)
+        })
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_hardware_ordering(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_acquire_chunk<T>(
+        &self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(T, bool), MemoryError> {
+        if !crate::ordered::valid(len) {
+            return Err(MemoryError::InvalidRange);
+        }
+        let ((result, aligned), direct) =
+            self.cpu_read_chunk(address, len, |bytes| crate::ordered::read(bytes, operation))?;
+        Ok((result, direct && aligned))
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_release_chunk<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<(T, bool), MemoryError> {
+        if !crate::ordered::valid(len) {
+            return Err(MemoryError::InvalidRange);
+        }
+        let ((result, aligned), direct) = self.cpu_store_chunk(address, len, |bytes| {
+            crate::ordered::write(bytes, operation)
+        })?;
+        Ok((result, direct && aligned))
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_native_available(&self) -> bool {
+        self.private_mode != PrivateMode::Guarded
+            && !self.hardware_mode
+            // Async file mappings elsewhere do not affect an exported resident
+            // private page. cpu_native_page rejects backed/unpaid/error frames;
+            // their misses still use the original checked Pending path.
+            && !self.snapshot.account.pressure_possible()
+            && !crate::CgroupMemoryTarget::active()
+            && !self.userfaults_active()
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_native_stable(&self) -> bool {
+        self.cpu_native_available() || self.shared_native_available()
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_native_shared_available(&self) -> bool {
+        self.shared_native_available()
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_shared_page(
+        &mut self,
+        address: u64,
+        write: bool,
+    ) -> Option<crate::SharedNativePage> {
+        self.shared_native_page(address, write)
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_shared_batch<T>(
+        &mut self,
+        ranges: &[crate::NativeBatchRange],
+        operation: impl FnOnce(&[usize]) -> T,
+    ) -> Option<T> {
+        unsafe { self.shared_native_batch(ranges, operation) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_page(&mut self, address: u64, write: bool) -> Option<crate::DirectPage> {
+        if !crate::acceleration::direct_exports() {
+            return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
+        }
+        let page = unsafe { self.interpreter_page(address, write) }?;
+        // Writable unmaterialized ZERO is unstable across a later write export.
+        // Keep its protected path rather than cache a stale software ZERO bias.
+        if !page.stable {
+            return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
+        }
+        Some(page.into())
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
+        unsafe { crate::cpu_memory::direct_span(self, address, len, !write, write) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { crate::cpu_memory::direct_span(self, address, len, true, true) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_page(&mut self, address: u64, write: bool) -> Option<crate::NativePage> {
+        if !self.cpu_native_available() {
+            return None;
+        }
+        let base = (address & 0x00ff_ffff_ffff_ffff) & !(PAGE_SIZE - 1);
+        let entry = self
+            .operand_translation(base, if write { Access::Write } else { Access::Read })
+            .ok()?;
+        let frame = self.snapshot.frame_token(entry.frame);
+        // Executable bytes are ordinary readable data when guest R is set.
+        // Never export an executable write: it must publish the code epoch at
+        // the canonical store boundary before another compiled instruction.
+        if (frame.permissions.execute && write)
+            || frame.has_backing
+            || frame.error.is_some()
+            || !frame.charge.write_ready()
+            || (frame.bytes.constant.is_none()
+                && self.private_mode as u8 & frame.private_access == 0)
+        {
+            return None;
+        }
+        let cpu = if entry.cpu != 0 {
+            entry.cpu
+        } else if frame.root_frame == usize::MAX {
+            {
+                let guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                guard.prepare_native_zero();
+            }
+            frame
+                .lazy_cpu
+                .get_or_init(|| self.snapshot.anonymous.cpu_page(frame))
+                .as_ref()
+                .map_or(0, mmu::LazyPage::address)
+        } else {
+            0
+        };
+        if cpu == 0 {
+            return None;
+        }
+        let writable =
+            write && frame.permissions.write && self.private_mode == PrivateMode::Exclusive;
+        if writable && !self.native_write_published(frame) {
+            // Only one actor owns this anonymous page for the frozen epoch.
+            // Publish all potentially touched private fragments and invalidate
+            // reservations before unguarded scalar stores. An exclusive guest
+            // instruction ends this native block/loan before it can reserve.
+            let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+            self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
+        }
+        Some(crate::NativePage {
+            base,
+            read: if frame.permissions.read { cpu } else { 0 },
+            write: if writable { cpu } else { 0 },
+        })
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
+        unsafe { crate::cpu_memory::native_span(self, address, len, !write, write) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { crate::cpu_memory::native_span(self, address, len, true, true) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::NativePage> {
+        if self.private_mode != PrivateMode::Exclusive || !address.is_multiple_of(len as u64) {
+            return None;
+        }
+        // Same frozen private-epoch proof and publication as scalar aliases.
+        // The caller closes the hardware reservation before ending this loan.
+        unsafe { self.cpu_native_page(address, true) }
+    }
+    #[inline]
+    fn userfaults_active(&self) -> bool {
+        self.snapshot
+            .userfaults
+            .as_ref()
+            .is_some_and(|faults| faults.active())
+    }
+    fn mapped_at_or_after(&self, address: u64) -> bool {
+        let address = address & 0x00ff_ffff_ffff_ffff;
+        self.snapshot
+            .pages
+            .last_key_value()
+            .is_some_and(|(&base, _)| address < base + PAGE_SIZE)
+            || self
+                .snapshot
+                .reservations
+                .last_key_value()
+                .is_some_and(|(_, &end)| address < end)
+            || self.snapshot.anonymous.mapped_at_or_after(address)
+    }
+    fn async_faults_possible(&self) -> bool {
+        self.snapshot.async_sources
+            || self.snapshot.account.pressure_possible()
+            || crate::CgroupMemoryTarget::active()
+    }
+    fn numa_mode_at(&self, address: u64) -> u32 {
+        self.nodes.at(address)
+    }
+    fn range_locked(&self, address: u64, length: u64) -> bool {
+        self.snapshot
+            .locks
+            .overlaps(address, address.saturating_add(length))
+    }
+    fn prepare_sync(&self, address: u64, len: u64) -> Option<Result<SyncRange, MemoryError>> {
+        self.prepare_writeback(address, len)
+    }
+    fn validate_mapped(&self, address: u64, len: u64) -> Option<Result<(), MemoryError>> {
+        Some(self.observe_mapped(address, len))
+    }
+    fn resident(&self, address: u64, len: u64) -> Option<Result<Vec<u8>, MemoryError>> {
+        Some(self.observe_resident(address, len))
+    }
+    fn proc_address_space(&self) -> Option<u64> {
+        Some(self.snapshot.original_identity)
+    }
+    fn proc_read_chunk(&self, address: u64, out: &mut [u8]) -> Option<Result<(), MemoryError>> {
+        Some((|| {
+            let address = address & 0x00ffffffffffffff;
+            if out.len() > (PAGE_SIZE - address % PAGE_SIZE) as usize {
+                return Err(MemoryError::InvalidRange);
+            }
+            if out.is_empty() {
+                return Ok(());
+            }
+            let frame = self.frame(address, Access::Read)?;
+            if frame.proc_anonymous.load(Ordering::Relaxed)
+                || frame.bytes.private_source && frame.bytes.dirty.load(Ordering::Relaxed) != 0
+            {
+                self.ensure_resident(frame, address)?;
+                self.read_fragment(frame, (address % PAGE_SIZE) as usize, out);
+                Ok(())
+            } else {
+                Err(MemoryError::BackingIo(95))
+            }
+        })())
+    }
+    fn shared_futex_key(&self, address: u64) -> Result<Option<(u64, u64, u64)>, MemoryError> {
+        let address = address & 0x00ff_ffff_ffff_ffff;
+        Memory::end(address, 4)?;
+        if 4 > PAGE_SIZE - address % PAGE_SIZE {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.frame(address, Access::Read)?;
+        Ok(self
+            .snapshot
+            .backings
+            .futex
+            .get(&(address - address % PAGE_SIZE))
+            .map(|&(identity, offset)| (identity, offset, address % PAGE_SIZE)))
+    }
+    fn cpu_read_chunk<T>(
+        &self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(T, bool), MemoryError> {
+        if len == 0 {
+            return Ok((operation(&[]), true));
+        }
+        let (frame, offset) = self.reached(address & 0x00ffffffffffffff, len, Access::Read)?;
+        let value = if let Some(bytes) = &frame.bytes.constant {
+            operation(&bytes[offset..offset + len])
+        } else {
+            let guard = self.frame_guard(frame, offset, len);
+            operation(guard.read(offset, len))
+        };
+        Ok((value, true))
+    }
+    fn cpu_write_chunk<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<(T, bool), MemoryError> {
+        if len == 0 {
+            return Ok((operation(&mut []), true));
+        }
+        let (frame, offset) = self.reached(address & 0x00ffffffffffffff, len, Access::Write)?;
+        self.ensure_resident(frame, address)?;
+        let mut guard = self.frame_guard(frame, offset, len);
+        // Match native/CPU writes: invalidate reservations and code even when
+        // the external callback unwinds. No borrow escapes this call.
+        self.changed(frame, &mut guard, offset, len);
+        Ok((operation(guard.write(offset, len)), true))
+    }
+    fn cpu_store_chunk<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<(T, bool), MemoryError> {
+        self.cpu_write_chunk(address, len, operation)
+    }
+    fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        Memory::end(address, len as u64)?;
+        if len == 0 {
+            return Ok(());
+        }
+        for at in (address & !(PAGE_SIZE - 1)..address + len as u64).step_by(PAGE_SIZE as usize) {
+            let frame = self.frame(at.max(address), access)?;
+            if access == Access::Write {
+                self.ensure_resident(frame, at.max(address))?;
+            }
+        }
+        Ok(())
+    }
+    fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        Memory::end(address, 1)?;
+        if self
+            .snapshot
+            .pages
+            .contains_key(&(address & !(PAGE_SIZE - 1)))
+            || self.snapshot.anonymous.overlaps(address, address + 1)
+            || self
+                .snapshot
+                .reservations
+                .range(..=address)
+                .next_back()
+                .is_some_and(|(_, end)| address < *end)
+        {
+            Ok(())
+        } else {
+            Err(MemoryError::Unmapped(address))
+        }
+    }
+    #[inline]
+    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
+        self.read_checked(address, out, |_| Ok(()))
+    }
+    #[inline]
+    fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        let offset = address as usize & (PAGE_SIZE as usize - 1);
+        let mut bytes = [0; N];
+        if N != 0 && N <= PAGE_SIZE as usize - offset {
+            let entry = self.operand_translation(address, Access::Read)?;
+            if matches!(N, 1 | 2 | 4 | 8 | 16) {
+                if let Some(bytes) = self.mmu_read_entry::<N>(entry, offset) {
+                    return Ok(bytes);
+                }
+            }
+            let frame = self.snapshot.frame_token(entry.frame);
+            self.load_frame(frame, address)?;
+            if frame.backed {
+                frame.charge.ensure()?;
+            }
+            frame.charge.note_zero_read();
+            self.read_fragment(frame, offset, &mut bytes);
+        } else {
+            self.read(address, &mut bytes)?;
+        }
+        Ok(bytes)
+    }
+    #[inline]
+    fn write_array<const N: usize>(
+        &mut self,
+        address: u64,
+        bytes: [u8; N],
+    ) -> Result<(), MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        let offset = address as usize & (PAGE_SIZE as usize - 1);
+        if N != 0 && N <= PAGE_SIZE as usize - offset {
+            let entry = self.operand_translation(address, Access::Write)?;
+            if matches!(N, 1 | 2 | 4 | 8 | 16) && self.mmu_write_entry(entry, offset, bytes) {
+                return Ok(());
+            }
+            let frame = self.snapshot.frame_token(entry.frame);
+            if frame.backed || entry.tag & Translation::RESIDENT == 0 || !frame.charge.write_ready()
+            {
+                self.load_frame(frame, address)?;
+                frame.charge.ensure_write()?;
+                let mut ready = entry;
+                ready.tag |= Translation::RESIDENT;
+                self.translations.entry(frame.base).set(ready);
+            }
+            self.write_resident_fragment(frame, offset, &bytes);
+            Ok(())
+        } else {
+            self.write(address, &bytes)
+        }
+    }
+    fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
+        let mut address = address & 0x00ffffffffffffff;
+        if input.is_empty() {
+            Memory::end(address, 0)?;
+            return Ok(());
+        }
+        if input.len() <= (PAGE_SIZE - address % PAGE_SIZE) as usize {
+            let (frame, offset) = self.reached(address, input.len(), Access::Write)?;
+            self.write_fragment(frame, offset, input)?;
+            return Ok(());
+        }
+        self.check(address, input.len(), Access::Write)?;
+        for at in
+            (address & !(PAGE_SIZE - 1)..address + input.len() as u64).step_by(PAGE_SIZE as usize)
+        {
+            let frame = self.frame(at.max(address), Access::Write)?;
+            self.load_frame(frame, at.max(address))?;
+            frame.charge.ensure_write()?;
+        }
+        let mut done = 0;
+        while done < input.len() {
+            let frame = self.frame(address, Access::Write)?;
+            let offset = (address % PAGE_SIZE) as usize;
+            let len = (input.len() - done).min(PAGE_SIZE as usize - offset);
+            self.write_fragment(frame, offset, &input[done..done + len])?;
+            address += len as u64;
+            done += len;
+        }
+        Ok(())
+    }
+    fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError> {
+        if !address.is_multiple_of(4) {
+            return Err(MemoryError::Alignment(address));
+        }
+        let (frame, offset) = self.reached(address, 4, Access::Execute)?;
+        let mut bytes = [0; 4];
+        self.read_fragment(frame, offset, &mut bytes);
+        Ok(u32::from_le_bytes(bytes))
+    }
+    fn instruction_epochs(&self) -> Option<crate::InstructionEpochs<'_>> {
+        Some(crate::InstructionEpochs([
+            self.snapshot
+                .dynamic_code
+                .then_some(&*self.snapshot.code_epoch),
+            None, // backing_revision is immutable in this borrowed snapshot
+            self.snapshot.external_code.then(backing::external_epoch),
+        ]))
+    }
+    fn instruction_identity(&self) -> (u64, u64, u64) {
+        (
+            self.snapshot.identity,
+            self.snapshot.code_revision,
+            (if self.snapshot.dynamic_code {
+                self.snapshot.code_epoch.load(Ordering::Acquire)
+            } else {
+                0
+            })
+            .wrapping_add(self.snapshot.backing_revision)
+            .wrapping_add(if self.snapshot.external_code {
+                backing::external_revision()
+            } else {
+                0
+            }),
+        )
+    }
+    fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError> {
+        if !address.is_multiple_of(4) {
+            return Err(MemoryError::Alignment(address));
+        }
+        Memory::end(address, 4)?;
+        let frame = self.frame(address, Access::Execute)?;
+        Ok((
+            self.snapshot.identity,
+            frame.bytes.identity,
+            frame.bytes.instruction_revision(),
+        ))
+    }
+    fn atomic_update<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        update: impl FnOnce(&mut [u8]) -> (T, bool),
+    ) -> Result<T, MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        let (frame, offset) = self.reached(address, len, Access::Write)?;
+        if len == 0 || len > 16 {
+            return Err(MemoryError::InvalidRange);
+        }
+        if !frame.permissions.read {
+            return Err(MemoryError::Permission {
+                address,
+                access: Access::Read,
+            });
+        }
+        let mut guard = self.frame_guard(frame, offset, len);
+        self.ensure_resident(frame, address)?;
+        let (value, write) = update(guard.write(offset, len));
+        if write {
+            self.changed(frame, &mut guard, offset, len)
+        }
+        Ok(value)
+    }
+    fn exclusive_read(&mut self, address: u64, out: &mut [u8]) -> Result<u128, MemoryError> {
+        self.with_exclusive_read(address, out.len(), false, |bytes| {
+            out.copy_from_slice(bytes)
+        })
+        .map(|(_, token, _)| token)
+    }
+    fn exclusive_write(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        token: Option<u128>,
+    ) -> Result<bool, MemoryError> {
+        self.with_exclusive_write(address, bytes.len(), token, false, |out| {
+            out.copy_from_slice(bytes);
+            true
+        })
+        .map(|(written, _)| written)
+    }
+    fn fence(&self, order: Ordering) {
+        std::sync::atomic::fence(order)
+    }
+}
