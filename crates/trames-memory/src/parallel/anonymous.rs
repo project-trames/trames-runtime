@@ -72,12 +72,12 @@ impl Anonymous {
     }
     /// # Safety
     /// Complete idle execution set, inherited from View::try_private_epoch.
-    pub(super) unsafe fn prepare_stripes(&self) {
-        let visit = |range: &Range| {
+    pub(super) unsafe fn prepare_stripes(&self, invalidate: &mut impl FnMut(u64)) {
+        let mut visit = |range: &Range| {
             for shard in range.pages.iter() {
                 for frame in shard.read().values() {
                     // SAFETY: only original uniquely owned private frames qualify.
-                    unsafe { frame.prepare_stripes() };
+                    if unsafe { frame.prepare_stripes() } { invalidate(frame.base); }
                 }
             }
         };
@@ -508,8 +508,9 @@ impl Snapshot {
     #[inline]
     pub(super) fn frame_token(&self, token: usize) -> &Frame {
         if token & crate::anonymous::TOKEN != 0 {
-            // SAFETY: anonymous Frame pointers are owned by this Snapshot's
-            // insertion-only cache; a live View prevents unique replacement.
+            // SAFETY: pointers name this Snapshot's fixed-capacity explicit Frame
+            // chunks or insertion-only anonymous cache. Epoch invalidation
+            // precedes every joined move/replacement; live Views pin both.
             unsafe { &*((token & !crate::anonymous::TOKEN) as *const Frame) }
         } else {
             &self.frames[token]

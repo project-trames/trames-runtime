@@ -3,6 +3,37 @@
 use super::*;
 
 impl View {
+    fn atomic_update_guarded<const STAGED: bool, T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        update: impl FnOnce(&mut [u8]) -> (T, bool),
+    ) -> Result<T, MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        let (frame, offset) = self.reached(address, len, Access::Write)?;
+        if len == 0 || len > 16 {
+            return Err(MemoryError::InvalidRange);
+        }
+        if !frame.permissions.read {
+            return Err(MemoryError::Permission {
+                address,
+                access: Access::Read,
+            });
+        }
+        let mut guard = self.frame_guard(frame, offset, len);
+        self.ensure_resident(frame, address)?;
+        let (value, write) = if STAGED {
+            guard.staged_atomic(offset, len, update)
+        } else {
+            // Native ordered atomics must operate on the actual canonical
+            // address. Ordering an instruction on a temporary is insufficient.
+            update(guard.write(offset, len))
+        };
+        if write {
+            self.changed(frame, &mut guard, offset, len)
+        }
+        Ok(value)
+    }
     #[inline]
     pub(super) fn page_guard<'a>(
         &self,
@@ -91,6 +122,9 @@ impl View {
                 if frame.charge.write_ready() {
                     entry.tag |= Translation::RESIDENT;
                 }
+                if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
+                    entry.tag |= Translation::STRIPED;
+                }
                 if self.snapshot.fast_reads
                     && !self.hardware_mode
                     && !self.snapshot.hardware
@@ -125,9 +159,13 @@ impl View {
         if frame.write_error.is_some() {
             permissions.write = false;
         }
+        // Slots reserve fixed 256-element chunks; a live Snapshot never moves
+        // this Frame. Existing pointer tokens already cover anonymous Frames.
+        let pointer = frame as *const Frame as usize;
+        assert_eq!(pointer & crate::anonymous::TOKEN, 0);
         let mut entry = Translation::new(
             base,
-            index,
+            pointer | crate::anonymous::TOKEN,
             permissions,
             false,
             if self.hardware_mode {
@@ -138,6 +176,9 @@ impl View {
         );
         if frame.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
+        }
+        if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
+            entry.tag |= Translation::STRIPED;
         }
         if self.snapshot.fast_reads
             && !self.hardware_mode
@@ -184,7 +225,7 @@ impl View {
                     .copy_read(offset, out);
             } else {
                 let guard = self.frame_guard(frame, offset, out.len());
-                out.copy_from_slice(guard.read(offset, out.len()));
+                guard.copy_read_into(offset, out);
             }
         }
     }
@@ -342,7 +383,7 @@ impl View {
             self.changed(frame, &mut raw.ownership, offset, input.len());
         } else {
             let mut guard = self.frame_guard(frame, offset, input.len());
-            guard.write(offset, input.len()).copy_from_slice(input);
+            guard.copy_write_from(offset, input);
             self.changed(frame, &mut guard, offset, input.len());
         }
     }
@@ -520,7 +561,7 @@ impl CpuMemory for View {
         _acquire: bool,
         operation: impl FnOnce(&mut [u8]) -> (T, bool),
     ) -> Result<(T, bool), MemoryError> {
-        self.atomic_update(address, len, |bytes| {
+        self.atomic_update_guarded::<false, _>(address, len, |bytes| {
             let (value, written) = operation(bytes);
             ((value, true), written)
         })
@@ -900,7 +941,10 @@ impl CpuMemory for View {
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         if N != 0 && N <= PAGE_SIZE as usize - offset {
             let entry = self.operand_translation(address, Access::Write)?;
-            if matches!(N, 1 | 2 | 4 | 8 | 16) && self.mmu_write_entry(entry, offset, bytes) {
+            if matches!(N, 1 | 2 | 4 | 8 | 16)
+                && (self.software_write_entry(entry, offset, bytes)
+                    || self.mmu_write_entry(entry, offset, bytes))
+            {
                 return Ok(());
             }
             let frame = self.snapshot.frame_token(entry.frame);
@@ -1001,24 +1045,7 @@ impl CpuMemory for View {
         len: usize,
         update: impl FnOnce(&mut [u8]) -> (T, bool),
     ) -> Result<T, MemoryError> {
-        let address = address & 0x00ffffffffffffff;
-        let (frame, offset) = self.reached(address, len, Access::Write)?;
-        if len == 0 || len > 16 {
-            return Err(MemoryError::InvalidRange);
-        }
-        if !frame.permissions.read {
-            return Err(MemoryError::Permission {
-                address,
-                access: Access::Read,
-            });
-        }
-        let mut guard = self.frame_guard(frame, offset, len);
-        self.ensure_resident(frame, address)?;
-        let (value, write) = update(guard.write(offset, len));
-        if write {
-            self.changed(frame, &mut guard, offset, len)
-        }
-        Ok(value)
+        self.atomic_update_guarded::<true, T>(address, len, update)
     }
     fn exclusive_read(&mut self, address: u64, out: &mut [u8]) -> Result<u128, MemoryError> {
         self.with_exclusive_read(address, out.len(), false, |bytes| {

@@ -3,26 +3,121 @@
 //! Protected CPU aliases and scoped native operands retain their old address.
 use super::*;
 impl View {
-    /// Paid software RAM retains the original exact byte-region guard. Reading
-    /// its canonical bytes avoids a second CPU-alias dTLB and external call.
+    /// Exact same ownership as frame_guard, without an unnecessary hardware
+    /// storage match for a separately qualified canonical RAM pointer.
+    /// # Safety
+    /// The cached canonical row proves initialized Heap/Mapped/Zero RAM stable
+    /// for this Snapshot epoch; hardware/external storage cannot use this call.
+    #[inline(always)]
+    unsafe fn canonical_guard<'a>(
+        &self,
+        frame: &'a Frame,
+        offset: usize,
+        len: usize,
+        striped: bool,
+    ) -> page::Guard<'a> {
+        // SAFETY: the canonical capability was filled only after mutable RAM
+        // qualification and the immutable Snapshot pins that allocation.
+        let storage = unsafe { frame.bytes.mutable().unwrap_unchecked() };
+        let mode = self.private_mode as u8 & frame.private_access;
+        if mode != 0 {
+            // SAFETY: unchanged exclusive/immutable admission, same byte mask.
+            unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
+        } else {
+            // SAFETY: row selection is retired at the same cold backend epoch.
+            unsafe { storage.raw_lock_cached(offset, len, striped) }.ownership
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn qualify_software_read(
+        &self,
+        mut entry: Translation,
+        offset: usize,
+        len: usize,
+    ) -> Translation {
+        let frame = self.snapshot.frame_token(entry.frame);
+        if frame.bytes.mutable().is_none() {
+            if frame.bytes.constant.is_some() {
+                entry.tag &= !Translation::SOFTWARE_READ;
+            }
+        } else {
+            // Any owned region excludes a full storage transfer. Do not lock the
+            // entire page: a caller may hold another disjoint callback region.
+            let guard = self.frame_guard(frame, offset, len);
+            match guard.software_pointer() {
+                page::SoftwarePointer::Ready(pointer) => {
+                    entry.read_data = pointer as usize;
+                    entry.tag |= Translation::CANONICAL;
+                    // A deferred source can publish an already-striped page
+                    // after this row was filled with no resident storage.
+                    // Cache the loaded page's immutable domain, not that
+                    // earlier absence. Qualification holds original ownership.
+                    if frame.bytes.mutable().unwrap().is_striped() {
+                        entry.tag |= Translation::STRIPED;
+                    } else {
+                        entry.tag &= !Translation::STRIPED;
+                    }
+                }
+                page::SoftwarePointer::PendingZero => {}
+                page::SoftwarePointer::Unsupported => entry.tag &= !Translation::SOFTWARE_READ,
+            }
+        }
+        self.translations.entry(frame.base).set(entry);
+        entry
+    }
+    /// Canonical software RAM, retaining all original region RMWs/atomics.
     #[inline(always)]
     pub(super) fn software_read_entry<const N: usize>(
         &self,
-        entry: Translation,
+        mut entry: Translation,
         offset: usize,
     ) -> Option<[u8; N]> {
         let mask = Translation::SOFTWARE_READ | Translation::RESIDENT;
         if entry.tag & mask != mask {
             return None;
         }
+        if entry.tag & Translation::CANONICAL == 0 {
+            entry = self.qualify_software_read(entry, offset, N);
+            if entry.tag & Translation::CANONICAL == 0 {
+                return None;
+            }
+        }
         let frame = self.snapshot.frame_token(entry.frame);
-        // SOFTWARE_READ is filled only after original permission/error checks
-        // and excludes backed-read obligations. No repeated policy check here.
-        frame.bytes.mutable()?;
-        let guard = self.frame_guard(frame, offset, N);
-        // SAFETY: operand_translation checked permissions, caller checked the
-        // page bounds, and this original guard owns every touched byte region.
-        unsafe { guard.software_read_array(offset) }
+        // SAFETY: cold original permission/error checks, page bounds and paid
+        // stable pointer. Same original guard excludes all callback references.
+        let _guard = unsafe {
+            self.canonical_guard(frame, offset, N, entry.tag & Translation::STRIPED != 0)
+        };
+        Some(unsafe { crate::raw::read_array((entry.read_data as *const u8).add(offset)) })
+    }
+    #[inline(always)]
+    pub(super) fn software_write_entry<const N: usize>(
+        &self,
+        entry: Translation,
+        offset: usize,
+        bytes: [u8; N],
+    ) -> bool {
+        let mask = Translation::CANONICAL
+            | Translation::RESIDENT
+            | Translation::access_bit(Access::Write)
+            | Translation::access_bit(Access::Execute);
+        if entry.tag & mask != mask & !Translation::access_bit(Access::Execute) {
+            return false;
+        }
+        let frame = self.snapshot.frame_token(entry.frame);
+        // Retain the original relaxed write-admission check: fork can revoke
+        // it on retained Views even though their physical pointer remains live.
+        let mut guard = unsafe {
+            self.canonical_guard(frame, offset, N, entry.tag & Translation::STRIPED != 0)
+        };
+        if !frame.charge.write_ready() {
+            return false;
+        }
+        // SAFETY: same initialized writable range and original byte ownership.
+        unsafe { crate::raw::write_array((entry.read_data as *mut u8).add(offset), bytes) };
+        self.changed(frame, &mut guard, offset, N);
+        true
     }
     #[cold]
     #[inline(never)]
@@ -302,5 +397,235 @@ mod striped_admission_tests {
             assert_eq!(page.stripes.is_null(), !crate::acceleration::fast_paths());
         }
         assert_eq!(b.read_array::<8>(0x40000), Ok([73; 8]));
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn deferred_striped_source_uses_the_loaded_pages_lock_domain() {
+        struct Source(Arc<crate::SharedPage>);
+        impl crate::PageSource for Source {
+            fn load(&self) -> Result<Arc<crate::SharedPage>, MemoryError> { Ok(self.0.clone()) }
+        }
+        impl crate::PageBacking for Source {
+            fn charge_reads(&self) -> bool { false }
+            fn parallel_key(&self) -> Option<(u64, u64)> { Some((0x73_2b2, 0)) }
+            fn page_source(&self) -> Option<Arc<dyn crate::PageSource>> {
+                Some(Arc::new(Source(self.0.clone())))
+            }
+            fn check(&self, _: u64) -> Result<(), MemoryError> { Ok(()) }
+            fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+                self.0.with_read(offset, out.len(), |bytes| out.copy_from_slice(bytes)); Ok(())
+            }
+            fn write(&self, offset: usize, input: &[u8]) -> Result<(), MemoryError> {
+                self.0.with_write(offset, input.len(), |bytes| bytes.copy_from_slice(input)); Ok(())
+            }
+            fn sync(&self) -> Result<(), MemoryError> { Ok(()) }
+            fn version(&self) -> u64 { 0 }
+            fn writable(&self) -> bool { true }
+            fn next_page(&self, _: u64) -> Result<Arc<dyn crate::PageBacking>, MemoryError> {
+                Err(MemoryError::InvalidRange)
+            }
+        }
+        let page = Arc::new(crate::SharedPage::new([73; PAGE_SIZE as usize]));
+        // SAFETY: sole unpublished owner, before provider or VM publication.
+        unsafe { page.prepare_stripes(); }
+        let mut m = Memory::default();
+        m.map_backed(0x40000, vec![Arc::new(Source(page.clone()))], true, Permissions::RW, false).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        v.operand_translation(0x40000, Access::Read).unwrap();
+        let frame = v.frame(0x40000, Access::Read).unwrap();
+        assert!(frame.bytes.mutable().is_none(), "exercise deferred physical storage");
+        v.write_array(0x40000, [73; 8]).unwrap();
+        assert_eq!(v.read_array::<8>(0x40000), Ok([73; 8]));
+        // Hold raw metadata ownership only, so a hypothetical wrong-domain
+        // reader does not race a byte mutation or a Rust guest reference.
+        let guard = page.raw_lock(0, 8);
+        let (entered, enter) = std::sync::mpsc::channel();
+        let (complete, completed) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            complete.send(v.read_array::<8>(0x40000)).unwrap();
+        });
+        enter.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let early = completed.recv_timeout(std::time::Duration::from_millis(30)).ok();
+        let escaped = early.is_some();
+        drop(guard);
+        let output = early.unwrap_or_else(|| completed.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        reader.join().unwrap();
+        assert!(!escaped, "deferred canonical row bypassed the loaded stripe domain");
+        assert_eq!(output, Ok([73; 8]));
+    }
+    #[test]
+    fn disjoint_native_callback_can_reenter_a_cold_canonical_read() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut m = Memory::default();
+            m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write(0x40000, &[73; 128]).unwrap();
+            let v = m.parallel_view(&mut Registry::default()).unwrap();
+            // The existing callback owns region zero. A cold read of region
+            // one must not upgrade qualification to a whole-page acquisition.
+            let output = v
+                .with_read_chunk(0x40000, 8, |bytes| {
+                    assert_eq!(bytes, [73; 8]);
+                    v.read_array::<8>(0x40040).unwrap()
+                })
+                .unwrap();
+            send.send(output.0).unwrap();
+        });
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            [73; 8]
+        );
+        worker.join().unwrap();
+    }
+    #[test]
+    fn cached_shared_read_pointer_preserves_write_permission_and_code_publication() {
+        let mut m = Memory::default();
+        m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x40000, [41; 16]).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        assert_eq!(
+            v.read_array::<16>(0x40001),
+            Ok([41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 0])
+        );
+        v.write_array(0x40003, [73; 16]).unwrap();
+        assert_eq!(v.read_array::<16>(0x40003), Ok([73; 16]));
+        drop(v);
+        m.commit_parallel().unwrap();
+        m.protect(0x40000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        assert!(v.write_array(0x40000, [0; 4]).is_err());
+    }
+
+    #[test]
+    fn cached_executable_data_read_does_not_bypass_instruction_publication() {
+        let mut m = Memory::default();
+        m.map(
+            0x40000,
+            PAGE_SIZE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        m.write_array(0x40000, 0xd503201fu32.to_le_bytes()).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        assert_eq!(v.read_array::<4>(0x40000), Ok(0xd503201fu32.to_le_bytes()));
+        let before = v.instruction_identity();
+        v.write_array(0x40000, 0xd65f03c0u32.to_le_bytes()).unwrap();
+        assert_ne!(v.instruction_identity(), before);
+        assert_eq!(v.fetch_u32(0x40000), Ok(0xd65f03c0));
+    }
+
+    #[test]
+    #[cfg(feature = "native-code")]
+    fn ordered_native_atomic_callback_keeps_the_actual_canonical_address() {
+        let mut m = Memory::default();
+        m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x40000, [41; 8]).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        let expected = {
+            let frame = v.frame(0x40000, Access::Read).unwrap();
+            let guard = v.frame_guard(frame, 0, 8);
+            match guard.software_pointer() {
+                page::SoftwarePointer::Ready(pointer) => pointer as usize,
+                _ => panic!("ordinary initialized RAM"),
+            }
+        };
+        // Only address identity is compared, never dereferenced after a loan.
+        let (pointer, direct) = v
+            .cpu_atomic_chunk(0x40000, 8, true, true, |bytes| {
+                let pointer = bytes.as_ptr() as usize;
+                bytes.fill(73);
+                (pointer, true)
+            })
+            .unwrap();
+        assert!(direct);
+        assert_eq!(
+            pointer, expected,
+            "native ordering must target actual guest RAM"
+        );
+        assert_eq!(v.read_array::<8>(0x40000), Ok([73; 8]));
+    }
+
+    #[test]
+    fn cached_active_and_spare_rows_cannot_keep_the_old_lock_domain() {
+        for spare in [false, true] {
+            let mut m = Memory::default();
+            m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write_array(0x40000, [73; 8]).unwrap();
+            let mut registry = Registry::default();
+            let mut a = m.parallel_view(&mut registry).unwrap();
+            let mut b = a.clone();
+            let c = a.clone();
+            // Warm canonical rows in both active tables and one spare that
+            // will not participate in the upcoming physical backend handoff.
+            for v in [&a, &b, &c] {
+                assert_eq!(v.read_array::<8>(0x40000), Ok([73; 8]));
+            }
+            drop(c);
+            // SAFETY: complete idle actor set; source is controlled and idle.
+            assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+            let (a, b, _parked) = if spare {
+                drop((a, b));
+                let a = m.parallel_view(&mut registry).unwrap();
+                let parked = m.parallel_view(&mut registry).unwrap();
+                // LIFO pool: this consumes the earlier spare, not one of the
+                // recently retagged active tables. Its old epoch must retire.
+                let b = m.parallel_view(&mut registry).unwrap();
+                (a, b, Some(parked))
+            } else {
+                (a, b, None)
+            };
+            let (locked, held) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let frame = a.frame(0x40000, Access::Read).unwrap();
+                // Metadata/raw ownership only: no guest slice or mutation,
+                // including in the hypothetical wrong-domain implementation.
+                let guard = frame.bytes.mutable().unwrap().raw_lock(0, 8);
+                locked.send(()).unwrap();
+                released
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                drop(guard);
+            });
+            held.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let (enter, entered) = std::sync::mpsc::channel();
+            let (complete, completed) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                enter.send(()).unwrap();
+                complete.send(b.read_array::<8>(0x40000)).unwrap();
+            });
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let early = completed
+                .recv_timeout(std::time::Duration::from_millis(30))
+                .ok();
+            let escaped = early.is_some();
+            release.send(()).unwrap();
+            let output = early.unwrap_or_else(|| {
+                completed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+            });
+            writer.join().unwrap();
+            reader.join().unwrap();
+            assert!(
+                !escaped,
+                "cached row bypassed the currently owned region, spare={spare}"
+            );
+            assert_eq!(output, Ok([73; 8]));
+        }
     }
 }

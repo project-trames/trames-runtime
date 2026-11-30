@@ -1468,3 +1468,11 @@ NativeOperand's protected CPU alias retain their original contracts.
 Backend activation happens only with the complete idle execution set; new Frame
 metadata schedules later admission, not a counter on ordinary stores. Selected
 pages retain the same immutable physical backend across later publication.
+
+
+## Next-round 2B-2: canonical RAM rows and remaining raw boundary
+
+[Pointer/epoch proof, once-only atomic staging, canonical ordering and unfinished
+unleased-RW proof](canonical-ram-rows.md). Scalar/bulk helpers form no guest slice,
+but all original regions remain. Opaque/ordered/native callbacks are not uniformly
+small or repeatable, so no blanket zero-RMW provider admission is claimed.

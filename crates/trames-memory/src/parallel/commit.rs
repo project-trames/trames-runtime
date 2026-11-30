@@ -584,7 +584,7 @@ impl Memory {
         );
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
-            tlb_epoch: 0,
+            tlb_epoch: AtomicU64::new(0),
             tlbs: parking_lot::Mutex::new(Vec::new()),
             reuse_tlb: crate::acceleration::reuse_tlb(),
             idempotent_exports: crate::acceleration::idempotent_exports(),

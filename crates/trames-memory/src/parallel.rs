@@ -332,14 +332,15 @@ pub(super) struct Frame {
 impl Frame {
     /// # Safety
     /// Every actor of this VM is idle under try_private_epoch's original contract.
-    unsafe fn prepare_stripes(&self) {
+    unsafe fn prepare_stripes(&self) -> bool {
         if self.permissions.write && self.private_access & PrivateMode::Exclusive as u8 != 0 {
             if let Some(page) = self.bytes.mutable() {
                 // SAFETY: original physical uniqueness excludes other VMs,
                 // backing providers and retained byte capabilities.
-                unsafe { page.prepare_stripes() };
+                return unsafe { page.prepare_stripes() };
             }
         }
+        false
     }
     fn lazy_cpu_address(&self) -> usize {
         #[cfg(feature = "native-code")]
@@ -446,7 +447,7 @@ pub(super) struct Snapshot {
     reservations: BTreeMap<u64, u64>,
     code_epoch: Arc<AtomicU64>,
     users: Arc<Users>,
-    tlb_epoch: u64,
+    tlb_epoch: AtomicU64,
     tlbs: parking_lot::Mutex<Vec<translation::Retired>>,
     reuse_tlb: bool,
     idempotent_exports: bool,
@@ -546,7 +547,7 @@ impl View {
         nodes: vma_policy::NodePolicies,
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
-        let cached_tlb_epoch = snapshot.tlb_epoch;
+        let cached_tlb_epoch = snapshot.tlb_epoch.load(Ordering::Relaxed);
         let translations = snapshot.take_tlb();
         Self {
             snapshot,
@@ -623,27 +624,41 @@ impl View {
         {
             return false;
         }
+        let mut reset_epoch = None;
         if views.len() > 1 && first.snapshot.fast_reads {
             let snapshot = &first.snapshot;
             let anonymous_epoch = snapshot.anonymous.frame_generation();
-            if snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != snapshot.tlb_epoch
+            let epoch = snapshot.tlb_epoch.load(Ordering::Relaxed);
+            if snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
                 || snapshot.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch
             {
-                // SAFETY: complete idle execution set and private_access prove
-                // these physical pages have no retained pin/foreign byte actor.
+                let mut changed = false;
+                let mut invalidate = |base| {
+                    changed = true;
+                    // Only affected cells, not whole 64KiB tables. All these
+                    // worker-local Cells belong to this complete idle cohort.
+                    for view in views.iter() { view.clear_cached_page(base); }
+                };
+                // SAFETY: original complete idle/physical-private admission.
                 unsafe {
-                    for frame in first.snapshot.frames.iter() {
-                        frame.prepare_stripes();
+                    for frame in snapshot.frames.iter() {
+                        if frame.prepare_stripes() { invalidate(frame.base); }
                     }
-                    first.snapshot.anonymous.prepare_stripes();
+                    snapshot.anonymous.prepare_stripes(&mut invalidate);
                 }
-                snapshot
-                    .striped_tlb_epoch
-                    .store(snapshot.tlb_epoch, Ordering::Relaxed);
-                snapshot
-                    .striped_anonymous_epoch
-                    .store(anonymous_epoch, Ordering::Relaxed);
+                let epoch = if changed {
+                    // SAFETY: every affected active cell was cleared; cached
+                    // epochs below retag all actors before releasing the cohort.
+                    let epoch = unsafe { snapshot.invalidate_admitted_tlb_epoch() };
+                    reset_epoch = Some(epoch);
+                    epoch
+                } else { epoch };
+                snapshot.striped_tlb_epoch.store(epoch, Ordering::Relaxed);
+                snapshot.striped_anonymous_epoch.store(anonymous_epoch, Ordering::Relaxed);
             }
+        }
+        if let Some(epoch) = reset_epoch {
+            for view in views.iter_mut() { view.cached_tlb_epoch = epoch; }
         }
         let mode = if views.len() == 1 {
             PrivateMode::Exclusive

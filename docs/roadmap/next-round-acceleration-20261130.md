@@ -24,8 +24,8 @@ remain supported. Ordinary accesses never parse configuration.
 
 | Track | Subphases | Status |
 | --- | --- | --- |
-| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained; next track is memory 2A |
-| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A and 2B-1 delivered; 2B-2 next |
+| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained |
+| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A / 2B-1 delivered; 2B-2 canonical foundation delivered, unleased zero-RMW gap retained |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
 | 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
@@ -233,3 +233,29 @@ Memory native 340/344, default 317/320 (three original ignores), actual Linux JI
 strict lint pass. Existing test-lint exceptions remain a Track-6 debt. Next 2B-2
 must audit guest references and atomicity against ordinary stores; stripes alone
 do not supply that proof. Preserve all original performance misses and metrics.
+
+
+## Memory 2B-2 / track boundary delivery
+
+[Full evidence, failures, extra costs and rollback](../validation/memory-2b2-20261130.md).
+Canonical software scalar rows avoid repeated Frame/slab/Bytes/backend lookup;
+exact-width raw access retains original region/private ownership. No new row or
+page metadata bytes, per-store instrumentation or fences. Opaque <=16B generic
+callbacks stage once under the original guard; native ordered operations retain
+actual canonical addresses. Original complete idle admission retires matching
+active/old-spare rows; deferred source qualification refreshes the actual loaded
+backend. Deliberate refresh removal reproduces a held-stripe bypass; fixed.
+
+112 same-source four-alternating frozen runs. Original B2 Guarded 1.533x Apple /
+1.490x Linux; original B3 one-worker 1.365x/1.530x, four-worker 1.001x/1.132x.
+Admitted B4 additional two/four-worker gains 1.668x/1.589x Apple and
+1.673x/1.564x Linux; scaling 1.495x/1.517x. Apple admitted B3 four-worker -0.67%,
+keep enabled; original B4 still misses >=3x. No blanket zero-RMW/JIT <=1.25x claim.
+Arbitrary references and opaque FnOnce atomic-vs-store linearizability remain
+concrete proof/API gaps, not solved by slice_active or a dirty bit. Continue JIT.
+
+Native-code memory 348/352, default 324/327 (three original ignores), six
+integrations and interpreter 83 each; real Linux JIT 138/four ignores; final
+instrumented-std TSan 103/116 (one manual ignore). Production strict lint, named
+baseline test-lint exceptions, four products and iOS dual targets pass. No new
+VFS/network/graphics or physical-device acceptance claim. Track 6 owns lint debt.

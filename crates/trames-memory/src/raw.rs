@@ -152,6 +152,45 @@ pub(crate) unsafe fn read_array<const N: usize>(source: *const u8) -> [u8; N] {
     }
 }
 
+/// Exact-width ordinary store; initialized private host input, no guest slice.
+/// # Safety
+/// The complete destination is live/writable under the original region/epoch
+/// ownership. No overlapping Rust byte borrow or hardware relocation may run.
+#[inline(always)]
+pub(crate) unsafe fn write_array<const N: usize>(destination: *mut u8, bytes: [u8; N]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::asm;
+        macro_rules! scalar {
+            ($width:literal, $input:ty, $store:literal $(, $cast:ty)?) => {
+                if N == $width {
+                    // SAFETY: exactly N initialized host bytes, then exactly
+                    // N guest bytes. No release/acquire or fence is introduced.
+                    unsafe {
+                        let value = bytes.as_ptr().cast::<$input>().read_unaligned() $(as $cast)?;
+                        asm!($store, destination=in(reg) destination, value=in(reg) value,
+                            options(nostack, preserves_flags));
+                    }
+                    return;
+                }
+            };
+        }
+        scalar!(1,u8,"strb {value:w}, [{destination}]",u32);
+        scalar!(2,u16,"strh {value:w}, [{destination}]",u32);
+        scalar!(4,u32,"str {value:w}, [{destination}]");
+        scalar!(8,u64,"str {value:x}, [{destination}]");
+        if N == 16 {
+            unsafe { asm!("ldr q0, [{source}]", "str q0, [{destination}]",
+                source=in(reg) bytes.as_ptr(), destination=in(reg) destination,
+                out("v0") _, options(nostack, preserves_flags)); }
+            return;
+        }
+    }
+    // SAFETY: exact live input/output. Other architectures keep raw::copy's
+    // original platform and concurrency contract, under the same guard.
+    unsafe { copy(bytes.as_ptr(), destination, N) };
+}
+
 macro_rules! publication_word {
     ($load:ident, $store:ident, $ty:ty, $atomic:ident, $arm_load:literal, $arm_store:literal, $x86_load:literal, $x86_store:literal) => {
         /// An aligned guest protocol word with its original acquire publication order.
@@ -279,5 +318,26 @@ mod scalar_tests {
         check!(8);
         check!(16);
         check!(32);
+    }
+}
+
+#[cfg(test)]
+mod scalar_write_tests {
+    #[test]
+    fn exact_width_writes_preserve_unaligned_values_and_adjacent_host_bytes() {
+        macro_rules! check {
+            ($n:literal) => {
+                for at in [1,65-$n] {
+                    let mut bytes=[0xa5;65];
+                    let value=std::array::from_fn::<_, $n, _>(|i|(i*19) as u8);
+                    // SAFETY: initialized private host buffers, exact live range.
+                    unsafe {super::write_array(bytes.as_mut_ptr().add(at),value)};
+                    assert_eq!(bytes[at..at+$n],value);
+                    assert!(bytes[..at].iter().all(|&x|x==0xa5));
+                    assert!(bytes[at+$n..].iter().all(|&x|x==0xa5));
+                }
+            };
+        }
+        check!(1);check!(2);check!(4);check!(8);check!(16);check!(32);
     }
 }

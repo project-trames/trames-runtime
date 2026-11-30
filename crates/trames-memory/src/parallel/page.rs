@@ -8,6 +8,7 @@ use std::{
 };
 
 mod stripes;
+mod staged;
 
 const REGION: usize = 64;
 const PAGE: usize = PAGE_SIZE as usize;
@@ -561,7 +562,24 @@ impl MutablePage {
         self.raw_mask(mask(offset, len))
     }
     pub(crate) fn raw_mask(&self, mask: u64) -> RawGuard<'_> {
-        let regions = self.lock_regions(mask);
+        Self::raw_regions(self.lock_regions(mask))
+    }
+    /// # Safety
+    /// Backend is the checked row's immutable epoch-qualified selection. No
+    /// backend publication may occur until the whole cohort retires/invalidates.
+    #[inline(always)]
+    pub(super) unsafe fn raw_lock_cached(&self, offset: usize, len: usize, striped: bool) -> RawGuard<'_> {
+        let mask = mask(offset, len);
+        let regions = if striped {
+            // SAFETY: selected stripe capability was filled while this same
+            // immutable physical backend was present and remains pinned.
+            let stripes = unsafe { self.stripes().unwrap_unchecked() };
+            self.lock_stripes(stripes, mask)
+        } else { self.lock_regions_word(mask) };
+        Self::raw_regions(regions)
+    }
+    #[inline(always)]
+    fn raw_regions<'a>(regions: Regions<'a>) -> RawGuard<'a> {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let ownership = Guard {
             page: regions.page,
@@ -690,11 +708,11 @@ impl MutablePage {
     /// Complete original VM private-epoch admission: no byte actor, monitor,
     /// native loan, retained pin or other VM may access this physical page.
     /// No old lock-domain operation can resume after publishing this backend.
-    pub(super) unsafe fn prepare_stripes(&self) {
+    pub(super) unsafe fn prepare_stripes(&self) -> bool {
         if !matches!(self.storage(), Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }) {
             // Existing external/hardware actors have a separate lifetime gate;
             // never switch their currently published lock backend here.
-            return;
+            return false;
         }
         // SAFETY: caller owns the cold metadata handoff. After publication the
         // Option and Box address remain immutable until this page is dropped.
@@ -702,7 +720,9 @@ impl MutablePage {
         if stripes.is_none() {
             debug_assert_eq!(self.held.load(Ordering::Relaxed), 0);
             *stripes = Some(Box::new(stripes::Stripes::new()));
+            return true;
         }
+        false
     }
     #[inline]
     fn stripes(&self) -> Option<&stripes::Stripes> {
@@ -720,14 +740,21 @@ impl MutablePage {
             self.held.fetch_and(!mask, Ordering::Release);
         }
     }
+    pub(super) fn is_striped(&self) -> bool { self.stripes().is_some() }
+    #[inline(always)]
+    fn lock_stripes<'a>(&'a self, stripes: &stripes::Stripes, mask: u64) -> Regions<'a> {
+        stripes.lock(mask);
+        #[cfg(test)]
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        Regions::new(self, mask, true)
+    }
     #[inline(always)]
     fn lock_regions(&self, mask: u64) -> Regions<'_> {
-        if let Some(stripes) = self.stripes() {
-            stripes.lock(mask);
-            #[cfg(test)]
-            self.acquisitions.fetch_add(1, Ordering::Relaxed);
-            return Regions::new(self, mask, true);
-        }
+        if let Some(stripes) = self.stripes() { self.lock_stripes(stripes, mask) }
+        else { self.lock_regions_word(mask) }
+    }
+    #[inline(always)]
+    fn lock_regions_word(&self, mask: u64) -> Regions<'_> {
         if mask.is_power_of_two() && self.held.fetch_or(mask, Ordering::Acquire) & mask == 0 {
             #[cfg(test)]
             self.acquisitions.fetch_add(1, Ordering::Relaxed);
@@ -894,6 +921,11 @@ impl RawGuard<'_> {
 // value at two words on supported 64-bit hosts. map_addr preserves provenance;
 // no tagged pointer is dereferenced or exposed outside this scoped guard.
 const _: () = assert!(std::mem::align_of::<MutablePage>() >= 8);
+pub(super) enum SoftwarePointer {
+    Ready(*const u8),
+    PendingZero,
+    Unsupported,
+}
 pub(crate) struct Guard<'a> {
     page: *const MutablePage,
     mask: u64,
@@ -990,29 +1022,36 @@ impl<'a> Guard<'a> {
             _ => None,
         }
     }
-    /// Canonical initialized software RAM under the original range ownership.
-    /// External/hardware providers retain their original fault/borrow boundary.
-    ///
-    /// # Safety
-    /// offset..offset+N is page-contained and covered by this live Guard.
-    #[inline(always)]
-    pub(super) unsafe fn software_read_array<const N: usize>(
-        &self,
-        offset: usize,
-    ) -> Option<[u8; N]> {
-        let pointer = match self.page().storage() {
-            Bytes::Heap(bytes) => bytes.as_ptr().cast::<u8>(),
+    /// Stable initialized RAM geometry under the current region ownership.
+    /// No guest byte reference; external/hardware storage is never admitted.
+    pub(super) fn software_pointer(&self) -> SoftwarePointer {
+        match self.page().storage() {
+            Bytes::Heap(bytes) => SoftwarePointer::Ready(bytes.as_ptr().cast::<u8>()),
             Bytes::Mapped { owner, offset, .. } => {
-                owner.kernel.as_ptr().wrapping_add(*offset).cast_const()
+                SoftwarePointer::Ready(owner.kernel.as_ptr().wrapping_add(*offset).cast_const())
             }
-            Bytes::Zero(zero) => zero.storage.get()?.pointer().cast::<u8>(),
-            _ => return None,
-        };
-        // SAFETY: range and synchronization are the caller's original guard;
-        // no guest reference is made, and these owners pin initialized bytes.
-        // Inline asm preserves ordinary ARM widths even if a hardware actor
-        // can write these bytes; no LLVM concurrent guest load is constructed.
-        Some(unsafe { crate::raw::read_array(pointer.add(offset)) })
+            Bytes::Zero(zero) => zero.storage.get().map_or(SoftwarePointer::PendingZero,
+                |bytes| SoftwarePointer::Ready(bytes.pointer().cast::<u8>())),
+            _ => SoftwarePointer::Unsupported,
+        }
+    }
+    /// Checked ordinary transfer without constructing a reference into RAM.
+    #[inline]
+    pub(super) fn copy_read_into(&self, offset: usize, out: &mut [u8]) {
+        self.covers(offset, out.len());
+        // SAFETY: original complete region/hardware ownership and exact bounds;
+        // output retains its caller's existing exclusive ownership.
+        unsafe { crate::raw::copy(self.page().storage().as_ptr().cast::<u8>().add(offset),
+            out.as_mut_ptr(), out.len()) };
+    }
+    #[inline]
+    pub(super) fn copy_write_from(&mut self, offset: usize, input: &[u8]) {
+        debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
+        self.covers(offset, input.len());
+        // SAFETY: original writable ownership and nonoverlapping caller input; first-zero
+        // materialization keeps its existing OnceLock and charge admission.
+        unsafe { crate::raw::copy(input.as_ptr(),
+            self.page().storage().write_ptr(&self.page().unmaterialized).add(offset), input.len()) };
     }
     #[inline]
     pub fn read(&self, offset: usize, len: usize) -> &[u8] {
@@ -1022,6 +1061,11 @@ impl<'a> Guard<'a> {
         unsafe {
             std::slice::from_raw_parts(self.page().storage().as_ptr().cast::<u8>().add(offset), len)
         }
+    }
+    fn write_pointer(&mut self, offset: usize, len: usize) -> *mut u8 {
+        debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
+        self.covers(offset, len);
+        self.page().storage().write_ptr(&self.page().unmaterialized).wrapping_add(offset)
     }
     pub fn write(&mut self, offset: usize, len: usize) -> &mut [u8] {
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");

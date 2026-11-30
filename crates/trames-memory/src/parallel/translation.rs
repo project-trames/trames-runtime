@@ -16,6 +16,9 @@ impl Entry {
     pub(super) const READ_SHIFT: u32 = 6;
     pub(super) const CHECK_SHIFT: u32 = 8;
     pub(super) const SOFTWARE_READ: u64 = 1024;
+    pub(super) const CANONICAL: u64 = 2048;
+    // Coordinator BACKED bit is unused in worker hardware accessors.
+    pub(super) const STRIPED: u64 = 8;
     pub(super) const EMPTY: Self = Self {
         tag: 0,
         frame: 0,
@@ -113,15 +116,27 @@ pub(super) struct Retired {
 }
 impl Snapshot {
     pub(super) fn invalidate_tlb_epoch(&mut self) {
-        self.tlb_epoch = self.tlb_epoch.wrapping_add(1);
-        if self.tlb_epoch == 0 {
+        let epoch = self.tlb_epoch.get_mut();
+        *epoch = epoch.wrapping_add(1);
+        if *epoch == 0 {
             self.tlbs.get_mut().clear();
         }
+    }
+    /// # Safety
+    /// Only the original complete idle admission may update this epoch through
+    /// shared Snapshot ownership. Matching active rows must be invalidated and
+    /// every admitted View retagged before any byte actor can resume.
+    pub(super) unsafe fn invalidate_admitted_tlb_epoch(&self) -> u64 {
+        let epoch = self.tlb_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        // One cold load/store, not an ordinary-access counter/RMW or fence.
+        self.tlb_epoch.store(epoch, Ordering::Relaxed);
+        if epoch == 0 { self.tlbs.lock().clear(); }
+        epoch
     }
     pub(super) fn take_tlb(&self) -> Table {
         if self.reuse_tlb {
             if let Some(mut retired) = self.tlbs.lock().pop() {
-                if retired.epoch != self.tlb_epoch || retired.hardware {
+                if retired.epoch != self.tlb_epoch.load(Ordering::Relaxed) || retired.hardware {
                     retired.table.clear();
                 }
                 return retired.table;
@@ -148,6 +163,10 @@ impl View {
                 });
             }
         }
+    }
+    pub(super) fn clear_cached_page(&self, base: u64) {
+        let row = self.translations.entry(base);
+        if row.get().matches(base, Translation::VALID) { row.set(Translation::EMPTY); }
     }
     pub(super) fn clear_tlb(&mut self) {
         self.translations.clear();
