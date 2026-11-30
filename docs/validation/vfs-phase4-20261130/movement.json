@@ -1,0 +1,66 @@
+{
+  "base_runtime": "0b7c1d8f2dff79aef466a84afbd2d7f5dcb0a405",
+  "root_before_lines": 6847,
+  "root_after_lines": 1718,
+  "base_lib_sha256": "4ad77a5ccb19fcd56b7a34a568dc2f940825d4d92d74324dfd50631dbae0729e",
+  "root_after_sha256": "28fc45091a4d33a61e605ff44a0d9561f38d49ca5625e11d4b35f624a8d563da",
+  "scope": "Exactly the original contiguous Vfs impl split into seven modules; private methods become pub(super) only to preserve original root/sibling access; canonical entire fragment equality includes function bodies, signatures, attributes, comments and string contents.",
+  "sections": [
+    {
+      "module": "descriptor_ops",
+      "original_fragment_sha256": "ad02e2eeaee86efc4f04e9db83e6cc5710a70c82dc62c444677b9da87209dc9b",
+      "canonical_original_sha256": "d9a51e3fc28b5d48a9af58111ace826188b4b920e4a5f1f3ca9cf1256f46a38b",
+      "canonical_moved_sha256": "d9a51e3fc28b5d48a9af58111ace826188b4b920e4a5f1f3ca9cf1256f46a38b",
+      "private_methods_exposed_to_original_parent": 9,
+      "lines": 416
+    },
+    {
+      "module": "namespace_lookup",
+      "original_fragment_sha256": "145bde8e8b9790210bb47269377bd4a8b33a4d7aa874d1b8e521d793a0610f56",
+      "canonical_original_sha256": "bcf54d54c33f9815ce5b14f4c2ad9d1d665300fd6d27910fdf23ba3955936ae3",
+      "canonical_moved_sha256": "bcf54d54c33f9815ce5b14f4c2ad9d1d665300fd6d27910fdf23ba3955936ae3",
+      "private_methods_exposed_to_original_parent": 27,
+      "lines": 1396
+    },
+    {
+      "module": "namespace_edit",
+      "original_fragment_sha256": "5945ae911e946b2c53468782216f29cf3c38fbcd72840d61a75a240345dedf9a",
+      "canonical_original_sha256": "06582cfb48123eec75957ab6537444e171b59d91c7898df1b8c9241f75fc15b7",
+      "canonical_moved_sha256": "06582cfb48123eec75957ab6537444e171b59d91c7898df1b8c9241f75fc15b7",
+      "private_methods_exposed_to_original_parent": 9,
+      "lines": 619
+    },
+    {
+      "module": "open_ops",
+      "original_fragment_sha256": "6ea69f0b9707a4d2b1cdbe604cc2ed7774853cabfd6f4192d400c3968fdba7a1",
+      "canonical_original_sha256": "472708fab044fc78f343be280e071cd2f205cfbd5e44ca2afbfba988af17f5a8",
+      "canonical_moved_sha256": "472708fab044fc78f343be280e071cd2f205cfbd5e44ca2afbfba988af17f5a8",
+      "private_methods_exposed_to_original_parent": 5,
+      "lines": 888
+    },
+    {
+      "module": "file_ops",
+      "original_fragment_sha256": "294ece711c917498c9ab54f35f05c6c14e2eecd1d702471c0ec128cadf3e2e70",
+      "canonical_original_sha256": "85d9f4f8ca1ca1276c9870a13cf11459f37fc3eadfffd0f457f02f03fb50959e",
+      "canonical_moved_sha256": "85d9f4f8ca1ca1276c9870a13cf11459f37fc3eadfffd0f457f02f03fb50959e",
+      "private_methods_exposed_to_original_parent": 11,
+      "lines": 1162
+    },
+    {
+      "module": "stat_ops",
+      "original_fragment_sha256": "e42ab3746d70f85ecdb1608f95499e5b2f31525a42de12ac6690e7208b0f1187",
+      "canonical_original_sha256": "6a5d94b26e36a0c98259be3eccf978d8776fe1315cf8dcce4c84b267e56da231",
+      "canonical_moved_sha256": "6a5d94b26e36a0c98259be3eccf978d8776fe1315cf8dcce4c84b267e56da231",
+      "private_methods_exposed_to_original_parent": 7,
+      "lines": 392
+    },
+    {
+      "module": "directory_ops",
+      "original_fragment_sha256": "708c292ab1ed8d45e9d3d740f337cc6e843b628adea0e13e3b955ca4cdb18315",
+      "canonical_original_sha256": "e9cb50b904facbe502a16d303bcdbffa16e3d908ad0cf7168537a995d4514983",
+      "canonical_moved_sha256": "e9cb50b904facbe502a16d303bcdbffa16e3d908ad0cf7168537a995d4514983",
+      "private_methods_exposed_to_original_parent": 4,
+      "lines": 262
+    }
+  ]
+}

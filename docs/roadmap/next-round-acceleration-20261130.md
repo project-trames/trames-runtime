@@ -24,7 +24,7 @@ remain supported. Ordinary accesses never parse configuration.
 
 | Track | Subphases | Status |
 | --- | --- | --- |
-| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–3 delivered; Phase 4 pure structure prepared, body equivalence verified, cross-host type checks in progress |
+| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained; next track is memory 2A |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | Pending |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
@@ -163,3 +163,31 @@ Phase 4 is separate unstaged body movement: 5135 Vfs implementation lines split
 into seven modules; root 6847 -> 1718 lines. Canonical full-fragment equality
 covers bodies, signatures, attributes, comments and strings after mechanical
 parent-private visibility adjustment. No P4 source was linked into P3 measures.
+
+## VFS Phase 4 / track boundary delivery
+
+[Pure movement proof and full receipt](../validation/vfs-phase4-20261130.md).
+5135 implementation lines moved into seven modules; lib.rs 6847 -> 1718. Exact
+canonical full-fragment equality verified, only 72 root-private -> parent-private
+visibility changes. Remaining actual namespace structural writes are retained;
+Phase 2 already removed the demonstrated hot metadata write/invalidation.
+
+Clean full VFS suites Apple 1323 / Linux 1332 (two original ignores), direct 410
+(one ignore) each; strict lint, four products and iOS targets pass. Boundary
+interpreter 83 each, default memory 305/308 (three ignores), native 10 each,
+Vulkan 76/77 (27/14 ignores), real Linux native-aarch64 JIT 136 (four ignores).
+Default JIT zero-test fallback is not counted as native coverage; Apple remains
+its original platform fallback. Phase-3 Linux store-reopen EBUSY does not repeat
+in the clean full suite, without altering production retries or test assertions.
+
+Four alternating frozen P3/P4 cohorts: throughput roughly flat with retained
+formal negatives (Apple M4 -3.6%, private stat -2.1%; Linux M1 -2.7%). Isolated
+Apple M4 control is 1.042x, not reproducing the formal miss; cause unproved.
+Benchmark text Apple -448B / Linux +4032B confirms binary identity is not claimed.
+No algorithmic speedup or RSS attribution to pure movement. Keep all earlier
+misses, unimplemented parts, resource costs and rollback boundaries. Phases 0–4
+are complete as implementations, not a claim that all performance targets pass.
+
+Next is memory 2A. Its immutable baseline was frozen before Memory source edits;
+its current software-read pointer work is uncommitted and was never compiled
+into this VFS phase's verified products or frozen timing artifacts.
