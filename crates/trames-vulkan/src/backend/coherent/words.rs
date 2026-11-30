@@ -18,6 +18,13 @@ fn byte_mask(difference: u64) -> u8 {
 // buffers. CPU-owned bytes may race GPU writes under the original Vulkan model.
 pub(super) unsafe fn upload(guest: &[u8], baseline: &mut [u8], native: *mut u8) -> usize {
     let len = guest.len().min(baseline.len());
+    // Upload sees the original bounded owned staging buffer, not unleased
+    // guest bytes. Byte equality proves that no CPU input changed, regardless
+    // of unrelated global revisions or another page's writers. Keep short
+    // fragments on the existing word path and never use this for download.
+    if len >= 128 && guest[..len] == baseline[..len] {
+        return 0;
+    }
     let (mut at, mut changed) = (0, 0);
     while at < len {
         if len - at >= 8 && (unsafe { native.add(at) } as usize).is_multiple_of(8) {
@@ -138,6 +145,42 @@ pub(super) unsafe fn download(guest: &mut [u8], baseline: &mut [u8], native: *co
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unchanged_page_upload_preserves_gpu_bytes_and_changed_endpoints_merge() {
+        for offset in [0usize, 1, 7] {
+            for len in [127usize, 128, 129, 4096] {
+                let mut guest: Vec<u8> = (0..len).map(|at| at as u8).collect();
+                let mut baseline = guest.clone();
+                let mut native = vec![0xe7u8; len + 16];
+                let untouched = native.clone();
+                assert_eq!(
+                    unsafe { upload(&guest, &mut baseline, native.as_mut_ptr().add(offset)) },
+                    0
+                );
+                assert_eq!(
+                    native, untouched,
+                    "GPU-owned bytes must not be restored from unchanged CPU input"
+                );
+                guest[0] ^= 0x55;
+                guest[len - 1] ^= 0xaa;
+                let mut expected_native = native.clone();
+                let mut expected_base = baseline.clone();
+                let expected = unsafe {
+                    super::super::upload_bytes(
+                        &guest,
+                        &mut expected_base,
+                        expected_native.as_mut_ptr().add(offset),
+                    )
+                };
+                let actual =
+                    unsafe { upload(&guest, &mut baseline, native.as_mut_ptr().add(offset)) };
+                assert_eq!(
+                    (actual, baseline, native),
+                    (expected, expected_base, expected_native)
+                );
+            }
+        }
+    }
     #[test]
     fn word_merges_match_original_byte_ownership_for_heads_tails_and_failure_retry() {
         let mut seed = 0x1234_5678_90abu64;

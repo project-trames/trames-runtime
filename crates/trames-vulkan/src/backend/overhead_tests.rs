@@ -294,8 +294,20 @@ fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() 
     let native = b.object(memory, Kind::Memory).unwrap().mapped.get() as *mut u8;
     assert_eq!(unsafe { native.add(4).read_volatile() }, value);
     assert!(trames_memory::CpuMemory::data_page_identity(&m, 0x10001).is_some());
-    let view = m.parallel_view(&mut Default::default()).unwrap();
+    let mut view = m.parallel_view(&mut Default::default()).unwrap();
     assert!(trames_memory::CpuMemory::data_page_identity(&view, 0x10000).is_none());
+    view.write_array(AT, 0x2345u64.to_le_bytes()).unwrap();
+    unsafe { native.add(128).write_volatile(0xe3); }
+    let before = b.transfers.coherent_upload_scanned_bytes;
+    b.coherent_sync_scope(&mut view, &scope, true).unwrap();
+    assert_eq!(b.transfers.coherent_upload_scanned_bytes, before + 4093);
+    assert_eq!(unsafe { native.add(128).read_volatile() }, 0xe3);
+    view.write_array(0x10081, [0xa7]).unwrap();
+    b.coherent_sync_scope(&mut view, &scope, true).unwrap();
+    assert_eq!(unsafe { native.add(128).read_volatile() }, 0xe3);
+    assert_eq!(unsafe { native.add(129).read_volatile() }, 0xa7);
+    b.coherent_sync_scope(&mut view, &scope, false).unwrap();
+    assert_eq!(view.read_array::<2>(0x10080).unwrap(), [0xe3, 0xa7]);
     drop(view);
     m.commit_parallel().unwrap();
     ok(&mut b, &mut m, 18, &[dev, memory]);

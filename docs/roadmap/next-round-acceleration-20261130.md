@@ -392,3 +392,16 @@ vs old-off stillmisses5%, Linux controls variable. Submit38.316x/14.901x misses5
 (current matched prephase43.283x/14.561x alreadybelow50). Initial driver/sandbox
 config errors, cold-trial limits, costs, negatives and rollback in [receipt](../validation/thunk-55a-20261130.md).
 Continue5.5B/5.5C; do not label unmet goals complete.
+
+
+## Vulkan/Thunk 5.5B partial delivery
+
+Owned staged CPU input equal to shadow skips word merge and preserves GPU bytes.
+No new buffer/page state/store counter/fence. Four cohorts/32 processes: clean
+kernel1.82–2.57x Linux/1.96–2.01x Apple; actual4MiB staged provider1.34–1.68x,
+shared O(1) token skip remains unimplemented. Negative sparse/dense/down controls retained enabled; late
+dirty-tail extra scan remains unmeasured. True O(1) shared dirty tokens **not
+implemented**, scanned bytes remaincounted, existing writer grants lack complete
+observation/retirement proof. Apple78/Linux79 units, actualdriver26/12, strict
+lint, four products+iOS and affectedguest1/4coherent bytechecks pass.
+[Full scope, writer gap, costs and rollback](../validation/thunk-55b-20261130.md). Continue5.5C.
