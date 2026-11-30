@@ -71,6 +71,11 @@ unchanged within earlier rounds:
   Full 5–8x-native memory and cumulative 64KiB code-growth aims still fail.
   Extended compare/LUT tails retain frames. See
   [receipt](../validation/interpreter-compact-traces-20261130.md).
+- Interpreter Phase 2 correction: cold write-page admission now waits until the
+  CPU's active exclusive reservation ends, preserving precise 16-byte invalidation
+  without new checks on hot stores. The isolated Phase 2 oracle regression passes
+  on Apple/Linux after reproducing the published-source failure. See
+  [receipt](../validation/interpreter-reservation-loans-20261130.md).
 - Interpreter Phase 3: pending high-frequency fallback handlers.
 - Interpreter Phase 4: pending macro-op fusion and full performance acceptance.
 - Thunk/Vulkan Phase 0: pending clock/query/cache and uncontended lease fixes.

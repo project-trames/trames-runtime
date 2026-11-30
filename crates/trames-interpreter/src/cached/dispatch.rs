@@ -717,7 +717,11 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
             Op::Pair { size, load, .. } => (!load, size as usize * 2),
             _ => unsafe { std::hint::unreachable_unchecked() },
         };
-        if size <= (4096 - (address & 4095)) as usize {
+        // A new LDXR clears write rows. Until its matching SC/CLREX ends the
+        // local reservation, every write must keep precise granule invalidation.
+        // Whole-page admission would otherwise invalidate unrelated granules or
+        // allow a later cached store to bypass this active monitor.
+        if size <= (4096 - (address & 4095)) as usize && (!write || cpu.exclusive.size == 0) {
             let data = unsafe { state.data.unwrap_unchecked() };
             if let Some(page) = unsafe { state.memory.interpreter_page(address, write) } {
                 data.admit(page);

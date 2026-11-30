@@ -1,0 +1,26 @@
+{
+  "baseline": "58659fb6",
+  "scope": "Clean Phase 2 source plus only cold reservation admission fix and public step-oracle test; Phase 3 excluded.",
+  "records": [
+    {
+      "path": "/private/tmp/interpreter-reservation-fix-before.log",
+      "receipt": "interpreter-reservation-fix-before.log.gz",
+      "sha256": "68c82da75aa5d8903bfadb5410dbbc9e420319ec0701067e405336f7d5e370ef"
+    },
+    {
+      "path": "/private/tmp/interpreter-reservation-fix-apple.log",
+      "receipt": "interpreter-reservation-fix-apple.log.gz",
+      "sha256": "c47b53854598d387db2f0bfb0585f07f6d1a21a6a7aa814f300fb84d7235cdd2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-reservation-fix-linux.log",
+      "receipt": "interpreter-reservation-fix-linux.log.gz",
+      "sha256": "efa63703b6a644c06d9dca378a373af466ec4768577eb3632cb3308934535a71"
+    },
+    {
+      "path": "/private/tmp/interpreter-reservation-fix.patch",
+      "receipt": "interpreter-reservation-fix.patch.gz",
+      "sha256": "42305d5a5de3da9a740e57a16129c96f2d68604da52a02e8e7a1e48ebc811d69"
+    }
+  ]
+}
