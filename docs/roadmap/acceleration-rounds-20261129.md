@@ -76,7 +76,14 @@ unchanged within earlier rounds:
   without new checks on hot stores. The isolated Phase 2 oracle regression passes
   on Apple/Linux after reproducing the published-source failure. See
   [receipt](../validation/interpreter-reservation-loans-20261130.md).
-- Interpreter Phase 3: pending high-frequency fallback handlers.
+- Interpreter Phase 3: cached system/FP/SIMD/CRC/ordered and contiguous structure
+  families, pure fallback qualification and one static dispatch table delivered
+  behind default-on `interpreter_cached_extensions`. Apple/Linux 74 unit cases,
+  budget 1–16 matrices and 154/159 JIT differential cases pass. Gzip improves
+  1.029x/1.036x; integer micro regresses 5–12%, with dispatch costs recorded.
+  Cumulative exact .text growth is 57,640B Apple / 53,680B Linux (<64KiB).
+  Full native-ratio/application goals remain open. See
+  [receipt](../validation/interpreter-cached-extensions-20261130.md).
 - Interpreter Phase 4: pending macro-op fusion and full performance acceptance.
 - Thunk/Vulkan Phase 0: pending clock/query/cache and uncontended lease fixes.
 - Thunk/Vulkan Phase 1: pending coherent direct mapping and word/page synchronization.

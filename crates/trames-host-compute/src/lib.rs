@@ -137,6 +137,38 @@ pub enum IntegerOp {
     InsertIfFalse,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum VectorCoreOp {
+    Add,
+    Sub,
+    Equal,
+    UnsignedGreater,
+    UnsignedPairMin,
+    UnsignedMaxAcross,
+    ShiftNarrow,
+}
+/// Small fixed AdvSIMD core; `control` is a preexpanded per-lane shift pattern.
+#[inline]
+pub fn vector_core(
+    bits: u32,
+    wide: bool,
+    op: VectorCoreOp,
+    a: u128,
+    b: u128,
+    old: u128,
+    control: u64,
+) -> Option<u128> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        host::vector_core(bits, wide, op, a, b, old, control)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (bits, wide, op, a, b, old, control);
+        None
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "x86_64")]
@@ -191,6 +223,62 @@ pub fn status() -> u32 {
 #[inline]
 pub fn scalar(bits: u32, op: FloatOp, a: u64, b: u64, c: u64) -> Option<u64> {
     host::scalar(bits, op, a, b, c)
+}
+/// Small inline S/D arithmetic set. Other formats/operations retain `scalar`.
+#[inline]
+pub fn scalar_core(bits: u32, op: FloatOp, a: u64, b: u64, c: u64) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        host::scalar_core(bits, op, a, b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (bits, op, a, b, c);
+        None
+    }
+}
+/// Scalar comparison in the current guest FP scope; returns the four NZCV bits.
+#[inline]
+pub fn compare_float(bits: u32, signaling: bool, a: u64, b: u64) -> Option<u32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        host::compare_float(bits, signaling, a, b)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (bits, signaling, a, b);
+        None
+    }
+}
+#[inline]
+pub fn integer_to_float(bits: u32, wide: bool, unsigned: bool, value: u64) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        host::integer_to_float(bits, wide, unsigned, value)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (bits, wide, unsigned, value);
+        None
+    }
+}
+#[inline]
+pub fn float_to_integer(
+    bits: u32,
+    wide: bool,
+    unsigned: bool,
+    rounding: u8,
+    value: u64,
+) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        host::float_to_integer(bits, wide, unsigned, rounding, value)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (bits, wide, unsigned, rounding, value);
+        None
+    }
 }
 #[inline]
 pub fn vector_float(

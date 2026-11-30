@@ -81,6 +81,130 @@ pub(super) fn scalar(bits: u32, op: FloatOp, a: u64, b: u64, c: u64) -> Option<u
     }
 }
 
+#[inline(always)]
+pub(super) fn scalar_core(bits: u32, op: FloatOp, a: u64, b: u64, c: u64) -> Option<u64> {
+    macro_rules! compute { ($ty:ty, $reg:literal) => {{
+        let mut a = <$ty>::from_bits(a as _);
+        let b = <$ty>::from_bits(b as _);
+        let c = <$ty>::from_bits(c as _);
+        macro_rules! binary { ($op:literal) => {
+            // SAFETY: value-only arithmetic under the existing guest FP scope.
+            unsafe { asm!(concat!($op, " {a:", $reg, "}, {a:", $reg, "}, {b:", $reg, "}"),
+                a=inout(vreg) a, b=in(vreg) b, options(nostack, preserves_flags)); }
+        }; }
+        match op {
+            FloatOp::Add => binary!("fadd"), FloatOp::Sub => binary!("fsub"),
+            FloatOp::Mul => binary!("fmul"), FloatOp::Div => binary!("fdiv"),
+            FloatOp::Sqrt => unsafe { asm!(concat!("fsqrt {a:", $reg, "}, {a:", $reg, "}"), a=inout(vreg) a, options(nostack, preserves_flags)); },
+            FloatOp::Fma => unsafe { asm!(concat!("fmadd {a:", $reg, "}, {a:", $reg, "}, {b:", $reg, "}, {c:", $reg, "}"), a=inout(vreg) a, b=in(vreg) b, c=in(vreg) c, options(nostack, preserves_flags)); },
+            _ => return None,
+        }
+        Some(a.to_bits() as u64)
+    }}; }
+    match bits {
+        32 => compute!(f32, "s"),
+        64 => compute!(f64, "d"),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+pub(super) fn compare_float(bits: u32, signaling: bool, a: u64, b: u64) -> Option<u32> {
+    macro_rules! compare { ($ty:ty, $reg:literal) => {{
+        let flags: u64;
+        let a = <$ty>::from_bits(a as _);
+        let b = <$ty>::from_bits(b as _);
+        // SAFETY: value-only arithmetic in the already established FP scope.
+        // FCMP changes host condition codes and FPSR; neither is declared saved.
+        unsafe {
+            if signaling {
+                asm!(concat!("fcmpe {a:", $reg, "}, {b:", $reg, "}"), "mrs {f}, nzcv",
+                    a=in(vreg) a, b=in(vreg) b, f=out(reg) flags, options(nostack));
+            } else {
+                asm!(concat!("fcmp {a:", $reg, "}, {b:", $reg, "}"), "mrs {f}, nzcv",
+                    a=in(vreg) a, b=in(vreg) b, f=out(reg) flags, options(nostack));
+            }
+        }
+        Some((flags >> 28) as u32 & 15)
+    }}; }
+    match bits {
+        32 => compare!(f32, "s"),
+        64 => compare!(f64, "d"),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+pub(super) fn integer_to_float(bits: u32, wide: bool, unsigned: bool, value: u64) -> Option<u64> {
+    macro_rules! convert {
+        ($ty:ty, $reg:literal) => {{
+            let result: $ty;
+            macro_rules! instruction { ($op:literal, $gpr:literal) => {
+                    // SAFETY: only scalar values and the active thread FP environment.
+                    unsafe { asm!(concat!($op, " {d:", $reg, "}, {n:", $gpr, "}"),
+                        d=out(vreg) result, n=in(reg) value, options(nostack, preserves_flags)); }
+                }; }
+            match (wide, unsigned) {
+                (false, false) => instruction!("scvtf", "w"),
+                (false, true) => instruction!("ucvtf", "w"),
+                (true, false) => instruction!("scvtf", "x"),
+                (true, true) => instruction!("ucvtf", "x"),
+            }
+            Some(result.to_bits() as u64)
+        }};
+    }
+    match bits {
+        32 => convert!(f32, "s"),
+        64 => convert!(f64, "d"),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+pub(super) fn float_to_integer(
+    bits: u32,
+    wide: bool,
+    unsigned: bool,
+    rounding: u8,
+    value: u64,
+) -> Option<u64> {
+    macro_rules! convert {
+        ($ty:ty, $reg:literal) => {{
+            let input = <$ty>::from_bits(value as _);
+            let result: u64;
+            macro_rules! instruction { ($op:literal, $gpr:literal) => {
+                    // SAFETY: FCVT uses the guest's active FP scope and updates FPSR.
+                    unsafe { asm!(concat!($op, " {d:", $gpr, "}, {n:", $reg, "}"),
+                        d=out(reg) result, n=in(vreg) input, options(nostack, preserves_flags)); }
+                }; }
+            macro_rules! width {
+                ($signed:literal, $unsigned:literal) => {
+                    match (wide, unsigned) {
+                        (false, false) => instruction!($signed, "w"),
+                        (false, true) => instruction!($unsigned, "w"),
+                        (true, false) => instruction!($signed, "x"),
+                        (true, true) => instruction!($unsigned, "x"),
+                    }
+                };
+            }
+            match rounding {
+                0 => width!("fcvtns", "fcvtnu"),
+                1 => width!("fcvtps", "fcvtpu"),
+                2 => width!("fcvtms", "fcvtmu"),
+                3 => width!("fcvtzs", "fcvtzu"),
+                4 => width!("fcvtas", "fcvtau"),
+                _ => return None,
+            }
+            Some(if wide { result } else { result as u32 as u64 })
+        }};
+    }
+    match bits {
+        32 => convert!(f32, "s"),
+        64 => convert!(f64, "d"),
+        _ => None,
+    }
+}
+
 pub(super) fn vector_float(
     bits: u32,
     wide: bool,
@@ -291,6 +415,100 @@ unsafe fn vector_half(
 }
 
 // Same-width AdvSIMD operations: static opcodes, no guest code execution.
+#[inline(always)]
+pub(super) fn vector_core(
+    bits: u32,
+    wide: bool,
+    op: super::VectorCoreOp,
+    a: u128,
+    b: u128,
+    old: u128,
+    control: u64,
+) -> Option<u128> {
+    use super::VectorCoreOp as V;
+    use std::arch::aarch64::*;
+    // SAFETY: all vector bit patterns are valid, and AArch64's baseline includes
+    // AdvSIMD. No guest addresses/references or runtime generated code are used.
+    unsafe {
+        if matches!(op, V::UnsignedPairMin) {
+            macro_rules! pair {
+                ($narrow:ident, $full:ident, $half:ty, $whole:ty) => {
+                    if wide {
+                        std::mem::transmute::<$whole, u128>($full(
+                            std::mem::transmute::<u128, $whole>(a),
+                            std::mem::transmute::<u128, $whole>(b),
+                        ))
+                    } else {
+                        std::mem::transmute::<$half, u64>($narrow(
+                            std::mem::transmute::<u64, $half>(a as u64),
+                            std::mem::transmute::<u64, $half>(b as u64),
+                        )) as u128
+                    }
+                };
+            }
+            return Some(match bits {
+                8 => pair!(vpmin_u8, vpminq_u8, uint8x8_t, uint8x16_t),
+                16 => pair!(vpmin_u16, vpminq_u16, uint16x4_t, uint16x8_t),
+                32 => pair!(vpmin_u32, vpminq_u32, uint32x2_t, uint32x4_t),
+                _ => return None,
+            });
+        }
+        if matches!(op, V::UnsignedMaxAcross) {
+            return Some(match (bits, wide) {
+                (8, false) => vmaxv_u8(std::mem::transmute::<u64, uint8x8_t>(a as u64)) as u128,
+                (8, true) => vmaxvq_u8(std::mem::transmute::<u128, uint8x16_t>(a)) as u128,
+                (16, false) => vmaxv_u16(std::mem::transmute::<u64, uint16x4_t>(a as u64)) as u128,
+                (16, true) => vmaxvq_u16(std::mem::transmute::<u128, uint16x8_t>(a)) as u128,
+                (32, true) => vmaxvq_u32(std::mem::transmute::<u128, uint32x4_t>(a)) as u128,
+                _ => return None,
+            });
+        }
+        if matches!(op, V::ShiftNarrow) {
+            let shift = control as u128 | ((control as u128) << 64);
+            macro_rules! narrow {
+                ($source:ty, $count:ty, $out:ty, $shift:ident, $narrow:ident) => {
+                    std::mem::transmute::<$out, u64>($narrow($shift(
+                        std::mem::transmute::<u128, $source>(a),
+                        std::mem::transmute::<u128, $count>(shift),
+                    )))
+                };
+            }
+            let result = match bits {
+                8 => narrow!(uint16x8_t, int16x8_t, uint8x8_t, vshlq_u16, vmovn_u16),
+                16 => narrow!(uint32x4_t, int32x4_t, uint16x4_t, vshlq_u32, vmovn_u32),
+                32 => narrow!(uint64x2_t, int64x2_t, uint32x2_t, vshlq_u64, vmovn_u64),
+                _ => return None,
+            } as u128;
+            return Some(if wide {
+                (old & u64::MAX as u128) | (result << 64)
+            } else {
+                result
+            });
+        }
+        let mut a: uint8x16_t = std::mem::transmute(a);
+        let b: uint8x16_t = std::mem::transmute(b);
+        macro_rules! compute { ($lanes:literal) => {{
+            macro_rules! instruction { ($op:literal) => {{
+                asm!(concat!($op, " {a:v}.", $lanes, ", {a:v}.", $lanes, ", {b:v}.", $lanes),
+                    a=inout(vreg) a, b=in(vreg) b, options(nostack, preserves_flags));
+            }}; }
+            match op { V::Add => instruction!("add"), V::Sub => instruction!("sub"),
+                V::Equal => instruction!("cmeq"), V::UnsignedGreater => instruction!("cmhi"), _ => return None }
+        }}; }
+        match (bits, wide) {
+            (8, false) => compute!("8b"),
+            (8, true) => compute!("16b"),
+            (16, false) => compute!("4h"),
+            (16, true) => compute!("8h"),
+            (32, false) => compute!("2s"),
+            (32, true) => compute!("4s"),
+            (64, true) => compute!("2d"),
+            _ => return None,
+        }
+        Some(std::mem::transmute::<uint8x16_t, u128>(a))
+    }
+}
+
 pub(super) fn vector_integer(
     bits: u32,
     wide: bool,

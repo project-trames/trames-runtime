@@ -269,7 +269,68 @@ impl CompactInst {
                 extra = writes as u8;
                 24
             }
-            Op::Fallback => 25,
+            Op::FallbackWrite => 25,
+            Op::FallbackPure { memory, code_sync } => {
+                row.op = memory as u8 | ((code_sync as u8) << 1);
+                52
+            }
+            Op::Vector(form) => {
+                row.op = form.kind
+                    | (((form.bits.trailing_zeros() as u8) - 3) << 4)
+                    | ((form.wide as u8) << 7);
+                row.aux = form.lane;
+                row.imm = form.value;
+                49
+            }
+            Op::Structure(form) => {
+                row.op = (form.vectors - 1)
+                    | (((form.bytes == 16) as u8) << 2)
+                    | ((form.load as u8) << 3)
+                    | ((form.post as u8) << 4);
+                if form.fast {
+                    50
+                } else {
+                    57
+                }
+            }
+            Op::Ordered(form) => {
+                row.op = form.size.trailing_zeros() as u8 | (form.opc << 2);
+                row.imm = form.offset;
+                if form.fast {
+                    51
+                } else {
+                    56
+                }
+            }
+            Op::FloatScalar(form) => {
+                row.op = form.kind | (((form.bits == 64) as u8) << 7);
+                row.aux = form.ra | (form.neg << 5);
+                row.imm = form.value;
+                46
+            }
+            Op::FloatCompare(form) => {
+                row.op = form.signaling as u8
+                    | ((form.zero as u8) << 1)
+                    | (((form.bits == 64) as u8) << 7);
+                47
+            }
+            Op::FloatConvert(form) => {
+                row.op = form.wide as u8
+                    | ((form.unsigned as u8) << 1)
+                    | ((form.to_integer as u8) << 2)
+                    | (form.rounding << 3)
+                    | (((form.bits == 64) as u8) << 7);
+                row.imm = form.scale as u64;
+                48
+            }
+            Op::SystemRead(kind) => {
+                row.op = kind;
+                44
+            }
+            Op::Crc { bytes, castagnoli } => {
+                row.op = bytes.trailing_zeros() as u8 | ((castagnoli as u8) << 2);
+                45
+            }
             Op::CompareRegistersBranch(b) => {
                 row.imm = b.register as u64
                     | ((b.operand as u64) << 8)
@@ -411,7 +472,56 @@ impl CompactInst {
             24 => Op::Memory {
                 writes: op & 1 != 0,
             },
-            25 => Op::Fallback,
+            25 => Op::FallbackWrite,
+            52 => Op::FallbackPure {
+                memory: op & 1 != 0,
+                code_sync: op & 2 != 0,
+            },
+            49 => Op::Vector(super::simd::Vector {
+                kind: op & 15,
+                bits: 8 << ((op >> 4) & 3),
+                wide,
+                lane: self.aux & 127,
+                value,
+            }),
+            50 | 57 => Op::Structure(super::memory_extensions::Structure {
+                vectors: (op & 3) + 1,
+                bytes: if op & 4 != 0 { 16 } else { 8 },
+                load: op & 8 != 0,
+                post: op & 16 != 0,
+                fast: tag == 50,
+            }),
+            51 | 56 => Op::Ordered(super::memory_extensions::Ordered {
+                size: 1 << (op & 3),
+                opc: (op >> 2) & 3,
+                offset: value,
+                fast: tag == 51,
+            }),
+            44 => Op::SystemRead(op),
+            46 => Op::FloatScalar(super::floating::Scalar {
+                kind: op & 15,
+                bits: if wide { 64 } else { 32 },
+                ra: self.aux & 31,
+                neg: (self.aux >> 5) & 3,
+                value,
+            }),
+            47 => Op::FloatCompare(super::floating::Compare {
+                bits: if wide { 64 } else { 32 },
+                signaling: op & 1 != 0,
+                zero: op & 2 != 0,
+            }),
+            48 => Op::FloatConvert(super::floating::Convert {
+                bits: if wide { 64 } else { 32 },
+                wide: op & 1 != 0,
+                unsigned: op & 2 != 0,
+                to_integer: op & 4 != 0,
+                rounding: (op >> 3) & 7,
+                scale: value as u8,
+            }),
+            45 => Op::Crc {
+                bytes: 1 << (op & 3),
+                castagnoli: op & 4 != 0,
+            },
             26 => Op::CompareRegistersBranch(super::super::control::CompareBranch {
                 register: value as u8,
                 operand: (value >> 8) as u8,

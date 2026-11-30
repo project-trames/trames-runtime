@@ -580,6 +580,9 @@ impl Cpu {
     pub fn set_interpreter_cooperative(&mut self, enabled: bool) {
         self.execution.interpreter_cooperative = enabled;
     }
+    pub fn set_interpreter_cached_extensions(&mut self, enabled: bool) {
+        self.execution.interpreter_cached_extensions = enabled;
+    }
     pub fn run_slice(&mut self, memory: &mut impl CpuMemory, budget: u64) -> SliceOutcome {
         self.run_slice_with_engine(memory, budget, None, false)
     }

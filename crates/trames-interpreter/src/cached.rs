@@ -4,6 +4,10 @@ use super::data_tlb::DataTlb;
 mod compact;
 use compact::CompactInst;
 mod dispatch;
+mod extensions;
+mod floating;
+mod memory_extensions;
+mod simd;
 use super::{
     extended::{logical_mask, ones, rotate},
     flags::ConditionFlags,
@@ -185,7 +189,22 @@ enum Op {
     Memory {
         writes: bool,
     },
-    Fallback,
+    FallbackWrite,
+    FallbackPure {
+        memory: bool,
+        code_sync: bool,
+    },
+    SystemRead(u8),
+    FloatScalar(floating::Scalar),
+    FloatCompare(floating::Compare),
+    FloatConvert(floating::Convert),
+    Structure(memory_extensions::Structure),
+    Ordered(memory_extensions::Ordered),
+    Vector(simd::Vector),
+    Crc {
+        bytes: u8,
+        castagnoli: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +219,14 @@ struct Instruction {
 impl Instruction {
     fn checked_memory(mut self) -> Self {
         self.op = match self.op {
+            Op::Structure(mut form) => {
+                form.fast = false;
+                Op::Structure(form)
+            }
+            Op::Ordered(mut form) => {
+                form.fast = false;
+                Op::Ordered(form)
+            }
             Op::MemoryImmediate {
                 addressing,
                 size,
@@ -248,7 +275,7 @@ impl Instruction {
         } else if word & 0x1f800000 == 0x12800000 {
             let shift = ((word >> 21) & 3) as u8 * 16;
             if opc == 1 || (!wide && shift >= 32) {
-                Op::Fallback
+                Op::FallbackWrite
             } else {
                 Op::Move {
                     opc,
@@ -278,7 +305,7 @@ impl Instruction {
             }
         } else if word & 0x1f200000 == 0x0b000000 {
             if kind == 3 || (!wide && amount >= 32) {
-                Op::Fallback
+                Op::FallbackWrite
             } else {
                 Op::AddShift {
                     sub: word & (1 << 30) != 0,
@@ -289,7 +316,7 @@ impl Instruction {
             }
         } else if word & 0x1f000000 == 0x0a000000 {
             if !wide && amount >= 32 {
-                Op::Fallback
+                Op::FallbackWrite
             } else {
                 Op::LogicalShift {
                     opc,
@@ -325,13 +352,13 @@ impl Instruction {
             let n = (word >> 22) & 1;
             match logical_mask(n, (word >> 10) & 63, (word >> 16) & 63, wide) {
                 Some(value) if wide || n == 0 => Op::LogicalImmediate { opc, value },
-                _ => Op::Fallback,
+                _ => Op::FallbackWrite,
             }
         } else if word & 0x1f800000 == 0x13000000 {
             let r = ((word >> 16) & 63) as u8;
             let bits = if wide { 64 } else { 32 };
             if opc == 3 || ((word >> 22) & 1) != wide as u32 || r >= bits || amount >= bits {
-                Op::Fallback
+                Op::FallbackWrite
             } else {
                 Op::Bitfield {
                     opc,
@@ -384,7 +411,7 @@ impl Instruction {
                     sub,
                 }
             } else {
-                Op::Fallback
+                Op::FallbackWrite
             }
         } else if word & 0x5fe00000 == 0x1ac00000 && word & (1 << 29) == 0 {
             match (word >> 10) & 63 {
@@ -394,7 +421,7 @@ impl Instruction {
                 kind @ 8..=11 => Op::ShiftVariable {
                     kind: kind as u8 - 8,
                 },
-                _ => Op::Fallback,
+                _ => Op::FallbackWrite,
             }
         } else if matches!(word & 0x3b000000, 0x39000000 | 0x38000000) {
             let vector = word & (1 << 26) != 0;
@@ -445,7 +472,7 @@ impl Instruction {
                 || (!vector && size >= 4 && opc == 3)
                 || super::load_store::rejects_prefetch(word)
             {
-                Op::Fallback
+                Op::FallbackWrite
             } else if let Some(addressing) = addressing {
                 if !vector && size == 8 && opc == 2 {
                     Op::Nop
@@ -458,7 +485,7 @@ impl Instruction {
                     }
                 }
             } else {
-                Op::Fallback
+                Op::FallbackWrite
             }
         } else if word & 0x3a000000 == 0x28000000 {
             let vector = word & (1 << 26) != 0;
@@ -478,7 +505,7 @@ impl Instruction {
             let mode = (word >> 23) & 3;
             let writeback = matches!(mode, 1 | 3);
             if super::load_store::rejects_pair(word) {
-                Op::Fallback
+                Op::FallbackWrite
             } else if let Some(size) = size {
                 Op::Pair {
                     offset: sign_extend(((word >> 15) & 127) as u64, 7).wrapping_mul(size as u64),
@@ -491,12 +518,12 @@ impl Instruction {
                     post: mode == 1,
                 }
             } else {
-                Op::Fallback
+                Op::FallbackWrite
             }
         } else if word & 0x3b000000 == 0x18000000 {
             Op::Memory { writes: false }
         } else {
-            Op::Fallback
+            Op::FallbackWrite
         };
         Self {
             word,
@@ -517,6 +544,8 @@ impl Instruction {
         let mut destination_sp = false;
         let mut rd_source = false;
         let mut vector_rd = false;
+        let mut vector_rn = false;
+        let mut vector_rm = false;
         let mut immediate_rm = false;
         match &mut self.op {
             Op::AddImmediate { .. } => {
@@ -563,6 +592,34 @@ impl Instruction {
                     };
                 }
             }
+            Op::Vector(form) => {
+                vector_rd = true;
+                vector_rn = form.kind != 4;
+                vector_rm = true;
+            }
+            Op::Structure(_) => {
+                vector_rd = true;
+                base_sp = true;
+                immediate_rm = true;
+            }
+            Op::Ordered(form) => {
+                base_sp = true;
+                rd_source = form.opc == 0;
+            }
+            Op::FloatScalar(form) => {
+                vector_rd = form.kind != 3;
+                vector_rn = form.kind != 2;
+                vector_rm = true;
+            }
+            Op::FloatCompare(_) => {
+                vector_rd = true;
+                vector_rn = true;
+                vector_rm = true;
+            }
+            Op::FloatConvert(form) => {
+                vector_rd = !form.to_integer;
+                vector_rn = form.to_integer;
+            }
             Op::CompareRegistersBranch(branch) => {
                 branch.register = source(Register(branch.register), false).0;
                 if !branch.immediate() {
@@ -578,8 +635,10 @@ impl Instruction {
         } else {
             destination(old_rd, destination_sp)
         };
-        self.rn = source(self.rn, base_sp);
-        if !immediate_rm {
+        if !vector_rn {
+            self.rn = source(self.rn, base_sp);
+        }
+        if !immediate_rm && !vector_rm {
             self.rm = source(self.rm, false);
         }
         self
@@ -600,7 +659,9 @@ impl Instruction {
                 | Op::Pair { load: false, .. }
                 | Op::CheckedPair { load: false, .. }
                 // Atomics, DC ZVA and other reference fallbacks can also write.
-                | Op::Fallback
+                | Op::FallbackWrite
+                | Op::Structure(memory_extensions::Structure { load: false, .. })
+                | Op::Ordered(memory_extensions::Ordered { opc: 0, .. })
         )
     }
     fn followed_by(mut self, branch: Self) -> Self {
@@ -644,6 +705,7 @@ struct CodePage {
     checked: (u64, u64, u64),
     generation: u16,
     fast_memory: bool,
+    extensions: bool,
     instructions: Box<[CompactInst; PAGE_WORDS + 1]>,
     words: Box<[u32; PAGE_WORDS]>,
 }
@@ -660,7 +722,11 @@ impl CodePage {
         // Decode only the reached PC: no speculative page reads,
         // early faults, or decoding of never-executed page contents.
         let word = memory.fetch_u32(pc)?;
-        let instruction = Instruction::decode(word);
+        let instruction = if self.extensions {
+            extensions::decode(word)
+        } else {
+            Instruction::decode(word)
+        };
         let instruction = if self.fast_memory {
             instruction
         } else {
@@ -718,6 +784,7 @@ impl Cache {
         memory: &impl CpuMemory,
         pc: u64,
         fast_memory: bool,
+        extensions: bool,
     ) -> Result<(&mut CodePage, &mut super::DecodeStats), trames_memory::MemoryError> {
         let base = pc & !(PAGE_SIZE - 1);
         // Use every virtual address bit, including high library addresses.
@@ -726,15 +793,13 @@ impl Cache {
         let second = set * WAYS + (self.recent[set] as usize ^ 1);
         // Probe the most recently used way first. Reuse the same virtual page
         // on an epoch change; otherwise replace the empty or least recent way.
-        let slot = if self.slots[first]
-            .as_ref()
-            .is_some_and(|p| p.base == base && p.fast_memory == fast_memory)
-        {
+        let slot = if self.slots[first].as_ref().is_some_and(|p| {
+            p.base == base && p.fast_memory == fast_memory && p.extensions == extensions
+        }) {
             first
-        } else if self.slots[second]
-            .as_ref()
-            .is_some_and(|p| p.base == base && p.fast_memory == fast_memory)
-        {
+        } else if self.slots[second].as_ref().is_some_and(|p| {
+            p.base == base && p.fast_memory == fast_memory && p.extensions == extensions
+        }) {
             second
         } else if self.slots[first].is_none() {
             first
@@ -744,10 +809,12 @@ impl Cache {
         self.recent[set] = (slot % WAYS) as u8;
         let checked = memory.instruction_identity();
         self.stats.lookups += 1;
-        if self.slots[slot]
-            .as_ref()
-            .is_some_and(|p| p.base == base && p.checked == checked && p.fast_memory == fast_memory)
-        {
+        if self.slots[slot].as_ref().is_some_and(|p| {
+            p.base == base
+                && p.checked == checked
+                && p.fast_memory == fast_memory
+                && p.extensions == extensions
+        }) {
             return Ok((
                 self.slots[slot].as_deref_mut().expect("decoded code page"),
                 &mut self.stats,
@@ -755,12 +822,16 @@ impl Cache {
         }
         let identity = memory.instruction_page_identity(pc)?;
         if !self.slots[slot].as_ref().is_some_and(|p| {
-            p.base == base && p.identity == identity && p.fast_memory == fast_memory
+            p.base == base
+                && p.identity == identity
+                && p.fast_memory == fast_memory
+                && p.extensions == extensions
         }) {
             self.stats.misses += 1;
             if let Some(page) = &mut self.slots[slot] {
                 page.base = base;
                 page.fast_memory = fast_memory;
+                page.extensions = extensions;
                 page.identity = identity;
                 page.generation = page.generation.wrapping_add(1);
                 if page.generation == 0 {
@@ -778,6 +849,7 @@ impl Cache {
                     checked,
                     generation: 1,
                     fast_memory,
+                    extensions,
                     instructions: {
                         let mut rows: Box<[CompactInst; PAGE_WORDS + 1]> =
                             vec![CompactInst::default(); PAGE_WORDS + 1]
@@ -915,7 +987,12 @@ impl Cpu {
             if let Some(data) = data {
                 data.before_checked();
             }
-            let (page, stats) = match cache.page(memory, self.pc, data.is_some()) {
+            let (page, stats) = match cache.page(
+                memory,
+                self.pc,
+                data.is_some(),
+                self.execution.interpreter_cached_extensions,
+            ) {
                 Ok(page) => page,
                 Err(error) => {
                     return self.slice_fault(CpuFault::Memory { pc: self.pc, error }, executed)
@@ -1404,7 +1481,30 @@ impl Cpu {
                 }
             }
             Op::Lookup(lookup) if TAG == 27 => self.apply_lookup(lookup),
-            Op::Fallback if TAG == 25 => {
+            Op::SystemRead(kind) if TAG == 44 => {
+                let value = extensions::system_value::<true>(self, flags, kind);
+                self.slot_write(rd, value);
+            }
+            Op::Vector(form) if TAG == 49 => simd::execute(self, ins, form),
+            Op::Structure(form) if TAG == 50 => {
+                memory_extensions::structure(self, ins, form, memory, pc)?
+            }
+            Op::Ordered(form) if TAG == 51 => {
+                memory_extensions::ordered(self, ins, form, memory, pc)?
+            }
+            Op::FloatScalar(form) if TAG == 46 => floating::scalar(self, ins, form),
+            Op::FloatCompare(form) if TAG == 47 => floating::compare(self, ins, form, flags),
+            Op::FloatConvert(form) if TAG == 48 => floating::convert(self, ins, form),
+            Op::Crc { bytes, castagnoli } if TAG == 45 => {
+                let value = extensions::crc(
+                    bytes,
+                    castagnoli,
+                    self.slot_read(rn) as u32,
+                    self.slot_read(rm),
+                );
+                self.slot_write(rd, value as u64);
+            }
+            Op::FallbackWrite | Op::FallbackPure { .. } if matches!(TAG, 25 | 52) => {
                 self.pc = pc;
                 self.condition_flags = *flags;
                 let result = self.execute_instruction(ins.word, memory);

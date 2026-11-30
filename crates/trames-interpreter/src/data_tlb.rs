@@ -27,6 +27,10 @@ pub(super) struct DataTlb {
     declined: [Cell<u64>; 2],
     #[cfg(test)]
     pub declines: Cell<usize>,
+    #[cfg(test)]
+    pub structure_hits: Cell<usize>,
+    #[cfg(test)]
+    pub ordered_hits: Cell<usize>,
 }
 // Only derived rows are mutable. The slice loan clears them on unwind before
 // execution may be resumed; no architectural state is protected by these cells.
@@ -41,22 +45,30 @@ impl Default for DataTlb {
             declined: [Cell::new(EMPTY), Cell::new(EMPTY)],
             #[cfg(test)]
             declines: Cell::new(0),
+            #[cfg(test)]
+            structure_hits: Cell::new(0),
+            #[cfg(test)]
+            ordered_hits: Cell::new(0),
         }
     }
 }
 impl DataTlb {
     #[inline(always)]
     pub fn lookup<const N: usize, const WRITE: bool>(&self, address: u64) -> Option<*mut u8> {
+        self.lookup_span::<WRITE>(address, N)
+    }
+    #[inline(always)]
+    pub fn lookup_span<const WRITE: bool>(&self, address: u64, bytes: usize) -> Option<*mut u8> {
         let clean = address & 0x00ff_ffff_ffff_ffff;
         let index = (((clean >> 12) ^ (clean >> 21)) as usize & (SLOTS - 1))
             + if WRITE { SLOTS } else { 0 };
         // SAFETY: the bounded mask and bank offset cover exactly these rows.
         let row = unsafe { self.rows.get_unchecked(index) }.get();
         let delta = clean.wrapping_sub(row.tag);
-        let check = if N == 1 {
+        let check = if bytes == 1 {
             delta
         } else {
-            (delta & 0x7fff_ffff_ffff_ffff).wrapping_add(N as u64 - 1)
+            (delta & 0x7fff_ffff_ffff_ffff).wrapping_add(bytes as u64 - 1)
         };
         (check < 4096).then(|| row.pointer.wrapping_byte_add(clean as usize))
     }

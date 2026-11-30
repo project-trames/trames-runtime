@@ -107,6 +107,7 @@ pub struct ExecutionOptions {
     pub shared_batches: bool,
     pub interpreter_data_tlb: bool,
     pub interpreter_cooperative: bool,
+    pub interpreter_cached_extensions: bool,
 }
 impl Default for ExecutionOptions {
     fn default() -> Self {
@@ -121,6 +122,7 @@ impl Default for ExecutionOptions {
             shared_batches: true,
             interpreter_data_tlb: true,
             interpreter_cooperative: true,
+            interpreter_cached_extensions: true,
         }
     }
 }

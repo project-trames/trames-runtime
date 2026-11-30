@@ -1,0 +1,801 @@
+{
+  "baseline": "201b94194c38fbfedbce41fb29dfc608a71c76f9",
+  "preplan_size_baseline": "cc7a3203",
+  "records": [
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/app-controller.log",
+      "receipt": "bench-app-controller.log.gz",
+      "sha256": "ff99b1f552d8d36f7b7b7521ee70a8e611e59653b8b99cf1c9a4b2e61043012d",
+      "bytes": 468
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/app-progress.json",
+      "receipt": "bench-app-progress.json.gz",
+      "sha256": "4e749b1567b3bf4e41c2d0a9c753940d0b3a17e85501469c9ae85209552b6212",
+      "bytes": 199
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-arithmetic-audit.json",
+      "receipt": "bench-apple-arithmetic-audit.json.gz",
+      "sha256": "bb603650328d2be2b94bb657d2c990f1f3361433d3327f4e1cc05ced1ddaa99a",
+      "bytes": 19389
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-0.jsonl",
+      "receipt": "bench-apple-baseline-0.jsonl.gz",
+      "sha256": "1a0bafc1052e714baabba82adbb0bf10c352578f0d77f29943e8f853c6714aba",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-0.log",
+      "receipt": "bench-apple-baseline-0.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-1.jsonl",
+      "receipt": "bench-apple-baseline-1.jsonl.gz",
+      "sha256": "184e433869c56ab64500cf22167e2b75929f4b30bc6e038787a01d25065fcef9",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-1.log",
+      "receipt": "bench-apple-baseline-1.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-2.jsonl",
+      "receipt": "bench-apple-baseline-2.jsonl.gz",
+      "sha256": "8d61e811d0374a59e4ca5087b9562b0a80d88e32d7d2a50577a63617867c55df",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-2.log",
+      "receipt": "bench-apple-baseline-2.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-3.jsonl",
+      "receipt": "bench-apple-baseline-3.jsonl.gz",
+      "sha256": "9c696a778b5130c1f386a5012dd9c3ac74fb3d2b6983aeaf978c150d681aba8f",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-baseline-3.log",
+      "receipt": "bench-apple-baseline-3.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-0.jsonl",
+      "receipt": "bench-apple-candidate-0.jsonl.gz",
+      "sha256": "efa1116447f3af1bb26445b0ffcdf2c342c230fb5b019961fafcba1e83fdee54",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-0.log",
+      "receipt": "bench-apple-candidate-0.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-1.jsonl",
+      "receipt": "bench-apple-candidate-1.jsonl.gz",
+      "sha256": "893b636657bf0636c0529c224abd40e96bcfdf94bfdf6c2a3d4385a388a58a75",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-1.log",
+      "receipt": "bench-apple-candidate-1.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-2.jsonl",
+      "receipt": "bench-apple-candidate-2.jsonl.gz",
+      "sha256": "6231321584ff203c70e5c2644bd15b326f8856258dddb933cdcee38404ffc73c",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-2.log",
+      "receipt": "bench-apple-candidate-2.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-3.jsonl",
+      "receipt": "bench-apple-candidate-3.jsonl.gz",
+      "sha256": "738609610a1b62a7b95b7518eaf763bf517a96a0f0405489da53fc3e84edb153",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-candidate-3.log",
+      "receipt": "bench-apple-candidate-3.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-controller.log",
+      "receipt": "bench-apple-controller.log.gz",
+      "sha256": "e49850c366e332e99f2af57ca4d0b7effe19d6a0066a427f0151998c556c7d8b",
+      "bytes": 838
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-handler-audit-final.json",
+      "receipt": "bench-apple-handler-audit-final.json.gz",
+      "sha256": "f81d3c3f3f17a0f0ee4946c622e430e4cf2858babd3259bc9b9ca1a71e081c6e",
+      "bytes": 20479
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-native-after.jsonl",
+      "receipt": "bench-apple-native-after.jsonl.gz",
+      "sha256": "37bb96c35ec3ace3525bfd92b17a0b5e716be37b9924be3477aa2c9d433cded0",
+      "bytes": 945
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-native-after.log",
+      "receipt": "bench-apple-native-after.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-native-before.jsonl",
+      "receipt": "bench-apple-native-before.jsonl.gz",
+      "sha256": "c88f29a295ad569bb966d410fdc68fee047fe44e9fa10b0b8298af59e57cd473",
+      "bytes": 947
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-native-before.log",
+      "receipt": "bench-apple-native-before.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-progress.json",
+      "receipt": "bench-apple-progress.json.gz",
+      "sha256": "314fb1a7dc082d5270ddf8ba4846360c0e36a624684044ea34fc7d8347763320",
+      "bytes": 164
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-records.json",
+      "receipt": "bench-apple-records.json.gz",
+      "sha256": "98553405d295752a43e62eed4abf76d136f0bc12cb60225679f891a691298503",
+      "bytes": 60202
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-sizes.txt",
+      "receipt": "bench-apple-sizes.txt.gz",
+      "sha256": "3d0f8e41992307096f563de955e358dc8e934a12715b4976d054f9df2adb2515",
+      "bytes": 1543
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/apple-summary.json",
+      "receipt": "bench-apple-summary.json.gz",
+      "sha256": "30b57efe66a8d0fa823bc91bd389a13f7915c56b17b9f3de4842fd0bd05bc17b",
+      "bytes": 4516
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/audit-arithmetic.py",
+      "receipt": "bench-audit-arithmetic.py.gz",
+      "sha256": "c467e822de803b5e4b5de005639243b322bbe7fb85e26c1c88d88cc4163e7750",
+      "bytes": 1569
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/audit.py",
+      "receipt": "bench-audit.py.gz",
+      "sha256": "5f035ae0d642071eb6790e9b934297c4caceee7c291835d1effcc89e0647693f",
+      "bytes": 1457
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-0.json",
+      "receipt": "bench-gzip-baseline-0.json.gz",
+      "sha256": "3bba9cbdfcd6b44d3faf9d448901f1cc84ca006fd6fea803ffcff8c28eae834c",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-0.log",
+      "receipt": "bench-gzip-baseline-0.log.gz",
+      "sha256": "891fd93bf7c26672eca270450ad6599ace4f6599b86aab64326537fbbe9607a2",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-1.json",
+      "receipt": "bench-gzip-baseline-1.json.gz",
+      "sha256": "42d9cb8567a3336e1446982e73d08e02004398ee71b31e2f6eb578f7a950bcf6",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-1.log",
+      "receipt": "bench-gzip-baseline-1.log.gz",
+      "sha256": "32b66421ec29951c154ebbe6c10b6885b4e697684e565822a3880fee9da202c6",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-2.json",
+      "receipt": "bench-gzip-baseline-2.json.gz",
+      "sha256": "0699c1d2216e360c0057263a49bf7841332f241ea3ca8ad3d043f8b7ebfc84c4",
+      "bytes": 1672
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-2.log",
+      "receipt": "bench-gzip-baseline-2.log.gz",
+      "sha256": "25d19ffce25213f12a97c390da0d81cdc6c4d334af76f82366eaedb32fd41eb7",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-3.json",
+      "receipt": "bench-gzip-baseline-3.json.gz",
+      "sha256": "77cdcad19db15dbcd13328e81e9ef4028c91834423f9f015d036dc6a4508ab23",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-baseline-3.log",
+      "receipt": "bench-gzip-baseline-3.log.gz",
+      "sha256": "451b8576d7925d1e3d52f7efceafdfea0b8a508adbc105662a2562973c42257a",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-0.json",
+      "receipt": "bench-gzip-candidate-0.json.gz",
+      "sha256": "c19833c76d28d905523de556b9448060ff419c44d0e47ed5e9eae828f49e08a0",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-0.log",
+      "receipt": "bench-gzip-candidate-0.log.gz",
+      "sha256": "9f4632c0a6fa9937e710d9f5c90c6ac7f45452b96d00063f56c668e0312d4529",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-1.json",
+      "receipt": "bench-gzip-candidate-1.json.gz",
+      "sha256": "992c5b95f998d5af73a40f0fd1ed9d9ac4fae123f4f5b5a8c62d0a4af4635138",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-1.log",
+      "receipt": "bench-gzip-candidate-1.log.gz",
+      "sha256": "f9c37ea4b25c554f0effd83a626665726677dac39a891fc18c6583c35762f776",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-2.json",
+      "receipt": "bench-gzip-candidate-2.json.gz",
+      "sha256": "83601e2568266be5e75744297f166f9b68997d3d3acc4ed85c59d65fef4b73a0",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-2.log",
+      "receipt": "bench-gzip-candidate-2.log.gz",
+      "sha256": "32ae11e94d5ea4e29d79c99a9e8995c6e869263efe7f41df87a4163a1cddeee5",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-3.json",
+      "receipt": "bench-gzip-candidate-3.json.gz",
+      "sha256": "c46f5fc729d874010e70ec0f4132a88638e0dd30ba5b15c2026d0b902f26f8a9",
+      "bytes": 1691
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-candidate-3.log",
+      "receipt": "bench-gzip-candidate-3.log.gz",
+      "sha256": "e023cc17aa5eb094e43914ca782411f37cd399f482ab8c66e0303b270da8bf8c",
+      "bytes": 58
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-native-after.json",
+      "receipt": "bench-gzip-native-after.json.gz",
+      "sha256": "429ac9be336e54dd8684689d628d675422ac25ddc0255b97f3c5e5cf185d9601",
+      "bytes": 703
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-native-after.log",
+      "receipt": "bench-gzip-native-after.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-native-before.json",
+      "receipt": "bench-gzip-native-before.json.gz",
+      "sha256": "b12b92bf794dcc2b11da12d0f1b72f747236660e0eaacf20b16063793f00509a",
+      "bytes": 703
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-native-before.log",
+      "receipt": "bench-gzip-native-before.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/gzip-summary.json",
+      "receipt": "bench-gzip-summary.json.gz",
+      "sha256": "6deabc686737496755f66735872a0c3605adf3da75022c668577333b4554ae20",
+      "bytes": 7316
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-arithmetic-audit.json",
+      "receipt": "bench-linux-arithmetic-audit.json.gz",
+      "sha256": "51694791adeff851caafb7e83328c4aafab9336a1279f1866e30dab4885fb423",
+      "bytes": 16104
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-0.jsonl",
+      "receipt": "bench-linux-baseline-0.jsonl.gz",
+      "sha256": "45a86aa8c6c0df61bf204340ed8c086efa6f168e7de217a0c0dcaab349a6e32f",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-0.log",
+      "receipt": "bench-linux-baseline-0.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-1.jsonl",
+      "receipt": "bench-linux-baseline-1.jsonl.gz",
+      "sha256": "416b447c4cde72b942c630d4d720cecaa4e31c9b775fba605364347e32836ed2",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-1.log",
+      "receipt": "bench-linux-baseline-1.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-2.jsonl",
+      "receipt": "bench-linux-baseline-2.jsonl.gz",
+      "sha256": "55ee570de0cb24c5acb55f40a83bfe280efdd47122f75a2d768a4c7b460862d9",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-2.log",
+      "receipt": "bench-linux-baseline-2.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-3.jsonl",
+      "receipt": "bench-linux-baseline-3.jsonl.gz",
+      "sha256": "ace5d09dcb036b5e7e4247db5edf77350850992e6a855e7bd282de2304f725a5",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-baseline-3.log",
+      "receipt": "bench-linux-baseline-3.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-0.jsonl",
+      "receipt": "bench-linux-candidate-0.jsonl.gz",
+      "sha256": "58ddceb70f88d47fea9a1c51bae3a581d9605502b9c6a05f0a2d94ae925818fd",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-0.log",
+      "receipt": "bench-linux-candidate-0.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-1.jsonl",
+      "receipt": "bench-linux-candidate-1.jsonl.gz",
+      "sha256": "3a6b904c04ea1ef635af931b89c8431f6379651c16b83d79ada23f2cc0b20ca2",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-1.log",
+      "receipt": "bench-linux-candidate-1.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-2.jsonl",
+      "receipt": "bench-linux-candidate-2.jsonl.gz",
+      "sha256": "4ef4a222cd09052432bf4afe47bc54204e279e2efd0773e9951da863fff50316",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-2.log",
+      "receipt": "bench-linux-candidate-2.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-3.jsonl",
+      "receipt": "bench-linux-candidate-3.jsonl.gz",
+      "sha256": "d3d3d4592a3394535c780aaf36f2ea5145ffb3e08045150077ad022d5d487592",
+      "bytes": 3988
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-candidate-3.log",
+      "receipt": "bench-linux-candidate-3.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-controller.log",
+      "receipt": "bench-linux-controller.log.gz",
+      "sha256": "2266c3c2da5251bf6c60f2c566778f60dbc6f297b20a7ce9b6bb8787c295ae6a",
+      "bytes": 840
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-handler-audit-final.json",
+      "receipt": "bench-linux-handler-audit-final.json.gz",
+      "sha256": "0f344add11e1374146eb21b58a8b769a5120639233bb67e3457eaf900862aa41",
+      "bytes": 23555
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-native-after.jsonl",
+      "receipt": "bench-linux-native-after.jsonl.gz",
+      "sha256": "f84f25d4693129c02d5466a3828768e1cabb95a792aa6f2030393d2638b801b3",
+      "bytes": 943
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-native-after.log",
+      "receipt": "bench-linux-native-after.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-native-before.jsonl",
+      "receipt": "bench-linux-native-before.jsonl.gz",
+      "sha256": "dc20f7e615cc01360117e5c73f184247d3a0e9044fd7693e6d52c8cb90aed116",
+      "bytes": 944
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-native-before.log",
+      "receipt": "bench-linux-native-before.log.gz",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-preplan-sizes.txt",
+      "receipt": "bench-linux-preplan-sizes.txt.gz",
+      "sha256": "b30ebd581c4efdc2a074fb150125ff5756f44d2f0c8ce44966df4f7e01b75a49",
+      "bytes": 1271
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-progress.json",
+      "receipt": "bench-linux-progress.json.gz",
+      "sha256": "314fb1a7dc082d5270ddf8ba4846360c0e36a624684044ea34fc7d8347763320",
+      "bytes": 164
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-records.json",
+      "receipt": "bench-linux-records.json.gz",
+      "sha256": "f0cb2fd406f7c2a9bfecd95766266208b3ad9716fd90d1ad08a4255f55252ec6",
+      "bytes": 60197
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-sizes.txt",
+      "receipt": "bench-linux-sizes.txt.gz",
+      "sha256": "0a8002c986aca3a266ac1857bba7487bd2f186a79a680bdda20ce69ec432fcc2",
+      "bytes": 2449
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/linux-summary.json",
+      "receipt": "bench-linux-summary.json.gz",
+      "sha256": "00f56fd5a664a31e0af60745f8e29235621169fda71e2005e0e1195f2aed292a",
+      "bytes": 4515
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/measure-app.py",
+      "receipt": "bench-measure-app.py.gz",
+      "sha256": "8ecbd46a108e08d3c4ec69036bf9665d9242afc20f46c241ff320adacaef5d9d",
+      "bytes": 2553
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/measure.py",
+      "receipt": "bench-measure.py.gz",
+      "sha256": "ecc6e7bbc7db2cf9a960f570769a3c76438c989d2a5599ab436c81ce920aeffc",
+      "bytes": 2289
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-20261130/setup-events.json",
+      "receipt": "bench-setup-events.json.gz",
+      "sha256": "b208e413e50519aa055b2a51108bb7881541d84de22f7258a25f83224414d7fc",
+      "bytes": 566
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-android.log",
+      "receipt": "apple-interpreter-p3-android.log.gz",
+      "sha256": "2b1ea222eccd824042be54ea7f467954e558040e641d81fbaa38888a1948991d",
+      "bytes": 440
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-baseline-build.log",
+      "receipt": "apple-interpreter-p3-apple-baseline-build.log.gz",
+      "sha256": "03e0dd86f7ed8c22534ed386f5538f413c4d81745f430a1e5f7b5acfa5d69d20",
+      "bytes": 602
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-budget-clippy.log",
+      "receipt": "apple-interpreter-p3-apple-budget-clippy.log.gz",
+      "sha256": "2252b9a9fb6f0576d0ac25f49ac7d67be7d970a965245bb4324d33c603a928ab",
+      "bytes": 170
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-budget-matrix.log",
+      "receipt": "apple-interpreter-p3-apple-budget-matrix.log.gz",
+      "sha256": "64451924013331d5b32caa7dbcde5d6837c8329a32d36d2730683999a172979c",
+      "bytes": 8382
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-candidate-build.log",
+      "receipt": "apple-interpreter-p3-apple-candidate-build.log.gz",
+      "sha256": "d58501915ab435e22f4883062e7ad9dcd413779248dffff48bda626ac5de80fc",
+      "bytes": 144
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-clippy.log",
+      "receipt": "apple-interpreter-p3-apple-clippy.log.gz",
+      "sha256": "6ca55aec1b94caaccee0a0b3e7199400e61317ebe28cd603216452e99f448c5b",
+      "bytes": 170
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-final-clippy.log",
+      "receipt": "apple-interpreter-p3-apple-final-clippy.log.gz",
+      "sha256": "d8fa630251f452792d7292a037ffdd97e3b0006209ae2c4865ff1181f1183bf5",
+      "bytes": 154
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-final-tests.log",
+      "receipt": "apple-interpreter-p3-apple-final-tests.log.gz",
+      "sha256": "46ed09fae9daa6ccd0fba8f5d00957e1ea3b0ed43ab945153eded12de2bde741",
+      "bytes": 9009
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-jit.log",
+      "receipt": "apple-interpreter-p3-apple-jit.log.gz",
+      "sha256": "8e6781b15ce903de357ea8b80dd83d104f840d0b7160280066ae727c9caf4f58",
+      "bytes": 15093
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-apple-tests.log",
+      "receipt": "apple-interpreter-p3-apple-tests.log.gz",
+      "sha256": "74c4884633a456ce8cf633d5e645f86725ba484ccee01901c620f01835807172",
+      "bytes": 8349
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-boundaries.log",
+      "receipt": "apple-interpreter-p3-boundaries.log.gz",
+      "sha256": "83b5e8d212e7b55d47835abaac99fecc9c84fa179df37b3849bae131d240502e",
+      "bytes": 430
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-clippy.log",
+      "receipt": "apple-interpreter-p3-clippy.log.gz",
+      "sha256": "c1b77c9db4e9a303c871c40dfe0b0b4f10f6290838c20ea7f20c2095767d6b34",
+      "bytes": 170
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-dispatch-table-tests.log",
+      "receipt": "apple-interpreter-p3-dispatch-table-tests.log.gz",
+      "sha256": "5fcf0d8519906a750f377fcd6d9fdd2a8c8b8b19c260decd76dd7aa29de0dac1",
+      "bytes": 7135
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-flags.log",
+      "receipt": "apple-interpreter-p3-flags.log.gz",
+      "sha256": "15398fce396e4354489fe85d2d84365280985f99fa0a7b305dbdd3a164d72030",
+      "bytes": 8116
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-floating-tests.log",
+      "receipt": "apple-interpreter-p3-floating-tests.log.gz",
+      "sha256": "be6e4d09e482fa0930a8f9bb60a854c0709cf06eacb96a926f90fc51df6cbbcb",
+      "bytes": 7135
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-fp-matrix.log",
+      "receipt": "apple-interpreter-p3-fp-matrix.log.gz",
+      "sha256": "8ad5ed73b021b820b992d4c1ffa98673e47f59891f69bcf1f6d47a44cb629267",
+      "bytes": 1003
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-ios.log",
+      "receipt": "apple-interpreter-p3-ios.log.gz",
+      "sha256": "04dd9b865a8939da4cd16ad55c4c956759faa5cf95ce98b4d3dc05e602294e10",
+      "bytes": 358
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-ipad-ffi.log",
+      "receipt": "apple-interpreter-p3-ipad-ffi.log.gz",
+      "sha256": "6bd38ecc6d9039ebd86c3efecf41abb608feb46d43dc29b5b58653864eb6534a",
+      "bytes": 8382
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-memory-matrix.log",
+      "receipt": "apple-interpreter-p3-memory-matrix.log.gz",
+      "sha256": "7aaccfa109daa108f532e6f7235643ae01ae9496f738bb09f74bf56ea81286e8",
+      "bytes": 1368
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-memory-tests.log",
+      "receipt": "apple-interpreter-p3-memory-tests.log.gz",
+      "sha256": "3cc074731cd093e374e429398108d07948e9587eeb8c5fc106e30b0192c2a91f",
+      "bytes": 7250
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-monitor-before.log",
+      "receipt": "apple-interpreter-p3-monitor-before.log.gz",
+      "sha256": "5f761e95dc3f03e89d82c72dcbc35686010254d468ac6c3f8f5a8105835af8f4",
+      "bytes": 1795
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-pure-tests.log",
+      "receipt": "apple-interpreter-p3-pure-tests.log.gz",
+      "sha256": "4117b3ecb6101c8512b764338ac37b44f5f73bd26ce382f384a959e46aa4ac21",
+      "bytes": 7847
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-simd-matrix.log",
+      "receipt": "apple-interpreter-p3-simd-matrix.log.gz",
+      "sha256": "85f3effca7cabbde25a70c3567efcacb0bee27d175f760098a96f30842e1b57f",
+      "bytes": 1238
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-simd-tests.log",
+      "receipt": "apple-interpreter-p3-simd-tests.log.gz",
+      "sha256": "d9e0dcfbf9826e85210c2d8493c96f94bff3de850b5eb59fdd77896004328825",
+      "bytes": 7350
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-system-matrix.log",
+      "receipt": "apple-interpreter-p3-system-matrix.log.gz",
+      "sha256": "4c3802b6ee2ccd62728b2bbb040235ea9d3b7ffa84aa8fed9311a1b5acefb4c5",
+      "bytes": 1480
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-system-tests.log",
+      "receipt": "apple-interpreter-p3-system-tests.log.gz",
+      "sha256": "5f73a9ae068fddc36b5f93560041337866fb830ff41b86fa250c84ba50d5dd72",
+      "bytes": 7223
+    },
+    {
+      "path": "/private/tmp/interpreter-p3-table-build.log",
+      "receipt": "apple-interpreter-p3-table-build.log.gz",
+      "sha256": "897acdadcd41d7dce759d5c13aee081686cc73ced0b6868aefd6b3db74e69ed5",
+      "bytes": 144
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-app-baseline-build.log",
+      "receipt": "linux-interpreter-p3-app-baseline-build.log.gz",
+      "sha256": "5b31a73a5da2476feb830230aaee6d122395cd2fca01a4f09f74cf6999cafe94",
+      "bytes": 10100
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-app-candidate-build.log",
+      "receipt": "linux-interpreter-p3-app-candidate-build.log.gz",
+      "sha256": "66ae8b7d9525a08fa0a584b8a7d76571dddda3d2132d8dae0d165f332a68df06",
+      "bytes": 8113
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-baseline-build.log",
+      "receipt": "linux-interpreter-p3-linux-baseline-build.log.gz",
+      "sha256": "c9a89c47da7a5a069e96d74532ce16a324e78e5e33ef8cbf95caaf6987402a40",
+      "bytes": 510
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-budget-clippy.log",
+      "receipt": "linux-interpreter-p3-linux-budget-clippy.log.gz",
+      "sha256": "a70a3946e4b8c057e8928b284a208190afb1291b83464a18383ff6ca91db6e36",
+      "bytes": 156
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-budget-matrix.log",
+      "receipt": "linux-interpreter-p3-linux-budget-matrix.log.gz",
+      "sha256": "df3f1762c0f1da3ec64fa5c9a53f0e6800db4ce5803193dfa67aa8604773df75",
+      "bytes": 8474
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-candidate-build.log",
+      "receipt": "linux-interpreter-p3-linux-candidate-build.log.gz",
+      "sha256": "7cd7f5f14024711995b427d688f694eadad89893b4cc91718a4046170bde38fb",
+      "bytes": 402
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-clippy.log",
+      "receipt": "linux-interpreter-p3-linux-clippy.log.gz",
+      "sha256": "ec554e9956aefa6f55d7a0b7c4c14af320d6b871ec640acd378c2766fbbf93aa",
+      "bytes": 336
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-jit.log",
+      "receipt": "linux-interpreter-p3-linux-jit.log.gz",
+      "sha256": "f3d4ec6380a20d2eae20a8008f88dddb5e69b260dac79706c32d35239fa3c543",
+      "bytes": 15545
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-preplan-size-build.log",
+      "receipt": "linux-interpreter-p3-linux-preplan-size-build.log.gz",
+      "sha256": "32bcf61ae87a63029bf6efd25735ef453f3ddbb731777eaa281b65032310fb7c",
+      "bytes": 613
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p3-linux-tests.log",
+      "receipt": "linux-interpreter-p3-linux-tests.log.gz",
+      "sha256": "f1f75bd6948494bf28426863dd0d9bebec0286843e6a7c0992dfabb291bc1366",
+      "bytes": 9260
+    }
+  ],
+  "binaries": {
+    "target/local-ci/io/interpreter-p3-20261130/host-app-baseline": {
+      "sha256": "8dc3fd1d57429bd4968d2ea3d50f0b146cab24284dbfbfbdfa1276c97f7745a1",
+      "bytes": 24406032
+    },
+    "target/local-ci/io/interpreter-p3-20261130/host-app-interpreter": {
+      "sha256": "83e8c8abe240bef24841551d43d49ded81e4a5d9a399aa3b8a6dbb78def36e3e",
+      "bytes": 24348024
+    },
+    "target/local-ci/io/interpreter-p3-20261130/host-cost-apple": {
+      "sha256": "1bca06ccad563641d3b0614bc6cd65c0d260a6d7d171e4bb8631ac7cc21b4a89",
+      "bytes": 2139520
+    },
+    "target/local-ci/io/interpreter-p3-20261130/host-cost-apple-baseline": {
+      "sha256": "06b1bcd2a5cbfbdde56587a650ad2041ae817174bbb3b8e80b861418a73c14d8",
+      "bytes": 2180848
+    },
+    "target/local-ci/io/interpreter-p3-20261130/host-cost-linux": {
+      "sha256": "bdefa25972c4fda5f231f62daecf592071783b4ed4a90601929fcdbe0546e62a",
+      "bytes": 2327104
+    },
+    "target/local-ci/io/interpreter-p3-20261130/host-cost-linux-baseline": {
+      "sha256": "44baaad485e08384ab96db5e973074bfeb02fcc2a1eb07508a2d61bf9739153f",
+      "bytes": 2384472
+    },
+    "target/local-ci/io/interpreter-p3-20261130/host-cost-linux-preplan": {
+      "sha256": "a78efd6cf27f97950b6c4982bda3f49dce8573e9b10b03557e396e82d25567e4",
+      "bytes": 2237816
+    },
+    "target/local-ci/io/interpreter-p1-20261130/host-cost-apple-baseline": {
+      "sha256": "1ec639d751771da71471bbc822badc0266a31daa9b1466d2ed66868bc1925d91",
+      "bytes": 2050800
+    }
+  },
+  "source": {
+    "crates/trames-distro/src/environment.rs": "f80e991f3dc08ecf9cba2644b6fa9a97f33c30f867be95efd9399b06835ca811",
+    "crates/trames-engine/src/lib.rs": "b48842677d9fd08f776c221e8e4caec294c989cd697b97720378ce90bb38f0cc",
+    "crates/trames-host-compute/src/arm.rs": "92f5aade98c920f236fe5b69029a1f0b2c361f6e466e62018f792f5ae43c51c0",
+    "crates/trames-host-compute/src/lib.rs": "ae548f03bcaca1eb61710d87d6c8e5c732f04084040246079b4de534ab22aaae",
+    "crates/trames-interpreter/src/cached.rs": "aa11ce4902fa9420ca09dbd30031760bb817259eba2ce175788b22bfc9c7e650",
+    "crates/trames-interpreter/src/cached/compact.rs": "eb22af4557997da8794a7cbef8a71732c871bac58a815d328d355b7fc1d2b421",
+    "crates/trames-interpreter/src/cached/dispatch.rs": "779503c43b596eb729e9bc6cef6260c0b4fc1867a6191225c8fbb21650e78a7b",
+    "crates/trames-interpreter/src/cached/extensions.rs": "cebf5427b49d1b943bf3abb1e9bdaee9b0d869193ba3dd3b1928126cd7b45c98",
+    "crates/trames-interpreter/src/cached/floating.rs": "74b8a9b3b717b4c1ec2c43b97cf386b6ffee5a6d6587b3a61ee675b73910869a",
+    "crates/trames-interpreter/src/cached/memory_extensions.rs": "1326ce2e03fbc47bc040ca77ff529de792b5ae1ee8b094edf629006fe513b61c",
+    "crates/trames-interpreter/src/cached/simd.rs": "257d3ca227e95e5dc016b58161aa960dbd647e533e9336da408adebcda3be64e",
+    "crates/trames-interpreter/src/data_tlb.rs": "ff2c358c2f4e4523e5198c56db5b684b4c21dcae978c8c983b9ca304ccd2f029",
+    "crates/trames-interpreter/src/flags.rs": "9bb87b960a133f0ac522fe9c0d1693592539e44ef568f72fb2a32f76211c0bb4",
+    "crates/trames-interpreter/src/lib.rs": "3c6c6d6921307f7906df0d6ac43cb3484b67db3802d7de2ca1eb63381a2151af",
+    "crates/trames-jit/examples/host-cost.rs": "e21718b5112c3d99360270bc9e59de87ab8bd7ab289541197c9e5d79fb3ab878"
+  },
+  "checks": {
+    "apple_interpreter_units": 74,
+    "linux_interpreter_units": 74,
+    "compute_units_per_host": 4,
+    "reservation_regression_per_host": 1,
+    "register_cases_per_host": 2,
+    "small_stack_6m_cases_per_host": 2,
+    "jit_differential_apple": 154,
+    "jit_differential_linux": 159,
+    "budget_matrix": "1..=16 and 2048; cold/warm memory and FP/SIMD",
+    "targets": [
+      "aarch64-apple-ios",
+      "aarch64-linux-android"
+    ],
+    "commands": [
+      "cargo test --release --locked -p trames-interpreter -p trames-host-compute",
+      "cargo clippy --locked -p trames-interpreter -p trames-host-compute -p trames-jit --all-targets -- -D warnings",
+      "TRAMES_JIT_STATS=1 cargo test --release --locked -p trames-jit --features native-aarch64 --test differential (Linux)",
+      "cargo test --locked -p trames-jit --test differential (Apple)",
+      "cargo check --locked -p trames-ffi (iPad)",
+      "cargo test --locked -p trames-distro execution_flags_default_to_throughput_and_roundtrip_without_host_grants",
+      "python3 runtime/scripts/check-execution-boundaries.py"
+    ]
+  }
+}

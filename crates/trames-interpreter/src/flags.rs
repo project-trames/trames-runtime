@@ -144,7 +144,8 @@ impl ConditionFlags {
         basic ^ (condition & 1 != 0)
     }
 
-    fn bits(&self) -> u32 {
+    #[inline(always)]
+    pub(super) fn bits(&self) -> u32 {
         (self.n as u32) << 3
             | (self.z as u32) << 2
             | (self.carry() as u32) << 1

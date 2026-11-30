@@ -205,3 +205,10 @@ Public explicit-budget entry points, finite worker limits, debugger steps and
 active perf pacing retain exact retirement. Setting it false also makes ordinary
 worker credit exact. This changes the existing interpreter's scheduling policy,
 without selecting another backend.
+
+`interpreter_cached_extensions = true` predecodes common virtual system reads,
+scalar S/D floating point, libc AdvSIMD, CRC and ordered/contiguous structure
+memory operations in the same interpreter. Setting it false retains the original
+checked decoders for those families. It is a code-page admission option; toggling
+it discards incompatible decoded pages without a per-instruction flag lookup.
+The `host-cost` example also accepts `TRAMES_INTERPRETER_CACHED_EXTENSIONS=0`.

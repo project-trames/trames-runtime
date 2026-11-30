@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One static interpreter dispatcher: sequential pointers count the open trace.
-use super::compact::PAGE_END;
 use super::*;
 pub(super) enum TailExit {
     Page(u64),
@@ -13,6 +12,88 @@ struct State<'a, M: CpuMemory> {
     data: Option<&'a DataTlb>,
     retired: u64,
     cooperative: bool,
+    handlers: &'a [Handler<M>; 64],
+}
+type Handler<M> = for<'a> extern "rust-preserve-none" fn(
+    *mut Cpu,
+    *const CompactInst,
+    *const CompactInst,
+    *mut State<'a, M>,
+    u64,
+    u16,
+    u32,
+    u64,
+    u64,
+) -> TailExit;
+struct Handlers<M>(std::marker::PhantomData<M>);
+impl<M: CpuMemory> Handlers<M> {
+    // One promoted immutable table per provider, shared by all static tails.
+    const ALL: [Handler<M>; 64] = [
+        tail_op::<M, 0>,              // 0
+        tail_op::<M, 1>,              // 1
+        tail_op::<M, 2>,              // 2
+        tail_op::<M, 3>,              // 3
+        tail_op::<M, 4>,              // 4
+        tail_op::<M, 5>,              // 5
+        tail_op::<M, 6>,              // 6
+        tail_op::<M, 7>,              // 7
+        tail_op::<M, 8>,              // 8
+        tail_op::<M, 9>,              // 9
+        tail_op::<M, 10>,             // 10
+        tail_op::<M, 11>,             // 11
+        tail_op::<M, 12>,             // 12
+        tail_op::<M, 13>,             // 13
+        tail_op::<M, 14>,             // 14
+        tail_op::<M, 15>,             // 15
+        tail_op::<M, 16>,             // 16
+        tail_op::<M, 17>,             // 17
+        tail_op::<M, 18>,             // 18
+        tail_op::<M, 19>,             // 19
+        tail_op::<M, 20>,             // 20
+        tail_op::<M, 21>,             // 21
+        tail_checked::<M, 22, false>, // 22
+        tail_checked::<M, 23, false>, // 23
+        tail_checked::<M, 24, false>, // 24
+        tail_checked::<M, 25, false>, // 25
+        tail_op::<M, 26>,             // 26
+        tail_op::<M, 27>,             // 27
+        tail_memory::<M, 1, false>,   // 28
+        tail_memory::<M, 2, false>,   // 29
+        tail_memory::<M, 4, false>,   // 30
+        tail_memory::<M, 8, false>,   // 31
+        tail_memory::<M, 16, false>,  // 32
+        tail_memory::<M, 1, true>,    // 33
+        tail_memory::<M, 2, true>,    // 34
+        tail_memory::<M, 4, true>,    // 35
+        tail_memory::<M, 8, true>,    // 36
+        tail_memory::<M, 16, true>,   // 37
+        tail_pair::<M, 8, false>,     // 38
+        tail_pair::<M, 16, false>,    // 39
+        tail_pair::<M, 32, false>,    // 40
+        tail_pair::<M, 8, true>,      // 41
+        tail_pair::<M, 16, true>,     // 42
+        tail_pair::<M, 32, true>,     // 43
+        tail_op::<M, 44>,             // 44
+        tail_checked::<M, 45, false>, // 45
+        tail_op::<M, 46>,             // 46
+        tail_op::<M, 47>,             // 47
+        tail_op::<M, 48>,             // 48
+        tail_op::<M, 49>,             // 49
+        tail_op::<M, 50>,             // 50
+        tail_op::<M, 51>,             // 51
+        tail_checked::<M, 52, false>, // 52
+        tail_invalid::<M>,            // 53
+        tail_invalid::<M>,            // 54
+        tail_invalid::<M>,            // 55
+        tail_checked::<M, 51, false>, // 56
+        tail_checked::<M, 50, false>, // 57
+        tail_invalid::<M>,            // 58
+        tail_invalid::<M>,            // 59
+        tail_invalid::<M>,            // 60
+        tail_invalid::<M>,            // 61
+        tail_invalid::<M>,            // 62
+        tail_end::<M>,                // 63
+    ];
 }
 // Raw CPU/row pointers are confined to this synchronous call. State holds no
 // competing Cpu reference; no pointer is retained on return or across slices.
@@ -37,6 +118,7 @@ pub(super) fn run<M: CpuMemory>(
         data,
         retired,
         cooperative,
+        handlers: &Handlers::<M>::ALL,
     };
     if !cooperative && credit < 1024 {
         tail_exact_drain(
@@ -70,127 +152,10 @@ macro_rules! trace_next {
         if row.generation != $gen {
             become tail_decode($c, next, $start, $s, $rem, $gen, kind, left, right);
         }
-        match row.tag {
-            0 => become tail_op::<M, 0>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            1 => become tail_op::<M, 1>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            2 => become tail_op::<M, 2>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            3 => become tail_op::<M, 3>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            4 => become tail_op::<M, 4>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            5 => become tail_op::<M, 5>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            6 => become tail_op::<M, 6>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            7 => become tail_op::<M, 7>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            8 => become tail_op::<M, 8>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            9 => become tail_op::<M, 9>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            10 => become tail_op::<M, 10>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            11 => become tail_op::<M, 11>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            12 => become tail_op::<M, 12>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            13 => become tail_op::<M, 13>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            14 => become tail_op::<M, 14>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            15 => become tail_op::<M, 15>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            16 => become tail_op::<M, 16>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            17 => become tail_op::<M, 17>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            18 => become tail_op::<M, 18>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            19 => become tail_op::<M, 19>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            20 => become tail_op::<M, 20>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            21 => become tail_op::<M, 21>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            22 => {
-                become tail_checked::<M, 22, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            23 => {
-                become tail_checked::<M, 23, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            24 => {
-                become tail_checked::<M, 24, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            25 => {
-                become tail_checked::<M, 25, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            26 => become tail_op::<M, 26>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            27 => become tail_op::<M, 27>($c, next, $start, $s, $rem, $gen, kind, left, right),
-            28 => {
-                become tail_memory::<M, 1, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            29 => {
-                become tail_memory::<M, 2, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            30 => {
-                become tail_memory::<M, 4, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            31 => {
-                become tail_memory::<M, 8, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            32 => {
-                become tail_memory::<M, 16, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            33 => {
-                become tail_memory::<M, 1, true>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            34 => {
-                become tail_memory::<M, 2, true>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            35 => {
-                become tail_memory::<M, 4, true>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            36 => {
-                become tail_memory::<M, 8, true>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            37 => {
-                become tail_memory::<M, 16, true>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            38 => {
-                become tail_pair::<M, 8, false>($c, next, $start, $s, $rem, $gen, kind, left, right)
-            }
-            39 => {
-                become tail_pair::<M, 16, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            40 => {
-                become tail_pair::<M, 32, false>(
-                    $c, next, $start, $s, $rem, $gen, kind, left, right,
-                )
-            }
-            41 => {
-                become tail_pair::<M, 8, true>($c, next, $start, $s, $rem, $gen, kind, left, right)
-            }
-            42 => {
-                become tail_pair::<M, 16, true>($c, next, $start, $s, $rem, $gen, kind, left, right)
-            }
-            43 => {
-                become tail_pair::<M, 32, true>($c, next, $start, $s, $rem, $gen, kind, left, right)
-            }
-            PAGE_END => become tail_end($c, next, $start, $s, $rem, $gen, kind, left, right),
-            // SAFETY: only pack/sentinel publish a row after its generation.
-            _ => unsafe { std::hint::unreachable_unchecked() },
-        }
+        // SAFETY: pack() admits tags below 64, and empty generations cannot
+        // reach dispatch. Guest words never contain or edit these host pointers.
+        let handler = unsafe { *(*$s).handlers.get_unchecked(row.tag as usize) };
+        become handler($c, next, $start, $s, $rem, $gen, kind, left, right);
     }};
 }
 macro_rules! result {
@@ -244,6 +209,21 @@ macro_rules! result {
 }
 
 #[inline(never)]
+extern "rust-preserve-none" fn tail_invalid<M: CpuMemory>(
+    _c: *mut Cpu,
+    _i: *const CompactInst,
+    _start: *const CompactInst,
+    _s: *mut State<'_, M>,
+    _rem: u64,
+    _generation: u16,
+    _kind: u32,
+    _left: u64,
+    _right: u64,
+) -> TailExit {
+    // SAFETY: unused table slots are unreachable from admitted host metadata.
+    unsafe { std::hint::unreachable_unchecked() }
+}
+#[inline(never)]
 extern "rust-preserve-none" fn tail_enter<M: CpuMemory>(
     c: *mut Cpu,
     i: *const CompactInst,
@@ -273,6 +253,69 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
     let state = unsafe { &mut *s };
     let cpu = unsafe { &mut *c };
     let mut flags = ConditionFlags::from_parts(kind, left, right);
+    if TAG == 49 {
+        let ins = unsafe { (*i).expand::<49>(0) };
+        let Op::Vector(form) = ins.op else {
+            unsafe { std::hint::unreachable_unchecked() }
+        };
+        if simd::fast(cpu, &ins, form).is_none() {
+            become tail_checked::<M, 49, false>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
+    }
+    if matches!(TAG, 50 | 51) {
+        let ins = unsafe { (*i).expand::<TAG>(0) };
+        let data = unsafe { state.data.unwrap_unchecked() };
+        let completed = match ins.op {
+            Op::Structure(form) => memory_extensions::structure_fast(cpu, &ins, form, data),
+            Op::Ordered(form) => memory_extensions::ordered_fast(cpu, &ins, form, data),
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        };
+        if completed.is_none() {
+            let (address, write) = match ins.op {
+                Op::Structure(form) => (cpu.slot_read(ins.rn.index()), !form.load),
+                Op::Ordered(form) => (
+                    memory_extensions::address(cpu, &ins, form.offset),
+                    form.opc == 0,
+                ),
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            };
+            if data.declined(address, write) {
+                become tail_checked::<M, TAG, false>(
+                    c, i, start, s, rem, generation, kind, left, right,
+                );
+            }
+            become tail_checked::<M, TAG, true>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
+    }
+    if matches!(TAG, 46..=48) {
+        let ins = unsafe { (*i).expand::<TAG>(0) };
+        let completed = match ins.op {
+            Op::FloatScalar(form) => floating::scalar_fast(cpu, &ins, form),
+            Op::FloatCompare(form) => floating::compare_fast(cpu, &ins, form, &mut flags),
+            Op::FloatConvert(form) => floating::convert_fast(cpu, &ins, form),
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        };
+        if completed.is_none() {
+            become tail_checked::<M, TAG, false>(
+                c, i, start, s, rem, generation, kind, left, right,
+            );
+        }
+        trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
+    }
+    if TAG == 44 {
+        let ins = unsafe { (*i).expand::<44>(0) };
+        let Op::SystemRead(register) = ins.op else {
+            unsafe { std::hint::unreachable_unchecked() }
+        };
+        if matches!(register, 4 | 7) {
+            become tail_checked::<M, 44, false>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        let value = extensions::system_value::<false>(cpu, &flags, register);
+        cpu.slot_write(ins.rd.index(), value);
+        trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
+    }
     if TAG == 7 {
         let ins = unsafe { (*i).expand::<7>(0) };
         // A fast trace begins with >=1024 exact credit (or cooperative credit).
@@ -675,16 +718,18 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
     let current_pc = pc(state, i);
     let slot = (current_pc as usize & 4095) / 4;
     let ins = unsafe {
-        (*i).expand::<TAG>(if TAG == 24 || TAG == 25 {
+        (*i).expand::<TAG>(if matches!(TAG, 24 | 25 | 52) {
             state.page.words[slot]
         } else {
             0
         })
     };
     if let Some(data) = state.data {
-        if TAG == 24 || TAG == 25 {
+        if matches!(TAG, 24 | 25) {
             data.clear();
-        } else {
+        } else if matches!(TAG, 22 | 23 | 50 | 51)
+            || matches!(ins.op, Op::FallbackPure { memory: true, .. })
+        {
             data.before_checked();
         }
     }
@@ -693,7 +738,31 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
     } else {
         rem.wrapping_sub(trace_len(i, start))
     };
-    let loan_address = if FILL { memory_address(cpu, &ins).0 } else { 0 };
+    let loan = if FILL {
+        match ins.op {
+            Op::MemoryImmediate {
+                size, opc, vector, ..
+            } => (
+                memory_address(cpu, &ins).0,
+                if vector { opc & 1 == 0 } else { opc == 0 },
+                size as usize,
+            ),
+            Op::Pair { size, load, .. } => (memory_address(cpu, &ins).0, !load, size as usize * 2),
+            Op::Structure(form) => (
+                cpu.slot_read(ins.rn.index()),
+                !form.load,
+                form.bytes as usize * form.vectors as usize,
+            ),
+            Op::Ordered(form) => (
+                memory_extensions::address(cpu, &ins, form.offset),
+                form.opc == 0,
+                form.size as usize,
+            ),
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        }
+    } else {
+        (0, false, 0)
+    };
     let (count, target) = result!(
         cpu.execute_decoded::<M, TAG>(&ins, state.memory, remaining, &mut flags, current_pc),
         cpu,
@@ -703,20 +772,27 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
         flags,
         current_pc
     );
+    if matches!(
+        ins.op,
+        Op::FallbackPure {
+            code_sync: true,
+            ..
+        }
+    ) {
+        // ISB/instruction-cache maintenance are real fetch-coherence boundaries.
+        // Re-enter the code cache once, rather than querying identity after every
+        // otherwise pure fallback instruction.
+        cpu.pc = target;
+        cpu.condition_flags = flags;
+        return TailExit::Page(state.retired + trace_len(i, start) + count);
+    }
     if ins.may_write_code() && state.memory.instruction_identity() != state.page.checked {
         cpu.pc = target;
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired + trace_len(i, start) + count);
     }
     if FILL {
-        let address = loan_address;
-        let (write, size) = match ins.op {
-            Op::MemoryImmediate {
-                size, opc, vector, ..
-            } => (if vector { opc & 1 == 0 } else { opc == 0 }, size as usize),
-            Op::Pair { size, load, .. } => (!load, size as usize * 2),
-            _ => unsafe { std::hint::unreachable_unchecked() },
-        };
+        let (address, write, size) = loan;
         // A new LDXR clears write rows. Until its matching SC/CLREX ends the
         // local reservation, every write must keep precise granule invalidation.
         // Whole-page admission would otherwise invalidate unrelated granules or
@@ -731,7 +807,7 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
         }
     }
     let after = i.wrapping_add(count as usize);
-    if TAG == 24 || TAG == 25 {
+    if matches!(TAG, 24 | 25 | 52) {
         let (kind, left, right) = flags.parts();
         cpu.pc = target;
         become tail_boundary(c, after, start, s, rem, generation, kind, left, right);
@@ -808,7 +884,14 @@ extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
         state.retired += count;
         remaining -= count;
         next_pc = target;
-        if ins.may_write_code() && state.memory.instruction_identity() != state.page.checked {
+        if matches!(
+            ins.op,
+            Op::FallbackPure {
+                code_sync: true,
+                ..
+            }
+        ) || (ins.may_write_code() && state.memory.instruction_identity() != state.page.checked)
+        {
             cpu.pc = next_pc;
             cpu.condition_flags = flags;
             if remaining == 0 {
@@ -859,6 +942,15 @@ fn execute_cold<M: CpuMemory>(
         25 => cpu.execute_decoded::<M, 25>(ins, memory, remaining, flags, pc),
         26 => cpu.execute_decoded::<M, 26>(ins, memory, remaining, flags, pc),
         27 => cpu.execute_decoded::<M, 27>(ins, memory, remaining, flags, pc),
+        44 => cpu.execute_decoded::<M, 44>(ins, memory, remaining, flags, pc),
+        45 => cpu.execute_decoded::<M, 45>(ins, memory, remaining, flags, pc),
+        46 => cpu.execute_decoded::<M, 46>(ins, memory, remaining, flags, pc),
+        47 => cpu.execute_decoded::<M, 47>(ins, memory, remaining, flags, pc),
+        48 => cpu.execute_decoded::<M, 48>(ins, memory, remaining, flags, pc),
+        49 => cpu.execute_decoded::<M, 49>(ins, memory, remaining, flags, pc),
+        50 | 57 => cpu.execute_decoded::<M, 50>(ins, memory, remaining, flags, pc),
+        51 | 56 => cpu.execute_decoded::<M, 51>(ins, memory, remaining, flags, pc),
+        52 => cpu.execute_decoded::<M, 52>(ins, memory, remaining, flags, pc),
         _ => unsafe { std::hint::unreachable_unchecked() },
     }
 }
