@@ -374,7 +374,7 @@ mod tests {
         let device = call(&mut b, &mut m, 8, &[physical, 0, OUT, 0, 0, 10]);
         let semaphore = call(&mut b, &mut m, 54, &[device, OUT, 1, 0]);
         let dev = b.device.as_ref().unwrap().clone();
-        let api = ash::khr::timeline_semaphore::Device::new(&dev.instance.native, &dev.native);
+        let api = &dev.commands.timeline;
         let (tx, rx) = std::sync::mpsc::channel();
         let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake(tx));
         let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&target));

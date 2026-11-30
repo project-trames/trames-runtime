@@ -268,7 +268,7 @@ impl Backend {
         }
         let instance = self.instance.as_ref().unwrap();
         if op == 265 {
-            let api = ash::ext::sample_locations::Instance::new(&instance._entry, &instance.native);
+            let api = &instance.sample_commands;
             let mut properties = vk::MultisamplePropertiesEXT::default();
             unsafe {
                 api.get_physical_device_multisample_properties(
@@ -290,10 +290,7 @@ impl Backend {
                 .concat(),
             );
         }
-        let api = ash::khr::get_physical_device_properties2::Instance::new(
-            &instance._entry,
-            &instance.native,
-        );
+        let api = &instance.query_commands;
         let mut p = vk::PhysicalDeviceSampleLocationsPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
         unsafe {

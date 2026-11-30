@@ -25,6 +25,9 @@ mod external;
 mod feedback;
 mod graphics;
 mod namespaces;
+#[cfg(test)]
+mod overhead_tests;
+mod properties;
 mod shared_memory;
 mod sync;
 mod textures;
@@ -77,6 +80,10 @@ struct Instance {
     native: ash::Instance,
     _entry: Entry,
     queries2: bool,
+    query_commands: ash::khr::get_physical_device_properties2::Instance,
+    surface_commands: ash::khr::surface::Instance,
+    sample_commands: ash::ext::sample_locations::Instance,
+    physical_cache: std::sync::Mutex<BTreeMap<u64, Arc<properties::Physical>>>,
     surface_extension: Option<&'static std::ffi::CStr>,
     #[cfg(target_os = "linux")]
     native_surfaces: u32,
@@ -93,6 +100,9 @@ struct Device {
     native_swapchain: bool,
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     physical: vk::PhysicalDevice,
+    properties: Arc<properties::Physical>,
+    limits: vk::PhysicalDeviceLimits,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
     queue_families: Vec<u32>,
     metal_device: usize,
     external_image_memory_types: u32,
@@ -309,11 +319,10 @@ impl Drop for Object {
                 Kind::Image => d.destroy_image(vk::Image::from_raw(self.raw), None),
                 Kind::Sampler => d.destroy_sampler(vk::Sampler::from_raw(self.raw), None),
                 Kind::YcbcrConversion => {
-                    ash::khr::sampler_ycbcr_conversion::Device::new(&self.device.instance.native, d)
-                        .destroy_sampler_ycbcr_conversion(
-                            vk::SamplerYcbcrConversion::from_raw(self.raw),
-                            None,
-                        )
+                    self.device.commands.ycbcr.destroy_sampler_ycbcr_conversion(
+                        vk::SamplerYcbcrConversion::from_raw(self.raw),
+                        None,
+                    )
                 }
                 Kind::ImageView => d.destroy_image_view(vk::ImageView::from_raw(self.raw), None),
                 Kind::RenderPass => d.destroy_render_pass(vk::RenderPass::from_raw(self.raw), None),
@@ -421,6 +430,13 @@ struct Submission {
     timeline_completion: Vec<(Rc<Object>, u64)>,
     commands_complete: bool,
     coherent_scope: coherent::Scope,
+}
+impl Drop for Submission {
+    fn drop(&mut self) {
+        self.fence
+            .pending_submissions
+            .set(self.fence.pending_submissions.get() - 1);
+    }
 }
 impl Submission {
     fn complete_commands(&mut self) {
@@ -553,6 +569,7 @@ pub struct Backend {
     next: u64,
     instance: Option<Arc<Instance>>,
     physical: vk::PhysicalDevice,
+    physical_data: Option<Arc<properties::Physical>>,
     instance_id: u64,
     physical_id: u64,
     address_resources: BTreeMap<u64, Weak<Object>>,
@@ -598,6 +615,7 @@ impl Backend {
             next: 1,
             instance: None,
             physical: vk::PhysicalDevice::null(),
+            physical_data: None,
             instance_id: 0,
             physical_id: 0,
             address_resources: BTreeMap::new(),
@@ -932,7 +950,7 @@ impl Backend {
             let f = self.object(fence_id, Kind::Fence)?;
             if f.acquisition.borrow().is_some()
                 || Self::fence_ready(&f)?
-                || self.submissions.iter().any(|s| Rc::ptr_eq(&s.fence, &f))
+                || f.pending_submissions.get() != 0
             {
                 return invalid();
             }
@@ -979,6 +997,9 @@ impl Backend {
         if fence_id != 0 {
             self.observe_fence(&fence);
         }
+        fence
+            .pending_submissions
+            .set(fence.pending_submissions.get() + 1);
         self.submissions.push(Submission {
             coherent_scope,
             fence,
@@ -1069,10 +1090,7 @@ impl Backend {
                 || !s.commands_complete
                     && s.timeline_completion.iter().any(|(semaphore, value)| {
                         let dev = &semaphore.device;
-                        let api = ash::khr::timeline_semaphore::Device::new(
-                            &dev.instance.native,
-                            &dev.native,
-                        );
+                        let api = &dev.commands.timeline;
                         unsafe {
                             api.get_semaphore_counter_value(vk::Semaphore::from_raw(semaphore.raw))
                         }
@@ -1580,10 +1598,18 @@ impl Backend {
                 info = info.push_next(&mut metal);
             }
             let native = unsafe { entry.create_instance(&info, None) }?;
+            let query_commands =
+                ash::khr::get_physical_device_properties2::Instance::new(&entry, &native);
+            let surface_commands = ash::khr::surface::Instance::new(&entry, &native);
+            let sample_commands = ash::ext::sample_locations::Instance::new(&entry, &native);
             let instance = Arc::new(Instance {
                 native,
                 _entry: entry,
                 queries2,
+                query_commands,
+                surface_commands,
+                sample_commands,
+                physical_cache: Default::default(),
                 surface_extension,
                 #[cfg(target_os = "linux")]
                 native_surfaces: u32::from(names.iter().any(
@@ -1596,15 +1622,15 @@ impl Backend {
             self.physical = devices
                 .into_iter()
                 .find(|&p| {
-                    unsafe {
-                        instance
-                            .native
-                            .get_physical_device_queue_family_properties(p)
-                    }
-                    .iter()
-                    .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    instance
+                        .physical_properties(p)
+                        .queues
+                        .clone()
+                        .iter()
+                        .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 })
                 .ok_or(Failure::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+            self.physical_data = Some(instance.physical_properties(self.physical));
             self.capabilities = zink::Capabilities::query(&instance, self.physical)?;
             if !self.native_images {
                 self.capabilities.bits &= !external::CAPABILITY;
@@ -1700,24 +1726,16 @@ impl Backend {
                 write(m, a[1], &1u32.to_le_bytes())?;
             }
             4 => {
-                let mut b =
-                    vec![0u64; std::mem::size_of::<vk::PhysicalDeviceProperties>().div_ceil(8)];
+                let cached = self.physical_data();
+                let mut b = cached.words.clone();
                 output(m, a[1], std::mem::size_of::<vk::PhysicalDeviceProperties>())?;
-                unsafe {
-                    (instance.native.fp_v1_0().get_physical_device_properties)(
-                        self.physical,
-                        b.as_mut_ptr().cast(),
-                    );
-                }
                 // Selected Vulkan 1.1 compute/query paths; no full conformance
                 // claim or automatic exposure of the host extension set.
                 b[0] = (b[0] & 0xffffffff00000000) | self.capabilities.compute.api as u64;
                 // Bound the implemented MRT profile by the real native limit.
                 let properties =
                     unsafe { &mut *b.as_mut_ptr().cast::<vk::PhysicalDeviceProperties>() };
-                core_features::normalize_properties(properties, unsafe {
-                    instance.native.get_physical_device_features(self.physical)
-                });
+                core_features::normalize_properties(properties, cached.features);
                 properties.limits.max_color_attachments = properties
                     .limits
                     .max_color_attachments
@@ -1755,19 +1773,11 @@ impl Backend {
                 )?;
             }
             5 => {
-                let properties = unsafe {
-                    instance
-                        .native
-                        .get_physical_device_memory_properties(self.physical)
-                };
-                self.write_memory_properties(m, a[1], &properties)?;
+                let properties = &self.physical_data().memory;
+                self.write_memory_properties(m, a[1], properties)?;
             }
             6 => {
-                let props = unsafe {
-                    instance
-                        .native
-                        .get_physical_device_queue_family_properties(self.physical)
-                };
+                let props = &self.physical_data().queues;
                 let capacity = read32(m, a[1])? as usize;
                 output(m, a[1], 4)?;
                 if a[2] != 0 {
@@ -1803,7 +1813,7 @@ impl Backend {
                 )?;
             }
             7 => {
-                let native = unsafe { instance.native.get_physical_device_features(self.physical) };
+                let native = self.physical_data().features;
                 let features = core_features::encode(native);
                 write(m, a[1], &features)?;
             }
@@ -1812,11 +1822,8 @@ impl Backend {
                 if self.device.is_some() {
                     return Err(vk::Result::ERROR_TOO_MANY_OBJECTS.into());
                 }
-                let queues = unsafe {
-                    instance
-                        .native
-                        .get_physical_device_queue_family_properties(self.physical)
-                };
+                let physical_properties = instance.physical_properties(self.physical);
+                let queues = &physical_properties.queues;
                 // Queue descriptions and priorities are owned before native creation;
                 // every published family/index retains its original native queue.
                 let requested = if a[10] == 0 {
@@ -1893,7 +1900,7 @@ impl Backend {
                 }
                 let mut host_alignment = 0;
                 if instance.queries2 && ext.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::ext::external_memory_host::NAME) {
-                    let queries = ash::khr::get_physical_device_properties2::Instance::new(&instance._entry, &instance.native);
+                    let queries = &instance.query_commands;
                     let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
                     unsafe { queries.get_physical_device_properties2(self.physical, &mut props) };
@@ -1902,8 +1909,7 @@ impl Backend {
                         names.push(ash::ext::external_memory_host::NAME.as_ptr());
                     }
                 }
-                let native_features =
-                    unsafe { instance.native.get_physical_device_features(self.physical) };
+                let native_features = instance.physical_properties(self.physical).features;
                 let features = core_features::select(native_features, a[4])?;
                 self.wsi.device_enabled = a[3] != 0;
                 zink::device_extensions(a[5], &self.capabilities, &mut names)?;
@@ -1953,23 +1959,21 @@ impl Backend {
                 }
                 let info = compute.chain(a[6], info);
                 let native = unsafe { instance.native.create_device(self.physical, &info, None) }?;
+                let commands = graphics::NativeCommands::new(&instance.native, &native);
                 #[allow(unused_mut)] // assigned only by the Apple driver export below
                 let mut metal_device = 0;
                 #[cfg(target_vendor = "apple")]
                 if self.capabilities.bits & external::CAPABILITY != 0 {
                     let mut metal = vk::ExportMetalDeviceInfoEXT::default();
                     let mut export = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut metal);
-                    let extension = ash::ext::metal_objects::Device::new(&instance.native, &native);
+                    let extension = &commands.metal;
                     unsafe {
                         (extension.fp().export_metal_objects_ext)(native.handle(), &mut export)
                     };
                     metal_device = metal.mtl_device as usize;
                 }
-                let memory_properties = unsafe {
-                    instance
-                        .native
-                        .get_physical_device_memory_properties(self.physical)
-                };
+                let properties = instance.physical_properties(self.physical);
+                let memory_properties = properties.memory;
                 let external_image_memory_types = (0..memory_properties.memory_type_count)
                     .filter(|&i| {
                         memory_properties.memory_types[i as usize].property_flags
@@ -1986,12 +1990,7 @@ impl Backend {
                         self.queues.insert(id, (raw, *family, index));
                     }
                 }
-                let limits = unsafe {
-                    instance
-                        .native
-                        .get_physical_device_properties(self.physical)
-                }
-                .limits;
+                let limits = properties.native.limits;
                 self.device = Some(Arc::new(Device {
                     #[cfg(target_os = "linux")]
                     queue_sync: self
@@ -2005,6 +2004,9 @@ impl Backend {
                         |p| unsafe { std::ffi::CStr::from_ptr(*p) } == ash::khr::swapchain::NAME,
                     ),
                     physical: self.physical,
+                    properties,
+                    limits,
+                    memory_properties,
                     queue_families: families,
                     metal_device,
                     external_image_memory_types,
@@ -2028,7 +2030,7 @@ impl Backend {
                             ..p
                         }),
                     portability: self.capabilities.portability,
-                    commands: graphics::NativeCommands::new(&instance.native, &native),
+                    commands,
                     native,
                     instance,
                     atom: limits.non_coherent_atom_size,
@@ -2183,7 +2185,7 @@ impl Backend {
                 {
                     return invalid();
                 }
-                let api = ash::khr::buffer_device_address::Device::new(&dev.instance.native, d);
+                let api = &dev.commands.buffer_address;
                 let info =
                     vk::BufferDeviceAddressInfo::default().buffer(vk::Buffer::from_raw(buffer.raw));
                 let address = unsafe { api.get_buffer_device_address(&info) };
@@ -2195,8 +2197,9 @@ impl Backend {
                 a[1],
                 &(u64::from(dev.host_alignment != 0)
                     | (u64::from(completion::available()) << 1)
-                    | (u64::from(self.virtual_wsi && completion::available()) << 2))
-                    .to_le_bytes(),
+                    | (u64::from(self.virtual_wsi && completion::available()) << 2)
+                    | 8)
+                .to_le_bytes(),
             )?,
             11 => {
                 self.room(1)?;
@@ -2272,11 +2275,7 @@ impl Backend {
                 if a[1] == 0 || a[1] > self.budget.max_allocation() {
                     return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
                 }
-                let props = unsafe {
-                    dev.instance
-                        .native
-                        .get_physical_device_memory_properties(self.physical)
-                };
+                let props = dev.memory_properties;
                 if a[2] >= props.memory_type_count as u64 {
                     return invalid();
                 }
@@ -2889,12 +2888,7 @@ impl Backend {
                             if *expected.bindings.borrow() != *actual.bindings.borrow() {
                                 return invalid();
                             }
-                            let limits = unsafe {
-                                dev.instance
-                                    .native
-                                    .get_physical_device_properties(self.physical)
-                            }
-                            .limits;
+                            let limits = dev.limits;
                             for (&binding, meta) in actual.bindings.borrow().iter() {
                                 let (ty, count) = (meta.ty, meta.count(&s));
                                 if !matches!(ty, 8 | 9) {
@@ -3132,18 +3126,45 @@ impl Backend {
             }
             49 => self.remove(a[1], Kind::Fence)?,
             50 => {
-                let f = self.object(a[1], Kind::Fence)?;
-                if self.submissions.iter().any(|s| Rc::ptr_eq(&s.fence, &f)) {
-                    return invalid();
+                // The common single reset keeps its original allocation-free path.
+                if a[2] == 0 {
+                    let f = self.object(a[1], Kind::Fence)?;
+                    if f.pending_submissions.get() != 0
+                        || f.acquisition.borrow().is_some() && !Self::fence_ready(&f)?
+                    {
+                        return invalid();
+                    }
+                    if f.state.get() != HOST_SIGNALED {
+                        unsafe { d.reset_fences(&[vk::Fence::from_raw(f.raw)]) }?;
+                    }
+                    *f.acquisition.borrow_mut() = None;
+                    f.state.set(0);
+                    return Ok(());
                 }
-                if f.acquisition.borrow().is_some() && !Self::fence_ready(&f)? {
-                    return invalid();
+                let ids = words64(m, a[1], bounded(a[2], 65536)?)?;
+                let mut fences = Vec::with_capacity(ids.len());
+                let mut raw = Vec::with_capacity(ids.len());
+                // Resolve and validate the whole batch before any driver reset.
+                for id in ids {
+                    let f = self.object(id, Kind::Fence)?;
+                    if f.pending_submissions.get() != 0 {
+                        return invalid();
+                    }
+                    if f.acquisition.borrow().is_some() && !Self::fence_ready(&f)? {
+                        return invalid();
+                    }
+                    if f.state.get() != HOST_SIGNALED {
+                        raw.push(vk::Fence::from_raw(f.raw));
+                    }
+                    fences.push(f);
                 }
-                if f.state.get() != HOST_SIGNALED {
-                    unsafe { d.reset_fences(&[vk::Fence::from_raw(f.raw)]) }?;
+                if !raw.is_empty() {
+                    unsafe { d.reset_fences(&raw) }?;
                 }
-                *f.acquisition.borrow_mut() = None;
-                f.state.set(0);
+                for f in fences {
+                    *f.acquisition.borrow_mut() = None;
+                    f.state.set(0);
+                }
             }
             51 => {
                 let f = self.object(a[1], Kind::Fence)?;

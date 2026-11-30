@@ -145,10 +145,7 @@ impl Backend {
                     let begin = vk::SubpassBeginInfo::default()
                         .contents(vk::SubpassContents::from_raw(a[2] as i32));
                     let end = vk::SubpassEndInfo::default();
-                    let api = ash::khr::create_renderpass2::Device::new(
-                        &c.device.instance.native,
-                        &c.device.native,
-                    );
+                    let api = &c.device.commands.renderpass2;
                     api.cmd_next_subpass2(raw, &begin, &end);
                 } else {
                     c.device

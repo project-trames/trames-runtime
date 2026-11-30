@@ -52,7 +52,7 @@ impl Retirement {
                 retirement: Arc::downgrade(&retirement),
             });
             let signal = IoSignal::new(0, Arc::downgrade(&wake));
-            let subscription = context.available.subscribe(&signal);
+            let subscription = context.subscribe_available(&signal);
             let _ = retirement.unlock.set(Registration {
                 _wake: wake,
                 _signal: signal,

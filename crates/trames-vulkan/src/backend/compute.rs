@@ -83,7 +83,7 @@ impl Capabilities {
         if !instance.queries2 {
             return caps;
         }
-        let native = unsafe { instance.native.get_physical_device_properties(physical) };
+        let native = instance.physical_properties(physical).native;
         caps.api = native.api_version.min(vk::API_VERSION_1_2);
         for &(bit, name, minimum) in EXTENSIONS {
             if caps.api >= minimum
@@ -94,18 +94,15 @@ impl Capabilities {
                 caps.extensions |= bit;
             }
         }
-        let query = ash::khr::get_physical_device_properties2::Instance::new(
-            &instance._entry,
-            &instance.native,
-        );
-        query_features(&mut caps, &query, physical);
-        query_core12(&mut caps, &query, physical);
+        let query = &instance.query_commands;
+        query_features(&mut caps, query, physical);
+        query_core12(&mut caps, query, physical);
         // The pinned Apple MoltenVK advertises this field, but native MSL
         // compilation rejects threadgroup atomic_float add and exchange.
         // Buffer atomics stay driver-backed; no CPU/CAS emulation.
         caps.features = executable_features(caps.features, cfg!(trames_moltenvk), native.vendor_id);
-        query_properties(&mut caps, &query, physical);
-        query_aggregate_properties(&mut caps, &query, physical);
+        query_properties(&mut caps, query, physical);
+        query_aggregate_properties(&mut caps, query, physical);
         if let Some(p) = caps
             .properties
             .get_mut(&(vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES.as_raw() as u32))

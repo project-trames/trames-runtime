@@ -615,8 +615,7 @@ impl Backend {
             }
             let mut properties = vk::ImageFormatProperties2::default();
             let owner = self.instance.as_ref().unwrap();
-            let api =
-                ash::khr::get_physical_device_properties2::Instance::new(&owner._entry, instance);
+            let api = &owner.query_commands;
             unsafe {
                 api.get_physical_device_image_format_properties2(
                     self.physical,
@@ -628,11 +627,11 @@ impl Backend {
         })
     }
     pub(super) fn format_query(&self, m: &mut impl CpuMemory, op: u64, a: [u64; 16]) -> Result<()> {
-        let instance = &self.instance.as_ref().unwrap().native;
+        let owner = self.instance.as_ref().unwrap();
         if op == 58 {
             let mut bytes = vec![0u8; 12];
             if let Ok(f) = format(a[1]) {
-                let p = unsafe { instance.get_physical_device_format_properties(self.physical, f) };
+                let p = self.physical_data().format(&owner.native, self.physical, f);
                 let flags = p.optimal_tiling_features
                     & (vk::FormatFeatureFlags::COLOR_ATTACHMENT
                         | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -649,12 +648,11 @@ impl Backend {
                 bytes[..4].copy_from_slice(&linear.as_raw().to_le_bytes());
             }
             if vertex_size(a[1]).is_some() {
-                let p = unsafe {
-                    instance.get_physical_device_format_properties(
-                        self.physical,
-                        vk::Format::from_raw(a[1] as i32),
-                    )
-                };
+                let p = self.physical_data().format(
+                    &owner.native,
+                    self.physical,
+                    vk::Format::from_raw(a[1] as i32),
+                );
                 bytes[8..12].copy_from_slice(
                     &(p.buffer_features
                         & (vk::FormatFeatureFlags::VERTEX_BUFFER
@@ -739,10 +737,7 @@ impl Backend {
             }
             let mut props = vk::ImageFormatProperties2::default().push_next(&mut conversion);
             let owner = self.instance.as_ref().unwrap();
-            let api = ash::khr::get_physical_device_properties2::Instance::new(
-                &owner._entry,
-                &owner.native,
-            );
+            let api = &owner.query_commands;
             unsafe {
                 api.get_physical_device_image_format_properties2(self.physical, &info, &mut props)
             }?;
@@ -762,12 +757,7 @@ impl Backend {
         a: [u64; 16],
     ) -> Result<u64> {
         let device = self.device(a[0])?;
-        let queues = unsafe {
-            device
-                .instance
-                .native
-                .get_physical_device_queue_family_properties(self.physical)
-        };
+        let queues = &device.properties.queues;
         if !queues[self.family as usize]
             .queue_flags
             .contains(vk::QueueFlags::GRAPHICS)
@@ -915,13 +905,7 @@ impl Backend {
         let raw_cache = cache.as_ref().map_or(vk::PipelineCache::null(), |c| {
             vk::PipelineCache::from_raw(c.raw)
         });
-        let limits = unsafe {
-            device
-                .instance
-                .native
-                .get_physical_device_properties(self.physical)
-        }
-        .limits;
+        let limits = device.limits;
         // Extended graphics state is copied before the asynchronous native
         // compiler starts; no guest pointers enter that worker.
         if config[0] & !8388607 != 0 {
@@ -1159,12 +1143,7 @@ impl Backend {
                 .get_mut(&(x[1] as u32))
                 .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
             let format = vk::Format::from_raw(x[2] as i32);
-            let features = unsafe {
-                device
-                    .instance
-                    .native
-                    .get_physical_device_format_properties(self.physical, format)
-            };
+            let features = device.format_properties(format);
             if !features
                 .buffer_features
                 .contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
@@ -2154,7 +2133,7 @@ impl Backend {
                         .subpasses(&subpasses)
                         .dependencies(&dependencies)
                         .correlated_view_masks(&correlations);
-                    let api = ash::khr::create_renderpass2::Device::new(&device.instance.native, d);
+                    let api = &device.commands.renderpass2;
                     unsafe { api.create_render_pass2(&info, None) }?
                 } else {
                     let mut subpass = vk::SubpassDescription::default()
@@ -2404,7 +2383,9 @@ impl Backend {
                         {
                             return invalid();
                         }
-                        let properties = |s: ImageShape| unsafe { device.instance.native.get_physical_device_format_properties(self.physical, s.format) }.optimal_tiling_features;
+                        let properties = |s: ImageShape| {
+                            device.format_properties(s.format).optimal_tiling_features
+                        };
                         if std::env::var_os("TRAMES_VULKAN_TRACE").is_some() {
                             eprintln!(
                                 "trames-vulkan blit src={:?}/{:?} dst={:?}/{:?} filter={} src-features={:?} dst-features={:?}",
@@ -2757,10 +2738,7 @@ impl Backend {
                         }
                         unsafe {
                             if op == 123 {
-                                let api = ash::khr::create_renderpass2::Device::new(
-                                    &device.instance.native,
-                                    d,
-                                );
+                                let api = &device.commands.renderpass2;
                                 api.cmd_begin_render_pass2(
                                     raw,
                                     &info,
@@ -2805,10 +2783,7 @@ impl Backend {
                         }
                         unsafe {
                             if op == 124 {
-                                let api = ash::khr::create_renderpass2::Device::new(
-                                    &device.instance.native,
-                                    d,
-                                );
+                                let api = &device.commands.renderpass2;
                                 api.cmd_end_render_pass2(raw, &vk::SubpassEndInfo::default());
                             } else {
                                 d.cmd_end_render_pass(raw);

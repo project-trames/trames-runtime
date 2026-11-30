@@ -150,12 +150,7 @@ impl Backend {
                 write_words(m, a[5], &values, 40)?;
             }
             232 => {
-                let props = unsafe {
-                    device
-                        .instance
-                        .native
-                        .get_physical_device_memory_properties(self.physical)
-                };
+                let props = device.memory_properties;
                 if a[1] >= props.memory_heap_count as u64 || a[2] != 0 || a[3] != 0 {
                     return invalid();
                 }

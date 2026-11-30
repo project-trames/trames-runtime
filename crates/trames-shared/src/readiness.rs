@@ -316,6 +316,45 @@ impl Readiness {
             retained_signal: None,
         }
     }
+    /// Subscribe then retry an actual mutex before parking. The AArch64 full
+    /// fence is paid only by wait registration and orders publication before
+    /// even a relaxed unsuccessful native mutex probe.
+    pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
+        let subscription = self.subscribe(signal);
+        #[cfg(target_arch = "aarch64")]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        subscription
+    }
+    /// Only after releasing the mutex paired with subscribe_mutex. ARM orders
+    /// that release before the acquire arm load (L -> A); the waiter fence
+    /// closes the other side of the store-buffering cycle. The compiler fence
+    /// preserves that instruction order without a hot hardware DMB. Other
+    /// architectures retain the original same-word RMW handshake.
+    pub fn notify_mutex_unlock(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            // Rust Acquire may lower to RCpc LDAPR on Apple CPUs. This
+            // store->load handshake specifically needs RCsc LDAR (L -> A).
+            // The aligned word is the original AtomicUsize; no payload is
+            // published through this load, and the actual mutex still owns
+            // Rust synchronization. Keep this instruction explicit.
+            let armed: usize;
+            unsafe {
+                std::arch::asm!(
+                    "ldar {armed}, [{address}]",
+                    armed = out(reg) armed,
+                    address = in(reg) self.armed.as_ptr(),
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+            if armed != 0 {
+                self.notify();
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.notify_atomic();
+    }
     pub fn notify_atomic(&self) {
         // Also publishes an eventfd change when nobody is subscribed yet.
         if self.armed.fetch_or(0, Ordering::Release) != 0 {

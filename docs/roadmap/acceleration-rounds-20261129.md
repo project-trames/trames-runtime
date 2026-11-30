@@ -95,7 +95,14 @@ unchanged within earlier rounds:
   misses and cumulative .text growth 85,672B/93,648B remain explicit limits.
   Continue ordered phases under best-effort policy; see
   [receipt](../validation/interpreter-fusion-20261130.md).
-- Thunk/Vulkan Phase 0: pending clock/query/cache and uncontended lease fixes.
+- Thunk/Vulkan Phase 0: optional native timing, folded 256-slot validation,
+  negotiated batched resets, adaptive yielding waits, retained immutable driver
+  data/tables and AArch64 RCsc quiet unlock delivered. Apple/Linux native-entry
+  gains 1.849x/2.400x; Linux memory-property queries 17.447x. Small Apple property
+  and Context regressions / variance remain recorded, with per-registry +15KiB
+  and per-physical ~7.5–9KiB cache costs. Units, native GPU tests, strict Clippy,
+  iOS targets and TSan pass; original parallel native-driver test failure also
+  reproduces before the change. See [receipt](../validation/thunk-vulkan-phase0-20261130.md).
 - Thunk/Vulkan Phase 1: pending coherent direct mapping and word/page synchronization.
 - Thunk/Vulkan Phase 2: pending handle slab, retention and descriptor batching.
 - Thunk/Vulkan Phase 3: pending compact command tape and allocation acceptance.

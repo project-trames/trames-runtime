@@ -175,23 +175,25 @@ pub(super) fn host_buffer_importable(dev: &Device, usage: vk::BufferUsageFlags) 
     if dev.host_alignment == 0 {
         return false;
     }
-    let info = vk::PhysicalDeviceExternalBufferInfo::default()
-        .usage(usage)
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-    let mut props = vk::ExternalBufferProperties::default();
-    unsafe {
-        dev.instance
-            .native
-            .get_physical_device_external_buffer_properties(dev.physical, &info, &mut props)
-    };
-    props
-        .external_memory_properties
-        .external_memory_features
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-        && props
+    dev.properties.importable(usage, || {
+        let info = vk::PhysicalDeviceExternalBufferInfo::default()
+            .usage(usage)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut props = vk::ExternalBufferProperties::default();
+        unsafe {
+            dev.instance
+                .native
+                .get_physical_device_external_buffer_properties(dev.physical, &info, &mut props)
+        };
+        props
             .external_memory_properties
-            .compatible_handle_types
-            .contains(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+            && props
+                .external_memory_properties
+                .compatible_handle_types
+                .contains(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+    })
 }
 
 impl Backend {
@@ -210,8 +212,7 @@ impl Backend {
         }
         Some((|| {
             let owner = Allocation::new(size, dev.host_alignment, &self.budget)?;
-            let api =
-                ash::ext::external_memory_host::Device::new(&dev.instance.native, &dev.native);
+            let api = &dev.commands.external_host;
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
             unsafe {
                 (api.fp().get_memory_host_pointer_properties_ext)(

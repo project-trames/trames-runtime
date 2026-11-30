@@ -20,16 +20,8 @@ impl Backend {
         let size = graphics::vertex_size(a[2])
             .ok_or(Failure::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))? as u64;
         let f = vk::Format::from_raw(a[2] as i32);
-        let props = unsafe {
-            dev.instance
-                .native
-                .get_physical_device_properties(self.physical)
-        };
-        let format = unsafe {
-            dev.instance
-                .native
-                .get_physical_device_format_properties(self.physical, f)
-        };
+        let props = dev.properties.native;
+        let format = dev.format_properties(f);
         let usage = vk::BufferUsageFlags::from_raw(buffer.flags);
         let texel =
             vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
@@ -80,13 +72,7 @@ impl Backend {
         let lod = words32(m, a[8], 3)?;
         let lod: Vec<_> = lod.into_iter().map(f32::from_bits).collect();
         let device = self.device(a[0])?;
-        let limits = unsafe {
-            device
-                .instance
-                .native
-                .get_physical_device_properties(self.physical)
-        }
-        .limits;
+        let limits = device.limits;
         if a[1..=3].iter().any(|&x| x > 1)
             || a[4..=6].iter().any(|&x| {
                 x > 4
@@ -216,13 +202,7 @@ impl Backend {
         }
         let wire = words64(m, a[6], bounded(a[4], 64)? * 3)?;
         let d = &set.device.native;
-        let limits = unsafe {
-            set.device
-                .instance
-                .native
-                .get_physical_device_properties(self.physical)
-        }
-        .limits;
+        let limits = set.device.limits;
         let mut buffers = Vec::new();
         let mut images = Vec::new();
         let mut texels = Vec::new();

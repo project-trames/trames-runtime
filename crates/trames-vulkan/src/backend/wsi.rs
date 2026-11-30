@@ -12,7 +12,8 @@ pub(super) struct Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            ash::khr::surface::Instance::new(&self.instance._entry, &self.instance.native)
+            self.instance
+                .surface_commands
                 .destroy_surface(self.raw, None);
         }
         let _ =
@@ -36,7 +37,9 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.wait_idle();
-            ash::khr::swapchain::Device::new(&self.device.instance.native, &self.device.native)
+            self.device
+                .commands
+                .swapchain
                 .destroy_swapchain(self.raw, None);
         }
         self.budget.release(self.bytes);
@@ -145,14 +148,11 @@ impl Backend {
             return Ok(());
         }
         let surface = self.live_surface(a[1])?;
-        let loader = ash::khr::surface::Instance::new(&instance._entry, &instance.native);
+        let loader = &instance.surface_commands;
         match op {
             83 => {
-                let families = unsafe {
-                    instance
-                        .native
-                        .get_physical_device_queue_family_properties(self.physical)
-                };
+                let physical_properties = instance.physical_properties(self.physical);
+                let families = &physical_properties.queues;
                 if a[2] >= families.len() as u64 {
                     return invalid();
                 }
@@ -276,17 +276,16 @@ impl Backend {
             return self.wayland_device(m, op, a);
         }
         let device = self.device(a[0])?;
-        let loader = ash::khr::swapchain::Device::new(&device.instance.native, &device.native);
+        let loader = &device.commands.swapchain;
         match op {
             87 => {
                 output(m, a[10], 8)?;
                 let surface = self.live_surface(a[1])?;
                 let caps = unsafe {
-                    ash::khr::surface::Instance::new(
-                        &device.instance._entry,
-                        &device.instance.native,
-                    )
-                    .get_physical_device_surface_capabilities(self.physical, surface.raw)
+                    device
+                        .instance
+                        .surface_commands
+                        .get_physical_device_surface_capabilities(self.physical, surface.raw)
                 }?;
                 if a[2] < caps.min_image_count as u64
                     || a[2] > 4
@@ -350,7 +349,7 @@ impl Backend {
                     self.wsi.swapchains.get_mut(&a[8]).unwrap().retired = true;
                 }
                 let native = Rc::new(Swapchain {
-                    device,
+                    device: device.clone(),
                     surface,
                     raw,
                     retained: RefCell::new(BTreeMap::new()),
@@ -504,6 +503,9 @@ impl Backend {
                 resources.push(image);
                 // The image keeps the swapchain alive, and its current retained
                 // set keeps completion/semaphore objects through final cleanup.
+                completion
+                    .pending_submissions
+                    .set(completion.pending_submissions.get() + 1);
                 self.submissions.push(Submission {
                     fence: completion,
                     commands: Vec::new(),

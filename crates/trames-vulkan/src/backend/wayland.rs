@@ -258,13 +258,12 @@ impl Backend {
         if a[0] != self.physical_id {
             return invalid();
         }
-        let families = unsafe {
-            self.instance
-                .as_ref()
-                .unwrap()
-                .native
-                .get_physical_device_queue_family_properties(self.physical)
-        };
+        let physical_properties = self
+            .instance
+            .as_ref()
+            .unwrap()
+            .physical_properties(self.physical);
+        let families = &physical_properties.queues;
         let supported = families
             .get(a[2] as usize)
             .is_some_and(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS));
@@ -295,13 +294,12 @@ impl Backend {
         self.wayland.surfaces[&a[1]].info()?;
         match op {
             83 => {
-                let families = unsafe {
-                    self.instance
-                        .as_ref()
-                        .unwrap()
-                        .native
-                        .get_physical_device_queue_family_properties(self.physical)
-                };
+                let physical_properties = self
+                    .instance
+                    .as_ref()
+                    .unwrap()
+                    .physical_properties(self.physical);
+                let families = &physical_properties.queues;
                 let q = families
                     .get(a[2] as usize)
                     .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
@@ -414,12 +412,7 @@ impl NativeImage {
         }
         let raw = unsafe { d.create_image(&info, None) }?;
         let requirements = unsafe { d.get_image_memory_requirements(raw) };
-        let types = unsafe {
-            device
-                .instance
-                .native
-                .get_physical_device_memory_properties(backend.physical)
-        };
+        let types = device.memory_properties;
         let index = (0..types.memory_type_count)
             .filter(|i| requirements.memory_type_bits & (1 << i) != 0)
             .max_by_key(|&i| {
@@ -493,7 +486,7 @@ impl NativeImage {
                 .plane(vk::ImageAspectFlags::COLOR);
             let mut output = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut texture);
             unsafe {
-                let extension = ash::ext::metal_objects::Device::new(&device.instance.native, d);
+                let extension = &device.commands.metal;
                 (extension.fp().export_metal_objects_ext)(d.handle(), &mut output);
             }
             image.texture = texture.mtl_texture as usize;

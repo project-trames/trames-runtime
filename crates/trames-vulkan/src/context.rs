@@ -24,6 +24,7 @@ struct Inner {
     backend: Mutex<OwnedBackend>,
     available: Arc<trames_shared::Readiness>,
     display: crate::Display,
+    quiet_unlock: bool,
     retirement: Mutex<Option<Arc<retirement::Retirement>>>,
 }
 #[derive(Clone)]
@@ -40,6 +41,7 @@ pub type Call = (Result<Invocation, MemoryError>, TransferMetrics);
 pub struct Lease<'a> {
     backend: Option<std::sync::MutexGuard<'a, OwnedBackend>>,
     available: &'a trames_shared::Readiness,
+    quiet_unlock: bool,
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
@@ -51,9 +53,13 @@ impl Drop for Lease<'_> {
         if let Some(completion) = completion {
             completion.notify_atomic();
         }
-        // Unlock before entering a scheduler callback. This RMW pairs with the
-        // subscribe/retry handshake, including a failed try_lock on weak ARM.
-        self.available.notify_atomic();
+        // The mutex is already released. Only real subscriptions pay a wake;
+        // their registration fence precedes the caller's existing retry.
+        if self.quiet_unlock {
+            self.available.notify_mutex_unlock();
+        } else {
+            self.available.notify_atomic();
+        }
     }
 }
 impl Lease<'_> {
@@ -133,6 +139,18 @@ impl crate::display::SuspensionFence for Inner {
         self.available.notify_atomic();
     }
 }
+impl Inner {
+    fn subscribe_available(
+        self: &Arc<Self>,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> trames_shared::IoSubscription {
+        if self.quiet_unlock {
+            self.available.subscribe_mutex(signal)
+        } else {
+            self.available.subscribe(signal)
+        }
+    }
+}
 impl Context {
     pub fn downgrade(&self) -> WeakContext {
         WeakContext(Arc::downgrade(&self.0))
@@ -143,6 +161,13 @@ impl Context {
             backend: Mutex::new(OwnedBackend(backend)),
             available: Arc::default(),
             display: display.clone(),
+            quiet_unlock: cfg!(target_arch = "aarch64") && {
+                static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ENABLED.get_or_init(|| {
+                    std::env::var("TRAMES_VULKAN_QUIET_UNLOCK")
+                        .map_or(true, |s| !matches!(s.as_str(), "0" | "false" | "off"))
+                })
+            },
             retirement: Mutex::default(),
         });
         display.register_context(&(inner.clone() as Arc<dyn crate::display::SuspensionFence>));
@@ -153,6 +178,7 @@ impl Context {
             Ok(backend) if !self.0.display.suspended() => Some(Lease {
                 backend: Some(backend),
                 available: &self.0.available,
+                quiet_unlock: self.0.quiet_unlock,
             }),
             Ok(_) | Err(std::sync::TryLockError::WouldBlock) => None,
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("GPU context poisoned"),
@@ -162,13 +188,14 @@ impl Context {
         Lease {
             backend: Some(self.0.backend.lock().expect("GPU context poisoned")),
             available: &self.0.available,
+            quiet_unlock: self.0.quiet_unlock,
         }
     }
     pub fn subscribe(
         &self,
         signal: &Arc<trames_shared::IoSignal>,
     ) -> trames_shared::IoSubscription {
-        self.0.available.subscribe(signal)
+        self.0.subscribe_available(signal)
     }
     pub fn invoke(
         &self,
@@ -225,6 +252,41 @@ mod tests {
             );
             self.1.send(()).unwrap();
         }
+    }
+    #[test]
+    fn subscribe_retry_races_unlock_without_losing_the_original_waiter() {
+        struct Signal;
+        impl trames_shared::IoWake for Signal {
+            fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+        }
+        let context = Context::new(Backend::new());
+        let target: Arc<dyn trames_shared::IoWake> = Arc::new(Signal);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let other = context.clone();
+        let peer_barrier = barrier.clone();
+        let worker = thread::spawn(move || {
+            for _ in 0..20_000 {
+                let lease = other.lock();
+                peer_barrier.wait();
+                drop(lease);
+                peer_barrier.wait();
+            }
+        });
+        for _ in 0..20_000 {
+            let signal = trames_shared::IoSignal::new(7, Arc::downgrade(&target));
+            barrier.wait();
+            let subscription = context.subscribe(&signal);
+            let acquired = context.try_lock();
+            let retry_succeeded = acquired.is_some();
+            drop(acquired);
+            barrier.wait();
+            assert!(
+                retry_succeeded || signal.ready(),
+                "unlock and subscription both missed"
+            );
+            drop(subscription);
+        }
+        worker.join().unwrap();
     }
     #[test]
     fn retiring_a_busy_original_context_defers_to_its_lease_unlock_without_a_service_thread() {

@@ -19,6 +19,7 @@ impl Backend {
         graph.instance = self.instance.clone();
         graph.instance_id = self.instance_id;
         graph.physical = self.physical;
+        graph.physical_data = self.physical_data.clone();
         graph.physical_id = self.physical_id;
         graph.capabilities = self.capabilities.clone();
         graph.wsi_enabled = self.wsi_enabled;

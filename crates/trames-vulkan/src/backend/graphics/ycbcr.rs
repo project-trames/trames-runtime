@@ -91,10 +91,7 @@ impl Backend {
             .y_chroma_offset(vk::ChromaLocation::from_raw(w[8] as i32))
             .chroma_filter(vk::Filter::from_raw(w[9] as i32))
             .force_explicit_reconstruction(w[10] != 0);
-        let api = ash::khr::sampler_ycbcr_conversion::Device::new(
-            &device.instance.native,
-            &device.native,
-        );
+        let api = &device.commands.ycbcr;
         let raw = unsafe { api.create_sampler_ycbcr_conversion(&info, None) }?;
         let id = self.put(Kind::YcbcrConversion, raw.as_raw(), Vec::new(), w[0], 0);
         self.publish(m, a[2], id)

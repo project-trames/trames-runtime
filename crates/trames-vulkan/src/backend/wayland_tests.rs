@@ -217,7 +217,7 @@ fn hardware_acquisition_has_no_dummy_submit_and_consumes_host_signal_once() {
     ok(&mut b, &mut m, 120, &[dev, queue, 0x3800, 1, f]);
     unsafe { b.device.as_ref().unwrap().native.device_wait_idle() }.unwrap();
     let device = b.device.as_ref().unwrap();
-    let api = ash::khr::timeline_semaphore::Device::new(&device.instance.native, &device.native);
+    let api = &device.commands.timeline;
     assert_eq!(
         unsafe {
             api.get_semaphore_counter_value(vk::Semaphore::from_raw(b.objects[&timeline].raw))

@@ -359,8 +359,7 @@ impl Backend {
             .subpasses(&subpasses)
             .dependencies(&deps)
             .correlated_view_masks(&correlations);
-        let api =
-            ash::khr::create_renderpass2::Device::new(&device.instance.native, &device.native);
+        let api = &device.commands.renderpass2;
         let raw = unsafe { api.create_render_pass2(&info, None) }?;
         let id = self.put(Kind::RenderPass, raw.as_raw(), Vec::new(), 0, 0);
         self.objects[&id]

@@ -266,12 +266,13 @@ struct CheckedStub {
     first: (u64, u64, u64),
     last: (u64, u64, u64),
 }
-const VALIDATION_SLOTS: usize = 64;
+const VALIDATION_SLOTS: usize = 256;
 #[derive(Debug)]
 pub struct Registry {
     pub metrics: Metrics,
     checked: [Option<CheckedStub>; VALIDATION_SLOTS],
     streams: crate::streams::Shared,
+    timing: bool,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -279,10 +280,21 @@ impl Default for Registry {
             metrics: Metrics::default(),
             checked: [None; VALIDATION_SLOTS],
             streams: crate::streams::Shared::default(),
+            timing: {
+                static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ENABLED.get_or_init(|| {
+                    std::env::var("TRAMES_NATIVE_TIMING")
+                        .is_ok_and(|s| matches!(s.as_str(), "1" | "true" | "on"))
+                })
+            },
         }
     }
 }
 impl Registry {
+    /// Optional diagnostics. Disabled calls do not read the host clock.
+    pub fn set_timing(&mut self, enabled: bool) {
+        self.timing = enabled;
+    }
     pub fn with_stream_cache(streams: crate::streams::Shared) -> Self {
         Self {
             streams,
@@ -337,7 +349,8 @@ impl Registry {
             first,
             last,
         };
-        let slot = ((pc / 4) as usize) & (VALIDATION_SLOTS - 1);
+        let word_pc = (pc >> 2) as usize;
+        let slot = (word_pc ^ (word_pc >> 8)) & (VALIDATION_SLOTS - 1);
         if self.checked[slot] == Some(key) {
             self.metrics.validation_hits = self.metrics.validation_hits.saturating_add(1);
             return Ok(true);
@@ -434,7 +447,7 @@ impl Registry {
         }
         self.metrics.calls = self.metrics.calls.saturating_add(1);
         let _scope = scope();
-        let began = Instant::now();
+        let began = self.timing.then(Instant::now);
         let result = if module == PROFILE {
             let count = &mut self.metrics.function_calls[function as usize - 1];
             *count = count.saturating_add(1);
@@ -469,12 +482,14 @@ impl Registry {
         } else {
             unreachable!("authorized native profile")
         };
-        let elapsed = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        if module == crate::bionic::PROFILE {
-            self.metrics.bionic_nanoseconds[function as usize - 1] =
-                self.metrics.bionic_nanoseconds[function as usize - 1].saturating_add(elapsed);
+        if let Some(began) = began {
+            let elapsed = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            if module == crate::bionic::PROFILE {
+                self.metrics.bionic_nanoseconds[function as usize - 1] =
+                    self.metrics.bionic_nanoseconds[function as usize - 1].saturating_add(elapsed);
+            }
+            self.metrics.nanoseconds = self.metrics.nanoseconds.saturating_add(elapsed);
         }
-        self.metrics.nanoseconds = self.metrics.nanoseconds.saturating_add(elapsed);
         match &result {
             Ok(Return { fallback: true, .. }) => {
                 if module == crate::bionic::PROFILE {
@@ -692,6 +707,54 @@ mod tests {
         }
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         m
+    }
+    #[test]
+    fn timing_is_optional_without_changing_counts_or_memory() {
+        let mut m = memory(3);
+        let mut registry = Registry::default();
+        registry.set_timing(false);
+        registry
+            .invoke(&mut m, 0x100c, PROFILE, 3, [0x3800, 7, 128])
+            .unwrap();
+        assert_eq!(registry.metrics.calls, 1);
+        assert_eq!(registry.metrics.nanoseconds, 0);
+        assert_eq!(m.read_array::<128>(0x3800).unwrap(), [7; 128]);
+        registry.set_timing(true);
+        registry
+            .invoke_scoped(&mut m, 0x100c, PROFILE, 3, [0x3800, 9, 128], || ())
+            .unwrap();
+        assert_eq!(registry.metrics.calls, 2);
+        assert!(registry.metrics.nanoseconds > 0);
+        let timed = registry.metrics.nanoseconds;
+        registry.set_timing(false);
+        registry
+            .invoke(&mut m, 0x100c, PROFILE, 3, [0x3800, 11, 128])
+            .unwrap();
+        assert_eq!(registry.metrics.nanoseconds, timed);
+        assert_eq!(m.read_array::<128>(0x3800).unwrap(), [11; 128]);
+    }
+    #[test]
+    fn folded_validation_keeps_former_page_and_256_byte_aliases() {
+        let mut m = memory(3);
+        let code = m.read_array::<20>(0x1000).unwrap();
+        m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write(0x1100, &code).unwrap();
+        m.map(0x5000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write(0x5000, &code).unwrap();
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        m.protect(0x5000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut registry = Registry::default();
+        for _ in 0..32 {
+            for pc in [0x100c, 0x110c, 0x500c] {
+                assert!(registry.valid(&m, pc, PROFILE, 3).unwrap());
+            }
+        }
+        assert_eq!(registry.metrics.validation_misses, 3);
+        assert_eq!(registry.metrics.validation_hits, 93);
+        m.protect(0x5000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x5000, 0u32.to_le_bytes()).unwrap();
+        m.protect(0x5000, PAGE_SIZE, Permissions::RX).unwrap();
+        assert!(!registry.valid(&m, 0x500c, PROFILE, 3).unwrap());
     }
     #[test]
     fn device_transport_defers_without_effects_and_rechecks_code_before_authorization() {

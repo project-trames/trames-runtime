@@ -52,8 +52,7 @@ impl Wait {
         for (i, object) in self.objects.iter().enumerate() {
             let signaled = if let Some(values) = &self.values {
                 let dev = &object.device;
-                let api =
-                    ash::khr::timeline_semaphore::Device::new(&dev.instance.native, &dev.native);
+                let api = &dev.commands.timeline;
                 unsafe { api.get_semaphore_counter_value(vk::Semaphore::from_raw(object.raw)) }?
                     >= values[i]
             } else {
@@ -147,7 +146,7 @@ impl Backend {
         let wait = {
             let mut wait = wait;
             if let Some(values) = &wait.values {
-                let api = ash::ext::metal_objects::Device::new(&dev.instance.native, &dev.native);
+                let api = &dev.commands.metal;
                 for (object, &value) in wait.objects.iter().zip(values) {
                     let mut event = vk::ExportMetalSharedEventInfoEXT::default()
                         .semaphore(vk::Semaphore::from_raw(object.raw));
@@ -267,6 +266,7 @@ impl Backend {
         if operation == 2 {
             self.wsi.surfaces.clear();
             self.wayland.surfaces.clear();
+            self.physical_data = None;
             self.instance = None;
             self.wsi_enabled = false;
             self.instance_id = 0;

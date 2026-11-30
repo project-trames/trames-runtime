@@ -104,11 +104,7 @@ impl Backend {
                 return unsupported();
             }
             if ty == vk::QueryType::TIMESTAMP {
-                let queues = unsafe {
-                    dev.instance
-                        .native
-                        .get_physical_device_queue_family_properties(self.physical)
-                };
+                let queues = &dev.properties.queues;
                 if queues[self.family as usize].timestamp_valid_bits == 0 {
                     return unsupported();
                 }
@@ -253,8 +249,7 @@ impl Backend {
                         return invalid();
                     }
                     if ty == vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT {
-                        let api =
-                            ash::ext::transform_feedback::Device::new(&dev.instance.native, d);
+                        let api = &dev.commands.feedback;
                         unsafe {
                             if op == 144 {
                                 (api.fp().cmd_begin_query_indexed_ext)(
@@ -296,7 +291,7 @@ impl Backend {
         let Some(props) = dev.feedback else {
             return unsupported();
         };
-        let api = ash::ext::transform_feedback::Device::new(&dev.instance.native, d);
+        let api = &dev.commands.feedback;
         if op == 149 {
             if props.transform_feedback_draw == 0 {
                 return unsupported();

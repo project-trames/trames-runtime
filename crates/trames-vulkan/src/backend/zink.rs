@@ -75,10 +75,7 @@ impl Capabilities {
         if !instance.queries2 {
             return Ok(result);
         }
-        let queries = ash::khr::get_physical_device_properties2::Instance::new(
-            &instance._entry,
-            &instance.native,
-        );
+        let queries = &instance.query_commands;
         if has(ash::ext::vertex_attribute_divisor::NAME) {
             let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut divisor);
@@ -339,7 +336,6 @@ impl Backend {
         a: [u64; 16],
         dev: &Arc<Device>,
     ) -> Result<()> {
-        let d = &dev.native;
         if op == 116 {
             if !dev.maintenance1 {
                 return unsupported();
@@ -348,7 +344,7 @@ impl Backend {
                 return invalid();
             }
             let pool = self.object(a[1], Kind::CommandPool)?;
-            let api = ash::khr::maintenance1::Device::new(&dev.instance.native, d);
+            let api = &dev.commands.maintenance1;
             unsafe {
                 api.trim_command_pool(
                     vk::CommandPool::from_raw(pool.raw),
@@ -360,7 +356,7 @@ impl Backend {
         if !dev.timeline {
             return unsupported();
         }
-        let api = ash::khr::timeline_semaphore::Device::new(&dev.instance.native, d);
+        let api = &dev.commands.timeline;
         if op == 119 {
             let count = a[3];
             if count == 0 || a[4] & !1 != 0 {

@@ -3,6 +3,16 @@
 //! and synchronous transfers never repeat vkGetDeviceProcAddr lookups.
 use ash::{ext, khr};
 pub(in crate::backend) struct NativeCommands {
+    pub timeline: khr::timeline_semaphore::Device,
+    pub renderpass2: khr::create_renderpass2::Device,
+    pub swapchain: khr::swapchain::Device,
+    pub buffer_address: khr::buffer_device_address::Device,
+    pub external_host: ext::external_memory_host::Device,
+    pub feedback: ext::transform_feedback::Device,
+    pub maintenance1: khr::maintenance1::Device,
+    pub ycbcr: khr::sampler_ycbcr_conversion::Device,
+    #[cfg(target_vendor = "apple")]
+    pub metal: ext::metal_objects::Device,
     pub extended: ext::extended_dynamic_state::Device,
     pub extended2: ext::extended_dynamic_state2::Device,
     pub extended3: ext::extended_dynamic_state3::Device,
@@ -15,6 +25,16 @@ pub(in crate::backend) struct NativeCommands {
 impl NativeCommands {
     pub(in crate::backend) fn new(instance: &ash::Instance, device: &ash::Device) -> Self {
         Self {
+            timeline: khr::timeline_semaphore::Device::new(instance, device),
+            renderpass2: khr::create_renderpass2::Device::new(instance, device),
+            swapchain: khr::swapchain::Device::new(instance, device),
+            buffer_address: khr::buffer_device_address::Device::new(instance, device),
+            external_host: ext::external_memory_host::Device::new(instance, device),
+            feedback: ext::transform_feedback::Device::new(instance, device),
+            maintenance1: khr::maintenance1::Device::new(instance, device),
+            ycbcr: khr::sampler_ycbcr_conversion::Device::new(instance, device),
+            #[cfg(target_vendor = "apple")]
+            metal: ext::metal_objects::Device::new(instance, device),
             extended: ext::extended_dynamic_state::Device::new(instance, device),
             extended2: ext::extended_dynamic_state2::Device::new(instance, device),
             extended3: ext::extended_dynamic_state3::Device::new(instance, device),

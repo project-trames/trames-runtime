@@ -71,10 +71,7 @@ impl Backend {
         a: [u64; 16],
     ) -> Result<()> {
         let instance = self.instance.as_ref().unwrap();
-        let query = ash::khr::get_physical_device_properties2::Instance::new(
-            &instance._entry,
-            &instance.native,
-        );
+        let query = &instance.query_commands;
         if op == 256 {
             if self.capabilities.compute.extensions & compute::EXT_FORMAT_FEATURE_FLAGS2 == 0 {
                 return unsupported();

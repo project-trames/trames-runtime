@@ -330,10 +330,7 @@ impl Backend {
             )?;
         }
         let instance = self.instance.as_ref().unwrap();
-        let api = ash::khr::get_physical_device_properties2::Instance::new(
-            &instance._entry,
-            &instance.native,
-        );
+        let api = &instance.query_commands;
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe {
@@ -455,10 +452,7 @@ mod tests {
     }
     fn native_budget(b: &Backend) -> vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static> {
         let instance = b.instance.as_ref().unwrap();
-        let api = ash::khr::get_physical_device_properties2::Instance::new(
-            &instance._entry,
-            &instance.native,
-        );
+        let api = &instance.query_commands;
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe {
