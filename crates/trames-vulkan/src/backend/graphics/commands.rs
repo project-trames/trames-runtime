@@ -109,6 +109,7 @@ impl Backend {
                 .begin_command_buffer(vk::CommandBuffer::from_raw(c.raw), &info)
         }?;
         c.command_usage.set(a[2] as u32);
+        c.reset_recording();
         c.deps.borrow_mut().truncate(1);
         *c.recording.borrow_mut() = recording;
         for resource in resources {

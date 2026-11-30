@@ -378,3 +378,17 @@ and page tokens do not prove concurrent ordinary access. Structured JIT leases
 are a narrower delivered case. No fake zero-RMW/2–3x claim, counter/fence or
 new serialization. [Concrete counterexample, scope and follow-up contract](../validation/interpreter-45c-20261130.md).
 Docs only: reuse exact4.5B validation/cohorts, no duplicate tests/builds. Continue5.5A.
+
+
+## Vulkan/Thunk 5.5A delivery
+
+Flat pending dependency indices, deferred necessary root clones, compact sorted
+Vec scopes and direct end builder. Implicit Begin stale-summary bug fixed while
+old captures retain physical-fence ownership. Apple77/Linux78 units, actual
+driver26/12, strict lints, four products+iOS and10 final guestGPU cases pass.
+Final32 four-arm cohorts plus separate first32 exact-source samples retained.
+1024-root full recording1.178x Apple/1.163x Linux gain; Apple total overhead+36.3%
+vs old-off stillmisses5%, Linux controls variable. Submit38.316x/14.901x misses50
+(current matched prephase43.283x/14.561x alreadybelow50). Initial driver/sandbox
+config errors, cold-trial limits, costs, negatives and rollback in [receipt](../validation/thunk-55a-20261130.md).
+Continue5.5B/5.5C; do not label unmet goals complete.

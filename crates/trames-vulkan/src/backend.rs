@@ -329,19 +329,26 @@ impl Object {
             }
         }
     }
+    fn finish_summary(&self) {
+        if let Some(holder) = &self.record_summary {
+            if let Some(recording) = holder.borrow_mut().as_mut().and_then(Rc::get_mut) {
+                recording.finish(&self.deps.borrow());
+            }
+        }
+    }
     fn retain(&self, other: Rc<Object>) -> bool {
         let descriptor = self.kind == Kind::CommandBuffer && other.kind == Kind::DescriptorSet;
         let mut deps = self.deps.borrow_mut();
         let position = deps.len();
         let inserted = deps.insert(other);
-        if inserted {
+        if inserted && summary::retained(deps[position].kind) {
             if let Some(holder) = &self.record_summary {
                 let mut holder = holder.borrow_mut();
                 let recording =
                     holder.get_or_insert_with(|| Rc::new(summary::Recording::default()));
                 Rc::get_mut(recording)
                     .expect("only recording commands mutate their summary")
-                    .retain(deps[position].clone());
+                    .retain(&deps[position], position);
             }
         }
         if inserted && descriptor {
@@ -2976,6 +2983,7 @@ impl Backend {
                             return invalid();
                         }
                         d.end_command_buffer(raw)?;
+                        c.finish_summary();
                         c.state.set(2);
                     } else {
                         if c.deps.borrow()[0].flags & 2 == 0 || a[2] & !1 != 0 {

@@ -18,16 +18,37 @@ pub(super) struct Binding {
 }
 /// Conservative resource intervals, coalesced per allocation. This is only
 /// metadata: it owns no guest pointers, native allocations or execution locks.
-type Ranges = BTreeMap<u64, Vec<(u64, u64)>>;
+type Ranges = Vec<(u64, Vec<(u64, u64)>)>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Scope(Option<Rc<Ranges>>);
-static EMPTY_SCOPE: Ranges = Ranges::new();
+static EMPTY_SCOPE: Ranges = Vec::new();
+// Recording-end construction owns the local Vec exclusively: no per-binding
+// Rc::make_mut, staging Binding vector or sorted-array copy is needed.
+#[derive(Default)]
+pub(super) struct Builder(Ranges);
+impl Builder {
+    pub(super) fn binding(&mut self, binding: Binding) {
+        Scope::insert_into(
+            &mut self.0,
+            binding.memory,
+            binding.offset,
+            binding.offset + binding.size,
+        );
+    }
+    pub(super) fn finish(self) -> Scope {
+        if self.0.is_empty() {
+            Scope::default()
+        } else {
+            Scope(Some(Rc::new(self.0)))
+        }
+    }
+}
 impl Scope {
-    fn map(&self) -> &BTreeMap<u64, Vec<(u64, u64)>> {
+    fn map(&self) -> &Ranges {
         self.0.as_deref().unwrap_or(&EMPTY_SCOPE)
     }
-    fn map_mut(&mut self) -> &mut BTreeMap<u64, Vec<(u64, u64)>> {
-        Rc::make_mut(self.0.get_or_insert_with(|| Rc::new(BTreeMap::new())))
+    fn map_mut(&mut self) -> &mut Ranges {
+        Rc::make_mut(self.0.get_or_insert_with(|| Rc::new(Vec::new())))
     }
     pub(super) fn binding(&mut self, binding: Binding) {
         self.insert(
@@ -50,11 +71,37 @@ impl Scope {
         }
         scope
     }
-    fn insert(&mut self, memory: u64, mut start: u64, mut end: u64) {
+    fn ranges(&self, memory: u64) -> Option<&[(u64, u64)]> {
+        let map = self.map();
+        let index = map.binary_search_by_key(&memory, |&(key, _)| key).ok()?;
+        Some(&map[index].1)
+    }
+    fn insert_into(map: &mut Ranges, memory: u64, mut start: u64, mut end: u64) {
         if start >= end {
             return;
         }
-        let ranges = self.map_mut().entry(memory).or_default();
+        let index = if map.last().is_some_and(|&(key, _)| key == memory) {
+            map.len() - 1
+        } else {
+            match map.binary_search_by_key(&memory, |&(key, _)| key) {
+                Ok(index) => index,
+                Err(index) => {
+                    map.insert(index, (memory, Vec::new()));
+                    index
+                }
+            }
+        };
+        let ranges = &mut map[index].1;
+        if let Some(last) = ranges.last_mut() {
+            if start >= last.0 {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                } else {
+                    ranges.push((start, end));
+                }
+                return;
+            }
+        }
         let first = ranges.partition_point(|&(_, hi)| hi < start);
         let mut last = first;
         while last < ranges.len() && ranges[last].0 <= end {
@@ -63,6 +110,11 @@ impl Scope {
             last += 1;
         }
         ranges.splice(first..last, [(start, end)]);
+    }
+    fn insert(&mut self, memory: u64, start: u64, end: u64) {
+        if start < end {
+            Self::insert_into(self.map_mut(), memory, start, end);
+        }
     }
     pub(super) fn extend(&mut self, other: &Self) {
         if other.0.is_none() {
@@ -80,7 +132,7 @@ impl Scope {
         {
             return;
         }
-        for (&memory, ranges) in other.map() {
+        for &(memory, ref ranges) in other.map() {
             for &(start, end) in ranges {
                 self.insert(memory, start, end);
             }
@@ -88,15 +140,18 @@ impl Scope {
     }
     pub(super) fn remove(&mut self, memory: u64) {
         if let Some(map) = &mut self.0 {
-            Rc::make_mut(map).remove(&memory);
+            let map = Rc::make_mut(map);
+            if let Ok(index) = map.binary_search_by_key(&memory, |&(key, _)| key) {
+                map.remove(index);
+            }
             if map.is_empty() {
                 self.0 = None;
             }
         }
     }
     #[cfg(test)]
-    fn contains(&self, memory: u64) -> bool {
-        self.map().contains_key(&memory)
+    pub(super) fn contains(&self, memory: u64) -> bool {
+        self.ranges(memory).is_some()
     }
     fn downloaded(&mut self, success: bool, pending: &Self) {
         if !success {
@@ -105,8 +160,8 @@ impl Scope {
         if self.0.is_none() {
             return;
         }
-        self.map_mut().retain(|memory, ranges| {
-            let Some(producers) = pending.map().get(memory) else {
+        self.map_mut().retain_mut(|(memory, ranges)| {
+            let Some(producers) = pending.ranges(*memory) else {
                 return false;
             };
             let (mut i, mut j) = (0, 0);
@@ -416,7 +471,7 @@ impl Backend {
         if self.shadow_mappings == 0 {
             return Ok(());
         }
-        for (&memory, ranges) in scope.map() {
+        for &(memory, ref ranges) in scope.map() {
             for &(start, end) in ranges {
                 let Some(map) = self.mappings.get_mut(&memory) else {
                     continue;
@@ -450,7 +505,7 @@ impl Backend {
         let scope = Scope::resources(std::slice::from_ref(image));
         if !up {
             let mut external = false;
-            for memory in scope.map().keys() {
+            for memory in scope.map().iter().map(|(memory, _)| memory) {
                 if let Some(map) = self.mappings.get(memory).filter(|map| map.direct) {
                     if let Some(allocation) = map.memory.host_allocation.borrow().as_ref() {
                         allocation.revision.fetch_add(1, Ordering::Relaxed);
@@ -465,7 +520,7 @@ impl Backend {
         self.coherent_sync_scope(m, &scope, up)
     }
     pub(super) fn coherent_submitted(&mut self, scope: &Scope) {
-        for (&memory, ranges) in scope.map() {
+        for &(memory, ref ranges) in scope.map() {
             if let Some(map) = self
                 .mappings
                 .get(&memory)
@@ -487,7 +542,7 @@ impl Backend {
         // Its initial copy cannot stand in for those producers' later writes.
         let mut scope = Scope::default();
         for submission in &self.submissions {
-            if let Some(ranges) = submission.coherent_scope.map().get(&memory) {
+            if let Some(ranges) = submission.coherent_scope.ranges(memory) {
                 for &(start, end) in ranges {
                     scope.insert(memory, start, end);
                 }
@@ -498,7 +553,7 @@ impl Backend {
     pub(super) fn coherent_download(&mut self, m: &mut impl CpuMemory) -> Result<()> {
         let mut scope = std::mem::take(&mut self.coherent_pending);
         let mut external = false;
-        for memory in scope.map().keys() {
+        for memory in scope.map().iter().map(|(memory, _)| memory) {
             if let Some(map) = self.mappings.get(memory).filter(|map| map.direct) {
                 if let Some(allocation) = map.memory.host_allocation.borrow().as_ref() {
                     allocation.revision.fetch_add(1, Ordering::Relaxed);
@@ -531,6 +586,39 @@ impl Backend {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_builder_preserves_shuffled_interval_union() {
+        let mut expected = [[false; 160]; 16];
+        let mut builder = Builder::default();
+        let mut random = 13u64;
+        for _ in 0..256 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let memory = ((random >> 32) % 16) as usize;
+            let offset = ((random >> 8) % 128) as usize;
+            let size = (random % 32 + 1) as usize;
+            expected[memory][offset..offset + size].fill(true);
+            builder.binding(Binding {
+                memory: memory as u64 + 1,
+                offset: offset as u64,
+                size: size as u64,
+            });
+        }
+        let scope = builder.finish();
+        assert!(scope.map().windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for (memory, bytes) in expected.iter().enumerate() {
+            let ranges = scope.ranges(memory as u64 + 1).unwrap_or_default();
+            assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
+            for (offset, expected) in bytes.iter().enumerate() {
+                assert_eq!(
+                    ranges
+                        .iter()
+                        .any(|&(start, end)| start <= offset as u64 && (offset as u64) < end),
+                    *expected
+                );
+            }
+        }
+    }
+
     use super::*;
     #[test]
     fn binding_ranges_coalesce_aliases_without_joining_unrelated_allocations() {
@@ -540,8 +628,8 @@ mod tests {
         scope.insert(7, 7168, 12288);
         scope.insert(8, 0, 4096);
         scope.insert(7, 20000, 20000);
-        assert_eq!(scope.map()[&7], [(4096, 16384)]);
-        assert_eq!(scope.map()[&8], [(0, 4096)]);
+        assert_eq!(scope.ranges(7).unwrap(), [(4096, 16384)]);
+        assert_eq!(scope.ranges(8).unwrap(), [(0, 4096)]);
         scope.remove(7);
         assert!(!scope.contains(7) && scope.contains(8));
     }
@@ -556,12 +644,12 @@ mod tests {
         let mut producer = Scope::default();
         producer.insert(7, 2048, 3072);
         scope.downloaded(true, &producer);
-        assert_eq!(scope.map()[&7], [(2048, 3072)]);
+        assert_eq!(scope.ranges(7).unwrap(), [(2048, 3072)]);
         assert!(!scope.contains(8));
         // A later write by allocation 7 must still be considered on the next
         // successful wait; only completion of its last producer retires it.
         scope.insert(7, 3072, 4096);
-        assert_eq!(scope.map()[&7], [(2048, 4096)]);
+        assert_eq!(scope.ranges(7).unwrap(), [(2048, 4096)]);
         scope.downloaded(true, &Scope::default());
         assert_eq!(scope, Scope::default());
     }
@@ -804,15 +892,15 @@ mod scope_snapshots {
         ));
         original.insert(7, 64, 128);
         original.insert(8, 0, 16);
-        assert_eq!(snapshot.map()[&7], [(0, 64)]);
-        assert!(!snapshot.map().contains_key(&8));
+        assert_eq!(snapshot.ranges(7).unwrap(), [(0, 64)]);
+        assert!(!snapshot.ranges(8).is_some());
         let mut pending = snapshot.clone();
         pending.remove(7);
         assert_eq!(pending, Scope::default());
-        assert_eq!(snapshot.map()[&7], [(0, 64)]);
+        assert_eq!(snapshot.ranges(7).unwrap(), [(0, 64)]);
         let mut download = original.clone();
         download.downloaded(true, &Scope::default());
         assert_eq!(download, Scope::default());
-        assert_eq!(original.map()[&7], [(0, 128)]);
+        assert_eq!(original.ranges(7).unwrap(), [(0, 128)]);
     }
 }

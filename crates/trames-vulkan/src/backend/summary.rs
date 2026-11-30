@@ -25,6 +25,33 @@ pub(super) fn binding_scope(object: &Object, scope: &mut coherent::Scope) {
         }
     }
 }
+// No extra summary ownership for native-only metadata. The command's original
+// dependency graph still owns every native handle through execution completion.
+pub(super) fn retained(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Buffer
+            | Kind::Image
+            | Kind::ImageView
+            | Kind::BufferView
+            | Kind::Framebuffer
+            | Kind::DescriptorSet
+            | Kind::CommandBuffer
+    )
+}
+fn bindings(object: &Object, out: &mut coherent::Builder) {
+    if let Some(binding) = object.memory_binding.get() {
+        out.binding(binding);
+    }
+    if matches!(
+        object.kind,
+        Kind::ImageView | Kind::BufferView | Kind::Framebuffer
+    ) {
+        for dependency in object.deps.borrow().iter() {
+            bindings(dependency, out);
+        }
+    }
+}
 pub(super) struct DescriptorSnapshot {
     pub(super) _roots: Vec<Rc<Object>>,
     pub(super) scope: coherent::Scope,
@@ -49,6 +76,8 @@ pub(super) struct Recording {
     // These roots keep their immutable transitive closure alive even after a
     // timeline-complete command buffer resets before its private fence signals.
     roots: Vec<Rc<Object>>,
+    pending: Vec<usize>,
+    finished: bool,
     scope: coherent::Scope,
     sets: Vec<Rc<Object>>,
     children: Vec<Rc<Object>>,
@@ -58,6 +87,8 @@ impl Default for Recording {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            pending: Vec::new(),
+            finished: false,
             scope: Default::default(),
             sets: Vec::new(),
             children: Vec::new(),
@@ -69,21 +100,41 @@ impl Recording {
     pub(super) fn reset(&mut self) {
         self.combined.get_mut().take();
         self.roots.clear();
+        self.pending.clear();
+        self.finished = false;
         self.sets.clear();
         self.children.clear();
         self.scope = Default::default();
     }
 
-    pub(super) fn retain(&mut self, object: Rc<Object>) {
+    pub(super) fn retain(&mut self, object: &Rc<Object>, position: usize) {
         self.combined.get_mut().take();
         match object.kind {
-            Kind::DescriptorSet => self.sets.push(object),
-            Kind::CommandBuffer => self.children.push(object),
+            Kind::DescriptorSet => self.sets.push(object.clone()),
+            Kind::CommandBuffer => self.children.push(object.clone()),
             _ => {
-                binding_scope(&object, &mut self.scope);
-                self.roots.push(object);
+                self.pending.push(position);
+                self.finished = false;
             }
         }
+    }
+    pub(super) fn finish(&mut self, deps: &[Rc<Object>]) {
+        if self.finished {
+            return;
+        }
+        // Original Dependencies admits each root once; positions are stable
+        // during recording. Reset clears pending before any later dereference.
+        let mut scope = coherent::Builder::default();
+        for object in &self.roots {
+            bindings(object, &mut scope);
+        }
+        for position in self.pending.drain(..) {
+            let object = &deps[position];
+            bindings(object, &mut scope);
+            self.roots.push(object.clone());
+        }
+        self.scope = scope.finish();
+        self.finished = true;
     }
     fn combined(&self) -> coherent::Scope {
         let mut cached = self.combined.borrow_mut();
@@ -132,6 +183,7 @@ impl Capture {
             if !commands.insert(command.clone()) {
                 continue;
             }
+            command.finish_summary();
             if let Some(holder) = &command.record_summary {
                 if let Some(recording) = holder.borrow().as_ref() {
                     pending.extend(recording.children.iter().cloned());

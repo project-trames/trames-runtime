@@ -1011,6 +1011,42 @@ fn hardware_descriptor_snapshot_keys_do_not_pin_stale_resources_and_reuse_unchan
     );
 }
 
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_rebegin_replaces_deferred_scope_but_keeps_captured_resources_alive() {
+    let (mut b, mut m, _) = setup();
+    if !b.summaries { return; }
+    let dev = b.device_id;
+    let family = b.family as u64;
+    let (first, first_memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
+    let (second, second_memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
+    let weak = Rc::downgrade(&b.object(first, Kind::Buffer).unwrap());
+    ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+    let pool = word(&m);
+    ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
+    let id = word(&m);
+    let command = b.object(id, Kind::CommandBuffer).unwrap();
+    ok(&mut b, &mut m, 38, &[dev, id, 0]);
+    command.retain(b.object(first, Kind::Buffer).unwrap());
+    ok(&mut b, &mut m, 39, &[dev, id]);
+    let old = summary::Capture::new(vec![command.clone()]);
+    assert!(old.scope.contains(first_memory));
+    assert!(!old.scope.contains(second_memory));
+    // Begin implicitly replaces an executable recording, without explicit Reset.
+    ok(&mut b, &mut m, 38, &[dev, id, 0]);
+    command.retain(b.object(second, Kind::Buffer).unwrap());
+    ok(&mut b, &mut m, 39, &[dev, id]);
+    let next = summary::Capture::new(vec![command]);
+    assert!(!next.scope.contains(first_memory));
+    assert!(next.scope.contains(second_memory));
+    assert!(old.scope.contains(first_memory));
+    ok(&mut b, &mut m, 12, &[dev, first]);
+    ok(&mut b, &mut m, 15, &[dev, first_memory]);
+    assert!(weak.upgrade().is_some());
+    drop(old);
+    assert!(weak.upgrade().is_none());
+}
+
 // PHASE4_MANUAL_BENCH_BEGIN
 #[test]
 #[ignore = "manual isolated actual-submit metadata timing"]
@@ -1080,7 +1116,10 @@ fn phase4_submit_costs_manual() {
             command.retain(b.object(buffer, Kind::Buffer).unwrap());
         }
         let record_ns = record_start.elapsed().as_nanos();
+        let finalize_start = Instant::now();
         ok(&mut b, &mut m, 39, &[dev, id]);
+        let finalize_ns = finalize_start.elapsed().as_nanos();
+        let record_total_ns = record_start.elapsed().as_nanos();
         let native = b.device.as_ref().unwrap().clone();
         let raw = [vk::CommandBuffer::from_raw(command.raw)];
         let infos = [vk::SubmitInfo::default().command_buffers(&raw)];
@@ -1112,7 +1151,7 @@ fn phase4_submit_costs_manual() {
                 total_ns += began.elapsed().as_nanos();
             }
         }
-        eprintln!("PHASE4_METRICS {{\"roots\":{count},\"record_ns\":{record_ns},\"submit_ns\":{},\"roundtrip_ns\":{},\"object_bytes\":{},\"backend_bytes\":{},\"submission_bytes\":{}}}",submitted_ns as f64/100.,total_ns as f64/100.,std::mem::size_of::<Object>(),std::mem::size_of::<Backend>(),std::mem::size_of::<Submission>());
+        eprintln!("PHASE4_METRICS {{\"roots\":{count},\"record_ns\":{record_ns},\"finalize_ns\":{finalize_ns},\"record_total_ns\":{record_total_ns},\"submit_ns\":{},\"roundtrip_ns\":{},\"object_bytes\":{},\"backend_bytes\":{},\"submission_bytes\":{}}}",submitted_ns as f64/100.,total_ns as f64/100.,std::mem::size_of::<Object>(),std::mem::size_of::<Backend>(),std::mem::size_of::<Submission>());
     }
 }
 // PHASE4_MANUAL_BENCH_END
