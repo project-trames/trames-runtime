@@ -219,3 +219,13 @@ flag/branch pairs. Disabling it changes cold decode admission without a hot flag
 lookup. Explicit budgets remain exact; a one-instruction remainder executes only
 the original first instruction. Cooperative worker credit keeps its existing
 bounded block policy. `host-cost` accepts `TRAMES_INTERPRETER_FUSION=0`.
+
+`native_stub_fusion = true` enables reached interpreter MOV-prefix fusion,
+software-engine native RET completion, and synchronous Registry/Vulkan calls
+within the worker's CPU fragment. Setting it false restores the original worker
+boundaries and CPU RET path. CPU operand loans still end before every native
+operation; only the userfault access scope is reused. Stepping and perf/overlap
+instrumentation retain their observation boundaries. At most 32 completed calls
+run before returning to the existing worker control/timer checks; finite credit
+continues there without a new quantum or discarded instructions. Video/audio,
+asynchronous GPU waits and source checkpoints retain their original dispatch.

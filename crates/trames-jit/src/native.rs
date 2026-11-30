@@ -1468,7 +1468,10 @@ impl Cache {
                 self.node(handle).and_then(|n| n.memory.as_deref())
             {
                 let boundary = *boundary;
-                self.cold.session.invalidate();
+                // This terminal exit performs no memory helper work. The
+                // owning run_borrowed Session::Borrow drops before the worker
+                // can invoke native code (standalone tests own the same guard).
+                // Retire operand loans there once, including faults/unwind.
                 if boundary.native_call(cpu) {
                     self.last = Some(handle);
                     return Ok(Executed {

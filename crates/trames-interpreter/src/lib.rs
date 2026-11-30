@@ -580,6 +580,18 @@ impl Cpu {
     pub fn set_interpreter_cooperative(&mut self, enabled: bool) {
         self.execution.interpreter_cooperative = enabled;
     }
+    pub fn set_native_stub_fusion(&mut self, enabled: bool) {
+        self.execution.native_stub_fusion = enabled;
+    }
+    pub fn native_return(&mut self, memory: &impl CpuMemory, credit: u64) -> bool {
+        if !self.execution.native_stub_fusion || credit == 0 { return false; }
+        // Native functions may overwrite their own stub, revoke execute access,
+        // or replace its page. Observe the reached RET after those effects.
+        // A failed fetch remains pending for the ordinary CPU fault path.
+        if memory.fetch_u32(self.pc).ok() != Some(0xd65f03c0) { return false; }
+        self.pc = self.x(30); // Exact ordinary RET target; next fetch handles alignment.
+        true
+    }
     pub fn set_interpreter_fusion(&mut self, enabled: bool) {
         self.execution.interpreter_fusion = enabled;
     }
@@ -730,6 +742,54 @@ mod tests {
         }
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         m
+    }
+    #[test]
+    fn native_stub_reached_prefix_matches_exact_reference_and_smc() {
+        let words = [0xd28000d0, 0xf2a00030, 0xd2824691, 0xd44a8a40, 0xd65f03c0];
+        for enabled in [false, true] {
+            let mut m = code(&words);
+            let mut engine = Engine::default();
+            let mut c = Cpu::new(0x1000, 0x2000);
+            c.set_native_calls(true);
+            c.set_native_stub_fusion(enabled);
+            // Warm only reached words. The first call also learns the prefix.
+            assert!(matches!(c.run_with_engine(&mut engine, &mut m, 2048), SliceOutcome::NativeCall { instructions: 3, pc: 0x100c, module: 0x10006, function: 0x1234 }));
+            for budget in [1, 2, 3, 4, 1024, 2048] {
+                c.pc = 0x1000;
+                c.set_x(16, 0xdeadbeef);
+                c.set_x(17, 0xbaadf00d);
+                let mut expected = c.clone();
+                let actual = c.run_with_engine(&mut engine, &mut m, budget);
+                let reference = expected.run_reference(&mut m, budget);
+                assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+                assert_eq!(c.architectural_state(), expected.architectural_state());
+            }
+            m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write(0x1008, &0xd28000f1u32.to_le_bytes()).unwrap(); // changed function = 7
+            m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+            c.pc = 0x1000;
+            assert!(matches!(c.run_with_engine(&mut engine, &mut m, 2048), SliceOutcome::NativeCall { function: 7, .. }));
+        }
+    }
+    #[test]
+    fn native_return_observes_post_call_instruction_permissions_and_exact_credit() {
+        let mut m = code(&[0xd65f03c0]);
+        let mut c = Cpu::new(0x1000, 0);
+        c.set_x(30, 0x2003); // Ordinary RET preserves this; the next fetch faults.
+        assert!(!c.native_return(&m, 0));
+        assert_eq!(c.pc, 0x1000);
+        assert!(c.native_return(&m, 1));
+        assert_eq!(c.pc, 0x2003);
+        c.pc = 0x1000;
+        c.set_native_stub_fusion(false);
+        assert!(!c.native_return(&m, 1));
+        c.set_native_stub_fusion(true);
+        m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert!(!c.native_return(&m, 1));
+        m.write(0x1000, &0xd503201fu32.to_le_bytes()).unwrap();
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        assert!(!c.native_return(&m, 1));
+        assert_eq!(c.pc, 0x1000);
     }
     #[test]
     fn zero_register_writes_and_w_register_zero_extension() {
@@ -1109,6 +1169,10 @@ mod native_tests {
 }
 
 impl trames_engine::Cpu for Cpu {
+    fn inline_native_calls(&self) -> bool { self.execution.native_stub_fusion }
+    fn native_return(&mut self, memory: &mut trames_memory::parallel::View, credit: u64) -> bool {
+        self.native_return(memory, credit)
+    }
     fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
         self.execution = options;
     }

@@ -403,6 +403,7 @@ pub struct Flags {
     pub interpreter_cooperative: bool,
     pub interpreter_cached_extensions: bool,
     pub interpreter_fusion: bool,
+    pub native_stub_fusion: bool,
 }
 impl Default for Flags {
     fn default() -> Self {
@@ -419,6 +420,7 @@ impl Default for Flags {
             interpreter_cooperative: true,
             interpreter_cached_extensions: true,
             interpreter_fusion: true,
+            native_stub_fusion: true,
         }
     }
 }
@@ -937,9 +939,10 @@ mod tests {
                 && original.flags.interpreter_cooperative
                 && original.flags.interpreter_cached_extensions
                 && original.flags.interpreter_fusion
+                && original.flags.native_stub_fusion
         );
         let config: Manifest =
-            decode("[flags]\njit_stats = true\njit_cooperative = false\njit_regions = true\njit_memory_groups = false\njit_index_spans = false\njit_loop_alignment = false\njit_shared_memory = false\njit_shared_batches = false\ninterpreter_data_tlb = false\ninterpreter_cooperative = false\ninterpreter_cached_extensions = false\ninterpreter_fusion = false\n").unwrap();
+            decode("[flags]\njit_stats = true\njit_cooperative = false\njit_regions = true\njit_memory_groups = false\njit_index_spans = false\njit_loop_alignment = false\njit_shared_memory = false\njit_shared_batches = false\ninterpreter_data_tlb = false\ninterpreter_cooperative = false\ninterpreter_cached_extensions = false\ninterpreter_fusion = false\nnative_stub_fusion = false\n").unwrap();
         assert!(config.flags.jit_stats);
         assert!(!config.flags.jit_cooperative);
         assert!(config.flags.jit_regions);
@@ -957,6 +960,7 @@ mod tests {
                 && !again.flags.interpreter_cooperative
                 && !again.flags.interpreter_cached_extensions
                 && !again.flags.interpreter_fusion
+                && !again.flags.native_stub_fusion
         );
         assert!(!Grant::default().effective(&again.interop).host_exec.enabled);
     }

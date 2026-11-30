@@ -26,6 +26,13 @@ const ONES: [u64; 64] = {
     rows
 };
 impl CompactInst {
+    pub fn native_stub(&mut self, function: u16) {
+        self.tag = 61;
+        self.imm = (self.imm & 0xffff) | ((function as u64) << 32);
+    }
+    pub fn stub_target(&self) -> (u64, u64) {
+        (0x10000 | (self.imm & 0xffff), self.imm >> 32)
+    }
     pub fn sentinel(generation: u16) -> Self {
         Self {
             generation,
@@ -398,12 +405,12 @@ impl CompactInst {
     pub fn expand<const TAG: usize>(&self, word: u32) -> Instruction {
         let wide = self.op & 128 != 0;
         let op = self.op;
-        let value = self.imm;
+        let value = if self.tag == 61 { self.imm & 0xffff } else { self.imm };
         let tag = if TAG == 255 { self.tag as usize } else { TAG };
         let operation = match tag {
             0 => Op::Nop,
             1 => Op::Svc,
-            2 => Op::Move {
+            2 | 61 => Op::Move {
                 opc: op & 3,
                 shift: self.aux & 48,
                 value,

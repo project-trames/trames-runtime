@@ -746,6 +746,17 @@ impl CodePage {
         self.words[slot] = word;
         self.instructions[slot] = CompactInst::pack(instruction, self.generation);
         stats.instructions += 1;
+        // The reached HLT proves the three MOVs are in this executable page.
+        // Fusing those MOVs is valid even if the following RET is later changed;
+        // Registry still authorizes the complete five-word stub before effects.
+        if word == 0xd44a8a40 && slot >= 3 &&
+            self.instructions[slot-3..=slot].iter().all(|row| row.generation == self.generation) {
+            let words = &self.words[slot-3..=slot];
+            if words[0] & !0x1fffe0 == 0xd2800010 && words[1] == 0xf2a00030 &&
+                words[2] & !0x1fffe0 == 0xd2800011 {
+                self.instructions[slot-3].native_stub(((words[2] >> 5) & 0xffff) as u16);
+            }
+        }
         // Form pairs only from words that have actually executed.
         // No lookahead fetch can move a fault before its reached PC.
         if self.fusion && slot != 0 && self.instructions[slot - 1].generation == self.generation {

@@ -89,7 +89,7 @@ impl<M: CpuMemory> Handlers<M> {
         tail_checked::<M, 54, false>, // 58
         tail_checked::<M, 55, false>, // 59
         tail_op::<M, 60>,             // 60
-        tail_invalid::<M>,            // 61
+        tail_op::<M, 61>,             // 61
         tail_invalid::<M>,            // 62
         tail_end::<M>,                // 63
     ];
@@ -251,6 +251,15 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
     let state = unsafe { &mut *s };
     let cpu = unsafe { &mut *c };
     let mut flags = ConditionFlags::from_parts(kind, left, right);
+    if TAG == 61 {
+        if cpu.execution.native_stub_fusion && rem.saturating_sub(trace_len(i, start)) >= 3 {
+            let (module, function) = unsafe { (*i).stub_target() };
+            cpu.set_x(16, module);
+            cpu.set_x(17, function);
+            trace_next!(c, i.wrapping_add(3), start, s, rem, generation, flags)
+        }
+        become tail_op::<M, 2>(c, i, start, s, rem, generation, kind, left, right);
+    }
     if TAG == 54 {
         let ins = unsafe { (*i).expand::<54>(0) };
         let Op::LoadBranch(form) = ins.op else {
@@ -990,7 +999,7 @@ fn execute_cold<M: CpuMemory>(
     match tag {
         0 => cpu.execute_decoded::<M, 0>(ins, memory, remaining, flags, pc),
         1 => cpu.execute_decoded::<M, 1>(ins, memory, remaining, flags, pc),
-        2 => cpu.execute_decoded::<M, 2>(ins, memory, remaining, flags, pc),
+        2 | 61 => cpu.execute_decoded::<M, 2>(ins, memory, remaining, flags, pc),
         3 => cpu.execute_decoded::<M, 3>(ins, memory, remaining, flags, pc),
         4 => cpu.execute_decoded::<M, 4>(ins, memory, remaining, flags, pc),
         5 => cpu.execute_decoded::<M, 5>(ins, memory, remaining, flags, pc),

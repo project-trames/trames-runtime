@@ -1124,6 +1124,10 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             let resumed_policy = matches!(job.pending_cpu,Some(SliceOutcome::Syscall {..})) && job.seccomp_entry.is_some();
                             let already_accounted = job.pending_cpu.is_some() && std::mem::take(&mut job.pending_accounted);
                             let fresh_entry = job.pending_cpu.is_none();
+                            let mut inline_retired = 0;
+                            let mut inline_error = None;
+                            let mut inline_gpu = None;
+                            let mut inline_continue = false;
                             let result = if let Some(pending) = job.pending_cpu.take() {
                                 pending
                             } else {
@@ -1146,12 +1150,73 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 if let Some(perf)=&perf_execution {perf.kernel(false);}
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
                                 let perf_run_at=(C::EXACT_INSTRUCTIONS && perf_budget.is_some()).then(Instant::now);
-                                let result = work.cpu.run_scheduled(
-                                    &mut engine,
-                                    work.memory.as_deref_mut().expect("worker view"),
-                                    budget,
-                                    stepping || work.control.precise_budget() || perf_budget.is_some(),
-                                );
+                                // Reuse this user-access scope for synchronous calls. Each
+                                // engine entry still drops operand loans before Registry runs;
+                                // no Rust CPU alias or shared-page write loan crosses effects.
+                                let mut calls = 0;
+                                let result = loop {
+                                    let result = work.cpu.run_scheduled(
+                                        &mut engine,
+                                        work.memory.as_deref_mut().expect("worker view"),
+                                        budget.saturating_sub(inline_retired),
+                                        stepping || work.control.precise_budget() || perf_budget.is_some(),
+                                    );
+                                    let result = match result {
+                                        SliceOutcome::Yield { instructions } => SliceOutcome::Yield { instructions: instructions + inline_retired },
+                                        SliceOutcome::Syscall { instructions } => SliceOutcome::Syscall { instructions: instructions + inline_retired },
+                                        SliceOutcome::NativeCall { instructions, pc, module, function } => SliceOutcome::NativeCall { instructions: instructions + inline_retired, pc, module, function },
+                                        other => other,
+                                    };
+                                    let SliceOutcome::NativeCall { instructions: before, pc, module, function } = result else { break result; };
+                                    // Stateful services retain the existing asynchronous admission
+                                    // and source-checkpoint path. Instrumented/debugger/perf runs
+                                    // keep their original observation boundaries.
+                                    if !C::EXACT_INSTRUCTIONS || !work.cpu.inline_native_calls() || stepping
+                                        || profile_native_overlap || perf_execution.is_some()
+                                        || matches!(module, trames_video::PROFILE | trames_audio::PROFILE)
+                                        || module == trames_vulkan::PROFILE && (epoch.is_none() || work.gpu.is_none()) {
+                                        break result;
+                                    }
+                                    work.cpu.clear_exclusive();
+                                    let args = [work.cpu.x(0), work.cpu.x(1), work.cpu.x(2)];
+                                    let native = if module == trames_vulkan::PROFILE {
+                                        match registry.authorize_stateful(work.memory.as_deref().expect("worker view"), pc, module, function) {
+                                            Err(error) => Err(error),
+                                            Ok(()) => {
+                                                let epoch = epoch.as_ref().expect("inline GPU epoch");
+                                                let call = crate::gpu::Call { pc, operation: args[0], args };
+                                                match crate::gpu::Pending::new(call).progress(work.gpu.as_ref().expect("inline GPU authority"), work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed)) {
+                                                    crate::gpu::Attempt::Complete(value) => value,
+                                                    pending => { inline_gpu = Some(pending); break result; }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        registry.invoke(work.memory.as_deref_mut().expect("worker view"), pc, module, function, args)
+                                    };
+                                    match native {
+                                        Ok(value) => {
+                                            work.cpu.set_x(0, value.value);
+                                            work.cpu.set_x(1, u64::from(value.fallback));
+                                            work.cpu.set_pc(pc + 4);
+                                            inline_retired = before + 1;
+                                            if !value.fallback && work.cpu.native_return(work.memory.as_deref_mut().expect("worker view"), budget.saturating_sub(inline_retired)) {
+                                                inline_retired += 1;
+                                            }
+                                            calls += 1;
+                                            // Bound control/timer observation latency, using the
+                                            // existing worker quantum rather than a new poller.
+                                            if inline_retired >= budget || calls == 32 {
+                                                inline_continue = inline_retired < budget;
+                                                break SliceOutcome::Yield { instructions: inline_retired };
+                                            }
+                                        }
+                                        Err(error) => {
+                                            inline_error = Some(error);
+                                            break result;
+                                        }
+                                    }
+                                };
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
                                     perf_pacing.observe(*instructions,at.elapsed());
                                 }
@@ -1174,7 +1239,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 break result;
                             }
                             let retired = match &result {
-                                SliceOutcome::Fault(_) => work.cpu.fault_retired(),
+                                SliceOutcome::Fault(_) => work.cpu.fault_retired() + inline_retired,
                                 SliceOutcome::Yield { instructions }
                                 | SliceOutcome::Syscall { instructions }
                                 | SliceOutcome::NativeCall { instructions, .. } => *instructions,
@@ -1248,7 +1313,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 let gpu = work.gpu.as_ref().filter(|_| *module == trames_vulkan::PROFILE && (epoch.is_some() || !matches!(args[0], 27 | 70 | 110 | 111 | 201 | 202)));
                                 let video = work.gpu.as_ref().filter(|_| *module == trames_video::PROFILE);
                                 let audio=work.audio.as_ref().filter(|_|*module==trames_audio::PROFILE);
-                                let native = if let Some(authority)=audio {
+                                let native = if let Some(error) = inline_error.take() { Err(error) } else if let Some(authority)=audio {
                                     registry.authorize_stateful(work.memory.as_deref().expect("worker view"),*pc,*module,*function)
                                         .and_then(|()|crate::devices::audio(&authority.context,Some(&authority.events),work.memory.as_deref_mut().expect("worker view"),args[0],args[1],args[2]).map_err(trames_accel::native::Error::Memory))
                                         .map(|value|trames_accel::native::Return {value,fallback:false})
@@ -1261,11 +1326,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         .map(|value| trames_accel::native::Return { value, fallback: false })
                                         .map_err(trames_accel::native::Error::Memory))
                                 } else if let Some(authority) = gpu {
-                                    match registry.authorize_stateful(work.memory.as_deref().expect("worker view"), *pc, *module, *function) {
+                                    match if inline_gpu.is_some() { Ok(()) } else { registry.authorize_stateful(work.memory.as_deref().expect("worker view"), *pc, *module, *function) } {
                                         Err(error) => Err(error),
                                         Ok(()) => if let Some(epoch) = &epoch {
                                             let call = crate::gpu::Call { pc: *pc, operation: args[0], args };
-                                            match crate::gpu::Pending::new(call).progress(authority, work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed)) {
+                                            match inline_gpu.take().unwrap_or_else(|| crate::gpu::Pending::new(call).progress(authority, work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed))) {
                                                 crate::gpu::Attempt::Complete(value) => value,
                                                 crate::gpu::Attempt::Blocked(pending) => {
                                                     // An accepted asynchronous request owns its HLT
@@ -1308,6 +1373,10 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         work.cpu.set_pc(pc + 4);
                                         instructions += 1;
                                         credit = credit.saturating_sub(1);
+                                        if !value.fallback && !stepping && !profile_native_overlap && perf_execution.is_none() && work.cpu.native_return(work.memory.as_deref_mut().expect("worker view"), credit) {
+                                            instructions += 1;
+                                            credit -= 1;
+                                        }
                                         if stepping && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(||work.cpu.architectural_state())) {
                                             maintenance=true;break SliceOutcome::Yield {instructions:0};
                                         }
@@ -1351,6 +1420,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     }
                                 }
                             }
+                            if inline_continue { continue; }
                             if !stepping && !work.control.precise_budget()
                                 && matches!(result, SliceOutcome::Yield { instructions } if instructions != 0)
                             {
@@ -2634,7 +2704,10 @@ mod tests {
             let mov = |r: u32, v: u32| 0xd2800000 | (v << 5) | r;
             for (address, code) in [
                 (0x1000, vec![0xd4000001, 0xaa0003f3, mov(8, 93), 0xd4000001]),
-                (0x1100, vec![0xd4000001, 0x14000000]),
+                // Explicit sched_yield after sending: a cached 100k-instruction
+                // spin can finish before the 250us preemption interval. This
+                // fixture tests signal wakeups, independent of host speed.
+                (0x1100, vec![0xd4000001, mov(8, 124), 0xd4000001, 0x17ffffff]),
                 (0x1200, vec![0xf90002a0, mov(8, 139), 0xd4000001]),
             ] {
                 for (i, word) in code.into_iter().enumerate() {
@@ -4458,6 +4531,72 @@ mod tests {
         assert_eq!(memory.read_array::<8>(0x2000).unwrap(), [0; 8]);
     }
 
+    fn native_loop_work(calls: u64, enabled: bool) -> (Work, Memory) {
+        let (mut job, mut memory) = native_work(3, [0x2000, 0, 8], Permissions::RW, Arc::new(Control::new(calls * 6)));
+        // RET goes to B entry; all six instructions retire each loop.
+        drop(job.memory.take());
+        memory.commit_parallel().unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x1014, &0x17fffffbu32.to_le_bytes()).unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        job.memory = Some(Box::new(memory.parallel_view(&mut Default::default()).unwrap()));
+        job.cpu.set_native_stub_fusion(enabled);
+        (job, memory)
+    }
+    #[test]
+    fn inline_native_control_poll_keeps_finite_credit_across_many_calls() {
+        for enabled in [false, true] {
+            let mut pool = Pool::with_profiling(1, false);
+            pool.ensure(0).unwrap();
+            let (job, mut memory) = native_loop_work(65, enabled);
+            pool.dispatch(0, job).unwrap();
+            let done = pool.complete().unwrap();
+            assert_eq!(done.instructions, 65 * 6);
+            assert_eq!(done.native.worker_calls, 65);
+            assert_eq!(done.cpu.pc, 0x1000);
+            memory.commit_parallel().unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "manual native slice timing; run without other builders"]
+    fn phase5_native_slice_costs_manual() {
+        println!("PHASE5_LAYOUT cpu={} execution_options={}", std::mem::size_of::<Cpu>(), std::mem::size_of::<trames_engine::ExecutionOptions>());
+        for cycle in 0..5 {
+            for enabled in [false, true] {
+                let mut pool = Pool::with_profiling(1, false);
+                pool.ensure(0).unwrap();
+                let calls = 100_000;
+                let (job, mut memory) = native_loop_work(calls, enabled);
+                let began = Instant::now();
+                pool.dispatch(0, job).unwrap();
+                let done = pool.complete().unwrap();
+                let elapsed = began.elapsed();
+                assert_eq!(done.instructions, calls * 6);
+                assert_eq!(done.native.worker_calls, calls);
+                assert_eq!(done.cpu.pc, 0x1000);
+                memory.commit_parallel().unwrap();
+                println!("PHASE5_NATIVE fusion={enabled} cycle={cycle} calls={calls} ns_per_call={:.3}", elapsed.as_nanos() as f64 / calls as f64);
+            }
+        }
+    }
+    #[test]
+    fn inline_native_return_preserves_all_finite_budgets() {
+        for enabled in [false, true] {
+            for budget in 1..=6 {
+                let mut pool = Pool::with_profiling(1, false);
+                pool.ensure(0).unwrap();
+                let (mut job, mut bytes) = native_work(3, [0x2000, 0x72, 128], Permissions::RW, Arc::new(Control::new(budget)));
+                job.cpu.set_native_stub_fusion(enabled);
+                pool.dispatch(0, job).unwrap();
+                let done = pool.complete().unwrap();
+                assert_eq!(done.instructions, budget, "fusion={enabled} budget={budget}");
+                assert_eq!(done.cpu.pc, 0x1000 + budget * 4);
+                assert_eq!(done.native.worker_calls, u64::from(budget >= 4));
+                bytes.commit_parallel().unwrap();
+                assert_eq!(bytes.read_array::<128>(0x2000).unwrap(), [if budget >= 4 { 0x72 } else { 0 }; 128]);
+            }
+        }
+    }
     #[test]
     fn production_native_calls_do_not_update_global_overlap_instrumentation() {
         let mut pool = Pool::with_profiling(1, false);
@@ -4747,8 +4886,67 @@ mod tests {
             memory,
         )
     }
+    fn gpu_loop_work(calls: u64, enabled: bool) -> (Work, Memory, Arc<crate::run_queue::Epoch<Cpu>>) {
+        let control = Arc::new(Control::new(calls * 9));
+        let epoch = crate::run_queue::Epoch::unpreempted(control.clone());
+        let (mut job, mut memory) = gpu_query_work(trames_vulkan::Context::new(trames_vulkan::Backend::new()), control);
+        drop(job.memory.take());
+        memory.commit_parallel().unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        // mov x0,#79; mov x1,#0x2000; bl stub; b loop. Stub retires five.
+        for (index, word) in [0xd28009e0u32, 0xd2840001, 0x97fffff6, 0x17fffffd].iter().enumerate() {
+            memory.write(0x1020 + index as u64 * 4, &word.to_le_bytes()).unwrap();
+        }
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        job.memory = Some(Box::new(memory.parallel_view(&mut Default::default()).unwrap()));
+        job.cpu.pc = 0x1020;
+        job.cpu.set_native_stub_fusion(enabled);
+        (job, memory, epoch)
+    }
     #[test]
-    fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort() {
+    fn inline_gpu_calls_keep_exact_credit_and_invoke_each_query_once() {
+        for enabled in [false, true] {
+            let (work, mut memory, epoch) = gpu_loop_work(65, enabled);
+            epoch.add(crate::run_queue::Job::new(work, 1, 0, None));
+            let mut pool = Pool::with_profiling(1, false);
+            pool.ensure(0).unwrap();
+            pool.launch(0, epoch.clone()).unwrap();
+            assert!(matches!(pool.event_timeout(Duration::from_secs(5)).unwrap(), Some(Event::EpochStopped(0))));
+            let done = epoch.drain().pop().unwrap();
+            assert_eq!(done.instructions, 65 * 9);
+            assert_eq!(done.gpu.calls, 65);
+            assert_eq!(done.cpu.pc, 0x1020);
+            memory.commit_parallel().unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "manual synchronous Vulkan metadata thunk timing, no builders"]
+    fn phase5_gpu_slice_costs_manual() {
+        for cycle in 0..5 {
+            for enabled in [false, true] {
+                let calls = 100_000;
+                let (work, mut memory, epoch) = gpu_loop_work(calls, enabled);
+                epoch.add(crate::run_queue::Job::new(work, 1, 0, None));
+                let mut pool = Pool::with_profiling(1, false);
+                pool.ensure(0).unwrap();
+                let began = Instant::now();
+                pool.launch(0, epoch.clone()).unwrap();
+                assert!(matches!(pool.event_timeout(Duration::from_secs(5)).unwrap(), Some(Event::EpochStopped(0))));
+                let elapsed = began.elapsed();
+                let done = epoch.drain().pop().unwrap();
+                assert_eq!(done.instructions, calls * 9);
+                assert_eq!(done.gpu.calls, calls);
+                assert_eq!(done.cpu.pc, 0x1020);
+                memory.commit_parallel().unwrap();
+                println!("PHASE5_GPU fusion={enabled} cycle={cycle} calls={calls} ns_per_call={:.3}", elapsed.as_nanos() as f64 / calls as f64);
+            }
+        }
+    }
+    #[test]
+    fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort() { gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_case(true); }
+    #[test]
+    fn inline_gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort() { gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_case(false); }
+    fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_case(profile: bool) {
         let context = trames_vulkan::Context::new(trames_vulkan::Backend::new());
         let lease = context.try_lock().unwrap();
         let control = Arc::new(Control::new(100));
@@ -4756,7 +4954,7 @@ mod tests {
         let epoch = crate::run_queue::Epoch::new(control.clone());
         epoch.add(crate::run_queue::Job::new(work, 1, 0, None));
         epoch.assign(&[(1, 0)]);
-        let mut pool = Pool::new(1);
+        let mut pool = Pool::with_profiling(1, profile);
         pool.ensure(0).unwrap();
         pool.launch(0, epoch.clone()).unwrap();
         epoch.await_gpu_park(1);
@@ -4827,7 +5025,10 @@ mod tests {
         }
     }
     #[test]
-    fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted_call() {
+    fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted_call() { a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted_call_case(true); }
+    #[test]
+    fn inline_a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted_call() { a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted_call_case(false); }
+    fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted_call_case(profile: bool) {
         let context = trames_vulkan::Context::new(trames_vulkan::Backend::new());
         let lease = context.try_lock().unwrap();
         let control = Arc::new(Control::new(100));
@@ -4839,7 +5040,7 @@ mod tests {
         epoch.add(crate::run_queue::Job::new(work, 1, 0, None));
         epoch.add(crate::run_queue::Job::new(peer, 1, 0, None));
         epoch.assign(&[(1, 0)]);
-        let mut pool = Pool::new(1);
+        let mut pool = Pool::with_profiling(1, profile);
         pool.ensure(0).unwrap();
         pool.launch(0, epoch.clone()).unwrap();
         assert!(matches!(
@@ -4862,7 +5063,10 @@ mod tests {
         assert!(epoch.take(0).is_none());
     }
     #[test]
-    fn adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice() {
+    fn adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice() { adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice_case(true); }
+    #[test]
+    fn inline_adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice() { adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice_case(false); }
+    fn adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice_case(profile: bool) {
         let context = trames_vulkan::Context::new(trames_vulkan::Backend::new());
         let control = Arc::new(Control::new(100));
         let (mut work, _memory) = gpu_query_work(context, control.clone());
@@ -4881,7 +5085,7 @@ mod tests {
         let epoch = crate::run_queue::Epoch::new(control.clone());
         epoch.add(job);
         epoch.assign(&[(1, 0)]);
-        let mut pool = Pool::new(1);
+        let mut pool = Pool::with_profiling(1, profile);
         pool.ensure(0).unwrap();
         pool.launch(0, epoch.clone()).unwrap();
         assert!(matches!(
@@ -4900,8 +5104,11 @@ mod tests {
     }
 
     #[test]
-    fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_body() {
-        let mut pool = Pool::new(1);
+    fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_body() { deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_body_case(true); }
+    #[test]
+    fn inline_deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_body() { deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_body_case(false); }
+    fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_body_case(profile: bool) {
+        let mut pool = Pool::with_profiling(1, profile);
         pool.ensure(0).unwrap();
         let control = Arc::new(Control::new(4));
         let (work, mut memory) = native_work(3, [0x2000, 7, 128], Permissions::RW, control.clone());
@@ -5110,8 +5317,11 @@ mod tests {
     }
 
     #[test]
-    fn native_oversized_and_protection_faults_refund_their_credit() {
-        let mut pool = Pool::new(1);
+    fn native_oversized_and_protection_faults_refund_their_credit() { native_oversized_and_protection_faults_refund_their_credit_case(true); }
+    #[test]
+    fn inline_native_oversized_and_protection_faults_refund_their_credit() { native_oversized_and_protection_faults_refund_their_credit_case(false); }
+    fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool) {
+        let mut pool = Pool::with_profiling(1, profile);
         pool.ensure(0).unwrap();
         let control = Arc::new(Control::new(4));
         let (work, mut memory) = native_work(

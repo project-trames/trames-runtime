@@ -109,6 +109,7 @@ pub struct ExecutionOptions {
     pub interpreter_cooperative: bool,
     pub interpreter_cached_extensions: bool,
     pub interpreter_fusion: bool,
+    pub native_stub_fusion: bool,
 }
 impl Default for ExecutionOptions {
     fn default() -> Self {
@@ -125,6 +126,7 @@ impl Default for ExecutionOptions {
             interpreter_cooperative: true,
             interpreter_cached_extensions: true,
             interpreter_fusion: true,
+            native_stub_fusion: true,
         }
     }
 }
@@ -212,6 +214,11 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// architectural single-step exception through this task-local hook.
     fn set_single_step(&mut self, _enabled: bool) {}
     fn set_execution_options(&mut self, _: ExecutionOptions) {}
+    /// Software backends can retire a reached RET without entering a new CPU
+    /// slice. The caller has committed HLT and supplies remaining exact credit.
+    /// Hardware keeps its architectural exception/BTI return path.
+    fn native_return(&mut self, _: &mut View, _: u64) -> bool { false }
+    fn inline_native_calls(&self) -> bool { false }
     fn clear_exclusive(&mut self);
     fn fault_retired(&self) -> u64;
     fn decode_stats(&self) -> DecodeStats;

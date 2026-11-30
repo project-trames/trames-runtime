@@ -548,6 +548,10 @@ impl Backend for Cpu {
     fn restore_architectural_state(&mut self, state: &Aarch64State) {
         self.inner.restore_architectural_state(state);
     }
+    fn inline_native_calls(&self) -> bool { self.inner.inline_native_calls() }
+    fn native_return(&mut self, memory: &mut View, credit: u64) -> bool {
+        self.inner.native_return(memory, credit)
+    }
     fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
         #[cfg(all(
             feature = "native-aarch64",

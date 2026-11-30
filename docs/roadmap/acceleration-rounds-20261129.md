@@ -135,7 +135,15 @@ unchanged within earlier rounds:
   descriptor release, rollback, actual Guest GPU, platform/product checks pass.
   Exact costs and remaining allocations are in the
   [receipt](../validation/thunk-vulkan-phase4-20261130.md).
-- Thunk/Vulkan Phase 5: pending native stub fusion and in-slice calls across engines.
+- Thunk/Vulkan Phase 5: reached interpreter MOV-prefix fusion, software RET
+  completion, one JIT RAII loan retirement and synchronous Registry/Vulkan
+  continuation delivered with default-on `native_stub_fusion`. Apple/Linux
+  worker 79 passes each; explicit Linux native JIT 136 unit/159 differential
+  passes, matched real-GPU profiled/unprofiled 1/4-CPU pairs pass. Isolated
+  Registry improves 1.067x Apple/1.019x Linux; Vulkan metadata 1.070x/1.077x.
+  Large roundtrip reduction is not established; a dedicated JIT five-word
+  terminal remains unimplemented. See
+  [phase receipt](../validation/thunk-vulkan-phase5-20261130.md).
 - Memory Phases 0–5: pending baselines, 16KiB native exports, TLB/signal costs,
   View/anonymous miss paths, shared scalar metadata and source structure.
 - VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
