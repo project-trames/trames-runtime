@@ -1454,3 +1454,9 @@ validated bounds in unsafe buffer algorithms, so the consequences cannot be boun
 to guest race results without changing/auditing all borrowers. Existing LSE single-bit
 acquisition and bounded batch leases provide the fast shared path under the original
 ownership model. No new algorithm/global lock, service thread or polling bus is added.
+
+## Next-round 2A: stable private software read rows
+
+[Lifetime, alias separation, invalidation, configuration and row costs](stable-private-reads.md)
+describe the optional View-only address cache. Shared/guarded protocols and
+NativeOperand's protected CPU alias retain their original contracts.

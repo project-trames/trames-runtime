@@ -37,3 +37,9 @@ pub(crate) fn lazy_versions() -> bool {
     static VALUE: OnceLock<bool> = OnceLock::new();
     *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_LAZY_VERSIONS"))
 }
+
+/// Coarse memory accelerator control, sampled only at cold snapshot creation.
+pub(crate) fn fast_paths() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_FAST_PATHS"))
+}

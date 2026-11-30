@@ -27,6 +27,8 @@ mod scalar_tests;
 mod sharing;
 mod snapshot;
 mod translation;
+use translation::Entry as Translation;
+mod read_pointer;
 use super::*;
 use std::sync::{Arc, Weak};
 
@@ -438,6 +440,7 @@ pub(super) struct Snapshot {
     reuse_tlb: bool,
     idempotent_exports: bool,
     lazy_versions: bool,
+    fast_reads: bool,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -664,6 +667,18 @@ impl Memory {
         // this epoch. Retire coordinator cached byte pointers at every admission,
         // even though the separate software CPU alias arena stays disabled.
         self.invalidate_translations();
+        if let Some(cache) = &mut self.parallel_cache {
+            if let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) {
+                // No live View: retire derived canonical read addresses before
+                // Heap -> Hardware can free their allocation. Keep spare table
+                // allocations; the next borrower clears their old-generation rows.
+                snapshot.invalidate_tlb_epoch();
+            } else {
+                // A retained non-View snapshot may still own metadata. At this
+                // quiescent boundary no worker can return another stale table.
+                cache.snapshot.tlbs.lock().clear();
+            }
+        }
         if self.mmu.cpu_aliases_enabled() {
             self.mmu = mmu::Arena::without_cpu_aliases();
         }

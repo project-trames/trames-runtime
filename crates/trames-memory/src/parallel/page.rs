@@ -910,6 +910,30 @@ impl<'a> Guard<'a> {
             _ => None,
         }
     }
+    /// Canonical initialized software RAM under the original range ownership.
+    /// External/hardware providers retain their original fault/borrow boundary.
+    ///
+    /// # Safety
+    /// offset..offset+N is page-contained and covered by this live Guard.
+    #[inline(always)]
+    pub(super) unsafe fn software_read_array<const N: usize>(
+        &self,
+        offset: usize,
+    ) -> Option<[u8; N]> {
+        let pointer = match self.page().storage() {
+            Bytes::Heap(bytes) => bytes.as_ptr().cast::<u8>(),
+            Bytes::Mapped { owner, offset, .. } => {
+                owner.kernel.as_ptr().wrapping_add(*offset).cast_const()
+            }
+            Bytes::Zero(zero) => zero.storage.get()?.pointer().cast::<u8>(),
+            _ => return None,
+        };
+        // SAFETY: range and synchronization are the caller's original guard;
+        // no guest reference is made, and these owners pin initialized bytes.
+        // Inline asm preserves ordinary ARM widths even if a hardware actor
+        // can write these bytes; no LLVM concurrent guest load is constructed.
+        Some(unsafe { crate::raw::read_array(pointer.add(offset)) })
+    }
     #[inline]
     pub fn read(&self, offset: usize, len: usize) -> &[u8] {
         self.covers(offset, len);

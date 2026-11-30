@@ -589,6 +589,7 @@ impl Memory {
             reuse_tlb: crate::acceleration::reuse_tlb(),
             idempotent_exports: crate::acceleration::idempotent_exports(),
             lazy_versions: crate::acceleration::lazy_versions(),
+            fast_reads: crate::acceleration::fast_paths(),
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,

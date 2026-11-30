@@ -91,6 +91,13 @@ impl View {
                 if frame.charge.write_ready() {
                     entry.tag |= Translation::RESIDENT;
                 }
+                if self.snapshot.fast_reads
+                    && !self.hardware_mode
+                    && !self.snapshot.hardware
+                    && !frame.backed
+                {
+                    entry.tag |= Translation::SOFTWARE_READ;
+                }
                 self.translations.entry(base).set(entry);
                 return Ok(frame);
             }
@@ -131,6 +138,13 @@ impl View {
         );
         if frame.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
+        }
+        if self.snapshot.fast_reads
+            && !self.hardware_mode
+            && !self.snapshot.hardware
+            && !frame.backed
+        {
+            entry.tag |= Translation::SOFTWARE_READ;
         }
         self.translations.entry(base).set(entry);
         Ok(frame)
@@ -840,8 +854,26 @@ impl CpuMemory for View {
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         let mut bytes = [0; N];
         if N != 0 && N <= PAGE_SIZE as usize - offset {
-            let entry = self.operand_translation(address, Access::Read)?;
+            let mut entry = self.operand_translation(address, Access::Read)?;
+            // The cached software address is distinct from the protected CPU
+            // alias. Only original exclusive/read-only admission can use it.
+            // SAFETY: checked readable row, one-page operand and this View's
+            // exclusive/immutable admission; qualification pins its allocation.
+            if let Some(bytes) = unsafe { entry.private_read::<N>(self.private_mode, offset) } {
+                return Ok(bytes);
+            }
+            let checked = (self.private_mode as u64) << Translation::CHECK_SHIFT;
+            if checked != 0 && entry.tag & checked == 0 {
+                entry = self.qualify_private_read(entry);
+                // SAFETY: identical bounds/ownership after cold qualification.
+                if let Some(bytes) = unsafe { entry.private_read::<N>(self.private_mode, offset) } {
+                    return Ok(bytes);
+                }
+            }
             if matches!(N, 1 | 2 | 4 | 8 | 16) {
+                if let Some(bytes) = self.software_read_entry::<N>(entry, offset) {
+                    return Ok(bytes);
+                }
                 if let Some(bytes) = self.mmu_read_entry::<N>(entry, offset) {
                     return Ok(bytes);
                 }

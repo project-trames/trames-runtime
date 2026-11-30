@@ -102,6 +102,56 @@ pub(crate) unsafe fn copy(mut source: *const u8, mut destination: *mut u8, len: 
     }
 }
 
+/// Exact-width ordinary scalar read without a Rust guest-memory reference.
+/// No acquire/release or memory fence is added.
+///
+/// # Safety
+/// The full source range is live/initialized and no overlapping Rust mutable
+/// borrow exists. Retain the allocation and its original range/hardware guard.
+#[inline(always)]
+pub(crate) unsafe fn read_array<const N: usize>(source: *const u8) -> [u8; N] {
+    let mut output = std::mem::MaybeUninit::<[u8; N]>::uninit();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::asm;
+        macro_rules! scalar {
+            ($width:literal, $value:ty, $stored:ty, $load:literal $(, $cast:ty)?) => {
+                if N == $width {
+                    let value: $value;
+                    // SAFETY: precisely N source bytes; output is private stack
+                    // storage and the branch proves its complete initialized size.
+                    unsafe {
+                        asm!($load, source=in(reg) source, value=out(reg) value,
+                            options(nostack, readonly, preserves_flags));
+                        output.as_mut_ptr().cast::<$stored>().write_unaligned(value $(as $cast)?);
+                        return output.assume_init();
+                    }
+                }
+            };
+        }
+        scalar!(1, u32, u8, "ldrb {value:w}, [{source}]", u8);
+        scalar!(2, u32, u16, "ldrh {value:w}, [{source}]", u16);
+        scalar!(4, u32, u32, "ldr {value:w}, [{source}]");
+        scalar!(8, u64, u64, "ldr {value:x}, [{source}]");
+        if N == 16 {
+            // SAFETY: one exact-width source load and a full stack output; the
+            // temporary vector exists only inside asm, as in the bulk copier.
+            unsafe {
+                asm!("ldr q0, [{source}]", "str q0, [{destination}]",
+                    source=in(reg) source, destination=in(reg) output.as_mut_ptr(),
+                    out("v0") _, options(nostack, preserves_flags));
+                return output.assume_init();
+            }
+        }
+    }
+    // SAFETY: copy initializes the entire N-byte output; other architectures
+    // retain copy's original concurrency/platform contract.
+    unsafe {
+        copy(source, output.as_mut_ptr().cast(), N);
+        output.assume_init()
+    }
+}
+
 macro_rules! publication_word {
     ($load:ident, $store:ident, $ty:ty, $atomic:ident, $arm_load:literal, $arm_store:literal, $x86_load:literal, $x86_store:literal) => {
         /// An aligned guest protocol word with its original acquire publication order.
@@ -206,5 +256,28 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    #[test]
+    fn ordinary_exact_width_reads_preserve_unaligned_and_tail_bytes() {
+        let bytes: Vec<u8> = (0..65).map(|i| (i * 19) as u8).collect();
+        macro_rules! check {
+            ($n:literal) => {
+                for at in [1, bytes.len() - $n] {
+                    // SAFETY: initialized private host input, exact bounded tail.
+                    let result = unsafe { super::read_array::<$n>(bytes.as_ptr().add(at)) };
+                    assert_eq!(result, bytes[at..at + $n]);
+                }
+            };
+        }
+        check!(1);
+        check!(2);
+        check!(4);
+        check!(8);
+        check!(16);
+        check!(32);
     }
 }

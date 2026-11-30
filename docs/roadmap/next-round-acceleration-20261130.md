@@ -25,7 +25,7 @@ remain supported. Ordinary accesses never parse configuration.
 | Track | Subphases | Status |
 | --- | --- | --- |
 | 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained; next track is memory 2A |
-| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | Pending |
+| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A delivered; 2B-1 next |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
 | 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
@@ -191,3 +191,19 @@ are complete as implementations, not a claim that all performance targets pass.
 Next is memory 2A. Its immutable baseline was frozen before Memory source edits;
 its current software-read pointer work is uncommitted and was never compiled
 into this VFS phase's verified products or frozen timing artifacts.
+
+
+## Memory 2A delivery
+
+[Full evidence, costs, misses and rollback](../validation/memory-2a-20261130.md).
+Stable private read pointer distinct from protected aliases, plus exact-width
+canonical Guarded scalar reads under the original region guard. Hardware cold
+admission retires cached read rows. No ordinary-store counter/RMW/barrier added.
+B2 ReadOnly time -64.2% Apple / -66.8% Linux, passes. B3 Apple 1.353x/1.056x
+**misses 2.8–4x**; Linux 4.148x/2.513x. B4 lock false sharing remains for 2B.
+Native-code library 334/338 pass (three ignores) enabled/disabled; production
+strict lint and four products/iOS pass. Test strict lint retains three baseline
+warnings, narrowly allowed only in its recorded command; Track 6 debt remains.
+Worker rows +16KiB/default table; max spare tax +1MiB, coordinator rows unchanged.
+Formal Linux B5 signal +20.9%, isolated control +0.26% does not reproduce; cause
+unproved, original signal target still historical miss. Keep enabled and continue.

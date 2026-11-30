@@ -1,6 +1,89 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Worker-local rows, recycled only within their immutable snapshot generation.
 use super::*;
+/// View-only read address; never reused as a hardware-protected NativeOperand.
+/// Coordinator Translation stays 24B; worker rows grow from 24B to 32B.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Entry {
+    pub(super) tag: u64,
+    pub(super) frame: usize,
+    pub(super) cpu: usize,
+    pub(super) read_data: usize,
+}
+impl Entry {
+    pub(super) const VALID: u64 = crate::Translation::VALID;
+    pub(super) const RESIDENT: u64 = crate::Translation::RESIDENT;
+    pub(super) const READ_SHIFT: u32 = 6;
+    pub(super) const CHECK_SHIFT: u32 = 8;
+    pub(super) const SOFTWARE_READ: u64 = 1024;
+    pub(super) const EMPTY: Self = Self {
+        tag: 0,
+        frame: 0,
+        cpu: 0,
+        read_data: 0,
+    };
+    pub(super) fn new(
+        base: u64,
+        frame: usize,
+        permissions: Permissions,
+        backed: bool,
+        cpu: usize,
+    ) -> Self {
+        let old = crate::Translation::new(base, frame, permissions, backed, cpu);
+        Self {
+            tag: old.tag,
+            frame: old.frame,
+            cpu: old.cpu,
+            read_data: 0,
+        }
+    }
+    #[inline(always)]
+    fn hardware(self) -> crate::Translation {
+        crate::Translation {
+            tag: self.tag,
+            frame: self.frame,
+            cpu: self.cpu,
+        }
+    }
+    #[inline(always)]
+    pub(super) fn matches(self, base: u64, access: u64) -> bool {
+        self.hardware().matches(base, access)
+    }
+    #[inline(always)]
+    pub(super) fn access_bit(access: Access) -> u64 {
+        crate::Translation::access_bit(access)
+    }
+    /// # Safety
+    /// Original CPU alias bounds/region ownership, never read_data.
+    #[inline(always)]
+    pub(super) unsafe fn read<const N: usize>(self, offset: usize) -> Option<[u8; N]> {
+        unsafe { self.hardware().read(offset) }
+    }
+    /// # Safety
+    /// Original CPU alias writable bounds and exclusive region ownership.
+    #[inline(always)]
+    pub(super) unsafe fn write<const N: usize>(self, offset: usize, bytes: [u8; N]) -> bool {
+        unsafe { self.hardware().write(offset, bytes) }
+    }
+    /// # Safety
+    /// Checked read permission and one-page bounds in this live immutable View.
+    /// Qualification pins the initialized private allocation for the epoch.
+    #[inline(always)]
+    pub(super) unsafe fn private_read<const N: usize>(
+        self,
+        mode: PrivateMode,
+        offset: usize,
+    ) -> Option<[u8; N]> {
+        if self.tag & ((mode as u64) << Self::READ_SHIFT) == 0 {
+            return None;
+        }
+        // No reference into guest RAM is constructed. Exclusive/immutable
+        // admission supplies the original CPU ownership, not a new policy.
+        Some(unsafe {
+            std::ptr::read_unaligned(self.read_data.wrapping_add(offset) as *const [u8; N])
+        })
+    }
+}
 #[derive(Default)]
 pub(super) struct Table {
     entries: Box<[Cell<Translation>]>,
