@@ -105,10 +105,34 @@ impl Backend {
                     {
                         return invalid();
                     }
-                    let mut bytes = vec![0; a[4] as usize];
-                    m.read(a[5], &mut bytes)?;
-                    unsafe {
-                        d.cmd_update_buffer(raw, vk::Buffer::from_raw(buffer.raw), a[3], &bytes);
+                    // Vulkan consumes pData synchronously while recording. The
+                    // original CpuMemory chunk boundary keeps guest permissions
+                    // and region ownership; Packet lends its owned frame directly.
+                    match m.cpu_read_chunk(a[5], a[4] as usize, |bytes| unsafe {
+                        d.cmd_update_buffer(raw, vk::Buffer::from_raw(buffer.raw), a[3], bytes);
+                    }) {
+                        Ok(_) => {}
+                        Err(MemoryError::InvalidRange) => {
+                            let mut bytes = std::mem::take(&mut self.command_data);
+                            let len = a[4] as usize;
+                            if bytes.len() < len {
+                                bytes.resize(len, 0);
+                            }
+                            let result = m.read(a[5], &mut bytes[..len]);
+                            if result.is_ok() {
+                                unsafe {
+                                    d.cmd_update_buffer(
+                                        raw,
+                                        vk::Buffer::from_raw(buffer.raw),
+                                        a[3],
+                                        &bytes[..len],
+                                    );
+                                }
+                            }
+                            self.command_data = bytes;
+                            result?;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                     c.retain(buffer);
                 }

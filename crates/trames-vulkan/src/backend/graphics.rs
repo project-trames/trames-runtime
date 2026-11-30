@@ -190,19 +190,52 @@ pub(super) struct Recording {
     pub pipeline: Option<Rc<Object>>,
     pass2: bool,
     pub compute_pipeline: Option<Rc<Object>>,
-    pub vertices: BTreeMap<u32, (Rc<Object>, u64)>,
-    pub vertex_strides: BTreeMap<u32, u64>,
+    pub vertices: VertexSlots<(Rc<Object>, u64)>,
+    pub vertex_strides: VertexSlots<u64>,
     index: Option<(Rc<Object>, u64, u32)>,
     pub feedback_active: bool,
     pub feedback_buffers: BTreeMap<u32, (Rc<Object>, u64, u64)>,
     pub queries: BTreeMap<(i32, u32), (Rc<Object>, u32)>,
 }
+// Only admitted vertex indices enter these owner-local slots (at most 16).
+// Vec headers replace the two tree headers without enlarging every Object.
+// Warm reset drops resources and retains capacity instead of freeing tree nodes.
+pub(super) struct VertexSlots<T>(Vec<Option<T>>);
+impl<T> Default for VertexSlots<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+impl<T> VertexSlots<T> {
+    pub(super) fn get(&self, key: &u32) -> Option<&T> {
+        self.0.get(*key as usize)?.as_ref()
+    }
+    pub(super) fn contains_key(&self, key: &u32) -> bool {
+        self.get(key).is_some()
+    }
+    pub(super) fn insert(&mut self, key: u32, value: T) {
+        let key = key as usize;
+        if self.0.len() <= key {
+            self.0.resize_with(key + 1, || None);
+        }
+        self.0[key] = Some(value);
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 impl Recording {
     pub(super) fn reset(&mut self) {
         let mut links = std::mem::take(&mut self.pool_links);
         links.clear();
+        let mut vertices = std::mem::take(&mut self.vertices);
+        vertices.clear();
+        let mut strides = std::mem::take(&mut self.vertex_strides);
+        strides.clear();
         *self = Self {
             pool_links: links,
+            vertices,
+            vertex_strides: strides,
             ..Self::default()
         };
     }
@@ -1512,8 +1545,8 @@ impl Backend {
         m: &mut impl CpuMemory,
         op: u64,
         a: [u64; 16],
+        device: &Device,
     ) -> Result<()> {
-        let device = self.device.as_ref().unwrap().clone();
         let d = &device.native;
         match op {
             217 => self.render_graph(m, a)?,
@@ -2977,11 +3010,16 @@ impl Backend {
                         if a[3] == 0 || a[2].checked_add(a[3]).is_none_or(|n| n > 16) {
                             return unsupported();
                         }
-                        let ids = words64(m, a[4], bounded(a[3], 16)?)?;
-                        let offsets = words64(m, a[5], ids.len())?;
-                        let mut buffers = Vec::new();
-                        let mut objects = Vec::new();
-                        for (&id, &offset) in ids.iter().zip(&offsets) {
+                        let count = bounded(a[3], 16)?;
+                        let mut ids = [0u64; 16];
+                        let mut offsets = [0u64; 16];
+                        descriptors::stack64(m, a[4], &mut ids[..count])?;
+                        descriptors::stack64(m, a[5], &mut offsets[..count])?;
+                        let mut buffers = [vk::Buffer::null(); 16];
+                        let mut objects = [const { None }; 16];
+                        for (i, (&id, &offset)) in
+                            ids[..count].iter().zip(&offsets[..count]).enumerate()
+                        {
                             let b = self.object(id, Kind::Buffer)?;
                             if b.flags & vk::BufferUsageFlags::VERTEX_BUFFER.as_raw() == 0
                                 || b.deps.borrow().is_empty()
@@ -2989,17 +3027,23 @@ impl Backend {
                             {
                                 return invalid();
                             }
-                            buffers.push(vk::Buffer::from_raw(b.raw));
-                            objects.push(b);
+                            buffers[i] = vk::Buffer::from_raw(b.raw);
+                            objects[i] = Some(b);
                         }
                         unsafe {
-                            d.cmd_bind_vertex_buffers(raw, a[2] as u32, &buffers, &offsets);
+                            d.cmd_bind_vertex_buffers(
+                                raw,
+                                a[2] as u32,
+                                &buffers[..count],
+                                &offsets[..count],
+                            );
                         }
-                        for (i, (b, offset)) in objects.into_iter().zip(offsets).enumerate() {
+                        for (i, b) in objects.into_iter().take(count).enumerate() {
+                            let b = b.unwrap();
                             c.recording
                                 .borrow_mut()
                                 .vertices
-                                .insert(a[2] as u32 + i as u32, (b.clone(), offset));
+                                .insert(a[2] as u32 + i as u32, (b.clone(), offsets[i]));
                             c.retain(b);
                         }
                     }
@@ -3029,8 +3073,9 @@ impl Backend {
                         c.retain(b);
                     }
                     75 => {
-                        let v = words32(m, a[2], 6)?;
-                        let v: Vec<_> = v.into_iter().map(f32::from_bits).collect();
+                        let mut words = [0u32; 6];
+                        descriptors::stack32(m, a[2], &mut words)?;
+                        let v = words.map(f32::from_bits);
                         if !valid_viewport(
                             &v,
                             device.maintenance1,

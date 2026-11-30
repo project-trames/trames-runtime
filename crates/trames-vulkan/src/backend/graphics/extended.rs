@@ -139,10 +139,9 @@ impl Backend {
                     if a[3] != 1 {
                         return unsupported();
                     }
-                    let v: Vec<_> = words32(m, a[4], 6)?
-                        .into_iter()
-                        .map(f32::from_bits)
-                        .collect();
+                    let mut words = [0u32; 6];
+                    descriptors::stack32(m, a[4], &mut words)?;
+                    let v = words.map(f32::from_bits);
                     if !valid_viewport(&v, d.maintenance1, d.viewport_dimensions, d.viewport_bounds)
                     {
                         return invalid();
@@ -163,7 +162,8 @@ impl Backend {
                     if a[3] != 1 {
                         return unsupported();
                     }
-                    let v = words32(m, a[4], 4)?;
+                    let mut v = [0u32; 4];
+                    descriptors::stack32(m, a[4], &mut v)?;
                     let rect = vk::Rect2D {
                         offset: vk::Offset2D {
                             x: v[0] as i32,
@@ -178,56 +178,50 @@ impl Backend {
                 }
                 S::VERTEX_INPUT_BINDING_STRIDE => {
                     let n = bounded(a[4], 16)?;
-                    if a[3] + n as u64 > 16 {
+                    if a[3].checked_add(n as u64).is_none_or(|end| end > 16) {
                         return invalid();
                     }
-                    let ids = words64(m, a[5], n)?;
-                    let offsets = words64(m, a[6], n)?;
-                    let sizes = if a[7] == 0 {
-                        None
-                    } else {
-                        Some(words64(m, a[7], n)?)
-                    };
-                    let strides = if a[8] == 0 {
-                        None
-                    } else {
-                        Some(words64(m, a[8], n)?)
-                    };
-                    let objects = ids
-                        .into_iter()
-                        .map(|id| self.object(id, Kind::Buffer))
-                        .collect::<Result<Vec<_>>>()?;
-                    for (i, b) in objects.iter().enumerate() {
+                    let mut ids = [0u64; 16];
+                    let mut offsets = [0u64; 16];
+                    let mut sizes = [0u64; 16];
+                    let mut strides = [0u64; 16];
+                    descriptors::stack64(m, a[5], &mut ids[..n])?;
+                    descriptors::stack64(m, a[6], &mut offsets[..n])?;
+                    if a[7] != 0 {
+                        descriptors::stack64(m, a[7], &mut sizes[..n])?;
+                    }
+                    if a[8] != 0 {
+                        descriptors::stack64(m, a[8], &mut strides[..n])?;
+                    }
+                    let mut objects = [const { None }; 16];
+                    let mut buffers = [vk::Buffer::null(); 16];
+                    for (i, id) in ids[..n].iter().enumerate() {
+                        let b = self.object(*id, Kind::Buffer)?;
                         if b.flags & vk::BufferUsageFlags::VERTEX_BUFFER.as_raw() == 0
                             || b.deps.borrow().is_empty()
                             || offsets[i] >= b.size
-                            || sizes
-                                .as_ref()
-                                .is_some_and(|s| s[i] != u64::MAX && s[i] > b.size - offsets[i])
+                            || a[7] != 0 && sizes[i] != u64::MAX && sizes[i] > b.size - offsets[i]
                         {
                             return invalid();
                         }
+                        buffers[i] = vk::Buffer::from_raw(b.raw);
+                        objects[i] = Some(b);
                     }
-                    let buffers: Vec<_> = objects
-                        .iter()
-                        .map(|b| vk::Buffer::from_raw(b.raw))
-                        .collect();
                     api.cmd_bind_vertex_buffers2(
                         raw,
                         a[3] as u32,
-                        &buffers,
-                        &offsets,
-                        sizes.as_deref(),
-                        strides.as_deref(),
+                        &buffers[..n],
+                        &offsets[..n],
+                        (a[7] != 0).then_some(&sizes[..n]),
+                        (a[8] != 0).then_some(&strides[..n]),
                     );
-                    for (i, (b, offset)) in objects.into_iter().zip(offsets).enumerate() {
+                    let mut r = c.recording.borrow_mut();
+                    for (i, b) in objects.into_iter().take(n).enumerate() {
+                        let b = b.unwrap();
                         let index = a[3] as u32 + i as u32;
-                        {
-                            let mut r = c.recording.borrow_mut();
-                            r.vertices.insert(index, (b.clone(), offset));
-                            if let Some(v) = &strides {
-                                r.vertex_strides.insert(index, v[i]);
-                            }
+                        r.vertices.insert(index, (b.clone(), offsets[i]));
+                        if a[8] != 0 {
+                            r.vertex_strides.insert(index, strides[i]);
                         }
                         c.retain(b);
                     }

@@ -637,3 +637,148 @@ fn phase2_overhead_manual() {
     eprintln!("PHASE2_METRICS {{\"lookup_ns\":{lookup},\"retain_interleaved_ns\":{retain},\"bind_ns\":{bind_ns},\"batch32_ns\":{batch_ns},\"object_bytes\":{},\"backend_bytes\":{}}}",std::mem::size_of::<Object>(),std::mem::size_of::<Backend>());
 }
 // PHASE2_MANUAL_BENCH_END
+
+#[test]
+fn compact_envelopes_read_only_present_arguments_and_reject_misaligned_sizes() {
+    let mut b = Backend::new();
+    let mut m = Memory::default();
+    m.map(0x1000, 4096, Permissions::RW).unwrap();
+    m.write_array(0x1ff8, 0x1100u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        b.invoke(&mut m, 79, 0x1ff8, 8).unwrap(),
+        Invocation::Complete(0)
+    );
+    for size in [1, 7, 15, 127, 129, 136, u64::MAX] {
+        assert!(matches!(b.invoke(&mut m,1,0,size),Ok(Invocation::Complete(value)) if value!=0));
+    }
+    assert!(matches!(b.invoke(&mut m,999,u64::MAX,0),Ok(Invocation::Complete(value)) if value!=0));
+    assert!(b.instance.is_none());
+}
+
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_command_tape_snapshots_preflight_merges_end_and_preserves_gpu_bytes() {
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    let family = b.family as u64;
+    let queue = b.queue_id;
+    let (buffer, memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
+    ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+    let pool = word(&m);
+    ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
+    let command = word(&m);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    let header = |op: u64, argc: u64, words: u64| op | (argc << 16) | (words << 32);
+    let mut tape = vec![
+        header(213, 6, 8),
+        dev,
+        command,
+        buffer,
+        0,
+        4,
+        56,
+        0x55667788,
+        header(46, 6, 7),
+        dev,
+        command,
+        buffer,
+        4,
+        4,
+        0x11223344,
+        header(44, 10, 11),
+        dev,
+        command,
+        vk::PipelineStageFlags::TRANSFER.as_raw() as u64,
+        vk::PipelineStageFlags::HOST.as_raw() as u64,
+        vk::AccessFlags::TRANSFER_WRITE.as_raw() as u64,
+        vk::AccessFlags::HOST_READ.as_raw() as u64,
+        0,
+        0,
+        12,
+        0,
+        header(39, 2, 3),
+        dev,
+        command,
+    ];
+    let mut bad = tape.clone();
+    let last = bad.len() - 3;
+    bad[last] = header(1, 2, 3);
+    wire(&mut m, 0x3000, &bad);
+    assert_ne!(
+        invoke(
+            &mut b,
+            &mut m,
+            277,
+            &[dev, command, 0x3000, tape.len() as u64]
+        ),
+        Invocation::Complete(0)
+    );
+    assert_eq!(
+        b.object(command, Kind::CommandBuffer)
+            .unwrap()
+            .deps
+            .borrow()
+            .len(),
+        1
+    );
+    let scratch = b.command_tape.as_ptr();
+    wire(&mut m, 0x3000, &tape);
+    m.protect(0x3000, 4096, Permissions::NONE).unwrap();
+    let mut args = [0; 16];
+    args[..4].copy_from_slice(&[dev, command, 0x3000, tape.len() as u64]);
+    assert!(b.invoke_graph(&mut m, 277, args).is_err());
+    assert_eq!(
+        b.object(command, Kind::CommandBuffer)
+            .unwrap()
+            .deps
+            .borrow()
+            .len(),
+        1
+    );
+    m.protect(0x3000, 4096, Permissions::RW).unwrap();
+    // A bad later payload is a packet error, never a guest checkpoint/replay.
+    bad = tape.clone();
+    bad[8] = header(213, 6, 7);
+    bad[13] = 4;
+    bad[14] = u64::MAX;
+    wire(&mut m, 0x3000, &bad);
+    assert!(matches!(b.invoke_graph(&mut m,277,args),Ok(Invocation::Complete(value)) if value!=0));
+    assert!(
+        b.object(command, Kind::CommandBuffer)
+            .unwrap()
+            .deps
+            .borrow()
+            .len()
+            > 1
+    );
+    ok(&mut b, &mut m, 40, &[dev, command, 0]);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    wire(&mut m, 0x3000, &tape);
+    ok(&mut b, &mut m, 277, &args[..4]);
+    assert_eq!(
+        b.object(command, Kind::CommandBuffer).unwrap().state.get(),
+        2
+    );
+    assert_eq!(
+        b.command_tape.as_ptr(),
+        scratch,
+        "owned snapshot allocation survives faults/reset"
+    );
+    // Caller storage may change after publication; the driver recorded its bytes.
+    tape.fill(0);
+    wire(&mut m, 0x3000, &tape);
+    ok(&mut b, &mut m, 48, &[dev, 0, OUT]);
+    let fence = word(&m);
+    wire(&mut m, 0x4000, &[command]);
+    wire(&mut m, 0x4100, &[0, 0, 0, 0x4000, 1, 0, 0]);
+    ok(&mut b, &mut m, 56, &[dev, queue, 0x4100, 1, fence]);
+    let began = std::time::Instant::now();
+    while invoke(&mut b, &mut m, 51, &[dev, fence]) != Invocation::Complete(0) {
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    m.map(0x6000, 4096, Permissions::RW).unwrap();
+    ok(&mut b, &mut m, 17, &[dev, memory, 0, 8, 0x6000]);
+    assert_eq!(m.read_u64(0x6000).unwrap(), 0x1122334455667788);
+    ok(&mut b, &mut m, 18, &[dev, memory]);
+}

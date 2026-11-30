@@ -603,6 +603,8 @@ pub struct Backend {
     mappings: BTreeMap<u64, Mapping>,
     shadow_mappings: usize,
     descriptor_scratch: descriptors::updates::Scratch,
+    command_tape: Vec<u64>,
+    command_data: Vec<u8>,
     coherent_pending: coherent::Scope,
     submissions: Vec<Submission>,
     compiles: BTreeMap<u64, Compile>,
@@ -651,6 +653,8 @@ impl Backend {
             mappings: BTreeMap::new(),
             shadow_mappings: 0,
             descriptor_scratch: Default::default(),
+            command_tape: Vec::new(),
+            command_data: Vec::new(),
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
@@ -1211,16 +1215,20 @@ impl Backend {
         address: u64,
         size: u64,
     ) -> std::result::Result<Invocation, MemoryError> {
-        if size != 128 {
+        if size > 128 || !size.is_multiple_of(8) {
             return Ok(Invocation::Complete(
                 vk::Result::ERROR_UNKNOWN.as_raw() as i64 as u64,
             ));
         }
-        let mut bytes = [0; 128];
-        memory.read(address, &mut bytes)?;
-        let a: [u64; 16] = std::array::from_fn(|i| {
-            u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
-        });
+        let mut a = [0u64; 16];
+        if size != 0 {
+            descriptors::stack64(memory, address, &mut a[..size as usize / 8]).map_err(
+                |error| match error {
+                    Failure::Memory(error) => error,
+                    _ => unreachable!(),
+                },
+            )?;
+        }
         self.invoke_graph(memory, operation, a)
     }
     fn execute(
@@ -1237,6 +1245,7 @@ impl Backend {
         // Synchronous original-image host access needs no unrelated GPU poll.
         if !core_commands::records_only(operation)
             && operation != command_batch::OPERATION
+            && operation != command_batch::tape::OPERATION
             && !(259..=263).contains(&operation)
         {
             self.collect();
@@ -2110,8 +2119,8 @@ impl Backend {
             }
             58..=59 => self.format_query(m, op, a)?,
             _ => {
-                self.device(a[0])?;
-                self.device_call(m, op, a)?;
+                let device = self.device(a[0])?;
+                self.device_call_with(m, op, a, &device)?;
             }
         }
         Ok(())
@@ -2126,6 +2135,9 @@ impl Backend {
         self.wsi.clear_device();
         self.mappings.clear();
         self.shadow_mappings = 0;
+        self.command_tape = Vec::new();
+        self.command_data = Vec::new();
+        self.descriptor_scratch = Default::default();
         self.waits.clear();
         self.acquires.clear();
         self.coherent_pending = Default::default();
@@ -2136,11 +2148,22 @@ impl Backend {
         self.queue_id = 0;
         self.queues.clear();
     }
+    #[cfg(test)]
     fn device_call(&mut self, m: &mut impl CpuMemory, op: u64, a: [u64; 16]) -> Result<()> {
-        let dev = self.device.as_ref().unwrap().clone();
+        let device = self.device.as_ref().unwrap().clone();
+        self.device_call_with(m, op, a, &device)
+    }
+    fn device_call_with(
+        &mut self,
+        m: &mut impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        dev: &Arc<Device>,
+    ) -> Result<()> {
         let d = &dev.native;
         match op {
-            command_batch::OPERATION => self.command_batch(m, a)?,
+            command_batch::OPERATION => self.command_batch(m, a, dev)?,
+            command_batch::tape::OPERATION => self.command_tape(m, a, dev)?,
             240..=242 => self.image_fd_call(m, op, a)?,
             275 => self.android_image_layout(a)?,
             253..=254 => self.dynamic_rendering(m, op, a)?,
@@ -2287,7 +2310,7 @@ impl Backend {
                     return unsupported();
                 };
                 let usage = vk::BufferUsageFlags::from_raw(a[2] as u32);
-                let host_import = shared_memory::host_buffer_importable(&dev, usage);
+                let host_import = shared_memory::host_buffer_importable(dev, usage);
                 let mut external = vk::ExternalMemoryBufferCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
                 let mut info = vk::BufferCreateInfo::default()
@@ -2372,7 +2395,7 @@ impl Backend {
                         .is_some_and(|o| o.host_import.get())
                 {
                     if let Some(Ok((raw, owner))) =
-                        self.allocate_shared(&dev, a[1], a[2] as u32, a[4] as u32, shared_dedicated)
+                        self.allocate_shared(dev, a[1], a[2] as u32, a[4] as u32, shared_dedicated)
                     {
                         let id = self.put(Kind::Memory, raw.as_raw(), vec![], a[1], flags.as_raw());
                         let object = &self.objects[&id];
@@ -3061,28 +3084,28 @@ impl Backend {
                         {
                             return invalid();
                         }
-                        let wire = words64(m, a[4], bounded(a[5], 64)? * 3)?;
-                        let mut regions = Vec::new();
-                        for x in wire.chunks_exact(3) {
+                        let count = bounded(a[5], 64)?;
+                        let mut wire = [0u64; 192];
+                        descriptors::stack64(m, a[4], &mut wire[..count * 3])?;
+                        let mut regions = [vk::BufferCopy::default(); 64];
+                        for (out, x) in regions.iter_mut().zip(wire[..count * 3].chunks_exact(3)) {
                             if x[2] == 0
                                 || x[0].checked_add(x[2]).is_none_or(|n| n > src.size)
                                 || x[1].checked_add(x[2]).is_none_or(|n| n > dst.size)
                             {
                                 return invalid();
                             }
-                            regions.push(
-                                vk::BufferCopy::default()
-                                    .src_offset(x[0])
-                                    .dst_offset(x[1])
-                                    .size(x[2]),
-                            );
+                            *out = vk::BufferCopy::default()
+                                .src_offset(x[0])
+                                .dst_offset(x[1])
+                                .size(x[2]);
                         }
                         unsafe {
                             d.cmd_copy_buffer(
                                 raw,
                                 vk::Buffer::from_raw(src.raw),
                                 vk::Buffer::from_raw(dst.raw),
-                                &regions,
+                                &regions[..count],
                             );
                         }
                         c.retain(src);
@@ -3143,15 +3166,16 @@ impl Backend {
                         {
                             return invalid();
                         }
-                        let mut bytes = vec![0; a[4] as usize];
-                        m.read(a[5], &mut bytes)?;
+                        let mut bytes = [0u8; 128];
+                        let bytes = &mut bytes[..a[4] as usize];
+                        m.read(a[5], bytes)?;
                         unsafe {
                             d.cmd_push_constants(
                                 raw,
                                 vk::PipelineLayout::from_raw(layout.raw),
                                 stages,
                                 a[3] as u32,
-                                &bytes,
+                                bytes,
                             );
                         }
                         c.retain(layout);
@@ -3280,16 +3304,16 @@ impl Backend {
                 }
             }
             60..=76 | 94..=97 | 114 | 122..=125 | 134..=136 | 151 | 215 | 217 => {
-                self.graphics_call(m, op, a)?
+                self.graphics_call(m, op, a, dev)?
             }
             132 => self.dynamic_call(m, a)?,
             203..=205 => self.indirect_call(op, a)?,
-            209..=211 | 213..=214 => self.core_command(m, op, a, &dev)?,
+            209..=211 | 213..=214 => self.core_command(m, op, a, dev)?,
             127..=128 => self.texel_view_call(m, op, a)?,
             92..=93 => self.sampler_call(m, op, a)?,
             87..=91 => self.wsi_device(m, op, a)?,
-            116..=119 => self.zink_device(m, op, a, &dev)?,
-            138..=149 => self.feedback_call(m, op, a, &dev)?,
+            116..=119 => self.zink_device(m, op, a, dev)?,
+            138..=149 => self.feedback_call(m, op, a, dev)?,
             _ => return unsupported(),
         }
         Ok(())

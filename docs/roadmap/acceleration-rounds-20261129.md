@@ -119,7 +119,14 @@ unchanged within earlier rounds:
   batch32 2.7–3.3x. Object heads save 16B; Backend adds 336B plus retained scratch
   capacity. Apple/Linux, native GPU, rollback, Guest compute/render, iOS and
   paired product checks pass. See [receipt](../validation/thunk-vulkan-phase2-20261130.md).
-- Thunk/Vulkan Phase 3: pending compact command tape and allocation acceptance.
+- Thunk/Vulkan Phase 3: negotiated prefix-sized arguments, reusable 64KiB tapes,
+  merged End, one snapshot/header preflight, reused Device references and stack /
+  borrowed hot payloads. Four cycles: viewport 1.70x Linux / 1.97x Apple; old
+  fixed/new fixed/tape Rust allocations 131/3/0 per publication (64/64/1024
+  commands). Complex rendering/sync/query paths retain allocations; full all-op
+  zero allocation is partial. Guest outputs, rollback, native GPU, Apple/Linux,
+  iOS and paired products pass. Costs and receipts:
+  [validation](../validation/thunk-vulkan-phase3-20261130.md).
 - Thunk/Vulkan Phase 4: pending internal fence pooling and submission scope summaries.
 - Thunk/Vulkan Phase 5: pending native stub fusion and in-slice calls across engines.
 - Memory Phases 0–5: pending baselines, 16KiB native exports, TLB/signal costs,

@@ -4,13 +4,19 @@
 //! immutable packet, so a later malformed offset cannot request a guest fault
 //! checkpoint and replay already-recorded native commands.
 use super::*;
+pub(super) mod tape;
 pub(super) const OPERATION: u64 = 276;
 pub(super) const CAPABILITY: u64 = 1 << 16;
 const RECORDS: usize = 64;
 const PAYLOAD: usize = 16384;
 
 impl Backend {
-    pub(super) fn command_batch(&mut self, m: &impl CpuMemory, a: [u64; 16]) -> Result<()> {
+    pub(super) fn command_batch(
+        &mut self,
+        m: &impl CpuMemory,
+        a: [u64; 16],
+        device: &Arc<Device>,
+    ) -> Result<()> {
         let count = bounded(a[3], RECORDS)?;
         let size = bounded(a[5], PAYLOAD)?;
         if count == 0 || size < 8 {
@@ -39,7 +45,7 @@ impl Backend {
             }
             let mut args = [0; 16];
             args.copy_from_slice(&row[1..]);
-            match self.device_call(&mut packet, row[0], args) {
+            match self.device_call_with(&mut packet, row[0], args, device) {
                 // These are packet-format errors, not accesses to an original
                 // guest address. Never surface an asynchronous guest fault or
                 // retry a partially recorded sequence. Original Vulkan object,
@@ -55,8 +61,8 @@ impl Backend {
 /// This is a view of an already-copied wire payload, not another guest mm or
 /// permission policy. Offset zero encodes NULL; every nonempty read is bounded
 /// to owned bytes. Recording operations have no guest-memory outputs.
-struct Packet(Vec<u8>);
-impl Packet {
+struct Packet<B: AsRef<[u8]>>(B);
+impl<B: AsRef<[u8]>> Packet<B> {
     fn range(
         &self,
         address: u64,
@@ -64,22 +70,37 @@ impl Packet {
     ) -> std::result::Result<std::ops::Range<usize>, MemoryError> {
         let at = usize::try_from(address).map_err(|_| MemoryError::InvalidRange)?;
         let end = at.checked_add(length).ok_or(MemoryError::InvalidRange)?;
-        if at < 8 || end > self.0.len() {
+        if at < 8 || end > self.0.as_ref().len() {
             return Err(MemoryError::InvalidRange);
         }
         Ok(at..end)
     }
 }
-impl CpuMemory for Packet {
+impl<B: AsRef<[u8]>> CpuMemory for Packet<B> {
     fn mapped_at_or_after(&self, address: u64) -> bool {
-        address < self.0.len() as u64
+        address < self.0.as_ref().len() as u64
     }
     fn read(&self, address: u64, out: &mut [u8]) -> std::result::Result<(), MemoryError> {
         if out.is_empty() {
             return Ok(());
         }
-        out.copy_from_slice(&self.0[self.range(address, out.len())?]);
+        out.copy_from_slice(&self.0.as_ref()[self.range(address, out.len())?]);
         Ok(())
+    }
+    fn cpu_read_chunk<R>(
+        &self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(&[u8]) -> R,
+    ) -> std::result::Result<(R, bool), MemoryError> {
+        // This embedding is already one immutable host snapshot, not guest RAM.
+        // Its entire checked frame can be lent synchronously without page staging.
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            &self.0.as_ref()[self.range(address, len)?]
+        };
+        Ok((operation(bytes), true))
     }
     fn write(&mut self, _: u64, _: &[u8]) -> std::result::Result<(), MemoryError> {
         Err(MemoryError::InvalidRange)
