@@ -1,0 +1,76 @@
+# Next-round acceleration execution ledger — 2026-11-30
+
+Owner input:
+`/Users/main/.gemini/antigravity/brain/022c6bcd-cc3a-4d81-92da-1e289d5924e6/next-round-acceleration-plan.md`.
+Input SHA-256: `65c9977edc6cf6411bc55611de3a9a62baaa67c3d4d2e51ff0f8877f1fca0a9f`.
+Starting Runtime `2d81ac5f301ed93d45c20df1745e0889d8a144c9`; root's subsequent
+`18345d3c` only expands the previous round's all-subsystem audit.
+
+## Accepted execution decisions
+
+Proceed through all six tracks in order, one independently reviewable subphase
+per delivery. A functional failure must be fixed. A performance miss is
+investigated, retained with the optimization enabled, and does not prevent the
+next phase. Commit/push validated work on main with paired product pins.
+Preserve unrelated CLI work and the published history.
+
+Track 6 removes obsolete fine-grained performance variables immediately, without
+compatibility aliases. Replacement subsystem configuration and its migration
+table are delivered together. Core CPU flags, native timing and necessary
+driver/build settings remain. Until then existing independently useful options
+remain supported. Ordinary accesses never parse configuration.
+
+## Ordered implementation status
+
+| Track | Subphases | Status |
+| --- | --- | --- |
+| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phase 0 delivered; Phase 1 in progress, not yet validated/delivered |
+| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | Pending |
+| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
+| 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
+| 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
+| 6 engineering | explicit arithmetic audit; release A/B; configuration; touched-file splits | Pending |
+
+## Corrections that must survive implementation
+
+- Every disk layer, including DiskOptions::default, uses deferred ordinary
+  operations. No StrictPerOp fallback. Explicit synchronization, threshold
+  checkpoint/compaction and orderly store close/shutdown establish durability;
+  ordinary guest FD close is not a new flush boundary. Honor explicit synchronous
+  I/O requests. No new background coordinator/service thread.
+- New logical WAL recovery must know which sequence the durable manifest already
+  covers. A crash after manifest replacement and before WAL truncation must not
+  replay historical rename cycles twice. Read old images/WAL; document new-format
+  downgrade boundaries, failed append rollback and explicit flush failures.
+- B5 lookup <10ns is a new metric; historical signal roundtrip remains separate.
+  Preserve the old JIT memory-hot test and add neutral workloads; its bimodal
+  physical cause is not established. No historical failure is silently relabeled.
+- Actual JIT cold registers are [16,17,18,24,25,26,27,28], not the whole x19–x28
+  range. Shared callback lengths are not uniformly <=16B. Shared raw access must
+  preserve atomic operations against ordinary stores as well as remove competing
+  Rust byte references. Incomplete provider proofs retain their original protocol.
+- Nonoverlapping region false sharing need not produce a failed lock attempt;
+  contention-triggered promotion alone cannot fix that workload. Change backend
+  only at an original quiescent admission, never mix two active lock domains.
+- Sticky dirty bits/unobserved versions cannot prove unchanged bytes after
+  repeated writes. Observation requires complete writer coverage and retired
+  write capabilities; uncertain providers keep word comparison, without adding
+  a counter/RMW/barrier to every ordinary store.
+- Metadata queries can write guest output. Native effect authorization uses the
+  actual implementation, not its name. End Rust CPU/provider loans before native
+  effects; preserve only qualified non-reference metadata and resume with fresh
+  borrows. Unknown effects, code changes and pending work keep original boundaries.
+
+## Measurement and evidence policy
+
+Freeze same-source fixed-work examples before production changes. Use four
+alternating process cohorts for comparisons; no builds/tests on either host
+during timing. Archive raw samples, output checks, source/ELF identities,
+negative intermediate cohorts, costs, unimplemented portions and rollback scope.
+Linux is the existing 4KiB Lima AArch64 VM on the same physical Apple 16KiB host;
+do not claim bare-metal Linux or physical mobile-device performance.
+
+Reuse unchanged results. Scope platform/product checks to the change and run
+cross-subsystem regression at track boundaries. Pure structural changes have
+separate commits/body-movement checks. Final documentation covers every track,
+including changes in acceptance metrics, regression and compatibility scope.

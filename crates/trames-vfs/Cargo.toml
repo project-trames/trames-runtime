@@ -8,6 +8,10 @@ license.workspace = true
 [features]
 hostfs = []
 
+[[example]]
+name = "vfs-hot-bench"
+required-features = ["hostfs"]
+
 [dependencies]
 trames-graphics = { path = "../trames-graphics" }
 trames-wayland = { path = "../trames-wayland" }
