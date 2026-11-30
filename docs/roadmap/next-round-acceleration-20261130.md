@@ -24,7 +24,7 @@ remain supported. Ordinary accesses never parse configuration.
 
 | Track | Subphases | Status |
 | --- | --- | --- |
-| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phase 0 delivered; Phase 1 in progress, not yet validated/delivered |
+| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phase 0 delivered; Phase 1 delivered by this commit; Phase 2 source prepared and cross-host compilation passed, not yet delivered |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | Pending |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
@@ -74,3 +74,28 @@ Reuse unchanged results. Scope platform/product checks to the change and run
 cross-subsystem regression at track boundaries. Pure structural changes have
 separate commits/body-movement checks. Final documentation covers every track,
 including changes in acceptance metrics, regression and compatibility scope.
+
+## VFS Phase 1 delivery (Asia/Hong_Kong 2026-12-01)
+
+[Full receipt and retained misses](../validation/vfs-phase1-20261130.md).
+Series filenames retain the 2026-11-30 plan date. Logical WAL02/v5 covered
+sequences, deferred ordinary durability, content-bound capability sidecars,
+ordered reclamation and last-owner close are enabled. No StrictPerOp fallback.
+Apple/Linux M1 medians 39,161/115,184 ops/s, 661x/1615x P0. Apple private stat
+remains a measured 9.0% regression after supplementary controls; leave enabled,
+carry it forward without a claimed physical cause. Apple M1 peak RSS rises
+7.66MiB; Linux falls 2.59MiB. Full sync of the separate 8MiB-write fixture costs
+293ms/1397ms, explicitly outside operation timing. Other gains are not claimed
+for hostfs or small read allocation.
+
+Library suites 1320 Apple / 1328 Linux pass with two original ignored tests each;
+402 independent Swift reader cases, product/iOS compilation and scoped strict
+lint pass. Raw failures, I/O-budget/capability size changes, downgrade limits,
+extra memory/FD/flush costs and no physical power-cut/device-install claims are
+retained in the receipt. Rollback must preserve deferred policy and new readers.
+
+Phase 2 remains separate unstaged work: no redundant namespace/inode writes,
+stack names, confined Linux openat2, original FD/stat reuse and cheap fresh ACL
+observations. A universal ctime-only cache is not sound on coarse kernels; its
+qualified-provider gap and primary kernel evidence are recorded in the phase-2
+candidate notes. No phase-2 code was linked into phase-1 measurements.

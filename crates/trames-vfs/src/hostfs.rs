@@ -799,6 +799,7 @@ impl HostFs {
                             files: std::sync::Mutex::default(),
                             charge: std::sync::OnceLock::new(),
                             preallocated_on_load: 0,
+                            dirty: Default::default(),
                             path: Default::default(),
                             remove_on_drop: AtomicBool::new(false),
                             _store: None,

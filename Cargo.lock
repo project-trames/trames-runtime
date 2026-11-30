@@ -1083,6 +1083,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "parking_lot",
+ "sha2",
  "trames-bridge",
  "trames-graphics",
  "trames-memory",

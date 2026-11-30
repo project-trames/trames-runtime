@@ -547,7 +547,7 @@ fn corrupt_device_payloads_are_rejected_before_storage_recovery() {
     let original = crate::storage::test_image(&dir.0);
     fs::write(&manifest, &original).unwrap();
     fs::write(dir.0.join("manifest.wal"), []).unwrap();
-    let mut offset = 40;
+    let mut offset = 48;
     while original[offset + 20] != 6 {
         let size = u32::from_le_bytes(original[offset + 72..offset + 76].try_into().unwrap());
         offset += 76 + size as usize;
@@ -1073,8 +1073,11 @@ fn failed_namespace_commit_rolls_back_create_alias_rename_chmod_and_unlink() {
     for path in [b"/b".as_slice(), b"/alias", b"/new"] {
         assert_eq!(v.stat_at(AT_FDCWD, path), Err(Errno(2)));
     }
-    assert_eq!(fs::read_dir(dir.0.join("objects")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.0.join("objects")).unwrap().count(), 2);
+    assert_eq!(v.allocated_bytes(), 8); // retired staging is not live guest quota
     crate::storage::unblock_publication(&dir.0).unwrap();
+    v.checkpoint().unwrap();
+    assert_eq!(fs::read_dir(dir.0.join("objects")).unwrap().count(), 1);
     drop(v);
     let _v = dir.open();
 }
@@ -1363,7 +1366,7 @@ fn flock_is_shared_by_dup_fork_and_released_by_last_close() {
 
 #[test]
 fn unsupported_manifest_versions_are_rejected_without_deleting_data() {
-    for version in [1u32, 2, 5] {
+    for version in [1u32, 2, 6] {
         let dir = Temp::new();
         let mut v = dir.open();
         v.import_file(b"/data", b"retained".to_vec()).unwrap();
@@ -1390,6 +1393,7 @@ fn version_three_manifest_reopens_without_attributes_and_upgrades_on_write() {
     drop(v);
     let mut bytes = crate::storage::test_image(&dir.0);
     let count = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    bytes.drain(40..48); // v5 checkpoint sequence
     let mut at = 40;
     for _ in 0..count {
         let size = u32::from_le_bytes(bytes[at + 72..at + 76].try_into().unwrap()) as usize;
@@ -1419,7 +1423,7 @@ fn version_three_manifest_reopens_without_attributes_and_upgrades_on_write() {
     .unwrap();
     drop(v);
     let bytes = crate::storage::test_image(&dir.0);
-    assert_eq!(&bytes[8..12], &4u32.to_le_bytes());
+    assert_eq!(&bytes[8..12], &5u32.to_le_bytes());
     assert_eq!(
         dir.open()
             .get_xattr(AT_FDCWD, Some(b"/data"), true, b"user.upgrade")
@@ -1608,8 +1612,8 @@ fn anonymous_inode_metadata_does_not_commit_or_search_the_disk_namespace() {
     );
     assert_eq!(crate::storage::test_image(&dir.0), before);
     assert!(
-        v.truncate_fd(named, 4096).is_err(),
-        "named files retain their existing namespace durability path"
+        v.chmod_fd(named, 0o640).is_err(),
+        "named permission changes retain their namespace publication path"
     );
 }
 #[test]
@@ -1851,27 +1855,31 @@ fn directory_flushes_follow_mutations_and_retry_post_rename_errors() {
     let disk = v.fs.borrow().disk.clone().unwrap();
     disk.take_sync_trace();
     let fd = v.open_at(AT_FDCWD, b"/data", 0x42, 0o600).unwrap();
-    assert_eq!(disk.take_sync_trace(), ["objects", "directory"]);
     v.pwrite(fd, b"metadata", 0).unwrap();
-    v.sync_fd(fd, false).unwrap();
-    assert!(disk.take_sync_trace().is_empty());
-    v.sync_fd(fd, true).unwrap();
-    disk.sync_directory().unwrap();
-    assert!(disk.take_sync_trace().is_empty());
-    // Both the post-rename attempt and its explicit durability retry fail.
-    // The publication remains committed and must not trigger namespace rollback.
-    v.pwrite(fd, b"metadata", 0).unwrap();
-    disk.wal_records.store(1024, Ordering::Relaxed);
-    disk.fail_directory_syncs(2);
-    assert_eq!(v.sync_fd(fd, false), Err(Errno(5)));
-    assert_eq!(disk.take_sync_trace(), ["directory", "directory"]);
-    v.sync_fd(fd, true).unwrap();
-    assert_eq!(disk.take_sync_trace(), ["directory"]);
     v.link_at(AT_FDCWD, b"/data", AT_FDCWD, b"/alias").unwrap();
+    assert!(
+        disk.take_sync_trace().is_empty(),
+        "ordinary operations must not flush"
+    );
+    v.sync_fd(fd, false).unwrap();
+    assert_eq!(disk.take_sync_trace(), ["objects", "wal"]);
+    v.sync_fd(fd, true).unwrap();
+    assert!(disk.take_sync_trace().is_empty());
+    // Rename of the manifest has committed, but its directory durability failed.
+    // Keep its covered sequence and report failure; a later explicit call retries.
+    disk.wal_records.store(4096, Ordering::Relaxed);
+    disk.fail_directory_syncs(1);
+    assert_eq!(v.chmod_fd(fd, 0o640), Err(Errno(5)));
     assert_eq!(disk.take_sync_trace(), ["directory"]);
+    v.sync_fd(fd, true).unwrap();
+    assert_eq!(disk.take_sync_trace(), ["directory"]);
+    v.chmod_fd(fd, 0o640).unwrap();
+    assert_eq!(disk.take_sync_trace(), ["directory"]); // completes threshold compaction retry
     let new = v.open_at(AT_FDCWD, b"/new", 0x42, 0o600).unwrap();
-    assert_eq!(disk.take_sync_trace(), ["objects"]);
     v.close(new).unwrap();
+    assert!(disk.take_sync_trace().is_empty());
+    v.checkpoint().unwrap();
+    assert_eq!(disk.take_sync_trace(), ["objects", "wal"]);
     drop(disk);
     drop(v);
     let mut reopened = dir.open();
@@ -2257,4 +2265,229 @@ fn session_import_into_shm_obeys_tmpfs_quota_and_lifetime() {
         v.open_at(AT_FDCWD, b"/dev/shm/dir/script", 0, 0),
         Err(Errno(2))
     );
+}
+
+#[test]
+fn deferred_capability_grants_bind_data_and_upgrade_legacy_sidecars() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    v.import_file(b"/grant", b"original".to_vec()).unwrap();
+    let mut caps = [0u8; 20];
+    caps[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+    caps[4] = 1 << capabilities::SETUID;
+    v.set_xattr(
+        AT_FDCWD,
+        Some(b"/grant"),
+        true,
+        file_caps::NAME,
+        Some(&caps),
+        0,
+    )
+    .unwrap();
+    let inode = v.node(b"/grant").unwrap().borrow().inode;
+    let sidecar = dir.0.join(format!("objects/{inode:016x}.cap"));
+    let old = fs::read(&sidecar).unwrap();
+    assert_eq!(old.len(), 64);
+    let fd = v.open_at(AT_FDCWD, b"/grant", 2, 0).unwrap();
+    v.pwrite(fd, b"modified", 0).unwrap();
+    drop(v);
+    // Emulate loss of a deferred unlink while newer object bytes survived.
+    fs::write(&sidecar, &old).unwrap();
+    let v = dir.open();
+    assert_eq!(
+        v.get_xattr(AT_FDCWD, Some(b"/grant"), true, file_caps::NAME),
+        Err(Errno(61))
+    );
+    assert!(!sidecar.exists());
+    drop(v);
+    fs::write(&sidecar, caps).unwrap();
+    let v = dir.open();
+    assert_eq!(
+        v.get_xattr(AT_FDCWD, Some(b"/grant"), true, file_caps::NAME)
+            .unwrap(),
+        caps
+    );
+    assert_eq!(fs::read(&sidecar).unwrap().len(), 64);
+    drop(v);
+}
+
+#[test]
+fn deferred_unlink_keeps_old_checkpoint_objects_until_namespace_flush() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    v.import_reader(b"/retained", &mut &b"checkpoint data"[..], true)
+        .unwrap();
+    v.sync().unwrap();
+    let ino = v.node(b"/retained").unwrap().borrow().inode;
+    let object = dir.0.join(format!("objects/{ino:016x}.dat"));
+    let disk = v.fs.borrow().disk.clone().unwrap();
+    disk.take_sync_trace();
+    v.unlink_at(AT_FDCWD, b"/retained", false).unwrap();
+    assert!(object.exists());
+    assert!(disk.take_sync_trace().is_empty());
+    let crash = Temp::new();
+    fs::create_dir_all(crash.0.join("objects")).unwrap();
+    fs::copy(dir.0.join("manifest"), crash.0.join("manifest")).unwrap();
+    fs::copy(&object, crash.0.join(format!("objects/{ino:016x}.dat"))).unwrap();
+    // Lost page-cache WAL, retained durable checkpoint: recovery stays valid.
+    let recovered = crash.open();
+    assert_eq!(
+        recovered.executable(b"/retained").unwrap(),
+        b"checkpoint data"
+    );
+    drop(recovered);
+    v.checkpoint().unwrap();
+    assert!(!object.exists());
+    assert_eq!(disk.take_sync_trace(), ["wal", "objects"]);
+}
+
+#[test]
+fn failed_wal_truncation_poison_preserves_uncertain_objects_for_recovery() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    let disk = v.fs.borrow().disk.clone().unwrap();
+    disk.wal_failures.store(1, Ordering::Relaxed);
+    disk.wal_rollback_failures.store(1, Ordering::Relaxed);
+    assert_eq!(
+        v.import_reader(b"/uncertain", &mut &b"retained"[..], true),
+        Err(Errno(5))
+    );
+    assert_eq!(v.stat_at(AT_FDCWD, b"/uncertain"), Err(Errno(2)));
+    assert_eq!(v.checkpoint(), Err(Errno(5)));
+    assert_eq!(v.mkdir_at(AT_FDCWD, b"/later", 0o755), Err(Errno(5)));
+    drop(disk);
+    drop(v);
+    // Failed rollback cannot promise absence after reopen, but must preserve
+    // the complete frame's object and prevent continued appends or reclamation.
+    let reopened = dir.open();
+    assert_eq!(reopened.executable(b"/uncertain").unwrap(), b"retained");
+    assert_eq!(reopened.stat_at(AT_FDCWD, b"/later"), Err(Errno(2)));
+}
+
+#[test]
+fn recovery_discards_unsynced_suffix_with_lost_new_object_after_durable_unlink() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    v.import_file(b"/old", b"old".to_vec()).unwrap();
+    v.sync().unwrap();
+    v.unlink_at(AT_FDCWD, b"/old", false).unwrap();
+    v.checkpoint().unwrap();
+    for path in [b"/safe".as_slice(), b"/lost", b"/later"] {
+        v.import_file(path, path.to_vec()).unwrap();
+    }
+    let lost = v.node(b"/lost").unwrap().borrow().inode;
+    let crash = Temp::new();
+    fs::create_dir_all(crash.0.join("objects")).unwrap();
+    for name in ["manifest", "manifest.wal"] {
+        fs::copy(dir.0.join(name), crash.0.join(name)).unwrap();
+    }
+    for entry in fs::read_dir(dir.0.join("objects")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != format!("{lost:016x}.dat").as_str() {
+            fs::copy(
+                entry.path(),
+                crash.0.join("objects").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+    }
+    let mut recovered = crash.open();
+    let fd = recovered.open_at(AT_FDCWD, b"/safe", 0, 0).unwrap();
+    assert_eq!(recovered.read(fd, 10).unwrap(), b"/safe");
+    for path in [b"/old".as_slice(), b"/lost", b"/later"] {
+        assert_eq!(recovered.stat_at(AT_FDCWD, path), Err(Errno(2)));
+    }
+    assert_eq!(fs::read_dir(crash.0.join("objects")).unwrap().count(), 1);
+}
+
+#[test]
+fn ordinary_unmount_flushes_retained_disk_but_lazy_detach_does_not() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    let disk = v.fs.borrow().disk.clone().unwrap();
+    disk.take_sync_trace();
+    v.mkdir_at(AT_FDCWD, b"/source", 0o755).unwrap();
+    v.mkdir_at(AT_FDCWD, b"/bind", 0o755).unwrap();
+    v.mount(Some(b"/source"), b"/bind", None, 4096, None)
+        .unwrap();
+    v.import_file(b"/source/first", b"first".to_vec()).unwrap();
+    assert!(disk.take_sync_trace().is_empty());
+    assert!(fs::metadata(dir.0.join("manifest.wal")).unwrap().len() > 0);
+    v.umount(b"/bind", 0).unwrap();
+    assert!(!disk.take_sync_trace().is_empty());
+    assert_eq!(fs::metadata(dir.0.join("manifest.wal")).unwrap().len(), 0);
+    v.mount(Some(b"/source"), b"/bind", None, 4096, None)
+        .unwrap();
+    v.import_file(b"/source/second", b"second".to_vec())
+        .unwrap();
+    v.umount(b"/bind", 2).unwrap();
+    assert!(disk.take_sync_trace().is_empty());
+    assert!(fs::metadata(dir.0.join("manifest.wal")).unwrap().len() > 0);
+}
+
+#[test]
+fn stale_projected_capability_payload_retries_with_the_current_data_digest() {
+    let dir = Temp::new();
+    let mut caps = [0u8; 20];
+    caps[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+    caps[4] = 1 << capabilities::SETUID;
+    {
+        let mut v = dir.open();
+        v.import_file(b"/file", b"initial".to_vec()).unwrap();
+        let node = v.node(b"/file").unwrap();
+        let file = match &node.borrow().content {
+            Content::File(storage::FileData::Plain(file)) => file.clone(),
+            _ => panic!("private file"),
+        };
+        let grant = file_caps::FileCaps::parse(&caps, &UserNamespace::default()).unwrap();
+        let stale = file.prepare_projected_caps(Some(grant)).unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/file", 2, 0).unwrap();
+        v.pwrite(fd, b"changed", 0).unwrap();
+        assert!(stale.lock(None).is_err());
+        let fresh = file.prepare_projected_caps(Some(grant)).unwrap();
+        assert!(!Arc::ptr_eq(&stale, &fresh));
+        let mut admitted = fresh.lock(None).unwrap();
+        let publication = admitted.publish().unwrap();
+        drop(publication);
+        drop(admitted);
+        assert_eq!(
+            v.get_xattr(AT_FDCWD, Some(b"/file"), true, file_caps::NAME)
+                .unwrap(),
+            caps
+        );
+    }
+    let v = dir.open();
+    assert_eq!(
+        v.get_xattr(AT_FDCWD, Some(b"/file"), true, file_caps::NAME)
+            .unwrap(),
+        caps
+    );
+}
+
+#[test]
+fn explicit_checkpoint_captures_written_file_metadata_before_close() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    let fd = v.open_at(AT_FDCWD, b"/file", 0x42, 0o600).unwrap();
+    v.set_times(fd as i32, None, Some([[100, 0], [200, 0]]))
+        .unwrap();
+    v.pwrite(fd, b"new data", 0).unwrap();
+    let expected = v.stat_fd(fd).unwrap();
+    v.checkpoint().unwrap();
+    let crash = Temp::new();
+    fs::create_dir_all(crash.0.join("objects")).unwrap();
+    for name in ["manifest", "manifest.wal"] {
+        fs::copy(dir.0.join(name), crash.0.join(name)).unwrap();
+    }
+    for entry in fs::read_dir(dir.0.join("objects")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(
+            entry.path(),
+            crash.0.join("objects").join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    let recovered = crash.open();
+    let actual = recovered.stat_at(AT_FDCWD, b"/file").unwrap();
+    assert_eq!(&actual[72..120], &expected[72..120]);
 }

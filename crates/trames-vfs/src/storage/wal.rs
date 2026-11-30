@@ -2,13 +2,15 @@
 //! Checksummed incremental frames over the last accepted v4 image. Copy spans
 //! refer only to that image, never host paths or inode object contents.
 use super::*;
+#[cfg(test)]
 use std::collections::HashMap;
 pub(super) const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
-pub(super) const CHECKPOINT_RECORDS: u64 = 1024;
 const MAGIC: &[u8; 8] = b"TRMWAL01";
+#[cfg(test)]
 const BLOCK: usize = 32;
 const MAX_RECORD: u64 = MAX_MANIFEST * 2;
 
+#[cfg(test)]
 pub(super) fn encode(old: &[u8], new: &[u8]) -> Vec<u8> {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let suffix = old[prefix..]
@@ -130,6 +132,7 @@ pub(super) fn encode(old: &[u8], new: &[u8]) -> Vec<u8> {
     }
     frame(&body)
 }
+#[cfg(test)]
 fn frame(body: &[u8]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend((body.len() as u64).to_le_bytes());
@@ -137,6 +140,7 @@ fn frame(body: &[u8]) -> Vec<u8> {
     out.extend(checksum(body).to_le_bytes());
     out
 }
+#[cfg(test)]
 fn emit_literal(body: &mut Vec<u8>, bytes: &[u8]) {
     body.push(1);
     body.extend((bytes.len() as u64).to_le_bytes());
@@ -316,6 +320,8 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
 pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
     let path = disk.root.join("manifest.wal");
     if !path.try_exists().map_err(host_errno)? {
+        *disk.checkpoint.lock().unwrap() =
+            Some(ManifestSnapshot::new(journal::Image::decode(bytes)?));
         return Ok(());
     }
     regular(&path)?;
@@ -330,8 +336,75 @@ pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
     if wal.len() as u64 > MAX_RECORD + CHECKPOINT_BYTES + 24 {
         return Err(Errno(22));
     }
-    replay(bytes, &wal)?;
-    // open_disk publishes a fresh checkpoint before accepting guest mutations.
+    let image = if wal.starts_with(journal::MAGIC) {
+        let mut image = journal::Image::decode(bytes)?;
+        journal::replay(&mut image, &wal)?;
+        recover_missing_creations(disk, bytes, &wal, &mut image)?;
+        *bytes = image.encode()?;
+        image
+    } else {
+        replay(bytes, &wal)?;
+        journal::Image::decode(bytes)?
+    };
+    *disk.checkpoint.lock().unwrap() = Some(ManifestSnapshot::new(image));
+    // open_disk publishes a fresh sequenced checkpoint before guest mutations.
+    Ok(())
+}
+
+/// Namespace fsync orders object names before WAL durability. Before that
+/// boundary, host power loss may retain a complete frame but lose a new name.
+/// Keep the longest preceding transaction prefix; never silently drop missing
+/// objects that were already in the checkpoint. No ordinary-operation probes.
+fn recover_missing_creations(
+    disk: &DiskStore,
+    base: &[u8],
+    wal: &[u8],
+    image: &mut journal::Image,
+) -> Result<()> {
+    let base_next = u64::from_le_bytes(base[24..32].try_into().map_err(|_| Errno(22))?);
+    let mut missing = std::collections::BTreeSet::new();
+    for (ino, node) in &image.nodes {
+        if *ino >= base_next && node.fixed[12] == 1 && node.references > 0 {
+            match fs::symlink_metadata(disk.object_path(*ino)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing.insert(*ino);
+                }
+                Err(error) => return Err(host_errno(error)),
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut checkpoint = journal::Image::decode(base)?;
+    if missing.iter().any(|ino| checkpoint.nodes.contains_key(ino)) {
+        return Err(Errno(22));
+    }
+    let (mut at, mut before) = (0, u64::MAX);
+    while at + 24 <= wal.len() {
+        let sequence = u64::from_le_bytes(wal[at + 8..at + 16].try_into().unwrap());
+        let length = u64::from_le_bytes(wal[at + 16..at + 24].try_into().unwrap()) as usize;
+        let end = at + 32 + length;
+        if end > wal.len() {
+            break;
+        }
+        if sequence > checkpoint.sequence {
+            let (_, _, ops) = journal::decode_transaction(&wal[at + 24..end - 8])?;
+            if ops
+                .iter()
+                .any(|op| matches!(op,journal::Op::Node(ino,_)if missing.contains(ino)))
+            {
+                before = before.min(sequence);
+            }
+        }
+        at = end;
+    }
+    if before == u64::MAX {
+        return Err(Errno(22));
+    }
+    journal::replay_before(&mut checkpoint, wal, Some(before))?;
+    *image = checkpoint;
     Ok(())
 }
 
@@ -457,7 +530,9 @@ mod store_tests {
                     .unwrap()
                     .as_ref()
                     .unwrap()
-                    .bytes
+                    .image
+                    .encode()
+                    .unwrap()
                     .len() as u64;
         }
         assert_eq!(fs::read(store.0.join("manifest")).unwrap(), baseline);
@@ -471,16 +546,16 @@ mod store_tests {
             "journal {journal}, full image {final_bytes}"
         );
         assert!(super::super::test_record_bytes(&store.0) < final_bytes as u64 / 4);
+        drop(v);
         let mut file = OpenOptions::new()
             .append(true)
             .open(store.0.join("manifest.wal"))
             .unwrap();
-        file.write_all(MAGIC).unwrap();
-        file.write_all(&4096u64.to_le_bytes()).unwrap();
+        file.write_all(journal::MAGIC).unwrap();
+
         file.write_all(b"torn tail").unwrap();
         file.sync_all().unwrap();
         drop(file);
-        drop(v);
         let mut v = Vfs::open_disk(&store.0, Default::default()).unwrap();
         assert_eq!(fs::metadata(store.0.join("manifest.wal")).unwrap().len(), 0);
         for i in 0..200 {
@@ -489,7 +564,7 @@ mod store_tests {
         }
         let disk = v.fs.borrow().disk.clone().unwrap();
         disk.wal_records
-            .store(CHECKPOINT_RECORDS, Ordering::Relaxed);
+            .store(journal::CHECKPOINT_RECORDS, Ordering::Relaxed);
         let accepted = super::super::test_image(&store.0);
         v.mkdir_at(AT_FDCWD, b"/after-checkpoint", 0o755).unwrap();
         assert_eq!(fs::read(store.0.join("manifest")).unwrap(), accepted);

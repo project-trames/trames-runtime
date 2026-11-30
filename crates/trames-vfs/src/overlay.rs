@@ -724,6 +724,12 @@ impl Overlay {
             self.checkpoint_projected(fs)
         }
     }
+    pub(super) fn flush_namespace(&self) -> Result<()> {
+        if let Some(upper) = &self.upper {
+            upper.fs.borrow().checkpoint_flush()?;
+        }
+        Ok(())
+    }
     fn checkpoint_projected(&self, fs: &Filesystem) -> Result<()> {
         let Some(upper) = &self.upper else {
             return Ok(());

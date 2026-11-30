@@ -240,7 +240,7 @@ impl FsHandle {
             return Ok(());
         }
         drop(n);
-        self.borrow().checkpoint()
+        self.borrow().journal_node(node, self.overlay.as_deref())
     }
     pub(super) fn overlay_handle(&self) -> Option<&Arc<overlay::Overlay>> {
         self.overlay.as_ref()
@@ -287,6 +287,16 @@ impl<G: Deref<Target = Filesystem>> FsBorrow<'_, G> {
     }
     pub fn checkpoint(&self) -> Result<()> {
         self.guard.checkpoint(self.overlay.as_deref())
+    }
+    pub fn checkpoint_flush(&self) -> Result<()> {
+        self.guard.checkpoint_flush(self.overlay.as_deref())
+    }
+    pub fn checkpoint_full(&self) -> Result<()> {
+        self.guard.checkpoint_full(self.overlay.as_deref())?;
+        if let Some(overlay) = &self.overlay {
+            overlay.flush_namespace()?;
+        }
+        Ok(())
     }
 }
 

@@ -23,6 +23,7 @@ impl PlainFile {
         self: &Arc<Self>,
         caps: Caps,
     ) -> Result<Arc<PreparedCaps>> {
+        let data = self.bytes.read().unwrap();
         let mut cache = self
             .projection_caps
             .get_or_init(Default::default)
@@ -32,7 +33,6 @@ impl PlainFile {
             return Ok(prepared);
         }
         cache.retain(|_, prepared| prepared.strong_count() != 0);
-        let data = self.bytes.read().unwrap();
         let staged = match &*data {
             Bytes::Disk(d) if d.backing._store.is_some() => caps
                 .map(|caps| storage::projection_caps::Staged::new(d.backing.clone(), caps))
@@ -61,6 +61,14 @@ impl PreparedCaps {
             Bytes::Disk(d) => d.capabilities,
             _ => return Err(Errno(95)),
         };
+        if let Some(staged) = &self.staged {
+            if !staged.matches()? {
+                if let Some(cache) = self.file.projection_caps.get() {
+                    cache.lock().unwrap().remove(&self.caps);
+                }
+                return Err(overlay::projection::retry());
+            }
+        }
         if current != expected {
             return Err(overlay::projection::retry());
         }

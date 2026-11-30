@@ -483,6 +483,7 @@ impl Vfs {
         if let Some(host) = &filesystem.host {
             host.rename(&filesystem, &source, &dest, flags)?;
         }
+        fs.paths.journal_rename(&source.key, &dest.key, exchange);
         if let Some(n) = overwritten {
             n.borrow_mut().links -= 1;
         }

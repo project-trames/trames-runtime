@@ -542,6 +542,13 @@ impl PlainFile {
         d.capabilities = Some(caps);
         Ok(())
     }
+    pub(super) fn migrate_disk_caps(&self, caps: file_caps::FileCaps) -> Result<()> {
+        let mut data = self.bytes.write().unwrap();
+        let Bytes::Disk(d) = &mut *data else {
+            return Err(Errno(22));
+        };
+        d.set_caps(caps)
+    }
     pub(super) fn capabilities(&self) -> Option<file_caps::FileCaps> {
         match &*self.bytes.read().unwrap() {
             Bytes::Tmpfs(file) => file.capabilities,
@@ -781,6 +788,7 @@ impl PlainFile {
             }
             Bytes::Disk(disk) => {
                 let backing = disk.open(true)?;
+                disk.backing.mark_dirty(1);
                 storage::reserve_backing_range(&backing, offset, end)?;
             }
             Bytes::Tmpfs(file) => return file.allocate(offset, end),
@@ -833,6 +841,7 @@ impl PlainFile {
             }
             Bytes::Disk(d) => {
                 d.revoke_caps()?;
+                d.backing.mark_dirty(1);
                 d.open(true)?.set_len(length).map_err(storage::host_errno)?;
                 d.length = length;
             }
@@ -859,13 +868,16 @@ impl PlainFile {
     }
     pub fn sync(&self, data_only: bool) -> Result<()> {
         if let Bytes::Disk(d) = &*self.bytes.read().unwrap() {
-            let file = d.open(false)?;
-            if data_only {
-                file.sync_data()
-            } else {
-                file.sync_all()
+            d.sync_content(data_only)?;
+        }
+        Ok(())
+    }
+    pub(super) fn sync_dirty(&self) -> Result<()> {
+        let data = self.bytes.read().unwrap();
+        if let Bytes::Disk(d) = &*data {
+            if d.backing.dirty.load(Ordering::Relaxed) != 0 {
+                d.sync_content(false)?;
             }
-            .map_err(storage::host_errno)?;
         }
         Ok(())
     }
@@ -963,6 +975,7 @@ impl Bytes {
             Self::Disk(d) => {
                 if !bytes.is_empty() {
                     d.revoke_caps()?;
+                    d.backing.mark_dirty(1);
                 }
                 let opened;
                 let file = if let Some(cache) = cache {

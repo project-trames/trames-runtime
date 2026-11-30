@@ -260,13 +260,13 @@ fn idmapped_projection_retains_one_unpublished_payload_until_manifest_credit_or_
                 assert_eq!(cap_root(&nodes[0]), Some(root));
                 let bytes = std::fs::read(&path).unwrap();
                 assert_eq!(
-                    u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
                     stored_root
                 );
                 assert_eq!(stat(&mut v, "a", "wios="), 2);
                 assert_eq!(
                     stat(&mut v, "a", "wbytes="),
-                    24 + crate::storage::test_record_bytes(&store.0)
+                    68 + crate::storage::test_record_bytes(&store.0)
                 );
                 assert_eq!(v.pread(fd, 32, 0).unwrap(), b"original data");
             }
@@ -301,7 +301,7 @@ fn two_projected_inodes_keep_completed_sidecars_across_separate_iops_waves() {
     assert_eq!(stat(&mut v, "a", "wios="), 3);
     assert_eq!(
         stat(&mut v, "a", "wbytes="),
-        48 + crate::storage::test_record_bytes(&store.0)
+        136 + crate::storage::test_record_bytes(&store.0)
     );
     assert!(temporary(&store).is_empty());
 }

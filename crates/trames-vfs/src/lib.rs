@@ -1721,7 +1721,7 @@ impl Vfs {
         content: Content,
         mut mode: u32,
         exclusive: bool,
-        sync_data: bool,
+        _sync_data: bool,
         must_be_absent: bool,
     ) -> Result<NodeRef> {
         let filesystem = path.filesystem(self);
@@ -1817,11 +1817,8 @@ impl Vfs {
         if inode == fs.next_inode {
             fs.next_inode = fs.next_inode.checked_add(1).ok_or(Errno(28))?;
         }
-        if sync_data {
-            if let Content::File(data) = &content {
-                data.sync(false)?;
-            }
-        }
+        // Ordinary namespace publication defers object durability to the
+        // original explicit sync/checkpoint/close boundary, including overlays.
         let now = storage::Timestamp::now();
         let node = Arc::new(Inode::new(Node {
             identity: 0,

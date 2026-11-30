@@ -154,7 +154,7 @@ fn a_manifest_open_failure_refunds_unissued_credit_and_preserves_the_existing_te
             v.path_queries()
                 .namespace_work(xattr(fd, b"user.test", b"first".to_vec(), 1))
         ),
-        Err(Errno(22))
+        Err(Errno(5))
     );
     assert!(!node.borrow().xattrs.contains_key(b"user.test".as_slice()));
     assert!(store.0.join("manifest.wal").is_dir());

@@ -18,6 +18,7 @@ pub(super) struct Index {
     entries: BTreeMap<Vec<u8>, NodeRef>,
     identity: u64,
     generation: u64,
+    pending: std::sync::Mutex<Pending>,
 }
 impl From<BTreeMap<Vec<u8>, NodeRef>> for Index {
     fn from(entries: BTreeMap<Vec<u8>, NodeRef>) -> Self {
@@ -25,6 +26,7 @@ impl From<BTreeMap<Vec<u8>, NodeRef>> for Index {
             entries,
             identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             generation: 0,
+            pending: Default::default(),
         }
     }
 }
@@ -67,14 +69,15 @@ impl Deref for Index {
 }
 impl DerefMut for Index {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // The owning filesystem write guard already excludes every reader.
-        // Invalidate even on rollback; no atomics on ordinary pathname reads.
-        if self.generation == u64::MAX {
-            self.identity = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            self.generation = 0;
-        } else {
-            self.generation += 1;
+        // The original FS write guard excludes readers. Unknown bulk edits
+        // use a cold full logical diff; normal insert/remove record exact keys.
+        let pending = self.pending.get_mut().unwrap();
+        if pending.enabled {
+            pending.all = true;
+            pending.keys.clear();
+            pending.renames.clear();
         }
+        self.invalidate();
         &mut self.entries
     }
 }
@@ -85,6 +88,82 @@ impl<'a> IntoIterator for &'a Index {
         self.entries.iter()
     }
 }
+// Namespace mutations already own the FS write guard. Weak old identities
+// preserve hardlink metadata without retaining rolled-back files or quota.
+#[derive(Default)]
+pub(super) struct Pending {
+    pub enabled: bool,
+    pub all: bool,
+    pub keys: Vec<(Vec<u8>, Option<std::sync::Weak<Inode>>)>,
+    pub renames: Vec<(Vec<u8>, Vec<u8>, bool)>,
+}
+impl Pending {
+    fn key(&mut self, key: &[u8], old: Option<&NodeRef>) {
+        if !self.enabled || self.all || !self.renames.is_empty() {
+            return;
+        }
+        if self.keys.iter().any(|(at, _)| at == key) {
+            return;
+        }
+        if self.keys.len() == 64 {
+            self.all = true;
+            self.keys.clear();
+            return;
+        }
+        self.keys.push((key.to_vec(), old.map(Arc::downgrade)));
+    }
+    pub fn clear(&mut self) {
+        self.all = false;
+        self.keys.clear();
+        self.renames.clear();
+    }
+}
+impl Index {
+    pub(super) fn journal(&self) -> std::sync::MutexGuard<'_, Pending> {
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.enabled {
+            pending.enabled = true;
+            pending.all = true;
+        }
+        pending
+    }
+    pub(super) fn journal_rename(&mut self, from: &[u8], to: &[u8], exchange: bool) {
+        let pending = self.pending.get_mut().unwrap();
+        if !pending.enabled || pending.all {
+            return;
+        }
+        pending.key(from, self.entries.get(from));
+        pending.key(to, self.entries.get(to));
+        pending.renames.push((from.to_vec(), to.to_vec(), exchange));
+    }
+    fn invalidate(&mut self) {
+        if self.generation == u64::MAX {
+            self.identity = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            self.generation = 0;
+        } else {
+            self.generation += 1;
+        }
+    }
+    pub(super) fn insert(&mut self, key: Vec<u8>, node: NodeRef) -> Option<NodeRef> {
+        self.pending
+            .get_mut()
+            .unwrap()
+            .key(&key, self.entries.get(&key));
+        self.invalidate();
+        self.entries.insert(key, node)
+    }
+    pub(super) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<NodeRef>
+    where
+        Vec<u8>: std::borrow::Borrow<Q>,
+    {
+        if let Some((at, old)) = self.entries.get_key_value(key) {
+            self.pending.get_mut().unwrap().key(at, Some(old));
+        }
+        self.invalidate();
+        self.entries.remove(key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

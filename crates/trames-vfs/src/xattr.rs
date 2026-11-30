@@ -628,7 +628,8 @@ impl Vfs {
         let result = if invalid || used > XATTR_BUDGET {
             Err(Errno(28))
         } else if node.borrow().links != 0 {
-            fs.borrow().checkpoint()
+            fs.borrow()
+                .journal_node(&node, fs.overlay_handle().map(|o| o.as_ref()))
         } else {
             Ok(())
         };

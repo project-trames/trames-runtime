@@ -7,10 +7,12 @@ use super::*;
 pub(crate) struct Staged {
     backing: Arc<DiskBacking>,
     path: PathBuf,
+    digest: [u8; 32],
 }
 impl Staged {
     pub(crate) fn new(backing: Arc<DiskBacking>, caps: file_caps::FileCaps) -> Result<Self> {
-        let bytes = caps.encode(&UserNamespace::default())?;
+        let digest = super::cap_record::digest(&backing.path)?;
+        let bytes = super::cap_record::encode_digest(caps, digest)?;
         let permit = cgroup::admit_io(bytes.len() as u64, true).map_err(host_errno)?;
         let id = trames_memory::new_backing_identity();
         let path = backing.path.with_extension(format!("{id:016x}.new"));
@@ -19,10 +21,18 @@ impl Staged {
         #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&path).map_err(host_errno)?;
-        let staged = Self { backing, path };
+        let staged = Self {
+            backing,
+            path,
+            digest,
+        };
         io_write::write_all(&mut file, &bytes, permit).map_err(host_errno)?;
-        file.sync_all().map_err(host_errno)?;
         Ok(staged)
+    }
+}
+impl Staged {
+    pub(crate) fn matches(&self) -> Result<bool> {
+        Ok(super::cap_record::digest(&self.backing.path)? == self.digest)
     }
 }
 impl Drop for Staged {
@@ -32,9 +42,10 @@ impl Drop for Staged {
 }
 
 /// A native rename rollback needs no second data write or IO admission. This
-/// is the existing sidecar-before-manifest durability order, not a new promise
-/// of atomic crash recovery across the two records.
+/// preserves in-process rollback. Data-bound grants permit deferred durability
+/// without authorizing changed bytes after a lost sidecar unlink.
 pub(crate) struct Published {
+    backing: Arc<DiskBacking>,
     path: PathBuf,
     backup: Option<PathBuf>,
     old: Option<file_caps::FileCaps>,
@@ -48,10 +59,6 @@ impl DiskObject {
         let path = self.backing.path.with_extension("cap");
         let id = trames_memory::new_backing_identity();
         let backup_path = self.backing.path.with_extension(format!("{id:016x}.old"));
-        // Preserve the original data-before-capability durability barrier.
-        if caps.is_some() {
-            self.backing.file(false)?.sync_all().map_err(host_errno)?;
-        }
         let backup = if self.capabilities.is_some() {
             fs::hard_link(&path, &backup_path).map_err(host_errno)?;
             Some(backup_path)
@@ -59,6 +66,7 @@ impl DiskObject {
             None
         };
         let published = Published {
+            backing: self.backing.clone(),
             path,
             backup,
             old: self.capabilities,
@@ -82,14 +90,7 @@ impl DiskObject {
         };
         result?;
         self.capabilities = caps;
-        if let Err(error) = sync_parent(&published.path) {
-            // Cache always describes the actual sidecar, including a failed
-            // native rollback. Never manufacture a successful restoration.
-            return match self.rollback_projected_caps(published) {
-                Ok(()) => Err(error),
-                Err(rollback) => Err(rollback),
-            };
-        }
+        self.backing.mark_caps_dirty();
         Ok(published)
     }
     pub(crate) fn rollback_projected_caps(&mut self, mut published: Published) -> Result<()> {
@@ -105,18 +106,17 @@ impl DiskObject {
             None => fs::remove_file(&published.path).map_err(host_errno)?,
         }
         self.capabilities = published.old;
-        sync_parent(&published.path)
+        self.backing.mark_caps_dirty();
+        Ok(())
     }
-}
-fn sync_parent(path: &Path) -> Result<()> {
-    File::open(path.parent().unwrap())
-        .and_then(|f| f.sync_all())
-        .map_err(host_errno)
 }
 impl Drop for Published {
     fn drop(&mut self) {
         if let Some(backup) = &self.backup {
             let _ = fs::remove_file(backup);
+            if let Some(store) = &self.backing._store {
+                store.objects_generation.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

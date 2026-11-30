@@ -9,7 +9,11 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+mod cap_record;
 mod io_write;
+mod journal;
+#[cfg(test)]
+mod journal_tests;
 pub(super) mod projection_caps;
 #[cfg(test)]
 mod resource_tests;
@@ -134,6 +138,11 @@ pub(super) struct DiskObject {
 }
 // Backing identity, weak handles and its scalar charge cross the I/O boundary.
 // This lease retains both the object and the store lock until the last job ends.
+#[derive(Default)]
+pub(super) struct FileHandles {
+    entries: [std::sync::Weak<File>; 2],
+    newborn: bool,
+}
 pub(super) struct DiskBacking {
     pub(super) path: PathBuf,
     pub(super) remove_on_drop: std::sync::atomic::AtomicBool,
@@ -143,9 +152,11 @@ pub(super) struct DiskBacking {
     pub(super) host: Option<Arc<hostfs::HostFile>>,
     pub(super) inode: u64,
     // Open descriptions own strong leases; closed cached inodes own no FDs.
-    pub(super) files: std::sync::Mutex<[std::sync::Weak<File>; 2]>,
+    pub(super) files: std::sync::Mutex<FileHandles>,
     pub(super) charge: std::sync::OnceLock<Arc<file_accounting::FileCharge>>,
     pub(super) preallocated_on_load: u64,
+    // Updated under the original PlainFile byte guard; no per-byte counter.
+    pub(super) dirty: std::sync::atomic::AtomicU8,
 }
 pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -187,8 +198,8 @@ pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Resul
     Ok(())
 }
 impl DiskObject {
-    // Held under the existing byte lock. Sync revocation before admitting a
-    // mutation so reopening a store after a crash cannot restore an old grant.
+    // Held under the existing byte lock. Bound sidecars reject changed object
+    // bytes even if deferred unlink persistence is lost on host power failure.
     pub(super) fn revoke_caps(&mut self) -> Result<()> {
         if self.capabilities.is_none() {
             return Ok(());
@@ -199,14 +210,12 @@ impl DiskObject {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(host_errno(e)),
         }
-        File::open(path.parent().unwrap())
-            .and_then(|f| f.sync_all())
-            .map_err(host_errno)?;
         self.capabilities = None;
+        self.backing.mark_caps_dirty();
         Ok(())
     }
     pub(super) fn set_caps(&mut self, caps: file_caps::FileCaps) -> Result<()> {
-        let bytes = caps.encode(&UserNamespace::default())?;
+        let bytes = cap_record::encode(&self.backing, caps)?;
         // Admission precedes the temporary file and the durability barrier.
         // A suspended metadata request can retry without repeating either.
         let permit = cgroup::admit_io(bytes.len() as u64, true).map_err(host_errno)?;
@@ -218,12 +227,7 @@ impl DiskObject {
         options.mode(0o600);
         let mut file = options.open(&temp).map_err(host_errno)?;
         let commit = (|| -> io::Result<()> {
-            self.backing
-                .file(false)
-                .map_err(|e| io::Error::from_raw_os_error(e.0 as i32))?
-                .sync_all()?;
             io_write::write_all(&mut file, &bytes, permit)?;
-            file.sync_all()?;
             fs::rename(&temp, &path)
         })();
         if let Err(error) = commit {
@@ -231,9 +235,8 @@ impl DiskObject {
             return Err(host_errno(error));
         }
         self.capabilities = Some(caps);
-        File::open(path.parent().unwrap())
-            .and_then(|f| f.sync_all())
-            .map_err(host_errno)
+        self.backing.mark_caps_dirty();
+        Ok(())
     }
 
     // Guest inode lifetime is independent of host descriptor lifetime. A store
@@ -242,11 +245,47 @@ impl DiskObject {
     pub(super) fn open(&self, write: bool) -> Result<Arc<File>> {
         self.backing.file(write)
     }
+    pub(super) fn sync_content(&self, data_only: bool) -> Result<()> {
+        let file = self.open(false)?;
+        if data_only {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        }
+        .map_err(host_errno)?;
+        self.backing.sync_caps()?;
+        self.backing.dirty.store(0, Ordering::Relaxed);
+        Ok(())
+    }
 }
 impl DiskBacking {
+    pub(super) fn sync_caps(&self) -> Result<()> {
+        if self.dirty.load(Ordering::Relaxed) & 2 != 0 {
+            match File::open(self.path.with_extension("cap")) {
+                Ok(file) => file.sync_all().map_err(host_errno)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(host_errno(error)),
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn mark_caps_dirty(&self) {
+        self.mark_dirty(2);
+        if let Some(store) = &self._store {
+            store.objects_generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // The caller already holds the original byte mutation guard. Sync holds
+    // that same read guard, so publishing dirty state needs no RMW or fence.
+    pub(super) fn mark_dirty(&self, mask: u8) {
+        self.dirty
+            .store(self.dirty.load(Ordering::Relaxed) | mask, Ordering::Relaxed);
+    }
     pub(super) fn cached_file(&self) -> Option<Arc<File>> {
         let files = self.files.lock().unwrap();
-        files[1].upgrade().or_else(|| files[0].upgrade())
+        files.entries[1]
+            .upgrade()
+            .or_else(|| files.entries[0].upgrade())
     }
     pub(super) fn private_lease(&self, write: bool) -> Result<Option<Arc<File>>> {
         if self._store.is_none() {
@@ -259,14 +298,21 @@ impl DiskBacking {
             return self.open(write).map(Arc::new);
         }
         let mut files = self.files.lock().unwrap();
-        if let Some(file) = files[1]
+        let cached = files.entries[1]
             .upgrade()
-            .or_else(|| (!write).then(|| files[0].upgrade()).flatten())
-        {
+            .or_else(|| (!write).then(|| files.entries[0].upgrade()).flatten());
+        if files.newborn {
+            files.newborn = false;
+            let mut birth = self._store.as_ref().unwrap().newborn.lock().unwrap();
+            if birth.as_ref().is_some_and(|(ino, _)| *ino == self.inode) {
+                birth.take();
+            }
+        }
+        if let Some(file) = cached {
             return Ok(file);
         }
         let file = Arc::new(self.open(write)?);
-        files[usize::from(write)] = Arc::downgrade(&file);
+        files.entries[usize::from(write)] = Arc::downgrade(&file);
         Ok(file)
     }
     // Called under PlainFile's existing byte ownership. Only length changes
@@ -314,9 +360,13 @@ impl Drop for DiskBacking {
         if self.host.is_some() {
             return;
         }
-        if self.remove_on_drop.load(Ordering::Relaxed) && fs::remove_file(&self.path).is_ok() {
+        if self.remove_on_drop.load(Ordering::Relaxed) {
             if let Some(store) = &self._store {
-                store.objects_generation.fetch_add(1, Ordering::Relaxed);
+                // A lost unsynced unlink frame must leave the prior checkpoint's
+                // object available. Reclaim only after namespace durability.
+                store.retired.lock().unwrap().push(self.inode);
+            } else {
+                let _ = fs::remove_file(&self.path);
             }
         }
     }
@@ -426,9 +476,17 @@ impl FileData {
         ))
     }
     pub(super) fn disk(data: DiskObject) -> Self {
-        Self::Plain(crate::file_data::PlainFile::new(
-            crate::file_data::Bytes::Disk(data),
-        ))
+        let store = data.backing._store.clone();
+        let inode = data.backing.inode;
+        let file = crate::file_data::PlainFile::new(crate::file_data::Bytes::Disk(data));
+        if let Some(store) = store {
+            store
+                .canonical_files
+                .lock()
+                .unwrap()
+                .insert(inode, Arc::downgrade(&file));
+        }
+        Self::Plain(file)
     }
     pub(super) fn disk_backed(&self) -> bool {
         match self {
@@ -725,10 +783,12 @@ pub(super) fn sync_backing_range(
 }
 
 struct ManifestSnapshot {
-    bytes: Vec<u8>,
-    // Fixed-width inode header positions in the existing v4 format. Attribute
-    // and namespace changes rebuild the snapshot under the same commit lock.
-    metadata: Vec<(u64, usize)>,
+    image: journal::Image,
+    wal_file: Option<File>,
+    wal_len: u64,
+    wal_dirty: bool,
+    scratch: Vec<u8>,
+    operations: Vec<journal::Op>,
 }
 pub(super) struct DiskStore {
     root: PathBuf,
@@ -751,7 +811,14 @@ pub(super) struct DiskStore {
     directory_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(super) wal_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) wal_rollback_failures: std::sync::atomic::AtomicUsize,
     pub(super) used: Arc<AtomicU64>,
+    retired: std::sync::Mutex<Vec<u64>>,
+    pub(super) canonical_files:
+        std::sync::Mutex<BTreeMap<u64, std::sync::Weak<crate::file_data::PlainFile>>>,
+    // One cold creation handoff slot, never an FD per closed cached inode.
+    newborn: std::sync::Mutex<Option<(u64, Arc<File>)>>,
 }
 fn regular(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)
@@ -833,7 +900,12 @@ impl DiskStore {
             directory_failures: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             wal_failures: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            wal_rollback_failures: std::sync::atomic::AtomicUsize::new(0),
             used: Arc::new(AtomicU64::new(0)),
+            retired: Default::default(),
+            canonical_files: Default::default(),
+            newborn: Default::default(),
         }))
     }
     fn object_path(&self, inode: u64) -> PathBuf {
@@ -845,15 +917,41 @@ impl DiskStore {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        drop(options.open(&path).map_err(host_errno)?);
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // Failed, unpublished allocations may reuse their inode number.
+                // Accepted inode numbers are never allocated again. Reclaim only
+                // a retired identity, never an unknown live or hostile path.
+                let mut retired = self.retired.lock().unwrap();
+                let Some(index) = retired.iter().position(|&ino| ino == inode) else {
+                    return Err(host_errno(error));
+                };
+                fs::remove_file(&path).map_err(host_errno)?;
+                match fs::remove_file(path.with_extension("cap")) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(host_errno(e)),
+                }
+                retired.swap_remove(index);
+                options.open(&path).map_err(host_errno)?
+            }
+            Err(error) => return Err(host_errno(error)),
+        };
+        let file = Arc::new(file);
+        *self.newborn.lock().unwrap() = Some((inode, file.clone()));
         self.objects_generation.fetch_add(1, Ordering::Relaxed);
         Ok(FileData::disk(DiskObject {
             capabilities: None,
             length: 0,
             backing: Arc::new(DiskBacking {
-                files: std::sync::Mutex::default(),
+                files: std::sync::Mutex::new(FileHandles {
+                    entries: [Default::default(), Arc::downgrade(&file)],
+                    newborn: true,
+                }),
                 charge: std::sync::OnceLock::new(),
                 preallocated_on_load: 0,
+                dirty: Default::default(),
                 path,
                 remove_on_drop: std::sync::atomic::AtomicBool::new(true),
                 _store: Some(self.clone()),
@@ -888,6 +986,7 @@ impl DiskStore {
                 files: std::sync::Mutex::default(),
                 charge: std::sync::OnceLock::new(),
                 preallocated_on_load,
+                dirty: Default::default(),
                 path,
                 remove_on_drop: std::sync::atomic::AtomicBool::new(false),
                 _store: Some(self.clone()),
@@ -897,47 +996,7 @@ impl DiskStore {
             }),
         }))
     }
-    fn commit(&self, bytes: &[u8], previous: Option<&[u8]>) -> Result<()> {
-        overlay::projection::prepare()?;
-        if self.wal_failed.load(Ordering::Relaxed) {
-            return Err(Errno(5));
-        }
-        let compact = previous.is_none()
-            || self.wal_bytes.load(Ordering::Relaxed) >= wal::CHECKPOINT_BYTES
-            || self.wal_records.load(Ordering::Relaxed) >= wal::CHECKPOINT_RECORDS;
-        if compact {
-            let accepted = previous.unwrap_or(bytes);
-            let permit = cgroup::admit_io(accepted.len() as u64, true).map_err(host_errno)?;
-            // Maintenance publishes only previously accepted state. A later
-            // admission wait may roll back the current namespace transaction.
-            self.commit_admitted(accepted, permit)?;
-            self.sync_directory()?;
-            let path = self.root.join("manifest.wal");
-            if path.try_exists().map_err(host_errno)? {
-                regular(&path)?;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .map_err(host_errno)?;
-                file.set_len(0)
-                    .and_then(|_| file.sync_all())
-                    .map_err(host_errno)?;
-            }
-            self.wal_bytes.store(0, Ordering::Relaxed);
-            self.wal_records.store(0, Ordering::Relaxed);
-        }
-        let record = previous
-            .filter(|old| *old != bytes)
-            .map(|old| wal::encode(old, bytes));
-        let permit = match &record {
-            Some(record) => cgroup::admit_io(record.len() as u64, true).map_err(host_errno)?,
-            None => None,
-        };
-        overlay::projection::publish(|| match &record {
-            Some(record) => self.append_wal(record, permit),
-            None => Ok(()),
-        })
-    }
+
     fn sync_objects(&self) -> Result<()> {
         let generation = self.objects_generation.load(Ordering::Relaxed);
         if self.objects_synced.load(Ordering::Relaxed) < generation {
@@ -950,55 +1009,7 @@ impl DiskStore {
         }
         Ok(())
     }
-    fn append_wal(&self, record: &[u8], permit: Option<cgroup::IoPermit>) -> Result<()> {
-        use std::io::{Seek, SeekFrom};
-        let path = self.root.join("manifest.wal");
-        let created = !path.try_exists().map_err(host_errno)?;
-        if !created {
-            regular(&path)?;
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(created).truncate(false);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(host_errno)?;
-        if !file.metadata().map_err(host_errno)?.is_file() {
-            return Err(Errno(22));
-        }
-        if created {
-            self.directory_generation.fetch_add(1, Ordering::Relaxed);
-        }
-        let start = file.seek(SeekFrom::End(0)).map_err(host_errno)?;
-        let result = (|| {
-            self.sync_objects()?;
-            io_write::write_all(&mut file, record, permit).map_err(host_errno)?;
-            file.sync_all().map_err(host_errno)?;
-            #[cfg(test)]
-            if self
-                .wal_failures
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Err(Errno(5));
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            // A failed publication must not reappear after namespace rollback.
-            // If the host cannot remove its tail, stop subsequent publications.
-            if file.set_len(start).and_then(|_| file.sync_all()).is_err() {
-                self.wal_failed.store(true, Ordering::Relaxed);
-            }
-            return Err(error);
-        }
-        self.wal_bytes
-            .fetch_add(record.len() as u64, Ordering::Relaxed);
-        self.wal_records.fetch_add(1, Ordering::Relaxed);
-        // A complete synced frame is the commit point. Directory-flush retry
-        // retains the same post-publication policy as atomic manifest rename.
-        let _ = self.sync_directory();
-        Ok(())
-    }
+
     fn commit_admitted(&self, bytes: &[u8], permit: Option<cgroup::IoPermit>) -> Result<()> {
         let tmp = self.root.join("manifest.new");
         let mut options = OpenOptions::new();
@@ -1016,10 +1027,9 @@ impl DiskStore {
             let _ = fs::remove_file(tmp);
             return Err(e);
         }
-        // Rename is the namespace commit point. Never roll back the in-memory tree
-        // after it; a later fsync reports directory durability failures explicitly.
+        // The caller records the new sequence before reporting directory
+        // durability failures. Rename is already the namespace commit point.
         self.directory_generation.fetch_add(1, Ordering::Relaxed);
-        let _ = self.sync_directory();
         Ok(())
     }
     pub(super) fn sync_directory(&self) -> Result<()> {
@@ -1055,6 +1065,7 @@ impl DiskStore {
     }
     fn recover(&self, live: &BTreeMap<u64, NodeRef>) -> Result<()> {
         let mut garbage = Vec::new();
+        let mut upgrades = Vec::new();
         for entry in fs::read_dir(self.root.join("objects")).map_err(host_errno)? {
             let e = entry.map_err(host_errno)?;
             let name = e.file_name().into_string().map_err(|_| Errno(22))?;
@@ -1081,16 +1092,23 @@ impl DiskStore {
                 .filter(|n| matches!(n.borrow().content, Content::File(_)));
             match (node, &name[16..]) {
                 (Some(node), ".cap") => {
-                    let mut bytes = Vec::with_capacity(25);
+                    let mut bytes = Vec::with_capacity(69);
                     File::open(e.path())
-                        .and_then(|f| f.take(25).read_to_end(&mut bytes))
+                        .and_then(|f| f.take(69).read_to_end(&mut bytes))
                         .map_err(host_errno)?;
-                    let caps = file_caps::FileCaps::parse(&bytes, &UserNamespace::default())?;
+                    let (caps, legacy) = cap_record::decode(&self.object_path(ino), &bytes)?;
                     let n = node.borrow();
                     let Content::File(FileData::Plain(file)) = &n.content else {
                         return Err(Errno(22));
                     };
-                    file.restore_disk_caps(caps)?;
+                    if let Some(caps) = caps {
+                        file.restore_disk_caps(caps)?;
+                        if legacy {
+                            upgrades.push((file.clone(), caps));
+                        }
+                    } else {
+                        garbage.push(e.path());
+                    }
                 }
                 (Some(_), ".dat") => (),
                 _ => garbage.push(e.path()),
@@ -1098,6 +1116,11 @@ impl DiskStore {
             if garbage.len() > MAX_DISK_NODES {
                 return Err(Errno(28));
             }
+        }
+        // Upgrade legacy grants before this open's explicit checkpoint. No guest
+        // can mutate bytes until bound sidecars have reached that boundary.
+        for (file, caps) in upgrades {
+            file.migrate_disk_caps(caps)?;
         }
         // Do not delete anything until the manifest and every directory entry validate.
         if !garbage.is_empty() {
@@ -1143,47 +1166,24 @@ impl Filesystem {
         if let Some(disk) = &self.disk {
             // Retry a previously failed post-rename directory flush. A clean
             // generation is already durable and requires no additional I/O.
-            disk.sync_directory()?;
+            disk.flush_namespace()?;
+        }
+        if let Some(overlay) = overlay {
+            overlay.flush_namespace()?;
         }
         Ok(())
     }
     fn checkpoint_inode(&self, node: &NodeRef) -> Result<bool> {
-        let Some(disk) = &self.disk else {
-            return Ok(false);
-        };
-        if disk.initializing.load(Ordering::Relaxed) {
+        if self.disk.is_none() {
             return Ok(false);
         }
-        let mut commit = disk.checkpoint.lock().unwrap();
-        let Some(snapshot) = commit.as_mut() else {
-            return Ok(false);
-        };
-        let n = node.borrow();
-        if n.links == 0 {
+        if node.borrow().links == 0 {
             return Ok(true);
         }
-        let Ok(index) = snapshot
-            .metadata
-            .binary_search_by_key(&n.inode, |entry| entry.0)
-        else {
-            return Ok(false);
-        };
-        let offset = snapshot.metadata[index].1;
-        let metadata = inode_metadata_bytes(&n)?;
-        drop(n);
-        if snapshot.bytes[offset..offset + 64] == metadata {
-            return Ok(true);
-        }
-        let mut next = snapshot.bytes.clone();
-        let checksum_at = next.len() - 8;
-        next[offset..offset + 64].copy_from_slice(&metadata);
-        let hash = checksum(&next[..checksum_at]);
-        next[checksum_at..].copy_from_slice(&hash.to_le_bytes());
-        disk.commit(&next, Some(&snapshot.bytes))?;
-        snapshot.bytes = next;
+        self.journal_node(node, None)?;
         Ok(true)
     }
-    pub(super) fn checkpoint(&self, overlay: Option<&overlay::Overlay>) -> Result<()> {
+    pub(super) fn checkpoint_full(&self, overlay: Option<&overlay::Overlay>) -> Result<()> {
         if let Some(overlay) = overlay {
             return overlay.checkpoint(self);
         }
@@ -1197,21 +1197,21 @@ impl Filesystem {
         // One manifest transaction per store, including snapshot construction.
         // Other filesystems and ordinary byte I/O remain independent.
         let mut commit = disk.checkpoint.lock().unwrap();
+        let sequence = commit.as_ref().map_or(0, |state| state.image.sequence);
         let mut nodes = BTreeMap::new();
         for n in self.paths.values() {
             nodes.insert(n.borrow().inode, n.clone());
         }
         let mut out = b"TRAMESFS".to_vec();
-        let mut metadata = Vec::with_capacity(nodes.len());
-        out.extend(4u32.to_le_bytes());
+        out.extend(5u32.to_le_bytes());
         out.extend(self.limits.file_bytes.to_le_bytes());
         out.extend((self.limits.nodes as u32).to_le_bytes());
         out.extend(self.next_inode.to_le_bytes());
         out.extend((nodes.len() as u32).to_le_bytes());
         out.extend((self.paths.len() as u32).to_le_bytes());
+        out.extend(sequence.to_le_bytes());
         for (ino, node) in nodes {
             let n = node.borrow();
-            metadata.push((ino, out.len() + 8));
             out.extend(ino.to_le_bytes());
             out.extend(inode_metadata_bytes(&n)?);
             if let Content::Symlink(target) = &n.content {
@@ -1254,11 +1254,8 @@ impl Filesystem {
         if out.len() as u64 > MAX_MANIFEST {
             return Err(Errno(28));
         }
-        disk.commit(&out, commit.as_ref().map(|s| s.bytes.as_slice()))?;
-        *commit = Some(ManifestSnapshot {
-            bytes: out,
-            metadata,
-        });
+        disk.commit_image(&mut commit, out)?;
+        self.paths.journal().clear();
         Ok(())
     }
 }
@@ -1326,7 +1323,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         return Err(Errno(22));
     }
     let version = d.u32()?;
-    if !matches!(version, 3 | 4) {
+    if !matches!(version, 3..=5) {
         return Err(Errno(22));
     }
     let limits = StorageLimits {
@@ -1337,6 +1334,9 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
     let next_inode = d.u64()?;
     let count = d.u32()? as usize;
     let path_count = d.u32()? as usize;
+    if version == 5 {
+        let _sequence = d.u64()?;
+    }
     if count == 0 || count > limits.nodes || path_count > limits.nodes {
         return Err(Errno(22));
     }
@@ -1418,7 +1418,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
             })),
         );
     }
-    if version == 4 {
+    if version >= 4 {
         let count = d.u32()? as usize;
         if count > nodes.len() {
             return Err(Errno(22));
@@ -1754,7 +1754,7 @@ impl Vfs {
         if let Some(space) = options.volume_space {
             v.set_volume_space(space)?;
         }
-        v.checkpoint()?;
+        v.fs.borrow().checkpoint_full()?;
         v.fs.borrow()
             .disk
             .as_ref()
@@ -1908,7 +1908,7 @@ impl Vfs {
             }
             let mut wait = host_sync::Wait::default();
             for filesystem in filesystems {
-                wait.operation(|| filesystem.borrow().checkpoint())?;
+                wait.operation(|| filesystem.borrow().checkpoint_flush())?;
             }
             return Ok(());
         }
@@ -1920,10 +1920,10 @@ impl Vfs {
             .filter_map(std::sync::Weak::upgrade)
         {
             if seen.insert(mount.fs.identity()) && mount.fs.borrow().overlay.is_some() {
-                mount.fs.borrow().checkpoint()?;
+                mount.fs.borrow().checkpoint_flush()?;
             }
         }
-        self.fs.borrow().checkpoint()
+        self.fs.borrow().checkpoint_flush()
     }
     /// Flush every live file, then the namespace and its directory entry.
     pub fn sync(&self) -> Result<()> {
@@ -2254,9 +2254,9 @@ impl FilesystemSync {
         if !self.checkpointed {
             if let Some(disk) = &fs.disk {
                 disk.wal_records
-                    .store(wal::CHECKPOINT_RECORDS, Ordering::Relaxed);
+                    .store(journal::CHECKPOINT_RECORDS, Ordering::Relaxed);
             }
-            fs.checkpoint()?;
+            fs.checkpoint_full()?;
             self.checkpointed = true;
         }
         if let Some(disk) = &fs.disk {
@@ -2282,9 +2282,17 @@ pub(super) fn test_image(root: &Path) -> Vec<u8> {
     if let Ok(wal) =
         fs::read(root.join("manifest.wal")).or_else(|_| fs::read(root.join("manifest.wal.saved")))
     {
-        let mut next = bytes.clone();
-        if wal::replay(&mut next, &wal).is_ok() {
-            bytes = next;
+        if wal.starts_with(journal::MAGIC) {
+            if let Ok(mut image) = journal::Image::decode(&bytes) {
+                if journal::replay(&mut image, &wal).is_ok() {
+                    bytes = image.encode().unwrap();
+                }
+            }
+        } else {
+            let mut next = bytes.clone();
+            if wal::replay(&mut next, &wal).is_ok() {
+                bytes = next;
+            }
         }
     }
     bytes
@@ -2311,8 +2319,15 @@ pub(super) fn unblock_publication(root: &Path) -> io::Result<()> {
 pub(super) fn test_record_bytes(root: &Path) -> u64 {
     let wal = fs::read(root.join("manifest.wal")).unwrap();
     let (mut at, mut last) = (0, 0);
-    while at + 16 <= wal.len() {
-        let length = u64::from_le_bytes(wal[at + 8..at + 16].try_into().unwrap()) as usize + 24;
+    while at + 24 <= wal.len() {
+        let logical = &wal[at..at + 8] == journal::MAGIC;
+        let offset = if logical { 16 } else { 8 };
+        let length = u64::from_le_bytes(wal[at + offset..at + offset + 8].try_into().unwrap())
+            as usize
+            + if logical { 32 } else { 24 };
+        if at + length > wal.len() {
+            break;
+        }
         last = length;
         at += length;
     }
@@ -2325,7 +2340,7 @@ pub(super) fn force_checkpoint_for_test(v: &Vfs, root: &Path) {
         if let Some(disk) = &fs.borrow().disk {
             if root.canonicalize().ok().as_ref() == Some(&disk.root) {
                 disk.wal_records
-                    .store(wal::CHECKPOINT_RECORDS, Ordering::Relaxed);
+                    .store(journal::CHECKPOINT_RECORDS, Ordering::Relaxed);
             }
         }
     };

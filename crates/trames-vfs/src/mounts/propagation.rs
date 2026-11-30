@@ -566,6 +566,22 @@ impl Vfs {
                 break;
             }
         }
+        if !lazy {
+            // Reuse the existing worker's filesystem writeback at successful
+            // ordinary unmount. Lazy detach retains its original last-owner
+            // boundary; it must not synchronously drain surviving open files.
+            let mut filesystems = BTreeMap::new();
+            for (_, entry) in removed.values() {
+                if entry.fs.borrow().disk.is_some() || entry.fs.has_overlay() {
+                    filesystems
+                        .entry(entry.fs.identity())
+                        .or_insert_with(|| entry.fs.clone());
+                }
+            }
+            for fs in filesystems.into_values() {
+                storage::FilesystemSync::new(fs).run()?;
+            }
+        }
         let mut affected = BTreeMap::new();
         for (ns, m) in removed.values() {
             affected

@@ -9,7 +9,7 @@ use std::os::unix::fs::FileExt;
 /// unlinked object nor keep a store locked after its last guest/job reference.
 #[derive(Default)]
 pub struct DiskReadCache {
-    entries: Vec<(std::sync::Weak<storage::DiskBacking>, bool, File)>,
+    entries: Vec<(std::sync::Weak<storage::DiskBacking>, bool, Arc<File>)>,
 }
 impl DiskReadCache {
     pub(super) fn file(
@@ -29,7 +29,7 @@ impl DiskReadCache {
             let entry = self.entries.remove(index);
             self.entries.push(entry);
         } else {
-            let file = backing.open(write)?;
+            let file = backing.file(write)?;
             if self.entries.len() == 16 {
                 self.entries.remove(0);
             }
@@ -76,6 +76,7 @@ impl DiskSyncJob {
             file.sync_all()
         }
         .map_err(storage::host_errno)?;
+        self.backing.sync_caps()?;
         if let Some(filesystem) = self.filesystem {
             let fs = filesystem.borrow();
             fs.sync_file_metadata(self.data_only, Some(&self.node), None)?;
