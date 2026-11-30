@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+mod stripes;
+
 const REGION: usize = 64;
 const PAGE: usize = PAGE_SIZE as usize;
 static ZERO: [u8; PAGE] = [0; PAGE];
@@ -125,6 +127,9 @@ pub struct MutablePage {
     unmonitored: AtomicBool,
     pub(crate) cgroup_ready: AtomicBool,
     pub(crate) identity: u64,
+    // Published once while every byte/metadata actor is quiescent; never moved
+    // or changed afterward. Ordinary accesses need no pointer acquire/barrier.
+    stripes: UnsafeCell<Option<Box<stripes::Stripes>>>,
     resource: Option<std::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<std::sync::Arc<AtomicU64>>,
     bytes: UnsafeCell<Bytes>,
@@ -559,13 +564,13 @@ impl MutablePage {
         let regions = self.lock_regions(mask);
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let ownership = Guard {
-            page: std::ptr::from_ref(regions.page),
+            page: regions.page,
             mask: regions.mask,
             _owner: std::marker::PhantomData,
         };
         // Unsupported raw-copy architectures retain the original exclusion.
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let ownership = Guard::new(regions.page, regions.mask, 0);
+        let ownership = Guard::from_regions(&regions);
         std::mem::forget(regions);
         RawGuard { ownership }
     }
@@ -593,6 +598,7 @@ impl MutablePage {
             identity: crate::new_backing_identity(),
             version: AtomicU64::new(0),
             held: AtomicU64::new(0),
+            stripes: UnsafeCell::new(None),
             #[cfg(test)]
             acquisitions: AtomicU64::new(0),
             reservations: OnceLock::new(),
@@ -680,12 +686,58 @@ impl MutablePage {
     fn lock_mask(&self, mask: u64) -> Guard<'_> {
         self.lock_regions(mask).into_bytes()
     }
+    /// # Safety
+    /// Complete original VM private-epoch admission: no byte actor, monitor,
+    /// native loan, retained pin or other VM may access this physical page.
+    /// No old lock-domain operation can resume after publishing this backend.
+    pub(super) unsafe fn prepare_stripes(&self) {
+        if !matches!(self.storage(), Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }) {
+            // Existing external/hardware actors have a separate lifetime gate;
+            // never switch their currently published lock backend here.
+            return;
+        }
+        // SAFETY: caller owns the cold metadata handoff. After publication the
+        // Option and Box address remain immutable until this page is dropped.
+        let stripes = unsafe { &mut *self.stripes.get() };
+        if stripes.is_none() {
+            debug_assert_eq!(self.held.load(Ordering::Relaxed), 0);
+            *stripes = Some(Box::new(stripes::Stripes::new()));
+        }
+    }
+    #[inline]
+    fn stripes(&self) -> Option<&stripes::Stripes> {
+        // SAFETY: only prepare_stripes writes the Option, before this complete
+        // execution set is released; ordinary actors never mutate it.
+        unsafe { (&*self.stripes.get()).as_deref() }
+    }
+    #[inline(always)]
+    fn unlock_regions(&self, mask: u64, striped: bool) {
+        if striped {
+            // SAFETY: this bit was captured when acquiring the immutable stripe
+            // backend. Its Box remains present and pinned until this guard ends.
+            unsafe { self.stripes().unwrap_unchecked() }.unlock(mask);
+        } else {
+            self.held.fetch_and(!mask, Ordering::Release);
+        }
+    }
+    #[inline(always)]
     fn lock_regions(&self, mask: u64) -> Regions<'_> {
+        if let Some(stripes) = self.stripes() {
+            stripes.lock(mask);
+            #[cfg(test)]
+            self.acquisitions.fetch_add(1, Ordering::Relaxed);
+            return Regions::new(self, mask, true);
+        }
         if mask.is_power_of_two() && self.held.fetch_or(mask, Ordering::Acquire) & mask == 0 {
             #[cfg(test)]
             self.acquisitions.fetch_add(1, Ordering::Relaxed);
-            return Regions { page: self, mask };
+            return Regions::new(self, mask, false);
         }
+        self.lock_word_slow(mask)
+    }
+    #[cold]
+    #[inline(never)]
+    fn lock_word_slow(&self, mask: u64) -> Regions<'_> {
         // A failed single-bit OR is idempotent. We own no bit and must never
         // clear the incumbent's lock. Multi-bit masks retain all-or-none CAS.
         let mut attempts = 0;
@@ -699,7 +751,7 @@ impl MutablePage {
             {
                 #[cfg(test)]
                 self.acquisitions.fetch_add(1, Ordering::Relaxed);
-                return Regions { page: self, mask };
+                return Regions::new(self, mask, false);
             }
             // Native borrows are bounded. Avoid an unbounded tight spin when a
             // peer is descheduled while holding an overlapping region.
@@ -718,19 +770,37 @@ impl MutablePage {
 // access the stable allocation's bytes. Conversion transfers the same mask to
 // a byte Guard after beginning its original hardware host-access gate.
 struct Regions<'a> {
-    page: &'a MutablePage,
+    // Bit 2 records the immutable selected backend; no tagged dereference.
+    page: *const MutablePage,
     mask: u64,
+    _owner: std::marker::PhantomData<&'a MutablePage>,
 }
 impl<'a> Regions<'a> {
+    #[inline(always)]
+    fn new(page: &'a MutablePage, mask: u64, striped: bool) -> Self {
+        Self {
+            page: std::ptr::from_ref(page).map_addr(|at| at | if striped { 4 } else { 0 }),
+            mask,
+            _owner: std::marker::PhantomData,
+        }
+    }
+    #[inline(always)]
+    fn page(&self) -> &'a MutablePage {
+        // SAFETY: original retained page provenance/lifetime, clearing only
+        // the backend tag. MutablePage alignment provides three free bits.
+        unsafe { &*self.page.map_addr(|at| at & !7) }
+    }
+    #[inline(always)]
     fn into_bytes(self) -> Guard<'a> {
-        let guard = Guard::new(self.page, self.mask, 0);
+        let guard = Guard::from_regions(&self);
         std::mem::forget(self);
         guard
     }
 }
 impl Drop for Regions<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
-        self.page.held.fetch_and(!self.mask, Ordering::Release);
+        self.page().unlock_regions(self.mask, self.page.addr() & 4 != 0);
     }
 }
 
@@ -786,6 +856,7 @@ impl RawGuard<'_> {
             read: pointer,
             write: if write { pointer } else { 0 },
             held: &page.held,
+            stripes: page.stripes().map_or(std::ptr::null(), stripes::Stripes::pointer),
             unmonitored: &page.unmonitored,
             version: &page.version,
         })
@@ -819,16 +890,25 @@ impl RawGuard<'_> {
     }
 }
 
-// The mode occupies two unused aligned pointer bits, keeping this hot return
+// Mode and backend occupy three unused aligned pointer bits, keeping this hot return
 // value at two words on supported 64-bit hosts. map_addr preserves provenance;
 // no tagged pointer is dereferenced or exposed outside this scoped guard.
-const _: () = assert!(std::mem::align_of::<MutablePage>() >= 4);
+const _: () = assert!(std::mem::align_of::<MutablePage>() >= 8);
 pub(crate) struct Guard<'a> {
     page: *const MutablePage,
     mask: u64,
     _owner: std::marker::PhantomData<&'a MutablePage>,
 }
 impl<'a> Guard<'a> {
+    #[inline(always)]
+    fn from_regions(regions: &Regions<'a>) -> Self {
+        let mut pointer = regions.page;
+        if let Bytes::Hardware(storage) = regions.page().storage() {
+            storage.begin_host_access();
+            pointer = pointer.map_addr(|at| at | 3);
+        }
+        Self { page: pointer, mask: regions.mask, _owner: std::marker::PhantomData }
+    }
     fn new(page: &'a MutablePage, mask: u64, mut mode: usize) -> Self {
         if mode == 0 {
             if let Bytes::Hardware(storage) = page.storage() {
@@ -846,7 +926,7 @@ impl<'a> Guard<'a> {
     fn page(&self) -> &'a MutablePage {
         // SAFETY: constructed from a live, aligned page with its provenance and
         // lifetime retained. Clearing only our low tags restores that pointer.
-        unsafe { &*self.page.map_addr(|at| at & !3) }
+        unsafe { &*self.page.map_addr(|at| at & !7) }
     }
     #[inline]
     pub(super) fn has_reservations_in(&self, mask: u64) -> bool {
@@ -1108,7 +1188,7 @@ impl Drop for Guard<'_> {
             }
         }
         if self.is_locked() {
-            self.page().held.fetch_and(!self.mask, Ordering::Release);
+            self.page().unlock_regions(self.mask, self.page.addr() & 4 != 0);
         }
     }
 }
@@ -1311,6 +1391,8 @@ mod scalar_layout_tests {
         let monitors = std::mem::offset_of!(MutablePage, monitored_regions);
         let gate = std::mem::offset_of!(MutablePage, unmonitored);
         let storage_end = std::mem::offset_of!(MutablePage, bytes) + std::mem::size_of::<Bytes>();
+        let stripes = std::mem::offset_of!(MutablePage, stripes);
+        assert!(held - stripes >= 128, "backend lookup must not read the contended held line");
         assert!(held - monitors >= 128);
         assert!(held - gate >= 128);
         assert!(held - storage_end >= 63);

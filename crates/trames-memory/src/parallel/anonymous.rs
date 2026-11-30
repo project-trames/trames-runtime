@@ -21,6 +21,8 @@ pub(crate) struct Anonymous {
     code_epoch: Arc<AtomicU64>,
     hardware: bool,
     pub(super) native_allowed: bool,
+    // Performance-only cold Frame publication generation, not a store counter.
+    frame_generation: AtomicU64,
     chunks: Mutex<BTreeMap<u64, u64>>,
     executable_ranges: usize,
     mmu: mmu::Pool,
@@ -65,6 +67,27 @@ impl Additions {
     }
 }
 impl Anonymous {
+    pub(super) fn frame_generation(&self) -> u64 {
+        self.frame_generation.load(Ordering::Relaxed)
+    }
+    /// # Safety
+    /// Complete idle execution set, inherited from View::try_private_epoch.
+    pub(super) unsafe fn prepare_stripes(&self) {
+        let visit = |range: &Range| {
+            for shard in range.pages.iter() {
+                for frame in shard.read().values() {
+                    // SAFETY: only original uniquely owned private frames qualify.
+                    unsafe { frame.prepare_stripes() };
+                }
+            }
+        };
+        for range in self.ranges.values() {
+            visit(range);
+        }
+        for range in self.live.ranges.lock().unwrap().values() {
+            visit(range);
+        }
+    }
     #[cfg(feature = "native-code")]
     pub(super) fn cpu_page(&self, frame: &Frame) -> Option<mmu::LazyPage> {
         if self.hardware {
@@ -132,6 +155,7 @@ impl Anonymous {
             code_epoch: epoch,
             hardware,
             native_allowed: memory.account.native_allowed(),
+            frame_generation: AtomicU64::new(0),
             chunks: Mutex::new(BTreeMap::new()),
         }
     }
@@ -397,6 +421,11 @@ impl Anonymous {
         }
         let mut pages = r.pages[shard].write();
         let frame = pages.entry(base).or_insert_with(|| {
+            // Existing metadata miss/publication only. No ordinary load/store
+            // increments this and it is not a byte-change observation token.
+            if !self.hardware && crate::acceleration::fast_paths() {
+                self.frame_generation.fetch_add(1, Ordering::Relaxed);
+            }
             if self.hardware {
                 self.chunks
                     .lock()

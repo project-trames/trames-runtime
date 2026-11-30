@@ -16,6 +16,10 @@ bench-internals = ["native-code"]
 name = "memory-hot-bench"
 required-features = ["bench-internals"]
 
+[[example]]
+name = "memory-ownership-bench"
+required-features = ["bench-internals"]
+
 [dependencies]
 libc = "=0.2.190"
 parking_lot = "=0.12.5"

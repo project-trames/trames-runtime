@@ -25,7 +25,7 @@ remain supported. Ordinary accesses never parse configuration.
 | Track | Subphases | Status |
 | --- | --- | --- |
 | 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained; next track is memory 2A |
-| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A delivered; 2B-1 next |
+| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A and 2B-1 delivered; 2B-2 next |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
 | 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
@@ -207,3 +207,29 @@ warnings, narrowly allowed only in its recorded command; Track 6 debt remains.
 Worker rows +16KiB/default table; max spare tax +1MiB, coordinator rows unchanged.
 Formal Linux B5 signal +20.9%, isolated control +0.26% does not reproduce; cause
 unproved, original signal target still historical miss. Keep enabled and continue.
+
+
+## Memory 2B-1 delivery
+
+[Full results, original/admitted metrics, intermediates and rollback](../validation/memory-2b1-20261130.md).
+Original complete idle admission chooses one physical stripe domain; cold Frame
+publication schedules later handoff, never per-store instrumentation. CPU/native,
+callbacks, explicit atomics and JIT share the same region words. Existing 16B
+Guard captures backend in spare pointer bit; metadata lookup is separated from
+held by 136B. Hardware callback unwind, union rollback and native atomic-closure
+stress pass. Header +8B, enabled table +1024B/page; transient native export +8B,
+persistent JIT row stays 64B. Reachable RW zero Frames can pay host lock metadata
+without guest byte materialization. No new coordinator or algorithm-level lock.
+
+Admitted B4 2/4-worker 6.114x/8.617x Apple, 4.827x/7.493x Linux; aggregate 4-vs-2
+scales 1.632x/1.634x. **Original unadmitted B4 remains a target miss**, with
+5.0%/1.1% Apple and 2.9%/9.3% Linux slowdowns. Original B3 1/4 workers retains
+10.7%/4.3% and 11.4%/10.3% negatives. Keep enabled; preserve all 224 intermediate
+runs, including the ~2x Apple word regression reduced after pointer relocation.
+Final 112 alternating runs pass. No blanket physical-cause or zero-RMW claim.
+
+Memory native 340/344, default 317/320 (three original ignores), actual Linux JIT
+138 (four ignores), TSan parallel 97/109 (one ignore), products/iOS and scoped
+strict lint pass. Existing test-lint exceptions remain a Track-6 debt. Next 2B-2
+must audit guest references and atomicity against ordinary stores; stripes alone
+do not supply that proof. Preserve all original performance misses and metrics.

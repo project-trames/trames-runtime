@@ -272,6 +272,12 @@ fn shared_access(
     words.extend([0xf940075e, 0x8b1003d0]); // bias -> full raw address
     put(words, 16, 25, offset!(shared_address));
     words.push(0xf9400b5e); // held pointer
+    words.push(0xf9401750); // LDR x16,[x26,#40]: optional stripe base
+    words.push(0xb40000b0); // CBZ x16,+20: original single-word backend
+    words.push(0xaa1003fe); // MOV x30,x16
+    words.push(0xdac01230); // CLZ x16,x17: reverse region index
+    words.push(0x92400a10); // AND x16,x16,#7
+    words.push(0x8b101fde); // ADD x30,x30,x16,LSL #7
     words.push(0xa9000000 | ((offset!(shared_lock) / 8) << 15) | (17 << 10) | (25 << 5) | 30);
     if !op.load {
         words.push(0xf9400f5a);

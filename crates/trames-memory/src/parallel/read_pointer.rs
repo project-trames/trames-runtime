@@ -235,3 +235,72 @@ mod tests {
         assert_eq!(std::mem::size_of::<translation::Entry>(), 32);
     }
 }
+
+#[cfg(all(test, feature = "native-code"))]
+mod striped_admission_tests {
+    use super::*;
+    #[test]
+    fn complete_idle_epoch_selects_one_backend_before_any_worker_runs() {
+        let mut m = Memory::default();
+        m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut a = m.parallel_view(&mut Registry::default()).unwrap();
+        a.write_array(0x40000, [42; 8]).unwrap();
+        let mut b = a.clone();
+        // SAFETY: complete execution set is idle; no source or foreign actor.
+        assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+        let mut cpu = a.cpu_slice();
+        // SAFETY: scoped CPU loan owns the original snapshot metadata.
+        let page = unsafe { cpu.cpu_native_shared_page(0x40000, true) }.unwrap();
+        assert_eq!(page.stripes.is_null(), !crate::acceleration::fast_paths());
+        drop(cpu);
+        a.atomic_update(0x40000, 8, |b| {
+            b.fill(73);
+            ((), true)
+        })
+        .unwrap();
+        assert_eq!(b.read_array::<8>(0x40000), Ok([73; 8]));
+    }
+
+    #[test]
+    fn write_first_page_after_admission_promotes_at_the_next_idle_handoff() {
+        let mut m = Memory::default();
+        m.map_anonymous_live(0x40000, PAGE_SIZE).unwrap();
+        let mut registry = Registry::default();
+        let mut a = m.parallel_view(&mut registry).unwrap();
+        let mut b = a.clone();
+        assert_eq!(
+            a.snapshot.frames.len(),
+            0,
+            "exercise cold sparse Frame publication"
+        );
+        let snapshot = Arc::as_ptr(&a.snapshot);
+        // SAFETY: complete idle set; source is idle for every admitted epoch.
+        assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+        a.write_array(0x40000, [73; 8]).unwrap();
+        {
+            let mut cpu = a.cpu_slice();
+            // SAFETY: metadata used only inside this CPU loan.
+            assert!(unsafe { cpu.cpu_native_shared_page(0x40000, true) }
+                .unwrap()
+                .stripes
+                .is_null());
+        }
+        drop((a, b));
+        let mut a = m.parallel_view(&mut registry).unwrap();
+        assert_eq!(
+            Arc::as_ptr(&a.snapshot),
+            snapshot,
+            "exercise the same cached Snapshot"
+        );
+        let mut b = a.clone();
+        // SAFETY: complete idle set after both previous actors dropped.
+        assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+        {
+            let mut cpu = a.cpu_slice();
+            // SAFETY: metadata used only inside this CPU loan.
+            let page = unsafe { cpu.cpu_native_shared_page(0x40000, true) }.unwrap();
+            assert_eq!(page.stripes.is_null(), !crate::acceleration::fast_paths());
+        }
+        assert_eq!(b.read_array::<8>(0x40000), Ok([73; 8]));
+    }
+}

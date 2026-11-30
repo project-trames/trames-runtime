@@ -1460,3 +1460,11 @@ ownership model. No new algorithm/global lock, service thread or polling bus is 
 [Lifetime, alias separation, invalidation, configuration and row costs](stable-private-reads.md)
 describe the optional View-only address cache. Shared/guarded protocols and
 NativeOperand's protected CPU alias retain their original contracts.
+
+
+## Next-round 2B-1: quiescent striped ownership
+
+[Admission, common CPU/native lock domain, lifetime proof and extra costs](striped-ownership.md).
+Backend activation happens only with the complete idle execution set; new Frame
+metadata schedules later admission, not a counter on ordinary stores. Selected
+pages retain the same immutable physical backend across later publication.

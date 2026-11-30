@@ -346,7 +346,8 @@ struct SharedOperandPage {
     held: *const std::sync::atomic::AtomicU64,
     unmonitored: *const std::sync::atomic::AtomicBool,
     version: *const std::sync::atomic::AtomicU64,
-    padding: [u64; 3],
+    stripes: *const std::sync::atomic::AtomicU64,
+    padding: [u64; 2],
 }
 impl SharedOperandPage {
     const EMPTY: Self = Self {
@@ -355,7 +356,8 @@ impl SharedOperandPage {
         held: std::ptr::null(),
         unmonitored: std::ptr::null(),
         version: std::ptr::null(),
-        padding: [0; 3],
+        stripes: std::ptr::null(),
+        padding: [0; 2],
     };
     unsafe fn finish(self) {
         if let Some(version) = unsafe { self.version.as_ref() } {
@@ -363,7 +365,10 @@ impl SharedOperandPage {
         }
     }
 }
-const _: () = assert!(std::mem::size_of::<SharedOperandPage>() == 64);
+const _: () = {
+    assert!(std::mem::size_of::<SharedOperandPage>() == 64);
+    assert!(std::mem::offset_of!(SharedOperandPage, stripes) == 40);
+};
 fn operand_slot(base: u64) -> usize {
     (((base >> 12) ^ (base >> 21)) as usize) & (OPERAND_PAGES - 1)
 }

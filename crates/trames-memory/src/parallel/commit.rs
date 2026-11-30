@@ -590,6 +590,8 @@ impl Memory {
             idempotent_exports: crate::acceleration::idempotent_exports(),
             lazy_versions: crate::acceleration::lazy_versions(),
             fast_reads: crate::acceleration::fast_paths(),
+            striped_tlb_epoch: AtomicU64::new(u64::MAX),
+            striped_anonymous_epoch: AtomicU64::new(u64::MAX),
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,

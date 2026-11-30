@@ -90,6 +90,9 @@ impl From<crate::InterpreterPage> for DirectPage {
 
 /// Frozen-View RAM metadata. Unlike NativePage, bytes require the original
 /// 64-byte region ownership for every access; no Rust byte reference is lent.
+/// Select the immutable admitted backend: null stripes uses held; otherwise
+/// CLZ(single_region_mask) & 7 selects a 128-byte-stride AtomicU64. Multi-region
+/// native batches use the provider guards rather than this scalar export.
 /// A writer must recheck `unmonitored` after acquiring its region. Initialization
 /// of the first software monitor permanently revokes this write fast path.
 pub struct SharedNativePage {
@@ -97,6 +100,9 @@ pub struct SharedNativePage {
     pub read: usize,
     pub write: usize,
     pub held: *const std::sync::atomic::AtomicU64,
+    /// Optional eight 128-byte-stride lock words. CLZ(region_mask) & 7 selects
+    /// the word, retaining the original mask; null selects the original held.
+    pub stripes: *const std::sync::atomic::AtomicU64,
     pub unmonitored: *const std::sync::atomic::AtomicBool,
     /// Non-executable publication version; advance once more before revoking a
     /// cached write export, after its native stores have finished.

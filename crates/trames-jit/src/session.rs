@@ -98,7 +98,8 @@ impl Session {
                     } else {
                         std::ptr::null()
                     },
-                    padding: [0; 3],
+                    stripes: page.stripes,
+                    padding: [0; 2],
                 });
             }
         }

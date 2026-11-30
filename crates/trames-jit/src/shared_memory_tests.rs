@@ -293,3 +293,120 @@ fn shared_page_switches_leave_private_workers_without_shared_storage() {
         );
     }
 }
+
+#[test]
+fn native_scalars_use_the_admitted_stripe_and_release_it_for_software_atomics() {
+    if crate::features::profile().allowed.hwcap & (1 << 8) == 0 {
+        return;
+    }
+    for region in 0..8 {
+        let mut root = memory(&[
+            0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+        ]);
+        let mut a = root.parallel_view(&mut Default::default()).unwrap();
+        let address = 0x40000 + region * 64;
+        a.read_array::<8>(address).unwrap();
+        let mut b = a.clone();
+        // SAFETY: complete idle set; source and other byte actors stay idle.
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut a, &mut b]) });
+        let mut cpu = crate::Cpu::new(0x1000, 0);
+        cpu.set_x(1, address);
+        cpu.set_x(2, 300);
+        cpu.set_execution_options(trames_engine::ExecutionOptions {
+            statistics: true,
+            shared_memory: true,
+            shared_batches: false,
+            ..Default::default()
+        });
+        let mut engine = crate::Engine::default();
+        assert!(matches!(
+            cpu.run_slice(&mut engine, &mut a, 4096),
+            trames_engine::SliceOutcome::Syscall { instructions: 1501 }
+        ));
+        assert_eq!(engine.stats.fallback_instructions, 0);
+        assert_eq!(
+            u64::from_le_bytes(b.read_array(address).unwrap()),
+            0x5a5a5a5a5a5a5a5a + 300
+        );
+        b.atomic_update(address, 8, |bytes| {
+            bytes.fill(73);
+            ((), true)
+        })
+        .unwrap();
+        assert_eq!(a.read_array::<8>(address), Ok([73; 8]));
+    }
+}
+
+#[test]
+fn native_striped_loads_cannot_observe_an_atomic_callbacks_intermediate_bytes() {
+    if crate::features::profile().allowed.hwcap & (1 << 8) == 0 {
+        return;
+    }
+    for region in 0..8 {
+        let mut root = memory(&[
+            0xf9400020, // LDR x0,[x1]
+            0xeb03001f, // CMP x0,x3
+            0x54000080, // B.EQ decrement
+            0xeb04001f, // CMP x0,x4
+            0x54000040, // B.EQ decrement
+            0x910004a5, // ADD x5,x5,#1: intermediate-value count
+            0xf1000442, // SUBS x2,x2,#1
+            0x54ffff21, // B.NE load
+            0xd4000001,
+        ]);
+        let address = 0x40000 + region * 64;
+        root.write_array(address, [0x55; 8]).unwrap();
+        let mut writer = root.parallel_view(&mut Default::default()).unwrap();
+        writer.read_array::<8>(address).unwrap();
+        let mut reader = writer.clone();
+        // SAFETY: entire idle VM execution set; source stays idle until join.
+        assert!(unsafe {
+            trames_memory::parallel::View::try_private_epoch(&mut [&mut writer, &mut reader])
+        });
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let go = gate.clone();
+        let thread = std::thread::spawn(move || {
+            let mut engine = crate::Engine::default();
+            let mut run = |count| {
+                let mut cpu = crate::Cpu::new(0x1000, 0);
+                cpu.set_x(1, address);
+                cpu.set_x(2, count);
+                cpu.set_x(3, 0x5555555555555555);
+                cpu.set_x(4, 0xaaaaaaaaaaaaaaaa);
+                cpu.set_execution_options(trames_engine::ExecutionOptions {
+                    shared_memory: true,
+                    shared_batches: false,
+                    ..Default::default()
+                });
+                loop {
+                    match cpu.run_slice(&mut engine, &mut reader, 65536) {
+                        trames_engine::SliceOutcome::Syscall { .. } => break,
+                        trames_engine::SliceOutcome::Yield { .. } => {}
+                        other => panic!("unexpected native load stress outcome: {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    cpu.x(5),
+                    0,
+                    "native load entered an atomic callback's byte transaction"
+                );
+            };
+            run(32); // compile before simultaneous start, not in the timed race
+            go.wait();
+            run(50000);
+        });
+        gate.wait();
+        for i in 0..4096 {
+            writer
+                .atomic_update(address, 8, |bytes| {
+                    let value = if i & 1 == 0 { 0xaa } else { 0x55 };
+                    bytes[..4].fill(value);
+                    std::thread::yield_now();
+                    bytes[4..].fill(value);
+                    ((), true)
+                })
+                .unwrap();
+        }
+        thread.join().unwrap();
+    }
+}

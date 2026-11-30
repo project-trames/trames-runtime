@@ -330,6 +330,17 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// # Safety
+    /// Every actor of this VM is idle under try_private_epoch's original contract.
+    unsafe fn prepare_stripes(&self) {
+        if self.permissions.write && self.private_access & PrivateMode::Exclusive as u8 != 0 {
+            if let Some(page) = self.bytes.mutable() {
+                // SAFETY: original physical uniqueness excludes other VMs,
+                // backing providers and retained byte capabilities.
+                unsafe { page.prepare_stripes() };
+            }
+        }
+    }
     fn lazy_cpu_address(&self) -> usize {
         #[cfg(feature = "native-code")]
         {
@@ -441,6 +452,8 @@ pub(super) struct Snapshot {
     idempotent_exports: bool,
     lazy_versions: bool,
     fast_reads: bool,
+    striped_tlb_epoch: AtomicU64,
+    striped_anonymous_epoch: AtomicU64,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -609,6 +622,28 @@ impl View {
                 .any(|v| !Arc::ptr_eq(&first.snapshot, &v.snapshot))
         {
             return false;
+        }
+        if views.len() > 1 && first.snapshot.fast_reads {
+            let snapshot = &first.snapshot;
+            let anonymous_epoch = snapshot.anonymous.frame_generation();
+            if snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != snapshot.tlb_epoch
+                || snapshot.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch
+            {
+                // SAFETY: complete idle execution set and private_access prove
+                // these physical pages have no retained pin/foreign byte actor.
+                unsafe {
+                    for frame in first.snapshot.frames.iter() {
+                        frame.prepare_stripes();
+                    }
+                    first.snapshot.anonymous.prepare_stripes();
+                }
+                snapshot
+                    .striped_tlb_epoch
+                    .store(snapshot.tlb_epoch, Ordering::Relaxed);
+                snapshot
+                    .striped_anonymous_epoch
+                    .store(anonymous_epoch, Ordering::Relaxed);
+            }
         }
         let mode = if views.len() == 1 {
             PrivateMode::Exclusive
