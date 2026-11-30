@@ -190,3 +190,10 @@ RAM; the batch flag admits bounded affine loops under the same region protocol.
 These are cold compilation/entry choices, not per-instruction configuration
 lookups. Changing a code-shape option revokes that worker's old compiled cache.
 Unsupported CPU backends ignore JIT options and never link executable-memory code.
+
+`interpreter_data_tlb = true` enables worker-private, slice-scoped software data
+page loans and fixed-width load/store handlers. It needs no executable memory or
+4KiB host alias, including on Apple 16KiB hosts. Shared/guarded, file-backed,
+executable-write, userfault and unsupported providers retain checked memory
+operations. Setting it false selects the original checked handlers at code-page
+admission; no flag lookup occurs on a TLB hit.

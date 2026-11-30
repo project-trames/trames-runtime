@@ -56,7 +56,13 @@ unchanged within earlier rounds:
   native. The full 1.30x gate still fails (4 pass / 8 fail). General CFG batch
   leases remain an explicit deviation; continue the ordered phases under the
   owner's best-effort policy. See [receipt](../validation/jit-shared-pages-20261130.md).
-- Interpreter Phase 1: pending software data bias TLB and frameless memory handlers.
+- Interpreter Phase 1: software data page loans and frameless fixed-width handlers
+  delivered behind default-on `interpreter_data_tlb`. Apple/Linux 64 interpreter
+  unit tests, two register-state and two small-stack long runs pass; JIT 154/159
+  differential cases pass. Gzip improves 1.696x/1.703x, private micro 2.37–4.67x;
+  integer and checked-mode regressions remain recorded. Full performance targets
+  fail; continue Phase 2 under the best-effort policy. See
+  [receipt](../validation/interpreter-data-tlb-20261130.md).
 - Interpreter Phase 2: pending register file, compact decode and zero-count dispatch.
 - Interpreter Phase 3: pending high-frequency fallback handlers.
 - Interpreter Phase 4: pending macro-op fusion and full performance acceptance.

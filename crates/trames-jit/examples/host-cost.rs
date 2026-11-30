@@ -178,6 +178,13 @@ impl Bench for trames_jit::Cpu {
     }
 }
 impl Bench for trames_interpreter::Cpu {
+    fn configure(cpu: &mut Self) {
+        cpu.set_execution_options(trames_engine::ExecutionOptions {
+            interpreter_data_tlb: std::env::var("TRAMES_INTERPRETER_DATA_TLB")
+                .map_or(true, |v| v != "0"),
+            ..Default::default()
+        });
+    }
     fn execute(
         cpu: &mut Self,
         engine: &mut Self::Engine,

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded, lazily decoded code pages. No executable memory or host guest pointers.
+use super::data_tlb::DataTlb;
 use super::{
     extended::{logical_mask, ones, rotate},
     flags::ConditionFlags,
     shifted, sign_extend, width_mask, Cpu, CpuFault, Event, SliceOutcome,
 };
+use std::rc::Rc;
 use trames_memory::{CpuMemory, PAGE_SIZE};
 
 const SLOTS: usize = 128;
@@ -159,6 +161,22 @@ enum Op {
         writeback: bool,
         post: bool,
     },
+    CheckedMemoryImmediate {
+        addressing: Addressing,
+        size: u8,
+        opc: u8,
+        vector: bool,
+    },
+    CheckedPair {
+        offset: u64,
+        size: u8,
+        second: Register,
+        load: bool,
+        vector: bool,
+        signed: bool,
+        writeback: bool,
+        post: bool,
+    },
     Memory {
         writes: bool,
     },
@@ -175,6 +193,43 @@ struct Instruction {
     op: Op,
 }
 impl Instruction {
+    fn checked_memory(mut self) -> Self {
+        self.op = match self.op {
+            Op::MemoryImmediate {
+                addressing,
+                size,
+                opc,
+                vector,
+            } => Op::CheckedMemoryImmediate {
+                addressing,
+                size,
+                opc,
+                vector,
+            },
+            Op::Pair {
+                offset,
+                size,
+                second,
+                load,
+                vector,
+                signed,
+                writeback,
+                post,
+            } => Op::CheckedPair {
+                offset,
+                size,
+                second,
+                load,
+                vector,
+                signed,
+                writeback,
+                post,
+            },
+            other => other,
+        };
+        self
+    }
+
     fn decode(word: u32) -> Self {
         let wide = word >> 31 != 0;
         let opc = ((word >> 29) & 3) as u8;
@@ -387,11 +442,15 @@ impl Instruction {
             {
                 Op::Fallback
             } else if let Some(addressing) = addressing {
-                Op::MemoryImmediate {
-                    addressing,
-                    size,
-                    opc,
-                    vector,
+                if !vector && size == 8 && opc == 2 {
+                    Op::Nop
+                } else {
+                    Op::MemoryImmediate {
+                        addressing,
+                        size,
+                        opc,
+                        vector,
+                    }
                 }
             } else {
                 Op::Fallback
@@ -449,12 +508,15 @@ impl Instruction {
             self.op,
             Op::Memory { writes: true }
                 | Op::MemoryImmediate { opc: 0, .. }
+                | Op::CheckedMemoryImmediate { opc: 0, .. }
                 | Op::MemoryImmediate {
                     opc: 2,
                     vector: true,
                     ..
                 }
+                | Op::CheckedMemoryImmediate { opc: 2, vector: true, .. }
                 | Op::Pair { load: false, .. }
+                | Op::CheckedPair { load: false, .. }
                 // Atomics, DC ZVA and other reference fallbacks can also write.
                 | Op::Fallback
         )
@@ -527,6 +589,7 @@ struct CodePage {
     identity: (u64, u64, u64),
     checked: (u64, u64, u64),
     generation: u64,
+    fast_memory: bool,
     instructions: Box<[Entry; PAGE_WORDS]>,
 }
 impl CodePage {
@@ -543,6 +606,11 @@ impl CodePage {
         // early faults, or decoding of never-executed page contents.
         let word = memory.fetch_u32(pc)?;
         let instruction = Instruction::decode(word);
+        let instruction = if self.fast_memory {
+            instruction
+        } else {
+            instruction.checked_memory()
+        };
         self.instructions[slot].instruction = instruction;
         self.instructions[slot].generation = self.generation;
         stats.instructions += 1;
@@ -563,14 +631,21 @@ impl CodePage {
 pub(super) struct Cache {
     slots: Vec<Option<Box<CodePage>>>,
     recent: [u8; SETS],
+    data: Option<Rc<DataTlb>>,
     pub(super) stats: super::DecodeStats,
 }
+// SAFETY: Cache is exclusively borrowed during execution. Its only additional
+// DataTlb owner is the non-Send local cleanup loan, dropped before returning or
+// unwinding. Cache::clone starts empty; an inactive moved cache owns the sole Rc
+// and no live guest pointers. No safe API exposes or shares that Rc.
+unsafe impl Send for Cache {}
 impl Default for Cache {
     fn default() -> Self {
         Self {
             // Dispatch placeholders and fork state need no decoded pages yet.
             slots: Vec::new(),
             recent: [0; SETS],
+            data: None,
             stats: super::DecodeStats::default(),
         }
     }
@@ -585,6 +660,7 @@ impl Cache {
         &mut self,
         memory: &impl CpuMemory,
         pc: u64,
+        fast_memory: bool,
     ) -> Result<(&mut CodePage, &mut super::DecodeStats), trames_memory::MemoryError> {
         let base = pc & !(PAGE_SIZE - 1);
         // Use every virtual address bit, including high library addresses.
@@ -593,9 +669,15 @@ impl Cache {
         let second = set * WAYS + (self.recent[set] as usize ^ 1);
         // Probe the most recently used way first. Reuse the same virtual page
         // on an epoch change; otherwise replace the empty or least recent way.
-        let slot = if self.slots[first].as_ref().is_some_and(|p| p.base == base) {
+        let slot = if self.slots[first]
+            .as_ref()
+            .is_some_and(|p| p.base == base && p.fast_memory == fast_memory)
+        {
             first
-        } else if self.slots[second].as_ref().is_some_and(|p| p.base == base) {
+        } else if self.slots[second]
+            .as_ref()
+            .is_some_and(|p| p.base == base && p.fast_memory == fast_memory)
+        {
             second
         } else if self.slots[first].is_none() {
             first
@@ -607,7 +689,7 @@ impl Cache {
         self.stats.lookups += 1;
         if self.slots[slot]
             .as_ref()
-            .is_some_and(|p| p.base == base && p.checked == checked)
+            .is_some_and(|p| p.base == base && p.checked == checked && p.fast_memory == fast_memory)
         {
             return Ok((
                 self.slots[slot].as_deref_mut().expect("decoded code page"),
@@ -615,13 +697,13 @@ impl Cache {
             ));
         }
         let identity = memory.instruction_page_identity(pc)?;
-        if !self.slots[slot]
-            .as_ref()
-            .is_some_and(|p| p.base == base && p.identity == identity)
-        {
+        if !self.slots[slot].as_ref().is_some_and(|p| {
+            p.base == base && p.identity == identity && p.fast_memory == fast_memory
+        }) {
             self.stats.misses += 1;
             if let Some(page) = &mut self.slots[slot] {
                 page.base = base;
+                page.fast_memory = fast_memory;
                 page.identity = identity;
                 page.generation = page.generation.wrapping_add(1);
                 if page.generation == 0 {
@@ -637,6 +719,7 @@ impl Cache {
                     identity,
                     checked,
                     generation: 1,
+                    fast_memory,
                     instructions: vec![Entry::default(); PAGE_WORDS]
                         .into_boxed_slice()
                         .try_into()
@@ -664,6 +747,7 @@ impl Cpu {
         // to a runtime. Release that old per-task working set on the transition.
         if !self.decoded.slots.is_empty() {
             self.decoded.slots = Vec::new();
+            self.decoded.data = None;
         }
         engine.decoded.stats = self.decoded.stats;
         let result = self.execute_cached(memory, budget, &mut engine.decoded);
@@ -678,6 +762,7 @@ impl Cpu {
             Cache {
                 slots: Vec::new(),
                 recent: [0; SETS],
+                data: None,
                 stats: super::DecodeStats::default(),
             },
         );
@@ -685,9 +770,9 @@ impl Cpu {
         self.decoded = cache;
         result
     }
-    fn execute_cached(
+    fn execute_cached<M: CpuMemory>(
         &mut self,
-        memory: &mut impl CpuMemory,
+        memory: &mut M,
         budget: u64,
         cache: &mut Cache,
     ) -> SliceOutcome {
@@ -698,17 +783,35 @@ impl Cpu {
         // Keep the small pending flag recipe separate from the register file.
         // Common handlers may retain it in host locals; fallback/exit boundaries
         // publish it before any architectural observer can see CPU state.
+        let data =
+            if budget != 0 && self.execution.interpreter_data_tlb && memory.interpreter_available()
+            {
+                Some(Rc::clone(
+                    cache
+                        .data
+                        .get_or_insert_with(|| Rc::new(DataTlb::default())),
+                ))
+            } else {
+                None
+            };
+        let _loan = data
+            .as_ref()
+            .map(|data| DataTlb::borrow(data, memory.interpreter_stable()));
+        let handlers = &MemoryHandlers::<M>::FAST;
         let mut flags = self.condition_flags;
-        let result = self.cached_slice(memory, budget, cache, &mut flags);
+        let result =
+            self.cached_slice(memory, budget, cache, &mut flags, data.as_deref(), handlers);
         self.condition_flags = flags;
         result
     }
-    fn cached_slice(
+    fn cached_slice<M: CpuMemory>(
         &mut self,
-        memory: &mut impl CpuMemory,
+        memory: &mut M,
         budget: u64,
         cache: &mut Cache,
         flags: &mut ConditionFlags,
+        data: Option<&DataTlb>,
+        handlers: &MemoryHandlers<M>,
     ) -> SliceOutcome {
         let mut executed = 0;
         while executed < budget {
@@ -721,7 +824,10 @@ impl Cpu {
                     executed,
                 );
             }
-            let (page, stats) = match cache.page(memory, self.pc) {
+            if let Some(data) = data {
+                data.before_checked();
+            }
+            let (page, stats) = match cache.page(memory, self.pc, data.is_some()) {
                 Ok(page) => page,
                 Err(error) => {
                     return self.slice_fault(CpuFault::Memory { pc: self.pc, error }, executed)
@@ -734,6 +840,8 @@ impl Cpu {
                 page,
                 stats,
                 budget,
+                data,
+                handlers,
             };
             match tail_enter(&mut state, 0, executed) {
                 TailExit::Page(count) => executed = count,
@@ -999,6 +1107,12 @@ impl Cpu {
                 size,
                 opc,
                 vector,
+            }
+            | Op::CheckedMemoryImmediate {
+                addressing,
+                size,
+                opc,
+                vector,
             } if TAG == 22 => {
                 if !vector && size == 8 && opc == 2 {
                     self.pc = next;
@@ -1052,6 +1166,16 @@ impl Cpu {
                 }
             }
             Op::Pair {
+                offset,
+                size,
+                second,
+                load,
+                vector,
+                signed,
+                writeback,
+                post,
+            }
+            | Op::CheckedPair {
                 offset,
                 size,
                 second,
@@ -1210,7 +1334,48 @@ struct TailState<'a, M: CpuMemory> {
     page: &'a mut CodePage,
     stats: &'a mut super::DecodeStats,
     budget: u64,
+    data: Option<&'a DataTlb>,
+    handlers: &'a MemoryHandlers<M>,
 }
+type MemoryHandler<M> =
+    for<'a, 'b> extern "rust-preserve-none" fn(&'a mut TailState<'b, M>, usize, u64) -> TailExit;
+struct MemoryHandlers<M: CpuMemory> {
+    single: [[MemoryHandler<M>; 5]; 2],
+    pair: [[MemoryHandler<M>; 3]; 2],
+}
+impl<M: CpuMemory> MemoryHandlers<M> {
+    const FAST: Self = Self {
+        single: [
+            [
+                tail_memory::<M, 1, false>,
+                tail_memory::<M, 2, false>,
+                tail_memory::<M, 4, false>,
+                tail_memory::<M, 8, false>,
+                tail_memory::<M, 16, false>,
+            ],
+            [
+                tail_memory::<M, 1, true>,
+                tail_memory::<M, 2, true>,
+                tail_memory::<M, 4, true>,
+                tail_memory::<M, 8, true>,
+                tail_memory::<M, 16, true>,
+            ],
+        ],
+        pair: [
+            [
+                tail_pair::<M, 8, false>,
+                tail_pair::<M, 16, false>,
+                tail_pair::<M, 32, false>,
+            ],
+            [
+                tail_pair::<M, 8, true>,
+                tail_pair::<M, 16, true>,
+                tail_pair::<M, 32, true>,
+            ],
+        ],
+    };
+}
+
 enum TailExit {
     Page(u64),
     Stop(SliceOutcome),
@@ -1262,14 +1427,297 @@ macro_rules! tail_next {
             Op::CompareBranch { .. } => become tail_op::<M, 19>($state, slot, $executed),
             Op::TestBranch { .. } => become tail_op::<M, 20>($state, slot, $executed),
             Op::ConditionalBranch { .. } => become tail_op::<M, 21>($state, slot, $executed),
-            Op::MemoryImmediate { .. } => become tail_op::<M, 22>($state, slot, $executed),
-            Op::Pair { .. } => become tail_op::<M, 23>($state, slot, $executed),
+            Op::CheckedMemoryImmediate { .. } => become tail_op::<M, 22>($state, slot, $executed),
+            Op::CheckedPair { .. } => become tail_op::<M, 23>($state, slot, $executed),
+            Op::MemoryImmediate {
+                size, opc, vector, ..
+            } => {
+                let write = if vector { opc & 1 == 0 } else { opc == 0 };
+                let width = size.trailing_zeros() as usize;
+                // SAFETY: decode admits only 1/2/4/8/16-byte single operands.
+                let handler =
+                    unsafe { *$state.handlers.single[write as usize].get_unchecked(width) };
+                become handler($state, slot, $executed)
+            }
+            Op::Pair { size, load, .. } => {
+                let width = (size.trailing_zeros() as usize).wrapping_sub(2);
+                // SAFETY: decoded pair element widths are exactly 4/8/16 bytes.
+                let handler = unsafe { *$state.handlers.pair[!load as usize].get_unchecked(width) };
+                become handler($state, slot, $executed)
+            }
             Op::Memory { .. } => become tail_op::<M, 24>($state, slot, $executed),
             Op::Fallback => become tail_op::<M, 25>($state, slot, $executed),
             Op::CompareRegistersBranch(_) => become tail_op::<M, 26>($state, slot, $executed),
             Op::Lookup(_) => become tail_op::<M, 27>($state, slot, $executed),
         }
     }};
+}
+#[inline(always)]
+fn memory_address(cpu: &Cpu, ins: &Instruction) -> (u64, Option<u64>) {
+    let base = cpu.reg(ins.rn.index(), true);
+    match ins.op {
+        Op::MemoryImmediate { addressing, .. } => match addressing {
+            Addressing::Offset(n) => (base.wrapping_add(n), None),
+            Addressing::Pre(n) => {
+                let a = base.wrapping_add(n);
+                (a, Some(a))
+            }
+            Addressing::Post(n) => (base, Some(base.wrapping_add(n))),
+            Addressing::Register { option, shift } => {
+                let value = cpu.x(ins.rm.index());
+                let index = match option {
+                    2 => value as u32 as u64,
+                    6 => value as u32 as i32 as i64 as u64,
+                    _ => value,
+                };
+                (base.wrapping_add(index.wrapping_shl(shift as u32)), None)
+            }
+        },
+        Op::Pair {
+            offset,
+            writeback,
+            post,
+            ..
+        } => (
+            if post {
+                base
+            } else {
+                base.wrapping_add(offset)
+            },
+            writeback.then(|| base.wrapping_add(offset)),
+        ),
+        // SAFETY: the static handler tables are selected only for the
+        // matching validated private decoded operation/constant width.
+        _ => unsafe { std::hint::unreachable_unchecked() },
+    }
+}
+#[inline(always)]
+unsafe fn load_value<const N: usize>(p: *mut u8) -> u128 {
+    // The instantiated width is known at compilation; no u128 transport or
+    // helper call survives for scalar byte/half/word/doubleword instructions.
+    unsafe {
+        match N {
+            1 => p.read() as u128,
+            2 => u16::from_le(p.cast::<u16>().read_unaligned()) as u128,
+            4 => u32::from_le(p.cast::<u32>().read_unaligned()) as u128,
+            8 => u64::from_le(p.cast::<u64>().read_unaligned()) as u128,
+            16 => u128::from_le(p.cast::<u128>().read_unaligned()),
+            // SAFETY: the static handler tables are selected only for the
+            // matching validated private decoded operation/constant width.
+            _ => std::hint::unreachable_unchecked(),
+        }
+    }
+}
+#[inline(always)]
+unsafe fn store_value<const N: usize>(p: *mut u8, value: u128) {
+    unsafe {
+        match N {
+            1 => p.write(value as u8),
+            2 => p.cast::<u16>().write_unaligned((value as u16).to_le()),
+            4 => p.cast::<u32>().write_unaligned((value as u32).to_le()),
+            8 => p.cast::<u64>().write_unaligned((value as u64).to_le()),
+            16 => p.cast::<u128>().write_unaligned(value.to_le()),
+            // SAFETY: the static handler tables are selected only for the
+            // matching validated private decoded operation/constant width.
+            _ => std::hint::unreachable_unchecked(),
+        }
+    }
+}
+#[inline(never)]
+extern "rust-preserve-none" fn tail_memory<M: CpuMemory, const N: usize, const WRITE: bool>(
+    state: &mut TailState<'_, M>,
+    slot: usize,
+    executed: u64,
+) -> TailExit {
+    let ins = unsafe { &state.page.instructions.get_unchecked(slot).instruction };
+    let Op::MemoryImmediate { opc, vector, .. } = ins.op else {
+        // SAFETY: only MemoryImmediate dispatch selects this handler.
+        unsafe { std::hint::unreachable_unchecked() }
+    };
+    let (address, writeback) = memory_address(state.cpu, ins);
+    // This handler is selected only by the enabled, loan-owning table.
+    let data = unsafe { state.data.unwrap_unchecked() };
+    let Some(pointer) = data.lookup::<N, WRITE>(address) else {
+        if data.declined(address, WRITE) {
+            become tail_op::<M, 22>(state, slot, executed)
+        }
+        become tail_memory_slow(state, slot, executed)
+    };
+    let rd = ins.rd.index();
+    if WRITE {
+        let value = if N == 16 || vector {
+            state.cpu.vectors[rd]
+        } else {
+            state.cpu.x(rd) as u128
+        };
+        unsafe { store_value::<N>(pointer, value) };
+    } else {
+        let raw = unsafe { load_value::<N>(pointer) };
+        if N == 16 || vector {
+            state.cpu.vectors[rd] = raw;
+        } else {
+            let value = if opc >= 2 {
+                sign_extend(raw as u64, N as u32 * 8)
+            } else {
+                raw as u64
+            };
+            state
+                .cpu
+                .set_x(rd, if opc == 3 { value as u32 as u64 } else { value });
+        }
+    }
+    if let Some(value) = writeback {
+        state.cpu.put(ins.rn.index(), value, true, true);
+    }
+    state.cpu.pc = state.cpu.pc.wrapping_add(4);
+    let executed = executed.wrapping_add(1);
+    tail_next!(state, executed)
+}
+#[inline(never)]
+extern "rust-preserve-none" fn tail_pair<M: CpuMemory, const N: usize, const WRITE: bool>(
+    state: &mut TailState<'_, M>,
+    slot: usize,
+    executed: u64,
+) -> TailExit {
+    let ins = unsafe { &state.page.instructions.get_unchecked(slot).instruction };
+    let Op::Pair {
+        second,
+        vector,
+        signed,
+        ..
+    } = ins.op
+    else {
+        // SAFETY: only Pair dispatch selects this handler.
+        unsafe { std::hint::unreachable_unchecked() }
+    };
+    let (address, writeback) = memory_address(state.cpu, ins);
+    let data = unsafe { state.data.unwrap_unchecked() };
+    let Some(pointer) = data.lookup::<N, WRITE>(address) else {
+        if data.declined(address, WRITE) {
+            become tail_op::<M, 23>(state, slot, executed)
+        }
+        become tail_memory_slow(state, slot, executed)
+    };
+    let rd = ins.rd.index();
+    let second = second.index();
+    if WRITE {
+        let first = if N == 32 || vector {
+            state.cpu.vectors[rd]
+        } else {
+            state.cpu.x(rd) as u128
+        };
+        let other = if N == 32 || vector {
+            state.cpu.vectors[second]
+        } else {
+            state.cpu.x(second) as u128
+        };
+        unsafe {
+            match N {
+                8 => {
+                    store_value::<4>(pointer, first);
+                    store_value::<4>(pointer.add(4), other);
+                }
+                16 => {
+                    store_value::<8>(pointer, first);
+                    store_value::<8>(pointer.add(8), other);
+                }
+                32 => {
+                    store_value::<16>(pointer, first);
+                    store_value::<16>(pointer.add(16), other);
+                }
+                // SAFETY: the static handler tables are selected only for the
+                // matching validated private decoded operation/constant width.
+                _ => std::hint::unreachable_unchecked(),
+            }
+        }
+    } else {
+        let (first, other) = unsafe {
+            match N {
+                8 => (load_value::<4>(pointer), load_value::<4>(pointer.add(4))),
+                16 => (load_value::<8>(pointer), load_value::<8>(pointer.add(8))),
+                32 => (load_value::<16>(pointer), load_value::<16>(pointer.add(16))),
+                // SAFETY: the static handler tables are selected only for the
+                // matching validated private decoded operation/constant width.
+                _ => std::hint::unreachable_unchecked(),
+            }
+        };
+        if N == 32 || vector {
+            state.cpu.vectors[rd] = first;
+            state.cpu.vectors[second] = other;
+        } else {
+            state.cpu.set_x(
+                rd,
+                if signed {
+                    sign_extend(first as u64, 32)
+                } else {
+                    first as u64
+                },
+            );
+            state.cpu.set_x(
+                second,
+                if signed {
+                    sign_extend(other as u64, 32)
+                } else {
+                    other as u64
+                },
+            );
+        }
+    }
+    if let Some(value) = writeback {
+        state.cpu.put(ins.rn.index(), value, true, true);
+    }
+    state.cpu.pc = state.cpu.pc.wrapping_add(4);
+    let executed = executed.wrapping_add(1);
+    tail_next!(state, executed)
+}
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn tail_memory_slow<M: CpuMemory>(
+    state: &mut TailState<'_, M>,
+    slot: usize,
+    executed: u64,
+) -> TailExit {
+    let ins = unsafe { &state.page.instructions.get_unchecked(slot).instruction };
+    let (address, _) = memory_address(state.cpu, ins);
+    let (write, size, pair) = match ins.op {
+        Op::MemoryImmediate {
+            size, opc, vector, ..
+        } => (
+            if vector { opc & 1 == 0 } else { opc == 0 },
+            size as usize,
+            false,
+        ),
+        Op::Pair { size, load, .. } => (!load, size as usize * 2, true),
+        _ => unreachable!(),
+    };
+    let data = unsafe { state.data.unwrap_unchecked() };
+    data.before_checked();
+    let result = if pair {
+        state
+            .cpu
+            .execute_decoded::<M, 23>(ins, state.memory, state.budget - executed, state.flags)
+    } else {
+        state
+            .cpu
+            .execute_decoded::<M, 22>(ins, state.memory, state.budget - executed, state.flags)
+    };
+    if let Err(fault) = result {
+        return TailExit::Stop(state.cpu.slice_fault(fault, executed));
+    }
+    if write && state.memory.instruction_identity() != state.page.checked {
+        return TailExit::Page(executed + 1);
+    }
+    if size <= (PAGE_SIZE - (address & (PAGE_SIZE - 1))) as usize {
+        // SAFETY: canonical access completed and the complete operand is in one
+        // page. The slice loan, cold invalidation and LL/SC boundary own reuse.
+        if let Some(page) = unsafe { state.memory.interpreter_page(address, write) } {
+            data.admit(page);
+        } else {
+            data.decline(address, write);
+        }
+    }
+    let executed = executed.wrapping_add(1);
+    tail_next!(state, executed)
 }
 #[cold]
 #[inline(never)]
@@ -1279,6 +1727,9 @@ extern "rust-preserve-none" fn tail_decode<M: CpuMemory>(
     executed: u64,
 ) -> TailExit {
     let pc = state.cpu.pc;
+    if let Some(data) = state.data {
+        data.before_checked();
+    }
     if let Err(error) = state.page.decode_slot(state.memory, slot, pc, state.stats) {
         return TailExit::Stop(
             state
@@ -1307,6 +1758,13 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
     // and derives the slot from the low twelve PC bits, divided by four.
     unsafe { std::hint::assert_unchecked(slot < PAGE_WORDS && executed < state.budget) };
     let instruction = &state.page.instructions[slot].instruction;
+    if let Some(data) = state.data {
+        if matches!(TAG, 22 | 23) {
+            data.before_checked();
+        } else if matches!(TAG, 24 | 25) {
+            data.clear();
+        }
+    }
     let count = match state.cpu.execute_decoded::<M, TAG>(
         instruction,
         state.memory,
@@ -1404,6 +1862,132 @@ mod tests {
             )
         );
         assert_eq!(a.vectors, b.vectors);
+    }
+    #[test]
+    fn data_tlb_loops_keep_exact_budgets_state_and_tagged_addresses() {
+        for (load, store) in [
+            (0x39400020, 0x39000020),
+            (0x79400020, 0x79000020),
+            (0xb9400020, 0xb9000020),
+            (0xf9400020, 0xf9000020),
+        ] {
+            let words = [load, 0x91000400, store, 0xf1000442, 0x54ffff81, 0xd4000001];
+            for enabled in [false, true] {
+                for budget in 1..=32 {
+                    let mut actual = memory(&words);
+                    actual.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+                    let mut expected = actual.clone();
+                    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+                    cpu.set_interpreter_data_tlb(enabled);
+                    cpu.set_x(1, 0xab00_0000_0000_2000);
+                    cpu.set_x(2, 7);
+                    cpu.set_nzcv(11);
+                    let mut oracle = cpu.clone();
+                    let mut engine = super::super::Engine::default();
+                    loop {
+                        let a = cpu.run_with_engine(&mut engine, &mut actual, budget);
+                        let b = oracle.run_reference(&mut expected, budget);
+                        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                        equal(&cpu, &oracle);
+                        assert_eq!(
+                            actual.read_array::<16>(0x2000).unwrap(),
+                            expected.read_array::<16>(0x2000).unwrap()
+                        );
+                        if matches!(a, SliceOutcome::Syscall { .. }) {
+                            break;
+                        }
+                        assert!(matches!(a, SliceOutcome::Yield { .. }));
+                    }
+                    if let Some(data) = &engine.decoded.data {
+                        assert!(data.lookup::<8, true>(0x2000).is_none());
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn frozen_readonly_rw_pages_decline_each_direction_once_without_caching_bytes() {
+        let mut root = memory(&[
+            0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+        ]);
+        root.write_array(0x2000, 0u64.to_le_bytes()).unwrap();
+        let mut a = root.parallel_view(&mut Default::default()).unwrap();
+        let mut b = a.clone();
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut a, &mut b]) });
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x2000);
+        cpu.set_x(2, 100);
+        let mut engine = super::super::Engine::default();
+        assert!(matches!(
+            cpu.run_with_engine(&mut engine, &mut a, 501),
+            SliceOutcome::Syscall { instructions: 501 }
+        ));
+        assert_eq!(a.read_array::<8>(0x2000).unwrap(), 100u64.to_le_bytes());
+        assert_eq!(engine.decoded.data.as_ref().unwrap().declines.get(), 2);
+        b.write_array(0x2000, 200u64.to_le_bytes()).unwrap();
+        assert_eq!(a.read_array::<8>(0x2000).unwrap(), 200u64.to_le_bytes());
+    }
+    #[test]
+    fn admission_mode_is_part_of_the_derived_code_page_key() {
+        let mut root = memory(&[0xf9400020, 0x91000400, 0xf9000020, 0xd4000001]);
+        root.write_array(0x2000, 0u64.to_le_bytes()).unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x2000);
+        let mut engine = super::super::Engine::default();
+        for (i, enabled) in [true, false, true, false].into_iter().enumerate() {
+            cpu.pc = 0x1000;
+            cpu.set_interpreter_data_tlb(enabled);
+            assert!(matches!(
+                cpu.run_with_engine(&mut engine, &mut root, 4),
+                SliceOutcome::Syscall { instructions: 4 }
+            ));
+            assert_eq!(
+                root.read_array::<8>(0x2000).unwrap(),
+                (i as u64 + 1).to_le_bytes()
+            );
+        }
+        assert_eq!(
+            engine
+                .decoded
+                .slots
+                .iter()
+                .flatten()
+                .filter(|p| p.base == 0x1000)
+                .count(),
+            2
+        );
+    }
+    #[test]
+    fn warmed_task_cache_moves_only_after_its_page_loans_end() {
+        let words = [0xf9400020, 0x91000400, 0xf9000020, 0xd4000001];
+        let mut root = memory(&words);
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x2000);
+        assert!(matches!(
+            cpu.run_slice(&mut root, 4),
+            SliceOutcome::Syscall { instructions: 4 }
+        ));
+        assert!(cpu
+            .decoded
+            .data
+            .as_ref()
+            .unwrap()
+            .lookup::<8, true>(0x2000)
+            .is_none());
+        assert!(cpu.clone().decoded.data.is_none());
+        drop(root);
+        std::thread::spawn(move || {
+            let mut root = memory(&words);
+            root.write_array(0x2000, 200u64.to_le_bytes()).unwrap();
+            cpu.pc = 0x1000;
+            assert!(matches!(
+                cpu.run_slice(&mut root, 4),
+                SliceOutcome::Syscall { instructions: 4 }
+            ));
+            assert_eq!(root.read_array::<8>(0x2000).unwrap(), 201u64.to_le_bytes());
+        })
+        .join()
+        .unwrap();
     }
     #[test]
     fn decoded_forms_keep_width_and_register_roles() {

@@ -3,6 +3,17 @@
 use crate::{Access, Memory, MemoryError, PAGE_SIZE};
 use std::sync::atomic::Ordering;
 
+/// A software-checked page loan; no executable memory or MMU alias is needed.
+/// Pointers belong to the current CPU slice and retain their allocation provenance.
+#[derive(Clone, Copy, Debug)]
+pub struct InterpreterPage {
+    pub base: u64,
+    pub read: *const u8,
+    pub write: *mut u8,
+    pub stable: bool,
+}
+static INTERPRETER_ZERO: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+
 pub enum CpuSlice<'a, M> {
     Direct(&'a mut M),
     Shared(crate::SharedMemoryWrite<'a, M>),
@@ -96,6 +107,26 @@ pub(crate) unsafe fn native_span<M: CpuMemory + ?Sized>(
 }
 
 pub trait CpuMemory {
+    /// Cold admission for the current slice, not a per-instruction check.
+    fn interpreter_available(&self) -> bool {
+        false
+    }
+
+    /// Frozen-provider eligibility survives ordinary checked scalar accesses.
+    fn interpreter_stable(&self) -> bool {
+        false
+    }
+    /// Export only after a checked read or completed checked store. Software checks must prove
+    /// the complete operand lies in this 4KiB page before using either pointer.
+    /// # Safety
+    /// End all loans before leaving this slice, invoking an arbitrary callback,
+    /// or executing an exclusive operation. Before any checked access discard
+    /// unstable loans; stable loans survive only ordinary scalar accesses and
+    /// immutable instruction fetch. Never lend executable pages for writing.
+    unsafe fn interpreter_page(&mut self, _address: u64, _write: bool) -> Option<InterpreterPage> {
+        None
+    }
+
     /// Cold embedding capability: RAM and publication obey the host memory model.
     /// Unknown embeddings retain their existing abstract fence/transaction path.
     #[cfg(feature = "native-code")]
@@ -713,6 +744,55 @@ impl Memory {
 }
 
 impl CpuMemory for Memory {
+    fn interpreter_available(&self) -> bool {
+        self.shared.is_none() && !self.userfaults_active()
+    }
+
+    unsafe fn interpreter_page(&mut self, address: u64, write: bool) -> Option<InterpreterPage> {
+        if self.shared.is_some() || self.userfaults_active() {
+            return None;
+        }
+        let base = address & 0x00ff_ffff_ffff_f000;
+        let entry = self.translation(base)?;
+        let page = self.translated_page(entry);
+        if page.backing.is_some()
+            || page.bytes.shared().is_some()
+            || (write
+                && (!page.permissions.write
+                    || page.permissions.execute
+                    || !page.charge.write_ready()
+                    || std::sync::Arc::strong_count(&page.bytes) != 1))
+            || (!write && !page.permissions.read)
+        {
+            return None;
+        }
+        let pointer = match &*page.bytes {
+            crate::mmu::PageBytes::Zero if !write => {
+                page.charge.note_zero_read();
+                INTERPRETER_ZERO.as_ptr().cast_mut()
+            }
+            crate::mmu::PageBytes::Heap(bytes) => bytes.as_ptr().cast_mut(),
+            crate::mmu::PageBytes::Mapped { owner, offset, .. } => {
+                owner.kernel.as_ptr().wrapping_add(*offset)
+            }
+            _ => return None,
+        };
+        let readable = page.permissions.read;
+        // The completed canonical store already published this serial page's
+        // dirty/data revision. No observer can inspect it during this exclusive
+        // slice; charging another revision here would double-count that store.
+        Some(InterpreterPage {
+            base,
+            read: if readable {
+                pointer.cast_const()
+            } else {
+                std::ptr::null()
+            },
+            write: if write { pointer } else { std::ptr::null_mut() },
+            stable: false,
+        })
+    }
+
     #[cfg(feature = "native-code")]
     fn cpu_exclusive_read<T>(
         &mut self,
@@ -1255,5 +1335,69 @@ mod tests {
         let slice = peer.cpu_slice();
         assert!(matches!(slice, CpuSlice::Direct(_)));
         assert_eq!(slice.read_array::<8>(0x3000).unwrap(), [9; 8]);
+    }
+}
+
+#[cfg(test)]
+mod interpreter_page_tests {
+    use super::*;
+    use crate::Permissions;
+    #[test]
+    fn software_loans_keep_zero_cow_and_execute_rights_separate() {
+        let mut memory = Memory::default();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        let revision = memory.revision();
+        {
+            let page = unsafe { memory.interpreter_page(0x2000, false) }.unwrap();
+            assert!(!page.stable && page.write.is_null());
+            assert_eq!(unsafe { page.read.read() }, 0);
+        }
+        assert_eq!(memory.revision(), revision);
+        memory.write_array(0x2000, [7u8]).unwrap();
+        let peer = memory.clone();
+        assert!(unsafe { memory.interpreter_page(0x2000, true) }.is_none());
+        memory.write_array(0x2000, [9u8]).unwrap();
+        {
+            let page = unsafe { memory.interpreter_page(0x2000, true) }.unwrap();
+            unsafe { page.write.write(11) };
+        }
+        assert_eq!(peer.read_array::<1>(0x2000).unwrap(), [7]);
+        assert_eq!(memory.read_array::<1>(0x2000).unwrap(), [11]);
+        memory.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+        assert!(unsafe { memory.interpreter_page(0x2000, true) }.is_none());
+        assert!(unsafe { memory.interpreter_page(0x2000, false) }.is_some());
+    }
+    #[test]
+    fn writable_static_zero_loans_expire_before_materialization() {
+        let mut memory = Memory::default();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+        assert!(unsafe { crate::parallel::View::try_private_epoch(&mut [&mut view]) });
+        assert_eq!(view.read_array::<8>(0x2000).unwrap(), [0; 8]);
+        {
+            let page = unsafe { view.interpreter_page(0x2000, false) }.unwrap();
+            assert!(!page.stable);
+        }
+        view.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+        let page = unsafe { view.interpreter_page(0x2000, true) }.unwrap();
+        assert!(page.stable);
+        assert_eq!(unsafe { page.read.cast::<u64>().read_unaligned() }, 7);
+    }
+    #[test]
+    fn private_view_software_pointers_do_not_need_a_4k_hardware_alias() {
+        let mut memory = Memory::default();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0x2000, [3u8]).unwrap();
+        let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+        assert!(!view.interpreter_available());
+        assert!(unsafe { view.interpreter_page(0x2000, true) }.is_none());
+        assert!(unsafe { crate::parallel::View::try_private_epoch(&mut [&mut view]) });
+        view.write_array(0x2000, [5u8]).unwrap();
+        {
+            let page = unsafe { view.interpreter_page(0x2000, true) }.unwrap();
+            assert!(page.stable);
+            unsafe { page.write.write(13) };
+        }
+        assert_eq!(view.read_array::<1>(0x2000).unwrap(), [13]);
     }
 }

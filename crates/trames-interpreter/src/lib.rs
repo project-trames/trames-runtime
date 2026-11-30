@@ -31,6 +31,7 @@ mod compatibility;
 pub mod control;
 pub mod counter;
 mod crypto;
+mod data_tlb;
 mod extended;
 mod flags;
 mod floating;
@@ -67,6 +68,7 @@ pub struct Engine {
 
 #[derive(Default, Clone, Debug)]
 pub struct Cpu {
+    execution: trames_engine::ExecutionOptions,
     native_calls: bool,
     vulkan_calls: bool,
     video_calls: bool,
@@ -524,6 +526,10 @@ impl Cpu {
             NativeSystemRegister::Fpsr => std::mem::offset_of!(Self, fpsr),
         };
         offset as i64 - std::mem::offset_of!(Self, registers) as i64
+    }
+    /// Cold configuration; selects existing static memory handlers at slice entry.
+    pub fn set_interpreter_data_tlb(&mut self, enabled: bool) {
+        self.execution.interpreter_data_tlb = enabled;
     }
     pub fn run_slice(&mut self, memory: &mut impl CpuMemory, budget: u64) -> SliceOutcome {
         self.run_slice_with_engine(memory, budget, None)
@@ -1047,6 +1053,13 @@ mod native_tests {
 }
 
 impl trames_engine::Cpu for Cpu {
+    fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
+        self.execution = options;
+    }
+    fn inherit_exec(&mut self, parent: &Self) {
+        self.execution = parent.execution;
+    }
+
     type Engine = Engine;
     const FEATURES: trames_execution::Features = trames_execution::Features {
         hwcap: HWCAP,

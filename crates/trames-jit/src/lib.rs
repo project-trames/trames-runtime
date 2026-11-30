@@ -558,10 +558,12 @@ impl Backend for Cpu {
             statistics: statistics_from_environment().unwrap_or(options.statistics),
             ..options
         };
+        self.inner.set_execution_options(options);
         self.execution = Some(options);
     }
     fn inherit_exec(&mut self, parent: &Self) {
         self.execution = parent.execution;
+        self.inner.inherit_exec(&parent.inner);
     }
     fn set_native_calls(&mut self, enabled: bool) {
         self.inner.set_native_calls(enabled);

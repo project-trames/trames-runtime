@@ -53,3 +53,46 @@ fn millions_of_tail_transitions_fit_in_a_small_host_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn millions_of_memory_tail_transitions_fit_in_a_small_host_stack() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut memory = Memory::default();
+            memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            for (i, word) in [
+                0xf9400020u32,
+                0x91000400,
+                0xf9000020,
+                0xf1000442,
+                0x54ffff81,
+                0xd4000001,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                memory
+                    .write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+                    .unwrap();
+            }
+            memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(1, 0x2000);
+            cpu.set_x(2, 1_200_000);
+            assert!(matches!(
+                cpu.run_slice(&mut memory, 6_000_001),
+                SliceOutcome::Syscall {
+                    instructions: 6_000_001
+                }
+            ));
+            assert_eq!(
+                memory.read_array::<8>(0x2000).unwrap(),
+                1_200_000u64.to_le_bytes()
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

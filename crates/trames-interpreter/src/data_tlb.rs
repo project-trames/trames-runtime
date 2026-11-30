@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Worker-private software page loans; never executable or shared byte slices.
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use trames_memory::InterpreterPage;
+const SLOTS: usize = 512;
+const EMPTY: u64 = 1 << 57;
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    tag: u64,
+    pointer: *mut u8,
+}
+impl Entry {
+    const EMPTY: Self = Self {
+        tag: EMPTY,
+        pointer: std::ptr::null_mut(),
+    };
+}
+#[derive(Debug)]
+pub(super) struct DataTlb {
+    rows: Box<[Cell<Entry>; SLOTS * 2]>,
+    filled: RefCell<Vec<u16>>,
+    stable: Cell<bool>,
+    declined: [Cell<u64>; 2],
+    #[cfg(test)]
+    pub declines: Cell<usize>,
+}
+// Only derived rows are mutable. The slice loan clears them on unwind before
+// execution may be resumed; no architectural state is protected by these cells.
+impl std::panic::RefUnwindSafe for DataTlb {}
+impl std::panic::UnwindSafe for DataTlb {}
+impl Default for DataTlb {
+    fn default() -> Self {
+        Self {
+            rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
+            filled: RefCell::new(Vec::with_capacity(SLOTS * 2)),
+            stable: Cell::new(false),
+            declined: [Cell::new(EMPTY), Cell::new(EMPTY)],
+            #[cfg(test)]
+            declines: Cell::new(0),
+        }
+    }
+}
+impl DataTlb {
+    #[inline(always)]
+    pub fn lookup<const N: usize, const WRITE: bool>(&self, address: u64) -> Option<*mut u8> {
+        let clean = address & 0x00ff_ffff_ffff_ffff;
+        let index = (((clean >> 12) ^ (clean >> 21)) as usize & (SLOTS - 1))
+            + if WRITE { SLOTS } else { 0 };
+        // SAFETY: the bounded mask and bank offset cover exactly these rows.
+        let row = unsafe { self.rows.get_unchecked(index) }.get();
+        let delta = clean.wrapping_sub(row.tag);
+        let check = if N == 1 {
+            delta
+        } else {
+            (delta & 0x7fff_ffff_ffff_ffff).wrapping_add(N as u64 - 1)
+        };
+        (check < 4096).then(|| row.pointer.wrapping_byte_add(clean as usize))
+    }
+    pub fn clear(&self) {
+        for slot in self.filled.borrow_mut().drain(..) {
+            self.rows[slot as usize].set(Entry::EMPTY);
+        }
+        self.stable.set(false);
+        for page in &self.declined {
+            page.set(EMPTY);
+        }
+    }
+    #[inline(always)]
+    pub fn declined(&self, address: u64, write: bool) -> bool {
+        self.declined[write as usize].get() == address & 0x00ff_ffff_ffff_f000
+    }
+    pub fn decline(&self, address: u64, write: bool) {
+        // Cache export eligibility only within a frozen provider. Every actual
+        // access still runs canonical permissions, EOF and region ownership.
+        if self.stable.get() {
+            #[cfg(test)]
+            self.declines.set(self.declines.get() + 1);
+            self.declined[write as usize].set(address & 0x00ff_ffff_ffff_f000);
+        }
+    }
+    pub fn before_checked(&self) {
+        if !self.stable.get() {
+            self.clear();
+        }
+    }
+    pub fn admit(&self, page: InterpreterPage) {
+        let slot = (((page.base >> 12) ^ (page.base >> 21)) as usize) & (SLOTS - 1);
+        for (index, pointer) in [(slot, page.read.cast_mut()), (slot + SLOTS, page.write)] {
+            if pointer.is_null() {
+                continue;
+            }
+            if self.rows[index].get().tag == EMPTY {
+                self.filled.borrow_mut().push(index as u16);
+            }
+            self.rows[index].set(Entry {
+                tag: page.base,
+                pointer: pointer.wrapping_byte_sub(page.base as usize),
+            });
+        }
+        self.stable.set(page.stable);
+    }
+    pub fn borrow(owner: &Rc<Self>, stable: bool) -> Loan {
+        owner.clear();
+        owner.stable.set(stable);
+        Loan {
+            owner: Rc::clone(owner),
+        }
+    }
+}
+pub(super) struct Loan {
+    owner: Rc<DataTlb>,
+}
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.owner.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn colliding_adjacent_tags_and_empty_rows_never_admit_wrapped_ranges() {
+        let data = DataTlb::default();
+        assert!(data.lookup::<1, false>(0).is_none());
+        let mut bytes = [0u8; 4096];
+        for base in [0, 0x1ffff000, 0x20000000, 0x00ff_ffff_ffff_f000] {
+            data.admit(InterpreterPage {
+                base,
+                read: bytes.as_ptr(),
+                write: bytes.as_mut_ptr(),
+                stable: true,
+            });
+            assert_eq!(
+                data.lookup::<8, true>(base + 4088),
+                Some(bytes.as_mut_ptr().wrapping_add(4088))
+            );
+            assert!(data.lookup::<8, true>(base + 4089).is_none());
+            assert!(data.lookup::<16, false>(base.wrapping_sub(1)).is_none());
+            assert_eq!(
+                data.lookup::<1, false>(base | 0xab00_0000_0000_0000),
+                Some(bytes.as_mut_ptr())
+            );
+        }
+        data.clear();
+        assert!(data.filled.borrow().is_empty());
+        assert!(data.lookup::<1, false>(0x20000000).is_none());
+    }
+    #[test]
+    fn declined_exports_cache_no_access_result_and_end_with_the_slice() {
+        let data = Rc::new(DataTlb::default());
+        data.decline(0x2000, false);
+        assert!(!data.declined(0x2000, false));
+        {
+            let _loan = DataTlb::borrow(&data, true);
+            data.decline(0x2000, false);
+            data.before_checked();
+            assert!(data.declined(0xab00_0000_0000_2000, false));
+            assert!(!data.declined(0x2000, true));
+            assert!(!data.declined(0x3000, false));
+            assert!(data.lookup::<8, false>(0x2000).is_none());
+        }
+        assert!(!data.declined(0x2000, false));
+    }
+    #[test]
+    fn loan_unwind_and_unstable_helpers_erase_every_borrowed_pointer() {
+        let data = Rc::new(DataTlb::default());
+        let mut bytes = [0u8; 4096];
+        let page = InterpreterPage {
+            base: 0x2000,
+            read: bytes.as_ptr(),
+            write: bytes.as_mut_ptr(),
+            stable: false,
+        };
+        data.admit(page);
+        data.before_checked();
+        assert!(data.lookup::<8, true>(0x2000).is_none());
+        let result = std::panic::catch_unwind({
+            let data = data.clone();
+            move || {
+                let _loan = DataTlb::borrow(&data, true);
+                data.admit(InterpreterPage {
+                    stable: true,
+                    ..page
+                });
+                data.before_checked();
+                assert!(data.lookup::<8, false>(0x2000).is_some());
+                panic!("borrowed CPU slice unwind");
+            }
+        });
+        assert!(result.is_err());
+        assert!(data.lookup::<8, true>(0x2000).is_none());
+        assert!(data.lookup::<8, false>(0x2000).is_none());
+    }
+}

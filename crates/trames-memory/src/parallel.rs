@@ -1206,6 +1206,79 @@ impl View {
 }
 
 impl CpuMemory for View {
+    fn interpreter_stable(&self) -> bool {
+        !self.hardware_mode && !self.userfaults_active()
+    }
+
+    fn interpreter_available(&self) -> bool {
+        self.private_mode != PrivateMode::Guarded
+            && !self.hardware_mode
+            && !self.userfaults_active()
+    }
+
+    unsafe fn interpreter_page(
+        &mut self,
+        address: u64,
+        write: bool,
+    ) -> Option<crate::InterpreterPage> {
+        if self.hardware_mode || self.userfaults_active() {
+            return None;
+        }
+        let base = address & 0x00ff_ffff_ffff_f000;
+        let frame = self
+            .frame(base, if write { Access::Write } else { Access::Read })
+            .ok()?;
+        if frame.backed
+            || frame.error.is_some()
+            || (!write && !frame.permissions.read)
+            || (write
+                && (!frame.permissions.write
+                    || frame.permissions.execute
+                    || frame.write_error.is_some()
+                    || !frame.charge.write_ready()
+                    || self.snapshot.account.pressure_possible()
+                    || crate::CgroupMemoryTarget::active()
+                    || self.private_mode != PrivateMode::Exclusive))
+        {
+            return None;
+        }
+        let mut stable = true;
+        let pointer = if let Some(bytes) = &frame.bytes.constant {
+            if write {
+                return None;
+            }
+            bytes.as_ptr().cast_mut()
+        } else {
+            if self.private_mode as u8 & frame.private_access == 0 {
+                return None;
+            }
+            let storage = frame.bytes.mutable()?;
+            if write {
+                let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
+                // Materialize zero storage inside the canonical private guard.
+                let _ = guard.write(0, PAGE_SIZE as usize);
+            } else {
+                frame.charge.note_zero_read();
+                // A writable zero page currently points at static ZERO. A
+                // checked store can materialize different bytes even when its
+                // later write export is declined (for example under pressure).
+                stable = !frame.permissions.write || !storage.unmaterialized_zero();
+            }
+            unsafe { storage.private_raw_base(write) }?
+        };
+        Some(crate::InterpreterPage {
+            base,
+            read: if frame.permissions.read {
+                pointer.cast_const()
+            } else {
+                std::ptr::null()
+            },
+            write: if write { pointer } else { std::ptr::null_mut() },
+            stable,
+        })
+    }
+
     #[cfg(feature = "native-code")]
     fn cpu_exclusive_read<T>(
         &mut self,

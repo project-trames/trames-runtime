@@ -222,6 +222,22 @@ impl MutablePage {
         // cold physical-export contract. Hardware actors never modify Bytes.
         unsafe { &*self.bytes.get() }
     }
+    /// Private-epoch software loan. The caller proves frozen exclusive/read-only
+    /// ownership; no hardware fault boundary or byte reference is exported.
+    pub(super) unsafe fn private_raw_base(&self, write: bool) -> Option<*mut u8> {
+        match self.storage() {
+            Bytes::Heap(bytes) => Some(bytes.as_ptr().cast::<u8>().cast_mut()),
+            Bytes::Mapped { owner, offset, .. } => {
+                Some(owner.kernel.as_ptr().wrapping_add(*offset))
+            }
+            Bytes::Zero(zero) => match zero.storage.get() {
+                Some(bytes) => Some(bytes.pointer().cast::<u8>().cast_mut()),
+                None if !write => Some(ZERO.as_ptr().cast_mut()),
+                None => None,
+            },
+            _ => None,
+        }
+    }
     pub(crate) fn native_page_resident(&self) -> Result<u8, crate::MemoryError> {
         let storage = {
             let _regions = self.lock_regions(u64::MAX);
