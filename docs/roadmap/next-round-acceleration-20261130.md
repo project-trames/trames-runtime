@@ -24,7 +24,7 @@ remain supported. Ordinary accesses never parse configuration.
 
 | Track | Subphases | Status |
 | --- | --- | --- |
-| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phase 0 delivered; Phase 1 delivered by this commit; Phase 2 source prepared and cross-host compilation passed, not yet delivered |
+| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–2 delivered; Phase 3 source preparation remains separate, Phase 4 pending |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | Pending |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
@@ -99,3 +99,31 @@ stack names, confined Linux openat2, original FD/stat reuse and cheap fresh ACL
 observations. A universal ctime-only cache is not sound on coarse kernels; its
 qualified-provider gap and primary kernel evidence are recorded in the phase-2
 candidate notes. No phase-2 code was linked into phase-1 measurements.
+
+## VFS Phase 2 delivery
+
+[Implementation, raw evidence, misses and rollback](../validation/vfs-phase2-20261130.md).
+Host identity/name hits avoid redundant exclusive writes and cache generation
+churn; native FD/stat reuse, stack names, confined Linux openat2 and small fresh
+ACL buffers are enabled. Complete initial suites 1321 Apple / 1330 Linux pass;
+final affected suites 43/52 and disabled-mode suites 43/52, strict lint, four
+products and both iOS targets pass. Unchanged Swift evidence is reused.
+
+Formal M2 stat: Apple 128014 -> 137448 ops/s (1.074x, **3x target missed**), Linux
+21715 -> 69089 (3.182x, passes). Four-worker aggregate: 1.573x / 4.461x; positive
+but non-linear scaling. M5 stat/open: Apple 1.100x/1.075x, Linux 4.425x/4.755x.
+Both hosts now allocate 23 times / 426 cumulative bytes per M2 stat. Fresh ACL
+observations remain; universal ctime qualification is unimplemented. TLS cache
+can retain 16 metadata FDs/root grants per idle worker. M2 process RSS Apple
++0.094MiB, Linux approximately unchanged.
+
+Apple private M3 read/pread is 2.6%/5.5% slower in the formal cohorts despite
+unchanged private-read source. Preserve the miss and controls without assigning
+an unproved cause, keep enabled and continue. Linux cycle 0 overlapped a syscall
+diagnostic, retained/excluded in full and replaced by cycle 4; formal four-cohort
+sets stay balanced. No builds/tests overlap timing. Phase 3 remains unstaged and
+was not compiled into this delivery's products or frozen hot benchmark.
+
+Supplementary isolated Apple M3 four alternating controls yield 1.017x read /
+1.008x pread; the formal negative cohort remains the acceptance record. The
+regression does not reproduce in that control and its physical cause is unproved.

@@ -289,3 +289,30 @@ fn exec_by_retained_fd_refreshes_native_acl_before_the_execute_permission_check(
         Err(Errno(13))
     ));
 }
+
+#[test]
+fn equal_ctime_observation_does_not_hide_an_independent_acl_change() {
+    let root = Fixture::new();
+    std::fs::write(root.0.join("file"), b"data").unwrap();
+    let mut v = root.vfs(false);
+    let fd = v.open_at(AT_FDCWD, b"/host/file", 0, 0).unwrap();
+    let open = v.descriptor(fd).unwrap().open;
+    let (file, node) = {
+        let open = open.borrow();
+        (open.host_file.clone().unwrap(), open.node.clone().unwrap())
+    };
+    let name = CString::new(acl::ACCESS).unwrap();
+    let native = xattr::Native::new(&file).unwrap();
+    native.write(&name, Some(&value(USER, GROUP)), 0).unwrap();
+    let observation = file.native_stat().unwrap();
+    refresh(&file, &node, &observation).unwrap();
+    let first = node.borrow().xattrs.get(acl::ACCESS).unwrap().clone();
+    native
+        .write(&name, Some(&value(USER + 1, GROUP)), 0)
+        .unwrap();
+    // Deliberately replay the same timestamp observation: coarse kernels may
+    // expose exactly this state, so timestamp equality is not an ACL proof.
+    refresh(&file, &node, &observation).unwrap();
+    let second = node.borrow().xattrs.get(acl::ACCESS).unwrap().clone();
+    assert_ne!(first, second);
+}

@@ -73,12 +73,12 @@ impl XattrTarget {
         let filter = name.is_none() && !v.credentials.has_cap(capabilities::SYS_ADMIN);
         if capacity == 0 && !filter {
             return native
-                .read(name.as_ref(), &mut [])
+                .read(name.as_deref(), &mut [])
                 .map(|n| FileValue::Count(n.min(65536) as u64));
         }
         let limit = if filter { 65536 } else { capacity };
         let mut bytes = vec![0; limit];
-        let count = match native.read(name.as_ref(), &mut bytes) {
+        let count = match native.read(name.as_deref(), &mut bytes) {
             Err(Errno(34)) if limit == 65536 => return Err(Errno(7)),
             other => other?,
         };
@@ -164,7 +164,7 @@ fn xattr_error() -> Errno {
 pub(super) struct Native<'a> {
     file: &'a File,
     #[cfg(not(target_vendor = "apple"))]
-    path: Option<CString>,
+    path: Option<MetadataPath>,
 }
 impl<'a> Native<'a> {
     pub(super) fn new(file: &'a OpenFile) -> Result<Self> {
@@ -185,7 +185,7 @@ impl<'a> Native<'a> {
             path,
         })
     }
-    pub(super) fn read(&self, name: Option<&CString>, bytes: &mut [u8]) -> Result<usize> {
+    pub(super) fn read(&self, name: Option<&CStr>, bytes: &mut [u8]) -> Result<usize> {
         let fd = self.file.as_raw_fd();
         let data = if bytes.is_empty() {
             std::ptr::null_mut()

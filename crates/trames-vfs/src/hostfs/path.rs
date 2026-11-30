@@ -64,9 +64,9 @@ impl Position {
                 node: node.clone(),
                 file: node.host.get().ok_or(Errno(2))?.any_file()?,
             }),
-            Base::Child(parent, name) => {
-                host.lookup_capability(fs, key, &parent.file.file, &component(name)?)?
-            }
+            Base::Child(parent, name) => with_c_path(name, |name| {
+                host.lookup_capability(fs, key, &parent.file.file, name)
+            })?,
         };
         // Concurrent users reconcile one operation-owned result. Failed
         // lookups are not cached: a subsequent CREATE must see its new inode.
@@ -74,7 +74,7 @@ impl Position {
         Ok(self.pinned.get().unwrap().clone())
     }
     pub(crate) fn child(&self, name: &[u8]) -> Result<Arc<Self>> {
-        component(name)?;
+        validate_component(name)?;
         let parent = self.pinned.get().ok_or(Errno(5))?.clone();
         Ok(Arc::new(Self {
             base: Base::Child(parent, name.to_vec()),
@@ -158,13 +158,14 @@ impl HostFs {
         fs: &FsHandle,
         key: &[u8],
         parent: &File,
-        name: &CString,
+        name: &CStr,
     ) -> Result<Arc<Pinned>> {
         let file = Arc::new(OpenFile {
             file: open_at(parent, name, metadata_flags(), 0)?,
             root: self.root.clone(),
         });
         let meta = file.native_stat()?;
+        #[cfg(target_vendor = "apple")]
         let file = if meta.st_mode as u32 & 0o170000 == 0o040000 {
             // Darwin O_EVTONLY loses fstat access after rmdir. A search-only
             // directory capability retains Linux O_PATH's directory identity.
@@ -184,7 +185,7 @@ impl HostFs {
         } else {
             file
         };
-        let node = self.lookup_metadata(fs, key, meta, Some((parent, name)))?;
+        let node = self.lookup_metadata(fs, key, meta, Some((parent, name)), Some(&file))?;
         node.host.get().unwrap().state.lock().unwrap().metadata = Arc::downgrade(&file);
         Ok(Arc::new(Pinned { node, file }))
     }
@@ -193,9 +194,9 @@ impl HostFs {
         fs: &FsHandle,
         key: &[u8],
         file: Arc<OpenFile>,
-        link: Option<(&File, &CString)>,
+        link: Option<(&File, &CStr)>,
     ) -> Result<NodeRef> {
-        let node = self.lookup_metadata(fs, key, file.native_stat()?, link)?;
+        let node = self.lookup_metadata(fs, key, file.native_stat()?, link, Some(&file))?;
         node.host.get().unwrap().state.lock().unwrap().metadata = Arc::downgrade(&file);
         Ok(node)
     }

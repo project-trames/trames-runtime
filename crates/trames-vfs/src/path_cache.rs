@@ -31,6 +31,39 @@ impl From<BTreeMap<Vec<u8>, NodeRef>> for Index {
     }
 }
 impl Index {
+    #[cfg(all(test, feature = "hostfs", unix))]
+    pub(super) fn generation_for_test(&self) -> u64 {
+        self.generation
+    }
+    /// Caller already owns the candidate node. The cached Weak keeps its
+    /// allocation from reuse, so identity comparison needs no strong RMW.
+    #[cfg(all(feature = "hostfs", unix))]
+    pub(super) fn points_to(&self, key: &[u8], node: &NodeRef) -> bool {
+        let hash = key.iter().fold(self.identity, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let slot = &mut cache[hash as usize & (SLOTS - 1)];
+            if let Some(entry) = slot.as_ref().filter(|e| {
+                e.owner == self.identity && e.generation == self.generation && e.key == key
+            }) {
+                return entry
+                    .node
+                    .as_ref()
+                    .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(node));
+            }
+            let current = self.entries.get(key);
+            let matches = current.is_some_and(|current| Arc::ptr_eq(current, node));
+            *slot = Some(Entry {
+                owner: self.identity,
+                generation: self.generation,
+                key: key.to_vec(),
+                node: current.map(Arc::downgrade),
+            });
+            matches
+        })
+    }
     pub(super) fn cached(&self, key: &[u8]) -> Option<NodeRef> {
         let hash = key.iter().fold(self.identity, |h, b| {
             (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)

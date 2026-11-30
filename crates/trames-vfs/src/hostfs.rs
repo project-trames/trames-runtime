@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Explicit directory capabilities. No host pathname is inferred from guest input.
 use super::*;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+mod path_syscalls;
+#[cfg(target_os = "linux")]
+use path_syscalls::open_beneath;
+use path_syscalls::with_c_path;
 use std::fs::{File, Metadata};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, Mutex};
+#[cfg(target_os = "linux")]
+mod metadata_cache;
 pub(super) mod native_wait;
 pub(super) mod notify;
 mod path;
@@ -42,10 +48,20 @@ fn status(result: libc::c_int) -> Result<()> {
         Ok(())
     }
 }
+fn validate_component(name: &[u8]) -> Result<()> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        return Err(Errno(22));
+    }
+    if name.contains(&0) {
+        return Err(Errno(22));
+    }
+    Ok(())
+}
 fn component(name: &[u8]) -> Result<CString> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(Errno(22));
     }
+    // CString's slice constructor reserves its terminator in the same allocation.
     CString::new(name).map_err(|_| Errno(22))
 }
 fn metadata_flags() -> i32 {
@@ -68,7 +84,7 @@ fn directory_flags() -> i32 {
         libc::O_PATH | libc::O_DIRECTORY
     }
 }
-fn open_at(parent: &File, name: &CString, flags: i32, mode: u32) -> Result<File> {
+fn open_at(parent: &File, name: &CStr, flags: i32, mode: u32) -> Result<File> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let nofollow = if flags & (libc::O_NOFOLLOW_ANY | libc::O_SYMLINK) != 0 {
         0
@@ -93,10 +109,10 @@ fn open_at(parent: &File, name: &CString, flags: i32, mode: u32) -> Result<File>
     // SAFETY: openat returned a fresh owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-fn meta_at(parent: &File, name: &CString) -> Result<libc::stat> {
+fn meta_at(parent: &File, name: &CStr) -> Result<libc::stat> {
     meta_at_flags(parent, name, libc::AT_SYMLINK_NOFOLLOW)
 }
-fn meta_at_flags(parent: &File, name: &CString, flags: i32) -> Result<libc::stat> {
+fn meta_at_flags(parent: &File, name: &CStr, flags: i32) -> Result<libc::stat> {
     let mut out = std::mem::MaybeUninit::uninit();
     // SAFETY: one initialized stat on success, retained directory, valid name.
     status(unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), out.as_mut_ptr(), flags) })?;
@@ -106,6 +122,7 @@ fn meta_at_flags(parent: &File, name: &CString, flags: i32) -> Result<libc::stat
 pub(super) struct Root {
     directory: File,
     readonly: bool,
+    fast: bool,
     uid: (u32, u32),
     gid: (u32, u32),
 }
@@ -149,74 +166,97 @@ impl Root {
         Ok(id)
     }
     fn metadata(&self, key: &[u8]) -> Result<libc::stat> {
+        let relative = self.relative(key)?;
         #[cfg(target_vendor = "apple")]
         {
-            // The SDK's AT_SYMLINK_NOFOLLOW_ANY rejects native symlinks in
-            // ancestors while still reporting a final link itself. Resolve
-            // relative to the retained grant in one syscall, not open+stat+close
-            // per lookup. Guest symlink interpretation remains in the VFS.
-            const AT_SYMLINK_NOFOLLOW_ANY: i32 = 0x0800;
-            let key = &key[key.iter().position(|&b| b != b'/').unwrap_or(key.len())..];
-            if key
-                .split(|&b| b == b'/')
-                .any(|part| part == b"." || part == b"..")
-            {
-                return Err(Errno(22));
-            }
-            let name =
-                CString::new(if key.is_empty() { b"." } else { key }).map_err(|_| Errno(22))?;
-            match meta_at_flags(
-                &self.directory,
-                &name,
-                libc::AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY,
-            ) {
-                // Older Darwin kernels can keep the established capability
-                // walk when they do not recognize this flag.
+            const NOFOLLOW_ANY: i32 = 0x0800;
+            let invoke = |name: &CStr| {
+                meta_at_flags(
+                    &self.directory,
+                    name,
+                    libc::AT_SYMLINK_NOFOLLOW | NOFOLLOW_ANY,
+                )
+            };
+            let result = if self.fast {
+                with_c_path(relative, invoke)
+            } else {
+                invoke(&CString::new(relative).map_err(|_| Errno(22))?)
+            };
+            match result {
                 Err(Errno(22)) => {}
                 result => return result,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.fast {
+            let (prefix, name) = Self::split_parent(relative);
+            if prefix.is_empty() {
+                return with_c_path(name, |name| meta_at(&self.directory, name));
+            }
+            let fast = with_c_path(prefix, |prefix| {
+                Ok(open_beneath(&self.directory, prefix, directory_flags()))
+            })?;
+            if let Some(parent) = fast {
+                return with_c_path(name, |name| meta_at(&parent?, name));
             }
         }
         let (parent, name) = self.parent(key)?;
         meta_at(&parent, &name)
     }
-    fn parent(&self, key: &[u8]) -> Result<(Parent<'_>, CString)> {
-        let mut pieces = key
+    fn relative<'a>(&self, key: &'a [u8]) -> Result<&'a [u8]> {
+        if key
             .split(|&b| b == b'/')
-            .filter(|part| !part.is_empty())
-            .map(component)
-            .collect::<Result<Vec<_>>>()?;
-        let name = pieces.pop().unwrap_or_else(|| CString::new(".").unwrap());
-        if pieces.is_empty() {
+            .any(|part| part == b"." || part == b"..")
+        {
+            return Err(Errno(22));
+        }
+        let start = key.iter().position(|&b| b != b'/').unwrap_or(key.len());
+        let end = key
+            .iter()
+            .rposition(|&b| b != b'/')
+            .map_or(start, |at| at + 1);
+        let key = &key[start..end];
+        Ok(if key.is_empty() { b"." } else { key })
+    }
+    fn split_parent(key: &[u8]) -> (&[u8], &[u8]) {
+        key.iter()
+            .rposition(|&b| b == b'/')
+            .map_or((b"".as_slice(), key), |at| (&key[..at], &key[at + 1..]))
+    }
+    fn parent(&self, key: &[u8]) -> Result<(Parent<'_>, CString)> {
+        let relative = self.relative(key)?;
+        let (prefix, leaf) = Self::split_parent(relative);
+        let name = CString::new(leaf).map_err(|_| Errno(22))?;
+        if prefix.is_empty() {
             return Ok((Parent::Root(&self.directory), name));
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_vendor = "apple")]
         {
-            let path = pieces
-                .iter()
-                .map(|part| part.as_bytes())
-                .collect::<Vec<_>>()
-                .join(&b'/');
-            let path = CString::new(path).unwrap();
-            // The native name resolver rejects symlinks at every component in
-            // one lookup. No check-then-open or per-component descriptor churn.
-            let directory = open_at(
-                &self.directory,
-                &path,
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY,
-                0,
-            )?;
+            let directory = with_c_path(prefix, |path| {
+                open_at(
+                    &self.directory,
+                    path,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY,
+                    0,
+                )
+            })?;
             Ok((Parent::Open(directory), name))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_vendor = "apple"))]
         {
+            #[cfg(target_os = "linux")]
+            if self.fast {
+                if let Some(directory) = with_c_path(prefix, |prefix| {
+                    Ok(open_beneath(&self.directory, prefix, directory_flags()))
+                })? {
+                    return Ok((Parent::Open(directory?), name));
+                }
+            }
             let mut directory = Parent::Root(&self.directory);
-            for part in pieces {
-                directory = Parent::Open(open_at(
-                    &directory,
-                    &part,
-                    libc::O_RDONLY | libc::O_DIRECTORY,
-                    0,
-                )?);
+            for part in prefix.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+                directory = Parent::Open(with_c_path(part, |part| {
+                    open_at(&directory, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+                })?);
             }
             Ok((directory, name))
         }
@@ -225,18 +265,21 @@ impl Root {
         if access != 0 && self.readonly {
             return Err(Errno(30));
         }
-        let (parent, name) = self.parent(key)?;
         let flags = match access {
             0 => libc::O_RDONLY,
             1 => libc::O_WRONLY,
             _ => libc::O_RDWR,
-        };
-        open_at(
-            &parent,
-            &name,
-            flags | if directory { libc::O_DIRECTORY } else { 0 },
-            0,
-        )
+        } | if directory { libc::O_DIRECTORY } else { 0 };
+        #[cfg(target_os = "linux")]
+        if self.fast {
+            if let Some(file) = with_c_path(self.relative(key)?, |name| {
+                Ok(open_beneath(&self.directory, name, flags))
+            })? {
+                return file;
+            }
+        }
+        let (parent, name) = self.parent(key)?;
+        open_at(&parent, &name, flags, 0)
     }
     fn writable(&self) -> Result<()> {
         if self.readonly {
@@ -251,12 +294,30 @@ pub(super) struct OpenFile {
     root: Arc<Root>,
 }
 #[cfg(not(target_vendor = "apple"))]
-fn metadata_path(file: &File) -> Result<Option<CString>> {
-    // SAFETY: the borrowed original descriptor stays owned by the caller.
+struct MetadataPath([u8; 32]);
+#[cfg(not(target_vendor = "apple"))]
+impl MetadataPath {
+    fn as_ptr(&self) -> *const libc::c_char {
+        self.0.as_ptr().cast()
+    }
+}
+#[cfg(not(target_vendor = "apple"))]
+fn metadata_path(file: &File) -> Result<Option<MetadataPath>> {
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     status(flags)?;
-    Ok((flags & libc::O_PATH != 0)
-        .then(|| CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap()))
+    if flags & libc::O_PATH == 0 {
+        return Ok(None);
+    }
+    use std::io::Write as _;
+    let mut path = MetadataPath([0; 32]);
+    // An i32 FD and this literal fit within 31 bytes; the last stays NUL.
+    write!(
+        std::io::Cursor::new(&mut path.0[..31]),
+        "/proc/self/fd/{}",
+        file.as_raw_fd()
+    )
+    .map_err(errno)?;
+    Ok(Some(path))
 }
 impl OpenFile {
     fn chmod(&self, mode: u32) -> Result<()> {
@@ -297,10 +358,17 @@ impl OpenFile {
         posix_acl::refresh(self, node, &native)?;
         let stat = encode_stat(&self.root, &native);
         let word = |offset| u32::from_le_bytes(stat[offset..offset + 4].try_into().unwrap());
-        let mut state = node.borrow_mut();
-        state.mode = word(16);
-        state.uid = word(24);
-        state.gid = word(28);
+        let (mode, uid, gid) = (word(16), word(24), word(28));
+        let changed = {
+            let state = node.borrow();
+            state.mode != mode || state.uid != uid || state.gid != gid
+        };
+        if changed {
+            let mut state = node.borrow_mut();
+            state.mode = mode;
+            state.uid = uid;
+            state.gid = gid;
+        }
         Ok(())
     }
     pub fn stat(&self) -> Result<[u8; 128]> {
@@ -371,7 +439,6 @@ fn creation_mode(parent: &File, mode: u32, umask: u32) -> Result<u32> {
     Ok(mode & !umask)
 }
 struct FileState {
-    key: Vec<u8>,
     handles: [Vec<std::sync::Weak<OpenFile>>; 4],
     metadata: std::sync::Weak<OpenFile>,
 }
@@ -402,13 +469,14 @@ pub(super) struct HostFile {
     root: Arc<Root>,
     identity: (u64, u64),
     directory: bool,
+    key: parking_lot::RwLock<Vec<u8>>,
     state: Mutex<FileState>,
     length: AtomicU64,
     length_generation: AtomicU64,
 }
 impl HostFile {
     pub fn key_hint(&self) -> Vec<u8> {
-        self.state.lock().unwrap().key.clone()
+        self.key.read().clone()
     }
     pub(super) fn matches_stat(&self, stat: &[u8; 128]) -> bool {
         stat[..8] == self.identity.0.to_le_bytes() && stat[8..16] == self.identity.1.to_le_bytes()
@@ -440,7 +508,7 @@ impl HostFile {
             },
         });
         if matches!(node.borrow().content, Content::Symlink(_)) {
-            let (parent, name) = self.root.parent(&self.state.lock().unwrap().key)?;
+            let (parent, name) = self.root.parent(&self.key.read())?;
             // SAFETY: two initialized timespecs and anchored link pathname.
             status(unsafe {
                 libc::utimensat(
@@ -494,7 +562,7 @@ impl HostFile {
     // A new guest open always goes through native open admission. Retained
     // descriptors/mappings subsequently use the original native inode.
     pub fn acquire(&self, access: u32) -> Result<Arc<OpenFile>> {
-        let key = self.state.lock().unwrap().key.clone();
+        let key = self.key.read().clone();
         let file = self.root.open(&key, access, self.directory)?;
         self.retain(file, access)
     }
@@ -583,7 +651,7 @@ impl HostFile {
         file.map_or_else(|| self.pin_path(), Ok)
     }
     pub(super) fn pin_path(&self) -> Result<Arc<OpenFile>> {
-        let (parent, name) = self.root.parent(&self.state.lock().unwrap().key)?;
+        let (parent, name) = self.root.parent(&self.key.read())?;
         let file = if self.directory {
             match open_at(&parent, &name, directory_flags(), 0) {
                 Err(Errno(13)) => open_at(&parent, &name, metadata_flags(), 0)?,
@@ -611,7 +679,7 @@ struct Entry {
 }
 pub(super) struct HostFs {
     root: Arc<Root>,
-    entries: Mutex<BTreeMap<(u64, u64), Entry>>,
+    entries: parking_lot::RwLock<BTreeMap<(u64, u64), Entry>>,
 }
 fn native_path(file: &File) -> Result<std::path::PathBuf> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -660,7 +728,7 @@ impl HostFs {
                 Err(error) => return Err(error),
             }
         }
-        let previous = file.state.lock().unwrap().key.clone();
+        let previous = file.key.read().clone();
         if key != previous {
             let mut fs = filesystem.borrow_mut();
             if file.directory {
@@ -668,7 +736,7 @@ impl HostFs {
             }
             fs.paths.insert(key.clone(), node.clone());
             drop(fs);
-            file.state.lock().unwrap().key = key.clone();
+            *file.key.write() = key.clone();
         }
         Ok(key)
     }
@@ -710,10 +778,12 @@ impl HostFs {
             root: Arc::new(Root {
                 directory,
                 readonly,
+                fast: std::env::var_os("TRAMES_VFS_FAST_PATHS")
+                    .is_none_or(|value| value != "0" && value != "off" && value != "false"),
                 uid: (native_uid, uid),
                 gid: (native_gid, gid),
             }),
-            entries: Mutex::new(BTreeMap::new()),
+            entries: parking_lot::RwLock::new(BTreeMap::new()),
         }))
     }
     pub fn readonly(&self) -> bool {
@@ -724,11 +794,13 @@ impl HostFs {
         let meta = match self.root.metadata(key) {
             Ok(meta) => meta,
             Err(error) => {
-                filesystem.borrow_mut().paths.remove(key);
+                if !self.root.fast || filesystem.borrow().paths.contains_key(key) {
+                    filesystem.borrow_mut().paths.remove(key);
+                }
                 return Err(error);
             }
         };
-        self.lookup_metadata(filesystem, key, meta, None)
+        self.lookup_metadata(filesystem, key, meta, None, None)
     }
     #[allow(clippy::unnecessary_cast)]
     fn lookup_metadata(
@@ -736,8 +808,11 @@ impl HostFs {
         filesystem: &FsHandle,
         key: &[u8],
         meta: libc::stat,
-        relative: Option<(&File, &CString)>,
+        relative: Option<(&File, &CStr)>,
+        original: Option<&Arc<OpenFile>>,
     ) -> Result<NodeRef> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = original;
         let kind = meta.st_mode as u32 & 0o170000;
         if !matches!(kind, 0o100000 | 0o40000 | 0o120000) {
             return Err(Errno(95));
@@ -745,8 +820,7 @@ impl HostFs {
         let identity = (meta.st_dev as u64, meta.st_ino);
         let existing = self
             .entries
-            .lock()
-            .unwrap()
+            .read()
             .get(&identity)
             .filter(|entry| entry.kind == kind)
             .and_then(|entry| entry.node.upgrade());
@@ -758,8 +832,8 @@ impl HostFs {
                     root: self.root.clone(),
                     identity,
                     directory: kind == 0o40000,
+                    key: parking_lot::RwLock::new(key.to_vec()),
                     state: Mutex::new(FileState {
-                        key: key.to_vec(),
                         handles: std::array::from_fn(|_| Vec::new()),
                         metadata: std::sync::Weak::new(),
                     }),
@@ -770,7 +844,7 @@ impl HostFs {
                     0o40000 => Content::Directory,
                     0o120000 => {
                         let (parent, name) = match relative {
-                            Some((parent, name)) => (Parent::Root(parent), name.clone()),
+                            Some((parent, name)) => (Parent::Root(parent), name.to_owned()),
                             None => self.root.parent(key)?,
                         };
                         let mut target = vec![0; MAX_PATH];
@@ -830,10 +904,8 @@ impl HostFs {
                 node
             }
         };
-        // Candidate construction (including native readlink) occurs outside
-        // the shared identity index. Reconcile concurrent first lookups here.
-        let mut entries = self.entries.lock().unwrap();
         let node = if created {
+            let mut entries = self.entries.write();
             if let Some(existing) = entries
                 .get(&identity)
                 .filter(|entry| entry.kind == kind)
@@ -855,59 +927,86 @@ impl HostFs {
         } else {
             node
         };
-        let file = &entries[&identity].file;
-        file.state.lock().unwrap().key = key.to_vec();
-        file.length
-            .store(meta.st_size.max(0) as u64, Ordering::Relaxed);
-        drop(entries);
-        {
+        let file = node.host.get().expect("host identity");
+        if !self.root.fast || file.key.read().as_slice() != key {
+            let mut hint = file.key.write();
+            hint.clear();
+            hint.extend_from_slice(key);
+        }
+        file.publish_length(meta.st_size.max(0) as u64);
+        let (mode, uid, gid, links, times) = (
+            meta.st_mode as u32,
+            self.root.guest_id(false, meta.st_uid),
+            self.root.guest_id(true, meta.st_gid),
+            meta.st_nlink as u32,
+            stat_times(&meta),
+        );
+        let changed = !self.root.fast || {
+            let n = node.borrow();
+            n.mode != mode || n.uid != uid || n.gid != gid || n.links != links || n.times != times
+        };
+        if changed {
             let mut n = node.borrow_mut();
-            n.mode = meta.st_mode as u32;
-            n.uid = self.root.guest_id(false, meta.st_uid);
-            n.gid = self.root.guest_id(true, meta.st_gid);
-            n.links = meta.st_nlink as u32;
-            n.times = stat_times(&meta);
+            n.mode = mode;
+            n.uid = uid;
+            n.gid = gid;
+            n.links = links;
+            n.times = times;
         }
         #[cfg(target_os = "linux")]
         if kind != 0o120000 {
-            let host = node.host.get().expect("host inode");
-            let original = match relative {
-                Some((parent, name)) => {
-                    // A proc walk retains the actual parent even when its old
-                    // root-relative pathname has been renamed or unlinked.
-                    let file = open_at(parent, name, metadata_flags(), 0)?;
-                    let current = file.metadata().map_err(errno)?;
-                    if (current.dev(), current.ino()) != host.identity {
-                        return Err(Errno(2));
-                    }
-                    Arc::new(OpenFile {
-                        file,
-                        root: self.root.clone(),
-                    })
-                }
-                None => host.metadata_file()?,
-            };
-            original.refresh_permissions(&node)?;
+            if let Some(original) = original {
+                posix_acl::refresh(original, &node, &meta)?;
+            } else {
+                let host = node.host.get().expect("host inode");
+                metadata_cache::with(
+                    host,
+                    || match relative {
+                        Some((parent, name)) => {
+                            let file = open_at(parent, name, metadata_flags(), 0)?;
+                            let current = file.metadata().map_err(errno)?;
+                            if (current.dev(), current.ino()) != host.identity {
+                                return Err(Errno(2));
+                            }
+                            Ok(Arc::new(OpenFile {
+                                file,
+                                root: self.root.clone(),
+                            }))
+                        }
+                        None => host.metadata_file(),
+                    },
+                    |original| posix_acl::refresh(original, &node, &meta),
+                )?;
+            }
         }
-        // Never hold the identity index or file-key lock while acquiring the
-        // namespace lock: rename already owns the namespace before those keys.
-        let mut fs = filesystem.borrow_mut();
-        fs.paths.insert(key.to_vec(), node.clone());
-        let collect = if created {
-            fs.track_inode(&node)?;
-            fs.next_inode = fs.next_inode.wrapping_add(1);
-            fs.next_inode.is_multiple_of(1024)
+        let mapped = self.root.fast && !created && filesystem.borrow().paths.points_to(key, &node);
+        let collect = if !mapped {
+            let mut fs = filesystem.borrow_mut();
+            if !self.root.fast
+                || fs
+                    .paths
+                    .get(key)
+                    .is_none_or(|existing| !Arc::ptr_eq(existing, &node))
+            {
+                fs.paths.insert(key.to_vec(), node.clone());
+            }
+            let collect = if created {
+                fs.track_inode(&node)?;
+                fs.next_inode = fs.next_inode.wrapping_add(1);
+                fs.next_inode.is_multiple_of(1024)
+            } else {
+                false
+            };
+            if collect {
+                fs.inodes.retain(|node| node.strong_count() != 0);
+            }
+            collect
         } else {
             false
         };
         if collect {
-            fs.inodes.retain(|node| node.strong_count() != 0);
-        }
-        drop(fs);
-        if collect {
             self.entries
-                .lock()
-                .unwrap()
+                .write()
                 .retain(|_, entry| entry.node.strong_count() != 0);
         }
         Ok(node)
@@ -916,8 +1015,7 @@ impl HostFs {
         let n = node.borrow();
         let file = self
             .entries
-            .lock()
-            .unwrap()
+            .read()
             .get(&(n.device, n.inode))
             .ok_or(Errno(2))?
             .file
@@ -1082,18 +1180,18 @@ impl HostFs {
             }
         };
         status(result)?;
-        for entry in self.entries.lock().unwrap().values() {
-            let mut state = entry.file.state.lock().unwrap();
-            let (from, to) = if mounts::below(&state.key, old) {
+        for entry in self.entries.read().values() {
+            let mut hint = entry.file.key.write();
+            let (from, to) = if mounts::below(&hint, old) {
                 (old, new)
-            } else if flags == namespace::RENAME_EXCHANGE && mounts::below(&state.key, new) {
+            } else if flags == namespace::RENAME_EXCHANGE && mounts::below(&hint, new) {
                 (new, old)
             } else {
                 continue;
             };
             let mut key = to.to_vec();
-            key.extend_from_slice(&state.key[from.len()..]);
-            state.key = key;
+            key.extend_from_slice(&hint[from.len()..]);
+            *hint = key;
         }
         Ok(())
     }
@@ -2027,7 +2125,7 @@ mod tests {
         file.set_len(8 << 30).unwrap();
         let v = fixture.vfs(false);
         let m = v.resolve(AT_FDCWD, b"/host").unwrap().mount.unwrap();
-        assert_eq!(m.fs.host.as_ref().unwrap().entries.lock().unwrap().len(), 1);
+        assert_eq!(m.fs.host.as_ref().unwrap().entries.read().len(), 1);
         assert_eq!(size(v.stat_at(AT_FDCWD, b"/host/sparse").unwrap()), 8 << 30);
         assert_eq!(v.allocated_bytes(), 0);
         let fs = v.statfs_at(b"/host").unwrap();
@@ -2048,6 +2146,37 @@ mod tests {
         v.unmount_host_authorized(b"/share").unwrap();
         assert_eq!(v.open_at(AT_FDCWD, b"/share/visible", 0, 0), Err(Errno(2)));
         assert_eq!(v.unmount_host_authorized(b"/"), Err(Errno(1)));
+    }
+    #[test]
+    fn hot_native_metadata_keeps_name_generation_and_observes_external_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Fixture::new();
+        std::fs::write(root.0.join("file"), b"original").unwrap();
+        let v = root.vfs(false);
+        let resolved = v.resolve(AT_FDCWD, b"/host/file").unwrap();
+        let fs = resolved.filesystem(&v).clone();
+        let before = v.stat_at(AT_FDCWD, b"/host/file").unwrap();
+        let generation = fs.borrow().paths.generation_for_test();
+        for _ in 0..100 {
+            assert_eq!(v.stat_at(AT_FDCWD, b"/host/file").unwrap(), before);
+        }
+        if fs.host.as_ref().unwrap().root.fast {
+            assert_eq!(fs.borrow().paths.generation_for_test(), generation);
+        }
+        std::fs::set_permissions(root.0.join("file"), std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+        let changed = v.stat_at(AT_FDCWD, b"/host/file").unwrap();
+        assert_eq!(
+            u32::from_le_bytes(changed[16..20].try_into().unwrap()) & 0o7777,
+            0o640
+        );
+        std::fs::rename(root.0.join("file"), root.0.join("old")).unwrap();
+        std::fs::write(root.0.join("file"), b"replacement").unwrap();
+        assert_ne!(
+            &v.stat_at(AT_FDCWD, b"/host/file").unwrap()[8..16],
+            &before[8..16]
+        );
+        assert!(v.stat_at(AT_FDCWD, b"/host/old").is_ok());
     }
 }
 

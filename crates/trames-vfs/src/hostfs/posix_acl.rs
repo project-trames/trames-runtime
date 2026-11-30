@@ -60,12 +60,22 @@ fn to_native(file: &OpenFile, ns: &UserNamespace, bytes: &mut [u8]) -> Result<()
     Ok(())
 }
 fn bytes(file: &OpenFile, name: &[u8]) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; 65536];
-    let count = xattr::Native::new(file)?.read(Some(&CString::new(name).unwrap()), &mut bytes)?;
-    if count > bytes.len() {
-        return Err(Errno(5));
-    }
-    bytes.truncate(count);
+    let native = xattr::Native::new(file)?;
+    let mut stack = [0u8; 256];
+    let mut bytes = match with_c_path(name, |name| native.read(Some(name), &mut stack)) {
+        Ok(n) if n <= stack.len() => stack[..n].to_vec(),
+        Ok(_) => return Err(Errno(5)),
+        Err(Errno(34)) => {
+            let mut bytes = vec![0; 65536];
+            let n = with_c_path(name, |name| native.read(Some(name), &mut bytes))?;
+            if n > bytes.len() {
+                return Err(Errno(5));
+            }
+            bytes.truncate(n);
+            bytes
+        }
+        Err(error) => return Err(error),
+    };
     from_native(file, &mut bytes)?;
     Ok(bytes)
 }
@@ -81,7 +91,11 @@ pub(super) fn refresh(file: &OpenFile, node: &NodeRef, stat: &libc::stat) -> Res
         Err(Errno(61 | 95)) => None,
         Err(error) => return Err(error),
     };
-    {
+    let changed = {
+        let state = node.borrow();
+        state.xattrs.get(acl::ACCESS) != access.as_ref()
+    };
+    if changed {
         let mut state = node.borrow_mut();
         if let Some(access) = access {
             state.xattrs.insert(acl::ACCESS.to_vec(), access);
