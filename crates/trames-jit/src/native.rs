@@ -49,6 +49,7 @@ const IBTC_SLOTS: usize = 512;
 // Legacy scalar/memory and pinned entries have independent target tables.
 const LINK_ARMS: usize = 4;
 const REGION_HEAT: u16 = 16;
+const SHARED_PRIMARY: u8 = 32;
 const IBTC_BASE: usize = CACHE_LIMIT * LINK_ARMS;
 const LINK_WORDS: usize = IBTC_BASE + IBTC_SLOTS * 2 * 3;
 const _: () = assert!(LINK_WORDS * 8 / 4096 < 1 << 12);
@@ -1030,7 +1031,7 @@ impl Cache {
         let entry = self.entry(target);
         let tail = if from.has_scalar_fast()
             && to.has_scalar_fast()
-            && a.key.2 & !16 == 8
+            && a.key.2 & !(16 | SHARED_PRIMARY) == 8
             && !from.syscall
             && to.syscall
             && !from.context
@@ -1113,7 +1114,10 @@ impl Cache {
         let pc = cpu.pc;
         if let Some(handle) = self.hot {
             if let Some(node) = self.node(handle) {
-                if node.key.0 == pc && node.key.2 & !16 == 8 && self.tails[handle.slot] != 0 {
+                if node.key.0 == pc
+                    && node.key.2 & !(16 | SHARED_PRIMARY) == 8
+                    && self.tails[handle.slot] != 0
+                {
                     if let (Some(block), Some(target)) = (&node.block, node.next) {
                         if let Some(to) = self.node(target).and_then(|n| n.block.as_ref()) {
                             let instructions = block.instructions + to.instructions;
@@ -1233,10 +1237,18 @@ impl Cache {
             nzcv: (cpu.nzcv() as u64) << 28,
         };
         let mut mode = if epochs.is_some() { 8 } else { 0 };
-        if epochs.is_some()
-            && (memory.cpu_native_available() || memory.cpu_native_shared_available())
-        {
-            mode |= 16;
+        if epochs.is_some() {
+            let private = memory.cpu_native_available();
+            let shared = memory.cpu_native_shared_available();
+            if private || shared {
+                mode |= 16;
+            }
+            // A cold layout capability, part of the existing code-cache key.
+            // Re-admission with a different private/shared regime cannot retain
+            // a primary-only shape under the same instruction identity.
+            if !private && shared && self.shared_options.0 {
+                mode |= SHARED_PRIMARY;
+            }
         }
         if let Some(epochs) = &epochs {
             for (i, counter) in epochs.0.iter().enumerate() {
@@ -1352,7 +1364,7 @@ impl Cache {
         if !PRECISE
             && !self.statistics
             && self.region_options.0
-            && mode == 24
+            && mode & !SHARED_PRIMARY == 24
             && self.node(handle).is_some_and(|n| {
                 !n.region_attempted
                     && (n.executions >= REGION_HEAT || n.loop_head)

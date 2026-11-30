@@ -142,6 +142,7 @@ struct Emit {
     clobbers: u32,
     sites: Vec<Site>,
     mapping: RegMap,
+    shared_primary: bool,
 }
 impl Emit {
     fn new() -> Self {
@@ -155,6 +156,7 @@ impl Emit {
             clobbers: 0,
             sites: Vec::new(),
             mapping: RegMap::default(),
+            shared_primary: false,
         }
     }
     fn mapped(mapping: RegMap) -> Self {
@@ -227,6 +229,50 @@ struct Site {
     before: u64,
     before_memory: usize,
     shared: Option<SharedCode>,
+    primary_fixups: Vec<(usize, usize)>,
+    private: Option<Box<PrivateCode>>,
+}
+struct PrivateCode {
+    words: Vec<u32>,
+    misses: Vec<usize>,
+    faults: Vec<usize>,
+}
+impl Site {
+    fn private_retry(
+        &mut self,
+        words: &mut Vec<u32>,
+        resume: usize,
+        fixups: &mut Vec<(usize, usize)>,
+    ) -> Option<usize> {
+        let private = self.private.take()?;
+        let base = words.len();
+        words.extend_from_slice(&private.words);
+        let at = words.len();
+        words.push(0x14000000 | ((resume as i64 - at as i64) as u32 & 0x3ffffff));
+        let retry = words.len();
+        for at in private.misses {
+            let at = base + at;
+            if words[at] & 0x7c000000 == 0x14000000 {
+                words[at] = 0x14000000 | ((retry as i64 - at as i64) as u32 & 0x3ffffff);
+            } else {
+                jump(words, at, retry);
+            }
+        }
+        for at in private.faults {
+            fixups.push(((base + at) * 4, retry * 4));
+        }
+        Some(retry)
+    }
+    fn relocate(&mut self, base: usize) {
+        for at in self.misses.iter_mut().chain(&mut self.faults) {
+            *at += base;
+        }
+        self.resume += base;
+        for (at, to) in &mut self.primary_fixups {
+            *at += base * 4;
+            *to += base * 4;
+        }
+    }
 }
 struct SharedCode {
     words: Vec<u32>,
@@ -252,7 +298,18 @@ fn shared_access(
     resume: usize,
     fixups: &mut Vec<(usize, usize)>,
 ) -> usize {
-    let Some(code) = code else { return words.len() };
+    shared_attempt(words, code, op, resume, fixups).0
+}
+fn shared_attempt(
+    words: &mut Vec<u32>,
+    code: Option<&SharedCode>,
+    op: &crate::memory_ops::Operation,
+    resume: usize,
+    fixups: &mut Vec<(usize, usize)>,
+) -> (usize, Option<usize>) {
+    let Some(code) = code else {
+        return (words.len(), None);
+    };
     let mut misses = Vec::new();
     words.extend([0xca502611, 0xd34c5231]);
     get(words, 30, offset!(shared));
@@ -308,8 +365,8 @@ fn shared_access(
     words.extend_from_slice(&code.words);
     shared_release(words);
     get(words, 26, offset!(tlb));
-    let at = words.len();
-    words.push(0x14000000 | ((resume as i64 - at as i64) as u32 & 0x3ffffff));
+    let success = words.len();
+    words.push(0x14000000 | ((resume as i64 - success as i64) as u32 & 0x3ffffff));
     let release = words.len();
     if let Some(at) = monitored {
         jump(words, at, release);
@@ -323,7 +380,7 @@ fn shared_access(
         jump(words, at, retry);
     }
     get(words, 26, offset!(tlb));
-    retry
+    (retry, Some(success))
 }
 fn add_offset(words: &mut Vec<u32>, dest: u32, base: u32, value: u64, temp: u32) {
     let signed = value as i64;
@@ -702,6 +759,8 @@ impl Emit {
             before,
             before_memory,
             shared: None,
+            primary_fixups: Vec::new(),
+            private: None,
         };
         let cas_pair = matches!(op.atomic, Some(Atomic::Cas { pair: true, .. }));
         let pair_fits = |reg: usize| {
@@ -718,6 +777,7 @@ impl Emit {
             site.misses.push(w.len());
             w.push(0x14000000);
         } else {
+            let private_start = w.len();
             match op.address {
                 Address::Literal(address) => constant(w, 16, address),
                 Address::CacheLine => {
@@ -755,6 +815,7 @@ impl Emit {
                 }
             }
             w.push(0xd3400000 | (55 << 10) | (16 << 5) | 16);
+            let address_end = w.len();
             w.push(0xca400000 | (16 << 16) | (9 << 10) | (16 << 5) | 17);
             w.push(0xd3400000 | (12 << 16) | (20 << 10) | (17 << 5) | 17);
             w.push(0x8b000000 | (17 << 16) | (4 << 10) | (26 << 5) | 17);
@@ -929,11 +990,32 @@ impl Emit {
                 && op.size <= 64
                 && crate::features::profile().allowed.hwcap & (1 << 8) != 0
             {
-                site.shared = Some(SharedCode {
+                let code = SharedCode {
                     words: w[native_start..].to_vec(),
                     faults: site.faults.iter().map(|&at| at - native_start).collect(),
                     indexed,
-                });
+                };
+                if self.shared_primary {
+                    // Guarded providers may still export immutable direct
+                    // constants; shared-primary must keep a private fallback.
+                    site.private = Some(Box::new(PrivateCode {
+                        words: w[private_start..].to_vec(),
+                        misses: site.misses.iter().map(|&at| at - private_start).collect(),
+                        faults: site.faults.iter().map(|&at| at - private_start).collect(),
+                    }));
+                    w.truncate(address_end);
+                    site.misses.clear();
+                    site.faults.clear();
+                    let (_, success) =
+                        shared_attempt(w, Some(&code), op, 0, &mut site.primary_fixups);
+                    site.misses.push(w.len());
+                    w.push(0x14000000); // original canonical Rust retry
+                    let resume = w.len();
+                    let at = success.unwrap();
+                    w[at] = 0x14000000 | ((resume as i64 - at as i64) as u32 & 0x3ffffff);
+                } else {
+                    site.shared = Some(code);
+                }
             }
         }
         site.resume = w.len();
@@ -1146,22 +1228,31 @@ fn render(
         jump(&mut words, at, stale);
     }
     let mut fixups = Vec::new();
-    for site in e.sites {
+    for mut site in e.sites {
+        fixups.extend(
+            site.primary_fixups
+                .iter()
+                .map(|&(at, to)| (at + body * 4, to + body * 4)),
+        );
         let cold = words.len();
-        for at in site.misses {
+        for at in site.misses.drain(..) {
             if words[body + at] & 0x7c000000 == 0x14000000 {
                 words[body + at] |= (cold as u32 - (body + at) as u32) & 0x3ffffff;
             } else {
                 jump(&mut words, body + at, cold);
             }
         }
-        let retry = shared_access(
-            &mut words,
-            site.shared.as_ref(),
-            unsafe { &*site.op },
-            body + site.resume,
-            &mut fixups,
-        );
+        let retry = site
+            .private_retry(&mut words, body + site.resume, &mut fixups)
+            .unwrap_or_else(|| {
+                shared_access(
+                    &mut words,
+                    site.shared.as_ref(),
+                    unsafe { &*site.op },
+                    body + site.resume,
+                    &mut fixups,
+                )
+            });
         for at in site.faults {
             fixups.push(((body + at) * 4, retry * 4));
         }
@@ -1235,6 +1326,7 @@ pub(super) fn compile(
         return Ok(None);
     }
     let mut e = Emit::new();
+    e.shared_primary = mode & SHARED_PRIMARY != 0;
     let mut count = 0;
     let mut pc = start;
     let mut end = End::Fixed(start);

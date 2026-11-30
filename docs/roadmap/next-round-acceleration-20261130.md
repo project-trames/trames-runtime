@@ -330,3 +330,16 @@ real product jit host build pass. New cold live-slot, full-state, indirect/late
 fault/shared-retry cases; old unaffected/excluded checks reused, no device claim.
 Initial compilation/lint failures retained. B manifest exclusion-label metadata
 corrected only; no B code/samples changed. Next3.5D shared CFG/primary layout.
+
+
+## JIT 3.5D delivery
+
+Shared-primary inline checks preserve private cold fallback and original region guards.
+Structured early-exit loops use bounded shared leases; complete loops use <=four pages.
+Final154 native /159 exact differential, strict lint both hosts, product jit host
+build and scoped TSan stress pass. Four alternating cohorts/32 processes, plus
+separate first32 source/ELF samples retained. Gate 10/12; gzip3.67MiB
+351.017ms, 2.673x native, <=1.70x miss.
+Compiler/text/longer-lease costs, negatives, corrected capability assumption,
+unleased zero-RMW/general CFG gaps and rollback in [receipt](../validation/jit-35d-20261130.md).
+Continue Interpreter4.5A; all remaining tracks stay in scope.

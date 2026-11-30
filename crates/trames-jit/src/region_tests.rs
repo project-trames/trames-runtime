@@ -1435,7 +1435,13 @@ fn promoted_shared_rows_keep_cold_operands_across_native_hits_and_checked_faults
         let mut e = engine();
         let h = e
             .native
-            .lookup(&view, 0x1000, 64, 24, view.instruction_identity())
+            .lookup(
+                &view,
+                0x1000,
+                64,
+                24 | SHARED_PRIMARY,
+                view.instruction_identity(),
+            )
             .unwrap();
         e.native.nodes[h.slot].as_mut().unwrap().executions = REGION_HEAT;
         let out = cpu.run_cooperative_slice(&mut e, &mut view, 100_000);
@@ -1464,4 +1470,43 @@ fn promoted_shared_rows_keep_cold_operands_across_native_hits_and_checked_faults
             .assignments()
             .any(|(guest, _)| guest == 25));
     }
+}
+
+#[test]
+fn all_actual_cold_guests_can_be_promoted_without_touching_host_x18() {
+    let words = [
+        0x91000610, 0x8b100231, 0xca110252, 0x8b120318, 0x8b180339, 0x8b19035a, 0xca1a037b,
+        0x8b1b039c, 0x12001c43, 0x38634824, 0x8b040000, 0xf1000442, 0x54fffe81, 0xd4000001,
+    ];
+    let mut a = memory(0x1000, &words);
+    let mut b = memory(0x1000, &words);
+    for m in [&mut a, &mut b] {
+        m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write(0x4000, &[3; 256]).unwrap();
+    }
+    let mut cpu = crate::Cpu::new(0x1000, 0x4ff0);
+    for r in 0..31 {
+        cpu.set_x(r, 0x1234_0000 + r as u64 * 17);
+    }
+    cpu.set_x(1, 0x4000);
+    cpu.set_x(2, 1000);
+    let mut expected = cpu.inner.clone();
+    let mut e = engine();
+    promote(&mut e, &a, 0x1000);
+    assert!(matches!(
+        cpu.run_cooperative_slice(&mut e, &mut a, 100_000),
+        trames_engine::SliceOutcome::Syscall { .. }
+    ));
+    expected.run_slice(&mut b, 100_000);
+    assert_eq!(cpu.architectural_state(), expected.architectural_state());
+    let r = e
+        .native
+        .nodes
+        .iter()
+        .flatten()
+        .find_map(|n| n.region.as_ref().filter(|r| r.spans() > 0))
+        .unwrap();
+    assert_eq!(r.mapping.assignments().count(), 8);
+    // The ordinary pinned execution entry runs its real callee-save/x18 ABI
+    // canary too; guest x18 lives in an unused ordinary slot, never host x18.
 }

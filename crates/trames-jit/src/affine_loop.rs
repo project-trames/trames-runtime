@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold affine loop traces. All operand loans and register traffic are outside
 //! the native loop; unsupported control/dataflow uses the ordinary block JIT.
-use super::{branch, constant, load, scalar, sp_register, store, Assembler, Code, Frame};
+use super::{
+    branch, constant, load, scalar, sp_register, store, Assembler, Code, Frame, SHARED_PRIMARY,
+};
 use crate::memory_ops::{Address, Operation};
 use trames_engine::CpuFault;
 use trames_interpreter::Cpu;
@@ -161,7 +163,8 @@ impl Loop {
     ) -> Result<Option<Box<Self>>, CpuFault> {
         // These providers cannot change code during this borrow. Other epochs
         // retain their existing per-block guards, not a weaker polling cadence.
-        if mode != 24 || limit < 3 || !has_backedge(memory, start, limit, windows) {
+        if mode & !SHARED_PRIMARY != 24 || limit < 3 || !has_backedge(memory, start, limit, windows)
+        {
             return Ok(None);
         }
         let end = (start & !(PAGE_SIZE - 1)) + PAGE_SIZE;
@@ -365,17 +368,15 @@ impl Loop {
         budget: u64,
         shared: bool,
     ) -> Result<Option<Run>, (u64, u64, CpuFault)> {
+        // Span providers can deliberately decline page-TLB caching while
+        // admitting bounded spans; do not confuse those distinct capabilities.
         let private = self.execute_kind::<false>(cpu, memory, budget)?;
-        if private.is_some()
-            || !shared
-            || !self.early.is_empty()
-            || !memory.cpu_native_shared_available()
-        {
+        if private.is_some() || !shared || !memory.cpu_native_shared_available() {
             return Ok(private);
         }
-        // A lease covers at most 256 iterations, not the complete scheduling
-        // slice. The existing CPU runner accounts the returned chunk normally.
-        self.execute_kind::<true>(cpu, memory, budget.min(self.count * 256))
+        // Original resource protocol, bounded by both instruction credit and
+        // common page windows, not a per-operation RMW or a whole-function lock.
+        self.execute_kind::<true>(cpu, memory, budget.min(self.count * 4096).min(16_384))
     }
     fn execute_kind<const SHARED: bool>(
         &self,
@@ -400,9 +401,9 @@ impl Loop {
                 iterations = iterations.min((MAX_SPAN - width) / base.stride.unsigned_abs() + 1);
             }
         }
-        if !self.early.is_empty() {
-            // One page per recurrent pointer; no hypothetical read beyond an
-            // early exit. Re-export/re-enter only when this window is consumed.
+        if SHARED || !self.early.is_empty() {
+            let mut window = iterations;
+            let mut fits = true;
             for base in &self.bases {
                 let value = if base.guest == 32 {
                     cpu.sp()
@@ -417,19 +418,41 @@ impl Loop {
                     || high <= low
                     || low / PAGE_SIZE as i128 != (high - 1) / PAGE_SIZE as i128
                 {
-                    return Ok(None);
+                    fits = false;
+                    break;
                 }
                 let first = low / PAGE_SIZE as i128 * PAGE_SIZE as i128;
+                // New early-exit scans retain their one-page proof. A complete
+                // affine iteration may use the original four-page union, split
+                // cheaply across its bases; the provider verifies contiguity
+                // and actual aliases with the same bounded stack protocol.
+                let pages = if SHARED && self.early.is_empty() {
+                    4 / self.bases.len()
+                } else {
+                    1
+                } as i128;
                 let available = if base.stride > 0 {
-                    Some((first + PAGE_SIZE as i128 - high) / base.stride as i128 + 1)
+                    Some((first + pages * PAGE_SIZE as i128 - high) / base.stride as i128 + 1)
                 } else if base.stride < 0 {
-                    Some((low - first) / -(base.stride as i128) + 1)
+                    Some(
+                        (low - (first - (pages - 1) * PAGE_SIZE as i128)) / -(base.stride as i128)
+                            + 1,
+                    )
                 } else {
                     None
                 };
                 if let Some(n) = available {
-                    iterations = iterations.min(n as u64);
+                    window = window.min(n as u64);
                 }
+            }
+            if fits {
+                iterations = window;
+            } else if !self.early.is_empty() {
+                return Ok(None);
+            } else {
+                // Preserve original multi-page-per-iteration coverage. The
+                // provider still unions/rejects at most four physical pages.
+                iterations = iterations.min(256);
             }
         }
         if iterations == 0 {

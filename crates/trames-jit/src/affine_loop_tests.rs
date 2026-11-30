@@ -653,3 +653,117 @@ fn consumed_page_window_declines_before_an_unmapped_load_without_retirement() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn shared_multi_exit_windows_match_exact_state_across_pages_and_reverse_scans() {
+    for reverse in [false, true] {
+        for mismatch in [0u64, 3, 255, 260, 999] {
+            let (first, second) = if reverse {
+                (0x385ff420, 0x385ff464)
+            } else {
+                (0x38401420, 0x38401464)
+            };
+            let words = [
+                first, second, 0x6b04001f, 0x54000081, 0x34000060, 0xf1000442, 0x54ffff41,
+                0xd4000001,
+            ];
+            let mut root = memory(&words);
+            let mut reference = memory(&words);
+            let delta = if reverse {
+                -(mismatch as i64)
+            } else {
+                mismatch as i64
+            };
+            for m in [&mut root, &mut reference] {
+                m.write_array((0x42f00i64 + delta) as u64, [0xfe]).unwrap();
+            }
+            let mut view = root.parallel_view(&mut Default::default()).unwrap();
+            let code = Loop::compile(&view, 0x1000, 64, 24 | SHARED_PRIMARY)
+                .unwrap()
+                .unwrap();
+            let mut actual = Cpu::new(0x1000, 0x43000);
+            actual.set_x(1, 0x40f00);
+            actual.set_x(3, 0x42f00);
+            actual.set_x(2, 1000);
+            actual.set_nzcv(13);
+            let mut expected = actual.clone();
+            let before = actual.architectural_state();
+            assert!(code
+                .execute(&mut actual, &mut view, 8192, false)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                actual.architectural_state(),
+                before,
+                "disabled batch retires nothing"
+            );
+            while actual.pc == 0x1000 {
+                let run = code
+                    .execute(&mut actual, &mut view, 8192, true)
+                    .unwrap()
+                    .expect("qualified shared window");
+                assert!(run.instructions > 0 && run.instructions <= 8192);
+                expected.run_slice(&mut reference, run.instructions);
+                assert_eq!(
+                    actual.architectural_state(),
+                    expected.architectural_state(),
+                    "reverse={reverse}, mismatch={mismatch}"
+                );
+            }
+            assert_eq!(actual.pc, 0x101c);
+            assert_eq!(
+                actual.x(1),
+                (0x40f00i64 + delta + if reverse { -1 } else { 1 }) as u64
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_cfg_lease_excludes_an_opaque_atomic_partial_payload() {
+    let words = [
+        0xf9400020, 0xf9400064, 0xeb04001f, 0x540000a1, 0x384014a6, 0xf1000442, 0x54ffff41,
+        0xd4000001, 0xd4000001,
+    ];
+    let mut root = memory(&words);
+    let mut a = root.parallel_view(&mut Default::default()).unwrap();
+    let mut b = a.clone();
+    // SAFETY: complete idle set, source remains idle until both Views finish.
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut a, &mut b]) });
+    let code = Loop::compile(&a, 0x1000, 64, 24).unwrap().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active = stop.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        send.send(()).unwrap();
+        for i in 0..100_000 {
+            if active.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            b.atomic_update(0x40000, 16, |bytes| {
+                bytes[..8].fill((i & 255) as u8);
+                std::thread::yield_now();
+                bytes[8..].fill((i & 255) as u8);
+                ((), true)
+            })
+            .unwrap();
+        }
+    });
+    receive.recv().unwrap();
+    for _ in 0..128 {
+        let mut cpu = Cpu::new(0x1000, 0x43000);
+        cpu.set_x(1, 0x40000);
+        cpu.set_x(3, 0x40008);
+        cpu.set_x(5, 0x41000);
+        cpu.set_x(2, 512);
+        let run = code.execute(&mut cpu, &mut a, 8192, true).unwrap().unwrap();
+        assert_eq!(run.instructions, 512 * 7);
+        assert_eq!(
+            cpu.pc, 0x101c,
+            "a held batch mask cannot expose a partial opaque transaction"
+        );
+        assert_eq!(cpu.x(0), cpu.x(4));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+}

@@ -235,7 +235,29 @@ fn batch_fault_releases_all_pages_and_never_replays_completed_stores() {
         let code = affine_loop::Loop::compile(&m, 0x1000, 64, 24)
             .unwrap()
             .unwrap();
-        let result = code.execute(&mut c.inner, &mut m, 64, true);
+        // Page windows return at their real boundary before this fixture's
+        // next-page fault. Aggregate the same exact completed-prefix contract
+        // across both windows, without relaxing the fault/byte assertions.
+        let mut retired = 0;
+        let mut blocks = 0;
+        let result = loop {
+            let result = code.execute(&mut c.inner, &mut m, 64 - retired, true);
+            if m.restored.get() {
+                break result
+                    .map(|run| {
+                        run.map(|mut run| {
+                            run.instructions += retired;
+                            run.iterations += blocks;
+                            run
+                        })
+                    })
+                    .map_err(|(r, b, f)| (r + retired, b + blocks, f));
+            }
+            let run = result.unwrap().expect("a real first-page window");
+            assert!(run.instructions > 0 && run.instructions < 64 - retired);
+            retired += run.instructions;
+            blocks += run.iterations;
+        };
         assert!(m.restored.get());
         if fail {
             assert!(matches!(result, Err((10, 2, _))), "{result:?}");
@@ -409,4 +431,152 @@ fn native_striped_loads_cannot_observe_an_atomic_callbacks_intermediate_bytes() 
         }
         thread.join().unwrap();
     }
+}
+
+#[test]
+fn shared_primary_is_keyed_separately_from_a_later_private_epoch() {
+    let mut root = memory(&[0xf9400020, 0x91000400, 0xf9000020, 0xd4000001]);
+    let mut view = root.parallel_view(&mut Default::default()).unwrap();
+    let identity = view.instruction_identity();
+    let mut cpu = crate::Cpu::new(0x1000, 0);
+    cpu.set_x(1, 0x40000);
+    let mut e = crate::Engine::default();
+    assert!(matches!(
+        cpu.run_slice(&mut e, &mut view, 64),
+        trames_engine::SliceOutcome::Syscall { .. }
+    ));
+    let old = e.native.hot.unwrap();
+    assert_ne!(e.native.node(old).unwrap().key.2 & SHARED_PRIMARY, 0);
+    if crate::features::profile().allowed.hwcap & (1 << 8) != 0 {
+        let words = e
+            .native
+            .node(old)
+            .unwrap()
+            .block
+            .as_ref()
+            .unwrap()
+            .code
+            .published_words();
+        assert!(
+            words.contains(&0xf8b133d0),
+            "primary retains the original region atomic"
+        );
+        let primary = words.iter().position(|&word| word == 0xf8b133d0).unwrap();
+        assert!(
+            !words[..primary].contains(&0xa9407a31),
+            "primary must reach its shared ownership before a private probe"
+        );
+    }
+    // SAFETY: same sole idle actor and controlled idle root, with no retained byte loan.
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+    assert_eq!(
+        view.instruction_identity(),
+        identity,
+        "change byte admission, not guest code identity"
+    );
+    cpu.set_pc(0x1000);
+    assert!(matches!(
+        cpu.run_slice(&mut e, &mut view, 64),
+        trames_engine::SliceOutcome::Syscall { .. }
+    ));
+    let new = e.native.hot.unwrap();
+    assert_ne!(new.slot, old.slot);
+    assert_eq!(e.native.node(new).unwrap().key.2 & SHARED_PRIMARY, 0);
+    assert!(e
+        .native
+        .node(new)
+        .unwrap()
+        .block
+        .as_ref()
+        .unwrap()
+        .code
+        .published_words()
+        .contains(&0xa9407a31));
+    assert_eq!(
+        u64::from_le_bytes(view.read_array::<8>(0x40000).unwrap()),
+        0x5a5a5a5a5a5a5a5a + 2
+    );
+}
+
+#[test]
+fn shared_primary_decline_can_hit_a_valid_direct_private_fallback() {
+    // The public page-cache availability and direct export capabilities differ.
+    // This provider offers direct pages while shared admission always declines.
+    struct DirectOnly(Memory);
+    impl CpuMemory for DirectOnly {
+        fn read(&self, a: u64, out: &mut [u8]) -> Result<(), MemoryError> {
+            self.0.read(a, out)
+        }
+        fn write(&mut self, a: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.0.write(a, bytes)
+        }
+        fn check(&self, a: u64, n: usize, k: Access) -> Result<(), MemoryError> {
+            self.0.check(a, n, k)
+        }
+        fn check_translation(&self, a: u64) -> Result<(), MemoryError> {
+            self.0.check_translation(a)
+        }
+        fn fetch_u32(&self, a: u64) -> Result<u32, MemoryError> {
+            self.0.fetch_u32(a)
+        }
+        fn instruction_identity(&self) -> Identity {
+            self.0.instruction_identity()
+        }
+        fn instruction_page_identity(&self, a: u64) -> Result<Identity, MemoryError> {
+            self.0.instruction_page_identity(a)
+        }
+        fn instruction_epochs(&self) -> Option<InstructionEpochs<'_>> {
+            self.0.instruction_epochs()
+        }
+        fn atomic_update<T>(
+            &mut self,
+            a: u64,
+            n: usize,
+            f: impl FnOnce(&mut [u8]) -> (T, bool),
+        ) -> Result<T, MemoryError> {
+            self.0.atomic_update(a, n, f)
+        }
+        fn exclusive_read(&mut self, a: u64, out: &mut [u8]) -> Result<u128, MemoryError> {
+            self.0.exclusive_read(a, out)
+        }
+        fn exclusive_write(
+            &mut self,
+            a: u64,
+            b: &[u8],
+            token: Option<u128>,
+        ) -> Result<bool, MemoryError> {
+            self.0.exclusive_write(a, b, token)
+        }
+        fn mapped_at_or_after(&self, a: u64) -> bool {
+            self.0.mapped_at_or_after(a)
+        }
+        fn cpu_native_shared_available(&self) -> bool {
+            true
+        }
+        unsafe fn cpu_direct_page(&mut self, a: u64, w: bool) -> Option<trames_memory::DirectPage> {
+            unsafe { self.0.cpu_direct_page(a, w) }
+        }
+    }
+    let mut m = DirectOnly(memory(&[
+        0xf9400020, 0xf9400022, 0x91000400, 0xf9000020, 0xf9400023, 0xd4000001,
+    ]));
+    let mut cpu = crate::Cpu::new(0x1000, 0);
+    cpu.set_x(1, 0x40000);
+    let mut e = crate::Engine::default();
+    assert!(matches!(
+        cpu.run_slice(&mut e, &mut m, 64),
+        trames_engine::SliceOutcome::Syscall { instructions: 6 }
+    ));
+    assert_eq!(cpu.x(0), 0x5a5a5a5a5a5a5a5a + 1);
+    assert_eq!(cpu.x(2), 0x5a5a5a5a5a5a5a5a);
+    assert_eq!(cpu.x(3), cpu.x(0));
+    assert_eq!(
+        u64::from_le_bytes(m.0.read_array::<8>(0x40000).unwrap()),
+        cpu.x(0)
+    );
+    assert_eq!(
+        e.memory_stats().hardware,
+        2,
+        "fresh read/write admissions, two later private hits"
+    );
 }

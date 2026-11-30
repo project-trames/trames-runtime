@@ -85,6 +85,8 @@ fn indexed_memory(
         before,
         before_memory: 0,
         shared: None,
+        primary_fixups: Vec::new(),
+        private: None,
     });
 }
 fn immediate_mask(word: u32) -> Option<u64> {
@@ -801,6 +803,8 @@ fn build(
     shared: bool,
     fast: Option<Fast<'_>>,
 ) -> Result<Option<Region>, CpuFault> {
+    let shared_primary =
+        shared && !memory.cpu_native_available() && memory.cpu_native_shared_available();
     let mut instructions = Vec::new();
     let mut known = BTreeMap::new();
     let mut queue = VecDeque::from([start]);
@@ -1091,7 +1095,7 @@ fn build(
             }
         }
         labels.insert(insn.pc, words.len());
-        if groups {
+        if groups && !shared_primary {
             if let Some((consumed, count, body)) = coalesce(
                 &instructions[i..],
                 &leaders,
@@ -1139,6 +1143,7 @@ fn build(
             ),
         );
         let mut body = Emit::mapped(mapping);
+        body.shared_primary = shared_primary;
         if let Some(op) = &insn.operation {
             if fast.is_some() && active.iter().any(|s| s.sites.contains(&insn.pc)) {
                 indexed_memory(&mut body, op, insn.word, distance[i] - 1, active, mapping);
@@ -1157,10 +1162,7 @@ fn build(
         let base = words.len();
         words.append(&mut body.words);
         for mut site in body.sites {
-            for at in site.misses.iter_mut().chain(&mut site.faults) {
-                *at += base;
-            }
-            site.resume += base;
+            site.relocate(base);
             sites.push(site);
         }
         let next_pc = instructions.get(i + 1).map(|i| i.pc);
@@ -1309,10 +1311,7 @@ fn build(
         patch(&mut words, group.miss, base);
         words.extend_from_slice(&group.words);
         for (mut site, fast) in group.sites.into_iter().zip(group.fast_faults) {
-            for at in site.misses.iter_mut().chain(&mut site.faults) {
-                *at += base;
-            }
-            site.resume += base;
+            site.relocate(base);
             site.faults.push(fast);
             sites.push(site);
         }
@@ -1339,18 +1338,23 @@ fn build(
     }
     let mut fixups = Vec::new();
     let mut resumes = BTreeMap::new();
-    for site in sites {
+    for mut site in sites {
+        fixups.extend_from_slice(&site.primary_fixups);
         let cold = words.len();
-        for at in site.misses {
+        for at in site.misses.drain(..) {
             patch(&mut words, at, cold);
         }
-        let retry = shared_access(
-            &mut words,
-            site.shared.as_ref(),
-            unsafe { &*site.op },
-            site.resume,
-            &mut fixups,
-        );
+        let retry = site
+            .private_retry(&mut words, site.resume, &mut fixups)
+            .unwrap_or_else(|| {
+                shared_access(
+                    &mut words,
+                    site.shared.as_ref(),
+                    unsafe { &*site.op },
+                    site.resume,
+                    &mut fixups,
+                )
+            });
         for at in site.faults {
             fixups.push((at * 4, retry * 4));
         }
@@ -1638,10 +1642,7 @@ fn coalesce(
         let offset = cold.len();
         cold.append(&mut e.words);
         let mut site = e.sites.pop().unwrap();
-        for at in site.misses.iter_mut().chain(&mut site.faults) {
-            *at += offset;
-        }
-        site.resume += offset;
+        site.relocate(offset);
         cold_sites.push(site);
         faults.push(fast_faults[i].unwrap());
     }

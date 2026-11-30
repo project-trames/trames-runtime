@@ -25,6 +25,15 @@ fn link(cache: &mut Cache, memory: &impl CpuMemory, from: u64, to: u64) -> (Hand
     } else {
         0
     };
+    let mode = mode
+        | if !memory.cpu_native_available()
+            && memory.cpu_native_shared_available()
+            && cache.shared_options.0
+        {
+            SHARED_PRIMARY
+        } else {
+            0
+        };
     let from = cache.lookup(memory, from, 64, mode, checked).unwrap();
     let to = cache.lookup(memory, to, 64, mode, checked).unwrap();
     // These tests exercise the original block/link ABI. Affine trace execution

@@ -4151,7 +4151,14 @@ fn hardware_alias_loans_end_at_permissions_replacement_fork_and_worker_boundarie
         outcome(&cpu.run_parallel(&mut engine, &mut view, 64)),
         ("syscall", 5)
     );
-    assert_eq!(engine.memory_stats().hardware, before);
+    // Guarded execution now has a distinct shared-primary code-cache class.
+    // Its first read and first write still need fresh canonical admission;
+    // only the second load may hit the original region-owned shared row.
+    let shared_hit = host_capability(8) && !trames_memory::NATIVE_THREAD_SANITIZER;
+    assert_eq!(
+        engine.memory_stats().hardware,
+        before + u64::from(shared_hit)
+    );
     assert_eq!(other.read_u64(0x10000).unwrap(), 3);
 }
 
