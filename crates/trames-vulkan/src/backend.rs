@@ -32,6 +32,7 @@ mod overhead_tests;
 mod pool;
 mod properties;
 mod shared_memory;
+mod summary;
 mod sync;
 mod textures;
 mod wayland;
@@ -47,6 +48,13 @@ const LIMIT: usize = 16_384;
 // Match the pool bound for allocation/free batches as well. Original Zink
 // grows its descriptor cache in batches of 100 after the first ten sets.
 const MAX_ALLOCATION: u64 = 64 << 20;
+fn private_fences_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TRAMES_VULKAN_PRIVATE_FENCES")
+            .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
+    })
+}
 static DOMAIN: AtomicU64 = AtomicU64::new(1);
 type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
@@ -253,6 +261,7 @@ struct Object {
     deps: RefCell<dependencies::Dependencies<Object>>,
     layout_data: std::cell::OnceCell<Box<descriptors::layout::Layout>>,
     descriptor_data: std::cell::OnceCell<Box<RefCell<descriptors::slots::Slots>>>,
+    record_summary: Option<Box<RefCell<Option<Rc<summary::Recording>>>>>,
     descriptor_epoch: Cell<u64>,
     push_ranges: RefCell<Vec<(u32, u32, u32)>>,
     size: u64,
@@ -309,10 +318,32 @@ impl Object {
         }
         self.mapped.set(0);
     }
+    fn reset_recording(&self) {
+        self.recording.borrow_mut().reset();
+        if let Some(holder) = &self.record_summary {
+            let mut holder = holder.borrow_mut();
+            if let Some(recording) = holder.as_mut().and_then(Rc::get_mut) {
+                recording.reset();
+            } else {
+                holder.take();
+            }
+        }
+    }
     fn retain(&self, other: Rc<Object>) -> bool {
         let descriptor = self.kind == Kind::CommandBuffer && other.kind == Kind::DescriptorSet;
         let mut deps = self.deps.borrow_mut();
+        let position = deps.len();
         let inserted = deps.insert(other);
+        if inserted {
+            if let Some(holder) = &self.record_summary {
+                let mut holder = holder.borrow_mut();
+                let recording =
+                    holder.get_or_insert_with(|| Rc::new(summary::Recording::default()));
+                Rc::get_mut(recording)
+                    .expect("only recording commands mutate their summary")
+                    .retain(deps[position].clone());
+            }
+        }
         if inserted && descriptor {
             let parent = deps.last().unwrap().deps.borrow()[0].clone();
             if parent.pool.is_some() && deps.insert(parent.clone()) {
@@ -448,6 +479,8 @@ struct Submission {
     descriptor_sets: Vec<Rc<Object>>,
     timeline_completion: Vec<(Rc<Object>, u64)>,
     commands_complete: bool,
+    recyclable: bool,
+    _capture: Option<summary::Holds>,
     coherent_scope: coherent::Scope,
 }
 impl Drop for Submission {
@@ -605,6 +638,9 @@ pub struct Backend {
     descriptor_scratch: descriptors::updates::Scratch,
     command_tape: Vec<u64>,
     command_data: Vec<u8>,
+    summaries: bool,
+    fence_pool: bool,
+    free_private_fences: Vec<Rc<Object>>,
     coherent_pending: coherent::Scope,
     submissions: Vec<Submission>,
     compiles: BTreeMap<u64, Compile>,
@@ -655,6 +691,9 @@ impl Backend {
             descriptor_scratch: Default::default(),
             command_tape: Vec::new(),
             command_data: Vec::new(),
+            summaries: summary::enabled(),
+            fence_pool: private_fences_enabled(),
+            free_private_fences: Vec::new(),
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
@@ -758,6 +797,11 @@ impl Backend {
             deps: RefCell::new(deps.into()),
             layout_data: Default::default(),
             descriptor_data: Default::default(),
+            record_summary: if kind == Kind::CommandBuffer && self.summaries {
+                Some(Box::new(RefCell::new(None)))
+            } else {
+                None
+            },
             descriptor_epoch: Cell::new(0),
             push_ranges: RefCell::new(Vec::new()),
             size,
@@ -1008,30 +1052,50 @@ impl Backend {
             }
             f
         } else {
-            self.private_fence(dev.clone())?
+            self.submission_fence(dev.clone())?
         };
-        let mut roots = commands.clone();
-        roots.extend(semaphores.iter().map(|(_, s)| s.clone()));
+        let mut extra: Vec<_> = semaphores.iter().map(|(_, s)| s.clone()).collect();
         self.address_resources.retain(|_, weak| {
-            if let Some(r) = weak.upgrade() {
-                roots.push(r);
+            if let Some(resource) = weak.upgrade() {
+                extra.push(resource);
                 true
             } else {
                 false
             }
         });
-        let (resources, resource_ids) = resource_graph(roots);
-        let commands: Vec<_> = resources
-            .iter()
-            .filter(|r| r.kind == Kind::CommandBuffer)
-            .cloned()
-            .collect();
-        let descriptor_sets: Vec<_> = resources
-            .iter()
-            .filter(|r| r.kind == Kind::DescriptorSet)
-            .cloned()
-            .collect();
-        let coherent_scope = coherent::Scope::resources(&resources);
+        let (commands, descriptor_sets, mut coherent_scope, resources, resource_ids, capture) =
+            if self.summaries {
+                let (commands, sets, scope, capture) = summary::Capture::new(commands).into_parts();
+                (
+                    commands,
+                    sets,
+                    scope,
+                    extra,
+                    std::collections::HashSet::new(),
+                    Some(capture),
+                )
+            } else {
+                let mut roots = commands;
+                roots.extend(extra);
+                let (resources, ids) = resource_graph(roots);
+                let commands = resources
+                    .iter()
+                    .filter(|r| r.kind == Kind::CommandBuffer)
+                    .cloned()
+                    .collect();
+                let sets = resources
+                    .iter()
+                    .filter(|r| r.kind == Kind::DescriptorSet)
+                    .cloned()
+                    .collect();
+                let scope = coherent::Scope::resources(&resources);
+                (commands, sets, scope, resources, ids, None)
+            };
+        if self.summaries {
+            for object in &resources {
+                summary::binding_scope(object, &mut coherent_scope);
+            }
+        }
         self.coherent_sync_scope(m, &coherent_scope, true)?;
         native_submit(vk::Fence::from_raw(fence.raw))?;
         for c in &commands {
@@ -1061,6 +1125,8 @@ impl Backend {
             descriptor_sets,
             timeline_completion,
             commands_complete: false,
+            recyclable: fence_id == 0,
+            _capture: capture,
         });
         Ok(())
     }
@@ -1080,6 +1146,21 @@ impl Backend {
     pub(crate) fn take_completion_notice(&mut self) -> Option<Arc<trames_shared::Readiness>> {
         std::mem::take(&mut self.completion_notice).then(|| self.completion.clone())
     }
+    fn submission_fence(&mut self, device: Arc<Device>) -> Result<Rc<Object>> {
+        if self.fence_pool {
+            if let Some(fence) = self.free_private_fences.pop() {
+                unsafe {
+                    device
+                        .native
+                        .reset_fences(&[vk::Fence::from_raw(fence.raw)])
+                }?;
+                fence.state.set(0);
+                self.observe_fence(&fence);
+                return Ok(fence);
+            }
+        }
+        self.private_fence(device)
+    }
     fn private_fence(&self, device: Arc<Device>) -> Result<Rc<Object>> {
         let d = &device.native;
         let raw = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
@@ -1096,6 +1177,7 @@ impl Backend {
             deps: RefCell::new(Vec::new().into()),
             layout_data: Default::default(),
             descriptor_data: Default::default(),
+            record_summary: None,
             descriptor_epoch: Cell::new(0),
             push_ranges: RefCell::new(Vec::new()),
             size: 0,
@@ -1128,6 +1210,8 @@ impl Backend {
     fn collect(&mut self) {
         self.reap_abandoned();
         self.wayland.collect();
+        let free = &mut self.free_private_fences;
+        let pooling = self.fence_pool;
         self.submissions.retain_mut(|s| {
             let done = unsafe {
                 s.fence
@@ -1152,6 +1236,10 @@ impl Backend {
                     });
             if logical {
                 s.complete_commands();
+            }
+            if done && pooling && s.recyclable && free.len() < 64 && Rc::strong_count(&s.fence) == 1
+            {
+                free.push(s.fence.clone());
             }
             !done
         });
@@ -2135,6 +2223,7 @@ impl Backend {
         self.wsi.clear_device();
         self.mappings.clear();
         self.shadow_mappings = 0;
+        self.free_private_fences.clear();
         self.command_tape = Vec::new();
         self.command_data = Vec::new();
         self.descriptor_scratch = Default::default();
@@ -2796,7 +2885,7 @@ impl Backend {
                 for c in commands {
                     c.state.set(4);
                     c.deps.borrow_mut().truncate(1);
-                    c.recording.borrow_mut().reset();
+                    c.reset_recording();
                 }
                 self.remove_pool_children(&pool, Kind::DescriptorSet);
             }
@@ -2897,7 +2986,7 @@ impl Backend {
                             vk::CommandBufferResetFlags::from_raw(a[2] as u32),
                         )?;
                         c.deps.borrow_mut().truncate(1);
-                        c.recording.borrow_mut().reset();
+                        c.reset_recording();
                         c.state.set(0);
                     }
                 }
@@ -3300,7 +3389,7 @@ impl Backend {
                 for c in children {
                     c.state.set(0);
                     c.deps.borrow_mut().truncate(1);
-                    c.recording.borrow_mut().reset();
+                    c.reset_recording();
                 }
             }
             60..=76 | 94..=97 | 114 | 122..=125 | 134..=136 | 151 | 215 | 217 => {

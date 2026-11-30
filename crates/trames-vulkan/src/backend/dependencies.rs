@@ -107,6 +107,9 @@ impl<T> Dependencies<T> {
         self.items.push(object);
         true
     }
+    pub(super) fn into_vec(self) -> Vec<Rc<T>> {
+        self.items
+    }
     pub(super) fn truncate(&mut self, len: usize) {
         if self.items.len() <= len {
             return;

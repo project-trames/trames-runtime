@@ -514,6 +514,10 @@ impl Backend {
                     _resources: resources,
                     timeline_completion: Vec::new(),
                     commands_complete: false,
+                    // Acquire backing can be signaled again at later present
+                    // completion. It never enters the queue bookkeeping pool.
+                    recyclable: false,
+                    _capture: None,
                     coherent_scope: Default::default(),
                 });
                 if let Err(error) = write(m, a[4], &index.to_le_bytes()) {

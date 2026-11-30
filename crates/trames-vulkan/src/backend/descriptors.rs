@@ -355,8 +355,17 @@ impl Backend {
         if set.pending_submissions.get() == 0 {
             return Ok(());
         }
-        let (resources, _) = resource_graph(new);
-        let scope = coherent::Scope::resources(&resources);
+        let (resources, scope) = if self.summaries {
+            let mut scope = coherent::Scope::default();
+            for resource in &new {
+                summary::binding_scope(resource, &mut scope);
+            }
+            (new, scope)
+        } else {
+            let (resources, _) = resource_graph(new);
+            let scope = coherent::Scope::resources(&resources);
+            (resources, scope)
+        };
         self.coherent_sync_scope(m, &scope, true)?;
         for submission in &mut self.submissions {
             if submission.commands_complete

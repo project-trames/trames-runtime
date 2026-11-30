@@ -34,6 +34,7 @@ pub(in crate::backend) struct Slots {
     layout: Rc<Object>,
     variable: u32,
     store: Store,
+    snapshot: Option<Rc<summary::DescriptorSnapshot>>,
 }
 impl Slots {
     pub(in crate::backend) fn new(layout: Rc<Object>, variable: u32) -> Self {
@@ -68,7 +69,26 @@ impl Slots {
             layout,
             variable,
             store,
+            snapshot: None,
         }
+    }
+    pub(in crate::backend) fn snapshot_matches(
+        &self,
+        snapshot: &Weak<summary::DescriptorSnapshot>,
+    ) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|current| Rc::as_ptr(current) == snapshot.as_ptr())
+    }
+    pub(in crate::backend) fn snapshot(&mut self) -> Rc<summary::DescriptorSnapshot> {
+        if let Some(snapshot) = &self.snapshot {
+            return snapshot.clone();
+        }
+        let snapshot = Rc::new(summary::DescriptorSnapshot::new(
+            self.resources().cloned().collect(),
+        ));
+        self.snapshot = Some(snapshot.clone());
+        snapshot
     }
     fn position(&self, key: (u32, u32)) -> Option<(usize, usize)> {
         let binding = self.layout.layout().bindings.get(&key.0)?;
@@ -135,6 +155,23 @@ impl Slots {
         range: Option<(u64, u64)>,
     ) {
         let position = self.position(key).expect("validated descriptor slot");
+        // Offset/range-only rewrites preserve the same resource snapshot. Once
+        // dirty, subsequent writes do not repeat comparisons or rebuild anything.
+        if self.snapshot.is_some() {
+            let same = self.get(key).map_or_else(
+                || slot.iter().all(Option::is_none),
+                |previous| {
+                    previous.iter().zip(&slot).all(|(a, b)| match (a, b) {
+                        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    })
+                },
+            );
+            if !same {
+                self.snapshot = None;
+            }
+        }
         let present = slot.iter().any(Option::is_some);
         match &mut self.store {
             Store::Sparse { slots, ranges } => {

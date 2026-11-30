@@ -18,9 +18,25 @@ pub(super) struct Binding {
 }
 /// Conservative resource intervals, coalesced per allocation. This is only
 /// metadata: it owns no guest pointers, native allocations or execution locks.
+type Ranges = BTreeMap<u64, Vec<(u64, u64)>>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Scope(BTreeMap<u64, Vec<(u64, u64)>>);
+pub(super) struct Scope(Option<Rc<Ranges>>);
+static EMPTY_SCOPE: Ranges = Ranges::new();
 impl Scope {
+    fn map(&self) -> &BTreeMap<u64, Vec<(u64, u64)>> {
+        self.0.as_deref().unwrap_or(&EMPTY_SCOPE)
+    }
+    fn map_mut(&mut self) -> &mut BTreeMap<u64, Vec<(u64, u64)>> {
+        Rc::make_mut(self.0.get_or_insert_with(|| Rc::new(BTreeMap::new())))
+    }
+    pub(super) fn binding(&mut self, binding: Binding) {
+        self.insert(
+            binding.memory,
+            binding.offset,
+            binding.offset + binding.size,
+        );
+    }
+
     pub(super) fn resources(objects: &[Rc<Object>]) -> Self {
         let mut scope = Self::default();
         for object in objects {
@@ -38,7 +54,7 @@ impl Scope {
         if start >= end {
             return;
         }
-        let ranges = self.0.entry(memory).or_default();
+        let ranges = self.map_mut().entry(memory).or_default();
         let first = ranges.partition_point(|&(_, hi)| hi < start);
         let mut last = first;
         while last < ranges.len() && ranges[last].0 <= end {
@@ -49,25 +65,48 @@ impl Scope {
         ranges.splice(first..last, [(start, end)]);
     }
     pub(super) fn extend(&mut self, other: &Self) {
-        for (&memory, ranges) in &other.0 {
+        if other.0.is_none() {
+            return;
+        }
+        if self.map().is_empty() {
+            self.0 = other.0.clone();
+            return;
+        }
+        if self
+            .0
+            .as_ref()
+            .zip(other.0.as_ref())
+            .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+        {
+            return;
+        }
+        for (&memory, ranges) in other.map() {
             for &(start, end) in ranges {
                 self.insert(memory, start, end);
             }
         }
     }
     pub(super) fn remove(&mut self, memory: u64) {
-        self.0.remove(&memory);
+        if let Some(map) = &mut self.0 {
+            Rc::make_mut(map).remove(&memory);
+            if map.is_empty() {
+                self.0 = None;
+            }
+        }
     }
     #[cfg(test)]
     fn contains(&self, memory: u64) -> bool {
-        self.0.contains_key(&memory)
+        self.map().contains_key(&memory)
     }
     fn downloaded(&mut self, success: bool, pending: &Self) {
         if !success {
             return;
         }
-        self.0.retain(|memory, ranges| {
-            let Some(producers) = pending.0.get(memory) else {
+        if self.0.is_none() {
+            return;
+        }
+        self.map_mut().retain(|memory, ranges| {
+            let Some(producers) = pending.map().get(memory) else {
                 return false;
             };
             let (mut i, mut j) = (0, 0);
@@ -89,6 +128,9 @@ impl Scope {
             *ranges = kept;
             !ranges.is_empty()
         });
+        if self.map().is_empty() {
+            self.0 = None;
+        }
     }
 }
 
@@ -374,7 +416,7 @@ impl Backend {
         if self.shadow_mappings == 0 {
             return Ok(());
         }
-        for (&memory, ranges) in &scope.0 {
+        for (&memory, ranges) in scope.map() {
             for &(start, end) in ranges {
                 let Some(map) = self.mappings.get_mut(&memory) else {
                     continue;
@@ -408,7 +450,7 @@ impl Backend {
         let scope = Scope::resources(std::slice::from_ref(image));
         if !up {
             let mut external = false;
-            for memory in scope.0.keys() {
+            for memory in scope.map().keys() {
                 if let Some(map) = self.mappings.get(memory).filter(|map| map.direct) {
                     if let Some(allocation) = map.memory.host_allocation.borrow().as_ref() {
                         allocation.revision.fetch_add(1, Ordering::Relaxed);
@@ -423,7 +465,7 @@ impl Backend {
         self.coherent_sync_scope(m, &scope, up)
     }
     pub(super) fn coherent_submitted(&mut self, scope: &Scope) {
-        for (&memory, ranges) in &scope.0 {
+        for (&memory, ranges) in scope.map() {
             if let Some(map) = self
                 .mappings
                 .get(&memory)
@@ -445,7 +487,7 @@ impl Backend {
         // Its initial copy cannot stand in for those producers' later writes.
         let mut scope = Scope::default();
         for submission in &self.submissions {
-            if let Some(ranges) = submission.coherent_scope.0.get(&memory) {
+            if let Some(ranges) = submission.coherent_scope.map().get(&memory) {
                 for &(start, end) in ranges {
                     scope.insert(memory, start, end);
                 }
@@ -456,7 +498,7 @@ impl Backend {
     pub(super) fn coherent_download(&mut self, m: &mut impl CpuMemory) -> Result<()> {
         let mut scope = std::mem::take(&mut self.coherent_pending);
         let mut external = false;
-        for memory in scope.0.keys() {
+        for memory in scope.map().keys() {
             if let Some(map) = self.mappings.get(memory).filter(|map| map.direct) {
                 if let Some(allocation) = map.memory.host_allocation.borrow().as_ref() {
                     allocation.revision.fetch_add(1, Ordering::Relaxed);
@@ -498,8 +540,8 @@ mod tests {
         scope.insert(7, 7168, 12288);
         scope.insert(8, 0, 4096);
         scope.insert(7, 20000, 20000);
-        assert_eq!(scope.0[&7], [(4096, 16384)]);
-        assert_eq!(scope.0[&8], [(0, 4096)]);
+        assert_eq!(scope.map()[&7], [(4096, 16384)]);
+        assert_eq!(scope.map()[&8], [(0, 4096)]);
         scope.remove(7);
         assert!(!scope.contains(7) && scope.contains(8));
     }
@@ -514,12 +556,12 @@ mod tests {
         let mut producer = Scope::default();
         producer.insert(7, 2048, 3072);
         scope.downloaded(true, &producer);
-        assert_eq!(scope.0[&7], [(2048, 3072)]);
+        assert_eq!(scope.map()[&7], [(2048, 3072)]);
         assert!(!scope.contains(8));
         // A later write by allocation 7 must still be considered on the next
         // successful wait; only completion of its last producer retires it.
         scope.insert(7, 3072, 4096);
-        assert_eq!(scope.0[&7], [(2048, 4096)]);
+        assert_eq!(scope.map()[&7], [(2048, 4096)]);
         scope.downloaded(true, &Scope::default());
         assert_eq!(scope, Scope::default());
     }
@@ -745,5 +787,32 @@ mod tests {
         assert_eq!(budget.used(), 4096);
         drop(bytes);
         assert_eq!(budget.used(), 0);
+    }
+}
+
+#[cfg(test)]
+mod scope_snapshots {
+    use super::*;
+    #[test]
+    fn captured_intervals_share_then_detach_and_keep_the_original_submission_ranges() {
+        let mut original = Scope::default();
+        original.insert(7, 0, 64);
+        let snapshot = original.clone();
+        assert!(Rc::ptr_eq(
+            original.0.as_ref().unwrap(),
+            snapshot.0.as_ref().unwrap()
+        ));
+        original.insert(7, 64, 128);
+        original.insert(8, 0, 16);
+        assert_eq!(snapshot.map()[&7], [(0, 64)]);
+        assert!(!snapshot.map().contains_key(&8));
+        let mut pending = snapshot.clone();
+        pending.remove(7);
+        assert_eq!(pending, Scope::default());
+        assert_eq!(snapshot.map()[&7], [(0, 64)]);
+        let mut download = original.clone();
+        download.downloaded(true, &Scope::default());
+        assert_eq!(download, Scope::default());
+        assert_eq!(original.map()[&7], [(0, 128)]);
     }
 }

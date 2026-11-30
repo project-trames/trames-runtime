@@ -782,3 +782,337 @@ fn hardware_command_tape_snapshots_preflight_merges_end_and_preserves_gpu_bytes(
     assert_eq!(m.read_u64(0x6000).unwrap(), 0x1122334455667788);
     ok(&mut b, &mut m, 18, &[dev, memory]);
 }
+
+thread_local! {
+    static FENCE_CREATE:Cell<Option<vk::PFN_vkCreateFence>>=const{Cell::new(None)};
+    static FENCE_RESET:Cell<Option<vk::PFN_vkResetFences>>=const{Cell::new(None)};
+    static FENCE_DESTROY:Cell<Option<vk::PFN_vkDestroyFence>>=const{Cell::new(None)};
+    static FENCE_STATUS:Cell<Option<vk::PFN_vkGetFenceStatus>>=const{Cell::new(None)};
+    static FENCE_COUNTS:Cell<(usize,usize,usize)>=const{Cell::new((0,0,0))};
+    static FENCE_NOT_READY:Cell<bool>=const{Cell::new(false)};
+}
+unsafe extern "system" fn fence_create(
+    device: vk::Device,
+    info: *const vk::FenceCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::Fence,
+) -> vk::Result {
+    FENCE_COUNTS.with(|c| {
+        let (a, b, d) = c.get();
+        c.set((a + 1, b, d));
+    });
+    FENCE_CREATE.with(|f| unsafe { f.get().unwrap()(device, info, allocator, out) })
+}
+unsafe extern "system" fn fence_reset(
+    device: vk::Device,
+    count: u32,
+    fences: *const vk::Fence,
+) -> vk::Result {
+    FENCE_COUNTS.with(|c| {
+        let (a, b, d) = c.get();
+        c.set((a, b + 1, d));
+    });
+    FENCE_RESET.with(|f| unsafe { f.get().unwrap()(device, count, fences) })
+}
+unsafe extern "system" fn fence_destroy(
+    device: vk::Device,
+    fence: vk::Fence,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    FENCE_COUNTS.with(|c| {
+        let (a, b, d) = c.get();
+        c.set((a, b, d + 1));
+    });
+    FENCE_DESTROY.with(|f| unsafe { f.get().unwrap()(device, fence, allocator) })
+}
+unsafe extern "system" fn fence_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
+    if FENCE_NOT_READY.with(Cell::get) {
+        return vk::Result::NOT_READY;
+    }
+    FENCE_STATUS.with(|f| unsafe { f.get().unwrap()(device, fence) })
+}
+fn observe_fence_calls(b: &mut Backend) {
+    let device = Arc::get_mut(b.device.as_mut().unwrap()).unwrap();
+    let api = device.native.fp_v1_0();
+    FENCE_CREATE.with(|f| f.set(Some(api.create_fence)));
+    FENCE_RESET.with(|f| f.set(Some(api.reset_fences)));
+    FENCE_DESTROY.with(|f| f.set(Some(api.destroy_fence)));
+    FENCE_STATUS.with(|f| f.set(Some(api.get_fence_status)));
+    FENCE_COUNTS.with(|c| c.set((0, 0, 0)));
+    FENCE_NOT_READY.with(|c| c.set(false));
+    let handle = device.native.handle();
+    device.native = unsafe {
+        ash::Device::load_with(
+            |name| match name.to_bytes() {
+                b"vkCreateFence" => fence_create as *const () as *const std::ffi::c_void,
+                b"vkResetFences" => fence_reset as *const () as *const std::ffi::c_void,
+                b"vkDestroyFence" => fence_destroy as *const () as *const std::ffi::c_void,
+                b"vkGetFenceStatus" => fence_status as *const () as *const std::ffi::c_void,
+                _ => device
+                    .instance
+                    .native
+                    .get_device_proc_addr(handle, name.as_ptr())
+                    .map_or(std::ptr::null(), |f| {
+                        f as *const () as *const std::ffi::c_void
+                    }),
+            },
+            handle,
+        )
+    };
+}
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_private_fence_pool_resets_completed_queue_fences_without_recreating() {
+    let (mut b, mut m, _) = setup();
+    observe_fence_calls(&mut b);
+    let dev = b.device_id;
+    let queue = b.queue_id;
+    for _ in 0..32 {
+        ok(&mut b, &mut m, 56, &[dev, queue, 0, 0, 0]);
+        let raw = b.submissions.last().unwrap().fence.raw;
+        unsafe {
+            b.device.as_ref().unwrap().native.wait_for_fences(
+                &[vk::Fence::from_raw(raw)],
+                true,
+                10_000_000_000,
+            )
+        }
+        .unwrap();
+        b.collect();
+        assert!(b.submissions.is_empty());
+    }
+    let expected = if b.fence_pool {
+        (1, 31, 0)
+    } else {
+        (32, 0, 32)
+    };
+    FENCE_COUNTS.with(|c| assert_eq!(c.get(), expected));
+    assert_eq!(b.free_private_fences.len(), usize::from(b.fence_pool));
+}
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_logical_completion_keeps_static_snapshot_until_physical_fence_retirement() {
+    let (mut b, mut m, _) = setup();
+    observe_fence_calls(&mut b);
+    let dev = b.device_id;
+    let queue = b.queue_id;
+    let family = b.family as u64;
+    let (buffer, memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
+    let weak = Rc::downgrade(&b.object(buffer, Kind::Buffer).unwrap());
+    ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+    let pool = word(&m);
+    ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
+    let command = word(&m);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    ok(
+        &mut b,
+        &mut m,
+        46,
+        &[dev, command, buffer, 0, 64, 0x12345678],
+    );
+    ok(&mut b, &mut m, 39, &[dev, command]);
+    wire(&mut m, 0x4000, &[command]);
+    wire(&mut m, 0x4100, &[0, 0, 0, 0x4000, 1, 0, 0]);
+    ok(&mut b, &mut m, 56, &[dev, queue, 0x4100, 1, 0]);
+    let raw = b.submissions[0].fence.raw;
+    unsafe {
+        b.device.as_ref().unwrap().native.wait_for_fences(
+            &[vk::Fence::from_raw(raw)],
+            true,
+            10_000_000_000,
+        )
+    }
+    .unwrap();
+    FENCE_NOT_READY.with(|c| c.set(true));
+    b.submissions[0].complete_commands(); // Same transition as a proven final timeline signal.
+    b.collect();
+    assert_eq!(b.submissions.len(), 1);
+    assert!(b.free_private_fences.is_empty());
+    ok(&mut b, &mut m, 40, &[dev, command, 0]);
+    ok(&mut b, &mut m, 12, &[dev, buffer]);
+    ok(&mut b, &mut m, 15, &[dev, memory]);
+    assert!(
+        weak.upgrade().is_some(),
+        "frozen roots outlive reset and logical handle retirement"
+    );
+    FENCE_NOT_READY.with(|c| c.set(false));
+    b.collect();
+    assert!(b.submissions.is_empty());
+    assert!(
+        weak.upgrade().is_none(),
+        "physical completion releases the old snapshot"
+    );
+}
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_descriptor_snapshot_keys_do_not_pin_stale_resources_and_reuse_unchanged_slots() {
+    let (mut b, mut m, _) = setup();
+    if !b.summaries {
+        return;
+    }
+    let dev = b.device_id;
+    let family = b.family as u64;
+    let (layout, _pool, set) = descriptor_fixture(&mut b, &mut m, 0, 1, 0);
+    let mut samplers = Vec::new();
+    for _ in 0..2 {
+        let raw = unsafe {
+            b.device
+                .as_ref()
+                .unwrap()
+                .native
+                .create_sampler(&vk::SamplerCreateInfo::default(), None)
+        }
+        .unwrap();
+        samplers.push(b.put(Kind::Sampler, raw.as_raw(), Vec::new(), 0, 0));
+    }
+    wire(&mut m, 0x4000, &[samplers[0], 0, 0]);
+    ok(&mut b, &mut m, 33, &[dev, set, 0, 0, 1, 0, 0x4000]);
+    wire(&mut m, 0x3000, &[layout]);
+    ok(&mut b, &mut m, 25, &[dev, 0x3000, 1, 0, 0, OUT]);
+    let pipeline = word(&m);
+    ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+    let cp = word(&m);
+    ok(&mut b, &mut m, 36, &[dev, cp, OUT, 0]);
+    let command = word(&m);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    wire(&mut m, 0x3200, &[set]);
+    ok(
+        &mut b,
+        &mut m,
+        42,
+        &[dev, command, pipeline, 0, 0x3200, 1, 0, 0, 0],
+    );
+    ok(&mut b, &mut m, 39, &[dev, command]);
+    let (_, _, _, holds) =
+        summary::Capture::new(vec![b.object(command, Kind::CommandBuffer).unwrap()]).into_parts();
+    let snapshot = Rc::downgrade(
+        &b.object(set, Kind::DescriptorSet)
+            .unwrap()
+            .descriptors()
+            .borrow_mut()
+            .snapshot(),
+    );
+    ok(&mut b, &mut m, 33, &[dev, set, 0, 0, 1, 0, 0x4000]);
+    assert!(b
+        .object(set, Kind::DescriptorSet)
+        .unwrap()
+        .descriptors()
+        .borrow()
+        .snapshot_matches(&snapshot));
+    let old = Rc::downgrade(&b.object(samplers[0], Kind::Sampler).unwrap());
+    wire(&mut m, 0x4000, &[samplers[1], 0, 0]);
+    ok(&mut b, &mut m, 33, &[dev, set, 0, 0, 1, 0, 0x4000]);
+    ok(&mut b, &mut m, 93, &[dev, samplers[0]]);
+    assert!(old.upgrade().is_some());
+    drop(holds);
+    assert!(
+        old.upgrade().is_none(),
+        "memoized scope keys must not keep stale sampler allocations alive"
+    );
+}
+
+// PHASE4_MANUAL_BENCH_BEGIN
+#[test]
+#[ignore = "manual isolated actual-submit metadata timing"]
+fn phase4_submit_costs_manual() {
+    use std::time::Instant;
+    for count in [0usize, 256, 1024] {
+        let (mut b, mut m, _) = setup();
+        let dev = b.device_id;
+        let family = b.family as u64;
+        let queue = b.queue;
+        let mut buffers = Vec::new();
+        let (mut stride, mut required, mut bits) = (0, 0, 0u32);
+        for i in 0..count {
+            ok(&mut b, &mut m, 11, &[dev, 64, 2, OUT]);
+            buffers.push(word(&m));
+            if i == 0 {
+                ok(&mut b, &mut m, 13, &[dev, buffers[0], OUT]);
+                required = word(&m);
+                let alignment = m.read_u64(OUT + 8).unwrap().max(1);
+                stride = required.div_ceil(alignment) * alignment;
+                bits = read32(&m, OUT + 16).unwrap();
+            }
+        }
+        if count != 0 {
+            let props = b.device.as_ref().unwrap().memory_properties;
+            let ty = (0..props.memory_type_count)
+                .find(|i| {
+                    bits & (1 << i) != 0
+                        && props.memory_types[*i as usize].property_flags.contains(
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        )
+                })
+                .unwrap();
+            ok(
+                &mut b,
+                &mut m,
+                14,
+                &[
+                    dev,
+                    stride * (count as u64 - 1) + required,
+                    u64::from(ty),
+                    OUT,
+                ],
+            );
+            let memory = word(&m);
+            for (i, buffer) in buffers.iter().enumerate() {
+                ok(
+                    &mut b,
+                    &mut m,
+                    16,
+                    &[dev, *buffer, memory, stride * i as u64],
+                );
+            }
+        }
+        ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+        let pool = word(&m);
+        ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
+        let id = word(&m);
+        ok(&mut b, &mut m, 38, &[dev, id, 0]);
+        let command = b.object(id, Kind::CommandBuffer).unwrap();
+        // Isolate retained dependency/scope cost. The native buffer is empty;
+        // these real bound buffers model the recorded root set, without timing
+        // GPU bandwidth or shader execution alongside host submission metadata.
+        let record_start = Instant::now();
+        for buffer in buffers {
+            command.retain(b.object(buffer, Kind::Buffer).unwrap());
+        }
+        let record_ns = record_start.elapsed().as_nanos();
+        ok(&mut b, &mut m, 39, &[dev, id]);
+        let native = b.device.as_ref().unwrap().clone();
+        let raw = [vk::CommandBuffer::from_raw(command.raw)];
+        let infos = [vk::SubmitInfo::default().command_buffers(&raw)];
+        let (mut submitted_ns, mut total_ns) = (0u128, 0u128);
+        for iteration in 0..103 {
+            let began = Instant::now();
+            let resources = SubmitResources {
+                commands: vec![command.clone()],
+                semaphores: Vec::new(),
+                states: BTreeMap::new(),
+                timeline_completion: Vec::new(),
+            };
+            b.submit_native(&mut m, 0, native.clone(), resources, |fence| unsafe {
+                native.with_queue(queue, || native.native.queue_submit(queue, &infos, fence))
+            })
+            .unwrap();
+            let submit_ns = began.elapsed().as_nanos();
+            let fence = b.submissions.last().unwrap().fence.raw;
+            unsafe {
+                native
+                    .native
+                    .wait_for_fences(&[vk::Fence::from_raw(fence)], true, 10_000_000_000)
+            }
+            .unwrap();
+            b.collect();
+            assert!(b.submissions.is_empty());
+            if iteration >= 3 {
+                submitted_ns += submit_ns;
+                total_ns += began.elapsed().as_nanos();
+            }
+        }
+        eprintln!("PHASE4_METRICS {{\"roots\":{count},\"record_ns\":{record_ns},\"submit_ns\":{},\"roundtrip_ns\":{},\"object_bytes\":{},\"backend_bytes\":{},\"submission_bytes\":{}}}",submitted_ns as f64/100.,total_ns as f64/100.,std::mem::size_of::<Object>(),std::mem::size_of::<Backend>(),std::mem::size_of::<Submission>());
+    }
+}
+// PHASE4_MANUAL_BENCH_END

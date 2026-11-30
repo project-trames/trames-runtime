@@ -127,7 +127,14 @@ unchanged within earlier rounds:
   zero allocation is partial. Guest outputs, rollback, native GPU, Apple/Linux,
   iOS and paired products pass. Costs and receipts:
   [validation](../validation/thunk-vulkan-phase3-20261130.md).
-- Thunk/Vulkan Phase 4: pending internal fence pooling and submission scope summaries.
+- Thunk/Vulkan Phase 4: bounded idle queue-fence pool (WSI acquire backing
+  excluded), immutable recording roots, weak descriptor-snapshot memo keys and
+  COW coherent scopes. Native count: 32 no-fence submits use 1 create/31 resets.
+  Four-cycle 1024-root submit kernels improve 14.1x Linux / 79.5x Apple; admission
+  grows 36% / 62%, and pool-only timing benefits are variable. Native lifetime,
+  descriptor release, rollback, actual Guest GPU, platform/product checks pass.
+  Exact costs and remaining allocations are in the
+  [receipt](../validation/thunk-vulkan-phase4-20261130.md).
 - Thunk/Vulkan Phase 5: pending native stub fusion and in-slice calls across engines.
 - Memory Phases 0–5: pending baselines, 16KiB native exports, TLB/signal costs,
   View/anonymous miss paths, shared scalar metadata and source structure.
