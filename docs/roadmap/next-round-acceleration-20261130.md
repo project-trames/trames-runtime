@@ -355,3 +355,16 @@ four products+iOS release checks pass. D default-feature test cfg failure fixed
 and old reuse claim corrected. Four alternating cohorts/36 processes; gzip3.67MiB
 11.291x native, 1.004x baseline. Negatives, costs,
 source proof and rollback in [receipt](../validation/interpreter-45a-20261130.md). Continue4.5B.
+
+
+## Interpreter 4.5B delivery
+
+Const-tag checked callbacks remove dynamic-tag dispatch; one pure exact-drain
+switch avoids remaining arithmetic duplication. +120B/provider cold table; no
+duplicate512B checked dispatcher. Existing data=None packing already bypassed
+fast tails; data=Some declined double expansion remains a gap. Four cohorts/36
+processes, gzip3.67MiB11.286x native, 1.006x baseline.
+Both hosts84units+integrations, Apple154/Linux159 differential, strict lint,
+actual interpreter consumer/iOS checks pass; HVF/KVM checks exclude interpreter.
+Text, all negative cells, costs and rollback in [receipt](../validation/interpreter-45b-20261130.md). Continue4.5C
+contract assessment, then5.5A.

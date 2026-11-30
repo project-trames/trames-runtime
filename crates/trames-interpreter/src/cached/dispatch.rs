@@ -17,7 +17,10 @@ struct State<'a> {
     cooperative: bool,
 }
 type CheckedResult = Result<(Event, u64, u64), CpuFault>;
+type Checked =
+    unsafe fn(&mut Cpu, &Instruction, *mut (), u64, &mut ConditionFlags, u64) -> CheckedResult;
 struct MemoryVtable {
+    checked: [Checked; 15],
     execute: unsafe fn(
         &mut Cpu,
         &Instruction,
@@ -40,11 +43,45 @@ struct MemoryVtable {
 struct Provider<M>(std::marker::PhantomData<M>);
 impl<M: CpuMemory> Provider<M> {
     const OPS: MemoryVtable = MemoryVtable {
+        checked: [
+            Self::checked::<22>,
+            Self::checked::<23>,
+            Self::checked::<24>,
+            Self::checked::<25>,
+            Self::checked::<44>,
+            Self::checked::<45>,
+            Self::checked::<46>,
+            Self::checked::<47>,
+            Self::checked::<48>,
+            Self::checked::<49>,
+            Self::checked::<50>,
+            Self::checked::<51>,
+            Self::checked::<52>,
+            Self::checked::<54>,
+            Self::checked::<55>,
+        ],
         execute: Self::execute,
         decode: Self::decode,
         identity: Self::identity,
         admit: Self::admit,
     };
+    #[inline(never)]
+    unsafe fn checked<const TAG: usize>(
+        cpu: &mut Cpu,
+        ins: &Instruction,
+        memory: *mut (),
+        remaining: u64,
+        flags: &mut ConditionFlags,
+        pc: u64,
+    ) -> CheckedResult {
+        cpu.execute_decoded::<M, TAG>(
+            ins,
+            unsafe { &mut *memory.cast::<M>() },
+            remaining,
+            flags,
+            pc,
+        )
+    }
     unsafe fn execute(
         cpu: &mut Cpu,
         ins: &Instruction,
@@ -917,10 +954,9 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
     };
     let (count, target) = result!(
         unsafe {
-            (state.ops.execute)(
+            (state.ops.checked[checked_index(TAG)])(
                 cpu,
                 &ins,
-                TAG as u8,
                 state.memory,
                 remaining,
                 &mut flags,
@@ -1123,6 +1159,26 @@ impl CpuMemory for PureMemory {
         unreachable!("pure tail memory")
     }
 }
+const fn checked_index(tag: usize) -> usize {
+    match tag {
+        22 => 0,
+        23 => 1,
+        24 => 2,
+        25 => 3,
+        44 => 4,
+        45 => 5,
+        46 => 6,
+        47 => 7,
+        48 => 8,
+        49 => 9,
+        50 => 10,
+        51 => 11,
+        52 => 12,
+        54 => 13,
+        55 => 14,
+        _ => panic!("non-checked tag"),
+    }
+}
 #[inline(never)]
 fn execute_cold<M: CpuMemory>(
     cpu: &mut Cpu,
@@ -1132,48 +1188,70 @@ fn execute_cold<M: CpuMemory>(
     remaining: u64,
     flags: &mut ConditionFlags,
     pc: u64,
-) -> Result<(Event, u64, u64), CpuFault> {
+) -> CheckedResult {
+    let memory = std::ptr::from_mut(memory).cast();
     match tag {
-        0 => cpu.execute_decoded::<M, 0>(ins, memory, remaining, flags, pc),
-        1 => cpu.execute_decoded::<M, 1>(ins, memory, remaining, flags, pc),
-        2 | 61 => cpu.execute_decoded::<M, 2>(ins, memory, remaining, flags, pc),
-        3 => cpu.execute_decoded::<M, 3>(ins, memory, remaining, flags, pc),
-        4 => cpu.execute_decoded::<M, 4>(ins, memory, remaining, flags, pc),
-        5 => cpu.execute_decoded::<M, 5>(ins, memory, remaining, flags, pc),
-        6 => cpu.execute_decoded::<M, 6>(ins, memory, remaining, flags, pc),
-        7 => cpu.execute_decoded::<M, 7>(ins, memory, remaining, flags, pc),
-        8 => cpu.execute_decoded::<M, 8>(ins, memory, remaining, flags, pc),
-        9 => cpu.execute_decoded::<M, 9>(ins, memory, remaining, flags, pc),
-        10 => cpu.execute_decoded::<M, 10>(ins, memory, remaining, flags, pc),
-        11 => cpu.execute_decoded::<M, 11>(ins, memory, remaining, flags, pc),
-        12 => cpu.execute_decoded::<M, 12>(ins, memory, remaining, flags, pc),
-        13 => cpu.execute_decoded::<M, 13>(ins, memory, remaining, flags, pc),
-        14 => cpu.execute_decoded::<M, 14>(ins, memory, remaining, flags, pc),
-        15 => cpu.execute_decoded::<M, 15>(ins, memory, remaining, flags, pc),
-        16 => cpu.execute_decoded::<M, 16>(ins, memory, remaining, flags, pc),
-        17 => cpu.execute_decoded::<M, 17>(ins, memory, remaining, flags, pc),
-        18 => cpu.execute_decoded::<M, 18>(ins, memory, remaining, flags, pc),
-        19 => cpu.execute_decoded::<M, 19>(ins, memory, remaining, flags, pc),
-        20 => cpu.execute_decoded::<M, 20>(ins, memory, remaining, flags, pc),
-        21 => cpu.execute_decoded::<M, 21>(ins, memory, remaining, flags, pc),
-        22 | 28..=37 => cpu.execute_decoded::<M, 22>(ins, memory, remaining, flags, pc),
-        23 | 38..=43 => cpu.execute_decoded::<M, 23>(ins, memory, remaining, flags, pc),
-        24 => cpu.execute_decoded::<M, 24>(ins, memory, remaining, flags, pc),
-        25 => cpu.execute_decoded::<M, 25>(ins, memory, remaining, flags, pc),
-        26 => cpu.execute_decoded::<M, 26>(ins, memory, remaining, flags, pc),
-        27 => cpu.execute_decoded::<M, 27>(ins, memory, remaining, flags, pc),
-        44 => cpu.execute_decoded::<M, 44>(ins, memory, remaining, flags, pc),
-        45 => cpu.execute_decoded::<M, 45>(ins, memory, remaining, flags, pc),
-        46 => cpu.execute_decoded::<M, 46>(ins, memory, remaining, flags, pc),
-        47 => cpu.execute_decoded::<M, 47>(ins, memory, remaining, flags, pc),
-        48 => cpu.execute_decoded::<M, 48>(ins, memory, remaining, flags, pc),
-        49 => cpu.execute_decoded::<M, 49>(ins, memory, remaining, flags, pc),
-        50 | 57 | 60 => cpu.execute_decoded::<M, 50>(ins, memory, remaining, flags, pc),
-        51 | 56 => cpu.execute_decoded::<M, 51>(ins, memory, remaining, flags, pc),
-        52 => cpu.execute_decoded::<M, 52>(ins, memory, remaining, flags, pc),
-        53 => cpu.execute_decoded::<M, 53>(ins, memory, remaining, flags, pc),
-        54 | 58 => cpu.execute_decoded::<M, 54>(ins, memory, remaining, flags, pc),
-        55 | 59 => cpu.execute_decoded::<M, 55>(ins, memory, remaining, flags, pc),
-        _ => unsafe { std::hint::unreachable_unchecked() },
+        22 | 28..=37 => unsafe {
+            Provider::<M>::checked::<22>(cpu, ins, memory, remaining, flags, pc)
+        },
+        23 | 38..=43 => unsafe {
+            Provider::<M>::checked::<23>(cpu, ins, memory, remaining, flags, pc)
+        },
+        24 => unsafe { Provider::<M>::checked::<24>(cpu, ins, memory, remaining, flags, pc) },
+        25 => unsafe { Provider::<M>::checked::<25>(cpu, ins, memory, remaining, flags, pc) },
+        44 => unsafe { Provider::<M>::checked::<44>(cpu, ins, memory, remaining, flags, pc) },
+        45 => unsafe { Provider::<M>::checked::<45>(cpu, ins, memory, remaining, flags, pc) },
+        46 => unsafe { Provider::<M>::checked::<46>(cpu, ins, memory, remaining, flags, pc) },
+        47 => unsafe { Provider::<M>::checked::<47>(cpu, ins, memory, remaining, flags, pc) },
+        48 => unsafe { Provider::<M>::checked::<48>(cpu, ins, memory, remaining, flags, pc) },
+        49 => unsafe { Provider::<M>::checked::<49>(cpu, ins, memory, remaining, flags, pc) },
+        50 | 57 | 60 => unsafe {
+            Provider::<M>::checked::<50>(cpu, ins, memory, remaining, flags, pc)
+        },
+        51 | 56 => unsafe { Provider::<M>::checked::<51>(cpu, ins, memory, remaining, flags, pc) },
+        52 => unsafe { Provider::<M>::checked::<52>(cpu, ins, memory, remaining, flags, pc) },
+        54 | 58 => unsafe { Provider::<M>::checked::<54>(cpu, ins, memory, remaining, flags, pc) },
+        55 | 59 => unsafe { Provider::<M>::checked::<55>(cpu, ins, memory, remaining, flags, pc) },
+        _ => execute_pure_cold(cpu, ins, tag, remaining, flags, pc),
+    }
+}
+// Exact-credit pure operations share one body too, rather than re-emitting the
+// arithmetic switch for each actual byte provider.
+#[inline(never)]
+fn execute_pure_cold(
+    cpu: &mut Cpu,
+    ins: &Instruction,
+    tag: u8,
+    remaining: u64,
+    flags: &mut ConditionFlags,
+    pc: u64,
+) -> CheckedResult {
+    match tag {
+        0 => cpu.execute_decoded::<PureMemory, 0>(ins, &mut PureMemory, remaining, flags, pc),
+        1 => cpu.execute_decoded::<PureMemory, 1>(ins, &mut PureMemory, remaining, flags, pc),
+        2 | 61 => cpu.execute_decoded::<PureMemory, 2>(ins, &mut PureMemory, remaining, flags, pc),
+        3 => cpu.execute_decoded::<PureMemory, 3>(ins, &mut PureMemory, remaining, flags, pc),
+        4 => cpu.execute_decoded::<PureMemory, 4>(ins, &mut PureMemory, remaining, flags, pc),
+        5 => cpu.execute_decoded::<PureMemory, 5>(ins, &mut PureMemory, remaining, flags, pc),
+        6 => cpu.execute_decoded::<PureMemory, 6>(ins, &mut PureMemory, remaining, flags, pc),
+        7 => cpu.execute_decoded::<PureMemory, 7>(ins, &mut PureMemory, remaining, flags, pc),
+        8 => cpu.execute_decoded::<PureMemory, 8>(ins, &mut PureMemory, remaining, flags, pc),
+        9 => cpu.execute_decoded::<PureMemory, 9>(ins, &mut PureMemory, remaining, flags, pc),
+        10 => cpu.execute_decoded::<PureMemory, 10>(ins, &mut PureMemory, remaining, flags, pc),
+        11 => cpu.execute_decoded::<PureMemory, 11>(ins, &mut PureMemory, remaining, flags, pc),
+        12 => cpu.execute_decoded::<PureMemory, 12>(ins, &mut PureMemory, remaining, flags, pc),
+        13 => cpu.execute_decoded::<PureMemory, 13>(ins, &mut PureMemory, remaining, flags, pc),
+        14 => cpu.execute_decoded::<PureMemory, 14>(ins, &mut PureMemory, remaining, flags, pc),
+        15 => cpu.execute_decoded::<PureMemory, 15>(ins, &mut PureMemory, remaining, flags, pc),
+        16 => cpu.execute_decoded::<PureMemory, 16>(ins, &mut PureMemory, remaining, flags, pc),
+        17 => cpu.execute_decoded::<PureMemory, 17>(ins, &mut PureMemory, remaining, flags, pc),
+        18 => cpu.execute_decoded::<PureMemory, 18>(ins, &mut PureMemory, remaining, flags, pc),
+        19 => cpu.execute_decoded::<PureMemory, 19>(ins, &mut PureMemory, remaining, flags, pc),
+        20 => cpu.execute_decoded::<PureMemory, 20>(ins, &mut PureMemory, remaining, flags, pc),
+        21 => cpu.execute_decoded::<PureMemory, 21>(ins, &mut PureMemory, remaining, flags, pc),
+        26 => cpu.execute_decoded::<PureMemory, 26>(ins, &mut PureMemory, remaining, flags, pc),
+        27 => cpu.execute_decoded::<PureMemory, 27>(ins, &mut PureMemory, remaining, flags, pc),
+        53 => cpu.execute_decoded::<PureMemory, 53>(ins, &mut PureMemory, remaining, flags, pc),
+        _ => unreachable!("invalid cold pure tag"),
     }
 }
