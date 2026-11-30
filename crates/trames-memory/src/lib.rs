@@ -7,9 +7,9 @@ mod attachments;
 mod backing;
 pub use attachments::SegmentAttachment;
 pub use backing::SharedAnonymousPages;
-mod cpu_memory;
 #[cfg(feature = "bench-internals")]
 pub mod benchmark;
+mod cpu_memory;
 mod fault_accounting;
 mod page_fault;
 pub use fault_accounting::{FaultCounts, FaultScope};
@@ -57,7 +57,7 @@ pub mod userfault;
 pub use mm_control::{ControlError, MmControl};
 mod process_transfer;
 mod raw;
-pub use process_transfer::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
+pub use process_transfer::{TRANSFER_WINDOW, TransferError, TransferRequest, TransferTarget};
 mod read_export;
 pub use read_export::MemoryRead;
 mod proc_maps;
@@ -83,8 +83,8 @@ mod user_copy;
 mod vma_policy;
 use backing::Backed;
 pub use backing::{
-    backing_changed, backing_invalidated, external_memory_changed, MappingRemap, PageBacking,
-    PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
+    MappingRemap, PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
+    backing_changed, backing_invalidated, external_memory_changed,
 };
 pub use cpu_memory::{CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage};
 pub use native_access::{NativeAccessError, NativeMemory, Transfer};
@@ -98,8 +98,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 pub use user_copy::{CopiedInput, CopiedOutput};
@@ -296,7 +296,11 @@ impl Translation {
     #[inline(always)]
     unsafe fn write<const N: usize>(self, offset: usize, mut bytes: [u8; N]) -> bool {
         self.cpu != 0
-            && self.tag & (4 | Self::RESIDENT) == Self::RESIDENT
+            && self.tag
+                & (Self::access_bit(Access::Write)
+                    | Self::access_bit(Access::Execute)
+                    | Self::RESIDENT)
+                == (Self::access_bit(Access::Write) | Self::RESIDENT)
             && unsafe {
                 mmu::access::access::<N>(
                     true,
@@ -1604,7 +1608,10 @@ impl Memory {
                     return Ok(bytes);
                 }
             }
-            let page = self.page_for_access(address, N, Access::Read)?;
+            let page = self.translated_page(entry);
+            if entry.tag & Translation::BACKED != 0 {
+                page.check_backing(address)?;
+            }
             let mut bytes = [0; N];
             page.read_bytes(offset, &mut bytes)
                 .map_err(|e| e.at_access(address))?;
@@ -1653,7 +1660,7 @@ impl Memory {
             self.note_parallel_write(entry.frame);
             return Ok(());
         }
-        let mut entry = self.access_translation(address, N, Access::Write)?;
+        let mut entry = entry;
         self.prepare_mmu_write(address, N)?;
         if entry.frame & anonymous::TOKEN != 0 {
             entry = self.access_translation(address, N, Access::Write)?;
@@ -1709,9 +1716,11 @@ mod tests {
         memory.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
         assert!(memory.write_array(0x1ffc, [10; 8]).is_err());
         assert_eq!(memory.instruction_page_identity(0x1000).unwrap(), updated);
-        assert!(memory
-            .protect(0x1000, PAGE_SIZE * 3, Permissions::R)
-            .is_err());
+        assert!(
+            memory
+                .protect(0x1000, PAGE_SIZE * 3, Permissions::R)
+                .is_err()
+        );
         assert_eq!(memory.instruction_page_identity(0x1000).unwrap(), updated);
         // Wrap invalidates the space key, including otherwise unchanged pages.
         memory.code_revision = u64::MAX;
@@ -2047,9 +2056,11 @@ mod fork_tests {
         thread.write(0x1000, &0xd503201fu32.to_le_bytes()).unwrap();
         assert!(memory.instruction_revision() > code);
         let code = memory.instruction_revision();
-        assert!(thread
-            .protect(0x2000, PAGE_SIZE * 2, Permissions::RX)
-            .is_err());
+        assert!(
+            thread
+                .protect(0x2000, PAGE_SIZE * 2, Permissions::RX)
+                .is_err()
+        );
         assert_eq!(memory.instruction_revision(), code);
         thread.unmap(0x1000, PAGE_SIZE).unwrap();
         assert!(memory.instruction_revision() > code);

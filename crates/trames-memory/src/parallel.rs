@@ -1136,6 +1136,11 @@ impl View {
         input: &[u8],
     ) -> Result<(), MemoryError> {
         self.ensure_resident(frame, frame.base + offset as u64)?;
+        self.write_resident_fragment(frame, offset, input);
+        Ok(())
+    }
+    #[inline]
+    fn write_resident_fragment(&self, frame: &Frame, offset: usize, input: &[u8]) {
         if self.hardware_mode {
             let mut raw = frame
                 .bytes
@@ -1149,7 +1154,6 @@ impl View {
             guard.write(offset, input.len()).copy_from_slice(input);
             self.changed(frame, &mut guard, offset, input.len());
         }
-        Ok(())
     }
 }
 impl View {
@@ -1654,14 +1658,24 @@ impl CpuMemory for View {
     fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], MemoryError> {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
-        if matches!(N, 1 | 2 | 4 | 8 | 16) && N <= PAGE_SIZE as usize - offset {
-            let entry = self.operand_translation(address, Access::Read)?;
-            if let Some(bytes) = self.mmu_read_entry::<N>(entry, offset) {
-                return Ok(bytes);
-            }
-        }
         let mut bytes = [0; N];
-        self.read(address, &mut bytes)?;
+        if N != 0 && N <= PAGE_SIZE as usize - offset {
+            let entry = self.operand_translation(address, Access::Read)?;
+            if matches!(N, 1 | 2 | 4 | 8 | 16) {
+                if let Some(bytes) = self.mmu_read_entry::<N>(entry, offset) {
+                    return Ok(bytes);
+                }
+            }
+            let frame = self.snapshot.frame_token(entry.frame);
+            self.load_frame(frame, address)?;
+            if frame.backed {
+                frame.charge.ensure()?;
+            }
+            frame.charge.note_zero_read();
+            self.read_fragment(frame, offset, &mut bytes);
+        } else {
+            self.read(address, &mut bytes)?;
+        }
         Ok(bytes)
     }
     #[inline]
@@ -1672,13 +1686,25 @@ impl CpuMemory for View {
     ) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
-        if matches!(N, 1 | 2 | 4 | 8 | 16) && N <= PAGE_SIZE as usize - offset {
+        if N != 0 && N <= PAGE_SIZE as usize - offset {
             let entry = self.operand_translation(address, Access::Write)?;
-            if self.mmu_write_entry(entry, offset, bytes) {
+            if matches!(N, 1 | 2 | 4 | 8 | 16) && self.mmu_write_entry(entry, offset, bytes) {
                 return Ok(());
             }
+            let frame = self.snapshot.frame_token(entry.frame);
+            if frame.backed || entry.tag & Translation::RESIDENT == 0 || !frame.charge.write_ready()
+            {
+                self.load_frame(frame, address)?;
+                frame.charge.ensure_write()?;
+                let mut ready = entry;
+                ready.tag |= Translation::RESIDENT;
+                self.translations[Translation::slot(frame.base)].set(ready);
+            }
+            self.write_resident_fragment(frame, offset, &bytes);
+            Ok(())
+        } else {
+            self.write(address, &bytes)
         }
-        self.write(address, &bytes)
     }
     fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let mut address = address & 0x00ffffffffffffff;
@@ -3286,14 +3312,16 @@ mod tests {
         let token = a.exclusive_read(0x1000, &mut old).unwrap();
         b.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
         b.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
-        assert!(!a
-            .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap());
+        assert!(
+            !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+                .unwrap()
+        );
         let token = a.exclusive_read(0x1000, &mut old).unwrap();
         b.write_array(0x1020, 3u64.to_le_bytes()).unwrap();
-        assert!(a
-            .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap());
+        assert!(
+            a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+                .unwrap()
+        );
         memory.commit_parallel().unwrap();
         assert_eq!(memory.read_u64(0x1000).unwrap(), 2);
         assert_eq!(memory.read_u64(0x1020).unwrap(), 3);
@@ -3310,16 +3338,18 @@ mod tests {
         memory.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
         memory.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
         let mut a = memory.parallel_view(&mut registry).unwrap();
-        assert!(!a
-            .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap());
+        assert!(
+            !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+                .unwrap()
+        );
         let token = a.exclusive_read(0x1000, &mut old).unwrap();
         drop(a);
         memory.fill_with(0x1000, 8, |bytes| bytes.fill(0)).unwrap();
         let mut a = memory.parallel_view(&mut registry).unwrap();
-        assert!(!a
-            .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap());
+        assert!(
+            !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+                .unwrap()
+        );
     }
     #[test]
     fn remapping_changes_reservation_identity_and_cross_page_faults_have_no_effect() {
@@ -3339,9 +3369,10 @@ mod tests {
         memory.unmap(0x1000, PAGE_SIZE).unwrap();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let mut a = memory.parallel_view(&mut registry).unwrap();
-        assert!(!a
-            .exclusive_write(0x1000, &1u64.to_le_bytes(), Some(token))
-            .unwrap());
+        assert!(
+            !a.exclusive_write(0x1000, &1u64.to_le_bytes(), Some(token))
+                .unwrap()
+        );
     }
     #[test]
     fn shared_backing_aliases_are_one_transaction_domain_and_fork_cow_stays_private() {

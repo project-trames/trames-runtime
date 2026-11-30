@@ -70,11 +70,21 @@ pub struct DirectPage {
     pub write: usize,
 }
 impl From<NativePage> for DirectPage {
-    fn from(page: NativePage) -> Self { Self { base: page.base, read: page.read, write: page.write } }
+    fn from(page: NativePage) -> Self {
+        Self {
+            base: page.base,
+            read: page.read,
+            write: page.write,
+        }
+    }
 }
 impl From<crate::InterpreterPage> for DirectPage {
     fn from(page: crate::InterpreterPage) -> Self {
-        Self { base: page.base, read: page.read as usize, write: page.write as usize }
+        Self {
+            base: page.base,
+            read: page.read as usize,
+            write: page.write as usize,
+        }
     }
 }
 
@@ -118,29 +128,37 @@ static SITES: [Site; SLOTS] = [const {
     }
 }; SLOTS];
 
+static MAX_PROBE: AtomicUsize = AtomicUsize::new(0);
+
 // Native PCs are normally page-aligned allocations plus small instruction
 // offsets. Mix the full address so separate RX pages do not share one bucket.
 fn bucket(pc: usize, count: usize) -> usize {
     let mixed = (pc as u64).wrapping_mul(0x9e3779b97f4a7c15);
     ((mixed ^ (mixed >> 32)) as usize) % count
 }
-fn claim(sites: &[Site], pc: usize) -> Option<usize> {
+fn claim(sites: &[Site], bound: &AtomicUsize, pc: usize) -> Option<usize> {
     let start = bucket(pc, sites.len());
-    (0..sites.len())
-        .map(|offset| (start + offset) % sites.len())
-        .find(|&slot| {
-            sites[slot]
-                .pc
-                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-        })
+    for offset in 0..sites.len() {
+        let slot = (start + offset) % sites.len();
+        if sites[slot]
+            .pc
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            // Publish the historical bound BEFORE the real PC. Owner-thread
+            // registration completes before native execution can be interrupted.
+            bound.fetch_max(offset + 1, Ordering::Release);
+            return Some(slot);
+        }
+    }
+    None
 }
-fn find_site(sites: &[Site], pc: usize) -> Option<&Site> {
+fn find_site<'a>(sites: &'a [Site], bound: &AtomicUsize, pc: usize) -> Option<&'a Site> {
     let start = bucket(pc, sites.len());
-    (0..sites.len()).find_map(|offset| {
+    (0..bound.load(Ordering::Acquire).min(sites.len())).find_map(|offset| {
         let site = &sites[(start + offset) % sites.len()];
-        // Retirement clears slots. An empty slot cannot terminate this search:
-        // a colliding live owner may follow a retired one.
+        // Retired holes remain searchable, but no live PC was published farther
+        // from its bucket than this monotonic bound. No tombstones are needed.
         (site.pc.load(Ordering::Acquire) == pc && pc > 1).then_some(site)
     })
 }
@@ -211,7 +229,7 @@ impl NativeCodeFixups {
             if pc <= 1 || recovery == 0 {
                 return Err(std::io::Error::other("invalid native fault site"));
             }
-            let Some(slot) = claim(&SITES, pc) else {
+            let Some(slot) = claim(&SITES, &MAX_PROBE, pc) else {
                 return Err(std::io::Error::other("native fault table full"));
             };
             SITES[slot].recovery.store(recovery, Ordering::Relaxed);
@@ -237,7 +255,7 @@ pub(crate) struct Recovery {
     pub access: Option<usize>,
 }
 pub(crate) fn recovery(pc: usize) -> Option<Recovery> {
-    find_site(&SITES, pc).map(|site| Recovery {
+    find_site(&SITES, &MAX_PROBE, pc).map(|site| Recovery {
         pc: site.recovery.load(Ordering::Relaxed),
         address: (site.fault_registers.load(Ordering::Relaxed) & 255).checked_sub(1),
         access: ((site.fault_registers.load(Ordering::Relaxed) >> 8) & 255).checked_sub(1),
@@ -259,37 +277,40 @@ mod tests {
     #[test]
     fn lookup_survives_collisions_and_retired_holes() {
         let sites = std::array::from_fn::<_, 4, _>(|_| site());
+        let bound = AtomicUsize::new(0);
         let first = 0x700000001234usize;
         let second = (first + 4..)
             .step_by(4)
             .find(|&pc| bucket(pc, sites.len()) == bucket(first, sites.len()))
             .unwrap();
-        let a = claim(&sites, first).unwrap();
+        let a = claim(&sites, &bound, first).unwrap();
         sites[a].pc.store(first, Ordering::Release);
-        let b = claim(&sites, second).unwrap();
+        let b = claim(&sites, &bound, second).unwrap();
         sites[b].recovery.store(99, Ordering::Relaxed);
         sites[b].pc.store(second, Ordering::Release);
         assert_ne!(a, b);
+        assert_eq!(bound.load(Ordering::Relaxed), 2);
         assert_eq!(
-            find_site(&sites, second)
+            find_site(&sites, &bound, second)
                 .unwrap()
                 .recovery
                 .load(Ordering::Relaxed),
             99
         );
         sites[a].pc.store(0, Ordering::Release);
-        assert!(find_site(&sites, first).is_none());
-        assert!(find_site(&sites, second).is_some());
-        assert_eq!(claim(&sites, first), Some(a));
+        assert!(find_site(&sites, &bound, first).is_none());
+        assert!(find_site(&sites, &bound, second).is_some());
+        assert_eq!(claim(&sites, &bound, first), Some(a));
         for _ in 0..2 {
-            assert!(claim(&sites, first).is_some());
+            assert!(claim(&sites, &bound, first).is_some());
         }
-        assert_eq!(claim(&sites, first), None);
+        assert_eq!(claim(&sites, &bound, first), None);
     }
 
     #[test]
     fn concurrent_publishers_reserve_distinct_sites() {
         let sites = std::array::from_fn::<_, 512, _>(|_| site());
+        let bound = &AtomicUsize::new(0);
         let all = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)
                 .map(|worker| {
@@ -298,7 +319,7 @@ mod tests {
                         (worker * 128..(worker + 1) * 128)
                             .map(|index| {
                                 let pc = 0x700000000004 + index * 4096;
-                                let slot = claim(sites, pc).unwrap();
+                                let slot = claim(sites, bound, pc).unwrap();
                                 sites[slot].pc.store(pc, Ordering::Release);
                                 slot
                             })
@@ -312,9 +333,9 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
         });
         assert_eq!(all.len(), sites.len());
-        assert_eq!(claim(&sites, 0x1000), None);
+        assert_eq!(claim(&sites, &bound, 0x1000), None);
         for index in 0..512 {
-            assert!(find_site(&sites, 0x700000000004 + index * 4096).is_some());
+            assert!(find_site(&sites, &bound, 0x700000000004 + index * 4096).is_some());
         }
     }
 }

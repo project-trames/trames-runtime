@@ -60,7 +60,7 @@ impl View {
     ) -> Result<Translation, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let entry = self.translations[Translation::slot(base)].get();
-        if entry.matches(base, Translation::VALID) {
+        if entry.matches(base, Translation::VALID | Translation::access_bit(access)) {
             return Ok(entry);
         }
         Memory::end(address, 1)?;
@@ -94,7 +94,13 @@ impl View {
         offset: usize,
         bytes: [u8; N],
     ) -> bool {
-        if entry.cpu == 0 || entry.tag & (4 | Translation::RESIDENT) != Translation::RESIDENT {
+        if entry.cpu == 0
+            || entry.tag
+                & (Translation::access_bit(Access::Write)
+                    | Translation::access_bit(Access::Execute)
+                    | Translation::RESIDENT)
+                != (Translation::access_bit(Access::Write) | Translation::RESIDENT)
+        {
             return false;
         }
         // SAFETY: same retained immutable snapshot and page-contained operand.
@@ -123,5 +129,12 @@ impl View {
         }
         let entry = self.operand_translation(address, Access::Read).ok()?;
         self.mmu_read_entry(entry, offset)
+    }
+}
+
+#[cfg(test)]
+impl View {
+    pub(crate) fn test_operand_cpu(&self, address: u64) -> usize {
+        self.operand_translation(address, Access::Read).unwrap().cpu
     }
 }

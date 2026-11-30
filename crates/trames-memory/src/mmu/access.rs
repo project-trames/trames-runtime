@@ -32,17 +32,38 @@ unsafe extern "C" {
     #[cfg_attr(not(target_vendor = "apple"), link_name = "__stop_trames_mmu_fixups")]
     static END: u8;
 }
-pub(super) fn recovery(pc: usize) -> Option<usize> {
+static SORTED_FIXUPS: std::sync::OnceLock<Box<[[usize; 2]]>> = std::sync::OnceLock::new();
+pub(super) fn prepare_fixups() {
+    SORTED_FIXUPS.get_or_init(|| {
+        let mut entries: Vec<_> = fixups()
+            .iter()
+            .copied()
+            .filter(|entry| entry[0] != 0)
+            .collect();
+        entries.sort_unstable_by_key(|entry| entry[0]);
+        entries.into_boxed_slice()
+    });
+}
+fn fixups() -> &'static [[usize; 2]] {
     let begin = (&raw const START) as usize;
     let end = (&raw const END) as usize;
     if end < begin || !(end - begin).is_multiple_of(16) {
-        return None;
+        return &[];
     }
     // SAFETY: linker-defined, aligned pairs of native addresses, immutable after
     // loader relocation. The sentinel ensures the section always exists.
     let entries =
         unsafe { std::slice::from_raw_parts(begin as *const [usize; 2], (end - begin) / 16) };
     entries
+}
+pub(super) fn recovery(pc: usize) -> Option<usize> {
+    if let Some(entries) = SORTED_FIXUPS.get() {
+        return entries
+            .binary_search_by_key(&pc, |entry| entry[0])
+            .ok()
+            .map(|i| entries[i][1]);
+    }
+    fixups()
         .iter()
         .find_map(|entry| (entry[0] == pc && pc != 0).then_some(entry[1]))
 }
@@ -184,4 +205,18 @@ unsafe fn vector(write: bool, target: *mut u8, bytes: *mut u8) -> bool {
         }
     }
     ok != 0
+}
+
+#[cfg(test)]
+mod fixup_tests {
+    use super::*;
+    #[test]
+    fn sorted_linker_fixups_match_every_exact_instruction() {
+        prepare_fixups();
+        for entry in fixups().iter().filter(|entry| entry[0] != 0) {
+            assert_eq!(recovery(entry[0]), Some(entry[1]));
+        }
+        assert_eq!(recovery(0), None);
+        assert_eq!(recovery(usize::MAX), None);
+    }
 }

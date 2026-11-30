@@ -809,3 +809,58 @@ fn sparse_large_vma_reaches_only_one_host_granule_and_keeps_cpu_aliases() {
     assert_eq!(memory.read_array::<8>(base + PAGE_SIZE).unwrap(), [0; 8]);
     assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
 }
+
+#[test]
+fn fixed_operands_reject_cached_alias_permissions_without_host_fault() {
+    let mut memory = Memory::default();
+    let base = 0x70000;
+    memory.map(base, 65536, Permissions::RW).unwrap();
+    for address in (base..base + 65536).step_by(P) {
+        memory.write_array(address, [0x7a; 8]).unwrap();
+    }
+    memory.protect(base, 65536, Permissions::R).unwrap();
+    let mut registry = parallel::Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    assert_eq!(view.read_array::<8>(base), Ok([0x7a; 8]));
+    let cpu = view.test_operand_cpu(base);
+    assert_ne!(cpu, 0, "fixture must exercise a real readonly CPU alias");
+    fault::WATCH_ADDRESS.store(cpu, Ordering::Relaxed);
+    let before = fault::WATCH_FAULTS.load(Ordering::Relaxed);
+    assert_eq!(
+        view.write_array(base, [0xff; 8]),
+        Err(MemoryError::Permission {
+            address: base,
+            access: Access::Write
+        })
+    );
+    assert_eq!(fault::WATCH_FAULTS.load(Ordering::Relaxed), before);
+    // Positive control: deliberately bypass the permission gate at an exact
+    // registered scalar site. The readonly alias faults and locally recovers;
+    // no bytes are stored and the signal counter must observe this address.
+    let mut probe = [0xff; 8];
+    assert!(!unsafe { access::access::<8>(true, cpu as *mut u8, probe.as_mut_ptr()) });
+    assert_eq!(fault::WATCH_FAULTS.load(Ordering::Relaxed), before + 1);
+    fault::WATCH_ADDRESS.store(0, Ordering::Relaxed);
+    drop(view);
+    memory.commit_parallel().unwrap();
+    memory
+        .protect(
+            base,
+            65536,
+            Permissions {
+                read: false,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.write_array(base, [0x55; 8]).unwrap();
+    assert_eq!(
+        view.read_array::<8>(base),
+        Err(MemoryError::Permission {
+            address: base,
+            access: Access::Read
+        })
+    );
+}

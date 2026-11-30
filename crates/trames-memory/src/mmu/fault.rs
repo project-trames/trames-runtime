@@ -2,14 +2,46 @@
 //! Recover only our exact scalar memory instructions inside a live arena.
 use super::host::WINDOW;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
     OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const MAX_WINDOWS: usize = 32768;
 static WINDOWS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
 static LENGTHS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
-static NEXT_RANGE: AtomicUsize = AtomicUsize::new(0);
+// Historical, no-delete filter: false positives only. Arbitrary native ranges
+// may straddle 1 MiB buckets; publish every covered bucket before the base.
+static FILTER: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+fn filter_bit(chunk: usize) -> (usize, usize) {
+    let hash = chunk.wrapping_mul(0x9e3779b97f4a7c15usize);
+    let bit = (hash ^ (hash >> 32)) & 4095;
+    (bit / 64, 1usize << (bit % 64))
+}
+fn publish_filter(base: usize, length: usize) {
+    let first = base >> 20;
+    let last = (base + length - 1) >> 20;
+    if last - first >= 4096 {
+        for word in &FILTER {
+            word.store(usize::MAX, Ordering::Release);
+        }
+    } else {
+        for chunk in first..=last {
+            let (word, bit) = filter_bit(chunk);
+            FILTER[word].fetch_or(bit, Ordering::Release);
+        }
+    }
+}
+#[cfg(test)]
+pub(super) static WATCH_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(super) static WATCH_FAULTS: AtomicUsize = AtomicUsize::new(0);
+static HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+static MAX_RANGE_PROBE: AtomicUsize = AtomicUsize::new(0);
+static LONG_RANGES: AtomicUsize = AtomicUsize::new(0);
+fn range_bucket(chunk: usize) -> usize {
+    let mixed = chunk.wrapping_mul(0x9e3779b97f4a7c15usize);
+    (mixed ^ (mixed >> 32)) & (MAX_WINDOWS - 1)
+}
 static SEGV_RESET: AtomicBool = AtomicBool::new(false);
 static BUS_RESET: AtomicBool = AtomicBool::new(false);
 static STARTED: OnceLock<bool> = OnceLock::new();
@@ -26,7 +58,7 @@ fn register_range(base: usize, length: usize) -> Option<usize> {
     if base <= 1 || length == 0 || base.checked_add(length).is_none() {
         return None;
     }
-    let start = NEXT_RANGE.fetch_add(1, Ordering::Relaxed) % MAX_WINDOWS;
+    let start = range_bucket(base >> 20);
     (0..MAX_WINDOWS)
         .map(|n| (start + n) % MAX_WINDOWS)
         .find(|&index| {
@@ -36,6 +68,15 @@ fn register_range(base: usize, length: usize) -> Option<usize> {
             {
                 return false;
             }
+            MAX_RANGE_PROBE.fetch_max(
+                (index + MAX_WINDOWS - start) % MAX_WINDOWS + 1,
+                Ordering::Release,
+            );
+            publish_filter(base, length);
+            if length > WINDOW {
+                LONG_RANGES.fetch_add(1, Ordering::Release);
+            }
+            HIGH_WATER.fetch_max(index + 1, Ordering::Release);
             LENGTHS[index].store(length, Ordering::Relaxed);
             WINDOWS[index].store(base, Ordering::Release);
             true
@@ -57,10 +98,15 @@ impl Drop for NativeDataRange {
     }
 }
 pub(super) fn unregister(slot: usize) {
+    let length = LENGTHS[slot].load(Ordering::Relaxed);
     WINDOWS[slot].store(0, Ordering::Release);
+    if length > WINDOW {
+        LONG_RANGES.fetch_sub(1, Ordering::Release);
+    }
 }
 pub(super) fn install() -> bool {
     *STARTED.get_or_init(|| {
+        super::access::prepare_fixups();
         // SAFETY: zero initializes sigsets/unused union fields; sigaction fills
         // both saved dispositions before any arena or assembly access exists.
         unsafe {
@@ -103,11 +149,32 @@ pub(super) fn install() -> bool {
 // The signal handler and manual diagnostic use the same membership lookup.
 #[inline(always)]
 pub(super) fn contains(address: usize) -> bool {
-    WINDOWS.iter().enumerate().any(|(i, slot)| {
-        let base = slot.load(Ordering::Acquire);
-        let length = LENGTHS[i].load(Ordering::Relaxed);
-        base > 1 && slot.load(Ordering::Acquire) == base && address.wrapping_sub(base) < length
-    })
+    let (word, bit) = filter_bit(address >> 20);
+    if FILTER[word].load(Ordering::Acquire) & bit == 0 {
+        return false;
+    }
+    let bound = MAX_RANGE_PROBE.load(Ordering::Acquire).min(MAX_WINDOWS);
+    // A <=1 MiB unaligned interval starts in this chunk or its predecessor.
+    // Historical probe bounds preserve colliding owners behind retired holes.
+    for chunk in [address >> 20, (address >> 20).wrapping_sub(1)] {
+        let start = range_bucket(chunk);
+        for offset in 0..bound {
+            if range_contains((start + offset) & (MAX_WINDOWS - 1), address) {
+                return true;
+            }
+        }
+    }
+    // Larger variable-length NativeOperand ranges are uncommon and can span
+    // arbitrary chunks. Their old exact interval path stays available while
+    // such an owner is live; ordinary CpuMapping hits never enter this scan.
+    LONG_RANGES.load(Ordering::Acquire) != 0
+        && (0..HIGH_WATER.load(Ordering::Acquire)).any(|i| range_contains(i, address))
+}
+#[inline(always)]
+fn range_contains(i: usize, address: usize) -> bool {
+    let base = WINDOWS[i].load(Ordering::Acquire);
+    let length = LENGTHS[i].load(Ordering::Relaxed);
+    base > 1 && WINDOWS[i].load(Ordering::Acquire) == base && address.wrapping_sub(base) < length
 }
 
 extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
@@ -116,6 +183,10 @@ extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     unsafe {
         if !info.is_null() && !context.is_null() && (*info).si_code > 0 {
             let address = (*info).si_addr() as usize;
+            #[cfg(test)]
+            if WATCH_ADDRESS.load(Ordering::Relaxed) == address {
+                WATCH_FAULTS.fetch_add(1, Ordering::Relaxed);
+            }
             let pc = context_pc(context);
             if !pc.is_null() {
                 let recovery = super::access::recovery(*pc);
@@ -385,5 +456,47 @@ mod esr_tests {
             assert_eq!(esr_access(&records), 2);
         }
         assert_eq!(esr_access(&[]), 2);
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    #[test]
+    fn unaligned_range_filter_covers_both_ends_and_retirement() {
+        let base = 0x1300_0800usize;
+        let length = WINDOW * 3 + 8192;
+        let slot = register_range(base, length).unwrap();
+        for offset in [0, WINDOW - 1, WINDOW, WINDOW * 2, length - 1] {
+            assert!(contains(base + offset));
+        }
+        unregister(slot);
+        assert!(!contains(base));
+        assert!(register_range(usize::MAX - 1, 8).is_none());
+        assert!(register_range(base, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    #[test]
+    fn small_ranges_cross_chunks_and_survive_collision_holes() {
+        let base = 0x2700_0800usize;
+        let first = register_range(base, WINDOW).unwrap();
+        assert!(contains(base));
+        assert!(contains(base + WINDOW - 1));
+        let chunk = base >> 20;
+        let collision = (chunk + 1..)
+            .find(|&next| range_bucket(next) == range_bucket(chunk))
+            .unwrap();
+        let other = (collision << 20) + 0x800;
+        let second = register_range(other, WINDOW).unwrap();
+        assert!(contains(other + WINDOW - 1));
+        unregister(first);
+        assert!(contains(other));
+        assert!(contains(other + WINDOW - 1));
+        unregister(second);
+        assert!(!contains(other));
     }
 }
