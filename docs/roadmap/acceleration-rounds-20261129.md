@@ -144,7 +144,13 @@ unchanged within earlier rounds:
   Large roundtrip reduction is not established; a dedicated JIT five-word
   terminal remains unimplemented. See
   [phase receipt](../validation/thunk-vulkan-phase5-20261130.md).
-- Memory Phases 0–5: pending baselines, 16KiB native exports, TLB/signal costs,
+- Memory Phase 0: delivered frozen original examples and optional B1–B5 manual
+  benchmark on Apple 16KiB/Linux 4KiB. Protected lazy exports are 0%/100%, while
+  existing interpreter software exports are 100% on both; 8MiB raw copy uses
+  2048/8 callbacks. Dynamic site misses cost 324/392us. Apple/Linux memory units
+  301/305 plus 6 integration passes each; no production optimization claimed.
+  See [baseline receipt](../validation/memory-phase0-20261130.md).
+- Memory Phases 1–5: pending 16KiB native exports, TLB/signal costs,
   View/anonymous miss paths, shared scalar metadata and source structure.
 - VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
   policy, hostfs lookup, read-buffer/path-cache reuse and lock/source structure.

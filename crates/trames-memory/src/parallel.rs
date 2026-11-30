@@ -3403,3 +3403,25 @@ mod tests {
         assert_eq!(memory.fetch_u32(0x1000).unwrap(), 0xd503201f);
     }
 }
+
+// Cold manual-benchmark controls. These change only this View's derived cache;
+// no production field, branch or per-access instrumentation is added.
+#[cfg(feature = "bench-internals")]
+impl View {
+    pub fn benchmark_disable_cached_alias(&mut self, address: u64) -> Result<usize, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
+        let mut entry = self.operand_translation(address, Access::Read)?;
+        let original = entry.cpu;
+        entry.cpu = 0;
+        self.translations[Translation::slot(base)].set(entry);
+        Ok(original)
+    }
+    pub fn benchmark_private_access(&self, address: u64) -> Result<u8, MemoryError> {
+        Ok(self.private_mode as u8 & self.frame(address, Access::Read)?.private_access)
+    }
+    pub fn benchmark_cached_alias(&self, address: u64) -> Option<usize> {
+        let base = address & !(PAGE_SIZE - 1);
+        let entry = self.translations[Translation::slot(base)].get();
+        entry.matches(base, Translation::VALID).then_some(entry.cpu)
+    }
+}

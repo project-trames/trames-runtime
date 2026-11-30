@@ -7,6 +7,8 @@ mod backing;
 pub use attachments::SegmentAttachment;
 pub use backing::SharedAnonymousPages;
 mod cpu_memory;
+#[cfg(feature = "bench-internals")]
+pub mod benchmark;
 mod fault_accounting;
 mod page_fault;
 pub use fault_accounting::{FaultCounts, FaultScope};

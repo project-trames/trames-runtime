@@ -9,6 +9,12 @@ license.workspace = true
 default = []
 # Only native code producers need dynamic signal fixups and entry-scoped aliases.
 native-code = []
+# Manual diagnostics only; no counters or benchmarks in production defaults.
+bench-internals = ["native-code"]
+
+[[example]]
+name = "memory-hot-bench"
+required-features = ["bench-internals"]
 
 [dependencies]
 libc = "=0.2.190"

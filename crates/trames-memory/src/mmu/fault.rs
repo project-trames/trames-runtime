@@ -100,6 +100,16 @@ pub(super) fn install() -> bool {
     })
 }
 
+// The signal handler and manual diagnostic use the same membership lookup.
+#[inline(always)]
+pub(super) fn contains(address: usize) -> bool {
+    WINDOWS.iter().enumerate().any(|(i, slot)| {
+        let base = slot.load(Ordering::Acquire);
+        let length = LENGTHS[i].load(Ordering::Relaxed);
+        base > 1 && slot.load(Ordering::Acquire) == base && address.wrapping_sub(base) < length
+    })
+}
+
 extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: the kernel supplies this context and siginfo for SA_SIGINFO. No
     // allocation, Rust panic, locks, TLS, longjmp or unwinding occurs here.
@@ -118,13 +128,7 @@ extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
                 #[cfg(feature = "native-code")]
                 let recovery = recovery.or_else(|| native.as_ref().map(|site| site.pc));
                 if let Some(recovery) = recovery {
-                    if WINDOWS.iter().enumerate().any(|(i, slot)| {
-                        let base = slot.load(Ordering::Acquire);
-                        let length = LENGTHS[i].load(Ordering::Relaxed);
-                        base > 1
-                            && slot.load(Ordering::Acquire) == base
-                            && address.wrapping_sub(base) < length
-                    }) {
+                    if contains(address) {
                         #[cfg(feature = "native-code")]
                         if let Some(site) = native {
                             if let Some(register) = site.address {

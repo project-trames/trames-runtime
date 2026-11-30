@@ -910,3 +910,22 @@ mod tests {
         assert!(view.exclusive_write(0x1100, &[9; 8], Some(other)).unwrap());
     }
 }
+
+#[cfg(feature = "bench-internals")]
+impl View {
+    /// Untimed qualification of the exact production private_run path.
+    /// Read-only discovery avoids changing dirty/version state.
+    pub fn benchmark_private_runs(&self, address: u64, len: usize) -> Result<(usize, usize, usize), NativeAccessError> {
+        if self.private_mode != PrivateMode::Exclusive { return Ok((0, 0, 0)); }
+        let (mut done, mut bytes, mut runs, mut longest) = (0, 0, 0, 0);
+        while done < len {
+            let at = address + done as u64;
+            if let Some((_, count)) = self.private_run(at, len - done, Access::Read, false)? {
+                bytes += count; runs += 1; longest = longest.max(count); done += count;
+            } else {
+                done += (len - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+            }
+        }
+        Ok((bytes, runs, longest))
+    }
+}
