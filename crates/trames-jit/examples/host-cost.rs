@@ -11,6 +11,8 @@ use trames_memory::{CpuMemory, Memory, Permissions, PAGE_SIZE};
 const CODE: u64 = 0x10000;
 const DATA: u64 = 0x40000;
 const HOT: [u32; 5] = [0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81];
+// Disjoint source/destination: no same-address load/store dependency cycle.
+const NEUTRAL: [u32; 5] = [0xf9400020, 0x91000400, 0xf9000060, 0xf1000442, 0x54ffff81];
 const TWO: [u32; 13] = [
     0xf9400020, 0x91000400, 0xf9000020, 0x14000005, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
     0xf9400060, 0x91000c00, 0xf9000060, 0xf1000442, 0x54fffe81,
@@ -44,6 +46,14 @@ fn workloads() -> Vec<Work> {
             instructions: 5,
             data_words: 64,
             sum: 262144,
+        },
+        Work {
+            name: "memory-neutral",
+            words: NEUTRAL.to_vec(),
+            iterations: 262144,
+            instructions: 5,
+            data_words: 64,
+            sum: 1,
         },
         Work {
             name: "memory-two-blocks",
@@ -81,6 +91,10 @@ fn native_body(work: &Work, data: &mut [u64]) -> u64 {
                 ".inst {a}, {b}, {c}, {d}, {e}",
                 a=const HOT[0],b=const HOT[1],c=const HOT[2],d=const HOT[3],e=const HOT[4],
                 in("x1") pointer,inout("x2") work.iterations => _, lateout("x0") value,options(nostack)),
+            "memory-neutral" => std::arch::asm!(
+                ".inst {a}, {b}, {c}, {d}, {e}",
+                a=const NEUTRAL[0],b=const NEUTRAL[1],c=const NEUTRAL[2],d=const NEUTRAL[3],e=const NEUTRAL[4],
+                in("x1") pointer,in("x3") pointer.add(32),inout("x2") work.iterations => _,lateout("x0") value,options(nostack)),
             "memory-two-blocks" => std::arch::asm!(
                 ".inst {a}, {b}, {c}, {d}, {e}, {f}, {g}, {h}, {i}, {j}, {k}, {l}, {m}",
                 a=const TWO[0],b=const TWO[1],c=const TWO[2],d=const TWO[3],e=const TWO[4],f=const TWO[5],g=const TWO[6],

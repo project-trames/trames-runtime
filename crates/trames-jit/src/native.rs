@@ -963,7 +963,7 @@ impl Cache {
         {
             return;
         }
-        if a.loop_target == Some(b.key.0) {
+        if b.key.0 <= a.key.0 {
             self.nodes[target.slot].as_mut().unwrap().loop_head = true;
         }
         let a = self.node(source).unwrap();
@@ -1005,6 +1005,17 @@ impl Cache {
         {
             // A smaller scalar frame or another helper ABI/FP bank still needs
             // its typed Rust boundary.
+            self.links[index] = 0;
+            self.tails[source.slot] = 0;
+            self.remember_edge(source, target, edge);
+            return;
+        }
+        if self.cooperative
+            && self.region_options.0
+            && !self.statistics
+            && b.key.0 <= a.key.0
+            && !b.region_attempted
+        {
             self.links[index] = 0;
             self.tails[source.slot] = 0;
             self.remember_edge(source, target, edge);

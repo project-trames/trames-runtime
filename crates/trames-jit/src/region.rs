@@ -31,9 +31,6 @@ fn span_end(bound: u64, shift: u32, size: usize) -> Option<u64> {
         .checked_mul(1u64.checked_shl(shift)?)?
         .checked_add(size as u64)
 }
-fn bound_base(spans: &[Span]) -> Option<u32> {
-    spans.iter().find(|s| !s.bias_base).map(|s| s.base)
-}
 fn bias(words: &mut Vec<u32>, spans: &[Span], undo: bool) {
     for (i, span) in spans.iter().enumerate() {
         if span.bias_base {
@@ -43,17 +40,6 @@ fn bias(words: &mut Vec<u32>, spans: &[Span], undo: bool) {
                 (if undo { 0xcb000000 } else { 0x8b000000 }) | (16 << 16) | (base << 5) | base,
             );
         }
-    }
-    if let Some(base) = bound_base(spans) {
-        get(
-            words,
-            26,
-            if undo {
-                offset!(tlb)
-            } else {
-                offset!(span_bases) + spans.iter().position(|s| s.base == base).unwrap() as u32 * 8
-            },
-        );
     }
 }
 fn indexed_memory(
@@ -73,12 +59,8 @@ fn indexed_memory(
     let base = if spans[span].bias_base {
         hot(op.base_register()).unwrap()
     } else {
-        if bound_base(spans) == Some(op.base_register()) {
-            26
-        } else {
-            get(&mut e.words, 30, offset!(span_bases) + span as u32 * 8);
-            30
-        }
+        get(&mut e.words, 30, offset!(span_bases) + span as u32 * 8);
+        30
     };
     let index = guest(&mut e.words, reg as u32, 16);
     let rt = if op.vector {
@@ -368,23 +350,111 @@ pub(in crate::native) struct SpanPlan {
     pub(super) pc: u64,
     #[cfg(test)]
     admitted: Cell<u64>,
+    #[cfg(test)]
+    pub(super) bridges: Cell<u64>,
 }
-#[derive(Clone, Copy)]
-struct SpanLoan {
-    bases: [u64; 4],
-    lengths: [usize; 4],
-    biases: [u64; 4],
-}
+/// Worker-local raw prefix read by generated entry checks. Session invalidates
+/// fast_entry before any original byte loan can end. Rc pins this metadata.
+#[repr(C)]
 #[derive(Default)]
 pub(in crate::native) struct SpanCache {
-    loan: Cell<Option<SpanLoan>>,
+    fast_entry: Cell<usize>,
+    bases: Cell<[u64; 4]>,
+    lengths: Cell<[usize; 4]>,
+    biases: Cell<[u64; 4]>,
+    host_bases: Cell<[u64; 4]>,
     pub(in crate::native) registered: Cell<bool>,
 }
 impl SpanCache {
     pub(in crate::native) fn invalidate(&self) {
-        self.loan.set(None);
+        self.fast_entry.set(0);
         self.registered.set(false);
     }
+}
+/// All misses restore guest NZCV before the original full cold bridge. Hot
+/// hits touch only worker-local metadata, with no Rust CPU or memory callback.
+fn span_cache_probe(words: &mut Vec<u32>, plan: &SpanPlan) {
+    constant(words, 16, Rc::as_ptr(&plan.cache) as usize as u64);
+    load(
+        words,
+        17,
+        16,
+        std::mem::offset_of!(SpanCache, fast_entry) as u32,
+    );
+    let empty = words.len();
+    words.push(0xb4000011); // CBZ x17, original bridge; flags unchanged
+    words.push(0xd53b421e); // MRS x30,NZCV
+    put(words, 30, 25, offset!(nzcv));
+    let mut misses = Vec::new();
+    for (i, span) in plan.spans.iter().enumerate() {
+        let base = guest(words, span.base, 17);
+        load(
+            words,
+            30,
+            16,
+            std::mem::offset_of!(SpanCache, bases) as u32 + i as u32 * 8,
+        );
+        words.push(0xca000000 | (30 << 16) | (base << 5) | 17); // EOR x17,base,x30
+        misses.push(words.len());
+        words.push(0xb5000011); // CBNZ x17, miss
+        for range in &span.ranges {
+            if let Bound::Register { reg, wide } = range.bound {
+                let bound = guest(words, reg, 17);
+                // W bounds ignore the upper half exactly as cold admission.
+                if !wide {
+                    words.push(0x2a0003f1 | (bound << 16));
+                } else if bound != 17 {
+                    words.push(0xaa0003f1 | (bound << 16));
+                }
+                load(
+                    words,
+                    30,
+                    16,
+                    std::mem::offset_of!(SpanCache, lengths) as u32 + i as u32 * 8,
+                );
+                words.push(0xd10003de | ((range.size as u32) << 10)); // length - width
+                if range.shift != 0 {
+                    words.push(0xd340ffde | (range.shift << 16));
+                }
+                words.push(0xeb1e023f); // CMP x17,x30; bound <= (length-width)>>shift
+                misses.push(words.len());
+                words.push(0x54000008); // B.HI miss
+            }
+        }
+    }
+    for i in 0..plan.spans.len() as u32 {
+        load(
+            words,
+            17,
+            16,
+            std::mem::offset_of!(SpanCache, biases) as u32 + i * 8,
+        );
+        put(words, 17, 25, offset!(biases) + i * 8);
+        load(
+            words,
+            17,
+            16,
+            std::mem::offset_of!(SpanCache, host_bases) as u32 + i * 8,
+        );
+        put(words, 17, 25, offset!(span_bases) + i * 8);
+    }
+    load(
+        words,
+        17,
+        16,
+        std::mem::offset_of!(SpanCache, fast_entry) as u32,
+    );
+    get(words, 30, offset!(nzcv));
+    words.push(0xd51b421e); // MSR NZCV,x30
+    words.push(0xd61f0220); // BR x17
+    let miss = words.len();
+    get(words, 30, offset!(nzcv));
+    words.push(0xd51b421e);
+    for at in misses {
+        jump(words, at, miss);
+    }
+    let bridge = words.len();
+    jump(words, empty, bridge);
 }
 impl SpanPlan {
     pub(super) fn host_bases(&self, cpu: &Cpu, biases: [u64; 4]) -> [u64; 4] {
@@ -455,13 +525,15 @@ impl SpanPlan {
             bases[i] = base;
             lengths[i] = len;
         }
-        if session.is_some() {
-            if let Some(loan) = self.cache.loan.get() {
-                if loan.bases == bases && lengths.iter().zip(loan.lengths).all(|(&n, old)| n <= old)
-                {
-                    return Some((entry, loan.biases));
-                }
-            }
+        if session.is_some()
+            && self.cache.fast_entry.get() == entry
+            && self.cache.bases.get() == bases
+            && lengths
+                .iter()
+                .zip(self.cache.lengths.get())
+                .all(|(&n, old)| n <= old)
+        {
+            return Some((entry, self.cache.biases.get()));
         }
         let mut biases = [0; 4];
         for (i, span) in self.spans.iter().enumerate() {
@@ -478,11 +550,11 @@ impl SpanPlan {
         }
         if let Some(session) = session {
             session.retain_span(&self.cache);
-            self.cache.loan.set(Some(SpanLoan {
-                bases,
-                lengths,
-                biases,
-            }));
+            self.cache.bases.set(bases);
+            self.cache.lengths.set(lengths);
+            self.cache.biases.set(biases);
+            self.cache.host_bases.set(self.host_bases(cpu, biases));
+            self.cache.fast_entry.set(entry);
         }
         #[cfg(test)]
         self.admitted.set(self.admitted.get() + 1);
@@ -898,13 +970,15 @@ fn build(
         pc: start,
         #[cfg(test)]
         admitted: Cell::new(0),
+        #[cfg(test)]
+        bridges: Cell::new(0),
     });
     let active = fast.map_or(&[][..], |f| f.spans);
-    let groups = groups && plan.spans.is_empty() && fast.is_none();
     let mut words = vec![0xd50324df];
     if fast.is_none() && !plan.spans.is_empty() {
         constant(&mut words, 16, (&*plan as *const SpanPlan) as usize as u64);
         put(&mut words, 16, 25, offset!(span_plan));
+        span_cache_probe(&mut words, &plan);
         get(&mut words, 16, offset!(span_bridge));
         words.push(0xd63f0200);
         get(&mut words, 16, offset!(span_entry));
@@ -986,9 +1060,6 @@ fn build(
             if fast.is_some() && active.iter().any(|s| s.sites.contains(&insn.pc)) {
                 indexed_memory(&mut body, op, insn.word, distance[i] - 1, active);
             } else {
-                if bound_base(active).is_some() {
-                    get(&mut body.words, 26, offset!(tlb));
-                }
                 body.memory(
                     op,
                     distance[i] - 1,
@@ -996,14 +1067,6 @@ fn build(
                     true,
                     shared && memory.cpu_native_shared_available(),
                 );
-                if let Some(base) = bound_base(active) {
-                    get(
-                        &mut body.words,
-                        26,
-                        offset!(span_bases)
-                            + active.iter().position(|s| s.base == base).unwrap() as u32 * 8,
-                    );
-                }
             }
         } else {
             body.words.extend_from_slice(&insn.emit.words);
@@ -1274,7 +1337,7 @@ fn build(
             start,
             slot,
             arena,
-            false,
+            groups,
             align,
             false,
             shared,
@@ -1330,7 +1393,6 @@ fn coalesce(
     let base = first.base_register();
     let usable = |op: &crate::memory_ops::Operation| {
         matches!(op.address, Address::Offset(_))
-            && op.load == first.load
             && op.base_register() == base
             && op.structure.is_none()
             && op.opcode.is_some()

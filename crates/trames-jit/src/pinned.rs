@@ -1450,6 +1450,8 @@ unsafe extern "C" fn admit_spans<M: CpuMemory>(pointer: *mut Frame<M>) {
     let cpu = unsafe { &mut *f.cpu };
     let memory = unsafe { &mut *f.memory };
     let plan = unsafe { &*f.span_plan };
+    #[cfg(test)]
+    plan.bridges.set(plan.bridges.get() + 1);
     cpu.pc = plan.pc;
     cpu.set_sp(f.sp);
     cpu.set_nzcv((f.nzcv >> 28) as u32);

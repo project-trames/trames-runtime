@@ -258,7 +258,7 @@ fn index_bounds_do_not_survive_an_address_writeback() {
     assert_eq!(r.spans(), 0);
 }
 #[test]
-fn mixed_directions_keep_individual_memory_paths() {
+fn mandatory_mixed_directions_share_a_read_write_probe() {
     let words = [
         0xf9400030, 0x91000610, 0xf9000430, 0x3dc00420, 0x3d800820, 0xd4000001,
     ];
@@ -274,7 +274,7 @@ fn mixed_directions_keep_individual_memory_paths() {
     assert_eq!(cpu.x(16), 11);
     assert_eq!(u64::from_le_bytes(m.read_array(0x4008).unwrap()), 11);
     assert_eq!(m.read_array::<16>(0x4020).unwrap(), [9; 16]);
-    assert_eq!(e.compilation_stats().memory_groups, 0);
+    assert!(e.compilation_stats().memory_groups > 0);
 }
 #[test]
 fn biased_region_indirect_return_keeps_the_original_target_pc() {
@@ -632,7 +632,7 @@ fn span_bounds_flow_across_both_branch_predecessors_and_bind_a_cold_base() {
         .unwrap()
         .code
         .published_words()
-        .contains(&0x38634b44));
+        .contains(&0x38634bc4));
 }
 
 #[test]
@@ -1097,4 +1097,205 @@ fn repeated_span_entries_reuse_exports_only_until_the_original_slice_ends() {
     m.protect(0x4000, PAGE_SIZE, Permissions::NONE).unwrap();
     let _scope = session::Session::borrow(&session);
     assert!(r.plan.cached_borrow(&c.inner, &mut m, &session).is_none());
+}
+
+#[test]
+fn inline_span_hits_preserve_flags_and_recheck_cold_bases_and_dynamic_extents() {
+    let words = [
+        0x9a1f00c6, 0x0a050043, 0x78635b04, 0x8b040000, 0xf1000442, 0x54ffff61, 0xd4000001,
+    ];
+    let mut m = memory(0x1000, &words);
+    m.map(0x4000, PAGE_SIZE * 4, Permissions::RW).unwrap();
+    m.write(0x4000, &[1u8, 0].repeat(8192)).unwrap();
+    let mut registry = Default::default();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    // SAFETY: sole complete idle execution owner; source stays idle below.
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+    let mut cache = Cache::default();
+    cache.set_statistics(false);
+    let h = cache
+        .lookup(&view, 0x1000, 64, 24, view.instruction_identity())
+        .unwrap();
+    cache.nodes[h.slot].as_mut().unwrap().executions = REGION_HEAT;
+    let mut cpu = Cpu::new(0x1000, 0);
+    let scope = cache.borrowed_session();
+    for (base, mask, carry, bridges) in [
+        (0x4000, 127, 0, 1),
+        (0x4000, 63, 1, 1),
+        (0x4000, 255, 0, 2),
+        (0x6000, 255, 1, 3),
+        (0x6000, 0x1234_0000_0000_007f, 0, 3),
+    ] {
+        cpu.pc = 0x1000;
+        cpu.set_x(0, 0);
+        cpu.set_x(2, 1_000_000);
+        cpu.set_x(5, mask);
+        cpu.set_x(6, 0);
+        cpu.set_x(24, base);
+        cpu.set_nzcv(carry << 1);
+        let out = cache.execute_cooperative(&mut cpu, &mut view, 96).unwrap();
+        assert!(out.exit == Exit::Continue);
+        let iterations = 1_000_000 - cpu.x(2);
+        assert!(iterations > 0);
+        assert_eq!(cpu.x(0), iterations);
+        assert_eq!(
+            cpu.x(6),
+            iterations - 1 + carry as u64,
+            "entry NZCV/base={base:x}"
+        );
+        let r = cache.nodes[h.slot]
+            .as_ref()
+            .unwrap()
+            .region
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            r.plan.bridges.get(),
+            bridges,
+            "base={base:x}, mask={mask:x}"
+        );
+        assert_ne!(r.plan.cache.fast_entry.get(), 0);
+    }
+    drop(scope);
+    let r = cache.nodes[h.slot]
+        .as_ref()
+        .unwrap()
+        .region
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        r.plan.cache.fast_entry.get(),
+        0,
+        "original slice end retires native hit entry"
+    );
+}
+
+#[test]
+fn mixed_group_cannot_manufacture_read_permission_or_preempt_an_earlier_effect() {
+    // LDR x0,[x1]; STR x0,[x1,#8]. A write-only page must fault on the load.
+    let mut m = memory(0x1000, &[0xf9400020, 0xf9000420, 0xd4000001]);
+    m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x4008, [73; 8]).unwrap();
+    m.protect(
+        0x4000,
+        PAGE_SIZE,
+        Permissions {
+            read: false,
+            write: true,
+            execute: false,
+        },
+    )
+    .unwrap();
+    let (_, _, out) = run(&mut m, 0x1000, 0x4000, 0);
+    assert!(matches!(out, trames_engine::SliceOutcome::Fault(_)));
+    m.protect(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+    assert_eq!(m.read_array::<8>(0x4008).unwrap(), [73; 8]);
+    // The same mandatory group on RO RAM must keep the completed first load
+    // when its speculative write probe declines and the real store faults.
+    m.write_array(0x4000, 41u64.to_le_bytes()).unwrap();
+    m.protect(0x4000, PAGE_SIZE, Permissions::R).unwrap();
+    let (cpu, _, out) = run(&mut m, 0x1000, 0x4000, 0);
+    assert!(matches!(out, trames_engine::SliceOutcome::Fault(_)));
+    assert_eq!(cpu.pc(), 0x1004);
+    assert_eq!(cpu.x(0), 41);
+}
+
+#[test]
+fn cached_span_entry_can_rejoin_a_group_fault_without_replaying_a_store() {
+    // Indexed span plus a separate mandatory mixed direction group.
+    let words = [
+        0x12001c43, 0x38634b04, 0xf9000026, 0xf9400427, 0x8b040000, 0xf1000442, 0x54ffff41,
+        0xd4000001,
+    ];
+    let mut m = memory(0x1000, &words);
+    m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write(0x4000, &[1; 256]).unwrap();
+    m.map(0x6000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Default::default();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    // SAFETY: complete sole idle actor, source remains untouched.
+    assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+    let mut cache = Cache::default();
+    cache.set_statistics(false);
+    let h = cache
+        .lookup(&view, 0x1000, 64, 24, view.instruction_identity())
+        .unwrap();
+    cache.nodes[h.slot].as_mut().unwrap().executions = REGION_HEAT;
+    let mut cpu = Cpu::new(0x1000, 0);
+    cpu.set_x(24, 0x4000);
+    cpu.set_x(1, 0x6000);
+    cpu.set_x(2, 1_000_000);
+    cpu.set_x(6, 73);
+    let _scope = cache.borrowed_session();
+    assert!(
+        cache
+            .execute_cooperative(&mut cpu, &mut view, 96)
+            .unwrap()
+            .exit
+            == Exit::Continue
+    );
+    {
+        let r = cache.nodes[h.slot]
+            .as_ref()
+            .unwrap()
+            .region
+            .as_ref()
+            .unwrap();
+        assert!(r.spans() > 0 && r.groups > 0 && r.fast.as_ref().unwrap().groups > 0);
+        assert_eq!(r.plan.bridges.get(), 1);
+    }
+    cpu.pc = 0x1000;
+    cpu.set_x(1, 0x6ff8);
+    cpu.set_x(2, 1_000_000);
+    cpu.set_x(6, 91);
+    assert!(cache.execute_cooperative(&mut cpu, &mut view, 96).is_err());
+    assert_eq!(cpu.pc, 0x100c);
+    assert_eq!(view.read_array::<8>(0x6ff8).unwrap(), 91u64.to_le_bytes());
+    let r = cache.nodes[h.slot]
+        .as_ref()
+        .unwrap()
+        .region
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        r.plan.bridges.get(),
+        1,
+        "second entry must have bypassed the cold bridge"
+    );
+}
+
+#[test]
+fn linked_backedge_defers_native_link_until_the_target_promotion_attempt() {
+    let mut m = memory(0x1000, &[0x91000400, 0x140003ff]);
+    m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    for (i, w) in [0xf1000442u32, 0x54ff7fe1, 0xd4000001].iter().enumerate() {
+        m.write_array(0x2000 + i as u64 * 4, w.to_le_bytes())
+            .unwrap();
+    }
+    m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+    let mut cache = Cache::default();
+    cache.set_statistics(false);
+    cache.cooperative = true;
+    let checked = m.instruction_identity();
+    let a = cache.lookup(&m, 0x2000, 64, 24, checked).unwrap();
+    let b = cache.lookup(&m, 0x1000, 64, 24, checked).unwrap();
+    // Exercise an observed backward connection independently of the decoder's
+    // optional direct loop annotation (also covers future indirect backedges).
+    cache.nodes[a.slot].as_mut().unwrap().loop_target = None;
+    cache.connect(a, b, checked);
+    assert!(cache.nodes[b.slot].as_ref().unwrap().loop_head);
+    assert_eq!(
+        cache.links[a.slot + native_edge(&cache, a, b) * CACHE_LIMIT],
+        0
+    );
+    let mut cpu = Cpu::new(0x1000, 0);
+    cpu.set_x(2, 1000);
+    cache.execute_cooperative(&mut cpu, &mut m, 96).unwrap();
+    assert!(cache.nodes[b.slot].as_ref().unwrap().region_attempted);
+    assert!(cache.nodes[b.slot].as_ref().unwrap().executions < REGION_HEAT);
+}
+fn native_edge(cache: &Cache, a: Handle, b: Handle) -> usize {
+    usize::from(cache.node(a).unwrap().block.as_ref().is_some_and(
+        |block| matches!(block.flow,Flow::Choice(taken) if taken==cache.node(b).unwrap().key.0),
+    ))
 }

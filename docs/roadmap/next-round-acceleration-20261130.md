@@ -26,7 +26,7 @@ remain supported. Ordinary accesses never parse configuration.
 | --- | --- | --- |
 | 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A / 2B-1 delivered; 2B-2 canonical foundation delivered, unleased zero-RMW gap retained |
-| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
+| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | 3.5A delivered; B–D pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
 | 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
 | 6 engineering | explicit arithmetic audit; release A/B; configuration; touched-file splits | Pending |
@@ -259,3 +259,27 @@ integrations and interpreter 83 each; real Linux JIT 138/four ignores; final
 instrumented-std TSan 103/116 (one manual ignore). Production strict lint, named
 baseline test-lint exceptions, four products and iOS dual targets pass. No new
 VFS/network/graphics or physical-device acceptance claim. Track 6 owns lint debt.
+
+
+## JIT 3.5A delivery
+
+[Full evidence, misses, costs and rollback](../validation/jit-35a-20261130.md).
+Inline fixed-layout span cache checks preserve bases/dynamic extents/NZCV and
+original slice retirement. Owning plan installed on hits for later cold recovery.
+x26 stays BiasTlb; both ordinary/fast regions allow mandatory same-block R+W
+qualified mixed groups. Backward links reach original promotion via a cold edge,
+without per-block counters. Span cache +32B/region, probes/duplicates add text.
+
+Four alternating cohorts / 32 runs output-match. Real Linux gzip 3.67MiB
+365.736 -> 354.212ms (**1.033x**, **2.639x native**, <=1.70x missed). Original hot
+case retained plus new disjoint-address control. Neutral/two-block/stream gate
+**6/12 pass**, shared cells 2.47–2.89x native remain misses. Serial/private neutral
+-5.5%/-2.7%, Guarded hot -2.9%, streaming small negatives retained, cause unproved.
+Apple native JIT is still excluded by platform cfg; same-ELF native controls and
+154 fallback differential passes are not native-JIT performance evidence.
+
+Real Linux 142 native units/four ignores, exact differential159 with statistics,
+strict all-target lint both hosts; product Android-core jit host build passes.
+Stats-disabled first differential failures and old expectation failures retained.
+Old stripes::pointer now native-code cfg only, fixing Apple default strict lint.
+Unchanged/excluded product checks reused; no new mobile-device claim. Next 3.5B.
