@@ -1413,3 +1413,44 @@ is present and which has never initialized software reservations. Any monitor
 initialization revokes this shortcut. Shared RW regions, external native slices,
 code epochs and the public SharedPage changed/revision contract keep their
 original synchronization. View data_page_identity still declines page skipping.
+
+### Scalar version observers and lock-line placement (Memory Phase 4)
+
+ConcurrentPage writes keep version updates for executable bytes, all backing
+objects (including non-charging shared-anonymous/imported providers whose version
+methods read SharedPage::version), hardware snapshots and software-monitored
+written regions. Other anonymous data writes keep dirty publication and their
+original region ownership, without a version RMW or a redundant OnceLock acquire.
+Public SharedPage::with_write/changed remains eager. The host option
+TRAMES_MEMORY_LAZY_VERSIONS disables this counter optimization.
+
+Each actual exclusive read marks its 64B region in one historical AtomicU64,
+with a relaxed OR only on that region's first read. Ordinary stores load this
+mask, without an added counter/fence. The existing held region ownership publishes
+same-region first-monitor initialization; disjoint initialization cannot monitor
+this writer's bytes. Masks remain historical because saved software tokens do
+not have a page-local lifetime notification. Unrelated regions retain their fast
+path even after a monitor elsewhere on the page.
+
+Bounded raw batches carry separate unioned ownership and write masks. Only the
+actual written regions must have no software monitor. A monitored read-only
+source can share the same physical page with an unmonitored destination; its token
+remains valid. Whole-page SharedNativePage export retains its original page-wide
+unmonitored gate, including the cached JIT scalar protocol. NativeOperand protected
+remapping and the original byte permission/loan model are unchanged.
+
+Frame uses an explicit 176B native-code layout, with bytes/charge/base/root at
+0/8/16/24, permissions/private_access at 32/35. MutablePage separates read-mostly
+monitor gates from its contended lock word: monitored_regions at 0, unmonitored at
+9 and held at 152. This preserves the 160B production native header, without an
+extra alignment or padding allocation. The 8B historical mask and a cold snapshot
+option are the added state. A cacheline-distance regression verifies the layout;
+all interval locks/native slices keep their original synchronization.
+
+A plain held==0 check followed by an unowned scalar access is not enabled. A native
+borrow can acquire the bit and construct a Rust slice after that check; an overlapping
+raw store would violate the borrower's compiler assumptions. Native code can use
+validated bounds in unsafe buffer algorithms, so the consequences cannot be bounded
+to guest race results without changing/auditing all borrowers. Existing LSE single-bit
+acquisition and bounded batch leases provide the fast shared path under the original
+ownership model. No new algorithm/global lock, service thread or polling bus is added.

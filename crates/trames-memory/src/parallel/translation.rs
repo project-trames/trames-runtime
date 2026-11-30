@@ -253,6 +253,22 @@ mod tests {
     #[test]
     fn layout_receipt() {
         println!(
+            "memory_p4_page_header bytes={} lazy_versions={}",
+            std::mem::size_of::<page::MutablePage>(),
+            crate::acceleration::lazy_versions()
+        );
+        println!(
+            "frame_offsets bytes={} charge={} base={} root={} permissions={} private={} error={} write_error={}",
+            std::mem::offset_of!(Frame, bytes),
+            std::mem::offset_of!(Frame, charge),
+            std::mem::offset_of!(Frame, base),
+            std::mem::offset_of!(Frame, root_frame),
+            std::mem::offset_of!(Frame, permissions),
+            std::mem::offset_of!(Frame, private_access),
+            std::mem::offset_of!(Frame, error),
+            std::mem::offset_of!(Frame, write_error)
+        );
+        println!(
             "memory_p3_flags slots={} reuse={} exports={}",
             crate::acceleration::view_tlb_slots(),
             crate::acceleration::reuse_tlb(),

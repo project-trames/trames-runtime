@@ -19,6 +19,8 @@ mod registry;
 #[cfg(test)]
 mod retirement;
 #[cfg(test)]
+mod scalar_tests;
+#[cfg(test)]
 mod sharing;
 mod snapshot;
 mod translation;
@@ -217,27 +219,40 @@ impl ConcurrentPage {
             code_epoch,
         }
     }
-    fn changed(&self, state: &mut page::Guard<'_>, offset: usize, len: usize) {
+    fn changed(
+        &self,
+        state: &mut page::Guard<'_>,
+        offset: usize,
+        len: usize,
+        preserve_version: bool,
+    ) {
         if len == 0 {
             return;
         }
-        let version = if state.is_exclusive() {
-            let next = self.version().load(Ordering::Relaxed).wrapping_add(1);
-            // One private actor; the epoch/channel handoff publishes metadata
-            // with the bytes. No per-store inter-CPU fence or RMW is required.
-            self.version().store(next, Ordering::Relaxed);
-            next
-        } else {
-            self.version()
-                .fetch_add(1, Ordering::Release)
-                .wrapping_add(1)
-        };
-        state.invalidate(offset, len, version);
         // One bit per 64-byte fragment. No unrelated clean bytes are written
         // back over an alias; full-page snapshots would lose concurrent edits.
         let first = offset / 64;
         let last = (offset + len - 1) / 64;
         let mask = (u64::MAX >> (63 - (last - first))) << first;
+        // Backing/hardware byte-version consumers retain their original token.
+        // Anonymous data with no code or monitor observer needs no per-store RMW.
+        if preserve_version
+            || self.executable.load(Ordering::Relaxed)
+            || state.has_reservations_in(mask)
+        {
+            let version = if state.is_exclusive() {
+                let next = self.version().load(Ordering::Relaxed).wrapping_add(1);
+                // One private actor; the epoch/channel handoff publishes metadata
+                // with the bytes. No per-store inter-CPU fence or RMW is required.
+                self.version().store(next, Ordering::Relaxed);
+                next
+            } else {
+                self.version()
+                    .fetch_add(1, Ordering::Release)
+                    .wrapping_add(1)
+            };
+            state.invalidate(offset, len, version);
+        }
         // Only the joined coordinator clears dirty bits. Once this region is
         // dirty in an epoch, another RMW per store/copy adds no information.
         if self.dirty.load(Ordering::Relaxed) & mask != mask {
@@ -278,35 +293,37 @@ impl ConcurrentPage {
         Ok(())
     }
 }
+// Keep actual access facts in the first cache line, independently of Rust's
+// default field reordering. No extra alignment/padding allocation is required.
+#[repr(C)]
 pub(super) struct Frame {
+    pub(super) bytes: Arc<ConcurrentPage>,
+    pub(super) charge: Arc<Charge>,
     base: u64,
     root_frame: usize,
     permissions: Permissions,
+    private_access: u8,
+    direct: bool,
+    backed: bool,
+    has_backing: bool,
+    dynamic_code: bool,
     code_revision: u64,
     data_revision: AtomicU64,
     backing_version: AtomicU64,
-    backing_domain: Option<(u64, u64)>,
     native_retryable: std::sync::atomic::AtomicBool,
     native_one_shot: std::sync::atomic::AtomicBool,
     native_live_private: std::sync::atomic::AtomicBool,
     proc_anonymous: std::sync::atomic::AtomicBool,
-    error: Option<MemoryError>,
-    write_error: Option<MemoryError>,
-    pub(super) bytes: Arc<ConcurrentPage>,
-    pub(super) charge: Arc<Charge>,
-    direct: bool,
     hardware_shared_export: bool,
     hardware_track_writes: bool,
     hardware_write_epoch: Option<Arc<AtomicU64>>,
-    backed: bool,
-    #[cfg(feature = "native-code")]
-    has_backing: bool,
-    dynamic_code: bool,
-    // Bit 0: unique private storage. Bit 1: also immutable for this snapshot.
-    private_access: u8,
+    backing_domain: Option<(u64, u64)>,
+    error: Option<MemoryError>,
+    write_error: Option<MemoryError>,
     #[cfg(feature = "native-code")]
     lazy_cpu: std::sync::OnceLock<Option<mmu::LazyPage>>,
 }
+
 impl Frame {
     fn lazy_cpu_address(&self) -> usize {
         #[cfg(feature = "native-code")]
@@ -607,7 +624,6 @@ fn prepare_frame(
         lazy_cpu: std::sync::OnceLock::new(),
         base,
         root_frame,
-        #[cfg(feature = "native-code")]
         has_backing: page.backing.is_some(),
         backed: page
             .backing
@@ -697,6 +713,7 @@ pub(super) struct Snapshot {
     tlbs: parking_lot::Mutex<Vec<translation::Retired>>,
     reuse_tlb: bool,
     idempotent_exports: bool,
+    lazy_versions: bool,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -1047,7 +1064,15 @@ impl View {
     }
     #[inline]
     fn changed(&self, frame: &Frame, state: &mut page::Guard<'_>, offset: usize, len: usize) {
-        frame.bytes.changed(state, offset, len);
+        frame.bytes.changed(
+            state,
+            offset,
+            len,
+            !self.snapshot.lazy_versions
+                || frame.has_backing
+                || self.snapshot.hardware
+                || self.hardware_mode,
+        );
         if len != 0
             && frame.root_frame == usize::MAX
             && !self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
@@ -2172,6 +2197,7 @@ impl Memory {
             tlbs: parking_lot::Mutex::new(Vec::new()),
             reuse_tlb: crate::acceleration::reuse_tlb(),
             idempotent_exports: crate::acceleration::idempotent_exports(),
+            lazy_versions: crate::acceleration::lazy_versions(),
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,

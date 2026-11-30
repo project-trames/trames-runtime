@@ -455,7 +455,6 @@ impl Anonymous {
                 hardware_track_writes: false,
                 hardware_write_epoch: None,
                 backed: false,
-                #[cfg(feature = "native-code")]
                 has_backing: false,
                 dynamic_code: r.permissions.execute && r.permissions.write,
                 private_access: if private {

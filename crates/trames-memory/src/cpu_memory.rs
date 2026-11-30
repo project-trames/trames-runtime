@@ -87,11 +87,23 @@ pub(crate) unsafe fn native_span<M: CpuMemory + ?Sized>(
     unsafe { page_span::<M, false>(memory, address, len, read, write) }
 }
 #[cfg(feature = "native-code")]
-pub(crate) unsafe fn direct_span<M: CpuMemory + ?Sized>(memory: &mut M, address: u64, len: usize, read: bool, write: bool) -> Option<usize> {
+pub(crate) unsafe fn direct_span<M: CpuMemory + ?Sized>(
+    memory: &mut M,
+    address: u64,
+    len: usize,
+    read: bool,
+    write: bool,
+) -> Option<usize> {
     unsafe { page_span::<M, true>(memory, address, len, read, write) }
 }
 #[cfg(feature = "native-code")]
-unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(memory: &mut M, address: u64, len: usize, read: bool, write: bool) -> Option<usize> {
+unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(
+    memory: &mut M,
+    address: u64,
+    len: usize,
+    read: bool,
+    write: bool,
+) -> Option<usize> {
     let address = address & 0x00ff_ffff_ffff_ffff;
     let end = address.checked_add(len as u64)?;
     if len == 0 || end > crate::ADDRESS_LIMIT {
@@ -100,8 +112,11 @@ unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(memory: &mut M, a
     let mut first = None;
     let mut page = address & !(PAGE_SIZE - 1);
     while page < end {
-        let exported = if DIRECT { unsafe { memory.cpu_direct_page(page, write) } }
-            else { unsafe { memory.cpu_native_page(page, write) }.map(Into::into) }?;
+        let exported = if DIRECT {
+            unsafe { memory.cpu_direct_page(page, write) }
+        } else {
+            unsafe { memory.cpu_native_page(page, write) }.map(Into::into)
+        }?;
         let pointer = if write { exported.write } else { exported.read };
         if pointer == 0 || (read && exported.read != pointer) || exported.base != page {
             return None;
@@ -268,7 +283,9 @@ pub trait CpuMemory {
         None
     }
     /// Run one bounded native batch under physically ordered RawGuards. The
-    /// provider owns all guards until the callback returns or unwinds.
+    /// provider owns all guards until the callback returns or unwinds. Known
+    /// write regions must have no software monitor; separately guarded read-only
+    /// source regions can contain monitors without invalidating their tokens.
     /// # Safety
     /// At most 256 guest iterations; each actual byte access stays within its
     /// declared read/write interval. Do not create guest byte references, retain
@@ -589,7 +606,11 @@ pub trait CpuMemory {
 }
 
 impl Memory {
-    fn export_software_page<const PUBLISH: bool>(&mut self, address: u64, write: bool) -> Option<InterpreterPage> {
+    fn export_software_page<const PUBLISH: bool>(
+        &mut self,
+        address: u64,
+        write: bool,
+    ) -> Option<InterpreterPage> {
         if self.shared.is_some() || self.userfaults_active() {
             return None;
         }
@@ -638,7 +659,7 @@ impl Memory {
             write: if write { pointer } else { std::ptr::null_mut() },
             stable: false,
         })
-        }
+    }
 
     #[cfg(feature = "native-code")]
     fn export_native_page(
@@ -946,7 +967,8 @@ impl CpuMemory for Memory {
         if !crate::acceleration::direct_exports() {
             return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
         }
-        self.export_software_page::<true>(address, write).map(Into::into)
+        self.export_software_page::<true>(address, write)
+            .map(Into::into)
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_direct_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
@@ -1274,7 +1296,7 @@ pub(crate) fn c_string(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PageBacking, Permissions, PAGE_SIZE};
+    use crate::{PAGE_SIZE, PageBacking, Permissions};
     use std::sync::{Arc, Weak};
     #[test]
     fn data_observation_separates_page_writes_replacement_and_shared_execution() {
@@ -1326,12 +1348,14 @@ mod tests {
             view.cpu_read_chunk(0x1000, 8, |b| b.to_vec()).unwrap(),
             (9u64.to_le_bytes().to_vec(), true)
         );
-        assert!(view
-            .cpu_write_chunk(0x2000, 1, |_| panic!("read-only callback"))
-            .is_err());
-        assert!(view
-            .cpu_read_chunk(0x1fff, 2, |_| panic!("cross-page callback"))
-            .is_err());
+        assert!(
+            view.cpu_write_chunk(0x2000, 1, |_| panic!("read-only callback"))
+                .is_err()
+        );
+        assert!(
+            view.cpu_read_chunk(0x1fff, 2, |_| panic!("cross-page callback"))
+                .is_err()
+        );
         drop(view);
         memory.commit_parallel().unwrap();
         assert_eq!(memory.read_array::<8>(0x1000).unwrap(), 9u64.to_le_bytes());
@@ -1346,9 +1370,11 @@ mod tests {
         let mut old = [0; 8];
         let token = memory.exclusive_read(base, &mut old).unwrap();
         memory.write_array(base + 16, [7; 8]).unwrap();
-        assert!(memory
-            .exclusive_write(base, &2u64.to_le_bytes(), Some(token))
-            .unwrap());
+        assert!(
+            memory
+                .exclusive_write(base, &2u64.to_le_bytes(), Some(token))
+                .unwrap()
+        );
         let token = memory.exclusive_read(base, &mut old).unwrap();
         memory.write_array(base + 8, [8; 8]).unwrap();
         memory.write_array(base + 8, [0; 8]).unwrap();

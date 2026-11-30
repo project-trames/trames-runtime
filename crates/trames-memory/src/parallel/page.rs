@@ -115,27 +115,31 @@ impl Bytes {
         }
     }
 }
+// Keep read-mostly byte/monitor metadata at least one cache line away from
+// held. A relaxed monitor load must not downgrade the contended lock line.
+// Explicit layout avoids padding/alignment expansion of the 160B native header.
+#[repr(C)]
 pub struct MutablePage {
-    // Cached file bytes can outlive their inode entry or VMA during layout
-    // retirement. Their physical lease follows the last actual byte pin.
-    pub(crate) cgroup:
-        parking_lot::Mutex<Option<Option<std::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>>,
+    monitored_regions: AtomicU64,
+    unmaterialized: AtomicBool,
+    unmonitored: AtomicBool,
     pub(crate) cgroup_ready: AtomicBool,
+    pub(crate) identity: u64,
     resource: Option<std::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<std::sync::Arc<AtomicU64>>,
-    pub(crate) identity: u64,
-    pub(crate) version: AtomicU64,
     bytes: UnsafeCell<Bytes>,
-    held: AtomicU64,
-    unmaterialized: AtomicBool,
-    #[cfg(feature = "native-code")]
-    native_unmonitored: AtomicBool,
-    #[cfg(test)]
-    acquisitions: AtomicU64,
     reservations: OnceLock<Box<ReservationRows>>,
     reservation_base: AtomicU64,
     reservation_written: AtomicU64,
+    pub(crate) version: AtomicU64,
+    // Cached file bytes retain their original physical charge owner.
+    pub(crate) cgroup:
+        parking_lot::Mutex<Option<Option<std::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>>,
+    held: AtomicU64,
+    #[cfg(test)]
+    acquisitions: AtomicU64,
 }
+
 struct ReservationRows {
     values: [UnsafeCell<[u64; 4]>; PAGE / REGION],
     overrides: [UnsafeCell<u8>; PAGE / REGION],
@@ -511,14 +515,9 @@ impl MutablePage {
 
     #[inline]
     pub(super) fn has_reservations(&self) -> bool {
-        #[cfg(feature = "native-code")]
-        {
-            !self.native_unmonitored.load(Ordering::Relaxed)
-        }
-        #[cfg(not(feature = "native-code"))]
-        {
-            self.reservations.get().is_some()
-        }
+        // The byte-region guard owns the first-monitor handoff. A disjoint
+        // initializer cannot reserve this writer's bytes; no acquire is needed.
+        !self.unmonitored.load(Ordering::Relaxed)
     }
     pub(crate) fn changed(&self, guard: &mut Guard<'_>, offset: usize, len: usize) {
         let version = self.version.fetch_add(1, Ordering::Release).wrapping_add(1);
@@ -589,8 +588,7 @@ impl MutablePage {
             resource: None,
             external_revision: None,
             unmaterialized: AtomicBool::new(unmaterialized),
-            #[cfg(feature = "native-code")]
-            native_unmonitored: AtomicBool::new(true),
+            unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
             identity: crate::new_backing_identity(),
             version: AtomicU64::new(0),
@@ -602,6 +600,7 @@ impl MutablePage {
             cgroup_ready: AtomicBool::new(false),
             reservation_base: AtomicU64::new(0),
             reservation_written: AtomicU64::new(0),
+            monitored_regions: AtomicU64::new(0),
         }
     }
     pub(super) fn new_mapped(bytes: [u8; PAGE], slot: std::sync::Arc<crate::mmu::Slot>) -> Self {
@@ -745,6 +744,12 @@ pub(crate) struct RawGuard<'a> {
 impl RawGuard<'_> {
     #[cfg(feature = "native-code")]
     pub(crate) fn native_ram(&self, write: bool) -> Option<crate::SharedNativePage> {
+        self.native_ram_mask(if write { self.ownership.mask } else { 0 })
+    }
+    #[cfg(feature = "native-code")]
+    pub(super) fn native_ram_mask(&self, write_mask: u64) -> Option<crate::SharedNativePage> {
+        debug_assert_eq!(write_mask & !self.ownership.mask, 0);
+        let write = write_mask != 0;
         // A zero-length transfer owns no bit and cannot stabilize the storage
         // enum against a cold hardware migration. It exports no RAM metadata.
         if self.ownership.mask == 0 {
@@ -757,7 +762,7 @@ impl RawGuard<'_> {
                 storage,
                 Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
             )
-            || (write && !page.native_unmonitored.load(Ordering::Relaxed))
+            || (write && self.ownership.has_reservations_in(write_mask))
         {
             return None;
         }
@@ -781,7 +786,7 @@ impl RawGuard<'_> {
             read: pointer,
             write: if write { pointer } else { 0 },
             held: &page.held,
-            unmonitored: &page.native_unmonitored,
+            unmonitored: &page.unmonitored,
             version: &page.version,
         })
     }
@@ -843,6 +848,11 @@ impl<'a> Guard<'a> {
         // lifetime retained. Clearing only our low tags restores that pointer.
         unsafe { &*self.page.map_addr(|at| at & !3) }
     }
+    #[inline]
+    pub(super) fn has_reservations_in(&self, mask: u64) -> bool {
+        self.page().monitored_regions.load(Ordering::Relaxed) & mask != 0
+    }
+    #[inline]
     pub(crate) fn is_exclusive(&self) -> bool {
         self.page.addr() & 3 == 1
     }
@@ -946,10 +956,7 @@ impl<'a> Guard<'a> {
             // Same-region writers hold the same guard. They either finish
             // before this first reservation, or observe revocation after their
             // acquire. Disjoint initialization cannot monitor their bytes.
-            #[cfg(feature = "native-code")]
-            self.page()
-                .native_unmonitored
-                .store(false, Ordering::Relaxed);
+            self.page().unmonitored.store(false, Ordering::Relaxed);
             self.page().reservation_base.store(
                 self.page().version.load(Ordering::Relaxed),
                 Ordering::Relaxed,
@@ -960,6 +967,12 @@ impl<'a> Guard<'a> {
             })
         });
         let region = slot / 4;
+        let bit = 1u64 << region;
+        if self.page().monitored_regions.load(Ordering::Relaxed) & bit == 0 {
+            self.page()
+                .monitored_regions
+                .fetch_or(bit, Ordering::Relaxed);
+        }
         if self.page().reservation_written.load(Ordering::Relaxed) & (1 << region) == 0 {
             return self
                 .page()
@@ -1262,5 +1275,24 @@ mod tests {
         let guard = page.lock(0, PAGE);
         assert_eq!(guard.read(63, 9), [33, 44, 44, 44, 44, 44, 44, 44, 44]);
         assert_eq!(guard.read(128, 1), [55]);
+    }
+}
+
+#[cfg(test)]
+mod scalar_layout_tests {
+    use super::*;
+    #[test]
+    fn readonly_scalar_gates_stay_away_from_the_contended_lock_word() {
+        let held = std::mem::offset_of!(MutablePage, held);
+        let monitors = std::mem::offset_of!(MutablePage, monitored_regions);
+        let gate = std::mem::offset_of!(MutablePage, unmonitored);
+        let storage_end = std::mem::offset_of!(MutablePage, bytes) + std::mem::size_of::<Bytes>();
+        assert!(held - monitors >= 128);
+        assert!(held - gate >= 128);
+        assert!(held - storage_end >= 63);
+        println!(
+            "page_read_layout held={held} monitors={monitors} gate={gate} storage_end={storage_end} test_header={}",
+            std::mem::size_of::<MutablePage>()
+        );
     }
 }

@@ -173,8 +173,15 @@ unchanged within earlier rounds:
   fresh Phase-0 comparison reaches the 2.5x lower bound only on Apple 4-worker.
   Apple B4 regresses ~3%; 48KiB per retained software table/cold pool locks are
   recorded in the [phase receipt](../validation/memory-phase3-20261130.md).
-- Memory Phases 4–5: pending shared scalar metadata/lock costs and source
-  structure.
+- Memory Phase 4: delivered lazy observed-region versions, actual backing
+  consumer preservation, exact native-batch write masks and cacheline-separated
+  metadata. Frame stays 176B; production page header 160B including an added 8B
+  history mask. Initial shared-write regression was investigated/fixed; formal
+  incremental B4 gains Apple 1.33x/1.29x, Linux 1.18x/1.22x. Original 3–6x goal
+  remains unmet; Apple B3 four-worker regresses 4.8%. Native/default memory, CPU,
+  flags/products/iOS and TSan 86/96 cases pass. See
+  [phase receipt](../validation/memory-phase4-20261130.md).
+- Memory Phase 5: pending hot/cold source structure and final cumulative receipt.
 - VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
   policy, hostfs lookup, read-buffer/path-cache reuse and lock/source structure.
 

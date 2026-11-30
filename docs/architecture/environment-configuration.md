@@ -257,3 +257,10 @@ Additional cold host-process memory options (cached on first use):
   for fully dirty, non-executable private pages with no initialized monitor.
   Ordinary stores, executable invalidation and monitored writes retain their
   existing protocol. This flag is read at snapshot admission, not per store.
+
+`TRAMES_MEMORY_LAZY_VERSIONS=0` restores eager ConcurrentPage version updates;
+default on skips them only for anonymous data writes with no code/backing/hardware
+observer and no software monitor in the actual written 64B regions. The option
+is captured in Snapshot at admission. Existing public SharedPage slice writes
+still update versions. It is independent of repeated-export reuse: disabling both
+this option and TRAMES_MEMORY_IDEMPOTENT_EXPORTS restores both eager mechanisms.

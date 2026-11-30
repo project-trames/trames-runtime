@@ -32,3 +32,8 @@ pub(crate) fn idempotent_exports() -> bool {
     static VALUE: OnceLock<bool> = OnceLock::new();
     *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_IDEMPOTENT_EXPORTS"))
 }
+
+pub(crate) fn lazy_versions() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_LAZY_VERSIONS"))
+}
