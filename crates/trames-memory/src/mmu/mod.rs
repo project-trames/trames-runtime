@@ -4,6 +4,8 @@ pub(super) mod access;
 mod cache;
 pub(crate) use cache::Cache;
 mod fault;
+#[cfg(feature = "native-code")]
+pub(crate) use fault::NativeDataRange;
 pub(crate) mod host;
 mod worker;
 use super::*;

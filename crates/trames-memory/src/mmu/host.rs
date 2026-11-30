@@ -50,6 +50,8 @@ impl Drop for Reservation {
 /// keep an unused CPU reservation alive.
 pub(crate) struct Mapping {
     pub kernel: NonNull<u8>,
+    #[cfg(feature = "native-code")]
+    native: Option<super::NativeDataRange>,
     slots: reclaim::Slots,
     _reservation: Reservation,
 }
@@ -123,15 +125,24 @@ impl Mapping {
         if kernel == libc::MAP_FAILED {
             return None;
         }
-        let Some(kernel) = NonNull::new(kernel.cast()) else {
+        let Some(kernel) = NonNull::new(kernel.cast::<u8>()) else {
             // SAFETY: successful but unusable zero-address mapping.
             unsafe {
                 libc::munmap(kernel, WINDOW);
             }
             return None;
         };
+        #[cfg(feature = "native-code")]
+        let native = super::NativeDataRange::new(kernel.as_ptr() as usize, WINDOW);
+        #[cfg(feature = "native-code")]
+        if native.is_none() {
+            unsafe { libc::munmap(kernel.as_ptr().cast(), WINDOW) };
+            return None;
+        }
         Some(Self {
             kernel,
+            #[cfg(feature = "native-code")]
+            native,
             slots: reclaim::Slots::new(page_size()?),
             _reservation: reservation,
         })
@@ -149,7 +160,9 @@ impl Mapping {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: final physical owner; every page/slot reference is gone.
+        #[cfg(feature = "native-code")]
+        drop(self.native.take()); // retire recovery ownership before freeing RAM
+                                  // SAFETY: final physical owner; every page/slot reference is gone.
         unsafe {
             libc::munmap(self.kernel.as_ptr().cast(), WINDOW);
         }

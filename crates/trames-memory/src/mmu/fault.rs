@@ -8,6 +8,8 @@ use std::sync::{
 
 const MAX_WINDOWS: usize = 32768;
 static WINDOWS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
+static LENGTHS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
+static NEXT_RANGE: AtomicUsize = AtomicUsize::new(0);
 static SEGV_RESET: AtomicBool = AtomicBool::new(false);
 static BUS_RESET: AtomicBool = AtomicBool::new(false);
 static STARTED: OnceLock<bool> = OnceLock::new();
@@ -18,10 +20,41 @@ struct Previous {
 static PREVIOUS: OnceLock<Previous> = OnceLock::new();
 
 pub(super) fn register(base: usize) -> Option<usize> {
-    WINDOWS.iter().position(|slot| {
-        slot.compare_exchange(0, base, Ordering::Release, Ordering::Relaxed)
-            .is_ok()
-    })
+    register_range(base, WINDOW)
+}
+fn register_range(base: usize, length: usize) -> Option<usize> {
+    if base <= 1 || length == 0 || base.checked_add(length).is_none() {
+        return None;
+    }
+    let start = NEXT_RANGE.fetch_add(1, Ordering::Relaxed) % MAX_WINDOWS;
+    (0..MAX_WINDOWS)
+        .map(|n| (start + n) % MAX_WINDOWS)
+        .find(|&index| {
+            if WINDOWS[index]
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            LENGTHS[index].store(length, Ordering::Relaxed);
+            WINDOWS[index].store(base, Ordering::Release);
+            true
+        })
+}
+#[cfg(feature = "native-code")]
+pub(crate) struct NativeDataRange(usize);
+#[cfg(feature = "native-code")]
+impl NativeDataRange {
+    pub(crate) fn new(base: usize, length: usize) -> Option<Self> {
+        install().then_some(())?;
+        register_range(base, length).map(Self)
+    }
+}
+#[cfg(feature = "native-code")]
+impl Drop for NativeDataRange {
+    fn drop(&mut self) {
+        unregister(self.0);
+    }
 }
 pub(super) fn unregister(slot: usize) {
     WINDOWS[slot].store(0, Ordering::Release);
@@ -85,9 +118,12 @@ extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
                 #[cfg(feature = "native-code")]
                 let recovery = recovery.or_else(|| native.as_ref().map(|site| site.pc));
                 if let Some(recovery) = recovery {
-                    if WINDOWS.iter().any(|slot| {
+                    if WINDOWS.iter().enumerate().any(|(i, slot)| {
                         let base = slot.load(Ordering::Acquire);
-                        base != 0 && address.wrapping_sub(base) < WINDOW
+                        let length = LENGTHS[i].load(Ordering::Relaxed);
+                        base > 1
+                            && slot.load(Ordering::Acquire) == base
+                            && address.wrapping_sub(base) < length
                     }) {
                         #[cfg(feature = "native-code")]
                         if let Some(site) = native {

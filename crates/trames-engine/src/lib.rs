@@ -103,6 +103,8 @@ pub struct ExecutionOptions {
     pub memory_groups: bool,
     pub loop_alignment: bool,
     pub index_spans: bool,
+    pub shared_memory: bool,
+    pub shared_batches: bool,
 }
 impl Default for ExecutionOptions {
     fn default() -> Self {
@@ -113,6 +115,8 @@ impl Default for ExecutionOptions {
             memory_groups: true,
             loop_alignment: true,
             index_spans: true,
+            shared_memory: true,
+            shared_batches: true,
         }
     }
 }

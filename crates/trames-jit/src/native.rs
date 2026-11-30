@@ -338,6 +338,32 @@ struct OperandPage {
     tag: u64,
     bias: u64,
 }
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct SharedOperandPage {
+    tag: u64,
+    bias: u64,
+    held: *const std::sync::atomic::AtomicU64,
+    unmonitored: *const std::sync::atomic::AtomicBool,
+    version: *const std::sync::atomic::AtomicU64,
+    padding: [u64; 3],
+}
+impl SharedOperandPage {
+    const EMPTY: Self = Self {
+        tag: 1 << 57,
+        bias: 0,
+        held: std::ptr::null(),
+        unmonitored: std::ptr::null(),
+        version: std::ptr::null(),
+        padding: [0; 3],
+    };
+    unsafe fn finish(self) {
+        if let Some(version) = unsafe { self.version.as_ref() } {
+            version.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+const _: () = assert!(std::mem::size_of::<SharedOperandPage>() == 64);
 fn operand_slot(base: u64) -> usize {
     (((base >> 12) ^ (base >> 21)) as usize) & (OPERAND_PAGES - 1)
 }
@@ -468,6 +494,7 @@ pub(super) struct Cache {
     statistics: bool,
     region_options: (bool, bool, bool, bool),
     cooperative: bool,
+    shared_options: (bool, bool),
     cold: Box<Cold>,
     nodes: Box<[Option<Box<Node>>; CACHE_LIMIT]>,
     referenced: Box<[Cell<bool>; CACHE_LIMIT]>,
@@ -486,6 +513,7 @@ impl Default for Cache {
             statistics: crate::statistics_from_environment().unwrap_or(cfg!(test)),
             region_options: (true, true, true, true),
             cooperative: false,
+            shared_options: (true, true),
             cold: Box::default(),
             // SAFETY: Option<Box<Node>> has the guaranteed null-pointer niche;
             // zero initializes every slot to None. Nodes are allocated only on
@@ -518,6 +546,7 @@ impl Cache {
             *self = Self {
                 statistics: enabled,
                 region_options: self.region_options,
+                shared_options: self.shared_options,
                 ..Self::default()
             };
         }
@@ -529,10 +558,12 @@ impl Cache {
             options.loop_alignment,
             options.index_spans,
         );
-        if self.region_options != regions {
+        let shared = (options.shared_memory, options.shared_batches);
+        if self.region_options != regions || self.shared_options != shared {
             *self = Self {
                 statistics: options.statistics,
                 region_options: regions,
+                shared_options: shared,
                 ..Default::default()
             };
         }
@@ -797,6 +828,7 @@ impl Cache {
             mode,
             &self.cold.code_arena,
             self.statistics,
+            self.shared_options.0,
         )? {
             (Some(compiled.block), compiled.memory)
         } else if let Some(compiled) = compile_body(
@@ -1179,7 +1211,9 @@ impl Cache {
             nzcv: (cpu.nzcv() as u64) << 28,
         };
         let mut mode = if epochs.is_some() { 8 } else { 0 };
-        if epochs.is_some() && memory.cpu_native_available() {
+        if epochs.is_some()
+            && (memory.cpu_native_available() || memory.cpu_native_shared_available())
+        {
             mode |= 16;
         }
         if let Some(epochs) = &epochs {
@@ -1269,7 +1303,7 @@ impl Cache {
             .and_then(|n| n.affine_loop.as_deref())
         {
             self.cold.session.invalidate();
-            match trace.execute(cpu, memory, budget) {
+            match trace.execute(cpu, memory, budget, self.shared_options.1) {
                 Ok(Some(run)) => {
                     self.cold.memory.instructions += run.accesses;
                     self.cold.memory.hardware += run.hardware;
@@ -1313,6 +1347,7 @@ impl Cache {
                 self.region_options.1,
                 self.region_options.2,
                 self.region_options.3,
+                self.shared_options.0,
             )?;
             self.cold.compilation.host_words += region.as_ref().map_or(0, |r| r.host_words());
             if let Some(r) = &region {
@@ -4537,3 +4572,6 @@ mod fallback_audit_tests;
 #[cfg(test)]
 #[path = "native_memory_chain_tests.rs"]
 mod native_memory_chain_tests;
+#[cfg(test)]
+#[path = "shared_memory_tests.rs"]
+mod shared_memory_tests;

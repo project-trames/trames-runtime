@@ -9,6 +9,8 @@ use std::{
 
 pub(super) struct Session {
     pages: Box<UnsafeCell<[OperandPage; OPERAND_PAGES * 2]>>,
+    shared: std::cell::OnceCell<UnsafeCell<Box<[super::SharedOperandPage]>>>,
+    shared_filled: RefCell<Vec<u16>>,
     filled: RefCell<Vec<u16>>,
     spans: RefCell<Vec<Rc<super::pinned::region::SpanCache>>>,
     depth: Cell<u32>,
@@ -21,6 +23,8 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             pages: Box::new(UnsafeCell::new([OperandPage::EMPTY; OPERAND_PAGES * 2])),
+            shared: Default::default(),
+            shared_filled: RefCell::new(Vec::new()),
             filled: RefCell::new(Vec::with_capacity(OPERAND_PAGES * 2)),
             spans: RefCell::new(Vec::new()),
             depth: Cell::new(0),
@@ -36,6 +40,16 @@ impl Session {
         self.pages.get().cast()
     }
     pub fn invalidate(&self) {
+        if let Some(shared) = self.shared.get() {
+            let pointer = unsafe { (*shared.get()).as_mut_ptr() };
+            for slot in self.shared_filled.borrow_mut().drain(..) {
+                unsafe {
+                    let row = pointer.add(slot as usize);
+                    row.read().finish();
+                    row.write(super::SharedOperandPage::EMPTY);
+                }
+            }
+        }
         for span in self.spans.borrow_mut().drain(..) {
             span.invalidate();
         }
@@ -44,6 +58,48 @@ impl Session {
             // worker is outside native execution, or paused in its own helper.
             unsafe {
                 self.pages().add(slot as usize).write(OperandPage::EMPTY);
+            }
+        }
+    }
+    pub fn shared_pages(&self, available: bool) -> *mut super::SharedOperandPage {
+        if !available && self.shared.get().is_none() {
+            return std::ptr::null_mut();
+        }
+        let storage = self.shared.get_or_init(|| {
+            UnsafeCell::new(
+                vec![super::SharedOperandPage::EMPTY; OPERAND_PAGES * 2].into_boxed_slice(),
+            )
+        });
+        unsafe { (*storage.get()).as_mut_ptr() }
+    }
+    pub fn admit_shared(&self, page: trames_memory::SharedNativePage) {
+        let slot = operand_slot(page.base);
+        for (index, pointer, write) in [
+            (slot, page.read, false),
+            (slot + OPERAND_PAGES, page.write, true),
+        ] {
+            if pointer == 0 {
+                continue;
+            }
+            unsafe {
+                let row = self.shared_pages(true).add(index);
+                if (*row).tag == super::SharedOperandPage::EMPTY.tag {
+                    self.shared_filled.borrow_mut().push(index as u16);
+                } else {
+                    row.read().finish();
+                }
+                row.write(super::SharedOperandPage {
+                    tag: page.base,
+                    bias: (pointer as u64).wrapping_sub(page.base),
+                    held: page.held,
+                    unmonitored: page.unmonitored,
+                    version: if write {
+                        page.version
+                    } else {
+                        std::ptr::null()
+                    },
+                    padding: [0; 3],
+                });
             }
         }
     }
@@ -208,6 +264,8 @@ impl<M> Drop for PinnedLoan<M> {
             std::ptr::addr_of_mut!((*self.pointer).operation).write(std::ptr::null());
             std::ptr::addr_of_mut!((*self.pointer).biases).write([0; 4]);
             std::ptr::addr_of_mut!((*self.pointer).span_bases).write([0; 4]);
+            std::ptr::addr_of_mut!((*self.pointer).shared_address).write(0);
+            std::ptr::addr_of_mut!((*self.pointer).shared_lock).write([0; 2]);
             std::ptr::addr_of_mut!((*self.pointer).span_plan).write(std::ptr::null());
             std::ptr::addr_of_mut!((*self.pointer).span_entry).write(0);
         }

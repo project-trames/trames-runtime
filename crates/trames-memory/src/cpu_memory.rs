@@ -206,6 +206,42 @@ pub trait CpuMemory {
     fn cpu_native_stable(&self) -> bool {
         false
     }
+    /// Cold capability: frozen RAM can use the same region ownership as checked
+    /// CPU/native accesses, including a View without private-epoch admission.
+    #[cfg(feature = "native-code")]
+    fn cpu_native_shared_available(&self) -> bool {
+        false
+    }
+    /// # Safety
+    /// Borrowed only within the same CPU slice as cpu_native_page. Each byte
+    /// access acquires its complete region mask, without Rust byte references.
+    /// On a single-bit fetch_or conflict the caller owns nothing and must not
+    /// clear another actor's bit. Stores recheck unmonitored under ownership;
+    /// a false value requires the canonical monitor-aware write path. Exports
+    /// never span mapping/hardware migrations, syscalls or borrowed slice ends.
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_shared_page(
+        &mut self,
+        _address: u64,
+        _write: bool,
+    ) -> Option<crate::SharedNativePage> {
+        None
+    }
+    /// Run one bounded native batch under physically ordered RawGuards. The
+    /// provider owns all guards until the callback returns or unwinds.
+    /// # Safety
+    /// At most 256 guest iterations; each actual byte access stays within its
+    /// declared read/write interval. Do not create guest byte references, retain
+    /// pointers or reenter this provider from the callback. Fault retry starts
+    /// only after the callback has returned and released every guard.
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_shared_batch<T>(
+        &mut self,
+        _ranges: &[crate::NativeBatchRange],
+        _operation: impl FnOnce(&[usize]) -> T,
+    ) -> Option<T> {
+        None
+    }
     /// Export an existing, resident protected alias after a successful checked
     /// access. `write` admits further stores and publishes private-page dirty
     /// and reservation metadata once for this entry, never for a read alone.

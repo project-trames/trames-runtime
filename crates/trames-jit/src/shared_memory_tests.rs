@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use trames_engine::Cpu as _;
+use trames_execution::Registers as _;
+use trames_memory::{Access, InstructionEpochs, Memory, MemoryError, Permissions};
+
+fn memory(words: &[u32]) -> Memory {
+    let mut m = Memory::default();
+    m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    for (i, word) in words.iter().enumerate() {
+        m.write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+            .unwrap();
+    }
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    m.map(0x40000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+    m.write(0x40000, &vec![0x5a; 2 * PAGE_SIZE as usize])
+        .unwrap();
+    m
+}
+struct Revoked {
+    view: trames_memory::parallel::View,
+    alias: Cell<usize>,
+    held: Cell<usize>,
+    held_second: Cell<usize>,
+    restored: Cell<bool>,
+    fail: bool,
+    batch: bool,
+}
+impl Revoked {
+    fn restore(&self) -> bool {
+        let alias = self.alias.replace(0);
+        if alias == 0 {
+            return false;
+        }
+        // A native fault must drop its region before reentering the provider.
+        assert_eq!(
+            unsafe { &*(self.held.get() as *const std::sync::atomic::AtomicU64) }
+                .load(Ordering::Relaxed),
+            0
+        );
+        if self.held_second.get() != 0 {
+            assert_eq!(
+                unsafe { &*(self.held_second.get() as *const std::sync::atomic::AtomicU64) }
+                    .load(Ordering::Relaxed),
+                0
+            );
+        }
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    alias as *mut _,
+                    PAGE_SIZE as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            },
+            0
+        );
+        self.restored.set(true);
+        true
+    }
+}
+impl Drop for Revoked {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+impl CpuMemory for Revoked {
+    fn cpu_native_shared_available(&self) -> bool {
+        true
+    }
+    fn cpu_native_stable(&self) -> bool {
+        true
+    }
+    fn cpu_hardware_ordering(&self) -> bool {
+        true
+    }
+    fn mapped_at_or_after(&self, a: u64) -> bool {
+        self.view.mapped_at_or_after(a)
+    }
+    fn read(&self, a: u64, b: &mut [u8]) -> Result<(), MemoryError> {
+        if self.restore() && self.fail {
+            return Err(MemoryError::Unmapped(a));
+        }
+        self.view.read(a, b)
+    }
+    fn write(&mut self, a: u64, b: &[u8]) -> Result<(), MemoryError> {
+        self.restore();
+        self.view.write(a, b)
+    }
+    fn check(&self, a: u64, n: usize, k: Access) -> Result<(), MemoryError> {
+        self.view.check(a, n, k)
+    }
+    fn check_translation(&self, a: u64) -> Result<(), MemoryError> {
+        self.view.check_translation(a)
+    }
+    fn fetch_u32(&self, a: u64) -> Result<u32, MemoryError> {
+        self.view.fetch_u32(a)
+    }
+    fn instruction_identity(&self) -> Identity {
+        self.view.instruction_identity()
+    }
+    fn instruction_page_identity(&self, a: u64) -> Result<Identity, MemoryError> {
+        self.view.instruction_page_identity(a)
+    }
+    fn instruction_epochs(&self) -> Option<InstructionEpochs<'_>> {
+        self.view.instruction_epochs()
+    }
+    fn atomic_update<T>(
+        &mut self,
+        a: u64,
+        n: usize,
+        f: impl FnOnce(&mut [u8]) -> (T, bool),
+    ) -> Result<T, MemoryError> {
+        self.restore();
+        self.view.atomic_update(a, n, f)
+    }
+    fn exclusive_read(&mut self, a: u64, b: &mut [u8]) -> Result<u128, MemoryError> {
+        self.restore();
+        self.view.exclusive_read(a, b)
+    }
+    fn exclusive_write(&mut self, a: u64, b: &[u8], t: Option<u128>) -> Result<bool, MemoryError> {
+        self.restore();
+        self.view.exclusive_write(a, b, t)
+    }
+    unsafe fn cpu_native_shared_page(
+        &mut self,
+        a: u64,
+        write: bool,
+    ) -> Option<trames_memory::SharedNativePage> {
+        let export = unsafe { self.view.cpu_native_shared_page(a, write) }?;
+        if !self.batch && !self.restored.get() && self.alias.get() == 0 {
+            assert_eq!(export.read % PAGE_SIZE as usize, 0);
+            self.alias.set(export.read);
+            self.held.set(export.held as usize);
+            assert_eq!(
+                unsafe {
+                    libc::mprotect(export.read as *mut _, PAGE_SIZE as usize, libc::PROT_NONE)
+                },
+                0
+            );
+        }
+        Some(export)
+    }
+    unsafe fn cpu_native_shared_batch<T>(
+        &mut self,
+        ranges: &[trames_memory::NativeBatchRange],
+        action: impl FnOnce(&[usize]) -> T,
+    ) -> Option<T> {
+        if !self.batch {
+            return None;
+        }
+        let next = unsafe { self.view.cpu_native_shared_page(0x41000, false) }?;
+        let previous = unsafe { self.view.cpu_native_shared_page(0x40000, false) }?;
+        self.held.set(next.held as usize);
+        self.held_second.set(previous.held as usize);
+        let alias = &self.alias;
+        let restored = &self.restored;
+        unsafe {
+            self.view.cpu_native_shared_batch(ranges, |pointers| {
+                if !restored.get() {
+                    assert_eq!(next.read % PAGE_SIZE as usize, 0);
+                    alias.set(next.read);
+                    assert_eq!(
+                        libc::mprotect(next.read as *mut _, PAGE_SIZE as usize, libc::PROT_NONE),
+                        0
+                    );
+                }
+                action(pointers)
+            })
+        }
+    }
+}
+
+#[test]
+fn shared_native_fault_releases_the_owned_bit_before_retry_or_guest_fault() {
+    if crate::features::profile().allowed.hwcap & (1 << 8) == 0 {
+        return;
+    }
+    for fail in [false, true] {
+        let mut m = memory(&[0xf9400020, 0xf9400022, 0xd4000001]);
+        let view = m.parallel_view(&mut Default::default()).unwrap();
+        let mut m = Revoked {
+            view,
+            alias: Cell::new(0),
+            held: Cell::new(0),
+            held_second: Cell::new(0),
+            restored: Cell::new(false),
+            fail,
+            batch: false,
+        };
+        let mut c = crate::Cpu::new(0x1000, 0);
+        c.set_x(1, 0x40000);
+        c.set_x(2, 0x1122);
+        let mut e = crate::Engine::default();
+        let out = c.run_slice(&mut e, &mut m, 64);
+        assert!(m.restored.get());
+        assert_eq!(c.x(0), 0x5a5a5a5a5a5a5a5a);
+        if fail {
+            assert!(
+                matches!(out, trames_engine::SliceOutcome::Fault(_)),
+                "{out:?}"
+            );
+            assert_eq!(c.pc(), 0x1004);
+            assert_eq!(c.x(2), 0x1122);
+        } else {
+            assert!(
+                matches!(out, trames_engine::SliceOutcome::Syscall { .. }),
+                "{out:?}"
+            );
+            assert_eq!(c.x(2), c.x(0));
+        }
+        assert_eq!(e.stats.fallback_instructions, 0);
+    }
+}
+
+#[test]
+fn batch_fault_releases_all_pages_and_never_replays_completed_stores() {
+    for fail in [false, true] {
+        let mut root = memory(&[
+            0xf9400020, 0x91000400, 0xf8008420, 0xf1000442, 0x54ffff81, 0xd4000001,
+        ]);
+        let view = root.parallel_view(&mut Default::default()).unwrap();
+        let mut m = Revoked {
+            view,
+            alias: Cell::new(0),
+            held: Cell::new(0),
+            held_second: Cell::new(0),
+            restored: Cell::new(false),
+            fail,
+            batch: true,
+        };
+        let mut c = crate::Cpu::new(0x1000, 0);
+        c.set_x(1, 0x40ff0);
+        c.set_x(2, 4);
+        let code = affine_loop::Loop::compile(&m, 0x1000, 64, 24)
+            .unwrap()
+            .unwrap();
+        let result = code.execute(&mut c.inner, &mut m, 64, true);
+        assert!(m.restored.get());
+        if fail {
+            assert!(matches!(result, Err((10, 2, _))), "{result:?}");
+            assert_eq!(c.pc(), 0x1000);
+            assert_eq!((c.x(1), c.x(2)), (0x41000, 2));
+        } else {
+            assert!(
+                matches!(result, Ok(Some(ref run)) if run.instructions == 11),
+                "{result:?}"
+            );
+            assert_eq!(c.pc(), 0x1004);
+            let out = c.run_slice(&mut crate::Engine::default(), &mut m, 64);
+            assert!(
+                matches!(out, trames_engine::SliceOutcome::Syscall { .. }),
+                "{out:?}"
+            );
+            assert_eq!((c.x(1), c.x(2)), (0x41010, 0));
+        }
+        for i in 0..4 {
+            let value = u64::from_le_bytes(m.view.read_array(0x40ff0 + i * 8).unwrap());
+            assert_eq!(value, 0x5a5a5a5a5a5a5a5a + u64::from(i < 2 || !fail));
+        }
+    }
+}
+
+#[test]
+fn shared_page_switches_leave_private_workers_without_shared_storage() {
+    for enabled in [false, true] {
+        let mut root = memory(&[
+            0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+        ]);
+        let mut view = root.parallel_view(&mut Default::default()).unwrap();
+        let mut cpu = crate::Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x40000);
+        cpu.set_x(2, 300);
+        cpu.set_execution_options(trames_engine::ExecutionOptions {
+            statistics: true,
+            shared_memory: enabled,
+            shared_batches: enabled,
+            ..Default::default()
+        });
+        let mut engine = crate::Engine::default();
+        assert!(matches!(
+            cpu.run_slice(&mut engine, &mut view, 4096),
+            trames_engine::SliceOutcome::Syscall { instructions: 1501 }
+        ));
+        assert_eq!(
+            u64::from_le_bytes(view.read_array(0x40000).unwrap()),
+            0x5a5a5a5a5a5a5a5a + 300
+        );
+        assert_eq!(engine.stats.fallback_instructions, 0);
+        assert_eq!(
+            engine.native.cold.session.shared_pages(false).is_null(),
+            !enabled
+        );
+    }
+}

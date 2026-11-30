@@ -28,8 +28,10 @@ platform and performance evidence per phase. The whole budget remains open.
   cross-BB bounds/invariant masks and cold bases, native-chain span admission
   with post-miss rejoining, and four owned fixed exits.
   [Follow-up evidence](../validation/jit-regions-followup-20261130.md).
-- Phase 4 pending: canonical shared-page raw region protocol and bounded loans,
-  including sanitizer-aware concurrency acceptance.
+- Phase 4 delivered shared-page raw region gates and bounded affine loans with
+  flags and sanitizer-aware concurrency acceptance. Shared micro elapsed falls
+  97.99–99.40%; whole 1.30x performance acceptance remains open, as do general
+  CFG batch leases. [Phase 4 evidence](../validation/jit-shared-pages-20261130.md).
 
 Already delivered and reused: 512 operand rows, GPR/memory frame compatibility,
 cross-page code links with whole-mm identities and packed W^X code pages.

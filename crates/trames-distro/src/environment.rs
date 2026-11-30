@@ -397,6 +397,8 @@ pub struct Flags {
     pub jit_memory_groups: bool,
     pub jit_loop_alignment: bool,
     pub jit_index_spans: bool,
+    pub jit_shared_memory: bool,
+    pub jit_shared_batches: bool,
 }
 impl Default for Flags {
     fn default() -> Self {
@@ -407,6 +409,8 @@ impl Default for Flags {
             jit_memory_groups: true,
             jit_loop_alignment: true,
             jit_index_spans: true,
+            jit_shared_memory: true,
+            jit_shared_batches: true,
         }
     }
 }
@@ -919,9 +923,11 @@ mod tests {
             original.flags.jit_memory_groups
                 && original.flags.jit_index_spans
                 && original.flags.jit_loop_alignment
+                && original.flags.jit_shared_memory
+                && original.flags.jit_shared_batches
         );
         let config: Manifest =
-            decode("[flags]\njit_stats = true\njit_cooperative = false\njit_regions = true\njit_memory_groups = false\njit_index_spans = false\njit_loop_alignment = false\n").unwrap();
+            decode("[flags]\njit_stats = true\njit_cooperative = false\njit_regions = true\njit_memory_groups = false\njit_index_spans = false\njit_loop_alignment = false\njit_shared_memory = false\njit_shared_batches = false\n").unwrap();
         assert!(config.flags.jit_stats);
         assert!(!config.flags.jit_cooperative);
         assert!(config.flags.jit_regions);
@@ -933,6 +939,8 @@ mod tests {
                 && !again.flags.jit_memory_groups
                 && !again.flags.jit_index_spans
                 && !again.flags.jit_loop_alignment
+                && !again.flags.jit_shared_memory
+                && !again.flags.jit_shared_batches
         );
         assert!(!Grant::default().effective(&again.interop).host_exec.enabled);
     }

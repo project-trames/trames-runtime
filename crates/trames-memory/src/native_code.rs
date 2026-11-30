@@ -59,6 +59,30 @@ pub struct NativePage {
     pub write: usize,
 }
 
+/// Frozen-View RAM metadata. Unlike NativePage, bytes require the original
+/// 64-byte region ownership for every access; no Rust byte reference is lent.
+/// A writer must recheck `unmonitored` after acquiring its region. Initialization
+/// of the first software monitor permanently revokes this write fast path.
+pub struct SharedNativePage {
+    pub base: u64,
+    pub read: usize,
+    pub write: usize,
+    pub held: *const std::sync::atomic::AtomicU64,
+    pub unmonitored: *const std::sync::atomic::AtomicBool,
+    /// Non-executable publication version; advance once more before revoking a
+    /// cached write export, after its native stores have finished.
+    pub version: *const std::sync::atomic::AtomicU64,
+}
+
+/// A bounded interval used by one synchronous, region-owned native batch.
+#[derive(Clone, Copy)]
+pub struct NativeBatchRange {
+    pub address: u64,
+    pub length: usize,
+    pub read: bool,
+    pub write: bool,
+}
+
 // Bounded metadata for several worker-private native working sets. Hash lookup
 // touches the actual site, not every lower-numbered slot during publication.
 const SLOTS: usize = 1 << 20;

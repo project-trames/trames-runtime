@@ -179,3 +179,14 @@ schema, while arbitrary host execution and Mac network/mount administration are
 not exposed. Security-scoped Files operations remain handled by the iPad host
 adapter. An unsupported bridge attachment fails at startup rather than silently
 using host networking.
+
+## Software CPU performance flags
+
+The environment `[flags]` table keeps `jit_stats = false` and enables
+`jit_cooperative`, `jit_regions`, `jit_memory_groups`, `jit_index_spans`,
+`jit_loop_alignment`, `jit_shared_memory` and `jit_shared_batches` by default.
+The shared-memory flag selects inline, region-owned access to ordinary resident
+RAM; the batch flag admits bounded affine loops under the same region protocol.
+These are cold compilation/entry choices, not per-instruction configuration
+lookups. Changing a code-shape option revokes that worker's old compiled cache.
+Unsupported CPU backends ignore JIT options and never link executable-memory code.

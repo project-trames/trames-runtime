@@ -101,6 +101,7 @@ fn indexed_memory(
         op,
         before,
         before_memory: 0,
+        shared: None,
     });
 }
 fn immediate_mask(word: u32) -> Option<u64> {
@@ -696,6 +697,7 @@ struct Fast<'a> {
     spans: &'a [Span],
     resumes: &'a BTreeMap<u64, usize>,
 }
+#[allow(clippy::too_many_arguments)]
 pub(in crate::native) fn compile(
     memory: &impl CpuMemory,
     start: u64,
@@ -704,8 +706,11 @@ pub(in crate::native) fn compile(
     groups: bool,
     align: bool,
     indexed: bool,
+    shared: bool,
 ) -> Result<Option<Region>, CpuFault> {
-    build(memory, start, slot, arena, groups, align, indexed, None)
+    build(
+        memory, start, slot, arena, groups, align, indexed, shared, None,
+    )
 }
 #[allow(clippy::too_many_arguments)]
 fn build(
@@ -716,6 +721,7 @@ fn build(
     groups: bool,
     align: bool,
     indexed: bool,
+    shared: bool,
     fast: Option<Fast<'_>>,
 ) -> Result<Option<Region>, CpuFault> {
     let mut instructions = Vec::new();
@@ -936,6 +942,7 @@ fn build(
                 &distance[i..],
                 &mut words,
                 &mut cold_groups,
+                shared && memory.cpu_native_shared_available(),
                 FpEntry {
                     guards: &mut fp_guards,
                     active: fp_before[i],
@@ -982,7 +989,13 @@ fn build(
                 if bound_base(active).is_some() {
                     get(&mut body.words, 26, offset!(tlb));
                 }
-                body.memory(op, distance[i] - 1, 0, true);
+                body.memory(
+                    op,
+                    distance[i] - 1,
+                    0,
+                    true,
+                    shared && memory.cpu_native_shared_available(),
+                );
                 if let Some(base) = bound_base(active) {
                     get(
                         &mut body.words,
@@ -1182,8 +1195,15 @@ fn build(
         for at in site.misses {
             patch(&mut words, at, cold);
         }
+        let retry = shared_access(
+            &mut words,
+            site.shared.as_ref(),
+            unsafe { &*site.op },
+            site.resume,
+            &mut fixups,
+        );
         for at in site.faults {
-            fixups.push((at * 4, cold * 4));
+            fixups.push((at * 4, retry * 4));
         }
         let pc = unsafe { &*site.op }.pc();
         resumes.insert(pc, site.resume);
@@ -1257,6 +1277,7 @@ fn build(
             false,
             align,
             false,
+            shared,
             Some(Fast {
                 spans: &plan.spans,
                 resumes: &resumes,
@@ -1301,6 +1322,7 @@ fn coalesce(
     distance: &[u64],
     words: &mut Vec<u32>,
     cold_groups: &mut Vec<ColdGroup>,
+    shared: bool,
     fp: FpEntry<'_>,
 ) -> Option<(usize, usize, usize)> {
     use crate::memory_ops::Address;
@@ -1370,7 +1392,7 @@ fn coalesce(
     let span = (high - low) as u32;
     let base_reg = guest(words, base, 16);
     add_offset(words, 16, base_reg, low as u64, 17);
-    words.extend([0xd340de10, 0xca402611, 0xd34c5231, 0x8b111351]);
+    words.extend([0xd340de10, 0xca502611, 0xd34c5231, 0x8b111351]);
     if write {
         words.push(0x91400a31);
     }
@@ -1449,7 +1471,7 @@ fn coalesce(
             continue;
         };
         let mut e = Emit::new();
-        e.memory(op, distance[i] - 1, 0, true);
+        e.memory(op, distance[i] - 1, 0, true, shared);
         let offset = cold.len();
         cold.append(&mut e.words);
         let mut site = e.sites.pop().unwrap();

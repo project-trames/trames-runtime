@@ -49,8 +49,13 @@ unchanged within earlier rounds:
   bounds, cold bases, native-chain span admission/rejoining and four fixed exits.
   [Follow-up receipt](../validation/jit-regions-followup-20261130.md) records
   the remaining measured gap; this is not a claim that the JIT goal is done.
-- JIT Phase 4: pending canonical shared-page inline region gates and bounded batch
-  leases, including concurrency/sanitizer-aware evidence and the whole 1.30x gate.
+- JIT Phase 4: shared-page inline region gates and four-page/256-iteration affine
+  batch leases delivered with configurable flags. Linux native 136 unit / 159
+  differential passes, Apple 154 differential passes, and six TSan shared-region
+  cases pass. Shared micro elapsed falls 97.99–99.40%; gzip is 3.194x / 2.803x
+  native. The full 1.30x gate still fails (4 pass / 8 fail). General CFG batch
+  leases remain an explicit deviation; continue the ordered phases under the
+  owner's best-effort policy. See [receipt](../validation/jit-shared-pages-20261130.md).
 - Interpreter Phase 1: pending software data bias TLB and frameless memory handlers.
 - Interpreter Phase 2: pending register file, compact decode and zero-count dispatch.
 - Interpreter Phase 3: pending high-frequency fallback handlers.
@@ -87,3 +92,24 @@ window bookkeeping can remain; it is not a per-access generated counter.
 No phone/emulator run is required for these Mac/Linux-hosted CPU rounds. Reuse
 unchanged shared-memory checks, preserve unrelated CLI work, and remove only
 batch-owned build caches after freezing raw evidence and ELFs.
+
+## Owner execution policy — 2026-11-30
+
+Continue one phase per delivery round in the sequence above. Functional and
+platform failures must be fixed before delivery. A measured performance miss is
+recorded with its cause and remaining work; it does not block entering the next
+phase or establish that the performance objective passed. Keep the planned
+optimizations enabled and investigate regressions.
+
+Normal disk operations must not synchronously flush every operation at any
+layer, including `DiskOptions::default()`. VFS Phase 1 uses deferred persistence
+throughout, with explicit fsync/fdatasync/sync, checkpoint, compaction and orderly
+shutdown as durability boundaries. Do not retain StrictPerOp to preserve old
+sync-trace assertions: update those tests to the intended contract.
+
+Interleaved command recording and shared-page accesses prioritize the lowest-cost
+correct implementation: reuse tables and bounded region leases, keep immutable
+qualification at admission, and avoid repeated whole-graph scans or defensive
+per-access checks unrelated to actual ownership/monitor requirements. Native
+Rust slices and software exclusive monitors continue using the same original
+region protocol; no second global safety lock is introduced.

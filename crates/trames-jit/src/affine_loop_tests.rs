@@ -27,7 +27,7 @@ fn compare(words: &[u32], counter: u64, budgets: &[u64]) {
     actual.set_nzcv(13);
     let mut expected = actual.clone();
     for budget in budgets {
-        let Some(run) = trace.execute(&mut actual, &mut a, *budget).unwrap() else {
+        let Some(run) = trace.execute(&mut actual, &mut a, *budget, true).unwrap() else {
             panic!("resident affine operands declined");
         };
         assert!(run.instructions > 0 && run.instructions <= *budget);
@@ -143,7 +143,10 @@ fn read_write_permission_and_unaligned_operands_decline_without_retirement() {
         cpu.set_x(1, 0x40000);
         cpu.set_x(2, 3);
         let before = cpu.architectural_state();
-        assert!(trace.execute(&mut cpu, &mut m, 4096).unwrap().is_none());
+        assert!(trace
+            .execute(&mut cpu, &mut m, 4096, true)
+            .unwrap()
+            .is_none());
         assert_eq!(cpu.architectural_state(), before);
     }
     let mut m = memory(&words);
@@ -151,7 +154,10 @@ fn read_write_permission_and_unaligned_operands_decline_without_retirement() {
     let mut cpu = Cpu::new(0x1000, 0);
     cpu.set_x(1, 0x40003);
     cpu.set_x(2, 3);
-    assert!(trace.execute(&mut cpu, &mut m, 4096).unwrap().is_none());
+    assert!(trace
+        .execute(&mut cpu, &mut m, 4096, true)
+        .unwrap()
+        .is_none());
     for mode in [0, 8, 9, 25, 26, 28] {
         assert!(Loop::compile(&m, 0x1000, 64, mode).unwrap().is_none());
     }
@@ -300,7 +306,7 @@ fn real_alias_faults_after_completed_iterations_publish_precise_state() {
                 cpu.set_x(2, 8);
                 cpu.set_nzcv(13);
                 let mut expected = cpu.clone();
-                let result = trace.execute(&mut cpu, &mut actual, budget);
+                let result = trace.execute(&mut cpu, &mut actual, budget, true);
                 assert!(actual.restored.get());
                 let retired = if fail {
                     let (retired, blocks, fault) = result.unwrap_err();
@@ -438,7 +444,7 @@ fn profile_native_heap_alias_and_entry_costs() {
             let begin = Instant::now();
             if lane == "product-trace-entry" {
                 assert!(trace
-                    .execute(&mut cpu, &mut m, 1_000_000)
+                    .execute(&mut cpu, &mut m, 1_000_000, true)
                     .unwrap()
                     .is_some());
             } else {

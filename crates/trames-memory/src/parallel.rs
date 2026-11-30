@@ -9,6 +9,8 @@ mod hardware;
 #[cfg(test)]
 mod layout_tests;
 mod native;
+#[cfg(feature = "native-code")]
+mod native_shared;
 mod observation;
 pub(super) mod page;
 #[cfg(test)]
@@ -1298,7 +1300,27 @@ impl CpuMemory for View {
     }
     #[cfg(feature = "native-code")]
     fn cpu_native_stable(&self) -> bool {
-        self.cpu_native_available()
+        self.cpu_native_available() || self.shared_native_available()
+    }
+    #[cfg(feature = "native-code")]
+    fn cpu_native_shared_available(&self) -> bool {
+        self.shared_native_available()
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_shared_page(
+        &mut self,
+        address: u64,
+        write: bool,
+    ) -> Option<crate::SharedNativePage> {
+        self.shared_native_page(address, write)
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_native_shared_batch<T>(
+        &mut self,
+        ranges: &[crate::NativeBatchRange],
+        operation: impl FnOnce(&[usize]) -> T,
+    ) -> Option<T> {
+        unsafe { self.shared_native_batch(ranges, operation) }
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_page(&mut self, address: u64, write: bool) -> Option<crate::NativePage> {

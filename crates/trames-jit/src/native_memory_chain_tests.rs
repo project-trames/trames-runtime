@@ -20,7 +20,11 @@ fn memory(words: &[u32]) -> Memory {
 }
 fn link(cache: &mut Cache, memory: &impl CpuMemory, from: u64, to: u64) -> (Handle, Handle) {
     let checked = memory.instruction_identity();
-    let mode = 8 | if memory.cpu_native_available() { 16 } else { 0 };
+    let mode = 8 | if memory.cpu_native_available() || memory.cpu_native_shared_available() {
+        16
+    } else {
+        0
+    };
     let from = cache.lookup(memory, from, 64, mode, checked).unwrap();
     let to = cache.lookup(memory, to, 64, mode, checked).unwrap();
     // These tests exercise the original block/link ABI. Affine trace execution
@@ -621,10 +625,7 @@ fn chained_memory_returns_balance_the_host_frame_on_success_budget_and_fault() {
         let (from, _) = link(&mut cache, &view, 0x1000, 0x1020);
         assert_ne!(cache.links[from.slot], 0);
         assert!(cache.node(from).unwrap().block.as_ref().unwrap().pinned);
-        cache.active = Some((
-            view.instruction_identity(),
-            8 | if hardware { 16 } else { 0 },
-        ));
+        cache.active = Some((view.instruction_identity(), cache.node(from).unwrap().key.2));
         let mut cpu = Cpu::new(0x1000, 0);
         cpu.set_x(1, if path == 2 { 0xdead0000 } else { 0x40000 });
         cpu.set_x(3, 0x41000);
@@ -645,7 +646,7 @@ fn chained_memory_returns_balance_the_host_frame_on_success_budget_and_fault() {
 }
 
 #[test]
-fn guarded_memory_chains_keep_original_helpers_and_allow_different_operand_widths() {
+fn guarded_memory_chains_admit_lse_rows_after_canonical_misses_across_operand_widths() {
     let mut memory = memory(&[
         0xf9400020, 0x91000400, 0xf9000020, 0x14000005, 0xd503201f, 0xd503201f, 0xd503201f,
         0xd503201f, 0xb9400060, 0x11000c00, 0xb9000060, 0xf1000442, 0x54fffe81, 0xd4000001,
@@ -667,7 +668,13 @@ fn guarded_memory_chains_keep_original_helpers_and_allow_different_operand_width
         view.read_array::<8>(0x41000).unwrap(),
         3000u64.to_le_bytes()
     );
-    assert_eq!(cache.cold.memory.hardware, 0);
+    if !trames_memory::NATIVE_THREAD_SANITIZER
+        && crate::features::profile().allowed.hwcap & (1 << 8) != 0
+    {
+        assert!(cache.cold.memory.hardware >= 3900);
+    } else {
+        assert_eq!(cache.cold.memory.hardware, 0);
+    }
     assert!(cache.links_stats.entries < 10);
     assert!(cache.links_stats.linked_blocks > 1990);
 }

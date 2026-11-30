@@ -30,7 +30,13 @@ mod mmu;
 mod native_code;
 use mmu::PageBytes;
 #[cfg(feature = "native-code")]
-pub use native_code::{NativeCodeFixups, NativeOperand, NativePage};
+pub use native_code::{
+    NativeBatchRange, NativeCodeFixups, NativeOperand, NativePage, SharedNativePage,
+};
+/// Sanitizer-only compile policy. Production native instruction streams do not
+/// contain tracing calls or a runtime feature check.
+#[cfg(feature = "native-code")]
+pub const NATIVE_THREAD_SANITIZER: bool = cfg!(trames_thread_sanitizer);
 mod native_access;
 #[cfg(feature = "native-code")]
 mod native_exclusive;

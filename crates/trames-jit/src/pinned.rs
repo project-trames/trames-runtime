@@ -14,6 +14,9 @@ pub(super) struct Frame<M> {
     pub cpu: *mut Cpu,
     pub memory: *mut M,
     pub tlb: *mut OperandPage,
+    pub shared: *mut SharedOperandPage,
+    pub shared_address: u64,
+    pub shared_lock: [u64; 2],
     pub helper: usize,
     pub region_helper: usize,
     pub span_helper: usize,
@@ -56,6 +59,7 @@ pub(super) struct Frame<M> {
     pub session: *const session::Session,
     pub checked: Identity,
     pub stable: bool,
+    pub shared_enabled: bool,
     pub fault: Option<CpuFault>,
 }
 macro_rules! offset {
@@ -211,6 +215,12 @@ struct Site {
     op: *const crate::memory_ops::Operation,
     before: u64,
     before_memory: usize,
+    shared: Option<SharedCode>,
+}
+struct SharedCode {
+    words: Vec<u32>,
+    faults: Vec<usize>,
+    indexed: bool,
 }
 fn guest(words: &mut Vec<u32>, reg: u32, temp: u32) -> u32 {
     hot(reg).unwrap_or_else(|| {
@@ -222,6 +232,86 @@ fn output(words: &mut Vec<u32>, reg: u32, value: u32) {
     if hot(reg).is_none() {
         put(words, value, 25, cold_offset(reg));
     }
+}
+fn shared_release(words: &mut Vec<u32>) {
+    words.push(0xa9400000 | ((offset!(shared_lock) / 8) << 15) | (17 << 10) | (25 << 5) | 30);
+    words.push(0xf87113df); // LDCLRL x17,xzr,[x30]
+}
+/// Cold shared-RAM attempt. Private hits never execute this stream. Returns
+/// the canonical retry label; private hardware faults skip the shared probe.
+fn shared_access(
+    words: &mut Vec<u32>,
+    code: Option<&SharedCode>,
+    op: &crate::memory_ops::Operation,
+    resume: usize,
+    fixups: &mut Vec<(usize, usize)>,
+) -> usize {
+    let Some(code) = code else { return words.len() };
+    let mut misses = Vec::new();
+    words.extend([0xca502611, 0xd34c5231]);
+    get(words, 30, offset!(shared));
+    words.push(0x8b111bda); // ADD x26,x30,x17,LSL #6
+    if !op.load {
+        words.push(0x9140235a);
+    } // write bank +32 KiB
+    words.extend([0xf940035e, 0xcb1e021e]); // tag; address - tag
+    if op.size > 1 {
+        words.push(0x9240fbde);
+        words.push(0x910003de | (((op.size - 1) as u32) << 10));
+    }
+    words.push(0xd34cffde);
+    misses.push(words.len());
+    words.push(0xb500001e);
+    if op.size > 1 {
+        words.push(0x9240161e); // page offset low six bits
+        words.push(0x910003de | (((op.size - 1) as u32) << 10));
+        misses.push(words.len());
+        words.push(0x3730001e); // TBNZ bit 6
+    }
+    words.extend([0xd3462e11, 0xd280003e, 0x9ad123d1]); // region mask x17
+    words.extend([0xf940075e, 0x8b1003d0]); // bias -> full raw address
+    put(words, 16, 25, offset!(shared_address));
+    words.push(0xf9400b5e); // held pointer
+    words.push(0xa9000000 | ((offset!(shared_lock) / 8) << 15) | (17 << 10) | (25 << 5) | 30);
+    if !op.load {
+        words.push(0xf9400f5a);
+    } // unmonitored pointer
+    words.push(0xf8b133d0); // LDSETA x17,x16,[x30]
+    words.push(0x8a110210);
+    misses.push(words.len());
+    words.push(0xb5000010);
+    let monitored = if !op.load {
+        words.push(0x3940035a); // plain atomic-byte load, under held acquire
+        let at = words.len();
+        words.push(0xb400001a);
+        Some(at)
+    } else {
+        None
+    };
+    get(words, 16, offset!(shared_address));
+    if code.indexed {
+        words.extend([0xaa1003fe, 0xaa1f03f0]);
+    }
+    let body = words.len();
+    words.extend_from_slice(&code.words);
+    shared_release(words);
+    get(words, 26, offset!(tlb));
+    let at = words.len();
+    words.push(0x14000000 | ((resume as i64 - at as i64) as u32 & 0x3ffffff));
+    let release = words.len();
+    if let Some(at) = monitored {
+        jump(words, at, release);
+    }
+    for &at in &code.faults {
+        fixups.push(((body + at) * 4, release * 4));
+    }
+    shared_release(words);
+    let retry = words.len();
+    for at in misses {
+        jump(words, at, retry);
+    }
+    get(words, 26, offset!(tlb));
+    retry
 }
 fn add_offset(words: &mut Vec<u32>, dest: u32, base: u32, value: u64, temp: u32) {
     let signed = value as i64;
@@ -586,6 +676,7 @@ impl Emit {
         before: u64,
         before_memory: usize,
         hardware: bool,
+        shared: bool,
     ) {
         use crate::memory_ops::{Address, Atomic, Maintenance};
         self.floating |= op.vector;
@@ -597,6 +688,7 @@ impl Emit {
             op,
             before,
             before_memory,
+            shared: None,
         };
         let cas_pair = matches!(op.atomic, Some(Atomic::Cas { pair: true, .. }));
         let pair_fits = |reg: usize| {
@@ -678,6 +770,7 @@ impl Emit {
             if !indexed {
                 w.push(0x8b1003d0);
             } // x16 = full host alias, freeing x30
+            let native_start = w.len();
             let mut outputs = Vec::new();
             let native = if op.vector {
                 if let Some(second) = op.second {
@@ -809,6 +902,22 @@ impl Emit {
                     output(w, reg, dest);
                 }
                 _ => {}
+            }
+            if shared
+                && !trames_memory::NATIVE_THREAD_SANITIZER
+                && op.atomic.is_none()
+                && op.exclusive.is_none()
+                && !op.ordered
+                && op.structure.is_none()
+                && op.maintenance.is_none()
+                && op.size <= 64
+                && crate::features::profile().allowed.hwcap & (1 << 8) != 0
+            {
+                site.shared = Some(SharedCode {
+                    words: w[native_start..].to_vec(),
+                    faults: site.faults.iter().map(|&at| at - native_start).collect(),
+                    indexed,
+                });
             }
         }
         site.resume = w.len();
@@ -1030,8 +1139,15 @@ fn render(
                 jump(&mut words, body + at, cold);
             }
         }
+        let retry = shared_access(
+            &mut words,
+            site.shared.as_ref(),
+            unsafe { &*site.op },
+            body + site.resume,
+            &mut fixups,
+        );
         for at in site.faults {
-            fixups.push(((body + at) * 4, cold * 4));
+            fixups.push(((body + at) * 4, retry * 4));
         }
         for (field, value) in [
             (offset!(operation), site.op as usize as u64),
@@ -1088,6 +1204,7 @@ fn fast_body(source: &[u32], start: u64, end: End) -> Option<(Vec<u32>, Compilat
     }
     Some(code.finish())
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile(
     memory: &impl CpuMemory,
     start: u64,
@@ -1096,6 +1213,7 @@ pub(super) fn compile(
     mode: u8,
     arena: &CodeArena,
     statistics: bool,
+    shared: bool,
 ) -> Result<Option<Compiled>, CpuFault> {
     if mode & 8 == 0 {
         return Ok(None);
@@ -1132,7 +1250,13 @@ pub(super) fn compile(
                 break;
             }
             let op = Box::new(op);
-            e.memory(&op, count, ops.len(), mode & 16 != 0);
+            e.memory(
+                &op,
+                count,
+                ops.len(),
+                mode & 16 != 0,
+                shared && memory.cpu_native_shared_available(),
+            );
             ops.push(op);
             false
         } else {
@@ -1242,6 +1366,12 @@ unsafe extern "C" fn access<
                 {
                     if let Some(page) = unsafe { memory.cpu_native_page(address, !op.load) } {
                         unsafe { &*f.session }.admit(page);
+                    } else if let Some(page) = unsafe {
+                        f.shared_enabled
+                            .then(|| memory.cpu_native_shared_page(address, !op.load))
+                            .flatten()
+                    } {
+                        unsafe { &*f.session }.admit_shared(page);
                     }
                 }
                 1
@@ -1365,6 +1495,16 @@ fn prepare<M: CpuMemory>(
         cpu: cpu_pointer,
         memory: memory as *mut M,
         tlb: cache.cold.session.pages(),
+        // A cached block may have been compiled with shared admission even if
+        // this provider only offers private exports. Empty rows remain a safe
+        // cold miss; no runtime capability branch enters the memory stream.
+        shared: cache
+            .cold
+            .session
+            .shared_pages(cache.shared_options.0 && memory.cpu_native_shared_available()),
+        shared_enabled: cache.shared_options.0,
+        shared_address: 0,
+        shared_lock: [0; 2],
         helper: match (
             cache.node(handle).unwrap().key.2 & 16 != 0,
             cache.statistics,

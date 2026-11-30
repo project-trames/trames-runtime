@@ -251,6 +251,7 @@ fn index_bounds_do_not_survive_an_address_writeback() {
         true,
         true,
         true,
+        true,
     )
     .unwrap()
     .unwrap();
@@ -453,9 +454,18 @@ fn untaken_fp_successors_do_not_activate_the_physical_vector_bank() {
     cache.set_statistics(false);
     let checked = m.instruction_identity();
     let h = cache.lookup(&m, 0x1000, 64, 24, checked).unwrap();
-    let r = compile(&m, 0x1000, h.slot, &cache.cold.code_arena, true, true, true)
-        .unwrap()
-        .unwrap();
+    let r = compile(
+        &m,
+        0x1000,
+        h.slot,
+        &cache.cold.code_arena,
+        true,
+        true,
+        true,
+        true,
+    )
+    .unwrap()
+    .unwrap();
     let legacy = crate::native::Frame {
         remaining: 4096,
         blocks: 0,
@@ -492,6 +502,7 @@ fn active_fp_loop_backedges_skip_the_guard_and_keep_the_body_aligned() {
         0x1000,
         0,
         &code_arena::Arena::default(),
+        true,
         true,
         true,
         true,
@@ -568,6 +579,7 @@ fn grouped_hot_stream_falls_through_without_a_skip_branch_or_cold_hole() {
         0x1000,
         0,
         &code_arena::Arena::default(),
+        true,
         true,
         true,
         true,
@@ -784,6 +796,7 @@ fn a_join_without_a_bound_on_every_predecessor_declines_the_span() {
         0x1000,
         0,
         &code_arena::Arena::default(),
+        true,
         true,
         true,
         true,
@@ -1021,6 +1034,7 @@ fn hot_acyclic_indexed_regions_do_not_call_a_loop_admission_helper() {
         true,
         true,
         true,
+        true,
     )
     .unwrap()
     .unwrap();
@@ -1041,6 +1055,7 @@ fn repeated_span_entries_reuse_exports_only_until_the_original_slice_ends() {
         0x1000,
         0,
         &code_arena::Arena::default(),
+        true,
         true,
         true,
         true,
@@ -1069,6 +1084,7 @@ fn repeated_span_entries_reuse_exports_only_until_the_original_slice_ends() {
         0x1000,
         0,
         &code_arena::Arena::default(),
+        true,
         true,
         true,
         true,

@@ -155,6 +155,8 @@ impl Bench for trames_jit::Cpu {
             memory_groups: enabled("TRAMES_JIT_GROUPS"),
             index_spans: enabled("TRAMES_JIT_SPANS"),
             loop_alignment: enabled("TRAMES_JIT_ALIGNMENT"),
+            shared_memory: enabled("TRAMES_JIT_SHARED_MEMORY"),
+            shared_batches: enabled("TRAMES_JIT_SHARED_BATCHES"),
             ..Default::default()
         });
     }

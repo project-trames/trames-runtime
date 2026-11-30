@@ -11,6 +11,35 @@ const REGION: usize = 64;
 const PAGE: usize = PAGE_SIZE as usize;
 static ZERO: [u8; PAGE] = [0; PAGE];
 
+struct HeapPage {
+    // Retire exact signal ownership before the allocation can be freed/reused.
+    #[cfg(feature = "native-code")]
+    native: OnceLock<crate::mmu::NativeDataRange>,
+    bytes: Box<[UnsafeCell<u8>; PAGE]>,
+}
+impl HeapPage {
+    fn new(bytes: Box<[UnsafeCell<u8>; PAGE]>) -> Self {
+        Self {
+            #[cfg(feature = "native-code")]
+            native: OnceLock::new(),
+            bytes,
+        }
+    }
+    fn as_ptr(&self) -> *const UnsafeCell<u8> {
+        self.bytes.as_ptr()
+    }
+    #[cfg(feature = "native-code")]
+    fn register_native(&self) -> bool {
+        if self.native.get().is_none() {
+            let Some(range) = crate::mmu::NativeDataRange::new(self.as_ptr() as usize, PAGE) else {
+                return false;
+            };
+            self.native.get_or_init(|| range);
+        }
+        true
+    }
+}
+
 /// Byte cells are never exposed without a matching, live range guard. The Box
 /// stays at one allocation for the lifetime of every guard and borrowed slice.
 struct ZeroPage {
@@ -19,7 +48,7 @@ struct ZeroPage {
     slot: Option<std::sync::Arc<crate::mmu::Slot>>,
 }
 enum ZeroBytes {
-    Heap(Box<[UnsafeCell<u8>; PAGE]>),
+    Heap(HeapPage),
     #[cfg(feature = "native-code")]
     Mapped(std::sync::Arc<crate::mmu::Slot>),
 }
@@ -34,7 +63,7 @@ impl ZeroBytes {
 }
 enum Bytes {
     Hardware(std::sync::Arc<dyn crate::HardwareStorage>),
-    Heap(Box<[UnsafeCell<u8>; PAGE]>),
+    Heap(HeapPage),
     Zero(ZeroPage),
     External {
         pointer: usize,
@@ -60,7 +89,9 @@ impl Bytes {
                         return ZeroBytes::Mapped(slot.clone());
                     }
                     unmaterialized.store(false, Ordering::Relaxed);
-                    ZeroBytes::Heap(Box::new(std::array::from_fn(|_| UnsafeCell::new(0))))
+                    ZeroBytes::Heap(HeapPage::new(Box::new(std::array::from_fn(|_| {
+                        UnsafeCell::new(0)
+                    }))))
                 })
                 .pointer()
                 .cast::<u8>()
@@ -97,6 +128,8 @@ pub struct MutablePage {
     bytes: UnsafeCell<Bytes>,
     held: AtomicU64,
     unmaterialized: AtomicBool,
+    #[cfg(feature = "native-code")]
+    native_unmonitored: AtomicBool,
     #[cfg(test)]
     acquisitions: AtomicU64,
     reservations: OnceLock<Box<ReservationRows>>,
@@ -377,7 +410,7 @@ impl MutablePage {
         // SAFETY: UnsafeCell<u8> is transparent, with the same allocation layout.
         // Ownership is transferred; no reference to the old Box survives.
         let bytes = unsafe { Box::from_raw(Box::into_raw(bytes).cast::<[UnsafeCell<u8>; PAGE]>()) };
-        Self::with_storage(Bytes::Heap(bytes))
+        Self::with_storage(Bytes::Heap(HeapPage::new(bytes)))
     }
     pub(crate) fn from_hardware(storage: std::sync::Arc<dyn crate::HardwareStorage>) -> Self {
         Self::with_storage(Bytes::Hardware(storage))
@@ -492,7 +525,10 @@ impl MutablePage {
     page_publication_word!(load_acquire_u32, store_release_u32, u32, 4);
     page_publication_word!(load_acquire_u64, store_release_u64, u64, 8);
     pub(crate) fn raw_lock(&self, offset: usize, len: usize) -> RawGuard<'_> {
-        let regions = self.lock_regions(mask(offset, len));
+        self.raw_mask(mask(offset, len))
+    }
+    pub(crate) fn raw_mask(&self, mask: u64) -> RawGuard<'_> {
+        let regions = self.lock_regions(mask);
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let ownership = Guard {
             page: std::ptr::from_ref(regions.page),
@@ -514,7 +550,9 @@ impl MutablePage {
         }))
     }
     pub fn new(bytes: [u8; PAGE]) -> Self {
-        Self::with_storage(Bytes::Heap(Box::new(bytes.map(UnsafeCell::new))))
+        Self::with_storage(Bytes::Heap(HeapPage::new(Box::new(
+            bytes.map(UnsafeCell::new),
+        ))))
     }
     fn with_storage(bytes: Bytes) -> Self {
         let unmaterialized = matches!(&bytes, Bytes::Zero(zero) if zero.storage.get().is_none());
@@ -522,6 +560,8 @@ impl MutablePage {
             resource: None,
             external_revision: None,
             unmaterialized: AtomicBool::new(unmaterialized),
+            #[cfg(feature = "native-code")]
+            native_unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
             identity: crate::new_backing_identity(),
             version: AtomicU64::new(0),
@@ -613,6 +653,13 @@ impl MutablePage {
         self.lock_regions(mask).into_bytes()
     }
     fn lock_regions(&self, mask: u64) -> Regions<'_> {
+        if mask.is_power_of_two() && self.held.fetch_or(mask, Ordering::Acquire) & mask == 0 {
+            #[cfg(test)]
+            self.acquisitions.fetch_add(1, Ordering::Relaxed);
+            return Regions { page: self, mask };
+        }
+        // A failed single-bit OR is idempotent. We own no bit and must never
+        // clear the incumbent's lock. Multi-bit masks retain all-or-none CAS.
         let mut attempts = 0;
         loop {
             if self
@@ -667,6 +714,48 @@ pub(crate) struct RawGuard<'a> {
     pub(super) ownership: Guard<'a>,
 }
 impl RawGuard<'_> {
+    #[cfg(feature = "native-code")]
+    pub(crate) fn native_ram(&self, write: bool) -> Option<crate::SharedNativePage> {
+        // A zero-length transfer owns no bit and cannot stabilize the storage
+        // enum against a cold hardware migration. It exports no RAM metadata.
+        if self.ownership.mask == 0 {
+            return None;
+        }
+        let page = self.ownership.page();
+        let storage = page.storage();
+        if page.unmaterialized_zero()
+            || !matches!(
+                storage,
+                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
+            )
+            || (write && !page.native_unmonitored.load(Ordering::Relaxed))
+        {
+            return None;
+        }
+        // Mapped arenas register their kernel range at allocation. Heap RAM
+        // registers exactly this allocation once, never neighboring host data.
+        let registered = match storage {
+            Bytes::Heap(bytes) => bytes.register_native(),
+            Bytes::Zero(zero) => match zero.storage.get()? {
+                ZeroBytes::Heap(bytes) => bytes.register_native(),
+                ZeroBytes::Mapped(_) => true,
+            },
+            Bytes::Mapped { .. } => true,
+            _ => false,
+        };
+        if !registered {
+            return None;
+        }
+        let pointer = storage.as_ptr().cast::<u8>() as usize;
+        Some(crate::SharedNativePage {
+            base: 0,
+            read: pointer,
+            write: if write { pointer } else { 0 },
+            held: &page.held,
+            unmonitored: &page.native_unmonitored,
+            version: &page.version,
+        })
+    }
     pub fn read_into(&self, offset: usize, out: &mut [u8]) {
         self.ownership.covers(offset, out.len());
         let page = self.ownership.page();
@@ -825,6 +914,13 @@ impl<'a> Guard<'a> {
             .as_ref()
             .map_or(0, |v| v.load(Ordering::Relaxed));
         let rows = self.page().reservations.get_or_init(|| {
+            // Same-region writers hold the same guard. They either finish
+            // before this first reservation, or observe revocation after their
+            // acquire. Disjoint initialization cannot monitor their bytes.
+            #[cfg(feature = "native-code")]
+            self.page()
+                .native_unmonitored
+                .store(false, Ordering::Relaxed);
             self.page().reservation_base.store(
                 self.page().version.load(Ordering::Relaxed),
                 Ordering::Relaxed,

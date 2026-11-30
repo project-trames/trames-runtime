@@ -313,6 +313,21 @@ impl Loop {
         cpu: &mut Cpu,
         memory: &mut impl CpuMemory,
         budget: u64,
+        shared: bool,
+    ) -> Result<Option<Run>, (u64, u64, CpuFault)> {
+        let private = self.execute_kind::<false>(cpu, memory, budget)?;
+        if private.is_some() || !shared || !memory.cpu_native_shared_available() {
+            return Ok(private);
+        }
+        // A lease covers at most 256 iterations, not the complete scheduling
+        // slice. The existing CPU runner accounts the returned chunk normally.
+        self.execute_kind::<true>(cpu, memory, budget.min(self.count * 256))
+    }
+    fn execute_kind<const SHARED: bool>(
+        &self,
+        cpu: &mut Cpu,
+        memory: &mut impl CpuMemory,
+        budget: u64,
     ) -> Result<Option<Run>, (u64, u64, CpuFault)> {
         let mut iterations = budget / self.count;
         if iterations == 0 {
@@ -335,6 +350,13 @@ impl Loop {
             return Ok(None);
         }
         let mut original = [0u64; BASES];
+        let mut ranges = [trames_memory::NativeBatchRange {
+            address: 0,
+            length: 0,
+            read: false,
+            write: false,
+        }; BASES];
+        let mut pointer_offsets = [0usize; BASES];
         let mut context = Context {
             frame: Frame {
                 remaining: 0,
@@ -385,6 +407,16 @@ impl Loop {
             }
             // SAFETY: no byte reference exists; all returned loans compose and
             // end at native return/decline before any checked provider access.
+            if SHARED {
+                ranges[i] = trames_memory::NativeBatchRange {
+                    address: low as u64,
+                    length: (high - low) as usize,
+                    read: base.read,
+                    write: base.write,
+                };
+                pointer_offsets[i] = (low - clean) as usize;
+                continue;
+            }
             let Some(pointer) = (unsafe {
                 if base.read && base.write {
                     memory.cpu_native_read_write_span(low as u64, (high - low) as usize)
@@ -401,9 +433,6 @@ impl Loop {
         // Its original value/flags are restored before any observer or retry.
         let chunk =
             self.control_only && counter.is_some_and(|n| n > iterations && n <= i64::MAX as u64);
-        if chunk {
-            cpu.set_x(self.complete.as_ref().unwrap().0 as usize, iterations);
-        }
         let complete = counter == Some(iterations) || chunk;
         let code = if complete {
             &self.complete.as_ref().unwrap().1
@@ -413,10 +442,31 @@ impl Loop {
         // SAFETY: the wrapper keeps x18/SP/callee-saved state, and every memory
         // operand remains inside its admitted protected span. Exact fault sites
         // publish the guest register bank before returning through the same ABI.
-        let status = unsafe {
-            let entry: unsafe extern "C" fn(*mut u64, *mut Context) -> u64 =
-                std::mem::transmute(code.pointer);
-            entry(cpu.native_register_pointers().0, &mut context)
+        let mut invoke = |pointers: Option<&[usize]>| {
+            if let Some(pointers) = pointers {
+                for (i, &pointer) in pointers.iter().enumerate() {
+                    context.pointers[i] = pointer.wrapping_sub(pointer_offsets[i]);
+                }
+            }
+            // Declining a shared lease must not change the original counter.
+            if chunk {
+                cpu.set_x(self.complete.as_ref().unwrap().0 as usize, iterations);
+            }
+            unsafe {
+                let entry: unsafe extern "C" fn(*mut u64, *mut Context) -> u64 =
+                    std::mem::transmute(code.pointer);
+                entry(cpu.native_register_pointers().0, &mut context)
+            }
+        };
+        let status = if SHARED {
+            let Some(status) = (unsafe {
+                memory.cpu_native_shared_batch(&ranges[..self.bases.len()], |p| invoke(Some(p)))
+            }) else {
+                return Ok(None);
+            };
+            status
+        } else {
+            invoke(None)
         };
         cpu.sp = context.frame.sp;
         cpu.set_nzcv((context.frame.nzcv >> 28) as u32);
