@@ -1299,3 +1299,169 @@ fn native_edge(cache: &Cache, a: Handle, b: Handle) -> usize {
         |block| matches!(block.flow,Flow::Choice(taken) if taken==cache.node(b).unwrap().key.0),
     ))
 }
+
+#[test]
+fn region_cold_promotions_preserve_unused_live_slots_and_all_architectural_fields() {
+    let words = [
+        0x91000718, 0x8b180339, 0xca19035a, 0x12001c43, 0x38634824, 0x8b04037b, 0xaa1803e0,
+        0xf1000442, 0x54ffff01, 0xd4000001,
+    ];
+    let mut a = memory(0x1000, &words);
+    let mut b = memory(0x1000, &words);
+    for m in [&mut a, &mut b] {
+        m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write(0x4000, &[3; 256]).unwrap();
+        m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x2000, 0x910004a5u32.to_le_bytes()).unwrap(); // incoming live x5 changes
+        m.write_array(0x2004, 0x17fffbffu32.to_le_bytes()).unwrap();
+        m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+    }
+    let mut cpu = crate::Cpu::new(0x2000, 0x4ff0);
+    for r in 0..31 {
+        cpu.set_x(r, 0x1234_5000 + r as u64 * 17);
+    }
+    cpu.set_x(1, 0x4000);
+    cpu.set_x(2, 1000);
+    cpu.inner.set_nzcv(13);
+    let mut expected = cpu.inner.clone();
+    let mut e = engine();
+    promote(&mut e, &a, 0x1000);
+    let out = cpu.run_cooperative_slice(&mut e, &mut a, 100_000);
+    assert!(matches!(out, trames_engine::SliceOutcome::Syscall { .. }));
+    let reference = expected.run_slice(&mut b, 100_000);
+    assert!(matches!(
+        reference,
+        trames_engine::SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(cpu.architectural_state(), expected.architectural_state());
+    let region = e
+        .native
+        .nodes
+        .iter()
+        .flatten()
+        .find_map(|n| n.region.as_ref().filter(|r| r.spans() > 0))
+        .unwrap();
+    let assignments: Vec<_> = region.mapping.assignments().collect();
+    assert!(assignments.iter().any(|&(guest, _)| guest == 24));
+    assert!(assignments.iter().any(|&(guest, _)| guest == 25));
+    assert!(assignments
+        .iter()
+        .all(|&(_, slot)| (5..=12).contains(&slot)));
+    // Every original caller/region exit sees the live incoming value, not the
+    // stale canonical bank value present before the prefix updated x5.
+    assert_eq!(cpu.x(5), 0x1234_5000 + 5 * 17 + 1);
+}
+
+#[test]
+fn promoted_cold_data_and_base_are_canonical_at_late_fault_and_indirect_exit() {
+    for failing in [false, true] {
+        // cold x24 indexed base; cold x25 data accumulator, x26 indirect target.
+        let words = [
+            0x12001c43, 0x38634b04, 0x8b040339, 0xf9000039, 0xf940043b, 0xf1000442, 0x54ffff41,
+            0xd61f0340,
+        ];
+        let mut a = memory(0x1000, &words);
+        let mut b = memory(0x1000, &words);
+        for m in [&mut a, &mut b] {
+            m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write(0x4000, &[3; 256]).unwrap();
+            m.map(0x6000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write_array(0x2000, 0xd4000001u32.to_le_bytes()).unwrap();
+            m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+        }
+        let mut cpu = crate::Cpu::new(0x1000, 0x6ff0);
+        for reg in 0..31 {
+            cpu.set_x(reg, 0xaabb_0000 + reg as u64);
+        }
+        cpu.set_x(1, if failing { 0x6ff8 } else { 0x6000 });
+        cpu.set_x(2, 1000);
+        cpu.set_x(24, 0x4000);
+        cpu.set_x(25, 41);
+        cpu.set_x(26, 0x2000);
+        let mut expected = cpu.inner.clone();
+        let mut e = engine();
+        promote(&mut e, &a, 0x1000);
+        let out = cpu.run_cooperative_slice(&mut e, &mut a, 100_000);
+        let reference = expected.run_slice(&mut b, 100_000);
+        assert_eq!(
+            matches!(out, trames_engine::SliceOutcome::Fault(_)),
+            failing
+        );
+        assert_eq!(
+            matches!(reference, trames_engine::SliceOutcome::Fault(_)),
+            failing
+        );
+        assert_eq!(cpu.architectural_state(), expected.architectural_state());
+        assert_eq!(
+            a.read_array::<4096>(0x6000).unwrap(),
+            b.read_array::<4096>(0x6000).unwrap()
+        );
+        assert!(e
+            .native
+            .nodes
+            .iter()
+            .flatten()
+            .filter_map(|n| n.region.as_ref())
+            .any(|r| r.mapping.assignments().any(|(guest, _)| guest == 25)));
+    }
+}
+
+#[test]
+fn promoted_shared_rows_keep_cold_operands_across_native_hits_and_checked_faults() {
+    for failing in [false, true] {
+        let words = [
+            0x12001c43, 0x38634b04, 0x8b040339, 0xf9000039, 0xf940043b, 0xf1000442, 0x54ffff41,
+            0xd4000001,
+        ];
+        let mut a = memory(0x1000, &words);
+        let mut b = memory(0x1000, &words);
+        for m in [&mut a, &mut b] {
+            m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write(0x4000, &[3; 256]).unwrap();
+            m.map(0x6000, PAGE_SIZE, Permissions::RW).unwrap();
+        }
+        let mut registry = Default::default();
+        let mut view = a.parallel_view(&mut registry).unwrap();
+        let mut cpu = crate::Cpu::new(0x1000, 0x6ff0);
+        for reg in 0..31 {
+            cpu.set_x(reg, 0x5566_0000 + reg as u64);
+        }
+        cpu.set_x(1, if failing { 0x6ff8 } else { 0x6000 });
+        cpu.set_x(2, 1000);
+        cpu.set_x(24, 0x4000);
+        cpu.set_x(25, 41);
+        let mut expected = cpu.inner.clone();
+        let mut e = engine();
+        let h = e
+            .native
+            .lookup(&view, 0x1000, 64, 24, view.instruction_identity())
+            .unwrap();
+        e.native.nodes[h.slot].as_mut().unwrap().executions = REGION_HEAT;
+        let out = cpu.run_cooperative_slice(&mut e, &mut view, 100_000);
+        let reference = expected.run_slice(&mut b, 100_000);
+        assert_eq!(
+            matches!(out, trames_engine::SliceOutcome::Fault(_)),
+            failing
+        );
+        assert_eq!(
+            matches!(reference, trames_engine::SliceOutcome::Fault(_)),
+            failing
+        );
+        assert_eq!(cpu.architectural_state(), expected.architectural_state());
+        assert_eq!(
+            view.read_array::<4096>(0x6000).unwrap(),
+            b.read_array::<4096>(0x6000).unwrap()
+        );
+        assert!(e
+            .native
+            .node(h)
+            .unwrap()
+            .region
+            .as_ref()
+            .unwrap()
+            .mapping
+            .assignments()
+            .any(|(guest, _)| guest == 25));
+    }
+}

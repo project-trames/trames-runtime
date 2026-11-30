@@ -21,6 +21,10 @@ const TWO: [u32; 13] = [
 const WINDOWS: [u32; 6] = [
     0x38401420, 0x38401464, 0x6b04001f, 0x54000061, 0xf1000442, 0x54ffff61,
 ];
+const COLD_REGISTERS: [u32; 9] = [
+    0x91000718, 0x8b180339, 0xca19035a, 0x12001c43, 0x38634824, 0x8b04037b, 0xaa1803e0, 0xf1000442,
+    0x54ffff01,
+];
 const STREAM: [u32; 5] = [0xf9400020, 0x91000400, 0xf8008420, 0xf1000442, 0x54ffff81];
 
 struct Work {
@@ -68,6 +72,14 @@ fn workloads() -> Vec<Work> {
             sum: 262144,
         },
         Work {
+            name: "cold-registers",
+            words: COLD_REGISTERS.to_vec(),
+            iterations: 65536,
+            instructions: 9,
+            data_words: 64,
+            sum: 0,
+        },
+        Work {
             name: "pointer-windows",
             words: WINDOWS.to_vec(),
             iterations: 65536,
@@ -112,6 +124,18 @@ fn native_body(work: &Work, data: &mut [u64]) -> u64 {
                 a=const TWO[0],b=const TWO[1],c=const TWO[2],d=const TWO[3],e=const TWO[4],f=const TWO[5],g=const TWO[6],
                 h=const TWO[7],i=const TWO[8],j=const TWO[9],k=const TWO[10],l=const TWO[11],m=const TWO[12],
                 in("x1") pointer,in("x3") pointer.add(32),inout("x2") work.iterations=>_,lateout("x0") value,options(nostack)),
+            "cold-registers" => {
+                let sum: u64;
+                std::arch::asm!(
+                    ".inst {a}, {b}, {c}, {d}, {e}, {f}, {g}, {h}, {i}",
+                    a=const COLD_REGISTERS[0],b=const COLD_REGISTERS[1],c=const COLD_REGISTERS[2],
+                    d=const COLD_REGISTERS[3],e=const COLD_REGISTERS[4],f=const COLD_REGISTERS[5],
+                    g=const COLD_REGISTERS[6],h=const COLD_REGISTERS[7],i=const COLD_REGISTERS[8],
+                    in("x1") pointer,inout("x2") work.iterations=>_,lateout("x0") value,
+                    lateout("x3") _,lateout("x4") _,inout("x24") 0u64=>_,inout("x25") 0u64=>sum,
+                    inout("x26") 0u64=>_,inout("x27") 0u64=>_,options(nostack));
+                assert_eq!(sum, work.iterations * (work.iterations + 1) / 2);
+            }
             "pointer-windows" => std::arch::asm!(
                 ".inst {a}, {b}, {c}, {d}, {e}, {f}",
                 a=const WINDOWS[0],b=const WINDOWS[1],c=const WINDOWS[2],d=const WINDOWS[3],e=const WINDOWS[4],f=const WINDOWS[5],
@@ -157,6 +181,9 @@ fn native(work: &Work) {
         assert_eq!(data.iter().copied().sum::<u64>(), work.sum);
         if work.name == "integer-33" {
             assert_eq!(value, 31 * work.iterations);
+        }
+        if work.name == "cold-registers" {
+            assert_eq!(value, work.iterations);
         }
         black_box((&data, value));
         if measured {
@@ -281,6 +308,11 @@ fn software<C: Bench>(work: &Work, mode: &str, backend: &str) {
         cpu.set_x(1, DATA);
         cpu.set_x(2, work.iterations);
         cpu.set_x(3, DATA + 256);
+        if work.name == "cold-registers" {
+            for reg in 24..=27 {
+                cpu.set_x(reg, 0);
+            }
+        }
         let begin = Instant::now();
         let outcome = if let Some(v) = &mut view {
             C::execute(&mut cpu, &mut engine, v, 16_777_216)
@@ -296,6 +328,10 @@ fn software<C: Bench>(work: &Work, mode: &str, backend: &str) {
         assert_eq!(cpu.x(2), 0);
         if work.name == "integer-33" {
             assert_eq!(cpu.x(0), 31 * work.iterations);
+        }
+        if work.name == "cold-registers" {
+            assert_eq!(cpu.x(0), work.iterations);
+            assert_eq!(cpu.x(25), work.iterations * (work.iterations + 1) / 2);
         }
         let mut bytes = vec![0; work.data_words * 8];
         if let Some(v) = &view {

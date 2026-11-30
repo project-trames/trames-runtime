@@ -48,6 +48,7 @@ fn indexed_memory(
     word: u32,
     before: u64,
     spans: &[Span],
+    mapping: RegMap,
 ) {
     let crate::memory_ops::Address::Register { reg, .. } = op.address else {
         unreachable!()
@@ -57,24 +58,24 @@ fn indexed_memory(
         .position(|s| s.base == op.base_register())
         .unwrap();
     let base = if spans[span].bias_base {
-        hot(op.base_register()).unwrap()
+        mapping.hot(op.base_register()).unwrap()
     } else {
         get(&mut e.words, 30, offset!(span_bases) + span as u32 * 8);
         30
     };
-    let index = guest(&mut e.words, reg as u32, 16);
+    let index = mapping.guest(&mut e.words, reg as u32, 16);
     let rt = if op.vector {
         op.rt as u32
     } else if op.load {
-        hot(op.rt as u32).unwrap_or(17)
+        mapping.hot(op.rt as u32).unwrap_or(17)
     } else {
-        guest(&mut e.words, op.rt as u32, 17)
+        mapping.guest(&mut e.words, op.rt as u32, 17)
     };
     let native = (word & !0x1f03ff) | (index << 16) | (base << 5) | rt;
     let at = e.words.len();
     e.words.push(native);
     if op.load && !op.vector {
-        output(&mut e.words, op.rt as u32, rt);
+        mapping.output(&mut e.words, op.rt as u32, rt);
     }
     e.sites.push(Site {
         misses: vec![],
@@ -573,6 +574,8 @@ pub(in crate::native) struct Region {
     pub exits: Vec<u64>,
     plan: Box<SpanPlan>,
     fast: Option<Box<Region>>,
+    #[cfg(test)]
+    mapping: RegMap,
 }
 impl Region {
     pub(in crate::native) fn entry(&self) -> usize {
@@ -653,6 +656,7 @@ fn activate_fp(
     words.len()
 }
 struct FpEntry<'a> {
+    mapping: RegMap,
     guards: &'a mut Vec<usize>,
     active: bool,
     aligned: bool,
@@ -766,6 +770,7 @@ fn order(
 
 #[derive(Clone, Copy)]
 struct Fast<'a> {
+    mapping: RegMap,
     spans: &'a [Span],
     resumes: &'a BTreeMap<u64, usize>,
 }
@@ -963,6 +968,82 @@ fn build(
     } else {
         Vec::new()
     };
+    let mapping = fast.map_or_else(
+        || {
+            if !loop_heads.contains(&start) {
+                return RegMap::default();
+            }
+            let mut used = 0;
+            let mut frequency = [0usize; 8];
+            for insn in &instructions {
+                let mut regs = insn.emit.reads | written(insn);
+                if let Some(op) = &insn.operation {
+                    regs |= 1u64 << op.base_register();
+                    if let crate::memory_ops::Address::Register { reg, .. }
+                    | crate::memory_ops::Address::PostRegister(reg) = op.address
+                    {
+                        regs |= 1u64 << reg;
+                    }
+                    if !op.vector {
+                        regs |= 1u64 << op.rt;
+                        if let Some(r) = op.second {
+                            regs |= 1u64 << r;
+                        }
+                    }
+                }
+                match insn.end {
+                    Some(End::Register { reg, .. }) => regs |= 1u64 << reg,
+                    Some(End::Choice { word, .. }) => {
+                        if let Some(c) = trames_interpreter::control::CompareBranch::decode(word) {
+                            regs |= 1u64 << c.register;
+                            if !c.immediate() {
+                                regs |= 1u64 << c.operand;
+                            }
+                        } else if word & 0xff000000 != 0x54000000 {
+                            regs |= 1u64 << (word & 31);
+                        }
+                    }
+                    _ => {}
+                }
+                used |= regs;
+                let mut counted = regs;
+                if let Some(op) = &insn.operation {
+                    let base = op.base_register();
+                    let data = !op.vector
+                        && (op.rt as u32 == base || op.second.is_some_and(|r| r as u32 == base));
+                    let index = matches!(op.address, crate::memory_ops::Address::Register{reg,..}
+                        | crate::memory_ops::Address::PostRegister(reg) if reg as u32 == base);
+                    if !data
+                        && !index
+                        && spans
+                            .iter()
+                            .any(|span| span.base == base && span.sites.contains(&insn.pc))
+                    {
+                        // The span-fast body uses its separate host base, not
+                        // this original guest register. Do not pay entry/exit
+                        // residency only for a read already removed by spans.
+                        counted &= !(1u64 << base);
+                    }
+                }
+                for (i, reg) in COLD.iter().enumerate() {
+                    frequency[i] += usize::from(counted & (1u64 << reg) != 0);
+                }
+            }
+            RegMap::choose(frequency, used)
+        },
+        |f| f.mapping,
+    );
+    if !mapping.is_empty() {
+        for insn in &mut instructions {
+            if insn.operation.is_none() {
+                let mut emit = Emit::mapped(mapping);
+                emit.instruction(insn.word, insn.pc, memory)
+                    .expect("same admitted region instruction");
+                emit.finish_instruction();
+                insn.emit = emit;
+            }
+        }
+    }
     let plan = Box::new(SpanPlan {
         spans,
         cache: Rc::default(),
@@ -989,6 +1070,7 @@ fn build(
         jump(&mut words, miss, ordinary);
     }
 
+    mapping.enter(&mut words);
     let (fp_before, fp_after) = fp_states(&instructions, &known);
     let mut fp_guards = Vec::new();
     bias(&mut words, active, false);
@@ -1018,6 +1100,7 @@ fn build(
                 &mut cold_groups,
                 shared && memory.cpu_native_shared_available(),
                 FpEntry {
+                    mapping,
                     guards: &mut fp_guards,
                     active: fp_before[i],
                     aligned: align && loop_heads.contains(&insn.pc),
@@ -1055,10 +1138,10 @@ fn build(
                 align && loop_heads.contains(&insn.pc),
             ),
         );
-        let mut body = Emit::new();
+        let mut body = Emit::mapped(mapping);
         if let Some(op) = &insn.operation {
             if fast.is_some() && active.iter().any(|s| s.sites.contains(&insn.pc)) {
-                indexed_memory(&mut body, op, insn.word, distance[i] - 1, active);
+                indexed_memory(&mut body, op, insn.word, distance[i] - 1, active, mapping);
             } else {
                 body.memory(
                     op,
@@ -1083,7 +1166,7 @@ fn build(
         let next_pc = instructions.get(i + 1).map(|i| i.pc);
         match insn.end {
             Some(End::Choice { word, fall, taken }) => {
-                let mut tail = Emit::new();
+                let mut tail = Emit::mapped(mapping);
                 let test = choice(&mut tail, word);
                 words.append(&mut tail.words);
                 let at = words.len();
@@ -1122,7 +1205,7 @@ fn build(
                 link: ret,
                 masked,
             }) => {
-                let src = guest(&mut words, reg, 16);
+                let src = mapping.guest(&mut words, reg, 16);
                 if masked {
                     words.push(0xd340bc00 | (src << 5) | 16);
                 } else if src != 16 {
@@ -1133,6 +1216,7 @@ fn build(
                 }
                 put(&mut words, 16, 25, offset!(pc));
                 bias(&mut words, active, true);
+                mapping.leave(&mut words);
                 get(&mut words, 16, offset!(pc));
                 charge(&mut words, distance[i], None, false, &mut budgets);
                 indirect(&mut words, slot);
@@ -1197,6 +1281,7 @@ fn build(
             patch(&mut words, edge.at, cold);
             if internal.is_none() {
                 bias(&mut words, active, true);
+                mapping.leave(&mut words);
             }
             let amount = internal.map_or(edge.charge, |(j, _)| {
                 edge.charge.saturating_sub(distance[j]) + 1
@@ -1245,6 +1330,7 @@ fn build(
         jump(&mut words, at, cold);
         if biased {
             bias(&mut words, active, true);
+            mapping.leave(&mut words);
         }
         words.push(0xcb1803f1);
         put(&mut words, 17, 25, offset!(overrun));
@@ -1272,6 +1358,7 @@ fn build(
         resumes.insert(pc, site.resume);
         if let Some(fast) = fast {
             bias(&mut words, active, true);
+            mapping.leave(&mut words);
             for (field, value) in [
                 (offset!(operation), site.op as usize as u64),
                 (offset!(before), site.before),
@@ -1284,6 +1371,10 @@ fn build(
             get(&mut words, 16, offset!(resume));
             let stop = words.len();
             words.push(0xb4000010);
+            if !mapping.is_empty() {
+                mapping.enter(&mut words);
+                get(&mut words, 16, offset!(resume));
+            }
             let plain = words.len();
             words.push(0x37080010);
             bias(&mut words, active, false);
@@ -1302,6 +1393,7 @@ fn build(
             words.push(0xd61f0200);
             continue;
         }
+        mapping.leave(&mut words);
         for (field, value) in [
             (offset!(operation), site.op as usize as u64),
             (offset!(before), site.before),
@@ -1314,6 +1406,7 @@ fn build(
         get(&mut words, 16, offset!(resume));
         let stopped = words.len();
         words.push(0xb4000010);
+        mapping.enter(&mut words);
         branch(&mut words, site.resume);
         let stop = words.len();
         jump(&mut words, stopped, stop);
@@ -1342,6 +1435,7 @@ fn build(
             false,
             shared,
             Some(Fast {
+                mapping,
                 spans: &plan.spans,
                 resumes: &resumes,
             }),
@@ -1362,6 +1456,8 @@ fn build(
         instructions: instructions.len(),
         groups: group_count,
         exits,
+        #[cfg(test)]
+        mapping,
     }))
 }
 fn charge(
@@ -1389,6 +1485,7 @@ fn coalesce(
     fp: FpEntry<'_>,
 ) -> Option<(usize, usize, usize)> {
     use crate::memory_ops::Address;
+    let mapping = fp.mapping;
     let first = insns[0].operation.as_ref()?;
     let base = first.base_register();
     let usable = |op: &crate::memory_ops::Operation| {
@@ -1452,7 +1549,7 @@ fn coalesce(
         fp.aligned,
     );
     let span = (high - low) as u32;
-    let base_reg = guest(words, base, 16);
+    let base_reg = mapping.guest(words, base, 16);
     add_offset(words, 16, base_reg, low as u64, 17);
     words.extend([0xd340de10, 0xca502611, 0xd34c5231, 0x8b111351]);
     if write {
@@ -1483,9 +1580,9 @@ fn coalesce(
             op.rt as u32
         } else {
             if op.load {
-                hot(op.rt as u32).unwrap_or(16)
+                mapping.hot(op.rt as u32).unwrap_or(16)
             } else {
-                guest(words, op.rt as u32, 16)
+                mapping.guest(words, op.rt as u32, 16)
             }
         };
         let word = if let Some(second) = op.second {
@@ -1493,9 +1590,9 @@ fn coalesce(
                 second as u32
             } else {
                 if op.load {
-                    hot(second as u32).unwrap_or(17)
+                    mapping.hot(second as u32).unwrap_or(17)
                 } else {
-                    guest(words, second as u32, 17)
+                    mapping.guest(words, second as u32, 17)
                 }
             };
             (op.opcode.unwrap() & !0x3fffff)
@@ -1517,9 +1614,13 @@ fn coalesce(
         fast_faults.push(Some(words.len()));
         words.push(word);
         if op.load && !op.vector {
-            output(words, op.rt as u32, first);
+            mapping.output(words, op.rt as u32, first);
             if let Some(second) = op.second {
-                output(words, second as u32, hot(second as u32).unwrap_or(17));
+                mapping.output(
+                    words,
+                    second as u32,
+                    mapping.hot(second as u32).unwrap_or(17),
+                );
             }
         }
     }
@@ -1532,7 +1633,7 @@ fn coalesce(
             cold.extend_from_slice(&insn.emit.words);
             continue;
         };
-        let mut e = Emit::new();
+        let mut e = Emit::mapped(mapping);
         e.memory(op, distance[i] - 1, 0, true, shared);
         let offset = cold.len();
         cold.append(&mut e.words);

@@ -6,6 +6,9 @@ use scalar::Lower as _;
 
 pub(super) const COLD: [u32; 8] = [16, 17, 18, 24, 25, 26, 27, 28];
 const TEMPS: [u32; 3] = [16, 17, 30];
+#[path = "pinned_registers.rs"]
+mod registers;
+use registers::RegMap;
 #[repr(C, align(64))]
 pub(super) struct Frame<M> {
     pub cold: [u64; 8],
@@ -138,6 +141,7 @@ struct Emit {
     writes: u64,
     clobbers: u32,
     sites: Vec<Site>,
+    mapping: RegMap,
 }
 impl Emit {
     fn new() -> Self {
@@ -150,6 +154,13 @@ impl Emit {
             writes: 0,
             clobbers: 0,
             sites: Vec::new(),
+            mapping: RegMap::default(),
+        }
+    }
+    fn mapped(mapping: RegMap) -> Self {
+        Self {
+            mapping,
+            ..Self::new()
         }
     }
     fn finish_instruction(&mut self) {
@@ -171,7 +182,7 @@ impl Emit {
         } else {
             self.writes |= 1u64 << guest;
         }
-        if let Some(reg) = hot(guest) {
+        if let Some(reg) = self.mapping.hot(guest) {
             return reg;
         }
         if let Some(i) = self
@@ -227,11 +238,6 @@ fn guest(words: &mut Vec<u32>, reg: u32, temp: u32) -> u32 {
         get(words, temp, cold_offset(reg));
         temp
     })
-}
-fn output(words: &mut Vec<u32>, reg: u32, value: u32) {
-    if hot(reg).is_none() {
-        put(words, value, 25, cold_offset(reg));
-    }
 }
 fn shared_release(words: &mut Vec<u32>) {
     words.push(0xa9400000 | ((offset!(shared_lock) / 8) << 15) | (17 << 10) | (25 << 5) | 30);
@@ -685,6 +691,7 @@ impl Emit {
         shared: bool,
     ) {
         use crate::memory_ops::{Address, Atomic, Maintenance};
+        let mapping = self.mapping;
         self.floating |= op.vector;
         let w = &mut self.words;
         let mut site = Site {
@@ -698,8 +705,9 @@ impl Emit {
         };
         let cas_pair = matches!(op.atomic, Some(Atomic::Cas { pair: true, .. }));
         let pair_fits = |reg: usize| {
-            hot(reg as u32)
-                .zip(hot((reg + 1) as u32))
+            mapping
+                .hot(reg as u32)
+                .zip(mapping.hot((reg + 1) as u32))
                 .is_some_and(|(a, b)| a % 2 == 0 && b == a + 1)
         };
         let inline = hardware
@@ -713,22 +721,22 @@ impl Emit {
             match op.address {
                 Address::Literal(address) => constant(w, 16, address),
                 Address::CacheLine => {
-                    let base = guest(w, op.base_register(), 16);
+                    let base = mapping.guest(w, op.base_register(), 16);
                     w.push(0x927ae400 | (base << 5) | 16);
                 }
                 Address::Offset(offset) | Address::Pre(offset) => {
-                    let base = guest(w, op.base_register(), 16);
+                    let base = mapping.guest(w, op.base_register(), 16);
                     add_offset(w, 16, base, offset, 17);
                 }
                 Address::Post(_) | Address::PostRegister(_) => {
-                    let base = guest(w, op.base_register(), 16);
+                    let base = mapping.guest(w, op.base_register(), 16);
                     if base != 16 {
                         w.push(0xaa0003f0 | (base << 16));
                     }
                 }
                 Address::Register { reg, option, shift } => {
-                    let base = guest(w, op.base_register(), 16);
-                    let index = guest(w, reg as u32, 17);
+                    let base = mapping.guest(w, op.base_register(), 16);
+                    let index = mapping.guest(w, reg as u32, 17);
                     w.push(
                         0x8b200000
                             | (index << 16)
@@ -739,7 +747,7 @@ impl Emit {
                     );
                 }
                 Address::Pointer { offset, mode } => {
-                    let base = guest(w, op.base_register(), 16);
+                    let base = mapping.guest(w, op.base_register(), 16);
                     w.push(0xd340bc00 | (base << 5) | 16);
                     if mode != 1 && offset != 0 {
                         add_offset(w, 16, 16, offset, 17);
@@ -796,8 +804,8 @@ impl Emit {
             } else if let Some(atomic) = op.atomic {
                 match atomic {
                     Atomic::Rmw { source } => {
-                        let source = guest(w, source as u32, 17);
-                        let dest = hot(op.rt as u32).unwrap_or(17);
+                        let source = mapping.guest(w, source as u32, 17);
+                        let dest = mapping.hot(op.rt as u32).unwrap_or(17);
                         outputs.push((op.rt as u32, dest));
                         op.opcode.unwrap() | (source << 16) | (16 << 5) | dest
                     }
@@ -805,11 +813,11 @@ impl Emit {
                         compare,
                         pair: false,
                     } => {
-                        let compare_reg = guest(w, compare as u32, 17);
+                        let compare_reg = mapping.guest(w, compare as u32, 17);
                         let source = if op.rt == compare {
                             compare_reg
                         } else {
-                            guest(w, op.rt as u32, if compare_reg == 17 { 30 } else { 17 })
+                            mapping.guest(w, op.rt as u32, if compare_reg == 17 { 30 } else { 17 })
                         };
                         outputs.push((compare as u32, compare_reg));
                         op.opcode.unwrap() | (compare_reg << 16) | (16 << 5) | source
@@ -819,13 +827,13 @@ impl Emit {
                         pair: true,
                     } => {
                         op.opcode.unwrap()
-                            | (hot(compare as u32).unwrap() << 16)
+                            | (mapping.hot(compare as u32).unwrap() << 16)
                             | (16 << 5)
-                            | hot(op.rt as u32).unwrap()
+                            | mapping.hot(op.rt as u32).unwrap()
                     }
                     Atomic::RmwPair => {
-                        let first = guest(w, op.rt as u32, 17);
-                        let second = guest(
+                        let first = mapping.guest(w, op.rt as u32, 17);
+                        let second = mapping.guest(
                             w,
                             op.second.unwrap() as u32,
                             if first == 17 { 30 } else { 17 },
@@ -837,18 +845,20 @@ impl Emit {
                 }
             } else {
                 let first = if op.load {
-                    hot(op.rt as u32).unwrap_or(17)
+                    mapping.hot(op.rt as u32).unwrap_or(17)
                 } else {
-                    guest(w, op.rt as u32, 17)
+                    mapping.guest(w, op.rt as u32, 17)
                 };
                 if op.load {
                     outputs.push((op.rt as u32, first));
                 }
                 if let Some(second) = op.second {
                     let second_reg = if op.load {
-                        hot(second as u32).unwrap_or(if first == 17 { 30 } else { 17 })
+                        mapping
+                            .hot(second as u32)
+                            .unwrap_or(if first == 17 { 30 } else { 17 })
                     } else {
-                        guest(w, second as u32, if first == 17 { 30 } else { 17 })
+                        mapping.guest(w, second as u32, if first == 17 { 30 } else { 17 })
                     };
                     if op.load {
                         outputs.push((second as u32, second_reg));
@@ -877,35 +887,35 @@ impl Emit {
                 w.push(native);
             }
             for (reg, phys) in outputs {
-                output(w, reg, phys);
+                mapping.output(w, reg, phys);
             }
             // Guest writeback is deliberately after the successful memory word.
             match op.address {
                 Address::Pre(offset) | Address::Post(offset) => {
                     let reg = op.base_register();
-                    let base = guest(w, reg, 17);
-                    let dest = hot(reg).unwrap_or(17);
+                    let base = mapping.guest(w, reg, 17);
+                    let dest = mapping.hot(reg).unwrap_or(17);
                     add_offset(w, dest, base, offset, 30);
-                    output(w, reg, dest);
+                    mapping.output(w, reg, dest);
                 }
                 Address::PostRegister(index) => {
                     let reg = op.base_register();
-                    let base = guest(w, reg, 17);
-                    let index = guest(w, index as u32, 30);
-                    let dest = hot(reg).unwrap_or(17);
+                    let base = mapping.guest(w, reg, 17);
+                    let index = mapping.guest(w, index as u32, 30);
+                    let dest = mapping.hot(reg).unwrap_or(17);
                     w.push(0x8b000000 | (index << 16) | (base << 5) | dest);
-                    output(w, reg, dest);
+                    mapping.output(w, reg, dest);
                 }
                 Address::Pointer {
                     offset,
                     mode: 1 | 3,
                 } => {
                     let reg = op.base_register();
-                    let base = guest(w, reg, 17);
-                    let dest = hot(reg).unwrap_or(17);
+                    let base = mapping.guest(w, reg, 17);
+                    let dest = mapping.hot(reg).unwrap_or(17);
                     w.push(0xd340bc00 | (base << 5) | dest);
                     add_offset(w, dest, dest, offset, 30);
-                    output(w, reg, dest);
+                    mapping.output(w, reg, dest);
                 }
                 _ => {}
             }

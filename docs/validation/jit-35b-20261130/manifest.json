@@ -524,5 +524,5 @@
     }
   ],
   "cohorts": 4,
-  "excluded": "No formal final-source runs excluded; smoke, initial missing-statistics differential and old expectation failures retained separately."
+  "excluded": "No formal final-source runs excluded. Smoke and earlier scoped checks retained separately; no phase-B missing-statistics run is claimed."
 }

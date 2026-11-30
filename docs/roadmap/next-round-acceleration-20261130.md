@@ -26,7 +26,7 @@ remain supported. Ordinary accesses never parse configuration.
 | --- | --- | --- |
 | 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A / 2B-1 delivered; 2B-2 canonical foundation delivered, unleased zero-RMW gap retained |
-| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | 3.5A/B delivered; C/D pending |
+| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | 3.5A/B/C delivered; D pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
 | 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
 | 6 engineering | explicit arithmetic audit; release A/B; configuration; touched-file splits | Pending |
@@ -305,3 +305,28 @@ early metadata ~56B/exit plus islands/rounding; cold page exports recur.
 146 native units/four ignores, exact differential159 and both-host strict lint
 pass; real product jit host build/smoke digest passes. Unaffected/excluded owning
 product/Apple154/iOS checks reused; no new physical/mobile build claim. Next3.5C.
+
+
+## JIT 3.5C delivery
+
+[Full evidence, lifetime/ABI proof, costs and rollback](../validation/jit-35c-20261130.md).
+Real loop logical masks choose wholly unused physical0..12 for actual cold guest
+[16,17,18,24,25,26,27,28]. Scalar/memory/group/control lowering shares explicit
+compile-time RegMap, including ordinary/fast versions. Save incoming live unused
+values (not a stale CPU bank), restore original ABI at all exits/real bridges;
+no runtime mapping lookup or new Frame/page state. Span-eliminated base reads
+stay out of frequency while original logical used masks remain authoritative.
+
+32 four-alternating processes pass output checks. Cold-register case
+2.746x/2.748x serial/private, ~0.995x native; shared remains ~15x. Gzip3.67MiB
+351.231 ->352.890ms (**-0.47%**, **2.643x native**), <=1.70x missed. Original
+12-cell gate6/12; memory-hot diagnostic again shows native multimodality, not a
+claimed solved physical mechanism. All formal/smoke negatives retained enabled.
+Compiler Emit+8B, small rank/re-lower work; each boundary1+2*promoted instructions;
+no universal hottest-gzip coverage or generated RX-cache-size attribution.
+
+149 native units/four ignores, exact differential159, both-host strict lint and
+real product jit host build pass. New cold live-slot, full-state, indirect/late
+fault/shared-retry cases; old unaffected/excluded checks reused, no device claim.
+Initial compilation/lint failures retained. B manifest exclusion-label metadata
+corrected only; no B code/samples changed. Next3.5D shared CFG/primary layout.
