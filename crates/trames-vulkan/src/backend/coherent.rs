@@ -2,6 +2,11 @@
 //! HOST_COHERENT shadow mappings at the exposed Vulkan host synchronization
 //! boundaries. Pixel presentation remains an independent no-readback path.
 use super::*;
+#[cfg(test)]
+mod bench;
+use trames_memory::PAGE_SIZE;
+mod words;
+use words::{download, download_changes, upload};
 
 /// Validated native resource binding, in VkDeviceMemory coordinates. Opaque
 /// allocation IDs never reuse a freed allocation's identity in this context.
@@ -90,6 +95,10 @@ impl Scope {
 pub(super) struct CoherentBytes {
     bytes: Vec<u8>,
     budget: crate::Budget,
+    words: bool,
+    page_skip: bool,
+    page_tokens: Vec<Option<(u64, u64, u64)>>,
+    token_bytes: u64,
 }
 impl CoherentBytes {
     pub(super) fn new(size: usize, budget: crate::Budget) -> Result<Self> {
@@ -102,16 +111,53 @@ impl CoherentBytes {
             return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into());
         }
         bytes.resize(size, 0);
-        Ok(Self { bytes, budget })
+        static WORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let words = *WORDS.get_or_init(|| {
+            std::env::var("TRAMES_VULKAN_COHERENT_WORDS")
+                .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
+        });
+        static PAGE_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let page_skip = *PAGE_SKIP.get_or_init(|| {
+            std::env::var("TRAMES_VULKAN_COHERENT_PAGE_SKIP")
+                .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
+        });
+        Ok(Self {
+            bytes,
+            budget,
+            words,
+            page_skip,
+            page_tokens: Vec::new(),
+            token_bytes: 0,
+        })
     }
     pub(super) fn initialize(&mut self, m: &impl CpuMemory, guest: u64) -> Result<()> {
         m.read(guest, &mut self.bytes)?;
+        if self.page_skip && m.data_page_identity(guest).is_some() && self.page_tokens.is_empty() {
+            let count = (guest as usize % PAGE_SIZE as usize + self.bytes.len())
+                .div_ceil(PAGE_SIZE as usize);
+            let charge = (count * std::mem::size_of::<Option<(u64, u64, u64)>>()) as u64;
+            // Optional observation cache never adds an allocation failure to
+            // the original mapping operation. No shared-writer counters added.
+            if self.budget.reserve(charge) {
+                if self.page_tokens.try_reserve_exact(count).is_ok() {
+                    self.page_tokens.extend((0..count).map(|i| {
+                        m.data_page_identity(
+                            ((guest & !(PAGE_SIZE - 1)) + i as u64 * PAGE_SIZE).max(guest),
+                        )
+                    }));
+                    self.token_bytes = charge;
+                } else {
+                    self.budget.release(charge);
+                }
+            }
+        }
         Ok(())
     }
 }
 impl Drop for CoherentBytes {
     fn drop(&mut self) {
-        self.budget.release(self.bytes.len() as u64);
+        self.budget
+            .release(self.bytes.len() as u64 + self.token_bytes);
     }
 }
 
@@ -120,7 +166,7 @@ impl Drop for CoherentBytes {
 // Rust references to storage the GPU may change. Existing guest region guards
 // cover CPU aliases. The guest supplies Vulkan execution dependencies; racing
 // writes to the same byte may resolve either way, as on actual coherent memory.
-unsafe fn upload(guest: &[u8], baseline: &mut [u8], native: *mut u8) -> usize {
+unsafe fn upload_bytes(guest: &[u8], baseline: &mut [u8], native: *mut u8) -> usize {
     let mut changed = 0;
     for (i, (value, previous)) in guest.iter().zip(baseline).enumerate() {
         if value != previous {
@@ -131,7 +177,7 @@ unsafe fn upload(guest: &[u8], baseline: &mut [u8], native: *mut u8) -> usize {
     }
     changed
 }
-unsafe fn download(guest: &mut [u8], baseline: &mut [u8], native: *const u8) -> usize {
+unsafe fn download_bytes(guest: &mut [u8], baseline: &mut [u8], native: *const u8) -> usize {
     let mut changed = 0;
     for (i, (value, previous)) in guest.iter_mut().zip(baseline).enumerate() {
         if value == previous {
@@ -149,7 +195,7 @@ unsafe fn download(guest: &mut [u8], baseline: &mut [u8], native: *const u8) -> 
 }
 // Commit only GPU-changed runs. Copying the complete staged page back would
 // overwrite CPU-owned input bytes that may change independently of GPU output.
-fn download_changes(
+fn download_changes_bytes(
     guest: &mut [u8],
     baseline: &mut [u8],
     native: *const u8,
@@ -159,7 +205,7 @@ fn download_changes(
     previous[..baseline.len()].copy_from_slice(baseline);
     // SAFETY: caller retains the mapped native range. Guest/baseline are owned
     // staging buffers; the existing volatile GPU-byte rules remain unchanged.
-    let count = unsafe { download(guest, baseline, native) };
+    let count = unsafe { download_bytes(guest, baseline, native) };
     let mut at = 0;
     while at < baseline.len() {
         if baseline[at] == previous[at] {
@@ -186,6 +232,7 @@ fn synchronize_chunk(
     baseline: &mut [u8],
     native: *mut u8,
     up: bool,
+    words: bool,
 ) -> Result<(usize, bool)> {
     // Ordinary CPU copies already use the shared raw-region access model on
     // hardware. Borrowing a guest &[u8]/&mut [u8] instead revokes stage-two
@@ -201,16 +248,32 @@ fn synchronize_chunk(
         // The old write-chunk contract can read/modify a write-only mapping.
         // Retain that original checked path rather than adding read permission.
         return Ok(m.cpu_write_chunk(guest, baseline.len(), |bytes| unsafe {
-            download(bytes, baseline, native)
+            if words {
+                download(bytes, baseline, native)
+            } else {
+                download_bytes(bytes, baseline, native)
+            }
         })?);
     }
     let count = if up {
         // SAFETY: native is retained by Mapping and disjoint from owned bytes.
-        unsafe { upload(bytes, baseline, native) }
+        unsafe {
+            if words {
+                upload(bytes, baseline, native)
+            } else {
+                upload_bytes(bytes, baseline, native)
+            }
+        }
     } else {
-        download_changes(bytes, baseline, native, |offset, bytes| {
-            m.write(guest + offset as u64, bytes)
-        })?
+        if words {
+            download_changes(bytes, baseline, native, |offset, bytes| {
+                m.write(guest + offset as u64, bytes)
+            })?
+        } else {
+            download_changes_bytes(bytes, baseline, native, |offset, bytes| {
+                m.write(guest + offset as u64, bytes)
+            })?
+        }
     };
     Ok((count, false))
 }
@@ -232,16 +295,54 @@ pub(super) fn synchronize(
     let mut at = 0;
     let mut metrics = TransferMetrics {
         coherent_ranges: 1,
-        coherent_upload_scanned_bytes: if up { len as u64 } else { 0 },
-        coherent_download_scanned_bytes: if up { 0 } else { len as u64 },
+        coherent_upload_scanned_bytes: 0,
+        coherent_download_scanned_bytes: 0,
         ..Default::default()
     };
     while at < len {
         let address = guest + at as u64;
         let n = (len - at)
             .min((trames_memory::PAGE_SIZE - address % trames_memory::PAGE_SIZE) as usize);
+        let tracking = !coherent.page_tokens.is_empty();
+        let page_index = if tracking {
+            ((address & !(PAGE_SIZE - 1)) - (map.guest & !(PAGE_SIZE - 1))) as usize
+                / PAGE_SIZE as usize
+        } else {
+            0
+        };
+        let complete_fragment = tracking && {
+            let begin = (address & !(PAGE_SIZE - 1)).max(map.guest);
+            let end = ((address & !(PAGE_SIZE - 1)) + PAGE_SIZE).min(map.guest + map.size);
+            address == begin && n as u64 == end - begin
+        };
+        let token = if up && complete_fragment {
+            m.data_page_identity(address)
+        } else {
+            None
+        };
+        if up && token.is_some() && coherent.page_tokens[page_index] == token {
+            at += n;
+            continue;
+        }
+        if up {
+            metrics.coherent_upload_scanned_bytes += n as u64;
+        } else {
+            metrics.coherent_download_scanned_bytes += n as u64;
+        }
         let baseline = &mut coherent.bytes[start + at..start + at + n];
-        let (count, direct) = synchronize_chunk(m, address, baseline, native.wrapping_add(at), up)?;
+        let (count, direct) = synchronize_chunk(
+            m,
+            address,
+            baseline,
+            native.wrapping_add(at),
+            up,
+            coherent.words,
+        )?;
+        if let Some(slot) = coherent.page_tokens.get_mut(page_index) {
+            // Partial upload cannot certify untouched bytes in this fragment.
+            // Readback can preserve unsent CPU inputs, so it never marks clean.
+            *slot = if up && complete_fragment { token } else { None };
+        }
         if up {
             metrics.upload_bytes += count as u64;
         } else {
@@ -270,6 +371,9 @@ impl Backend {
         up: bool,
     ) -> Result<()> {
         self.transfers.coherent_syncs += 1;
+        if self.shadow_mappings == 0 {
+            return Ok(());
+        }
         for (&memory, ranges) in &scope.0 {
             for &(start, end) in ranges {
                 let Some(map) = self.mappings.get_mut(&memory) else {
@@ -489,14 +593,27 @@ mod tests {
         let mut baseline = [0; 64];
         let mut native = [0; 64];
         view.write(0x1001, b"cpu").unwrap();
-        let (count, _) =
-            synchronize_chunk(&mut view, 0x1000, &mut baseline, native.as_mut_ptr(), true).unwrap();
+        let (count, _) = synchronize_chunk(
+            &mut view,
+            0x1000,
+            &mut baseline,
+            native.as_mut_ptr(),
+            true,
+            true,
+        )
+        .unwrap();
         assert_eq!(count, 3);
         assert_eq!(storage.borrows.load(Ordering::Relaxed), 0);
         native[10..13].copy_from_slice(b"gpu");
-        let (count, _) =
-            synchronize_chunk(&mut view, 0x1000, &mut baseline, native.as_mut_ptr(), false)
-                .unwrap();
+        let (count, _) = synchronize_chunk(
+            &mut view,
+            0x1000,
+            &mut baseline,
+            native.as_mut_ptr(),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(count, 3);
         let mut guest = [0; 64];
         view.read(0x1000, &mut guest).unwrap();
@@ -504,9 +621,16 @@ mod tests {
         view.write(0x1000, &[9]).unwrap();
         native[63] = 7;
         assert_eq!(
-            synchronize_chunk(&mut view, 0x1000, &mut baseline, native.as_mut_ptr(), false)
-                .unwrap()
-                .0,
+            synchronize_chunk(
+                &mut view,
+                0x1000,
+                &mut baseline,
+                native.as_mut_ptr(),
+                false,
+                true
+            )
+            .unwrap()
+            .0,
             1
         );
         view.read(0x1000, &mut guest).unwrap();
@@ -567,7 +691,8 @@ mod tests {
                 0x1000,
                 &mut baseline,
                 native.as_mut_ptr(),
-                false
+                false,
+                true,
             )
             .unwrap()
             .0,
@@ -585,7 +710,38 @@ mod tests {
     #[test]
     fn coherent_tracking_is_charged_and_released_with_the_mapping() {
         let budget = crate::Budget::default();
-        let bytes = CoherentBytes::new(4096, budget.clone()).unwrap();
+        let mut bytes = CoherentBytes::new(4096, budget.clone()).unwrap();
+        bytes.page_skip = true;
+        assert_eq!(budget.used(), 4096);
+        let mut memory = Memory::default();
+        memory
+            .map(0x1000, PAGE_SIZE, trames_memory::Permissions::RW)
+            .unwrap();
+        bytes.initialize(&memory, 0x1000).unwrap();
+        let tokens = std::mem::size_of::<Option<(u64, u64, u64)>>();
+        assert_eq!(bytes.page_tokens.len(), 1);
+        assert_eq!(budget.used(), 4096 + tokens as u64);
+        eprintln!(
+            "coherent metadata: state={} token={} charged={}",
+            std::mem::size_of::<CoherentBytes>(),
+            tokens,
+            budget.used()
+        );
+        drop(bytes);
+        assert_eq!(budget.used(), 0);
+        let limited = crate::Budget::for_guest_memory(4096);
+        let mut bounded = CoherentBytes::new(4096, limited.clone()).unwrap();
+        bounded.page_skip = true;
+        bounded.initialize(&memory, 0x1000).unwrap();
+        assert!(bounded.page_tokens.is_empty());
+        assert_eq!(limited.used(), 4096);
+        drop(bounded);
+        assert_eq!(limited.used(), 0);
+        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        let mut bytes = CoherentBytes::new(4096, budget.clone()).unwrap();
+        bytes.page_skip = true;
+        bytes.initialize(&view, 0x1000).unwrap();
+        assert!(bytes.page_tokens.is_empty());
         assert_eq!(budget.used(), 4096);
         drop(bytes);
         assert_eq!(budget.used(), 0);

@@ -459,6 +459,13 @@ pub trait CpuMemory {
     fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError>;
     fn instruction_identity(&self) -> (u64, u64, u64);
     fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError>;
+    /// Optional unchanged-page observation at a native checkpoint, after CPU
+    /// write exports retire. Every writer of an admitted page must be reflected
+    /// in its token. Shared/coalesced or hardware providers decline by default;
+    /// callers must keep the ordinary access/permission checks and byte path.
+    fn data_page_identity(&self, _address: u64) -> Option<(u64, u64, u64)> {
+        None
+    }
     /// Immutable shared-backing identity for futexes. Ordinary anonymous/private
     /// memory falls back to the caller's VM + virtual address, without a fence.
     fn shared_futex_key(&self, _address: u64) -> Result<Option<(u64, u64, u64)>, MemoryError> {
@@ -1083,6 +1090,21 @@ impl CpuMemory for Memory {
     fn instruction_page_identity(&self, a: u64) -> Result<(u64, u64, u64), MemoryError> {
         Memory::instruction_page_identity(self, a)
     }
+    fn data_page_identity(&self, address: u64) -> Option<(u64, u64, u64)> {
+        if self.shared.is_some() || self.userfaults_active() {
+            return None;
+        }
+        let entry = self.translation((address & 0x00ff_ffff_ffff_ffff) & !(PAGE_SIZE - 1))?;
+        let page = self.translated_page(entry);
+        if !page.permissions.read || page.backing.is_some() || page.bytes.shared().is_some() {
+            return None;
+        }
+        // Serial data_revision is coalesced unless parallel tracking is active.
+        // Reuse the existing global write revision instead: unrelated writes
+        // may invalidate this observation, but no writer can be silently missed.
+        // No per-store counter, shared RMW or stronger memory order is added.
+        Some((self.identity, self.code_revision, self.revision))
+    }
     #[inline]
     fn read_array<const N: usize>(&self, a: u64) -> Result<[u8; N], MemoryError> {
         Memory::read_array(self, a)
@@ -1194,6 +1216,37 @@ mod tests {
     use super::*;
     use crate::{PageBacking, Permissions, PAGE_SIZE};
     use std::sync::{Arc, Weak};
+    #[test]
+    fn data_observation_separates_page_writes_replacement_and_shared_execution() {
+        let mut m = Memory::default();
+        m.map(0x1000, PAGE_SIZE * 2, crate::Permissions::RW)
+            .unwrap();
+        m.write_array(0x1003, [1]).unwrap();
+        let first = m.data_page_identity(0x1003).unwrap();
+        assert_eq!(Some(first), m.data_page_identity(0x1fff));
+        m.write_array(0x2000, [2]).unwrap();
+        assert_ne!(Some(first), m.data_page_identity(0x1003));
+        let first = m.data_page_identity(0x1003).unwrap();
+        m.write_array(0x1003, [3]).unwrap();
+        assert_ne!(Some(first), m.data_page_identity(0x1003));
+        let before = m.data_page_identity(0x1003).unwrap();
+        m.unmap(0x1000, PAGE_SIZE).unwrap();
+        m.map(0x1000, PAGE_SIZE, crate::Permissions::RW).unwrap();
+        m.write_array(0x1003, [4]).unwrap();
+        assert_ne!(Some(before), m.data_page_identity(0x1003));
+        m.protect(0x1000, PAGE_SIZE, crate::Permissions::NONE)
+            .unwrap();
+        assert!(m.data_page_identity(0x1003).is_none());
+        m.protect(0x1000, PAGE_SIZE, crate::Permissions::RW)
+            .unwrap();
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        assert!(view.data_page_identity(0x1003).is_none());
+        view.write_array(0x1003, [5]).unwrap();
+        assert!(m.data_page_identity(0x1003).is_none());
+        drop(view);
+        m.commit_parallel().unwrap();
+        assert_eq!(m.read_array::<1>(0x1003).unwrap(), [5]);
+    }
     #[test]
     fn external_chunks_share_worker_reservations_permissions_and_dirty_publication() {
         let mut memory = Memory::default();

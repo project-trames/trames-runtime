@@ -582,6 +582,7 @@ pub struct Backend {
     objects: BTreeMap<u64, Rc<Object>>,
     live_objects: ObjectCount,
     mappings: BTreeMap<u64, Mapping>,
+    shadow_mappings: usize,
     coherent_pending: coherent::Scope,
     submissions: Vec<Submission>,
     compiles: BTreeMap<u64, Compile>,
@@ -628,6 +629,7 @@ impl Backend {
             objects: BTreeMap::new(),
             live_objects: ObjectCount::default(),
             mappings: BTreeMap::new(),
+            shadow_mappings: 0,
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
@@ -755,6 +757,11 @@ impl Backend {
         self.objects.insert(id, object);
         id
     }
+    fn remove_mapping(&mut self, id: u64) -> Option<Mapping> {
+        let mapping = self.mappings.remove(&id)?;
+        self.shadow_mappings -= usize::from(mapping.coherent.is_some());
+        Some(mapping)
+    }
     fn remove(&mut self, id: u64, kind: Kind) -> Result<()> {
         let parent = self.object(id, kind)?;
         if parent.kind == Kind::SwapchainImage {
@@ -768,7 +775,7 @@ impl Backend {
                     .is_some_and(|p| Rc::ptr_eq(p, &parent))
             });
         }
-        self.mappings.remove(&id);
+        self.remove_mapping(id);
         self.objects.remove(&id);
         Ok(())
     }
@@ -2075,6 +2082,7 @@ impl Backend {
         self.wayland.clear_device();
         self.wsi.clear_device();
         self.mappings.clear();
+        self.shadow_mappings = 0;
         self.waits.clear();
         self.acquires.clear();
         self.coherent_pending = Default::default();
@@ -2313,8 +2321,9 @@ impl Backend {
                 let flags = props.memory_types[a[2] as usize].property_flags;
                 if flags.contains(
                     vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE,
-                ) && (a[5] == 0
-                    || dev.host_alignment != 0 && a[1].is_multiple_of(dev.host_alignment))
+                ) && a[5] == 1
+                    && dev.host_alignment != 0
+                    && shared_memory::dedicated_imports_enabled()
                     && dedicated_object
                         .as_ref()
                         .is_some_and(|o| o.host_import.get())
@@ -2356,7 +2365,7 @@ impl Backend {
                 write(m, a[3], &id.to_le_bytes())?;
             }
             15 => {
-                if let Some(map) = self.mappings.remove(&a[1]) {
+                if let Some(map) = self.remove_mapping(a[1]) {
                     map.memory.unmap_native();
                 }
                 self.coherent_pending.remove(a[1]);
@@ -2512,6 +2521,7 @@ impl Backend {
                         return Err(e);
                     }
                 };
+                self.shadow_mappings += usize::from(coherent.is_some());
                 self.mappings.insert(
                     a[1],
                     Mapping {
@@ -2532,7 +2542,7 @@ impl Backend {
                     .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
                 let t = coherent::synchronize(map, m, map.offset, map.size, true)?;
                 self.record_transfer(t);
-                let map = self.mappings.remove(&a[1]).unwrap();
+                let map = self.remove_mapping(a[1]).unwrap();
                 self.coherent_pending.remove(a[1]);
                 map.memory.unmap_native();
             }

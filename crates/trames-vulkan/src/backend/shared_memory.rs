@@ -8,6 +8,14 @@ use std::alloc::Layout;
 use std::alloc::{alloc_zeroed, dealloc};
 pub(super) const MAP_SHARED: u64 = 0x5348_4152_4544;
 
+pub(super) fn dedicated_imports_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TRAMES_VULKAN_DEDICATED_IMPORTS")
+            .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
+    })
+}
+
 /// Only generic coherent driver allocations can acquire implementation padding.
 /// Guest binding/map bounds remain the original request; native byte ownership
 /// and its budget charge include the complete mapping granules. Dedicated and
@@ -203,7 +211,7 @@ impl Backend {
         size: u64,
         ty: u32,
         flags: u32,
-        mut dedicated: vk::MemoryDedicatedAllocateInfo<'_>,
+        dedicated: vk::MemoryDedicatedAllocateInfo<'_>,
     ) -> Option<Result<(vk::DeviceMemory, Arc<Allocation>)>> {
         // Only an explicit dedicated-buffer contract excludes future image
         // bindings. Generic allocations must retain native image/buffer aliases.
@@ -238,9 +246,10 @@ impl Backend {
             if flags != 0 {
                 info = info.push_next(&mut allocation_flags);
             }
-            if !dedicated.buffer.is_null() || !dedicated.image.is_null() {
-                info = info.push_next(&mut dedicated);
-            }
+            // VUID-VkMemoryAllocateInfo-pNext-02806 forbids native dedicated
+            // information for a host-pointer import, including aligned sizes.
+            // The guest dedicated-buffer request still selects this allocation
+            // path; native ownership is the retained HOST_ALLOCATION_EXT block.
             let raw = unsafe { dev.native.allocate_memory(&info, None) }?;
             Ok((raw, owner))
         })())

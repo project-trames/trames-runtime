@@ -103,7 +103,14 @@ unchanged within earlier rounds:
   and per-physical ~7.5–9KiB cache costs. Units, native GPU tests, strict Clippy,
   iOS targets and TSan pass; original parallel native-driver test failure also
   reproduces before the change. See [receipt](../validation/thunk-vulkan-phase0-20261130.md).
-- Thunk/Vulkan Phase 1: pending coherent direct mapping and word/page synchronization.
+- Thunk/Vulkan Phase 1: padded dedicated imports, word shadow merges,
+  commit-after-success download runs and all-direct scope early return delivered.
+  Serial observations reuse the existing global write revision; shared/hardware
+  providers keep word comparison, without new per-store metadata. Four-cycle
+  merge kernels improve unchanged upload 12–15x, unchanged download 10.5–13.3x,
+  dense download 4.5–4.9x; the 20–40x whole-sync estimate remains unmet. Native
+  GPU/word-oracle tests, metadata budgets, platform checks and cache costs are
+  recorded in [receipt](../validation/thunk-vulkan-phase1-20261130.md).
 - Thunk/Vulkan Phase 2: pending handle slab, retention and descriptor batching.
 - Thunk/Vulkan Phase 3: pending compact command tape and allocation acceptance.
 - Thunk/Vulkan Phase 4: pending internal fence pooling and submission scope summaries.

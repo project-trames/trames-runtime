@@ -134,3 +134,170 @@ fn hardware_batched_fence_reset_preflights_all_handles_and_keeps_legacy_wire() {
         .max_image_dimension2_d
     );
 }
+
+fn host_buffer_memory(
+    b: &mut Backend,
+    m: &mut Memory,
+    size: u64,
+    dedicated: bool,
+) -> (u64, u64, u64) {
+    let dev = b.device_id;
+    ok(b, m, 11, &[dev, size, 3, OUT]);
+    let buffer = word(m);
+    ok(b, m, 13, &[dev, buffer, OUT]);
+    let required = word(m);
+    let bits = read32(m, OUT + 16).unwrap();
+    let properties = b.device.as_ref().unwrap().memory_properties;
+    let ty = (0..properties.memory_type_count)
+        .find(|i| {
+            bits & (1 << i) != 0
+                && properties.memory_types[*i as usize]
+                    .property_flags
+                    .contains(
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+        })
+        .unwrap();
+    ok(
+        b,
+        m,
+        14,
+        &[
+            dev,
+            required,
+            u64::from(ty),
+            OUT,
+            0,
+            u64::from(dedicated),
+            if dedicated { buffer } else { 0 },
+        ],
+    );
+    let memory = word(m);
+    ok(b, m, 16, &[dev, buffer, memory, 0]);
+    (buffer, memory, required)
+}
+#[test]
+#[ignore = "requires a native Vulkan host pointer import driver"]
+fn hardware_dedicated_small_buffers_import_complete_granules_without_native_dedicated_info() {
+    let (mut b, mut m, _) = setup();
+    assert_ne!(b.device.as_ref().unwrap().host_alignment, 0);
+    for size in [4096, 8192, 12288, 16384, 20480] {
+        let (buffer, memory, required) = host_buffer_memory(&mut b, &mut m, size, true);
+        assert!(b.object(buffer, Kind::Buffer).unwrap().host_import.get());
+        let object = b.object(memory, Kind::Memory).unwrap();
+        let allocation = object
+            .host_allocation
+            .borrow()
+            .clone()
+            .expect("host import path");
+        assert_eq!(object.size, required);
+        assert!(allocation.len() as u64 >= required);
+        assert!(allocation
+            .len()
+            .is_multiple_of(trames_memory::host_mapping_granule()));
+        m.map(0x10000, required, Permissions::RW).unwrap();
+        let dev = b.device_id;
+        ok(
+            &mut b,
+            &mut m,
+            17,
+            &[dev, memory, 0, required, 0x10000, shared_memory::MAP_SHARED],
+        );
+        assert!(b.mappings[&memory].direct);
+        assert!(b.mappings[&memory].coherent.is_none());
+        assert_eq!(b.shadow_mappings, 0);
+        m.write_array(0x10000, 0x1234_5678u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            unsafe { allocation.pointer().cast::<u64>().read_volatile() },
+            0x1234_5678
+        );
+        ok(&mut b, &mut m, 18, &[dev, memory]);
+        // Native padding does not enlarge the guest logical mapping contract.
+        let result = invoke(
+            &mut b,
+            &mut m,
+            17,
+            &[
+                dev,
+                memory,
+                0,
+                required + 1,
+                0x10000,
+                shared_memory::MAP_SHARED,
+            ],
+        );
+        assert_ne!(result, Invocation::Complete(0));
+        ok(&mut b, &mut m, 12, &[dev, buffer]);
+        ok(&mut b, &mut m, 15, &[dev, memory]);
+        m.unmap(0x10000, required).unwrap();
+    }
+}
+#[test]
+#[ignore = "requires a native Vulkan coherent-memory driver"]
+fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() {
+    let page_skip = std::env::var("TRAMES_VULKAN_COHERENT_PAGE_SKIP")
+        .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"));
+    let (mut b, mut m, _) = setup();
+    let (buffer, memory, required) = host_buffer_memory(&mut b, &mut m, 4096, false);
+    let dev = b.device_id;
+    m.map(0x10000, required, Permissions::RW).unwrap();
+    ok(&mut b, &mut m, 17, &[dev, memory, 0, required, 0x10000, 0]);
+    assert_eq!(b.shadow_mappings, 1);
+    let scope = coherent::Scope::resources(&[b.object(buffer, Kind::Buffer).unwrap()]);
+    let before = b.transfers.coherent_upload_scanned_bytes;
+    b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+    assert_eq!(
+        b.transfers.coherent_upload_scanned_bytes,
+        before + if page_skip { 0 } else { 4096 }
+    );
+    m.write(0x1000a, &[11]).unwrap();
+    m.write(0x107d0, &[22]).unwrap();
+    let map = b.mappings.get_mut(&memory).unwrap();
+    coherent::synchronize(map, &mut m, 0, 64, true).unwrap();
+    b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+    let native = b.object(memory, Kind::Memory).unwrap().mapped.get() as *mut u8;
+    assert_eq!(unsafe { native.add(2000).read_volatile() }, 22);
+    let before = b.transfers.coherent_upload_scanned_bytes;
+    b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+    assert_eq!(
+        b.transfers.coherent_upload_scanned_bytes,
+        before + if page_skip { 0 } else { 4096 }
+    );
+    m.write(0x10032, &[99]).unwrap();
+    unsafe {
+        native.add(80).write_volatile(66);
+    }
+    b.coherent_sync_scope(&mut m, &scope, false).unwrap();
+    assert_eq!(m.read_array::<1>(0x10032).unwrap(), [99]);
+    assert_eq!(m.read_array::<1>(0x10050).unwrap(), [66]);
+    b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+    assert_eq!(unsafe { native.add(50).read_volatile() }, 99);
+    // A partial first guest page has its own complete mapped fragment.
+    ok(&mut b, &mut m, 18, &[dev, memory]);
+    ok(
+        &mut b,
+        &mut m,
+        17,
+        &[dev, memory, 3, required - 3, 0x10003, 0],
+    );
+    let before = b.transfers.coherent_upload_scanned_bytes;
+    b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+    assert_eq!(
+        b.transfers.coherent_upload_scanned_bytes,
+        before + if page_skip { 0 } else { 4093 }
+    );
+    let value = m.read_array::<1>(0x10004).unwrap()[0] ^ 0x55;
+    m.write(0x10004, &[value]).unwrap();
+    b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+    let native = b.object(memory, Kind::Memory).unwrap().mapped.get() as *mut u8;
+    assert_eq!(unsafe { native.add(4).read_volatile() }, value);
+    assert!(trames_memory::CpuMemory::data_page_identity(&m, 0x10001).is_some());
+    let view = m.parallel_view(&mut Default::default()).unwrap();
+    assert!(trames_memory::CpuMemory::data_page_identity(&view, 0x10000).is_none());
+    drop(view);
+    m.commit_parallel().unwrap();
+    ok(&mut b, &mut m, 18, &[dev, memory]);
+    assert_eq!(b.shadow_mappings, 0);
+}
