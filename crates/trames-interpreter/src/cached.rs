@@ -6,6 +6,7 @@ use compact::CompactInst;
 mod dispatch;
 mod extensions;
 mod floating;
+mod fusion;
 mod memory_extensions;
 mod simd;
 use super::{
@@ -201,6 +202,9 @@ enum Op {
     Structure(memory_extensions::Structure),
     Ordered(memory_extensions::Ordered),
     Vector(simd::Vector),
+    TestFlagsBranch(fusion::TestBranch),
+    LoadBranch(fusion::LoadBranch),
+    Pair2(fusion::Pair2),
     Crc {
         bytes: u8,
         castagnoli: bool,
@@ -645,6 +649,9 @@ impl Instruction {
     }
     #[inline]
     fn may_write_code(&self) -> bool {
+        if let Op::Pair2(form) = self.op {
+            return !form.load();
+        }
         matches!(
             self.op,
             Op::Memory { writes: true }
@@ -665,6 +672,9 @@ impl Instruction {
         )
     }
     fn followed_by(mut self, branch: Self) -> Self {
+        if let Some(fused) = fusion::follow(self, branch) {
+            return fused;
+        }
         let Op::ConditionalBranch { offset, condition } = branch.op else {
             return self;
         };
@@ -706,6 +716,7 @@ struct CodePage {
     generation: u16,
     fast_memory: bool,
     extensions: bool,
+    fusion: bool,
     instructions: Box<[CompactInst; PAGE_WORDS + 1]>,
     words: Box<[u32; PAGE_WORDS]>,
 }
@@ -737,14 +748,17 @@ impl CodePage {
         stats.instructions += 1;
         // Form pairs only from words that have actually executed.
         // No lookahead fetch can move a fault before its reached PC.
-        if slot != 0 && self.instructions[slot - 1].generation == self.generation {
-            let previous = self.instructions[slot - 1].expand::<255>(self.words[slot - 1]);
+        if self.fusion && slot != 0 && self.instructions[slot - 1].generation == self.generation {
+            let previous = self.instructions[slot - 1].expand_cold(self.words[slot - 1]);
             self.instructions[slot - 1] =
                 CompactInst::pack(previous.followed_by(instruction), self.generation);
         }
-        if slot + 1 < PAGE_WORDS && self.instructions[slot + 1].generation == self.generation {
+        if self.fusion
+            && slot + 1 < PAGE_WORDS
+            && self.instructions[slot + 1].generation == self.generation
+        {
             let instruction = instruction
-                .followed_by(self.instructions[slot + 1].expand::<255>(self.words[slot + 1]));
+                .followed_by(self.instructions[slot + 1].expand_cold(self.words[slot + 1]));
             self.instructions[slot] = CompactInst::pack(instruction, self.generation);
         }
         Ok(())
@@ -785,6 +799,7 @@ impl Cache {
         pc: u64,
         fast_memory: bool,
         extensions: bool,
+        fusion: bool,
     ) -> Result<(&mut CodePage, &mut super::DecodeStats), trames_memory::MemoryError> {
         let base = pc & !(PAGE_SIZE - 1);
         // Use every virtual address bit, including high library addresses.
@@ -794,11 +809,17 @@ impl Cache {
         // Probe the most recently used way first. Reuse the same virtual page
         // on an epoch change; otherwise replace the empty or least recent way.
         let slot = if self.slots[first].as_ref().is_some_and(|p| {
-            p.base == base && p.fast_memory == fast_memory && p.extensions == extensions
+            p.base == base
+                && p.fast_memory == fast_memory
+                && p.extensions == extensions
+                && p.fusion == fusion
         }) {
             first
         } else if self.slots[second].as_ref().is_some_and(|p| {
-            p.base == base && p.fast_memory == fast_memory && p.extensions == extensions
+            p.base == base
+                && p.fast_memory == fast_memory
+                && p.extensions == extensions
+                && p.fusion == fusion
         }) {
             second
         } else if self.slots[first].is_none() {
@@ -814,6 +835,7 @@ impl Cache {
                 && p.checked == checked
                 && p.fast_memory == fast_memory
                 && p.extensions == extensions
+                && p.fusion == fusion
         }) {
             return Ok((
                 self.slots[slot].as_deref_mut().expect("decoded code page"),
@@ -826,12 +848,14 @@ impl Cache {
                 && p.identity == identity
                 && p.fast_memory == fast_memory
                 && p.extensions == extensions
+                && p.fusion == fusion
         }) {
             self.stats.misses += 1;
             if let Some(page) = &mut self.slots[slot] {
                 page.base = base;
                 page.fast_memory = fast_memory;
                 page.extensions = extensions;
+                page.fusion = fusion;
                 page.identity = identity;
                 page.generation = page.generation.wrapping_add(1);
                 if page.generation == 0 {
@@ -850,6 +874,7 @@ impl Cache {
                     generation: 1,
                     fast_memory,
                     extensions,
+                    fusion,
                     instructions: {
                         let mut rows: Box<[CompactInst; PAGE_WORDS + 1]> =
                             vec![CompactInst::default(); PAGE_WORDS + 1]
@@ -992,6 +1017,7 @@ impl Cpu {
                 self.pc,
                 data.is_some(),
                 self.execution.interpreter_cached_extensions,
+                self.execution.interpreter_fusion,
             ) {
                 Ok(page) => page,
                 Err(error) => {
@@ -1491,6 +1517,23 @@ impl Cpu {
             }
             Op::Ordered(form) if TAG == 51 => {
                 memory_extensions::ordered(self, ins, form, memory, pc)?
+            }
+            Op::TestFlagsBranch(form) if TAG == 53 => {
+                fusion::test_flags(self, ins, form, flags);
+                if remaining >= 2 {
+                    next = pc.wrapping_add(if flags.condition(form.condition as u32) {
+                        4u64.wrapping_add(form.offset)
+                    } else {
+                        8
+                    });
+                    count = 2;
+                }
+            }
+            Op::LoadBranch(form) if TAG == 54 => {
+                (count, next) = fusion::load(self, ins, form, memory, remaining, pc)?;
+            }
+            Op::Pair2(_) if TAG == 55 => {
+                return fusion::pair(self, ins, memory, remaining, flags, pc);
             }
             Op::FloatScalar(form) if TAG == 46 => floating::scalar(self, ins, form),
             Op::FloatCompare(form) if TAG == 47 => floating::compare(self, ins, form, flags),
@@ -1993,7 +2036,7 @@ mod tests {
                             .find(|p| p.base == 0x1000)
                             .unwrap()
                             .instructions[0]
-                            .expand::<255>(0)
+                            .expand_cold(0)
                             .op,
                         Op::FlagsBranch { .. }
                     ));

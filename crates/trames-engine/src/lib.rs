@@ -108,6 +108,7 @@ pub struct ExecutionOptions {
     pub interpreter_data_tlb: bool,
     pub interpreter_cooperative: bool,
     pub interpreter_cached_extensions: bool,
+    pub interpreter_fusion: bool,
 }
 impl Default for ExecutionOptions {
     fn default() -> Self {
@@ -123,6 +124,7 @@ impl Default for ExecutionOptions {
             interpreter_data_tlb: true,
             interpreter_cooperative: true,
             interpreter_cached_extensions: true,
+            interpreter_fusion: true,
         }
     }
 }

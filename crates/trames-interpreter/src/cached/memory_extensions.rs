@@ -79,7 +79,7 @@ fn structure_address(cpu: &Cpu, ins: &Instruction, form: Structure) -> (u64, Opt
     (address, next)
 }
 #[inline(always)]
-pub(super) fn structure_fast(
+pub(super) fn structure_fast<const LOAD: bool>(
     cpu: &mut Cpu,
     ins: &Instruction,
     form: Structure,
@@ -87,7 +87,7 @@ pub(super) fn structure_fast(
 ) -> Option<()> {
     let (address, next) = structure_address(cpu, ins, form);
     let size = form.bytes as usize * form.vectors as usize;
-    let pointer = if form.load {
+    let pointer = if LOAD {
         data.lookup_span::<false>(address, size)?
     } else {
         data.lookup_span::<true>(address, size)?
@@ -95,20 +95,11 @@ pub(super) fn structure_fast(
     for index in 0..form.vectors as usize {
         let register = (ins.rd.index() + index) & 31;
         let p = pointer.wrapping_add(index * form.bytes as usize);
-        // SAFETY: the complete operand is in one resident borrowed page. All
-        // vector destinations are disjoint from guest RAM and scalar bases.
+        // The CPU vector bank and resident private RAM do not alias. A direct
+        // vector transfer keeps the payload out of scarce tail-ABI GPRs.
+        let vector = cpu.vectors.as_mut_ptr().wrapping_add(register);
         unsafe {
-            if form.load {
-                cpu.vectors[register] = if form.bytes == 16 {
-                    load_value::<16>(p)
-                } else {
-                    load_value::<8>(p)
-                };
-            } else if form.bytes == 16 {
-                store_value::<16>(p, cpu.vectors[register]);
-            } else {
-                store_value::<8>(p, cpu.vectors[register]);
-            }
+            transfer_vector::<LOAD>(p, vector, form.bytes);
         }
     }
     if let Some(next) = next {
@@ -117,6 +108,42 @@ pub(super) fn structure_fast(
     #[cfg(test)]
     data.structure_hits.set(data.structure_hits.get() + 1);
     Some(())
+}
+#[inline(always)]
+unsafe fn transfer_vector<const LOAD: bool>(ram: *mut u8, vector: *mut u128, bytes: u8) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if LOAD {
+            if bytes == 16 {
+                std::arch::asm!("ldr q0, [{ram}]", "str q0, [{vector}]", ram=in(reg) ram,
+                    vector=in(reg) vector, out("v0") _, options(nostack, preserves_flags));
+            } else {
+                // Loading D clears the upper half of V, as guest LD1 .8B does.
+                std::arch::asm!("ldr d0, [{ram}]", "str q0, [{vector}]", ram=in(reg) ram,
+                    vector=in(reg) vector, out("v0") _, options(nostack, preserves_flags));
+            }
+        } else if bytes == 16 {
+            std::arch::asm!("ldr q0, [{vector}]", "str q0, [{ram}]", ram=in(reg) ram,
+                vector=in(reg) vector, out("v0") _, options(nostack, preserves_flags));
+        } else {
+            std::arch::asm!("ldr d0, [{vector}]", "str d0, [{ram}]", ram=in(reg) ram,
+                vector=in(reg) vector, out("v0") _, options(nostack, preserves_flags));
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        if LOAD {
+            vector.write(if bytes == 16 {
+                load_value::<16>(ram)
+            } else {
+                load_value::<8>(ram)
+            });
+        } else if bytes == 16 {
+            store_value::<16>(ram, vector.read());
+        } else {
+            store_value::<8>(ram, vector.read());
+        }
+    }
 }
 pub(super) fn structure(
     cpu: &mut Cpu,

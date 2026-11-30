@@ -31,6 +31,10 @@ pub(super) struct DataTlb {
     pub structure_hits: Cell<usize>,
     #[cfg(test)]
     pub ordered_hits: Cell<usize>,
+    #[cfg(test)]
+    pub load_branch_hits: Cell<usize>,
+    #[cfg(test)]
+    pub pair2_hits: Cell<usize>,
 }
 // Only derived rows are mutable. The slice loan clears them on unwind before
 // execution may be resumed; no architectural state is protected by these cells.
@@ -49,6 +53,10 @@ impl Default for DataTlb {
             structure_hits: Cell::new(0),
             #[cfg(test)]
             ordered_hits: Cell::new(0),
+            #[cfg(test)]
+            load_branch_hits: Cell::new(0),
+            #[cfg(test)]
+            pair2_hits: Cell::new(0),
         }
     }
 }
@@ -68,7 +76,7 @@ impl DataTlb {
         let check = if bytes == 1 {
             delta
         } else {
-            (delta & 0x7fff_ffff_ffff_ffff).wrapping_add(bytes as u64 - 1)
+            (delta & 0x7fff_ffff_ffff_ffff).wrapping_add((bytes as u64).wrapping_sub(1))
         };
         (check < 4096).then(|| row.pointer.wrapping_byte_add(clean as usize))
     }

@@ -12,7 +12,6 @@ struct State<'a, M: CpuMemory> {
     data: Option<&'a DataTlb>,
     retired: u64,
     cooperative: bool,
-    handlers: &'a [Handler<M>; 64],
 }
 type Handler<M> = for<'a> extern "rust-preserve-none" fn(
     *mut Cpu,
@@ -82,14 +81,14 @@ impl<M: CpuMemory> Handlers<M> {
         tail_op::<M, 50>,             // 50
         tail_op::<M, 51>,             // 51
         tail_checked::<M, 52, false>, // 52
-        tail_invalid::<M>,            // 53
-        tail_invalid::<M>,            // 54
-        tail_invalid::<M>,            // 55
+        tail_op::<M, 53>,             // 53
+        tail_op::<M, 54>,             // 54
+        tail_op::<M, 55>,             // 55
         tail_checked::<M, 51, false>, // 56
         tail_checked::<M, 50, false>, // 57
-        tail_invalid::<M>,            // 58
-        tail_invalid::<M>,            // 59
-        tail_invalid::<M>,            // 60
+        tail_checked::<M, 54, false>, // 58
+        tail_checked::<M, 55, false>, // 59
+        tail_op::<M, 60>,             // 60
         tail_invalid::<M>,            // 61
         tail_invalid::<M>,            // 62
         tail_end::<M>,                // 63
@@ -118,7 +117,6 @@ pub(super) fn run<M: CpuMemory>(
         data,
         retired,
         cooperative,
-        handlers: &Handlers::<M>::ALL,
     };
     if !cooperative && credit < 1024 {
         tail_exact_drain(
@@ -154,7 +152,7 @@ macro_rules! trace_next {
         }
         // SAFETY: pack() admits tags below 64, and empty generations cannot
         // reach dispatch. Guest words never contain or edit these host pointers.
-        let handler = unsafe { *(*$s).handlers.get_unchecked(row.tag as usize) };
+        let handler = unsafe { *(&Handlers::<M>::ALL).get_unchecked(row.tag as usize) };
         become handler($c, next, $start, $s, $rem, $gen, kind, left, right);
     }};
 }
@@ -253,6 +251,52 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
     let state = unsafe { &mut *s };
     let cpu = unsafe { &mut *c };
     let mut flags = ConditionFlags::from_parts(kind, left, right);
+    if TAG == 54 {
+        let ins = unsafe { (*i).expand::<54>(0) };
+        let Op::LoadBranch(form) = ins.op else {
+            unsafe { std::hint::unreachable_unchecked() }
+        };
+        let data = unsafe { state.data.unwrap_unchecked() };
+        if let Some(value) = fusion::load_fast(cpu, &ins, form, data) {
+            if fusion::load_taken(value, form) {
+                cpu.pc = pc(state, i).wrapping_add(4).wrapping_add(form.branch);
+                become tail_boundary(
+                    c,
+                    i.wrapping_add(2),
+                    start,
+                    s,
+                    rem,
+                    generation,
+                    kind,
+                    left,
+                    right,
+                );
+            }
+            trace_next!(c, i.wrapping_add(2), start, s, rem, generation, flags)
+        }
+        let address = cpu.slot_read(ins.rn.index()).wrapping_add(form.offset);
+        if data.declined(address, false) {
+            become tail_checked::<M, 54, false>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        become tail_checked::<M, 54, true>(c, i, start, s, rem, generation, kind, left, right);
+    }
+    if TAG == 55 {
+        let ins = unsafe { (*i).expand::<55>(0) };
+        let Op::Pair2(form) = ins.op else {
+            unsafe { std::hint::unreachable_unchecked() }
+        };
+        let data = unsafe { state.data.unwrap_unchecked() };
+        if fusion::pair_fast(cpu, &ins, form, data).is_some() {
+            trace_next!(c, i.wrapping_add(2), start, s, rem, generation, flags)
+        }
+        let address =
+            cpu.slot_read(ins.rn.index())
+                .wrapping_add(if form.post() { 0 } else { form.offset });
+        if data.declined(address, !form.load()) {
+            become tail_checked::<M, 55, false>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        become tail_checked::<M, 55, true>(c, i, start, s, rem, generation, kind, left, right);
+    }
     if TAG == 49 {
         let ins = unsafe { (*i).expand::<49>(0) };
         let Op::Vector(form) = ins.op else {
@@ -263,11 +307,16 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
         }
         trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
     }
-    if matches!(TAG, 50 | 51) {
+    if matches!(TAG, 50 | 51 | 60) {
         let ins = unsafe { (*i).expand::<TAG>(0) };
         let data = unsafe { state.data.unwrap_unchecked() };
         let completed = match ins.op {
-            Op::Structure(form) => memory_extensions::structure_fast(cpu, &ins, form, data),
+            Op::Structure(form) if TAG == 60 => {
+                memory_extensions::structure_fast::<true>(cpu, &ins, form, data)
+            }
+            Op::Structure(form) => {
+                memory_extensions::structure_fast::<false>(cpu, &ins, form, data)
+            }
             Op::Ordered(form) => memory_extensions::ordered_fast(cpu, &ins, form, data),
             _ => unsafe { std::hint::unreachable_unchecked() },
         };
@@ -280,6 +329,16 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
                 ),
                 _ => unsafe { std::hint::unreachable_unchecked() },
             };
+            if TAG == 60 {
+                if data.declined(address, write) {
+                    become tail_checked::<M, 50, false>(
+                        c, i, start, s, rem, generation, kind, left, right,
+                    );
+                }
+                become tail_checked::<M, 50, true>(
+                    c, i, start, s, rem, generation, kind, left, right,
+                );
+            }
             if data.declined(address, write) {
                 become tail_checked::<M, TAG, false>(
                     c, i, start, s, rem, generation, kind, left, right,
@@ -316,14 +375,14 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
         cpu.slot_write(ins.rd.index(), value);
         trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
     }
-    if TAG == 7 {
-        let ins = unsafe { (*i).expand::<7>(0) };
+    if matches!(TAG, 7 | 53) {
+        let ins = unsafe { (*i).expand::<TAG>(0) };
         // A fast trace begins with >=1024 exact credit (or cooperative credit).
         // A fused row cannot occupy the last page slot, so both words fit.
         // Produce flags first; the separate tail consumes the branch condition.
-        let _ = cpu.execute_decoded::<M, 7>(&ins, state.memory, 0, &mut flags, 0);
+        let _ = cpu.execute_decoded::<M, TAG>(&ins, state.memory, 0, &mut flags, 0);
         let (kind, left, right) = flags.parts();
-        become tail_flags_branch(c, i, start, s, rem, generation, kind, left, right);
+        become tail_flags_branch::<M, TAG>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 11 {
         let ins = unsafe { (*i).expand::<11>(0) };
@@ -357,7 +416,7 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
     trace_next!(c, after, start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_flags_branch<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_flags_branch<M: CpuMemory, const TAG: usize>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
@@ -369,12 +428,13 @@ extern "rust-preserve-none" fn tail_flags_branch<M: CpuMemory>(
     right: u64,
 ) -> TailExit {
     let flags = ConditionFlags::from_parts(kind, left, right);
-    let ins = unsafe { (*i).expand::<7>(0) };
-    let Op::FlagsBranch {
-        condition, offset, ..
-    } = ins.op
-    else {
-        unsafe { std::hint::unreachable_unchecked() }
+    let ins = unsafe { (*i).expand::<TAG>(0) };
+    let (condition, offset) = match ins.op {
+        Op::FlagsBranch {
+            condition, offset, ..
+        } => (condition, offset),
+        Op::TestFlagsBranch(form) => (form.condition, form.offset),
+        _ => unsafe { std::hint::unreachable_unchecked() },
     };
     if flags.condition(condition as u32) {
         let state = unsafe { &*s };
@@ -727,7 +787,7 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
     if let Some(data) = state.data {
         if matches!(TAG, 24 | 25) {
             data.clear();
-        } else if matches!(TAG, 22 | 23 | 50 | 51)
+        } else if matches!(TAG, 22 | 23 | 50 | 51 | 54 | 55)
             || matches!(ins.op, Op::FallbackPure { memory: true, .. })
         {
             data.before_checked();
@@ -748,6 +808,20 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
                 size as usize,
             ),
             Op::Pair { size, load, .. } => (memory_address(cpu, &ins).0, !load, size as usize * 2),
+            Op::LoadBranch(form) => (
+                cpu.slot_read(ins.rn.index()).wrapping_add(form.offset),
+                false,
+                form.size as usize,
+            ),
+            Op::Pair2(form) => (
+                cpu.slot_read(ins.rn.index()).wrapping_add(if form.post() {
+                    0
+                } else {
+                    form.offset
+                }),
+                !form.load(),
+                16,
+            ),
             Op::Structure(form) => (
                 cpu.slot_read(ins.rn.index()),
                 !form.load,
@@ -807,7 +881,7 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
         }
     }
     let after = i.wrapping_add(count as usize);
-    if matches!(TAG, 24 | 25 | 52) {
+    if matches!(TAG, 24 | 25 | 52) || (TAG == 54 && target != current_pc.wrapping_add(count * 4)) {
         let (kind, left, right) = flags.parts();
         cpu.pc = target;
         become tail_boundary(c, after, start, s, rem, generation, kind, left, right);
@@ -861,7 +935,7 @@ extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
             }
         }
         let row = state.page.instructions[slot];
-        let ins = row.expand::<255>(state.page.words[slot]);
+        let ins = row.expand_cold(state.page.words[slot]);
         let i = state.page.instructions.as_ptr().wrapping_add(slot);
         let start = i;
         let (count, target) = result!(
@@ -948,9 +1022,12 @@ fn execute_cold<M: CpuMemory>(
         47 => cpu.execute_decoded::<M, 47>(ins, memory, remaining, flags, pc),
         48 => cpu.execute_decoded::<M, 48>(ins, memory, remaining, flags, pc),
         49 => cpu.execute_decoded::<M, 49>(ins, memory, remaining, flags, pc),
-        50 | 57 => cpu.execute_decoded::<M, 50>(ins, memory, remaining, flags, pc),
+        50 | 57 | 60 => cpu.execute_decoded::<M, 50>(ins, memory, remaining, flags, pc),
         51 | 56 => cpu.execute_decoded::<M, 51>(ins, memory, remaining, flags, pc),
         52 => cpu.execute_decoded::<M, 52>(ins, memory, remaining, flags, pc),
+        53 => cpu.execute_decoded::<M, 53>(ins, memory, remaining, flags, pc),
+        54 | 58 => cpu.execute_decoded::<M, 54>(ins, memory, remaining, flags, pc),
+        55 | 59 => cpu.execute_decoded::<M, 55>(ins, memory, remaining, flags, pc),
         _ => unsafe { std::hint::unreachable_unchecked() },
     }
 }

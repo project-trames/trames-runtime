@@ -212,3 +212,10 @@ memory operations in the same interpreter. Setting it false retains the original
 checked decoders for those families. It is a code-page admission option; toggling
 it discards incompatible decoded pages without a per-instruction flag lookup.
 The `host-cost` example also accepts `TRAMES_INTERPRETER_CACHED_EXTENSIONS=0`.
+
+`interpreter_fusion = true` combines reached same-page TST/conditional-branch,
+load/CBZ-or-CBNZ and compatible 64-bit pair transfers, plus the existing arithmetic
+flag/branch pairs. Disabling it changes cold decode admission without a hot flag
+lookup. Explicit budgets remain exact; a one-instruction remainder executes only
+the original first instruction. Cooperative worker credit keeps its existing
+bounded block policy. `host-cost` accepts `TRAMES_INTERPRETER_FUSION=0`.

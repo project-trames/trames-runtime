@@ -580,6 +580,9 @@ impl Cpu {
     pub fn set_interpreter_cooperative(&mut self, enabled: bool) {
         self.execution.interpreter_cooperative = enabled;
     }
+    pub fn set_interpreter_fusion(&mut self, enabled: bool) {
+        self.execution.interpreter_fusion = enabled;
+    }
     pub fn set_interpreter_cached_extensions(&mut self, enabled: bool) {
         self.execution.interpreter_cached_extensions = enabled;
     }

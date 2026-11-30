@@ -182,6 +182,8 @@ impl Bench for trames_interpreter::Cpu {
         cpu.set_execution_options(trames_engine::ExecutionOptions {
             interpreter_data_tlb: std::env::var("TRAMES_INTERPRETER_DATA_TLB")
                 .map_or(true, |v| v != "0"),
+            interpreter_fusion: std::env::var("TRAMES_INTERPRETER_FUSION")
+                .map_or(true, |v| v != "0"),
             interpreter_cached_extensions: std::env::var("TRAMES_INTERPRETER_CACHED_EXTENSIONS")
                 .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off")),
             ..Default::default()

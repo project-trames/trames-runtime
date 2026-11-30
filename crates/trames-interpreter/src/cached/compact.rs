@@ -33,6 +33,8 @@ impl CompactInst {
             ..Self::default()
         }
     }
+    #[cold]
+    #[inline(never)]
     pub fn pack(ins: Instruction, generation: u16) -> Self {
         let mut row = Self {
             generation,
@@ -288,7 +290,11 @@ impl CompactInst {
                     | ((form.load as u8) << 3)
                     | ((form.post as u8) << 4);
                 if form.fast {
-                    50
+                    if form.load {
+                        60
+                    } else {
+                        50
+                    }
                 } else {
                     57
                 }
@@ -323,6 +329,42 @@ impl CompactInst {
                 row.imm = form.scale as u64;
                 48
             }
+            Op::TestFlagsBranch(form) => {
+                row.aux = form.condition;
+                if form.immediate {
+                    extra = 32 | ((form.offset >> 16) as u8 & 31);
+                    row.rd = form.offset as u8;
+                    row.rm = (form.offset >> 8) as u8;
+                    row.imm = form.value;
+                } else {
+                    extra = form.invert as u8 | (form.kind << 1);
+                    row.imm = (form.offset & 0x1f_ffff) | ((form.amount as u64) << 21);
+                }
+                53
+            }
+            Op::LoadBranch(form) => {
+                row.op = form.nonzero as u8 | ((form.wide as u8) << 1);
+                row.aux = form.size;
+                row.imm = (form.offset & 0xffff) | ((form.branch & 0x1f_ffff) << 16);
+                if form.fast {
+                    54
+                } else {
+                    58
+                }
+            }
+            Op::Pair2(form) => {
+                row.op = form.flags;
+                row.imm = ((form.offset >> 3) & 127)
+                    | (((form.offset2 >> 3) & 127) << 7)
+                    | ((form.third.0 as u64) << 14)
+                    | ((form.fourth.0 as u64) << 20)
+                    | ((((form.delta >> 3) as u64) & 15) << 26);
+                if form.fast() {
+                    55
+                } else {
+                    59
+                }
+            }
             Op::SystemRead(kind) => {
                 row.op = kind;
                 44
@@ -346,6 +388,11 @@ impl CompactInst {
         };
         row.op |= extra;
         row
+    }
+    #[cold]
+    #[inline(never)]
+    pub fn expand_cold(&self, word: u32) -> Instruction {
+        self.expand::<255>(word)
     }
     #[inline(always)]
     pub fn expand<const TAG: usize>(&self, word: u32) -> Instruction {
@@ -484,18 +531,50 @@ impl CompactInst {
                 lane: self.aux & 127,
                 value,
             }),
-            50 | 57 => Op::Structure(super::memory_extensions::Structure {
+            50 | 57 | 60 => Op::Structure(super::memory_extensions::Structure {
                 vectors: (op & 3) + 1,
                 bytes: if op & 4 != 0 { 16 } else { 8 },
                 load: op & 8 != 0,
                 post: op & 16 != 0,
-                fast: tag == 50,
+                fast: tag != 57,
             }),
             51 | 56 => Op::Ordered(super::memory_extensions::Ordered {
                 size: 1 << (op & 3),
                 opc: (op >> 2) & 3,
                 offset: value,
                 fast: tag == 51,
+            }),
+            53 => Op::TestFlagsBranch(super::fusion::TestBranch {
+                value,
+                offset: super::sign_extend(
+                    if op & 32 != 0 {
+                        self.rd as u64 | ((self.rm as u64) << 8) | (((op & 31) as u64) << 16)
+                    } else {
+                        value & 0x1f_ffff
+                    },
+                    21,
+                ),
+                condition: self.aux & 15,
+                immediate: op & 32 != 0,
+                invert: op & 1 != 0,
+                kind: (op >> 1) & 3,
+                amount: ((value >> 21) & 63) as u8,
+            }),
+            54 | 58 => Op::LoadBranch(super::fusion::LoadBranch {
+                offset: super::sign_extend(value & 0xffff, 16),
+                branch: super::sign_extend((value >> 16) & 0x1f_ffff, 21),
+                size: self.aux,
+                nonzero: op & 1 != 0,
+                wide: op & 2 != 0,
+                fast: tag == 54,
+            }),
+            55 | 59 => Op::Pair2(super::fusion::Pair2 {
+                offset: super::sign_extend(value & 127, 7).wrapping_mul(8),
+                offset2: super::sign_extend((value >> 7) & 127, 7).wrapping_mul(8),
+                third: Register(((value >> 14) & 63) as u8),
+                fourth: Register(((value >> 20) & 63) as u8),
+                delta: (super::sign_extend((value >> 26) & 15, 4) as i8).wrapping_mul(8),
+                flags: (op & 31) | (((tag == 55) as u8) << 5),
             }),
             44 => Op::SystemRead(op),
             46 => Op::FloatScalar(super::floating::Scalar {
@@ -536,9 +615,13 @@ impl CompactInst {
         };
         let ins = Instruction {
             word,
-            rd: Register(self.rd),
+            rd: Register(if tag == 53 { 33 } else { self.rd }),
             rn: Register(self.rn),
-            rm: Register(self.rm),
+            rm: Register(if tag == 53 && op & 32 != 0 {
+                32
+            } else {
+                self.rm
+            }),
             wide,
             op: operation,
         };

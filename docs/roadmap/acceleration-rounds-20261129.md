@@ -84,7 +84,17 @@ unchanged within earlier rounds:
   Cumulative exact .text growth is 57,640B Apple / 53,680B Linux (<64KiB).
   Full native-ratio/application goals remain open. See
   [receipt](../validation/interpreter-cached-extensions-20261130.md).
-- Interpreter Phase 4: pending macro-op fusion and full performance acceptance.
+- Interpreter Phase 4: reached-word TST/branch, load/CBZ and same-base pair
+  fusion delivered with default-on `interpreter_fusion`. Final Apple/Linux
+  coverage totals 81 units (74 unchanged reused), 154/159 JIT differential
+  passes and frameless new families, at most 55 audited hot bodies / 20KiB
+  per provider. Four-cycle whole-interpreter comparison against `cc7a3203`:
+  gzip 3.561x/3.568x, CoreMark 2.407x, fixed memory 7.348x, Vim 1.207x,
+  Python 1.184x, GCC 1.075x and sustained SMP 1.217x. All outputs validate.
+  Shared/checked regressions, bimodal native hot timings, 5–8x-native memory
+  misses and cumulative .text growth 85,672B/93,648B remain explicit limits.
+  Continue ordered phases under best-effort policy; see
+  [receipt](../validation/interpreter-fusion-20261130.md).
 - Thunk/Vulkan Phase 0: pending clock/query/cache and uncontended lease fixes.
 - Thunk/Vulkan Phase 1: pending coherent direct mapping and word/page synchronization.
 - Thunk/Vulkan Phase 2: pending handle slab, retention and descriptor batching.

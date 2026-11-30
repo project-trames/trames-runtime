@@ -1,0 +1,1469 @@
+{
+  "baseline": "b96d04c7",
+  "overall_baseline": "cc7a3203",
+  "overall_baseline_root": "ce6d6249",
+  "overall_candidate_root_source": "2bb7dbea",
+  "cli_snapshot": "be4f9a7de05904092ee4284905e57a92b7816307",
+  "records": [
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/app-controller.log",
+      "receipt": "increment-app-controller.log.gz",
+      "bytes": 467,
+      "sha256": "deb0c06b0272e70152809cb3c4dace10f6294ffae73b9bd01a1bfd33cd9206c2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/app-packages.txt",
+      "receipt": "increment-app-packages.txt.gz",
+      "bytes": 3028,
+      "sha256": "fbdd4919294316d85bb342428f91985b0c54dee5ee911c06b4dccc3a827def7f"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/app-progress.json",
+      "receipt": "increment-app-progress.json.gz",
+      "bytes": 199,
+      "sha256": "4e749b1567b3bf4e41c2d0a9c753940d0b3a17e85501469c9ae85209552b6212"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-arithmetic-audit.json",
+      "receipt": "increment-apple-arithmetic-audit.json.gz",
+      "bytes": 21863,
+      "sha256": "39dcc1dc2853681355bad3264850c6e8e80da89f933f7910cb3f9e13b11c1e3c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-0.jsonl",
+      "receipt": "increment-apple-baseline-0.jsonl.gz",
+      "bytes": 3994,
+      "sha256": "1b1fc6fa73704e6330f220a4f8e74b1cd3ffbf9259a41954feb9f3c6a39c13c7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-0.log",
+      "receipt": "increment-apple-baseline-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-1.jsonl",
+      "receipt": "increment-apple-baseline-1.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "28bc75524474c245a80c4f85b8ea0eacf1fefe7262d1e794efa2cc54c85b4163"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-1.log",
+      "receipt": "increment-apple-baseline-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-2.jsonl",
+      "receipt": "increment-apple-baseline-2.jsonl.gz",
+      "bytes": 3989,
+      "sha256": "7c6801b90fc6b833304b03e78dbd806552d3b9be105358a0306063f1a62d97d1"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-2.log",
+      "receipt": "increment-apple-baseline-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-3.jsonl",
+      "receipt": "increment-apple-baseline-3.jsonl.gz",
+      "bytes": 3989,
+      "sha256": "20698aae6ecad76739fdeeb650441a1c775cfb655e8a208ec44cfa675dd9947c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-baseline-3.log",
+      "receipt": "increment-apple-baseline-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-0.jsonl",
+      "receipt": "increment-apple-candidate-0.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "117094e015fd86fde1a91d9bcf4543430b5e50eb1442824ac3e0331529f5f4b6"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-0.log",
+      "receipt": "increment-apple-candidate-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-1.jsonl",
+      "receipt": "increment-apple-candidate-1.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "a0fcd0ea4a1ed06b9191cc6ded568efa055786081f9806e51ab1dbddad6d6943"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-1.log",
+      "receipt": "increment-apple-candidate-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-2.jsonl",
+      "receipt": "increment-apple-candidate-2.jsonl.gz",
+      "bytes": 3989,
+      "sha256": "47724b7d00ccdaf5d1850ae481d66ad46ef98e135f69f9c267ff2d1beb933522"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-2.log",
+      "receipt": "increment-apple-candidate-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-3.jsonl",
+      "receipt": "increment-apple-candidate-3.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "01164e279564c35cf8b612b02e0d2a1e5679c5f61bde7917e1b7316f47183a13"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-candidate-3.log",
+      "receipt": "increment-apple-candidate-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-controller.log",
+      "receipt": "increment-apple-controller.log.gz",
+      "bytes": 840,
+      "sha256": "a7035b38400454d69421b42612bf1c1417b64e6d9b783e413dd36eb9623bcc45"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-handler-audit-final.json",
+      "receipt": "increment-apple-handler-audit-final.json.gz",
+      "bytes": 20479,
+      "sha256": "f1438732d8bc1b95148c909067aec127a74ba79ca730320cb002e4a4dc5acd0b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-native-after.jsonl",
+      "receipt": "increment-apple-native-after.jsonl.gz",
+      "bytes": 945,
+      "sha256": "7201eb13ffbefe22cf4d8d4da03ee72f2258d60eaaf9255046042960d3724124"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-native-after.log",
+      "receipt": "increment-apple-native-after.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-native-before.jsonl",
+      "receipt": "increment-apple-native-before.jsonl.gz",
+      "bytes": 948,
+      "sha256": "20dc0fb0d64aa303ce6793fdf6048ea709673b4b9a2c93edc6fc6ba532c4c1a6"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-native-before.log",
+      "receipt": "increment-apple-native-before.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-progress.json",
+      "receipt": "increment-apple-progress.json.gz",
+      "bytes": 164,
+      "sha256": "314fb1a7dc082d5270ddf8ba4846360c0e36a624684044ea34fc7d8347763320"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-records.json",
+      "receipt": "increment-apple-records.json.gz",
+      "bytes": 60212,
+      "sha256": "3bcd1162b112378676576790bbf625e072053e7f21ff37e30d306f88f1986776"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-sizes.txt",
+      "receipt": "increment-apple-sizes.txt.gz",
+      "bytes": 1543,
+      "sha256": "ae0393a2e7162d07f90457eaaea884bd847796837120e60284fd23bb8ca1e28b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/apple-summary.json",
+      "receipt": "increment-apple-summary.json.gz",
+      "bytes": 4514,
+      "sha256": "10e80b3cc2c38091a76fdee5389b1c0a808705688fa0d59217bbd2b831058c0b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/audit-arithmetic.py",
+      "receipt": "increment-audit-arithmetic.py.gz",
+      "bytes": 1569,
+      "sha256": "14d93931569ccfd0b5089a09067e59aca4417f41f8bf1cb3dba1ace1565cd1ff"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/audit.py",
+      "receipt": "increment-audit.py.gz",
+      "bytes": 1457,
+      "sha256": "5f035ae0d642071eb6790e9b934297c4caceee7c291835d1effcc89e0647693f"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/coremark-calibration.json",
+      "receipt": "increment-coremark-calibration.json.gz",
+      "bytes": 124,
+      "sha256": "d38b269524c4ce66d8ea6e1470f4b918536aebf0ab1915dc1181f44c016f131b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/coremark-pilot-baseline.stderr",
+      "receipt": "increment-coremark-pilot-baseline.stderr.gz",
+      "bytes": 3169,
+      "sha256": "54f8ddef5478cbbdd86727585cccfd35ed36d5351b923ee39c5d2dd5a0fa2dcb"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/coremark-pilot-baseline.stdout",
+      "receipt": "increment-coremark-pilot-baseline.stdout.gz",
+      "bytes": 537,
+      "sha256": "0bcd3067b13ed538e5ac1e73b518ce1da48b0836227fe689572c0e0422da815a"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/coremark-pilot-candidate.stderr",
+      "receipt": "increment-coremark-pilot-candidate.stderr.gz",
+      "bytes": 3166,
+      "sha256": "c20d0376e917fb181a74e4533ef9f2c722112c107f4cc5ad137b7c24e8ff0880"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/coremark-pilot-candidate.stdout",
+      "receipt": "increment-coremark-pilot-candidate.stdout.gz",
+      "bytes": 537,
+      "sha256": "c6ec1a30f65ec29688d281bdf49d73d372f4206155cd69a3c54ca36dd14f7bc8"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/execution-original.py",
+      "receipt": "increment-execution-original.py.gz",
+      "bytes": 10540,
+      "sha256": "8bc50425ccae7d455176661740ece8a1ffe7e6e4e68f6c5bd55c2da58d6ab7d7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/execution.py",
+      "receipt": "increment-execution.py.gz",
+      "bytes": 10701,
+      "sha256": "57090c4ec384d9c3009643024bf0f99bd39fc6a7243671be8d78dcbb7fe2cab3"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/full-apps-controller.log",
+      "receipt": "increment-full-apps-controller.log.gz",
+      "bytes": 1408,
+      "sha256": "052ff34afc31193779a0837dd44c90da1495df2d42c1a0f31acadde108637bb2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/full-apps.json",
+      "receipt": "increment-full-apps.json.gz",
+      "bytes": 379933,
+      "sha256": "6475e539c44190a619aa9456b961549bc59f4c4fa6a76519c3eda746e0884944"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/full-apps.sh",
+      "receipt": "increment-full-apps.sh.gz",
+      "bytes": 1374,
+      "sha256": "0f9440944f8311fa53e975dcb1cd0747c9bdf2c0cc3e82c163dbce3510fd85a4"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-0.json",
+      "receipt": "increment-gzip-baseline-0.json.gz",
+      "bytes": 1691,
+      "sha256": "ff7f6958df3eb78db30a0cd1f05f34cf6c9c995f85d55b3022bcc73d9e20aece"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-0.log",
+      "receipt": "increment-gzip-baseline-0.log.gz",
+      "bytes": 58,
+      "sha256": "9eff2bceabbe4363e88d08ee2b4140319541567c3d160173a5a8be9fabeb9749"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-1.json",
+      "receipt": "increment-gzip-baseline-1.json.gz",
+      "bytes": 1691,
+      "sha256": "72983b30d8914ef794d41fed3854bc001ec2abbff4e0f9e693d6a97a0a10e246"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-1.log",
+      "receipt": "increment-gzip-baseline-1.log.gz",
+      "bytes": 58,
+      "sha256": "5985e13e8cc9a79b8f5b6c3f468104623a01166e90d19716ae145a4c80b77d91"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-2.json",
+      "receipt": "increment-gzip-baseline-2.json.gz",
+      "bytes": 1691,
+      "sha256": "836897ea0b93882efaa07f1a854825e3c776ec0a11fad399ec939254d697c84a"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-2.log",
+      "receipt": "increment-gzip-baseline-2.log.gz",
+      "bytes": 58,
+      "sha256": "504fc5b4b7ca84250d87a06670cd86c30eff368de4351c30f83ec94eaf139792"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-3.json",
+      "receipt": "increment-gzip-baseline-3.json.gz",
+      "bytes": 1691,
+      "sha256": "4227a5d86c34050078977c70ebdb4254305d0c10bcc49eaf35ff235b61a4e651"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-baseline-3.log",
+      "receipt": "increment-gzip-baseline-3.log.gz",
+      "bytes": 58,
+      "sha256": "388e703913d6df55a1a07b0cde1a5c361fb1629ae15e7062b31b325a47105c70"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-0.json",
+      "receipt": "increment-gzip-candidate-0.json.gz",
+      "bytes": 1691,
+      "sha256": "344e7d5dcba13df3f31ad51ac034fd87704ce7724ba78ce548e7dbf1152d29d8"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-0.log",
+      "receipt": "increment-gzip-candidate-0.log.gz",
+      "bytes": 58,
+      "sha256": "7c8adcc5e9f8105be9914c72785c140f0c0ca99cd2cb5a1b9b5c936ffcb5aa89"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-1.json",
+      "receipt": "increment-gzip-candidate-1.json.gz",
+      "bytes": 1691,
+      "sha256": "b800b5c86a3187ff4f7b1b8aabd3398f3c5894fa01d33a7d2ec59cddb826424e"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-1.log",
+      "receipt": "increment-gzip-candidate-1.log.gz",
+      "bytes": 58,
+      "sha256": "9ca296d282f8c0e68cc5ff3418ae485bee0b5c2ba8e1c3f3278d1e48faf8e9a7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-2.json",
+      "receipt": "increment-gzip-candidate-2.json.gz",
+      "bytes": 1672,
+      "sha256": "02f16cc587ecebe0791d676d3ba00dfd75c0447163b150a9f0369b8681817215"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-2.log",
+      "receipt": "increment-gzip-candidate-2.log.gz",
+      "bytes": 58,
+      "sha256": "22dab24a36e88978a45175d844ff9ae599f1f1ab7f0635ffc178e2004fe68480"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-3.json",
+      "receipt": "increment-gzip-candidate-3.json.gz",
+      "bytes": 1691,
+      "sha256": "a836b13efc25c272103ef1d39113095082dcb37426985aa50db32f69efe2aa46"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-candidate-3.log",
+      "receipt": "increment-gzip-candidate-3.log.gz",
+      "bytes": 58,
+      "sha256": "d26dd457c3e01bd863ade5006c33b38e80ac0f7850c8e52dc4e32e923f3781ba"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-native-after.json",
+      "receipt": "increment-gzip-native-after.json.gz",
+      "bytes": 703,
+      "sha256": "27c179e5a57ceacb735b6f2bdd5841a025ab82b5e0343679d917093fdd8a9e09"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-native-after.log",
+      "receipt": "increment-gzip-native-after.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-native-before.json",
+      "receipt": "increment-gzip-native-before.json.gz",
+      "bytes": 703,
+      "sha256": "93d01e28206224b5188ac3767a905cd7d833f5f4acbc322b5c16812bdb5f9ee3"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-native-before.log",
+      "receipt": "increment-gzip-native-before.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/gzip-summary.json",
+      "receipt": "increment-gzip-summary.json.gz",
+      "bytes": 7315,
+      "sha256": "c4aeaea22ea1c1f5d7898fbae19b9eb308921a59b965968230317b11e61a75df"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-arithmetic-audit.json",
+      "receipt": "increment-linux-arithmetic-audit.json.gz",
+      "bytes": 18150,
+      "sha256": "ab94ff36d52586dbc1770a4fa64ffe0d97b734033ee66ed69f0af07dd0b26782"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-0.jsonl",
+      "receipt": "increment-linux-baseline-0.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "82f4e019db92c9082ce73daeee3eef5063b66803b9dd9b96e11e3880b941bc9a"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-0.log",
+      "receipt": "increment-linux-baseline-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-1.jsonl",
+      "receipt": "increment-linux-baseline-1.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "f44300dca69a473854e9ced76a6546fe934926c9f115b9b59718b6c8d4eea255"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-1.log",
+      "receipt": "increment-linux-baseline-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-2.jsonl",
+      "receipt": "increment-linux-baseline-2.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "6136d1b49167d5aaed468d018fdd24212c10b1f6ef557d37872d4dd332052f93"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-2.log",
+      "receipt": "increment-linux-baseline-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-3.jsonl",
+      "receipt": "increment-linux-baseline-3.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "9e9b4dcfd34cc48774e93985a0d75f9865bb0cc0f02e3619dbb5295aed266bf7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-3.log",
+      "receipt": "increment-linux-baseline-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-baseline-symbols.txt",
+      "receipt": "increment-linux-baseline-symbols.txt.gz",
+      "bytes": 508556,
+      "sha256": "86f74f9401c5605305f90f205d087e5b63f0d5720f1bb008715bee200c6c45b9"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-0.jsonl",
+      "receipt": "increment-linux-candidate-0.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "84321425f08b244e162b2059773fe8bd528a2b312549ae02c506a0deabd0d425"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-0.log",
+      "receipt": "increment-linux-candidate-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-1.jsonl",
+      "receipt": "increment-linux-candidate-1.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "5e618547397b33a224b748ffecf0dbafd16f6c7dd76e1d66824e8786a5215290"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-1.log",
+      "receipt": "increment-linux-candidate-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-2.jsonl",
+      "receipt": "increment-linux-candidate-2.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "fd10d89a57e4f1621ed69087b4370eb2e35bc35021cc73b950fc77a3d8eed62a"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-2.log",
+      "receipt": "increment-linux-candidate-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-3.jsonl",
+      "receipt": "increment-linux-candidate-3.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "6eb9598a508bf19c66d24ab130c350fb3006d345542f32ce0ca20ae8fb022df2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-3.log",
+      "receipt": "increment-linux-candidate-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-candidate-symbols.txt",
+      "receipt": "increment-linux-candidate-symbols.txt.gz",
+      "bytes": 512018,
+      "sha256": "f462d853a977192ba8bd74955bac84ec274d601d8ce3fa2be8dd9615cd18c9ac"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-controller.log",
+      "receipt": "increment-linux-controller.log.gz",
+      "bytes": 838,
+      "sha256": "d7349a51be01988ed43abef23d7b7d5b7bff7111433b07ec4db98fc4b31153a7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-handler-audit-final.json",
+      "receipt": "increment-linux-handler-audit-final.json.gz",
+      "bytes": 23555,
+      "sha256": "4ba7256afb72bed486187722992c7a98a7baca4147b782a7b10a485bdbab67e8"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-native-after.jsonl",
+      "receipt": "increment-linux-native-after.jsonl.gz",
+      "bytes": 944,
+      "sha256": "805fa9d94dbd4a5569e3b7eb971759cdd881315580a7bb26e312f75e012fc639"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-native-after.log",
+      "receipt": "increment-linux-native-after.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-native-before.jsonl",
+      "receipt": "increment-linux-native-before.jsonl.gz",
+      "bytes": 945,
+      "sha256": "9d81d4f6941b70351ff581c59bf70b1a87a18669fa7c1fc0d41969269de124ba"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-native-before.log",
+      "receipt": "increment-linux-native-before.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-progress.json",
+      "receipt": "increment-linux-progress.json.gz",
+      "bytes": 164,
+      "sha256": "314fb1a7dc082d5270ddf8ba4846360c0e36a624684044ea34fc7d8347763320"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-records.json",
+      "receipt": "increment-linux-records.json.gz",
+      "bytes": 60199,
+      "sha256": "abd18b42b09fba1d692f14b975aa041d6f41400628c7f92f3e7fe1cd37f80ccc"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-sizes.txt",
+      "receipt": "increment-linux-sizes.txt.gz",
+      "bytes": 2449,
+      "sha256": "420bd23f731506234b254a8bb85ef8fa5cd3f80652bb7f954d30ef582f6b0c2c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/linux-summary.json",
+      "receipt": "increment-linux-summary.json.gz",
+      "bytes": 4518,
+      "sha256": "9ad8b435934af63c83b4f82020ecf946121894f4bd191080a6d7239e543e846b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/measure-app.py",
+      "receipt": "increment-measure-app.py.gz",
+      "bytes": 2553,
+      "sha256": "8ecbd46a108e08d3c4ec69036bf9665d9242afc20f46c241ff320adacaef5d9d"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/measure.py",
+      "receipt": "increment-measure.py.gz",
+      "bytes": 2289,
+      "sha256": "ecc6e7bbc7db2cf9a960f570769a3c76438c989d2a5599ab436c81ce920aeffc"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/nonjit.py",
+      "receipt": "increment-nonjit.py.gz",
+      "bytes": 9484,
+      "sha256": "d5aa1b3d02b073300621567dda5661f4be8d66a0f68f6cff4495507f36f156c3"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/smp-app-short.json",
+      "receipt": "increment-smp-app-short.json.gz",
+      "bytes": 75648,
+      "sha256": "1ba4732e88c806bef991c05052e55ffac75de4de6c37de3896510eba8143a8a2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/smp-app.json",
+      "receipt": "increment-smp-app.json.gz",
+      "bytes": 75661,
+      "sha256": "e442c70c589ac877ff78777221573d0e0f7d354fb325bd4ad8474a06abf3541e"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/smp-controller.log",
+      "receipt": "increment-smp-controller.log.gz",
+      "bytes": 257,
+      "sha256": "829fcab2e447ccc7381b77913ead971d1bd5c6c73b9ce5becdee09a7582733cd"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-20261130/smp-short-controller.log",
+      "receipt": "increment-smp-short-controller.log.gz",
+      "bytes": 256,
+      "sha256": "5ac1fdc81542deb322ae69eebcaa93f20e87787d0ba8e0c75b9a7c992516c944"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/app-controller.log",
+      "receipt": "overall-app-controller.log.gz",
+      "bytes": 469,
+      "sha256": "ceb5b0e9d4e7514bfb37ae3f38e06de094eb26d522497a63fa99f0575c66da74"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/app-progress.json",
+      "receipt": "overall-app-progress.json.gz",
+      "bytes": 199,
+      "sha256": "4e749b1567b3bf4e41c2d0a9c753940d0b3a17e85501469c9ae85209552b6212"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-0.jsonl",
+      "receipt": "overall-apple-baseline-0.jsonl.gz",
+      "bytes": 4006,
+      "sha256": "5117353edad7eecacfe0a97658109d0fd62c393ff7f1a8ca62234b47d65cbb3b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-0.log",
+      "receipt": "overall-apple-baseline-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-1.jsonl",
+      "receipt": "overall-apple-baseline-1.jsonl.gz",
+      "bytes": 4007,
+      "sha256": "69fea81f370ddd4dcd1830edb3a316dfe355c648b57008bae2d1d78f013e3a5b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-1.log",
+      "receipt": "overall-apple-baseline-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-2.jsonl",
+      "receipt": "overall-apple-baseline-2.jsonl.gz",
+      "bytes": 4006,
+      "sha256": "4b27e36014e8761a47d5e21d0e06c59549f63d887de991b16278687ae3beea8f"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-2.log",
+      "receipt": "overall-apple-baseline-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-3.jsonl",
+      "receipt": "overall-apple-baseline-3.jsonl.gz",
+      "bytes": 4008,
+      "sha256": "614cd4dc6a10e034d02de6843792860854e05c428832874c0c82358aae6534c7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-baseline-3.log",
+      "receipt": "overall-apple-baseline-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-0.jsonl",
+      "receipt": "overall-apple-candidate-0.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "a17fd41e9a33791afc011def8bb07267652427e3b137a6428effb0939b983d51"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-0.log",
+      "receipt": "overall-apple-candidate-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-1.jsonl",
+      "receipt": "overall-apple-candidate-1.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "7435b6e2f6b3cbd517cd1b8cc4d0fff7c4e744bead37a316097eb3e8aef5ae9f"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-1.log",
+      "receipt": "overall-apple-candidate-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-2.jsonl",
+      "receipt": "overall-apple-candidate-2.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "3ed39b95d546e3b8dd47a15be757801cb7b188bae0432065d540af16545ea069"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-2.log",
+      "receipt": "overall-apple-candidate-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-3.jsonl",
+      "receipt": "overall-apple-candidate-3.jsonl.gz",
+      "bytes": 3989,
+      "sha256": "cc363d789e32eb63a3b202675fa474a55f118de650c3a124929bb62f5c5a0b56"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-candidate-3.log",
+      "receipt": "overall-apple-candidate-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-controller.log",
+      "receipt": "overall-apple-controller.log.gz",
+      "bytes": 834,
+      "sha256": "0fcbcb04be71acd8159884f4779660dd6ab3bde7212a62a8891959e5c1fcc690"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-native-after.jsonl",
+      "receipt": "overall-apple-native-after.jsonl.gz",
+      "bytes": 947,
+      "sha256": "10fcc29ada9f242ce49fcdaa12a99cd710e4a6c05750a327ae476df1ddb41252"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-native-after.log",
+      "receipt": "overall-apple-native-after.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-native-before.jsonl",
+      "receipt": "overall-apple-native-before.jsonl.gz",
+      "bytes": 948,
+      "sha256": "14e2a9f801df8ca61cf34627b1bd9597c290a422bfeeb7573b7f9b27fc279ba9"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-native-before.log",
+      "receipt": "overall-apple-native-before.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-progress.json",
+      "receipt": "overall-apple-progress.json.gz",
+      "bytes": 164,
+      "sha256": "314fb1a7dc082d5270ddf8ba4846360c0e36a624684044ea34fc7d8347763320"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-records.json",
+      "receipt": "overall-apple-records.json.gz",
+      "bytes": 60281,
+      "sha256": "815babb8147e8b774da2c441ad37a4f9f3242f0b4cf0c4b6b1d1364a3f6f8c8f"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/apple-summary.json",
+      "receipt": "overall-apple-summary.json.gz",
+      "bytes": 4501,
+      "sha256": "cc94147cfb5dc299f2aa817e2cd05f0097dfd2400b3ac9b8cf2c5dcc15b980ef"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/full-apps-controller.log",
+      "receipt": "overall-full-apps-controller.log.gz",
+      "bytes": 1413,
+      "sha256": "38e3b2fa3d6dccc22f54a4e4df704ebbb4ed0a0cef30a9e9253d6cc46bfd88b9"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/full-apps.json",
+      "receipt": "overall-full-apps.json.gz",
+      "bytes": 379934,
+      "sha256": "711455128051c4e4ef189d4e51cbd1e062d774ccc15d2bb814bbd8f8a38df629"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-0.json",
+      "receipt": "overall-gzip-baseline-0.json.gz",
+      "bytes": 1695,
+      "sha256": "9d0bf7db54a7f42580234676e4ff4855da285a248718f842bd2c385bb7022392"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-0.log",
+      "receipt": "overall-gzip-baseline-0.log.gz",
+      "bytes": 58,
+      "sha256": "b927aeeeffe0a105d910e9ce5fdea414330e4477d4c95f22677a6c5ac8cb17ea"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-1.json",
+      "receipt": "overall-gzip-baseline-1.json.gz",
+      "bytes": 1695,
+      "sha256": "d211b28d61e69b70d34fb19479245674e380d8a1c4fa3f426db8c964fe1eb7b9"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-1.log",
+      "receipt": "overall-gzip-baseline-1.log.gz",
+      "bytes": 58,
+      "sha256": "d55dbea717656bf38f3a9350b053edb90bdf717f431853772b01029ae22c9fbc"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-2.json",
+      "receipt": "overall-gzip-baseline-2.json.gz",
+      "bytes": 1676,
+      "sha256": "ed86e5118751bd842721d1b85f8bf5a78a7ab634498aae9173a63d13685a8837"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-2.log",
+      "receipt": "overall-gzip-baseline-2.log.gz",
+      "bytes": 58,
+      "sha256": "fbe39a63a590df357a108f34589f394e72e56c907586fb830a381604a95e3a75"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-3.json",
+      "receipt": "overall-gzip-baseline-3.json.gz",
+      "bytes": 1695,
+      "sha256": "7145d9c39dbb51b4ed840ec59b2a7efccc45c92da89965a8c78828c3c4d9ca9c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-baseline-3.log",
+      "receipt": "overall-gzip-baseline-3.log.gz",
+      "bytes": 58,
+      "sha256": "ed5040c97e95385dc86821c017cbb702faa79e7118638095abc8d96bba74a348"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-0.json",
+      "receipt": "overall-gzip-candidate-0.json.gz",
+      "bytes": 1691,
+      "sha256": "7d8a82cc49468fe8b1284edbfa00355cf8857b73ad9c7c9acd437396ebe5b424"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-0.log",
+      "receipt": "overall-gzip-candidate-0.log.gz",
+      "bytes": 58,
+      "sha256": "bf12103f2c008332561e7d85b4aea2a800fae02f4a08acf4bf4a910098735e76"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-1.json",
+      "receipt": "overall-gzip-candidate-1.json.gz",
+      "bytes": 1672,
+      "sha256": "fba7f25aa3a5ece32d1a699b1a9effe56333b394098b33f0c0b4db4b1d81faa2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-1.log",
+      "receipt": "overall-gzip-candidate-1.log.gz",
+      "bytes": 58,
+      "sha256": "b0b0941d611a5c5e9a09ead872fef817d04377b4109dba8ed249a3fb26d3a949"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-2.json",
+      "receipt": "overall-gzip-candidate-2.json.gz",
+      "bytes": 1691,
+      "sha256": "1e9de8d6a8764baa4255e590c75e05a880d79a6cb4514e9fed48b15b2c186747"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-2.log",
+      "receipt": "overall-gzip-candidate-2.log.gz",
+      "bytes": 58,
+      "sha256": "571bfdf101aa760a23934e3b899dec1135f4d40755d5f9abc3dfb94bfb31113e"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-3.json",
+      "receipt": "overall-gzip-candidate-3.json.gz",
+      "bytes": 1691,
+      "sha256": "a39637264ecb50db083e069ed8527fd1ce35ad932234a51d8df3435151c512d4"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-candidate-3.log",
+      "receipt": "overall-gzip-candidate-3.log.gz",
+      "bytes": 58,
+      "sha256": "47d96955462c193fef5f6ab1fabc93a5776d572df0715cee967b6485989226fd"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-native-after.json",
+      "receipt": "overall-gzip-native-after.json.gz",
+      "bytes": 703,
+      "sha256": "3a2829f3995c512dd334a427e05f7fb729c405760ac4432fa49626f8007c1053"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-native-after.log",
+      "receipt": "overall-gzip-native-after.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-native-before.json",
+      "receipt": "overall-gzip-native-before.json.gz",
+      "bytes": 703,
+      "sha256": "72f9f563d942f169236e3e96d95f10e96491ec1f9d350cb208d4e80a1b804786"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-native-before.log",
+      "receipt": "overall-gzip-native-before.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/gzip-summary.json",
+      "receipt": "overall-gzip-summary.json.gz",
+      "bytes": 7332,
+      "sha256": "31eebd92bd45019304591d36676b08785044ab89352625453c5e1cb8b8af8a57"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-0.jsonl",
+      "receipt": "overall-linux-baseline-0.jsonl.gz",
+      "bytes": 4006,
+      "sha256": "0606c23773b8795af2e6b843beb4777a1d439d94999a5f896129ac434f37ad26"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-0.log",
+      "receipt": "overall-linux-baseline-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-1.jsonl",
+      "receipt": "overall-linux-baseline-1.jsonl.gz",
+      "bytes": 4006,
+      "sha256": "b35b15e0da60f16cf4b3e46a78bc77f9d5de6f4be32a5035f9a86fe6cd3d9e0c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-1.log",
+      "receipt": "overall-linux-baseline-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-2.jsonl",
+      "receipt": "overall-linux-baseline-2.jsonl.gz",
+      "bytes": 4006,
+      "sha256": "93fc62c70e963f4dd91de04cc047f3a2892e4508fa26265940bc833bb40cfe84"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-2.log",
+      "receipt": "overall-linux-baseline-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-3.jsonl",
+      "receipt": "overall-linux-baseline-3.jsonl.gz",
+      "bytes": 4006,
+      "sha256": "b0bf8c7ee0150d7218bc85c96c55161499e42166a6515b227046849c0166bf94"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-baseline-3.log",
+      "receipt": "overall-linux-baseline-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-0.jsonl",
+      "receipt": "overall-linux-candidate-0.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "3c69ed7b22f539f7685100dcca04094babef799b8e6e49d5737a5ab7af80627e"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-0.log",
+      "receipt": "overall-linux-candidate-0.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-1.jsonl",
+      "receipt": "overall-linux-candidate-1.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "9a73ac69fc38c46664f898309db375b66918e4391e7651f15ab9615dec9d4ae5"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-1.log",
+      "receipt": "overall-linux-candidate-1.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-2.jsonl",
+      "receipt": "overall-linux-candidate-2.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "2323938c0a59d579353fc8fe9bb2230b553664dba10122ee8ba6d10aa1e71639"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-2.log",
+      "receipt": "overall-linux-candidate-2.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-3.jsonl",
+      "receipt": "overall-linux-candidate-3.jsonl.gz",
+      "bytes": 3988,
+      "sha256": "cfaba006447638e20d6e03234037da0ad0bb18734f0e3e5afcc07cee00d1fad1"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-candidate-3.log",
+      "receipt": "overall-linux-candidate-3.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-controller.log",
+      "receipt": "overall-linux-controller.log.gz",
+      "bytes": 840,
+      "sha256": "901b921a7cf094c9a1b1ad9910ac9b49ac403e299c1f27b54f290671d15897bd"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-native-after.jsonl",
+      "receipt": "overall-linux-native-after.jsonl.gz",
+      "bytes": 948,
+      "sha256": "1621be5414b316a0828f7ffd4623e7889fd55718b980ae03f634f20cb33d63a1"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-native-after.log",
+      "receipt": "overall-linux-native-after.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-native-before.jsonl",
+      "receipt": "overall-linux-native-before.jsonl.gz",
+      "bytes": 945,
+      "sha256": "298abc08071cd0d2d4d151fc4cddf54e5f4cfa12a557571a4bc4a39d5e174d8c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-native-before.log",
+      "receipt": "overall-linux-native-before.log.gz",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-progress.json",
+      "receipt": "overall-linux-progress.json.gz",
+      "bytes": 164,
+      "sha256": "314fb1a7dc082d5270ddf8ba4846360c0e36a624684044ea34fc7d8347763320"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-records.json",
+      "receipt": "overall-linux-records.json.gz",
+      "bytes": 60275,
+      "sha256": "085cf77b99ea9b76b395c913101b014aea7e1671eea0d801d68dd0918c514fe9"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/linux-summary.json",
+      "receipt": "overall-linux-summary.json.gz",
+      "bytes": 4504,
+      "sha256": "cb2cccdafb501aea3616821a3a4b35c66779a8d07abf0c145bc84fff1feb973a"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/measure-app.py",
+      "receipt": "overall-measure-app.py.gz",
+      "bytes": 2553,
+      "sha256": "8ecbd46a108e08d3c4ec69036bf9665d9242afc20f46c241ff320adacaef5d9d"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/measure.py",
+      "receipt": "overall-measure.py.gz",
+      "bytes": 2289,
+      "sha256": "ecc6e7bbc7db2cf9a960f570769a3c76438c989d2a5599ab436c81ce920aeffc"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/smp-app.json",
+      "receipt": "overall-smp-app.json.gz",
+      "bytes": 75674,
+      "sha256": "7f19022c9c907b246f2b56ab6eb11f28eeabe8315312e07bc8beaf710233210b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-20261130/smp-controller.log",
+      "receipt": "overall-smp-controller.log.gz",
+      "bytes": 258,
+      "sha256": "438e1f9bcefecb28edae41d354a9b1a3f5486602561ad880bf988c1779ff1592"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-alias-mode-clippy.log",
+      "receipt": "apple-interpreter-p4-alias-mode-clippy.log.gz",
+      "bytes": 170,
+      "sha256": "c0dd3a2424b1870c04a351defd098b334635b96efcc5100bca07b8ed490dd290"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-alias-mode-tests.log",
+      "receipt": "apple-interpreter-p4-alias-mode-tests.log.gz",
+      "bytes": 1895,
+      "sha256": "5a56c9eee4a10a67b0f5397211b81f2a859877bb77ba05199c04aa02c8107067"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-android.log",
+      "receipt": "apple-interpreter-p4-android.log.gz",
+      "bytes": 340,
+      "sha256": "73503cc2b887ae74f913043b28178d84e4cb769fc676a2bfa45ebca507ee3f2e"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-apple-build.log",
+      "receipt": "apple-interpreter-p4-apple-build.log.gz",
+      "bytes": 144,
+      "sha256": "2d1fe5595da69e41f331838cf6447037cbd11bed53d3fb19418a2ccf9a5ed5ed"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-apple-clippy.log",
+      "receipt": "apple-interpreter-p4-apple-clippy.log.gz",
+      "bytes": 252,
+      "sha256": "d6cad8b59c475fc6d5214b3c175bfb4236d8b758bd156065238718d8b62a5405"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-apple-jit.log",
+      "receipt": "apple-interpreter-p4-apple-jit.log.gz",
+      "bytes": 15001,
+      "sha256": "0001e75f98c1bc0f09a80a6464da42e1e16d8117973a7134144491bb7a8dd5a1"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-apple-tests.log",
+      "receipt": "apple-interpreter-p4-apple-tests.log.gz",
+      "bytes": 8995,
+      "sha256": "e62565e9cbfe4a48f2a3faf8035fc50de99cf599cf053628418f48bcd3a35f11"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-boundaries.log",
+      "receipt": "apple-interpreter-p4-boundaries.log.gz",
+      "bytes": 430,
+      "sha256": "83b5e8d212e7b55d47835abaac99fecc9c84fa179df37b3849bae131d240502e"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-cold-sharing-build.log",
+      "receipt": "apple-interpreter-p4-cold-sharing-build.log.gz",
+      "bytes": 144,
+      "sha256": "7209f3cc076bf2f7d8d3709e35249e0acf01110c951af8508aa13742d51dde12"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-cold-sharing-tests.log",
+      "receipt": "apple-interpreter-p4-cold-sharing-tests.log.gz",
+      "bytes": 8995,
+      "sha256": "884e50a18fe03bc30b3f87b9dac227aca247e2fbf2e863ebd0478784ae632c8d"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-compact-cold-build.log",
+      "receipt": "apple-interpreter-p4-compact-cold-build.log.gz",
+      "bytes": 510,
+      "sha256": "25efaa72e7b3d8ac278c59a303b56d8b1d36c5d434fe6a3b69200e06ed2326d3"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-compact-cold-tests.log",
+      "receipt": "apple-interpreter-p4-compact-cold-tests.log.gz",
+      "bytes": 9436,
+      "sha256": "b86fdbf7a8a1b898839e8664d3196c8a2fcb849be3bbfb227c2a7e39ce02a395"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-final-android.log",
+      "receipt": "apple-interpreter-p4-final-android.log.gz",
+      "bytes": 252,
+      "sha256": "2c948e20688b4d649ffa788ad7bc3a0b7d14b0a93024d48225d15af93ab246bd"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-final-clippy.log",
+      "receipt": "apple-interpreter-p4-final-clippy.log.gz",
+      "bytes": 252,
+      "sha256": "3d05b782a2c559c14c53298b6e4ccca8f83c8d04eece5d3b0e19fb05c885e33a"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-final-ios.log",
+      "receipt": "apple-interpreter-p4-final-ios.log.gz",
+      "bytes": 170,
+      "sha256": "ebc423ec971a11ccf4d13064bd827815afd9067eedecaaed3718be430889c12f"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-flags.log",
+      "receipt": "apple-interpreter-p4-flags.log.gz",
+      "bytes": 7600,
+      "sha256": "795ad39c6f152bfcc25568ab05992f06e82be844faa0cbc1fd948009afbb2d08"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-fusion-tests.log",
+      "receipt": "apple-interpreter-p4-fusion-tests.log.gz",
+      "bytes": 1686,
+      "sha256": "f6796488b159379e77c9245af98f78f3b7833ad91ccf160ecec0a977f4826a22"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-initial-clippy.log",
+      "receipt": "apple-interpreter-p4-initial-clippy.log.gz",
+      "bytes": 340,
+      "sha256": "aae3da87f905eeb38dec637e6d9f33ebf0e906221318544c16a5010f35d5d29d"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-initial-tests.log",
+      "receipt": "apple-interpreter-p4-initial-tests.log.gz",
+      "bytes": 8381,
+      "sha256": "00f27bd2e600bcfaef44ff615c350feb48c7c01c2c85e459fa3d5578209dfd66"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-ios.log",
+      "receipt": "apple-interpreter-p4-ios.log.gz",
+      "bytes": 258,
+      "sha256": "2aa360d0b9f936c0e3f80c9b0edca8f92ca8da3b1428b7bdb95e18d88ad649d7"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-ipad-ffi.log",
+      "receipt": "apple-interpreter-p4-ipad-ffi.log.gz",
+      "bytes": 8282,
+      "sha256": "ca8aa30fdb3a838eb6d6a05cfa8705b2550547c108e683aadc228e00f67f15e3"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-pair-transfer-build.log",
+      "receipt": "apple-interpreter-p4-pair-transfer-build.log.gz",
+      "bytes": 144,
+      "sha256": "9c20145ce6059e709c7b71c8bcc4bc45944e68374ac81c49edf430228f4ace76"
+    },
+    {
+      "path": "/private/tmp/interpreter-p4-pair-transfer-tests.log",
+      "receipt": "apple-interpreter-p4-pair-transfer-tests.log.gz",
+      "bytes": 8995,
+      "sha256": "960e6d393cbcab57cc9a7b2b63dfb0f18a9bd2ad5534487c756476d5fff0d523"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-app-build.log",
+      "receipt": "linux-interpreter-p4-app-build.log.gz",
+      "bytes": 7885,
+      "sha256": "1e9dac83b48f93817504d9a75bfb8d043ffbc04eefc47b2f346eb86ab2088d47"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-app-delivery-build.log",
+      "receipt": "linux-interpreter-p4-app-delivery-build.log.gz",
+      "bytes": 9364,
+      "sha256": "5ac56d7d49d28741425fcad8034ec3ddf5d1743f4d7157441da3cfdd1c1350b8"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-app-final-build.log",
+      "receipt": "linux-interpreter-p4-app-final-build.log.gz",
+      "bytes": 9571,
+      "sha256": "ff6fb1c4043f1f4734f85427dd0b1f5bc394bf438d45380297851c021979b3d2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-app-rootfs-build.log",
+      "receipt": "linux-interpreter-p4-app-rootfs-build.log.gz",
+      "bytes": 1949,
+      "sha256": "f646573d334c36ed0554e37dca1c0569f18a939466f6dd8f0539ca8f7bfce4fd"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-app-store-prepare.log",
+      "receipt": "linux-interpreter-p4-app-store-prepare.log.gz",
+      "bytes": 110,
+      "sha256": "553dcbf817574cc486fee71bd5bf466b15c978f6f4dfdd997f61fb1be3b78ae7"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-alias-mode-clippy.log",
+      "receipt": "linux-interpreter-p4-linux-alias-mode-clippy.log.gz",
+      "bytes": 156,
+      "sha256": "3174dfaad818c0dcf05f987524ff46e1b518303f374ce72cce8c44c09c69606f"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-alias-mode-tests.log",
+      "receipt": "linux-interpreter-p4-linux-alias-mode-tests.log.gz",
+      "bytes": 1988,
+      "sha256": "e9cd68a8fe764fa0b990ac5753db027cd8d236518ab1cc25340d4ca10a88b5ec"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-build.log",
+      "receipt": "linux-interpreter-p4-linux-build.log.gz",
+      "bytes": 140,
+      "sha256": "75c313b2b5aa4c10ddb876d02f95c6a5b360a879b135bcc78b6fbf40424a3cbb"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-clippy.log",
+      "receipt": "linux-interpreter-p4-linux-clippy.log.gz",
+      "bytes": 414,
+      "sha256": "64fd653f6198800ed65476a0b57cc646b608bb57f9ac1a969320ae38119678aa"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-final-build.log",
+      "receipt": "linux-interpreter-p4-linux-final-build.log.gz",
+      "bytes": 140,
+      "sha256": "ab41b5940a54d84f7bf8127c998c2e73dc60656c04c2d6a42c9f7818515feb79"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-final-clippy.log",
+      "receipt": "linux-interpreter-p4-linux-final-clippy.log.gz",
+      "bytes": 234,
+      "sha256": "a84bf5d374f0f8efbab9dedaf696b3030c98402c51b915e8e6d3cc1acd617894"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-final-tests.log",
+      "receipt": "linux-interpreter-p4-linux-final-tests.log.gz",
+      "bytes": 9088,
+      "sha256": "66f3afcba733c27deedfbc930d76c74b1f1451aed9f41a6ecd14ece4c59c4ceb"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-jit.log",
+      "receipt": "linux-interpreter-p4-linux-jit.log.gz",
+      "bytes": 15461,
+      "sha256": "70eef23ca87ddc4fbcdda26f237806f07aa223d08e0faf1147b666ca1a155aa2"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-pair-transfer-tests.log",
+      "receipt": "linux-interpreter-p4-linux-pair-transfer-tests.log.gz",
+      "bytes": 9088,
+      "sha256": "e6b3bf64af80df5d131c64259c20a4e881d129f67f07f246ff61741de428701c"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-linux-tests.log",
+      "receipt": "linux-interpreter-p4-linux-tests.log.gz",
+      "bytes": 9352,
+      "sha256": "fdaa07284744c7998b649e27e6b42f6d1713178f52780d21b8665b018609145b"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-runner-baseline-build.log",
+      "receipt": "linux-interpreter-p4-runner-baseline-build.log.gz",
+      "bytes": 13351,
+      "sha256": "e39c166f919d062b343cbdc09f84d3780c86c51b0665d837e48d64942874523d"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-runner-candidate-build.log",
+      "receipt": "linux-interpreter-p4-runner-candidate-build.log.gz",
+      "bytes": 10018,
+      "sha256": "19d6f16584fabe2a0f1091dbc91935dba4c7e2012f0e96cb7aabb8d636107605"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-runner-delivery-build.log",
+      "receipt": "linux-interpreter-p4-runner-delivery-build.log.gz",
+      "bytes": 10018,
+      "sha256": "037c844e7bb4e3733915f9827598bbbfef0100c9d8931eed548522fc3338a378"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-runner-final-build.log",
+      "receipt": "linux-interpreter-p4-runner-final-build.log.gz",
+      "bytes": 8114,
+      "sha256": "dc5acb0b210673844533bf07aaefe57f69e6285ce9b9ff90fbd383d854fe64f8"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-overall-baseline-build.log",
+      "receipt": "overall-interpreter-overall-baseline-build.log.gz",
+      "bytes": 10208,
+      "sha256": "501387439df73485f3e992e0f570752e8d18e0da03edf2a1622ce5036026b515"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-build-app-rootfs.sh",
+      "receipt": "setup-interpreter-p4-build-app-rootfs.sh.gz",
+      "bytes": 876,
+      "sha256": "6e741e2dd18d6e6601e4f5d18d29c5ee25e18e2f8660eec28c5a9630504609b1"
+    },
+    {
+      "path": "target/local-ci/io/interpreter-p4-roots/candidate/crates/trames-cli/examples/prepare-benchmark-store.rs",
+      "receipt": "setup-prepare-benchmark-store.rs.gz",
+      "bytes": 393,
+      "sha256": "07e989bdddec04226e823aab67f282f9371bea12800bd7bbf6e55e4ffac0e585"
+    }
+  ],
+  "binaries": {
+    "target/local-ci/io/interpreter-p4-20261130/host-app-baseline": {
+      "sha256": "83e8c8abe240bef24841551d43d49ded81e4a5d9a399aa3b8a6dbb78def36e3e",
+      "bytes": 24348024
+    },
+    "target/local-ci/io/interpreter-p4-20261130/host-app-interpreter": {
+      "sha256": "c49775a8a4daee949238c757416dd0da3ed4d8a30bb8da2373e3c6edfaa0cb16",
+      "bytes": 24420208
+    },
+    "target/local-ci/io/interpreter-p4-20261130/host-cost-apple": {
+      "sha256": "bfcfcee1da6109febea9c0adea23c66e787a1b06c0fe95c859a899b50e442a4c",
+      "bytes": 2177072
+    },
+    "target/local-ci/io/interpreter-p4-20261130/host-cost-apple-baseline": {
+      "sha256": "1bca06ccad563641d3b0614bc6cd65c0d260a6d7d171e4bb8631ac7cc21b4a89",
+      "bytes": 2139520
+    },
+    "target/local-ci/io/interpreter-p4-20261130/host-cost-linux": {
+      "sha256": "71e303e13e98abaac7511e39c8f1930f3f3b68f36ba3f3400f78221ed3a97718",
+      "bytes": 2399440
+    },
+    "target/local-ci/io/interpreter-p4-20261130/host-cost-linux-baseline": {
+      "sha256": "bdefa25972c4fda5f231f62daecf592071783b4ed4a90601929fcdbe0546e62a",
+      "bytes": 2327104
+    },
+    "target/local-ci/io/interpreter-p4-20261130/trames-run-baseline": {
+      "sha256": "078621207788fdc1667a657159928236bb5faef762e60a22920f696768daa350",
+      "bytes": 34422720
+    },
+    "target/local-ci/io/interpreter-p4-20261130/trames-run-candidate": {
+      "sha256": "58f4686f1d96a24fb8a59c45bb922e79603e09c0b2f12eeae7df0047485a5f05",
+      "bytes": 34425048
+    },
+    "target/local-ci/io/interpreter-overall-20261130/host-app-baseline": {
+      "sha256": "c0c2a53002a1f1c0945dfa20709e1947440eb5db110ec5fcfba94a255567b889",
+      "bytes": 24252304
+    },
+    "target/local-ci/io/interpreter-overall-20261130/host-app-interpreter": {
+      "sha256": "c49775a8a4daee949238c757416dd0da3ed4d8a30bb8da2373e3c6edfaa0cb16",
+      "bytes": 24420208
+    },
+    "target/local-ci/io/interpreter-overall-20261130/host-cost-apple": {
+      "sha256": "bfcfcee1da6109febea9c0adea23c66e787a1b06c0fe95c859a899b50e442a4c",
+      "bytes": 2177072
+    },
+    "target/local-ci/io/interpreter-overall-20261130/host-cost-apple-baseline": {
+      "sha256": "1ec639d751771da71471bbc822badc0266a31daa9b1466d2ed66868bc1925d91",
+      "bytes": 2050800
+    },
+    "target/local-ci/io/interpreter-overall-20261130/host-cost-linux": {
+      "sha256": "71e303e13e98abaac7511e39c8f1930f3f3b68f36ba3f3400f78221ed3a97718",
+      "bytes": 2399440
+    },
+    "target/local-ci/io/interpreter-overall-20261130/host-cost-linux-baseline": {
+      "sha256": "a78efd6cf27f97950b6c4982bda3f49dce8573e9b10b03557e396e82d25567e4",
+      "bytes": 2237816
+    },
+    "target/local-ci/io/interpreter-overall-20261130/trames-run-baseline": {
+      "sha256": "57f72a4744f1615553f2afa15225ddb804f43413a9b8c61a49038a9f30e2b942",
+      "bytes": 34409576
+    },
+    "target/local-ci/io/interpreter-overall-20261130/trames-run-candidate": {
+      "sha256": "58f4686f1d96a24fb8a59c45bb922e79603e09c0b2f12eeae7df0047485a5f05",
+      "bytes": 34425048
+    }
+  },
+  "inputs": {
+    "target/local-ci/io/interpreter-p4-20261130/app-rootfs.tar.gz": {
+      "sha256": "d0a29afa9a8129e1f01425d8695f205e8d094323394da63436788055de0a2c41",
+      "bytes": 87175878
+    },
+    "target/local-ci/io/interpreter-p4-20261130/app-store/manifest": {
+      "sha256": "1c39e963bf57e164fd54478d6bce3be68bb0d07e93c9760b40f215bb8087e1cc",
+      "bytes": 731550
+    },
+    "target/local-ci/io/interpreter-p4-20261130/fixtures/cpu-memory": {
+      "sha256": "a21477db04f75fc515f0ed11a27d5d63e74598515526bae2c471caf0be195e12",
+      "bytes": 1400
+    },
+    "target/local-ci/io/interpreter-p4-20261130/fixtures/smp": {
+      "sha256": "d1f07438c1031eca94eab28c2bf753954604c31052ea19169629d2f195613dc2",
+      "bytes": 797448
+    },
+    "target/local-ci/io/host-cost-20261129/fixture.tar.gz": {
+      "sha256": "e3e403c21642bfa76d9ab746e6e729f3b9c80c332168ea12367f37b83d69db91",
+      "bytes": 4238665
+    },
+    "target/musl-hybrid/libc.so": {
+      "sha256": "6dfdda48693d125350664f3e7f5fe2bb1ae4a9801b4f647ba1576a8b98f1b93f",
+      "bytes": 918744
+    }
+  },
+  "source_sha256": {
+    "crates/trames-distro/src/environment.rs": "cf9b1f3f6af5e9eaefcd044fcbd2aac25fa579eaa21d5c4730d8bd1f293b4abb",
+    "crates/trames-engine/src/lib.rs": "ce6f623950839e55f88c790549c180b3c2ad911582327dabde755d2b67fc7eac",
+    "crates/trames-interpreter/src/cached.rs": "fc2ea75ee0717ec680e913a8d026f8653d8ed96c11364c3769684a2f519e3eef",
+    "crates/trames-interpreter/src/cached/compact.rs": "0ea44e0604dfb402df9466269c6deb8bbb639b8aa29dd262a97c2ff76a4fda2e",
+    "crates/trames-interpreter/src/cached/dispatch.rs": "0ef9928c6a3d3e3e78518ebd61c7b1a316678010b5fda4734e364ea374e633df",
+    "crates/trames-interpreter/src/cached/fusion.rs": "84f7be54ff7a2e062a3ab6ab17c022ca51173403135a50b23c6c3964d3866265",
+    "crates/trames-interpreter/src/cached/memory_extensions.rs": "89c89ab972f0acdc74f8a76420986adccf6fbf463ef04b113f7f0e17b88b456b",
+    "crates/trames-interpreter/src/data_tlb.rs": "e25d217aea569ac0374f600d746d2a3edac2311e4112909b0ff30a86ac1f5913",
+    "crates/trames-interpreter/src/lib.rs": "33856a6eb7358e974c459edf7f7afe32ac7143c4b6ce60fe1059de27f8f1b80d",
+    "crates/trames-jit/examples/host-cost.rs": "6efa709e2f41bf2d079b06f18bdc8474b8f5d3b42a44aa9ff242d99a0ae7747d",
+    "root/tests/performance/execution.py": "57090c4ec384d9c3009643024bf0f99bd39fc6a7243671be8d78dcbb7fe2cab3",
+    "root/tests/performance/nonjit.py": "d5aa1b3d02b073300621567dda5661f4be8d66a0f68f6cff4495507f36f156c3",
+    "root/tests/fixtures/smp.c": "4c52b82900de3d919d362ced327881785934b80a22ba6b37ce891b504f35f26e",
+    "root/tests/fixtures/smp-atomics.S": "728b5e8950d3c849cf4d4b851788d3b91cc493a490b59cd833dbb968c0971ee4",
+    "root/tests/fixtures/cpu-memory.S": "094d9b062166fd65ec21d7ee01a4cad415cfb71f2e08211990d0414172196b15",
+    "root/crates/trames-ffi/src/session.rs": "1f2acc8c7d59c89b44b2d11eaa8eccdfae9cc9d13170d32d6f2023297614c1b0"
+  },
+  "checks": {
+    "unit_cases_per_host": 81,
+    "last_fusion_cases": 7,
+    "unchanged_units_reused": 74,
+    "register_cases_per_host": 2,
+    "reservation_case_per_host": 1,
+    "six_million_small_stack_cases_per_host": 2,
+    "jit_differential_apple": 154,
+    "jit_differential_linux": 159,
+    "production_elf_note": "The final alias/mode-switch addition is test-only. Its seven fusion cases and strict Clippy pass on both hosts; production ELFs and other passing tests are reused.",
+    "cases": "credits 1..16,1024,2048; first/second self-modifying pair stores; overlapping/exclusive/SP/ZERO; tagged base/destination alias; mode keys beyond cache associativity",
+    "targets": [
+      "aarch64-apple-ios",
+      "aarch64-linux-android"
+    ],
+    "setup_notes": [
+      "Short CoreMark pilot is intentionally unscored; formal lanes use 37000 iterations and exceed 10s.",
+      "Shared source mount is read-only; fixture outputs route through writable IO then Mac copies.",
+      "Shared-mount absolute symlink extraction failed; temporary private RAM mount prepares official APKs and is automatically removed.",
+      "CLI pinned-minirootfs import rejects the larger prepared archive; a temporary helper uses the existing generic rootfs importer.",
+      "The VM lacks cpu.max; metadata collection records null and /proc/self/cgroup.",
+      "Early failed setup logs were overwritten by focused retries; these are observations, not reconstructed verbatim raw logs."
+    ]
+  }
+}
