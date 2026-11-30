@@ -522,3 +522,134 @@ fn profile_native_heap_alias_and_entry_costs() {
         }
     }
 }
+
+#[test]
+fn page_windows_with_multiple_early_exits_match_every_architectural_field() {
+    // Two postincrement byte streams, early mismatch and zero exits.
+    let words = [
+        0x38401420, 0x38401464, 0x6b04001f, 0x54000081, 0x34000060, 0xf1000442, 0x54ffff41,
+        0xd4000001,
+    ];
+    compare(&words, 1000, &[96, 4096, 4096]);
+    let reverse = [
+        0x385ff420, 0x385ff464, 0x6b04001f, 0x54000061, 0xf1000442, 0x54ffff61, 0xd4000001,
+    ];
+    compare(&reverse, 1000, &[96, 4096, 4096]);
+    for mismatch in [0, 3, 255, 260] {
+        let mut a = memory(&words);
+        let mut b = memory(&words);
+        for m in [&mut a, &mut b] {
+            m.write_array(0x42f00 + mismatch, [0xfe]).unwrap();
+        }
+        let trace = Loop::compile(&a, 0x1000, 64, 24).unwrap().unwrap();
+        assert_eq!(trace.early.len(), 2);
+        assert!(trace.complete.is_none());
+        let mut actual = Cpu::new(0x1000, 0x42000);
+        actual.set_x(1, 0x40f00);
+        actual.set_x(3, 0x42f00);
+        actual.set_x(2, 1000);
+        actual.set_nzcv(13);
+        let mut expected = actual.clone();
+        loop {
+            let run = trace
+                .execute(&mut actual, &mut a, 8192, false)
+                .unwrap()
+                .unwrap();
+            assert!(run.instructions > 0 && run.instructions <= 8192);
+            expected.run_slice(&mut b, run.instructions);
+            assert_eq!(
+                actual.architectural_state(),
+                expected.architectural_state(),
+                "mismatch={mismatch}"
+            );
+            if actual.pc != 0x1000 {
+                break;
+            }
+        }
+        assert_eq!(actual.pc, 0x101c);
+        assert_eq!(actual.x(1), 0x40f00 + mismatch + 1);
+        assert_eq!(actual.x(3), 0x42f00 + mismatch + 1);
+    }
+}
+
+#[test]
+fn a_window_never_requires_the_unmapped_page_after_a_real_early_exit() {
+    let words = [
+        0x38401420, 0x38401464, 0x6b04001f, 0x54000061, 0xf1000442, 0x54ffff61, 0xd4000001,
+    ];
+    let mut a = memory(&words);
+    let mut b = memory(&words);
+    for m in [&mut a, &mut b] {
+        m.unmap(0x41000, PAGE_SIZE * 3).unwrap();
+        m.write_array(0x40ff3, [0xfe]).unwrap();
+    }
+    let trace = Loop::compile(&a, 0x1000, 64, 24).unwrap().unwrap();
+    let mut actual = Cpu::new(0x1000, 0x40000);
+    actual.set_x(1, 0x40ff8);
+    actual.set_x(3, 0x40ff0);
+    actual.set_x(2, 1_000_000);
+    let mut expected = actual.clone();
+    let run = trace
+        .execute(&mut actual, &mut a, 8192, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.instructions, 22);
+    expected.run_slice(&mut b, run.instructions);
+    assert_eq!(actual.architectural_state(), expected.architectural_state());
+    assert_eq!(actual.pc, 0x1018);
+}
+
+#[test]
+fn an_internal_diamond_or_large_recurrence_keeps_the_canonical_compiler() {
+    // Early branch into the loop body has path-dependent execution; decline.
+    let m = memory(&[0x38401420, 0x34000040, 0x91000400, 0xf1000442, 0x54ffff81]);
+    assert!(Loop::compile(&m, 0x1000, 64, 24).unwrap().is_none());
+    // A 4096-byte update is not a bounded small-stride window.
+    let m = memory(&[
+        0x39400020, 0x34000080, 0x91400421, 0xf1000442, 0x54ffff81, 0xd4000001,
+    ]);
+    assert!(Loop::compile(&m, 0x1000, 64, 24).unwrap().is_none());
+}
+
+#[test]
+fn consumed_page_window_declines_before_an_unmapped_load_without_retirement() {
+    let words = [
+        0x38401420, 0x38401464, 0x6b04001f, 0x54000061, 0xf1000442, 0x54ffff61, 0xd4000001,
+    ];
+    let mut a = memory(&words);
+    let mut b = memory(&words);
+    for m in [&mut a, &mut b] {
+        m.unmap(0x41000, PAGE_SIZE * 3).unwrap();
+    }
+    let trace = Loop::compile(&a, 0x1000, 64, 24).unwrap().unwrap();
+    let mut actual = Cpu::new(0x1000, 0x40000);
+    actual.set_x(1, 0x40ff8);
+    actual.set_x(3, 0x40ff0);
+    actual.set_x(2, 1_000_000);
+    let mut expected = actual.clone();
+    let run = trace
+        .execute(&mut actual, &mut a, 8192, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.instructions, 48);
+    expected.run_slice(&mut b, run.instructions);
+    assert_eq!(actual.architectural_state(), expected.architectural_state());
+    let before = actual.architectural_state();
+    assert!(trace
+        .execute(&mut actual, &mut a, 8192, false)
+        .unwrap()
+        .is_none());
+    assert_eq!(actual.architectural_state(), before);
+    assert!(matches!(
+        actual.run_slice(&mut a, 1),
+        trames_engine::SliceOutcome::Fault(_)
+    ));
+    assert_eq!(actual.architectural_state(), before);
+    assert!(Loop::compile_with_windows(&a, 0x1000, 64, 24, false)
+        .unwrap()
+        .is_none());
+    let old = memory(&[0xf9400020, 0xf9000060, 0xf1000442, 0x54ffffa1]);
+    assert!(Loop::compile_with_windows(&old, 0x1000, 64, 24, false)
+        .unwrap()
+        .is_some());
+}

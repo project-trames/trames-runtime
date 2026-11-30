@@ -26,7 +26,7 @@ remain supported. Ordinary accesses never parse configuration.
 | --- | --- | --- |
 | 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A / 2B-1 delivered; 2B-2 canonical foundation delivered, unleased zero-RMW gap retained |
-| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | 3.5A delivered; B–D pending |
+| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | 3.5A/B delivered; C/D pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
 | 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
 | 6 engineering | explicit arithmetic audit; release A/B; configuration; touched-file splits | Pending |
@@ -283,3 +283,25 @@ strict all-target lint both hosts; product Android-core jit host build passes.
 Stats-disabled first differential failures and old expectation failures retained.
 Old stripes::pointer now native-code cfg only, fixing Apple default strict lint.
 Unchanged/excluded product checks reused; no new mobile-device claim. Next 3.5B.
+
+
+## JIT 3.5B delivery
+
+[Full evidence, exact scope, misses and rollback](../validation/jit-35b-20261130.md).
+Small positive/reverse recurrent pointers and structured multiple early exits use
+common logical-page/budget windows. Private canonical span authority unchanged;
+inner loads/stores native, no TLB lookup. Partial early GPR/NZCV/pointer/PC and
+retirement state match interpreter; consumed/unmapped windows decline precisely.
+Existing jit_regions gates new eligibility; no new fine variable or hot check.
+Internal diamonds/general path-dependent CFGs and shared early leases remain gaps.
+
+32 four-alternating processes output-match. New same-source scan 14.251x serial /
+2.927x private, still private 1.381x native and shared 22–36x. Gzip 3.67MiB
+353.486 ->353.897ms (-0.12%), **2.620x native**, <=1.70x missed. Twelve-cell gate
+still6/12. Older neutral/stream negatives 1–4% retained without proved physical
+cause; no synthetic-to-gzip extrapolation. Vec header +24B/compiled Loop, actual
+early metadata ~56B/exit plus islands/rounding; cold page exports recur.
+
+146 native units/four ignores, exact differential159 and both-host strict lint
+pass; real product jit host build/smoke digest passes. Unaffected/excluded owning
+product/Apple154/iOS checks reused; no new physical/mobile build claim. Next3.5C.

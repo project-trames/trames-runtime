@@ -885,7 +885,13 @@ impl Cache {
             .serial
             .checked_add(1)
             .expect("worker code generation exhausted");
-        let affine_loop = affine_loop::Loop::compile(memory, pc, limit, mode)?;
+        let affine_loop = affine_loop::Loop::compile_with_windows(
+            memory,
+            pc,
+            limit,
+            mode,
+            self.region_options.0,
+        )?;
         self.cold.compilation.host_words +=
             affine_loop.as_ref().map_or(0, |trace| trace.host_words());
         let loop_target = block.as_ref().and_then(|b| {

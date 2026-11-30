@@ -23,11 +23,18 @@ enum Step {
     Advance(u32, usize),
     Jump,
     Forward(u32),
+    Early(u32, usize),
 }
 struct Fault {
     operation: Box<Operation>,
     before: u64,
     offsets: [i64; BASES],
+}
+struct EarlyExit {
+    target: u64,
+    before: u64,
+    offsets: [i64; BASES],
+    accesses: u64,
 }
 #[repr(C)]
 struct Context {
@@ -47,6 +54,7 @@ pub(super) struct Loop {
     complete: Option<(u32, Code)>,
     control_only: bool,
     faults: Vec<Fault>,
+    early: Vec<EarlyExit>,
 }
 #[derive(Debug)]
 pub(super) struct Run {
@@ -89,7 +97,7 @@ fn offset(word: u32) -> i64 {
 }
 // Reject ordinary non-loop entries without allocating/publishing another copy
 // of their memory fragments. Only a complete same-page backedge reaches decode.
-fn has_backedge(memory: &impl CpuMemory, start: u64, limit: u64) -> bool {
+fn has_backedge(memory: &impl CpuMemory, start: u64, limit: u64, windows: bool) -> bool {
     let end = (start & !(PAGE_SIZE - 1)) + PAGE_SIZE;
     let mut pc = start;
     for _ in 0..limit {
@@ -100,7 +108,15 @@ fn has_backedge(memory: &impl CpuMemory, start: u64, limit: u64) -> bool {
             return false;
         };
         if conditional(word) {
-            return pc.wrapping_add(offset(word) as u64) == start;
+            let target = pc.wrapping_add(offset(word) as u64);
+            if target <= pc {
+                return target == start;
+            }
+            if !windows {
+                return false;
+            }
+            pc += 4;
+            continue;
         }
         if word & 0xfc000000 == 0x14000000 {
             let delta = (((word & 0x3ffffff) as i64) << 38 >> 38) * 4;
@@ -127,15 +143,25 @@ impl Loop {
                 .as_ref()
                 .map_or(0, |(_, code)| code.word_count())
     }
+    #[cfg(test)]
     pub fn compile(
         memory: &impl CpuMemory,
         start: u64,
         limit: u64,
         mode: u8,
     ) -> Result<Option<Box<Self>>, CpuFault> {
+        Self::compile_with_windows(memory, start, limit, mode, true)
+    }
+    pub fn compile_with_windows(
+        memory: &impl CpuMemory,
+        start: u64,
+        limit: u64,
+        mode: u8,
+        windows: bool,
+    ) -> Result<Option<Box<Self>>, CpuFault> {
         // These providers cannot change code during this borrow. Other epochs
         // retain their existing per-block guards, not a weaker polling cadence.
-        if mode != 24 || limit < 3 || !has_backedge(memory, start, limit) {
+        if mode != 24 || limit < 3 || !has_backedge(memory, start, limit, windows) {
             return Ok(None);
         }
         let end = (start & !(PAGE_SIZE - 1)) + PAGE_SIZE;
@@ -143,6 +169,7 @@ impl Loop {
         let mut bases = Vec::new();
         let mut pc = start;
         let mut terminal = None;
+        let mut early = Vec::new();
         let mut accesses = 0;
         for _ in 0..limit {
             if pc < start || pc >= end {
@@ -158,11 +185,24 @@ impl Loop {
                 if word & 0xff000010 == 0x54000000 && word & 15 >= 14 {
                     return Ok(None);
                 }
-                if pc.wrapping_add(offset(word) as u64) != start {
+                let target = pc.wrapping_add(offset(word) as u64);
+                if target == start {
+                    terminal = Some((pc, word));
+                    break;
+                }
+                if target <= pc {
                     return Ok(None);
                 }
-                terminal = Some((pc, word));
-                break;
+                let index = early.len();
+                early.push(EarlyExit {
+                    target,
+                    before: steps.len() as u64,
+                    offsets: [0; BASES],
+                    accesses,
+                });
+                steps.push(Step::Early(word, index));
+                pc += 4;
+                continue;
             }
             if word & 0xfc000000 == 0x14000000 {
                 let delta = (((word & 0x3ffffff) as i64) << 38 >> 38) * 4;
@@ -206,7 +246,9 @@ impl Loop {
         let Some((last, test)) = terminal else {
             return Ok(None);
         };
-        if accesses == 0 {
+        if accesses == 0 || early.iter().any(|exit| exit.target <= last) {
+            // Structured multiple early exits only, not an unproved internal
+            // diamond with path-dependent pointer recurrence.
             return Ok(None);
         }
         let mut offsets = [0i64; BASES];
@@ -235,6 +277,7 @@ impl Loop {
                         *step = Step::Advance(*word, index);
                     }
                 }
+                Step::Early(_, index) => early[*index].offsets = offsets,
                 Step::Memory(_, op, index) => {
                     if bases.iter().any(|b| {
                         b.guest == op.rt as u32 || op.second.is_some_and(|r| b.guest == r as u32)
@@ -270,10 +313,16 @@ impl Loop {
         for (i, base) in bases.iter_mut().enumerate() {
             base.stride = offsets[i];
         }
+        if !early.is_empty()
+            && (bases.iter().all(|b| b.stride == 0)
+                || bases.iter().any(|b| b.stride.unsigned_abs() > 64))
+        {
+            return Ok(None);
+        }
         let Some((bounded, used)) = generate(&steps, &bases, test, None, &faults)? else {
             return Ok(None);
         };
-        let counter = match steps.last() {
+        let counter = match steps.last().filter(|_| early.is_empty()) {
             Some(Step::Scalar(_, word))
                 if test & 0xff00001f == 0x54000001
                     && word & 0xfffffc00 == 0xf1000400
@@ -306,6 +355,7 @@ impl Loop {
             complete,
             control_only,
             faults,
+            early,
         })))
     }
     pub fn execute(
@@ -316,7 +366,11 @@ impl Loop {
         shared: bool,
     ) -> Result<Option<Run>, (u64, u64, CpuFault)> {
         let private = self.execute_kind::<false>(cpu, memory, budget)?;
-        if private.is_some() || !shared || !memory.cpu_native_shared_available() {
+        if private.is_some()
+            || !shared
+            || !self.early.is_empty()
+            || !memory.cpu_native_shared_available()
+        {
             return Ok(private);
         }
         // A lease covers at most 256 iterations, not the complete scheduling
@@ -344,6 +398,38 @@ impl Loop {
             }
             if base.stride != 0 {
                 iterations = iterations.min((MAX_SPAN - width) / base.stride.unsigned_abs() + 1);
+            }
+        }
+        if !self.early.is_empty() {
+            // One page per recurrent pointer; no hypothetical read beyond an
+            // early exit. Re-export/re-enter only when this window is consumed.
+            for base in &self.bases {
+                let value = if base.guest == 32 {
+                    cpu.sp()
+                } else {
+                    cpu.x(base.guest as usize)
+                };
+                let value = (value & 0x00ff_ffff_ffff_ffff) as i128;
+                let low = value + base.low as i128;
+                let high = value + base.high as i128;
+                if low < 0
+                    || high > 1i128 << 56
+                    || high <= low
+                    || low / PAGE_SIZE as i128 != (high - 1) / PAGE_SIZE as i128
+                {
+                    return Ok(None);
+                }
+                let first = low / PAGE_SIZE as i128 * PAGE_SIZE as i128;
+                let available = if base.stride > 0 {
+                    Some((first + PAGE_SIZE as i128 - high) / base.stride as i128 + 1)
+                } else if base.stride < 0 {
+                    Some((low - first) / -(base.stride as i128) + 1)
+                } else {
+                    None
+                };
+                if let Some(n) = available {
+                    iterations = iterations.min(n as u64);
+                }
             }
         }
         if iterations == 0 {
@@ -490,11 +576,16 @@ impl Loop {
                 context.frame.pc = 0; // the actual guest backedge remains taken
             }
         }
-        let fault = (status != 0).then(|| &self.faults[status as usize - 1]);
+        let early = (status as usize > self.faults.len())
+            .then(|| &self.early[status as usize - self.faults.len() - 1]);
+        let fault = (status != 0 && early.is_none()).then(|| &self.faults[status as usize - 1]);
         for (i, base) in self.bases.iter().enumerate() {
             let value = original[i]
                 .wrapping_add((done as i64).wrapping_mul(base.stride) as u64)
-                .wrapping_add(fault.map_or(0, |f| f.offsets[i]) as u64);
+                .wrapping_add(
+                    early.map_or_else(|| fault.map_or(0, |f| f.offsets[i]), |e| e.offsets[i])
+                        as u64,
+                );
             if base.guest == 32 {
                 cpu.set_sp(value);
             } else {
@@ -505,6 +596,16 @@ impl Loop {
         let mut accesses = done * self.accesses;
         let mut hardware = accesses;
         let mut staged = 0;
+        if let Some(exit) = early {
+            cpu.pc = exit.target;
+            return Ok(Some(Run {
+                instructions: instructions + exit.before + 1,
+                accesses: accesses + exit.accesses,
+                iterations: done + 1,
+                hardware: hardware + exit.accesses,
+                staged: 0,
+            }));
+        }
         if let Some(fault) = fault {
             instructions += fault.before;
             cpu.pc = fault.operation.pc();
@@ -589,6 +690,7 @@ fn generate(
     code.monitor = true;
     let mut fixups = Vec::new();
     let mut prefixes = Vec::new();
+    let mut early_recovery = Vec::new();
     for step in steps {
         if matches!(step, Step::Memory(..)) {
             let mut prefix = code.clone();
@@ -602,6 +704,17 @@ fn generate(
             fixups.push(code.words.len());
         }
         emit_step(&mut code, step, &base_hosts);
+        if let Step::Early(word, index) = step {
+            let at = code.words.len() - 1;
+            let mut prefix = code.clone();
+            prefix.words.clear();
+            for b in prefix.bindings.iter_mut().flatten() {
+                b.dirty = versions[b.guest as usize] != 0;
+            }
+            prefix.flags_dirty = true;
+            prefix.flush();
+            early_recovery.push((at, *word, *index, prefix.words));
+        }
     }
     let branch_reg = branch_register(test).map(|r| code.read(r, 0));
     if code.window_spill || code.hosts != fixed_hosts {
@@ -684,6 +797,14 @@ fn generate(
         epilogue(&mut full);
         recovery.push(((body_start + fixups[i]) * 4, at * 4));
     }
+    for (at, word, index, prefix) in early_recovery {
+        let exit = full.len();
+        conditional_branch(&mut full, body_start + at, exit, word);
+        full.extend_from_slice(&prefix);
+        store(&mut full, 15, REMAINING);
+        constant(&mut full, 0, (faults.len() + index + 1) as u64);
+        epilogue(&mut full);
+    }
     debug_assert_eq!(faults.len(), recovery.len());
     let published = Code::publish_fixups(&full, &recovery)
         .map_err(|e| CpuFault::Host(format!("JIT affine-loop publication: {e}")))?;
@@ -715,6 +836,20 @@ fn emit_step(code: &mut Assembler, step: &Step, base_hosts: &[u32]) {
                 0xd503201f,
                 ((*word & 0x3ffffff) - 1) as usize,
             ));
+        }
+        Step::Early(word, _) => {
+            let reg = branch_register(*word).map(|r| code.read(r, 0));
+            code.flags_read();
+            let mask = if word & 0x7e000000 == 0x36000000 {
+                0x0007ffe0
+            } else {
+                0x00ffffe0
+            };
+            code.words.push(if let Some(reg) = reg {
+                (word & !mask & !31) | reg
+            } else {
+                word & !mask
+            });
         }
         Step::Memory(word, op, index) => {
             let rt = if op.load {

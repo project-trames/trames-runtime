@@ -17,6 +17,10 @@ const TWO: [u32; 13] = [
     0xf9400020, 0x91000400, 0xf9000020, 0x14000005, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
     0xf9400060, 0x91000c00, 0xf9000060, 0xf1000442, 0x54fffe81,
 ];
+// Two post-increment pointers with an early mismatch exit before the backedge.
+const WINDOWS: [u32; 6] = [
+    0x38401420, 0x38401464, 0x6b04001f, 0x54000061, 0xf1000442, 0x54ffff61,
+];
 const STREAM: [u32; 5] = [0xf9400020, 0x91000400, 0xf8008420, 0xf1000442, 0x54ffff81];
 
 struct Work {
@@ -64,6 +68,14 @@ fn workloads() -> Vec<Work> {
             sum: 262144,
         },
         Work {
+            name: "pointer-windows",
+            words: WINDOWS.to_vec(),
+            iterations: 65536,
+            instructions: 6,
+            data_words: 65536,
+            sum: 0,
+        },
+        Work {
             name: "memory-stream-512k",
             words: STREAM.to_vec(),
             iterations: 65536,
@@ -100,6 +112,11 @@ fn native_body(work: &Work, data: &mut [u64]) -> u64 {
                 a=const TWO[0],b=const TWO[1],c=const TWO[2],d=const TWO[3],e=const TWO[4],f=const TWO[5],g=const TWO[6],
                 h=const TWO[7],i=const TWO[8],j=const TWO[9],k=const TWO[10],l=const TWO[11],m=const TWO[12],
                 in("x1") pointer,in("x3") pointer.add(32),inout("x2") work.iterations=>_,lateout("x0") value,options(nostack)),
+            "pointer-windows" => std::arch::asm!(
+                ".inst {a}, {b}, {c}, {d}, {e}, {f}",
+                a=const WINDOWS[0],b=const WINDOWS[1],c=const WINDOWS[2],d=const WINDOWS[3],e=const WINDOWS[4],f=const WINDOWS[5],
+                inout("x1") pointer=>_,inout("x3") pointer.add(32)=>_,
+                inout("x2") work.iterations=>_,lateout("x0") value,out("x4") _,options(nostack)),
             "memory-stream-512k" => std::arch::asm!(
                 ".inst {a}, {b}, {c}, {d}, {e}",
                 a=const STREAM[0],b=const STREAM[1],c=const STREAM[2],d=const STREAM[3],e=const STREAM[4],
