@@ -10,6 +10,25 @@ pub struct Lookup {
     segment: u8,
 }
 impl Lookup {
+    pub(super) fn packed(self) -> u64 {
+        self.destination as u64
+            | ((self.table as u64) << 8)
+            | ((self.indices as u64) << 16)
+            | ((self.index_bits as u64) << 24)
+            | ((self.element_bits as u64) << 32)
+            | ((self.segment as u64) << 40)
+    }
+    #[inline(always)]
+    pub(super) fn unpack(value: u64) -> Self {
+        Self {
+            destination: value as u8,
+            table: (value >> 8) as u8,
+            indices: (value >> 16) as u8,
+            index_bits: (value >> 24) as u8,
+            element_bits: (value >> 32) as u8,
+            segment: (value >> 40) as u8,
+        }
+    }
     pub fn decode(word: u32) -> Option<Self> {
         if word & 0xff208c00 != 0x4e000000 {
             return None;

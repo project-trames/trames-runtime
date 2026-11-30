@@ -1256,7 +1256,7 @@ mod accelerator_tests {
         );
         assert_eq!(r.memory.read_array::<32>(0x2000).unwrap(), [0x91; 32]);
         assert_eq!(r.cpu.x(19), 0xabcdef);
-        assert_eq!(r.cpu.sp, 0x3000);
+        assert_eq!(r.cpu.sp(), 0x3000);
         assert_eq!(r.cpu.tpidr_el0, 0x9988);
         assert_eq!(r.metrics.native.calls, 1);
     }

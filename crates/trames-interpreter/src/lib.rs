@@ -66,6 +66,34 @@ pub struct Engine {
     decoded: cached::Cache,
 }
 
+/// Unified scalar slots: X0..X30, SP, immutable ZERO and write-only SINK.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+struct RegisterFile([u64; 34]);
+impl Default for RegisterFile {
+    fn default() -> Self {
+        Self([0; 34])
+    }
+}
+impl std::ops::Deref for RegisterFile {
+    type Target = [u64; 34];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for RegisterFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+// Only the first 32 slots are architectural state.
+impl PartialEq for RegisterFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.0[..32] == other.0[..32]
+    }
+}
+impl Eq for RegisterFile {}
+
 #[derive(Default, Clone, Debug)]
 pub struct Cpu {
     execution: trames_engine::ExecutionOptions,
@@ -73,8 +101,7 @@ pub struct Cpu {
     vulkan_calls: bool,
     video_calls: bool,
     audio_calls: bool,
-    registers: [u64; 31],
-    pub sp: u64,
+    registers: RegisterFile,
     pub pc: u64,
     condition_flags: flags::ConditionFlags,
     pub tpidr_el0: u64,
@@ -160,9 +187,9 @@ fn shifted(value: u64, kind: u32, amount: u32, wide: bool) -> u64 {
     let value = value & width_mask(wide);
     (match kind {
         0 => value.wrapping_shl(amount),
-        1 => value >> amount,
-        2 if wide => ((value as i64) >> amount) as u64,
-        2 => ((value as u32 as i32) >> amount) as u32 as u64,
+        1 => value.wrapping_shr(amount),
+        2 if wide => (value as i64).wrapping_shr(amount) as u64,
+        2 => (value as u32 as i32).wrapping_shr(amount) as u32 as u64,
         3 if wide => value.rotate_right(amount),
         3 => (value as u32).rotate_right(amount) as u64,
         _ => unreachable!("two-bit shift"),
@@ -174,8 +201,10 @@ impl Cpu {
     /// The normal interpreter slice keeps its deferred flags and decode cache.
     pub fn architectural_state(&self) -> Aarch64State {
         Aarch64State {
-            registers: self.registers,
-            sp: self.sp,
+            registers: self.registers.0[..31]
+                .try_into()
+                .expect("architectural GPR bank"),
+            sp: self.sp(),
             pc: self.pc,
             nzcv: self.nzcv() << 28,
             tpidr_el0: self.tpidr_el0,
@@ -186,8 +215,9 @@ impl Cpu {
         }
     }
     pub fn restore_architectural_state(&mut self, state: &Aarch64State) {
-        self.registers = state.registers;
-        self.sp = state.sp;
+        self.registers.0[..31].copy_from_slice(&state.registers);
+        self.registers[32] = 0;
+        self.set_sp(state.sp);
         self.pc = state.pc;
         self.set_nzcv(state.nzcv >> 28);
         self.tpidr_el0 = state.tpidr_el0;
@@ -218,11 +248,20 @@ impl Cpu {
         self.decoded.stats
     }
     pub fn new(pc: u64, sp: u64) -> Self {
-        Self {
+        let mut cpu = Self {
             pc,
-            sp,
             ..Self::default()
-        }
+        };
+        cpu.set_sp(sp);
+        cpu
+    }
+    #[inline(always)]
+    pub fn sp(&self) -> u64 {
+        self.registers[31]
+    }
+    #[inline(always)]
+    pub fn set_sp(&mut self, value: u64) {
+        self.registers[31] = value;
     }
     /// Register 31 denotes ZR here; SP is selected explicitly by instruction semantics.
     #[inline]
@@ -230,13 +269,13 @@ impl Cpu {
         if index == 31 {
             0
         } else {
-            self.registers[index]
+            self.registers.0[..31][index]
         }
     }
     #[inline]
     pub fn set_x(&mut self, index: usize, value: u64) {
         if index != 31 {
-            self.registers[index] = value;
+            self.registers.0[..31][index] = value;
         }
     }
     /// Exception entry and virtual CPU migration may clear the local monitor.
@@ -260,7 +299,7 @@ impl Cpu {
     #[inline]
     fn reg(&self, index: usize, sp: bool) -> u64 {
         if sp && index == 31 {
-            self.sp
+            self.registers[31]
         } else {
             self.x(index)
         }
@@ -269,7 +308,7 @@ impl Cpu {
     fn put(&mut self, index: usize, value: u64, wide: bool, sp: bool) {
         let value = value & width_mask(wide);
         if sp && index == 31 {
-            self.sp = value;
+            self.registers[31] = value;
         } else {
             self.set_x(index, value);
         }
@@ -493,12 +532,19 @@ impl Cpu {
     /// Borrow only integer registers for a translated native block. Other
     /// architectural state, deferred flags and exclusive reservations stay put.
     pub fn general_registers_mut(&mut self) -> &mut [u64; 31] {
-        &mut self.registers
+        (&mut self.registers.0[..31])
+            .try_into()
+            .expect("architectural GPR bank")
     }
     /// Disjoint existing register banks for a translated FP/SIMD entry. Taking
     /// both at once avoids reborrowing the CPU parent over a live child pointer.
     pub fn native_register_banks_mut(&mut self) -> (&mut [u64; 31], &mut [u128; 32]) {
-        (&mut self.registers, &mut self.vectors)
+        (
+            (&mut self.registers.0[..31])
+                .try_into()
+                .expect("architectural GPR bank"),
+            &mut self.vectors,
+        )
     }
     /// Raw native-entry banks derived directly from one whole-CPU grant, without
     /// creating a narrower register-array reference. Native system instructions
@@ -531,8 +577,11 @@ impl Cpu {
     pub fn set_interpreter_data_tlb(&mut self, enabled: bool) {
         self.execution.interpreter_data_tlb = enabled;
     }
+    pub fn set_interpreter_cooperative(&mut self, enabled: bool) {
+        self.execution.interpreter_cooperative = enabled;
+    }
     pub fn run_slice(&mut self, memory: &mut impl CpuMemory, budget: u64) -> SliceOutcome {
-        self.run_slice_with_engine(memory, budget, None)
+        self.run_slice_with_engine(memory, budget, None, false)
     }
     pub fn run_with_engine(
         &mut self,
@@ -540,20 +589,21 @@ impl Cpu {
         memory: &mut impl CpuMemory,
         budget: u64,
     ) -> SliceOutcome {
-        self.run_slice_with_engine(memory, budget, Some(engine))
+        self.run_slice_with_engine(memory, budget, Some(engine), false)
     }
     fn run_slice_with_engine(
         &mut self,
         memory: &mut impl CpuMemory,
         budget: u64,
         engine: Option<&mut Engine>,
+        cooperative: bool,
     ) -> SliceOutcome {
         self.fault_retired = 0;
         let scope = trames_compute::Scope::new(self.fpcr, self.fpsr);
         let result = if let Some(engine) = engine {
-            self.run_worker_cached(engine, &mut *memory.cpu_slice(), budget)
+            self.run_worker_cached(engine, &mut *memory.cpu_slice(), budget, cooperative)
         } else {
-            self.run_cached(&mut *memory.cpu_slice(), budget)
+            self.run_cached(&mut *memory.cpu_slice(), budget, cooperative)
         };
         self.fpsr |= trames_compute::status();
         drop(scope);
@@ -708,10 +758,10 @@ mod tests {
             ..Cpu::default()
         };
         c.step(&mut m).unwrap();
-        assert_eq!(c.sp, 16);
+        assert_eq!(c.sp(), 16);
         c.step(&mut m).unwrap();
         assert!(c.flags().z);
-        assert_eq!(c.sp, 16);
+        assert_eq!(c.sp(), 16);
     }
     #[test]
     fn branches_syscall_and_budget() {
@@ -792,7 +842,7 @@ mod tests {
                 assert_eq!(
                     (
                         cpu.pc,
-                        cpu.sp,
+                        cpu.sp(),
                         cpu.nzcv(),
                         cpu.fpcr,
                         cpu.fpsr,
@@ -800,7 +850,7 @@ mod tests {
                     ),
                     (
                         before.pc,
-                        before.sp,
+                        before.sp(),
                         before.nzcv(),
                         before.fpcr,
                         before.fpsr,
@@ -1077,10 +1127,10 @@ impl trames_engine::Cpu for Cpu {
         Self::new(pc, sp)
     }
     fn sp(&self) -> u64 {
-        self.sp
+        self.registers[31]
     }
     fn set_sp(&mut self, value: u64) {
-        self.sp = value;
+        self.registers[31] = value;
     }
     fn set_pc(&mut self, value: u64) {
         self.pc = value;
@@ -1122,6 +1172,20 @@ impl trames_engine::Cpu for Cpu {
         budget: u64,
     ) -> SliceOutcome {
         self.run_with_engine(engine, memory, budget)
+    }
+    fn run_scheduled(
+        &mut self,
+        engine: &mut Engine,
+        memory: &mut trames_memory::parallel::View,
+        budget: u64,
+        precise: bool,
+    ) -> SliceOutcome {
+        self.run_slice_with_engine(
+            memory,
+            budget,
+            Some(engine),
+            !precise && self.execution.interpreter_cooperative,
+        )
     }
     fn run_parallel(
         &mut self,

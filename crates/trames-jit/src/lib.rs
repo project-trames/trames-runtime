@@ -531,10 +531,10 @@ impl Backend for Cpu {
         <trames_interpreter::Cpu as Backend>::counter_frequency()
     }
     fn sp(&self) -> u64 {
-        self.inner.sp
+        self.inner.sp()
     }
     fn set_sp(&mut self, value: u64) {
-        self.inner.sp = value;
+        self.inner.set_sp(value);
     }
     fn set_pc(&mut self, value: u64) {
         self.inner.pc = value;

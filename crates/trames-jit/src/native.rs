@@ -412,7 +412,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
         cpu.fpsr |= floating.guest_status as u32;
     }
     cpu.pc = op.pc();
-    cpu.sp = frame.frame.sp;
+    cpu.set_sp(frame.frame.sp);
     // Any checked call can prepare COW/storage or replace CPU aliases. Discard
     // all earlier loans before reborrowing Memory; only this call's final export
     // survives. Stores also populate the read slot after actual write admission.
@@ -425,7 +425,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
         0
     };
     let result = op.execute(cpu, memory);
-    frame.frame.sp = cpu.sp;
+    frame.frame.sp = cpu.sp();
     let next = match result {
         Ok(direct) => {
             frame.stats.instructions += 1;
@@ -1207,7 +1207,7 @@ impl Cache {
             epochs: [std::ptr::null(); 3],
             expected: [0; 3],
             link_pcs: self.link_pcs.as_ptr(),
-            sp: cpu.sp,
+            sp: cpu.sp(),
             nzcv: (cpu.nzcv() as u64) << 28,
         };
         let mut mode = if epochs.is_some() { 8 } else { 0 };
@@ -1573,7 +1573,7 @@ impl Cache {
         self.links_stats.entries += 1;
         self.links_stats.linked_blocks += frame.blocks.saturating_sub(1);
         cpu.pc = frame.pc;
-        cpu.sp = frame.sp;
+        cpu.set_sp(frame.sp);
         cpu.set_nzcv((frame.nzcv >> 28) as u32);
         if frame.last_slot < NO_SLOT {
             self.last = Some(self.handle(frame.last_slot as usize));
@@ -1619,7 +1619,7 @@ impl Cache {
         self.links_stats.entries += 1;
         self.links_stats.linked_blocks += vector_frame.frame.blocks.saturating_sub(1);
         cpu.pc = vector_frame.frame.pc;
-        cpu.sp = vector_frame.frame.sp;
+        cpu.set_sp(vector_frame.frame.sp);
         cpu.set_nzcv((vector_frame.frame.nzcv >> 28) as u32);
         if vector_frame.frame.last_slot < NO_SLOT {
             self.last = Some(self.handle(vector_frame.frame.last_slot as usize));
@@ -1869,7 +1869,7 @@ impl Cache {
         self.links_stats.entries += entries;
         self.links_stats.linked_blocks += fused.frame.blocks.saturating_sub(entries);
         cpu.pc = fused.frame.pc;
-        cpu.sp = fused.frame.sp;
+        cpu.set_sp(fused.frame.sp);
         cpu.set_nzcv((fused.frame.nzcv >> 28) as u32);
         if let Some((error, prefix)) = fused.fault.take() {
             // Consumed only on the wrapper's fault path. The established scalar

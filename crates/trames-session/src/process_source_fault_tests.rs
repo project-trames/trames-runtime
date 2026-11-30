@@ -145,7 +145,7 @@ fn caught_cpu_and_rejected_native_faults_restore_the_original_frame_on_source() 
                 );
                 assert_eq!(root.memory.read_u64(0x1808).unwrap(), fault_address);
                 assert_eq!(root.cpu.x(7), 0x3377);
-                assert_eq!(root.cpu.sp, 0x9000);
+                assert_eq!(root.cpu.sp(), 0x9000);
                 assert_eq!(root.signals.frames, 0);
                 assert_eq!(root.signals.mask, 1 << 12);
                 let log = root
@@ -202,7 +202,7 @@ fn signal_frame_failures_and_bad_sigreturn_finish_on_source_without_stopping_pee
             words(&mut root, 0x4000, &code);
             if kind == 1 {
                 // Actual frame-copy failure, independent of nonlocal unwinds.
-                let page = (root.cpu.sp - 1) & !(trames_memory::PAGE_SIZE - 1);
+                let page = (root.cpu.sp() - 1) & !(trames_memory::PAGE_SIZE - 1);
                 root.memory
                     .protect(
                         page,
@@ -211,7 +211,7 @@ fn signal_frame_failures_and_bad_sigreturn_finish_on_source_without_stopping_pee
                     )
                     .unwrap();
             } else if kind != 4 {
-                root.cpu.sp = 0;
+                root.cpu.set_sp(0);
             }
             if kind != 2 {
                 root.signals.actions.set(

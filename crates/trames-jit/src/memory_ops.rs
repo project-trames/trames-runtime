@@ -836,7 +836,7 @@ impl Operation {
     }
     pub(super) fn operand(&self, cpu: &Cpu) -> (u64, Option<u64>) {
         let base = if self.base_register() == 32 {
-            cpu.sp
+            cpu.sp()
         } else {
             cpu.x(self.rn)
         };
@@ -1145,7 +1145,7 @@ impl Operation {
     fn writeback(&self, cpu: &mut Cpu, writeback: Option<u64>) {
         if let Some(value) = writeback {
             if self.rn == 31 {
-                cpu.sp = value;
+                cpu.set_sp(value);
             } else {
                 cpu.set_x(self.rn, value);
             }

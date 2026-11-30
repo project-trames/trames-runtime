@@ -197,3 +197,11 @@ page loans and fixed-width load/store handlers. It needs no executable memory or
 executable-write, userfault and unsupported providers retain checked memory
 operations. Setting it false selects the original checked handlers at code-page
 admission; no flag lookup occurs on a TLB hit.
+
+`interpreter_cooperative = true` allows an unbounded worker session to settle
+scheduling credit at backedges, external targets and page sentinels. Forward-only
+progress may execute at most 1023 extra instructions; zero credit executes none.
+Public explicit-budget entry points, finite worker limits, debugger steps and
+active perf pacing retain exact retirement. Setting it false also makes ordinary
+worker credit exact. This changes the existing interpreter's scheduling policy,
+without selecting another backend.

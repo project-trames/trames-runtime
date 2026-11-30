@@ -1150,7 +1150,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     &mut engine,
                                     work.memory.as_deref_mut().expect("worker view"),
                                     budget,
-                                    stepping || work.control.precise_budget(),
+                                    stepping || work.control.precise_budget() || perf_budget.is_some(),
                                 );
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
                                     perf_pacing.observe(*instructions,at.elapsed());
@@ -5087,7 +5087,7 @@ mod tests {
             assert_eq!(done.instructions, budget);
             assert_eq!(control.remaining.load(Ordering::Relaxed), 0);
             assert_eq!(done.cpu.x(19), 0x1234);
-            assert_eq!(done.cpu.sp, 0x3000);
+            assert_eq!(done.cpu.sp(), 0x3000);
             assert_eq!(done.cpu.tpidr_el0, 0x5678);
             assert_eq!(done.cpu.fpcr, 0x400000);
             assert_eq!(done.cpu.fpsr, 17);

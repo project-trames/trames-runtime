@@ -2,6 +2,7 @@
 //! NZCV is architectural state, but its four bits need not be computed together.
 use super::{Cpu, Flags};
 
+#[repr(u8)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     #[default]
@@ -25,6 +26,27 @@ pub(super) struct ConditionFlags {
 }
 
 impl ConditionFlags {
+    #[inline(always)]
+    pub(super) fn parts(self) -> (u32, u64, u64) {
+        (
+            self.kind as u32 | ((self.n as u32) << 8) | ((self.z as u32) << 9),
+            self.left,
+            self.right,
+        )
+    }
+    #[inline(always)]
+    pub(super) fn from_parts(kind: u32, left: u64, right: u64) -> Self {
+        // SAFETY: these private tail arguments originate only from parts().
+        let recipe = unsafe { std::mem::transmute::<u8, Kind>(kind as u8) };
+        Self {
+            kind: recipe,
+            left,
+            right,
+            n: kind & 256 != 0,
+            z: kind & 512 != 0,
+        }
+    }
+
     #[inline]
     pub(super) fn set(&mut self, value: u32) {
         self.left = (value & 15) as u64;
@@ -74,7 +96,7 @@ impl ConditionFlags {
     pub(super) fn carry(&self) -> bool {
         match self.kind {
             Kind::Known => self.left & 2 != 0,
-            Kind::Add32 => self.left + self.right > u32::MAX as u64,
+            Kind::Add32 => self.left.wrapping_add(self.right) > u32::MAX as u64,
             Kind::Add64 => self.left.wrapping_add(self.right) < self.left,
             Kind::Sub32 | Kind::Sub64 => self.left >= self.right,
         }

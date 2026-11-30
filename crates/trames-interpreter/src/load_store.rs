@@ -660,7 +660,7 @@ impl Cpu {
     }
     pub(super) fn sp_or_x(&mut self, reg: usize, value: u64) {
         if reg == 31 {
-            self.sp = value;
+            self.set_sp(value);
         } else {
             self.set_x(reg, value);
         }
@@ -693,11 +693,11 @@ mod tests {
             cpu.set_x(0, 0x12345678);
             cpu.set_x(1, 0x2fff);
             cpu.set_exclusive(0x2000, 8, memory.revision() as u128);
-            let before = (cpu.registers, cpu.sp, cpu.exclusive, memory.revision());
+            let before = (cpu.registers, cpu.sp(), cpu.exclusive, memory.revision());
             assert!(cpu.step(&mut memory).is_err(), "{word:08x}");
             assert_eq!(cpu.pc, 0x1000);
             assert_eq!(
-                (cpu.registers, cpu.sp, cpu.exclusive, memory.revision()),
+                (cpu.registers, cpu.sp(), cpu.exclusive, memory.revision()),
                 before
             );
             assert_eq!(memory.read_u64(0x2000).unwrap(), 0);

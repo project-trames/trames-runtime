@@ -391,7 +391,7 @@ impl SpanPlan {
         let mut bases = [0; 4];
         for (i, span) in self.spans.iter().enumerate() {
             let base = if span.base == 32 {
-                cpu.sp
+                cpu.sp()
             } else {
                 cpu.x(span.base as usize)
             };
@@ -429,7 +429,7 @@ impl SpanPlan {
         let mut lengths = [0; 4];
         for (i, span) in self.spans.iter().enumerate() {
             let base = if span.base == 32 {
-                cpu.sp
+                cpu.sp()
             } else {
                 cpu.x(span.base as usize)
             };

@@ -368,7 +368,7 @@ impl Loop {
                 epochs: [std::ptr::null(); 3],
                 expected: [0; 3],
                 link_pcs: std::ptr::null(),
-                sp: cpu.sp,
+                sp: cpu.sp(),
                 nzcv: (cpu.nzcv() as u64) << 28,
             },
             pointers: [0; BASES],
@@ -376,7 +376,7 @@ impl Loop {
         };
         for (i, base) in self.bases.iter().enumerate() {
             let value = if base.guest == 32 {
-                cpu.sp
+                cpu.sp()
             } else {
                 cpu.x(base.guest as usize)
             };
@@ -468,7 +468,7 @@ impl Loop {
         } else {
             invoke(None)
         };
-        cpu.sp = context.frame.sp;
+        cpu.set_sp(context.frame.sp);
         cpu.set_nzcv((context.frame.nzcv >> 28) as u32);
         let done = if complete {
             iterations - cpu.x(self.complete.as_ref().unwrap().0 as usize)
@@ -496,7 +496,7 @@ impl Loop {
                 .wrapping_add((done as i64).wrapping_mul(base.stride) as u64)
                 .wrapping_add(fault.map_or(0, |f| f.offsets[i]) as u64);
             if base.guest == 32 {
-                cpu.sp = value;
+                cpu.set_sp(value);
             } else {
                 cpu.set_x(base.guest as usize, value);
             }

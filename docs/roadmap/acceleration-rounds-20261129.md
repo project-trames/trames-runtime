@@ -63,7 +63,14 @@ unchanged within earlier rounds:
   integer and checked-mode regressions remain recorded. Full performance targets
   fail; continue Phase 2 under the best-effort policy. See
   [receipt](../validation/interpreter-data-tlb-20261130.md).
-- Interpreter Phase 2: pending register file, compact decode and zero-count dispatch.
+- Interpreter Phase 2: 34-slot register roles, 16-byte decode rows/cold words,
+  pointer-counted traces, register-carried flags, exact cold drain and default-on
+  cooperative scheduling delivered. Apple/Linux 66 interpreter units and both
+  six-million-step small-stack cases pass; real concurrent worker exact quotas
+  pass. Micro speedup is 1.01–2.06x against Phase 1, matched gzip 1.987x/1.988x.
+  Full 5–8x-native memory and cumulative 64KiB code-growth aims still fail.
+  Extended compare/LUT tails retain frames. See
+  [receipt](../validation/interpreter-compact-traces-20261130.md).
 - Interpreter Phase 3: pending high-frequency fallback handlers.
 - Interpreter Phase 4: pending macro-op fusion and full performance acceptance.
 - Thunk/Vulkan Phase 0: pending clock/query/cache and uncontended lease fixes.

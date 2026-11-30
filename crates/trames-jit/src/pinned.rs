@@ -1342,7 +1342,7 @@ unsafe extern "C" fn access<
     let memory = unsafe { &mut *f.memory };
     let op = unsafe { &*f.operation };
     cpu.pc = op.pc();
-    cpu.sp = f.sp;
+    cpu.set_sp(f.sp);
     cpu.set_nzcv((f.nzcv >> 28) as u32);
     cpu.fpsr |= f.guest_status as u32 & 0x0800009f;
     if HARDWARE && (!f.stable || op.exclusive.is_some()) {
@@ -1407,7 +1407,7 @@ unsafe extern "C" fn access<
         f.pc = cpu.pc;
         f.last_slot = NO_SLOT;
     }
-    f.sp = cpu.sp;
+    f.sp = cpu.sp();
     f.cold = COLD.map(|r| cpu.x(r as usize));
     f.guest_status = (cpu.fpsr & 0x0800009f) as u64;
     let (registers, vectors) = cpu.native_register_pointers();
@@ -1445,7 +1445,7 @@ unsafe extern "C" fn admit_spans<M: CpuMemory>(pointer: *mut Frame<M>) {
     let memory = unsafe { &mut *f.memory };
     let plan = unsafe { &*f.span_plan };
     cpu.pc = plan.pc;
-    cpu.sp = f.sp;
+    cpu.set_sp(f.sp);
     cpu.set_nzcv((f.nzcv >> 28) as u32);
     cpu.fpsr |= f.guest_status as u32 & 0x0800009f;
     if let Some((entry, biases)) = plan.cached_borrow(cpu, memory, unsafe { &*f.session }) {
@@ -1482,7 +1482,7 @@ fn prepare<M: CpuMemory>(
     let (pc, nzcv, sp, control, status) = (
         cpu.pc,
         (cpu.nzcv() as u64) << 28,
-        cpu.sp,
+        cpu.sp(),
         cpu.fpcr,
         cpu.fpsr,
     );
@@ -1630,7 +1630,7 @@ pub(super) fn execute<M: CpuMemory>(
     let frame = unsafe { &mut *p };
     let cpu = unsafe { &mut *frame.cpu };
     cpu.pc = frame.pc;
-    cpu.sp = frame.sp;
+    cpu.set_sp(frame.sp);
     cpu.set_nzcv((frame.nzcv >> 28) as u32);
     cpu.fpsr |= frame.guest_status as u32 & 0x0800009f;
     if cache.statistics {

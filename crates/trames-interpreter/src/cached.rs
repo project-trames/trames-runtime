@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded, lazily decoded code pages. No executable memory or host guest pointers.
 use super::data_tlb::DataTlb;
+mod compact;
+use compact::CompactInst;
+mod dispatch;
 use super::{
     extended::{logical_mask, ones, rotate},
     flags::ConditionFlags,
     shifted, sign_extend, width_mask, Cpu, CpuFault, Event, SliceOutcome,
 };
+use dispatch::TailExit;
 use std::rc::Rc;
 use trames_memory::{CpuMemory, PAGE_SIZE};
 
@@ -14,7 +18,8 @@ const WAYS: usize = 2;
 const SETS: usize = SLOTS / WAYS;
 const PAGE_WORDS: usize = PAGE_SIZE as usize / 4;
 
-/// A decoded five-bit register field. Only `decode` constructs this type.
+/// A resolved scalar slot or original five-bit vector/immediate field.
+/// Only cold decoding and its private compact representation construct it.
 #[derive(Clone, Copy, Debug)]
 struct Register(u8);
 impl Register {
@@ -23,12 +28,12 @@ impl Register {
     }
     #[inline(always)]
     fn index(self) -> usize {
-        debug_assert!(self.0 < 32);
-        // SAFETY: the private constructor masks to five bits. Cached operands
-        // are never populated from guest data except through that constructor.
+        debug_assert!(self.0 < 34);
+        // SAFETY: cold decoding starts with a five-bit field, then resolves
+        // scalar ZERO/SINK to 32/33. Compact rows preserve those validated slots.
         // This describes an already validated index; public Cpu register access
         // and guest memory permissions retain their normal checks.
-        unsafe { std::hint::assert_unchecked(self.0 < 32) };
+        unsafe { std::hint::assert_unchecked(self.0 < 34) };
         self.0 as usize
     }
 }
@@ -501,6 +506,83 @@ impl Instruction {
             wide,
             op,
         }
+        .resolved_slots()
+    }
+    // Register roles are fixed once, before publishing a decoded instruction.
+    fn resolved_slots(mut self) -> Self {
+        let source = |r: Register, sp: bool| Register(if r.0 == 31 && !sp { 32 } else { r.0 });
+        let destination = |r: Register, sp: bool| Register(if r.0 == 31 && !sp { 33 } else { r.0 });
+        let old_rd = self.rd;
+        let mut base_sp = false;
+        let mut destination_sp = false;
+        let mut rd_source = false;
+        let mut vector_rd = false;
+        let mut immediate_rm = false;
+        match &mut self.op {
+            Op::AddImmediate { .. } => {
+                base_sp = true;
+                destination_sp = true;
+            }
+            Op::FlagsImmediate { .. } => base_sp = true,
+            Op::LogicalImmediate { opc, .. } => destination_sp = *opc != 3,
+            Op::AddExtended { flags, .. } => {
+                base_sp = true;
+                destination_sp = !*flags;
+            }
+            Op::Move { .. } => self.rn = source(old_rd, false),
+            Op::Bitfield { .. } => self.rm = source(old_rd, false),
+            Op::Compare { immediate, .. } => immediate_rm = *immediate,
+            Op::Multiply { ra, .. } => *ra = source(*ra, false),
+            Op::CompareBranch { .. } | Op::TestBranch { .. } => rd_source = true,
+            Op::MemoryImmediate { opc, vector, .. }
+            | Op::CheckedMemoryImmediate { opc, vector, .. } => {
+                base_sp = true;
+                vector_rd = *vector;
+                rd_source = *opc == 0;
+            }
+            Op::Pair {
+                load,
+                vector,
+                second,
+                ..
+            }
+            | Op::CheckedPair {
+                load,
+                vector,
+                second,
+                ..
+            } => {
+                base_sp = true;
+                vector_rd = *vector;
+                rd_source = !*load;
+                if !*vector {
+                    *second = if *load {
+                        destination(*second, false)
+                    } else {
+                        source(*second, false)
+                    };
+                }
+            }
+            Op::CompareRegistersBranch(branch) => {
+                branch.register = source(Register(branch.register), false).0;
+                if !branch.immediate() {
+                    branch.operand = source(Register(branch.operand), false).0;
+                }
+            }
+            _ => {}
+        }
+        self.rd = if vector_rd {
+            old_rd
+        } else if rd_source {
+            source(old_rd, false)
+        } else {
+            destination(old_rd, destination_sp)
+        };
+        self.rn = source(self.rn, base_sp);
+        if !immediate_rm {
+            self.rm = source(self.rm, false);
+        }
+        self
     }
     #[inline]
     fn may_write_code(&self) -> bool {
@@ -556,41 +638,14 @@ impl Instruction {
 }
 
 #[derive(Debug)]
-struct Entry {
-    generation: u64,
-    instruction: Instruction,
-}
-impl Clone for Entry {
-    fn clone(&self) -> Self {
-        Self {
-            generation: self.generation,
-            instruction: self.instruction,
-        }
-    }
-}
-impl Default for Entry {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            instruction: Instruction {
-                word: 0,
-                rd: Register::decode(0),
-                rn: Register::decode(0),
-                rm: Register::decode(0),
-                wide: false,
-                op: Op::Fallback,
-            },
-        }
-    }
-}
-#[derive(Debug)]
 struct CodePage {
     base: u64,
     identity: (u64, u64, u64),
     checked: (u64, u64, u64),
-    generation: u64,
+    generation: u16,
     fast_memory: bool,
-    instructions: Box<[Entry; PAGE_WORDS]>,
+    instructions: Box<[CompactInst; PAGE_WORDS + 1]>,
+    words: Box<[u32; PAGE_WORDS]>,
 }
 impl CodePage {
     #[cold]
@@ -611,18 +666,20 @@ impl CodePage {
         } else {
             instruction.checked_memory()
         };
-        self.instructions[slot].instruction = instruction;
-        self.instructions[slot].generation = self.generation;
+        self.words[slot] = word;
+        self.instructions[slot] = CompactInst::pack(instruction, self.generation);
         stats.instructions += 1;
         // Form pairs only from words that have actually executed.
         // No lookahead fetch can move a fault before its reached PC.
         if slot != 0 && self.instructions[slot - 1].generation == self.generation {
-            let previous = &mut self.instructions[slot - 1];
-            previous.instruction = previous.instruction.followed_by(instruction);
+            let previous = self.instructions[slot - 1].expand::<255>(self.words[slot - 1]);
+            self.instructions[slot - 1] =
+                CompactInst::pack(previous.followed_by(instruction), self.generation);
         }
         if slot + 1 < PAGE_WORDS && self.instructions[slot + 1].generation == self.generation {
-            let instruction = instruction.followed_by(self.instructions[slot + 1].instruction);
-            self.instructions[slot].instruction = instruction;
+            let instruction = instruction
+                .followed_by(self.instructions[slot + 1].expand::<255>(self.words[slot + 1]));
+            self.instructions[slot] = CompactInst::pack(instruction, self.generation);
         }
         Ok(())
     }
@@ -713,6 +770,7 @@ impl Cache {
                     }
                     page.generation = 1;
                 }
+                page.instructions[PAGE_WORDS] = CompactInst::sentinel(page.generation);
             } else {
                 self.slots[slot] = Some(Box::new(CodePage {
                     base,
@@ -720,10 +778,19 @@ impl Cache {
                     checked,
                     generation: 1,
                     fast_memory,
-                    instructions: vec![Entry::default(); PAGE_WORDS]
+                    instructions: {
+                        let mut rows: Box<[CompactInst; PAGE_WORDS + 1]> =
+                            vec![CompactInst::default(); PAGE_WORDS + 1]
+                                .into_boxed_slice()
+                                .try_into()
+                                .expect("fixed code page");
+                        rows[PAGE_WORDS] = CompactInst::sentinel(1);
+                        rows
+                    },
+                    words: vec![0; PAGE_WORDS]
                         .into_boxed_slice()
                         .try_into()
-                        .expect("fixed code page"),
+                        .expect("fixed cold words"),
                 }));
             }
         }
@@ -734,11 +801,32 @@ impl Cache {
 }
 
 impl Cpu {
+    #[inline(always)]
+    fn slot_read(&self, slot: usize) -> u64 {
+        // SAFETY: only the private resolved/compact decoder supplies slots.
+        unsafe { *self.registers.0.get_unchecked(slot) }
+    }
+    #[inline(always)]
+    fn slot_write(&mut self, slot: usize, value: u64) {
+        // SAFETY: destinations are X0..X30, SP or SINK, never ZERO.
+        unsafe {
+            *self.registers.0.get_unchecked_mut(slot) = value;
+        }
+    }
+    #[inline(always)]
+    fn slot_reg(&self, slot: usize, _sp: bool) -> u64 {
+        self.slot_read(slot)
+    }
+    #[inline(always)]
+    fn slot_put(&mut self, slot: usize, value: u64, wide: bool, _sp: bool) {
+        self.slot_write(slot, value & width_mask(wide));
+    }
     pub(super) fn run_worker_cached(
         &mut self,
         engine: &mut super::Engine,
         memory: &mut impl CpuMemory,
         budget: u64,
+        cooperative: bool,
     ) -> SliceOutcome {
         // One cache per existing execution owner, not per Linux task. No TLS,
         // cross-worker lock, or new thread is needed. Memory identities include
@@ -750,11 +838,16 @@ impl Cpu {
             self.decoded.data = None;
         }
         engine.decoded.stats = self.decoded.stats;
-        let result = self.execute_cached(memory, budget, &mut engine.decoded);
+        let result = self.execute_cached(memory, budget, &mut engine.decoded, cooperative);
         self.decoded.stats = engine.decoded.stats;
         result
     }
-    pub(super) fn run_cached(&mut self, memory: &mut impl CpuMemory, budget: u64) -> SliceOutcome {
+    pub(super) fn run_cached(
+        &mut self,
+        memory: &mut impl CpuMemory,
+        budget: u64,
+        cooperative: bool,
+    ) -> SliceOutcome {
         // Move the derived cache out once per slice; architectural state stays
         // directly accessible throughout execution, with no copy or FFI bounce.
         let mut cache = std::mem::replace(
@@ -766,7 +859,7 @@ impl Cpu {
                 stats: super::DecodeStats::default(),
             },
         );
-        let result = self.execute_cached(memory, budget, &mut cache);
+        let result = self.execute_cached(memory, budget, &mut cache, cooperative);
         self.decoded = cache;
         result
     }
@@ -775,6 +868,7 @@ impl Cpu {
         memory: &mut M,
         budget: u64,
         cache: &mut Cache,
+        cooperative: bool,
     ) -> SliceOutcome {
         // Initialize once per execution slice, outside hot code-page lookups.
         if cache.slots.is_empty() && budget != 0 {
@@ -797,21 +891,15 @@ impl Cpu {
         let _loan = data
             .as_ref()
             .map(|data| DataTlb::borrow(data, memory.interpreter_stable()));
-        let handlers = &MemoryHandlers::<M>::FAST;
-        let mut flags = self.condition_flags;
-        let result =
-            self.cached_slice(memory, budget, cache, &mut flags, data.as_deref(), handlers);
-        self.condition_flags = flags;
-        result
+        self.cached_slice(memory, budget, cache, data.as_deref(), cooperative)
     }
     fn cached_slice<M: CpuMemory>(
         &mut self,
         memory: &mut M,
         budget: u64,
         cache: &mut Cache,
-        flags: &mut ConditionFlags,
         data: Option<&DataTlb>,
-        handlers: &MemoryHandlers<M>,
+        cooperative: bool,
     ) -> SliceOutcome {
         let mut executed = 0;
         while executed < budget {
@@ -833,17 +921,15 @@ impl Cpu {
                     return self.slice_fault(CpuFault::Memory { pc: self.pc, error }, executed)
                 }
             };
-            let mut state = TailState {
-                cpu: self,
+            match dispatch::run(
+                self,
                 memory,
-                flags,
                 page,
                 stats,
-                budget,
+                (budget - executed, executed),
                 data,
-                handlers,
-            };
-            match tail_enter(&mut state, 0, executed) {
+                cooperative,
+            ) {
                 TailExit::Page(count) => executed = count,
                 TailExit::Stop(outcome) => return outcome,
             }
@@ -862,8 +948,8 @@ impl Cpu {
         memory: &mut M,
         remaining: u64,
         flags: &mut ConditionFlags,
-    ) -> Result<(Event, u64), CpuFault> {
-        let pc = self.pc;
+        pc: u64,
+    ) -> Result<(Event, u64, u64), CpuFault> {
         let mut next = pc.wrapping_add(4);
         let mut count = 1;
         let (rd, rn, rm) = (ins.rd.index(), ins.rn.index(), ins.rm.index());
@@ -872,18 +958,17 @@ impl Cpu {
         match ins.op {
             Op::Nop if TAG == 0 => {}
             Op::Svc if TAG == 1 => {
-                self.pc = next;
-                return Ok((Event::Syscall, 1));
+                return Ok((Event::Syscall, 1, next));
             }
             Op::Move { opc, shift, value } if TAG == 2 => {
                 let value = match opc {
                     0 => !value,
                     2 => value,
-                    _ => (self.x(rd) & !(0xffffu64 << shift)) | value,
+                    _ => (self.slot_read(rn) & !(0xffffu64 << shift)) | value,
                 };
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
             }
-            Op::Address { immediate } if TAG == 3 => self.set_x(
+            Op::Address { immediate } if TAG == 3 => self.slot_write(
                 rd,
                 if wide {
                     (pc & !4095).wrapping_add(immediate << 12)
@@ -892,11 +977,11 @@ impl Cpu {
                 },
             ),
             Op::AddImmediate { value } if TAG == 4 => {
-                self.put(rd, self.reg(rn, true).wrapping_add(value), wide, true);
+                self.slot_put(rd, self.slot_reg(rn, true).wrapping_add(value), wide, true);
             }
             Op::FlagsImmediate { sub, value } if TAG == 5 => {
-                let value = flags.calculate(self.reg(rn, true), value, sub, true, wide);
-                self.put(rd, value, wide, false);
+                let value = flags.calculate(self.slot_reg(rn, true), value, sub, true, wide);
+                self.slot_put(rd, value, wide, false);
             }
             Op::AddShift {
                 sub,
@@ -905,13 +990,13 @@ impl Cpu {
                 amount,
             } if TAG == 6 => {
                 let value = flags.calculate(
-                    self.x(rn),
-                    shifted(self.x(rm), kind as u32, amount as u32, wide),
+                    self.slot_read(rn),
+                    shifted(self.slot_read(rm), kind as u32, amount as u32, wide),
                     sub,
                     set_flags,
                     wide,
                 );
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
             }
             Op::FlagsBranch {
                 value,
@@ -922,14 +1007,14 @@ impl Cpu {
                 kind,
                 amount,
             } if TAG == 7 => {
-                let left = self.reg(rn, immediate);
+                let left = self.slot_reg(rn, immediate);
                 let right = if immediate {
                     value
                 } else {
-                    shifted(self.x(rm), kind as u32, amount as u32, wide)
+                    shifted(self.slot_read(rm), kind as u32, amount as u32, wide)
                 };
                 let value = flags.calculate(left, right, sub, true, wide);
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
                 if remaining >= 2 {
                     next = if flags.condition(condition as u32) {
                         next.wrapping_add(offset)
@@ -945,7 +1030,7 @@ impl Cpu {
                 kind,
                 amount,
             } if TAG == 8 => {
-                let rhs = shifted(self.x(rm), kind as u32, amount as u32, wide);
+                let rhs = shifted(self.slot_read(rm), kind as u32, amount as u32, wide);
                 self.decoded_logical(ins, if invert { !rhs } else { rhs }, opc, false, flags);
             }
             Op::LogicalImmediate { opc, value } if TAG == 9 => {
@@ -958,18 +1043,28 @@ impl Cpu {
                 wmask,
                 tmask,
             } if TAG == 10 => {
-                let value = rotate(self.x(rn) & mask, r as u32, if wide { 64 } else { 32 });
+                let input = self.slot_read(rn) & mask;
+                let value = if wide {
+                    input.rotate_right(r as u32)
+                } else {
+                    (input as u32).rotate_right(r as u32) as u64
+                };
                 let value = match opc {
                     0 => {
-                        let top = if self.x(rn) & (1 << s) != 0 { mask } else { 0 };
+                        let top = if self.slot_read(rn) & (1 << s) != 0 {
+                            mask
+                        } else {
+                            0
+                        };
                         (top & !tmask) | (value & wmask & tmask)
                     }
                     1 => {
-                        (self.x(rd) & !tmask) | (((self.x(rd) & !wmask) | (value & wmask)) & tmask)
+                        (self.slot_read(rm) & !tmask)
+                            | (((self.slot_read(rm) & !wmask) | (value & wmask)) & tmask)
                     }
                     _ => value & wmask & tmask,
                 };
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
             }
             Op::Select {
                 condition,
@@ -977,16 +1072,20 @@ impl Cpu {
                 increment,
             } if TAG == 11 => {
                 let value = if flags.condition(condition as u32) {
-                    self.x(rn)
+                    self.slot_read(rn)
                 } else {
-                    let value = if invert { !self.x(rm) } else { self.x(rm) };
+                    let value = if invert {
+                        !self.slot_read(rm)
+                    } else {
+                        self.slot_read(rm)
+                    };
                     if increment {
                         value.wrapping_add(1)
                     } else {
                         value
                     }
                 };
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
             }
             Op::AddExtended {
                 sub,
@@ -995,20 +1094,20 @@ impl Cpu {
                 bits,
                 amount,
             } if TAG == 12 => {
-                let rhs = self.x(rm) & ones(bits as u32);
+                let rhs = self.slot_read(rm) & ones(bits as u32);
                 let rhs = if signed {
                     sign_extend(rhs, bits as u32)
                 } else {
                     rhs
                 };
                 let value = flags.calculate(
-                    self.reg(rn, true),
+                    self.slot_reg(rn, true),
                     rhs.wrapping_shl(amount as u32),
                     sub,
                     set_flags,
                     wide,
                 );
-                self.put(rd, value, wide, !set_flags);
+                self.slot_put(rd, value, wide, !set_flags);
             }
             Op::Compare {
                 condition,
@@ -1018,8 +1117,12 @@ impl Cpu {
             } if TAG == 13 => {
                 if flags.condition(condition as u32) {
                     flags.calculate(
-                        self.x(rn),
-                        if immediate { rm as u64 } else { self.x(rm) },
+                        self.slot_read(rn),
+                        if immediate {
+                            rm as u64
+                        } else {
+                            self.slot_read(rm)
+                        },
                         sub,
                         true,
                         wide,
@@ -1030,61 +1133,69 @@ impl Cpu {
             }
             Op::Multiply { kind, ra, sub } if TAG == 14 => {
                 let product = match kind {
-                    0 => self.x(rn).wrapping_mul(self.x(rm)),
-                    1 => (self.x(rn) as u32 as i32 as i64)
-                        .wrapping_mul(self.x(rm) as u32 as i32 as i64)
+                    0 => self.slot_read(rn).wrapping_mul(self.slot_read(rm)),
+                    1 => (self.slot_read(rn) as u32 as i32 as i64)
+                        .wrapping_mul(self.slot_read(rm) as u32 as i32 as i64)
                         as u64,
-                    5 => (self.x(rn) as u32 as u64) * (self.x(rm) as u32 as u64),
-                    2 => ((self.x(rn) as i64 as i128 * self.x(rm) as i64 as i128) >> 64) as u64,
-                    _ => ((self.x(rn) as u128 * self.x(rm) as u128) >> 64) as u64,
+                    5 => (self.slot_read(rn) as u32 as u64) * (self.slot_read(rm) as u32 as u64),
+                    2 => {
+                        ((self.slot_read(rn) as i64 as i128 * self.slot_read(rm) as i64 as i128)
+                            >> 64) as u64
+                    }
+                    _ => ((self.slot_read(rn) as u128 * self.slot_read(rm) as u128) >> 64) as u64,
                 };
                 let value = if matches!(kind, 2 | 6) {
                     product
                 } else if sub {
-                    self.x(ra.index()).wrapping_sub(product)
+                    self.slot_read(ra.index()).wrapping_sub(product)
                 } else {
-                    self.x(ra.index()).wrapping_add(product)
+                    self.slot_read(ra.index()).wrapping_add(product)
                 };
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
             }
             Op::ShiftVariable { kind } if TAG == 15 => {
-                let amount = (self.x(rm) & if wide { 63 } else { 31 }) as u32;
-                self.put(
+                let amount = (self.slot_read(rm) & if wide { 63 } else { 31 }) as u32;
+                self.slot_put(
                     rd,
-                    shifted(self.x(rn), kind as u32, amount, wide),
+                    shifted(self.slot_read(rn), kind as u32, amount, wide),
                     wide,
                     false,
                 );
             }
             Op::Divide { signed } if TAG == 16 => {
-                let a = self.x(rn) & mask;
-                let b = self.x(rm) & mask;
-                let value = if b == 0 {
+                let a = self.slot_read(rn) & mask;
+                let b = self.slot_read(rm) & mask;
+                let value = if signed && !wide {
+                    let divisor = b as u32 as i32;
+                    if divisor == 0 {
+                        0
+                    } else {
+                        (a as u32 as i32).wrapping_div(divisor) as u32 as u64
+                    }
+                } else if b == 0 {
                     0
-                } else if !signed {
-                    a / b
-                } else if wide {
+                } else if signed {
                     (a as i64).wrapping_div(b as i64) as u64
                 } else {
-                    (a as u32 as i32).wrapping_div(b as u32 as i32) as u32 as u64
+                    a / b
                 };
-                self.put(rd, value, wide, false);
+                self.slot_put(rd, value, wide, false);
             }
             Op::Branch { offset, link } if TAG == 17 => {
                 if link {
-                    self.set_x(30, next);
+                    self.slot_write(30, next);
                 }
                 next = pc.wrapping_add(offset);
             }
             Op::RegisterBranch { link } if TAG == 18 => {
-                let target = self.x(rn);
+                let target = self.slot_read(rn);
                 if link {
-                    self.set_x(30, next);
+                    self.slot_write(30, next);
                 }
                 next = target;
             }
             Op::CompareBranch { offset, nonzero } if TAG == 19 => {
-                if (self.x(rd) & mask != 0) == nonzero {
+                if (self.slot_read(rd) & mask != 0) == nonzero {
                     next = pc.wrapping_add(offset);
                 }
             }
@@ -1093,7 +1204,7 @@ impl Cpu {
                 bit,
                 nonzero,
             } if TAG == 20 => {
-                if (self.x(rd) & (1 << bit) != 0) == nonzero {
+                if (self.slot_read(rd) & (1 << bit) != 0) == nonzero {
                     next = pc.wrapping_add(offset);
                 }
             }
@@ -1115,10 +1226,9 @@ impl Cpu {
                 vector,
             } if TAG == 22 => {
                 if !vector && size == 8 && opc == 2 {
-                    self.pc = next;
-                    return Ok((Event::Continue, 1));
+                    return Ok((Event::Continue, 1, next));
                 }
-                let base = self.reg(rn, true);
+                let base = self.slot_reg(rn, true);
                 let (address, writeback) = match addressing {
                     Addressing::Offset(offset) => (base.wrapping_add(offset), None),
                     Addressing::Pre(offset) => {
@@ -1128,9 +1238,9 @@ impl Cpu {
                     Addressing::Post(offset) => (base, Some(base.wrapping_add(offset))),
                     Addressing::Register { option, shift } => {
                         let index = match option {
-                            2 => self.x(rm) as u32 as u64,
-                            6 => self.x(rm) as u32 as i32 as i64 as u64,
-                            _ => self.x(rm),
+                            2 => self.slot_read(rm) as u32 as u64,
+                            6 => self.slot_read(rm) as u32 as i32 as i64 as u64,
+                            _ => self.slot_read(rm),
                         };
                         (base.wrapping_add(index.wrapping_shl(shift as u32)), None)
                     }
@@ -1150,19 +1260,19 @@ impl Cpu {
                         if opc == 3 {
                             value &= u32::MAX as u64;
                         }
-                        self.set_x(rd, value);
+                        self.slot_write(rd, value);
                     }
                 } else {
                     let value = if vector {
                         self.vectors[rd]
                     } else {
-                        self.x(rd) as u128
+                        self.slot_read(rd) as u128
                     };
                     super::load_store::write_operand(memory, address, size, value)
                         .map_err(fault)?;
                 }
                 if let Some(value) = writeback {
-                    self.put(rn, value, true, true);
+                    self.slot_put(rn, value, true, true);
                 }
             }
             Op::Pair {
@@ -1185,7 +1295,7 @@ impl Cpu {
                 writeback,
                 post,
             } if TAG == 23 => {
-                let base = self.reg(rn, true);
+                let base = self.slot_reg(rn, true);
                 let address = if post {
                     base
                 } else {
@@ -1217,7 +1327,7 @@ impl Cpu {
                         self.vectors[rd] = first;
                         self.vectors[second] = other;
                     } else {
-                        self.set_x(
+                        self.slot_write(
                             rd,
                             if signed {
                                 sign_extend(first as u64, 32)
@@ -1225,7 +1335,7 @@ impl Cpu {
                                 first as u64
                             },
                         );
-                        self.set_x(
+                        self.slot_write(
                             second,
                             if signed {
                                 sign_extend(other as u64, 32)
@@ -1238,12 +1348,12 @@ impl Cpu {
                     let first = if vector {
                         self.vectors[rd]
                     } else {
-                        self.x(rd) as u128
+                        self.slot_read(rd) as u128
                     };
                     let other = if vector {
                         self.vectors[second]
                     } else {
-                        self.x(second) as u128
+                        self.slot_read(second) as u128
                     };
                     match size {
                         4 => memory
@@ -1269,10 +1379,11 @@ impl Cpu {
                     }
                 }
                 if writeback {
-                    self.put(rn, base.wrapping_add(offset), true, true);
+                    self.slot_put(rn, base.wrapping_add(offset), true, true);
                 }
             }
             Op::Memory { .. } if TAG == 24 => {
+                self.pc = pc;
                 if !self.execute_memory(ins.word, memory)? {
                     return Err(CpuFault::Instruction {
                         pc,
@@ -1282,25 +1393,29 @@ impl Cpu {
             }
             Op::CompareRegistersBranch(branch) if TAG == 26 => {
                 if branch.taken(
-                    self.x(branch.register as usize),
-                    self.x((branch.operand & 31) as usize),
+                    self.slot_read(branch.register as usize),
+                    if branch.immediate() {
+                        0
+                    } else {
+                        self.slot_read(branch.operand as usize)
+                    },
                 ) {
                     next = pc.wrapping_add(branch.offset as i64 as u64);
                 }
             }
             Op::Lookup(lookup) if TAG == 27 => self.apply_lookup(lookup),
             Op::Fallback if TAG == 25 => {
+                self.pc = pc;
                 self.condition_flags = *flags;
                 let result = self.execute_instruction(ins.word, memory);
                 *flags = self.condition_flags;
-                return result.map(|event| (event, 1));
+                return result.map(|event| (event, 1, self.pc));
             }
             // SAFETY: tail_next selects this specialization from this exact
             // entry's Op. No code-cache mutation occurs before executing it.
             _ => unsafe { std::hint::unreachable_unchecked() },
         }
-        self.pc = next;
-        Ok((Event::Continue, count))
+        Ok((Event::Continue, count, next))
     }
     #[inline]
     fn decoded_logical(
@@ -1313,9 +1428,9 @@ impl Cpu {
     ) {
         let (rd, rn, wide) = (ins.rd.index(), ins.rn.index(), ins.wide);
         let value = match opc {
-            0 | 3 => self.x(rn) & rhs,
-            1 => self.x(rn) | rhs,
-            _ => self.x(rn) ^ rhs,
+            0 | 3 => self.slot_read(rn) & rhs,
+            1 => self.slot_read(rn) | rhs,
+            _ => self.slot_read(rn) ^ rhs,
         } & width_mask(wide);
         if opc == 3 {
             flags.set(
@@ -1323,138 +1438,13 @@ impl Cpu {
                     | ((value == 0) as u32) << 2,
             );
         }
-        self.put(rd, value, wide, sp);
+        self.slot_put(rd, value, wide, sp);
     }
 }
 
-struct TailState<'a, M: CpuMemory> {
-    cpu: &'a mut Cpu,
-    memory: &'a mut M,
-    flags: &'a mut ConditionFlags,
-    page: &'a mut CodePage,
-    stats: &'a mut super::DecodeStats,
-    budget: u64,
-    data: Option<&'a DataTlb>,
-    handlers: &'a MemoryHandlers<M>,
-}
-type MemoryHandler<M> =
-    for<'a, 'b> extern "rust-preserve-none" fn(&'a mut TailState<'b, M>, usize, u64) -> TailExit;
-struct MemoryHandlers<M: CpuMemory> {
-    single: [[MemoryHandler<M>; 5]; 2],
-    pair: [[MemoryHandler<M>; 3]; 2],
-}
-impl<M: CpuMemory> MemoryHandlers<M> {
-    const FAST: Self = Self {
-        single: [
-            [
-                tail_memory::<M, 1, false>,
-                tail_memory::<M, 2, false>,
-                tail_memory::<M, 4, false>,
-                tail_memory::<M, 8, false>,
-                tail_memory::<M, 16, false>,
-            ],
-            [
-                tail_memory::<M, 1, true>,
-                tail_memory::<M, 2, true>,
-                tail_memory::<M, 4, true>,
-                tail_memory::<M, 8, true>,
-                tail_memory::<M, 16, true>,
-            ],
-        ],
-        pair: [
-            [
-                tail_pair::<M, 8, false>,
-                tail_pair::<M, 16, false>,
-                tail_pair::<M, 32, false>,
-            ],
-            [
-                tail_pair::<M, 8, true>,
-                tail_pair::<M, 16, true>,
-                tail_pair::<M, 32, true>,
-            ],
-        ],
-    };
-}
-
-enum TailExit {
-    Page(u64),
-    Stop(SliceOutcome),
-}
-macro_rules! tail_next {
-    ($state:ident, $executed:ident) => {{
-        let pc = $state.cpu.pc;
-        if $executed >= $state.budget {
-            return TailExit::Stop(SliceOutcome::Yield {
-                instructions: $executed,
-            });
-        }
-        if pc & !(PAGE_SIZE - 1) != $state.page.base {
-            return TailExit::Page($executed);
-        }
-        if pc & 3 != 0 {
-            return TailExit::Stop($state.cpu.slice_fault(
-                CpuFault::Memory {
-                    pc,
-                    error: trames_memory::MemoryError::Alignment(pc),
-                },
-                $executed,
-            ));
-        }
-        let slot = (pc as usize & (PAGE_SIZE as usize - 1)) / 4;
-        if $state.page.instructions[slot].generation != $state.page.generation {
-            become tail_decode($state, slot, $executed);
-        }
-        match $state.page.instructions[slot].instruction.op {
-            Op::Nop => become tail_op::<M, 0>($state, slot, $executed),
-            Op::Svc => become tail_op::<M, 1>($state, slot, $executed),
-            Op::Move { .. } => become tail_op::<M, 2>($state, slot, $executed),
-            Op::Address { .. } => become tail_op::<M, 3>($state, slot, $executed),
-            Op::AddImmediate { .. } => become tail_op::<M, 4>($state, slot, $executed),
-            Op::FlagsImmediate { .. } => become tail_op::<M, 5>($state, slot, $executed),
-            Op::AddShift { .. } => become tail_op::<M, 6>($state, slot, $executed),
-            Op::FlagsBranch { .. } => become tail_op::<M, 7>($state, slot, $executed),
-            Op::LogicalShift { .. } => become tail_op::<M, 8>($state, slot, $executed),
-            Op::LogicalImmediate { .. } => become tail_op::<M, 9>($state, slot, $executed),
-            Op::Bitfield { .. } => become tail_op::<M, 10>($state, slot, $executed),
-            Op::Select { .. } => become tail_op::<M, 11>($state, slot, $executed),
-            Op::AddExtended { .. } => become tail_op::<M, 12>($state, slot, $executed),
-            Op::Compare { .. } => become tail_op::<M, 13>($state, slot, $executed),
-            Op::Multiply { .. } => become tail_op::<M, 14>($state, slot, $executed),
-            Op::ShiftVariable { .. } => become tail_op::<M, 15>($state, slot, $executed),
-            Op::Divide { .. } => become tail_op::<M, 16>($state, slot, $executed),
-            Op::Branch { .. } => become tail_op::<M, 17>($state, slot, $executed),
-            Op::RegisterBranch { .. } => become tail_op::<M, 18>($state, slot, $executed),
-            Op::CompareBranch { .. } => become tail_op::<M, 19>($state, slot, $executed),
-            Op::TestBranch { .. } => become tail_op::<M, 20>($state, slot, $executed),
-            Op::ConditionalBranch { .. } => become tail_op::<M, 21>($state, slot, $executed),
-            Op::CheckedMemoryImmediate { .. } => become tail_op::<M, 22>($state, slot, $executed),
-            Op::CheckedPair { .. } => become tail_op::<M, 23>($state, slot, $executed),
-            Op::MemoryImmediate {
-                size, opc, vector, ..
-            } => {
-                let write = if vector { opc & 1 == 0 } else { opc == 0 };
-                let width = size.trailing_zeros() as usize;
-                // SAFETY: decode admits only 1/2/4/8/16-byte single operands.
-                let handler =
-                    unsafe { *$state.handlers.single[write as usize].get_unchecked(width) };
-                become handler($state, slot, $executed)
-            }
-            Op::Pair { size, load, .. } => {
-                let width = (size.trailing_zeros() as usize).wrapping_sub(2);
-                // SAFETY: decoded pair element widths are exactly 4/8/16 bytes.
-                let handler = unsafe { *$state.handlers.pair[!load as usize].get_unchecked(width) };
-                become handler($state, slot, $executed)
-            }
-            Op::Memory { .. } => become tail_op::<M, 24>($state, slot, $executed),
-            Op::Fallback => become tail_op::<M, 25>($state, slot, $executed),
-            Op::CompareRegistersBranch(_) => become tail_op::<M, 26>($state, slot, $executed),
-            Op::Lookup(_) => become tail_op::<M, 27>($state, slot, $executed),
-        }
-    }};
-}
 #[inline(always)]
 fn memory_address(cpu: &Cpu, ins: &Instruction) -> (u64, Option<u64>) {
-    let base = cpu.reg(ins.rn.index(), true);
+    let base = cpu.slot_reg(ins.rn.index(), true);
     match ins.op {
         Op::MemoryImmediate { addressing, .. } => match addressing {
             Addressing::Offset(n) => (base.wrapping_add(n), None),
@@ -1464,7 +1454,7 @@ fn memory_address(cpu: &Cpu, ins: &Instruction) -> (u64, Option<u64>) {
             }
             Addressing::Post(n) => (base, Some(base.wrapping_add(n))),
             Addressing::Register { option, shift } => {
-                let value = cpu.x(ins.rm.index());
+                let value = cpu.slot_read(ins.rm.index());
                 let index = match option {
                     2 => value as u32 as u64,
                     6 => value as u32 as i32 as i64 as u64,
@@ -1523,292 +1513,6 @@ unsafe fn store_value<const N: usize>(p: *mut u8, value: u128) {
         }
     }
 }
-#[inline(never)]
-extern "rust-preserve-none" fn tail_memory<M: CpuMemory, const N: usize, const WRITE: bool>(
-    state: &mut TailState<'_, M>,
-    slot: usize,
-    executed: u64,
-) -> TailExit {
-    let ins = unsafe { &state.page.instructions.get_unchecked(slot).instruction };
-    let Op::MemoryImmediate { opc, vector, .. } = ins.op else {
-        // SAFETY: only MemoryImmediate dispatch selects this handler.
-        unsafe { std::hint::unreachable_unchecked() }
-    };
-    let (address, writeback) = memory_address(state.cpu, ins);
-    // This handler is selected only by the enabled, loan-owning table.
-    let data = unsafe { state.data.unwrap_unchecked() };
-    let Some(pointer) = data.lookup::<N, WRITE>(address) else {
-        if data.declined(address, WRITE) {
-            become tail_op::<M, 22>(state, slot, executed)
-        }
-        become tail_memory_slow(state, slot, executed)
-    };
-    let rd = ins.rd.index();
-    if WRITE {
-        let value = if N == 16 || vector {
-            state.cpu.vectors[rd]
-        } else {
-            state.cpu.x(rd) as u128
-        };
-        unsafe { store_value::<N>(pointer, value) };
-    } else {
-        let raw = unsafe { load_value::<N>(pointer) };
-        if N == 16 || vector {
-            state.cpu.vectors[rd] = raw;
-        } else {
-            let value = if opc >= 2 {
-                sign_extend(raw as u64, N as u32 * 8)
-            } else {
-                raw as u64
-            };
-            state
-                .cpu
-                .set_x(rd, if opc == 3 { value as u32 as u64 } else { value });
-        }
-    }
-    if let Some(value) = writeback {
-        state.cpu.put(ins.rn.index(), value, true, true);
-    }
-    state.cpu.pc = state.cpu.pc.wrapping_add(4);
-    let executed = executed.wrapping_add(1);
-    tail_next!(state, executed)
-}
-#[inline(never)]
-extern "rust-preserve-none" fn tail_pair<M: CpuMemory, const N: usize, const WRITE: bool>(
-    state: &mut TailState<'_, M>,
-    slot: usize,
-    executed: u64,
-) -> TailExit {
-    let ins = unsafe { &state.page.instructions.get_unchecked(slot).instruction };
-    let Op::Pair {
-        second,
-        vector,
-        signed,
-        ..
-    } = ins.op
-    else {
-        // SAFETY: only Pair dispatch selects this handler.
-        unsafe { std::hint::unreachable_unchecked() }
-    };
-    let (address, writeback) = memory_address(state.cpu, ins);
-    let data = unsafe { state.data.unwrap_unchecked() };
-    let Some(pointer) = data.lookup::<N, WRITE>(address) else {
-        if data.declined(address, WRITE) {
-            become tail_op::<M, 23>(state, slot, executed)
-        }
-        become tail_memory_slow(state, slot, executed)
-    };
-    let rd = ins.rd.index();
-    let second = second.index();
-    if WRITE {
-        let first = if N == 32 || vector {
-            state.cpu.vectors[rd]
-        } else {
-            state.cpu.x(rd) as u128
-        };
-        let other = if N == 32 || vector {
-            state.cpu.vectors[second]
-        } else {
-            state.cpu.x(second) as u128
-        };
-        unsafe {
-            match N {
-                8 => {
-                    store_value::<4>(pointer, first);
-                    store_value::<4>(pointer.add(4), other);
-                }
-                16 => {
-                    store_value::<8>(pointer, first);
-                    store_value::<8>(pointer.add(8), other);
-                }
-                32 => {
-                    store_value::<16>(pointer, first);
-                    store_value::<16>(pointer.add(16), other);
-                }
-                // SAFETY: the static handler tables are selected only for the
-                // matching validated private decoded operation/constant width.
-                _ => std::hint::unreachable_unchecked(),
-            }
-        }
-    } else {
-        let (first, other) = unsafe {
-            match N {
-                8 => (load_value::<4>(pointer), load_value::<4>(pointer.add(4))),
-                16 => (load_value::<8>(pointer), load_value::<8>(pointer.add(8))),
-                32 => (load_value::<16>(pointer), load_value::<16>(pointer.add(16))),
-                // SAFETY: the static handler tables are selected only for the
-                // matching validated private decoded operation/constant width.
-                _ => std::hint::unreachable_unchecked(),
-            }
-        };
-        if N == 32 || vector {
-            state.cpu.vectors[rd] = first;
-            state.cpu.vectors[second] = other;
-        } else {
-            state.cpu.set_x(
-                rd,
-                if signed {
-                    sign_extend(first as u64, 32)
-                } else {
-                    first as u64
-                },
-            );
-            state.cpu.set_x(
-                second,
-                if signed {
-                    sign_extend(other as u64, 32)
-                } else {
-                    other as u64
-                },
-            );
-        }
-    }
-    if let Some(value) = writeback {
-        state.cpu.put(ins.rn.index(), value, true, true);
-    }
-    state.cpu.pc = state.cpu.pc.wrapping_add(4);
-    let executed = executed.wrapping_add(1);
-    tail_next!(state, executed)
-}
-#[cold]
-#[inline(never)]
-extern "rust-preserve-none" fn tail_memory_slow<M: CpuMemory>(
-    state: &mut TailState<'_, M>,
-    slot: usize,
-    executed: u64,
-) -> TailExit {
-    let ins = unsafe { &state.page.instructions.get_unchecked(slot).instruction };
-    let (address, _) = memory_address(state.cpu, ins);
-    let (write, size, pair) = match ins.op {
-        Op::MemoryImmediate {
-            size, opc, vector, ..
-        } => (
-            if vector { opc & 1 == 0 } else { opc == 0 },
-            size as usize,
-            false,
-        ),
-        Op::Pair { size, load, .. } => (!load, size as usize * 2, true),
-        _ => unreachable!(),
-    };
-    let data = unsafe { state.data.unwrap_unchecked() };
-    data.before_checked();
-    let result = if pair {
-        state
-            .cpu
-            .execute_decoded::<M, 23>(ins, state.memory, state.budget - executed, state.flags)
-    } else {
-        state
-            .cpu
-            .execute_decoded::<M, 22>(ins, state.memory, state.budget - executed, state.flags)
-    };
-    if let Err(fault) = result {
-        return TailExit::Stop(state.cpu.slice_fault(fault, executed));
-    }
-    if write && state.memory.instruction_identity() != state.page.checked {
-        return TailExit::Page(executed + 1);
-    }
-    if size <= (PAGE_SIZE - (address & (PAGE_SIZE - 1))) as usize {
-        // SAFETY: canonical access completed and the complete operand is in one
-        // page. The slice loan, cold invalidation and LL/SC boundary own reuse.
-        if let Some(page) = unsafe { state.memory.interpreter_page(address, write) } {
-            data.admit(page);
-        } else {
-            data.decline(address, write);
-        }
-    }
-    let executed = executed.wrapping_add(1);
-    tail_next!(state, executed)
-}
-#[cold]
-#[inline(never)]
-extern "rust-preserve-none" fn tail_decode<M: CpuMemory>(
-    state: &mut TailState<'_, M>,
-    slot: usize,
-    executed: u64,
-) -> TailExit {
-    let pc = state.cpu.pc;
-    if let Some(data) = state.data {
-        data.before_checked();
-    }
-    if let Err(error) = state.page.decode_slot(state.memory, slot, pc, state.stats) {
-        return TailExit::Stop(
-            state
-                .cpu
-                .slice_fault(CpuFault::Memory { pc, error }, executed),
-        );
-    }
-    tail_next!(state, executed)
-}
-#[inline(never)]
-extern "rust-preserve-none" fn tail_enter<M: CpuMemory>(
-    state: &mut TailState<'_, M>,
-    _slot: usize,
-    executed: u64,
-) -> TailExit {
-    tail_next!(state, executed)
-}
-#[inline(never)]
-extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
-    state: &mut TailState<'_, M>,
-    slot: usize,
-    executed: u64,
-) -> TailExit {
-    debug_assert!(slot < PAGE_WORDS && executed < state.budget);
-    // SAFETY: every entry is reached via tail_next, which checks the budget
-    // and derives the slot from the low twelve PC bits, divided by four.
-    unsafe { std::hint::assert_unchecked(slot < PAGE_WORDS && executed < state.budget) };
-    let instruction = &state.page.instructions[slot].instruction;
-    if let Some(data) = state.data {
-        if matches!(TAG, 22 | 23) {
-            data.before_checked();
-        } else if matches!(TAG, 24 | 25) {
-            data.clear();
-        }
-    }
-    let count = match state.cpu.execute_decoded::<M, TAG>(
-        instruction,
-        state.memory,
-        state.budget - executed,
-        state.flags,
-    ) {
-        Ok((Event::Continue, count)) => count,
-        Ok((Event::Yield, _)) => {
-            return TailExit::Stop(SliceOutcome::Yield {
-                instructions: executed,
-            })
-        }
-        Ok((Event::Syscall, _)) => {
-            return TailExit::Stop(SliceOutcome::Syscall {
-                instructions: executed + 1,
-            })
-        }
-        Ok((
-            Event::NativeCall {
-                pc,
-                module,
-                function,
-            },
-            _,
-        )) => {
-            return TailExit::Stop(SliceOutcome::NativeCall {
-                instructions: executed,
-                pc,
-                module,
-                function,
-            })
-        }
-        Err(error) => return TailExit::Stop(state.cpu.slice_fault(error, executed)),
-    };
-    debug_assert!(count <= state.budget - executed);
-    let executed = executed.wrapping_add(count);
-    if matches!(TAG, 22..=25)
-        && instruction.may_write_code()
-        && state.memory.instruction_identity() != state.page.checked
-    {
-        return TailExit::Page(executed);
-    }
-    tail_next!(state, executed)
-}
 
 #[cfg(test)]
 use trames_memory::Memory;
@@ -1841,10 +1545,12 @@ mod tests {
     }
     fn equal(a: &Cpu, b: &Cpu) {
         assert_eq!(a.registers, b.registers);
+        assert_eq!(a.registers[32], 0, "ZERO is immutable");
+        assert_eq!(b.registers[32], 0, "oracle ZERO is immutable");
         assert_eq!(
             (
                 a.pc,
-                a.sp,
+                a.sp(),
                 a.flags(),
                 a.fpcr,
                 a.fpsr,
@@ -1853,7 +1559,7 @@ mod tests {
             ),
             (
                 b.pc,
-                b.sp,
+                b.sp(),
                 b.flags(),
                 b.fpcr,
                 b.fpsr,
@@ -1873,7 +1579,7 @@ mod tests {
         ] {
             let words = [load, 0x91000400, store, 0xf1000442, 0x54ffff81, 0xd4000001];
             for enabled in [false, true] {
-                for budget in 1..=32 {
+                for budget in (1..=32).chain([1024, 2048]) {
                     let mut actual = memory(&words);
                     actual.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
                     let mut expected = actual.clone();
@@ -1919,13 +1625,99 @@ mod tests {
         cpu.set_x(2, 100);
         let mut engine = super::super::Engine::default();
         assert!(matches!(
-            cpu.run_with_engine(&mut engine, &mut a, 501),
+            cpu.run_with_engine(&mut engine, &mut a, 2048),
             SliceOutcome::Syscall { instructions: 501 }
         ));
         assert_eq!(a.read_array::<8>(0x2000).unwrap(), 100u64.to_le_bytes());
         assert_eq!(engine.decoded.data.as_ref().unwrap().declines.get(), 2);
         b.write_array(0x2000, 200u64.to_le_bytes()).unwrap();
         assert_eq!(a.read_array::<8>(0x2000).unwrap(), 200u64.to_le_bytes());
+    }
+    #[test]
+    fn compact_trace_and_exact_drain_agree_at_page_and_credit_boundaries() {
+        for budget in [0, 1, 1023, 1024, 1025, 2047, 2048, 3000, 3001, 3002, 4096] {
+            let mut actual = memory(&[
+                0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+            ]);
+            actual.write_array(0x2000, 0u64.to_le_bytes()).unwrap();
+            let mut expected = actual.clone();
+            let mut cpu = Cpu::new(0x1000, 0x2ff0);
+            cpu.set_x(1, 0x2000);
+            cpu.set_x(2, 600);
+            cpu.set_nzcv(11);
+            let mut oracle = cpu.clone();
+            assert_eq!(
+                format!("{:?}", cpu.run_slice(&mut actual, budget)),
+                format!("{:?}", oracle.run_reference(&mut expected, budget)),
+                "budget {budget}"
+            );
+            equal(&cpu, &oracle);
+            assert_eq!(
+                actual.read_array::<8>(0x2000).unwrap(),
+                expected.read_array::<8>(0x2000).unwrap()
+            );
+        }
+        for budget in [1023, 1024, 1025, 4096] {
+            let mut actual = memory(&vec![0x91000400; PAGE_WORDS]);
+            let mut expected = actual.clone();
+            let mut cpu = Cpu::new(0x1000, 0);
+            let mut oracle = cpu.clone();
+            assert_eq!(
+                format!("{:?}", cpu.run_slice(&mut actual, budget)),
+                format!("{:?}", oracle.run_reference(&mut expected, budget))
+            );
+            equal(&cpu, &oracle);
+            if budget > 1024 {
+                assert_eq!(cpu.fault_retired(), 1024);
+            }
+        }
+        let mut words = vec![0xd503201f; 1020];
+        words.push(0xf9400020);
+        let mut actual = memory(&words);
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x9000);
+        assert!(matches!(
+            cpu.run_slice(&mut actual, 2048),
+            SliceOutcome::Fault(CpuFault::Memory { pc: 0x1ff0, .. })
+        ));
+        assert_eq!(cpu.pc, 0x1ff0);
+        assert_eq!(cpu.fault_retired(), 1020);
+    }
+    #[test]
+    fn cooperative_forward_holes_and_sentinel_have_bounded_overrun() {
+        use trames_engine::Cpu as _;
+        for forward_hole in [false, true] {
+            let mut words = vec![0xd503201f; PAGE_WORDS];
+            if forward_hole {
+                words[0] = 0x140003ff;
+            }
+            let mut root = memory(&words);
+            let mut view = root.parallel_view(&mut Default::default()).unwrap();
+            let mut cpu = Cpu::new(0x1000, 0);
+            let mut engine = super::super::Engine::default();
+            assert!(matches!(
+                cpu.run_scheduled(&mut engine, &mut view, 0, false),
+                SliceOutcome::Yield { instructions: 0 }
+            ));
+            assert_eq!(cpu.pc, 0x1000);
+            let retired = if forward_hole { 2 } else { 1024 };
+            assert!(
+                matches!(cpu.run_scheduled(&mut engine, &mut view, 1, false), SliceOutcome::Yield { instructions } if instructions == retired)
+            );
+            assert_eq!(cpu.pc, 0x2000);
+            cpu.pc = 0x1000;
+            assert!(matches!(
+                cpu.run_scheduled(&mut engine, &mut view, 1, true),
+                SliceOutcome::Yield { instructions: 1 }
+            ));
+            assert_eq!(cpu.pc, if forward_hole { 0x1ffc } else { 0x1004 });
+            cpu.pc = 0x1000;
+            cpu.execution.interpreter_cooperative = false;
+            assert!(matches!(
+                cpu.run_scheduled(&mut engine, &mut view, 1, false),
+                SliceOutcome::Yield { instructions: 1 }
+            ));
+        }
     }
     #[test]
     fn admission_mode_is_part_of_the_derived_code_page_key() {
@@ -1993,7 +1785,8 @@ mod tests {
     fn decoded_forms_keep_width_and_register_roles() {
         for base in [
             0x11001400, 0x0b000000, 0x4b000000, 0x0a000000, 0x2a000000, 0x4a000000, 0x52824680,
-            0x12824680,
+            0x12824680, 0x72824680, 0x1a800000, 0x1a800400, 0x5a800000, 0x5a800400, 0x13001c00,
+            0x33001c00, 0x53001c00, 0x93401c00, 0xb3401c00, 0xd3401c00,
         ] {
             for wide in [0, 1 << 31] {
                 for rd in [0, 3, 4, 30, 31] {
@@ -2006,15 +1799,16 @@ mod tests {
                                 cpu.set_x(reg, (0x8000_0001_ffff_ffffu64).rotate_left(reg as u32));
                             }
                             cpu.set_nzcv(11);
-                            // Repeat with the already decoded entry, observing
-                            // each exact one-instruction state publication.
-                            for _ in 0..2 {
+                            // Reuse the row in both exact drain and fast trace,
+                            // including both outcomes of conditional selects.
+                            for (budget, nzcv) in [(1, 11), (2048, 11), (2048, 4)] {
                                 cpu.pc = 0x1000;
+                                cpu.set_nzcv(nzcv);
                                 let mut oracle = cpu.clone();
                                 let mut other = mem.clone();
                                 assert_eq!(
-                                    format!("{:?}", cpu.run_slice(&mut mem, 1)),
-                                    format!("{:?}", oracle.run_reference(&mut other, 1)),
+                                    format!("{:?}", cpu.run_slice(&mut mem, budget)),
+                                    format!("{:?}", oracle.run_reference(&mut other, budget)),
                                     "{word:08x}"
                                 );
                                 equal(&cpu, &oracle);
@@ -2042,7 +1836,7 @@ mod tests {
                 0x8b020063, // add x3,x3,x2
                 ending,
             ];
-            for budget in 0..=words.len() as u64 + 1 {
+            for budget in (0..=words.len() as u64 + 1).chain([1024, 4096]) {
                 let mut mem = memory(&words);
                 let mut cpu = Cpu::new(0x1000, 0x2ff0);
                 cpu.set_x(8, 0x2000);
@@ -2099,7 +1893,7 @@ mod tests {
                             .find(|p| p.base == 0x1000)
                             .unwrap()
                             .instructions[0]
-                            .instruction
+                            .expand::<255>(0)
                             .op,
                         Op::FlagsBranch { .. }
                     ));
@@ -2333,7 +2127,7 @@ mod tests {
             .slots
             .iter()
             .flatten()
-            .all(|p| p.instructions.len() == PAGE_WORDS));
+            .all(|p| p.instructions.len() == PAGE_WORDS + 1));
     }
     #[test]
     fn page_epoch_wrap_invalidates_stale_words_without_reallocating() {
@@ -2348,8 +2142,8 @@ mod tests {
             .find(|p| p.base == 0x1000)
             .unwrap();
         let address = page.instructions.as_ptr();
-        page.generation = u64::MAX;
-        page.instructions[0].generation = u64::MAX;
+        page.generation = u16::MAX;
+        page.instructions[0].generation = u16::MAX;
         memory.write(0x1000, &0xd28000e0u32.to_le_bytes()).unwrap();
         cpu.pc = 0x1000;
         cpu.run_slice(&mut memory, 1);
@@ -2553,7 +2347,7 @@ fn decoded_control_layout_receipt() {
                 "{} {} {} {}\n",
                 std::mem::size_of::<Op>(),
                 std::mem::size_of::<Instruction>(),
-                std::mem::size_of::<Entry>(),
+                std::mem::size_of::<CompactInst>(),
                 std::mem::size_of::<Cpu>()
             ),
         )

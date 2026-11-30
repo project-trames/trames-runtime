@@ -47,7 +47,7 @@ fn register_31_distinguishes_zero_stack_and_vector_state_across_slices() {
         // scalar/vector destinations. Every slice boundary must publish state.
         for _ in 0..2 {
             cpu.pc = 0x1000;
-            cpu.sp = 0x1234;
+            cpu.set_sp(0x1234);
             cpu.set_x(4, 0x2000);
             cpu.set_x(3, u64::MAX);
             cpu.set_x(6, u64::MAX);
@@ -73,7 +73,7 @@ fn register_31_distinguishes_zero_stack_and_vector_state_across_slices() {
             assert_eq!(retired, words.len() as u64);
             assert_eq!(cpu.pc, 0x1000 + words.len() as u64 * 4);
             assert_eq!(
-                (cpu.sp, cpu.x(2), cpu.x(3), cpu.x(5), cpu.x(6)),
+                (cpu.sp(), cpu.x(2), cpu.x(3), cpu.x(5), cpu.x(6)),
                 (16, 19, 0, 64, 0)
             );
             assert_eq!(cpu.x(31), 0);

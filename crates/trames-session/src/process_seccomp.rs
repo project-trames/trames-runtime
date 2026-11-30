@@ -1768,7 +1768,7 @@ mod tests {
                 "the trapped SVC cannot own handler diagnostics"
             );
             assert_eq!(p.cpu.x(0), 31);
-            let sp = p.cpu.sp;
+            let sp = p.cpu.sp();
             for (index, arg) in args.iter().enumerate() {
                 assert_eq!(
                     p.memory.read_u64(sp + 312 + index as u64 * 8).unwrap(),
@@ -5199,7 +5199,7 @@ mod tests {
             );
             assert!(kernel.filter_syscall(1, &mut p, number, args));
             assert_eq!(p.cpu.pc, 0x5000);
-            let sp = p.cpu.sp;
+            let sp = p.cpu.sp();
             assert_eq!(p.cpu.x(0), 31);
             for (index, arg) in args.into_iter().enumerate() {
                 assert_eq!(p.memory.read_u64(sp + 312 + index as u64 * 8).unwrap(), arg);

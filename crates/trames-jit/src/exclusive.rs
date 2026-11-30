@@ -154,7 +154,7 @@ impl Window {
                 direct,
             });
         }
-        cpu.sp = frame.sp;
+        cpu.set_sp(frame.sp);
         cpu.set_nzcv((frame.nzcv >> 28) as u32);
         if status == 3 {
             // SC fault published the exact dirty LR/ALU prefix, without status

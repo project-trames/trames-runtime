@@ -425,7 +425,7 @@ mod tests {
             "the input is installed before the failing old-stack output"
         );
         assert_eq!(Kernel::sigaltstack(&mut p, 0x1000, 0), Ok(0));
-        p.cpu.sp = 0x2400;
+        p.cpu.set_sp(0x2400);
         assert_eq!(Kernel::sigaltstack(&mut p, 0x1000, 0), Err(Errno(1)));
         assert_eq!(Kernel::sigaltstack(&mut p, 0, 0x1100), Ok(0));
         assert_eq!(read_u32(&p.memory, 0x1108), Ok(1));

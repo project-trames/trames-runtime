@@ -9233,7 +9233,7 @@ mod tests {
         p.linux.vfs.close(reused).unwrap();
         // The handler's saved ucontext contains EINTR, not a reserved fd/EBADF.
         let mut result = [0; 8];
-        p.memory.read(p.cpu.sp + 312, &mut result).unwrap();
+        p.memory.read(p.cpu.sp() + 312, &mut result).unwrap();
         assert_eq!(u64::from_le_bytes(result), error(Errno(4)));
     }
     #[test]
@@ -9618,7 +9618,7 @@ mod tests {
         );
         Kernel::queue_one(1, &mut p, 10, 2);
         assert!(k.deliver(1, &mut p).unwrap());
-        let sp = p.cpu.sp;
+        let sp = p.cpu.sp();
         assert_eq!(p.cpu.x(0), 10);
         assert_eq!(p.cpu.x(1), sp);
         assert_eq!(p.cpu.x(2), sp + 128);
@@ -9630,7 +9630,7 @@ mod tests {
         p.cpu.fpsr = 0;
         Kernel::sigreturn(&mut p).unwrap();
         assert_eq!(p.cpu.x(5), 77);
-        assert_eq!(p.cpu.sp, 0x9000);
+        assert_eq!(p.cpu.sp(), 0x9000);
         assert_eq!(p.cpu.pc, 0x4000);
         assert_eq!(p.cpu.vector(8), 0x0123456789abcdef0011223344556677);
         assert_eq!(p.cpu.fpcr, 1 << 22);
@@ -9641,8 +9641,8 @@ mod tests {
     fn signal_return_restores_interrupted_leaf_stack_without_call_boundary_alignment() {
         let mut p = process();
         let mut k = kernel();
-        p.cpu.sp -= 8;
-        let old_sp = p.cpu.sp;
+        p.cpu.set_sp(p.cpu.sp().wrapping_sub(8));
+        let old_sp = p.cpu.sp();
         p.signals.actions.set(
             10,
             Action {
@@ -9652,9 +9652,9 @@ mod tests {
         );
         Kernel::queue_one(1, &mut p, 10, 2);
         assert!(k.deliver(1, &mut p).unwrap());
-        assert_eq!(p.cpu.sp & 15, 0); // The handler's new frame is aligned.
+        assert_eq!(p.cpu.sp() & 15, 0); // The handler's new frame is aligned.
         Kernel::sigreturn(&mut p).unwrap();
-        assert_eq!(p.cpu.sp, old_sp); // The interrupted leaf's SP need not be.
+        assert_eq!(p.cpu.sp(), old_sp); // The interrupted leaf's SP need not be.
         assert_eq!(p.cpu.pc, 0x4000);
         assert_eq!(p.signals.frames, 0);
     }
@@ -9671,11 +9671,11 @@ mod tests {
         );
         Kernel::queue_one(1, &mut p, 10, 2);
         k.deliver(1, &mut p).unwrap();
-        let sp = p.cpu.sp;
+        let sp = p.cpu.sp();
         p.memory.write(sp + 592, &[0; 4]).unwrap();
         assert_eq!(Kernel::sigreturn(&mut p), Err(Errno(22)));
         assert_eq!(p.cpu.pc, 0x4000);
-        assert_eq!(p.cpu.sp, 0x9000);
+        assert_eq!(p.cpu.sp(), 0x9000);
         assert_eq!(p.cpu.x(0), 0);
         assert_eq!(p.signals.frames, 1);
         assert_eq!(p.signals.io.inbox.peek(11).unwrap().fault, Some(0x9000));
@@ -10310,7 +10310,7 @@ mod cpu_fault_tests {
         assert!(matches!(p.state, State::Ready));
         assert_eq!(p.cpu.x(0), 11);
         assert_eq!(p.cpu.pc, 0x2000);
-        let frame = p.cpu.sp;
+        let frame = p.cpu.sp();
         assert_eq!(
             p.memory.read_array::<4>(frame + 8).unwrap(),
             2i32.to_le_bytes()

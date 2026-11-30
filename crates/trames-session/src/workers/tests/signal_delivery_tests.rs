@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::run_queue::{ChildWait, Delivery, WaitState};
-use trames_engine::Cpu as _;
 use trames_execution::Registers as _;
 use trames_kernel::signal::{Action, Info};
 use trames_memory::{
@@ -159,10 +158,10 @@ fn interrupted_sleep_retains_its_signal_and_original_remaining_time_through_a_co
         .finish_delivery(&mut cpu, &mut memory, &mut trace, delivered)
         .unwrap()
         .is_none());
-    assert_eq!(memory.read_u64(cpu.sp + 312).unwrap(), (-4i64) as u64);
-    assert_eq!(memory.read_u64(cpu.sp + 568).unwrap(), 0x30004);
+    assert_eq!(memory.read_u64(cpu.sp() + 312).unwrap(), (-4i64) as u64);
+    assert_eq!(memory.read_u64(cpu.sp() + 568).unwrap(), 0x30004);
     assert_eq!(
-        i32::from_le_bytes(memory.read_array(cpu.sp + 24).unwrap()),
+        i32::from_le_bytes(memory.read_array(cpu.sp() + 24).unwrap()),
         17
     );
     assert!(
@@ -211,10 +210,10 @@ fn interrupted_sleep_reports_only_actual_remainder_copy_errors_and_never_restart
             .unwrap()
             .is_none());
         assert_eq!(
-            memory.read_u64(cpu.sp + 312).unwrap(),
+            memory.read_u64(cpu.sp() + 312).unwrap(),
             0u64.wrapping_sub(errno as u64)
         );
-        assert_eq!(memory.read_u64(cpu.sp + 568).unwrap(), 0x30004);
+        assert_eq!(memory.read_u64(cpu.sp() + 568).unwrap(), 0x30004);
     }
 }
 
@@ -262,15 +261,15 @@ fn interrupted_waitid_keeps_restart_arguments_and_ein_fault_precedence_until_cop
             .unwrap()
             .is_none());
         assert_eq!(
-            memory.read_u64(cpu.sp + 568).unwrap(),
+            memory.read_u64(cpu.sp() + 568).unwrap(),
             if fail { 0x30004 } else { 0x30000 }
         );
         assert_eq!(
-            memory.read_u64(cpu.sp + 312).unwrap(),
+            memory.read_u64(cpu.sp() + 312).unwrap(),
             if fail { (-14i64) as u64 } else { args[0] }
         );
         if !fail {
-            assert_eq!(memory.read_u64(cpu.sp + 312 + 2 * 8).unwrap(), args[2]);
+            assert_eq!(memory.read_u64(cpu.sp() + 312 + 2 * 8).unwrap(), args[2]);
         }
     }
 }
@@ -1756,7 +1755,7 @@ fn bad_sigreturn_forces_original_fault_info_and_returns_zero_at_the_syscall_boun
         // An unaligned frame fails before GPR restore. An aligned unmapped
         // frame instead attempts each get_user, zeroing SP before badframe.
         assert_eq!((info.code, info.fault), (code, Some(address)));
-        assert_eq!(cpu.sp, address);
+        assert_eq!(cpu.sp(), address);
         assert_eq!(
             snapshot.actions.get(11).handler,
             if blocked { 0 } else { action.handler }
