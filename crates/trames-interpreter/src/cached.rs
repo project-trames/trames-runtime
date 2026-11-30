@@ -1874,6 +1874,53 @@ mod tests {
         }
     }
     #[test]
+    fn erased_dispatch_switches_provider_and_borrowed_view_without_retaining_it() {
+        let words = [0xf9400020, 0x91000400, 0xf9000020, 0xd4000001];
+        let mut direct = memory(&words);
+        let mut parallel = memory(&words);
+        direct.write_array(0x2000, 10u64.to_le_bytes()).unwrap();
+        parallel.write_array(0x2000, 100u64.to_le_bytes()).unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x2000);
+        let mut engine = super::super::Engine::default();
+        for budget in [2048, 4, 2048, 4] {
+            cpu.pc = 0x1000;
+            assert!(matches!(
+                cpu.run_with_engine(&mut engine, &mut direct, budget),
+                SliceOutcome::Syscall { instructions: 4 }
+            ));
+            cpu.pc = 0x1000;
+            {
+                let mut view = parallel.parallel_view(&mut Default::default()).unwrap();
+                assert!(matches!(
+                    cpu.run_with_engine(&mut engine, &mut view, budget),
+                    SliceOutcome::Syscall { instructions: 4 }
+                ));
+            }
+        }
+        assert_eq!(direct.read_array::<8>(0x2000).unwrap(), 14u64.to_le_bytes());
+        assert_eq!(
+            parallel.read_array::<8>(0x2000).unwrap(),
+            104u64.to_le_bytes()
+        );
+        // Ended views can be replaced while the decoded engine stays alive.
+        drop(parallel);
+        let mut replacement = memory(&words);
+        replacement
+            .write_array(0x2000, 1000u64.to_le_bytes())
+            .unwrap();
+        cpu.pc = 0x1000;
+        assert!(matches!(
+            cpu.run_with_engine(&mut engine, &mut replacement, 2048),
+            SliceOutcome::Syscall { instructions: 4 }
+        ));
+        assert_eq!(
+            replacement.read_array::<8>(0x2000).unwrap(),
+            1001u64.to_le_bytes()
+        );
+    }
+
+    #[test]
     fn admission_mode_is_part_of_the_derived_code_page_key() {
         let mut root = memory(&[0xf9400020, 0x91000400, 0xf9000020, 0xd4000001]);
         root.write_array(0x2000, 0u64.to_le_bytes()).unwrap();

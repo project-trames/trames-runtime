@@ -4154,7 +4154,10 @@ fn hardware_alias_loans_end_at_permissions_replacement_fork_and_worker_boundarie
     // Guarded execution now has a distinct shared-primary code-cache class.
     // Its first read and first write still need fresh canonical admission;
     // only the second load may hit the original region-owned shared row.
+    #[cfg(feature = "native-aarch64")]
     let shared_hit = host_capability(8) && !trames_memory::NATIVE_THREAD_SANITIZER;
+    #[cfg(not(feature = "native-aarch64"))]
+    let shared_hit = false;
     assert_eq!(
         engine.memory_stats().hardware,
         before + u64::from(shared_hit)

@@ -343,3 +343,15 @@ separate first32 source/ELF samples retained. Gate 10/12; gzip3.67MiB
 Compiler/text/longer-lease costs, negatives, corrected capability assumption,
 unleased zero-RMW/general CFG gaps and rollback in [receipt](../validation/jit-35d-20261130.md).
 Continue Interpreter4.5A; all remaining tracks stay in scope.
+
+
+## Interpreter 4.5A delivery
+
+One erased State/static handler table, direct pure tails and four cold provider
+callbacks. Normalized exact preplan crate/current deps comparison: cumulative
+text Apple55,616B /Linux60,928B, strict64KiB passes, desired50KiB still misses.
+Both hosts84units+integrations, Apple154/Linux159 differential, strict lint,
+four products+iOS release checks pass. D default-feature test cfg failure fixed
+and old reuse claim corrected. Four alternating cohorts/36 processes; gzip3.67MiB
+11.291x native, 1.004x baseline. Negatives, costs,
+source proof and rollback in [receipt](../validation/interpreter-45a-20261130.md). Continue4.5B.

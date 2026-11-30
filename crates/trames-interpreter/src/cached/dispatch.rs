@@ -5,95 +5,162 @@ pub(super) enum TailExit {
     Page(u64),
     Stop(SliceOutcome),
 }
-struct State<'a, M: CpuMemory> {
-    memory: &'a mut M,
+// The provider loan is owned by run(); erased callbacks reborrow it only for
+// their synchronous call. Neither State nor the callbacks retain guest pointers.
+struct State<'a> {
+    memory: *mut (),
+    ops: &'static MemoryVtable,
     page: &'a mut CodePage,
     stats: &'a mut super::super::DecodeStats,
     data: Option<&'a DataTlb>,
     retired: u64,
     cooperative: bool,
 }
-type Handler<M> = for<'a> extern "rust-preserve-none" fn(
+type CheckedResult = Result<(Event, u64, u64), CpuFault>;
+struct MemoryVtable {
+    execute: unsafe fn(
+        &mut Cpu,
+        &Instruction,
+        u8,
+        *mut (),
+        u64,
+        &mut ConditionFlags,
+        u64,
+    ) -> CheckedResult,
+    decode: unsafe fn(
+        *mut (),
+        &mut CodePage,
+        usize,
+        u64,
+        &mut super::super::DecodeStats,
+    ) -> Result<(), trames_memory::MemoryError>,
+    identity: unsafe fn(*mut ()) -> (u64, u64, u64),
+    admit: unsafe fn(*mut (), u64, bool) -> Option<trames_memory::InterpreterPage>,
+}
+struct Provider<M>(std::marker::PhantomData<M>);
+impl<M: CpuMemory> Provider<M> {
+    const OPS: MemoryVtable = MemoryVtable {
+        execute: Self::execute,
+        decode: Self::decode,
+        identity: Self::identity,
+        admit: Self::admit,
+    };
+    unsafe fn execute(
+        cpu: &mut Cpu,
+        ins: &Instruction,
+        tag: u8,
+        memory: *mut (),
+        remaining: u64,
+        flags: &mut ConditionFlags,
+        pc: u64,
+    ) -> CheckedResult {
+        execute_cold(
+            cpu,
+            ins,
+            tag,
+            unsafe { &mut *memory.cast::<M>() },
+            remaining,
+            flags,
+            pc,
+        )
+    }
+    unsafe fn decode(
+        memory: *mut (),
+        page: &mut CodePage,
+        slot: usize,
+        pc: u64,
+        stats: &mut super::super::DecodeStats,
+    ) -> Result<(), trames_memory::MemoryError> {
+        page.decode_slot(unsafe { &mut *memory.cast::<M>() }, slot, pc, stats)
+    }
+    unsafe fn identity(memory: *mut ()) -> (u64, u64, u64) {
+        unsafe { &*memory.cast::<M>() }.instruction_identity()
+    }
+    unsafe fn admit(
+        memory: *mut (),
+        address: u64,
+        write: bool,
+    ) -> Option<trames_memory::InterpreterPage> {
+        unsafe { (&mut *memory.cast::<M>()).interpreter_page(address, write) }
+    }
+}
+type Handler = for<'a> extern "rust-preserve-none" fn(
     *mut Cpu,
     *const CompactInst,
     *const CompactInst,
-    *mut State<'a, M>,
+    *mut State<'a>,
     u64,
     u16,
     u32,
     u64,
     u64,
 ) -> TailExit;
-struct Handlers<M>(std::marker::PhantomData<M>);
-impl<M: CpuMemory> Handlers<M> {
-    // One promoted immutable table per provider, shared by all static tails.
-    const ALL: [Handler<M>; 64] = [
-        tail_op::<M, 0>,              // 0
-        tail_op::<M, 1>,              // 1
-        tail_op::<M, 2>,              // 2
-        tail_op::<M, 3>,              // 3
-        tail_op::<M, 4>,              // 4
-        tail_op::<M, 5>,              // 5
-        tail_op::<M, 6>,              // 6
-        tail_op::<M, 7>,              // 7
-        tail_op::<M, 8>,              // 8
-        tail_op::<M, 9>,              // 9
-        tail_op::<M, 10>,             // 10
-        tail_op::<M, 11>,             // 11
-        tail_op::<M, 12>,             // 12
-        tail_op::<M, 13>,             // 13
-        tail_op::<M, 14>,             // 14
-        tail_op::<M, 15>,             // 15
-        tail_op::<M, 16>,             // 16
-        tail_op::<M, 17>,             // 17
-        tail_op::<M, 18>,             // 18
-        tail_op::<M, 19>,             // 19
-        tail_op::<M, 20>,             // 20
-        tail_op::<M, 21>,             // 21
-        tail_checked::<M, 22, false>, // 22
-        tail_checked::<M, 23, false>, // 23
-        tail_checked::<M, 24, false>, // 24
-        tail_checked::<M, 25, false>, // 25
-        tail_op::<M, 26>,             // 26
-        tail_op::<M, 27>,             // 27
-        tail_memory::<M, 1, false>,   // 28
-        tail_memory::<M, 2, false>,   // 29
-        tail_memory::<M, 4, false>,   // 30
-        tail_memory::<M, 8, false>,   // 31
-        tail_memory::<M, 16, false>,  // 32
-        tail_memory::<M, 1, true>,    // 33
-        tail_memory::<M, 2, true>,    // 34
-        tail_memory::<M, 4, true>,    // 35
-        tail_memory::<M, 8, true>,    // 36
-        tail_memory::<M, 16, true>,   // 37
-        tail_pair::<M, 8, false>,     // 38
-        tail_pair::<M, 16, false>,    // 39
-        tail_pair::<M, 32, false>,    // 40
-        tail_pair::<M, 8, true>,      // 41
-        tail_pair::<M, 16, true>,     // 42
-        tail_pair::<M, 32, true>,     // 43
-        tail_op::<M, 44>,             // 44
-        tail_checked::<M, 45, false>, // 45
-        tail_op::<M, 46>,             // 46
-        tail_op::<M, 47>,             // 47
-        tail_op::<M, 48>,             // 48
-        tail_op::<M, 49>,             // 49
-        tail_op::<M, 50>,             // 50
-        tail_op::<M, 51>,             // 51
-        tail_checked::<M, 52, false>, // 52
-        tail_op::<M, 53>,             // 53
-        tail_op::<M, 54>,             // 54
-        tail_op::<M, 55>,             // 55
-        tail_checked::<M, 51, false>, // 56
-        tail_checked::<M, 50, false>, // 57
-        tail_checked::<M, 54, false>, // 58
-        tail_checked::<M, 55, false>, // 59
-        tail_op::<M, 60>,             // 60
-        tail_op::<M, 61>,             // 61
-        tail_invalid::<M>,            // 62
-        tail_end::<M>,                // 63
-    ];
-}
+static ALL: [Handler; 64] = [
+    tail_op::<0>,              // 0
+    tail_op::<1>,              // 1
+    tail_op::<2>,              // 2
+    tail_op::<3>,              // 3
+    tail_op::<4>,              // 4
+    tail_op::<5>,              // 5
+    tail_op::<6>,              // 6
+    tail_op::<7>,              // 7
+    tail_op::<8>,              // 8
+    tail_op::<9>,              // 9
+    tail_op::<10>,             // 10
+    tail_op::<11>,             // 11
+    tail_op::<12>,             // 12
+    tail_op::<13>,             // 13
+    tail_op::<14>,             // 14
+    tail_op::<15>,             // 15
+    tail_op::<16>,             // 16
+    tail_op::<17>,             // 17
+    tail_op::<18>,             // 18
+    tail_op::<19>,             // 19
+    tail_op::<20>,             // 20
+    tail_op::<21>,             // 21
+    tail_checked::<22, false>, // 22
+    tail_checked::<23, false>, // 23
+    tail_checked::<24, false>, // 24
+    tail_checked::<25, false>, // 25
+    tail_op::<26>,             // 26
+    tail_op::<27>,             // 27
+    tail_memory::<1, false>,   // 28
+    tail_memory::<2, false>,   // 29
+    tail_memory::<4, false>,   // 30
+    tail_memory::<8, false>,   // 31
+    tail_memory::<16, false>,  // 32
+    tail_memory::<1, true>,    // 33
+    tail_memory::<2, true>,    // 34
+    tail_memory::<4, true>,    // 35
+    tail_memory::<8, true>,    // 36
+    tail_memory::<16, true>,   // 37
+    tail_pair::<8, false>,     // 38
+    tail_pair::<16, false>,    // 39
+    tail_pair::<32, false>,    // 40
+    tail_pair::<8, true>,      // 41
+    tail_pair::<16, true>,     // 42
+    tail_pair::<32, true>,     // 43
+    tail_op::<44>,             // 44
+    tail_checked::<45, false>, // 45
+    tail_op::<46>,             // 46
+    tail_op::<47>,             // 47
+    tail_op::<48>,             // 48
+    tail_op::<49>,             // 49
+    tail_op::<50>,             // 50
+    tail_op::<51>,             // 51
+    tail_checked::<52, false>, // 52
+    tail_op::<53>,             // 53
+    tail_op::<54>,             // 54
+    tail_op::<55>,             // 55
+    tail_checked::<51, false>, // 56
+    tail_checked::<50, false>, // 57
+    tail_checked::<54, false>, // 58
+    tail_checked::<55, false>, // 59
+    tail_op::<60>,             // 60
+    tail_op::<61>,             // 61
+    tail_invalid,              // 62
+    tail_end,                  // 63
+];
 // Raw CPU/row pointers are confined to this synchronous call. State holds no
 // competing Cpu reference; no pointer is retained on return or across slices.
 pub(super) fn run<M: CpuMemory>(
@@ -111,7 +178,8 @@ pub(super) fn run<M: CpuMemory>(
     let generation = page.generation;
     let (kind, left, right) = cpu.condition_flags.parts();
     let mut state = State {
-        memory,
+        memory: std::ptr::from_mut(memory).cast(),
+        ops: &Provider::<M>::OPS,
         page,
         stats,
         data,
@@ -134,7 +202,7 @@ fn trace_len(inst: *const CompactInst, start: *const CompactInst) -> u64 {
     (inst.addr().wrapping_sub(start.addr()) >> 4) as u64
 }
 #[inline(always)]
-fn pc<M: CpuMemory>(state: &State<'_, M>, inst: *const CompactInst) -> u64 {
+fn pc(state: &State<'_>, inst: *const CompactInst) -> u64 {
     state
         .page
         .base
@@ -152,7 +220,7 @@ macro_rules! trace_next {
         }
         // SAFETY: pack() admits tags below 64, and empty generations cannot
         // reach dispatch. Guest words never contain or edit these host pointers.
-        let handler = unsafe { *(&Handlers::<M>::ALL).get_unchecked(row.tag as usize) };
+        let handler = unsafe { *(&ALL).get_unchecked(row.tag as usize) };
         become handler($c, next, $start, $s, $rem, $gen, kind, left, right);
     }};
 }
@@ -207,11 +275,11 @@ macro_rules! result {
 }
 
 #[inline(never)]
-extern "rust-preserve-none" fn tail_invalid<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_invalid(
     _c: *mut Cpu,
     _i: *const CompactInst,
     _start: *const CompactInst,
-    _s: *mut State<'_, M>,
+    _s: *mut State<'_>,
     _rem: u64,
     _generation: u16,
     _kind: u32,
@@ -222,11 +290,11 @@ extern "rust-preserve-none" fn tail_invalid<M: CpuMemory>(
     unsafe { std::hint::unreachable_unchecked() }
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_enter<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_enter(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -237,11 +305,11 @@ extern "rust-preserve-none" fn tail_enter<M: CpuMemory>(
     trace_next!(c, i, start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
+extern "rust-preserve-none" fn tail_op<const TAG: usize>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -258,7 +326,7 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             cpu.set_x(17, function);
             trace_next!(c, i.wrapping_add(3), start, s, rem, generation, flags)
         }
-        become tail_op::<M, 2>(c, i, start, s, rem, generation, kind, left, right);
+        become tail_op::<2>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 54 {
         let ins = unsafe { (*i).expand::<54>(0) };
@@ -285,9 +353,9 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
         }
         let address = cpu.slot_read(ins.rn.index()).wrapping_add(form.offset);
         if data.declined(address, false) {
-            become tail_checked::<M, 54, false>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_checked::<54, false>(c, i, start, s, rem, generation, kind, left, right);
         }
-        become tail_checked::<M, 54, true>(c, i, start, s, rem, generation, kind, left, right);
+        become tail_checked::<54, true>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 55 {
         let ins = unsafe { (*i).expand::<55>(0) };
@@ -302,9 +370,9 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             cpu.slot_read(ins.rn.index())
                 .wrapping_add(if form.post() { 0 } else { form.offset });
         if data.declined(address, !form.load()) {
-            become tail_checked::<M, 55, false>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_checked::<55, false>(c, i, start, s, rem, generation, kind, left, right);
         }
-        become tail_checked::<M, 55, true>(c, i, start, s, rem, generation, kind, left, right);
+        become tail_checked::<55, true>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 49 {
         let ins = unsafe { (*i).expand::<49>(0) };
@@ -312,7 +380,7 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             unsafe { std::hint::unreachable_unchecked() }
         };
         if simd::fast(cpu, &ins, form).is_none() {
-            become tail_checked::<M, 49, false>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_checked::<49, false>(c, i, start, s, rem, generation, kind, left, right);
         }
         trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
     }
@@ -340,20 +408,18 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             };
             if TAG == 60 {
                 if data.declined(address, write) {
-                    become tail_checked::<M, 50, false>(
+                    become tail_checked::<50, false>(
                         c, i, start, s, rem, generation, kind, left, right,
                     );
                 }
-                become tail_checked::<M, 50, true>(
-                    c, i, start, s, rem, generation, kind, left, right,
-                );
+                become tail_checked::<50, true>(c, i, start, s, rem, generation, kind, left, right);
             }
             if data.declined(address, write) {
-                become tail_checked::<M, TAG, false>(
+                become tail_checked::<TAG, false>(
                     c, i, start, s, rem, generation, kind, left, right,
                 );
             }
-            become tail_checked::<M, TAG, true>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_checked::<TAG, true>(c, i, start, s, rem, generation, kind, left, right);
         }
         trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
     }
@@ -366,9 +432,7 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             _ => unsafe { std::hint::unreachable_unchecked() },
         };
         if completed.is_none() {
-            become tail_checked::<M, TAG, false>(
-                c, i, start, s, rem, generation, kind, left, right,
-            );
+            become tail_checked::<TAG, false>(c, i, start, s, rem, generation, kind, left, right);
         }
         trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
     }
@@ -378,7 +442,7 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             unsafe { std::hint::unreachable_unchecked() }
         };
         if matches!(register, 4 | 7) {
-            become tail_checked::<M, 44, false>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_checked::<44, false>(c, i, start, s, rem, generation, kind, left, right);
         }
         let value = extensions::system_value::<false>(cpu, &flags, register);
         cpu.slot_write(ins.rd.index(), value);
@@ -389,9 +453,9 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
         // A fast trace begins with >=1024 exact credit (or cooperative credit).
         // A fused row cannot occupy the last page slot, so both words fit.
         // Produce flags first; the separate tail consumes the branch condition.
-        let _ = cpu.execute_decoded::<M, TAG>(&ins, state.memory, 0, &mut flags, 0);
+        let _ = cpu.execute_decoded::<PureMemory, TAG>(&ins, &mut PureMemory, 0, &mut flags, 0);
         let (kind, left, right) = flags.parts();
-        become tail_flags_branch::<M, TAG>(c, i, start, s, rem, generation, kind, left, right);
+        become tail_flags_branch::<TAG>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 11 {
         let ins = unsafe { (*i).expand::<11>(0) };
@@ -399,16 +463,22 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
             unsafe { std::hint::unreachable_unchecked() }
         };
         if flags.condition(condition as u32) {
-            become tail_select::<M, true>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_select::<true>(c, i, start, s, rem, generation, kind, left, right);
         } else {
-            become tail_select::<M, false>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_select::<false>(c, i, start, s, rem, generation, kind, left, right);
         }
     }
     let current_pc = pc(state, i);
     let ins = unsafe { (*i).expand::<TAG>(0) };
     let remaining = u64::MAX;
     let (count, target) = result!(
-        cpu.execute_decoded::<M, TAG>(&ins, state.memory, remaining, &mut flags, current_pc),
+        cpu.execute_decoded::<PureMemory, TAG>(
+            &ins,
+            &mut PureMemory,
+            remaining,
+            &mut flags,
+            current_pc
+        ),
         cpu,
         state,
         i,
@@ -425,11 +495,11 @@ extern "rust-preserve-none" fn tail_op<M: CpuMemory, const TAG: usize>(
     trace_next!(c, after, start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_flags_branch<M: CpuMemory, const TAG: usize>(
+extern "rust-preserve-none" fn tail_flags_branch<const TAG: usize>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -465,11 +535,11 @@ extern "rust-preserve-none" fn tail_flags_branch<M: CpuMemory, const TAG: usize>
     trace_next!(c, i.wrapping_add(2), start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_select<M: CpuMemory, const CHOOSE_LEFT: bool>(
+extern "rust-preserve-none" fn tail_select<const CHOOSE_LEFT: bool>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -497,11 +567,11 @@ extern "rust-preserve-none" fn tail_select<M: CpuMemory, const CHOOSE_LEFT: bool
 }
 #[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn tail_boundary<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_boundary(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -545,11 +615,11 @@ extern "rust-preserve-none" fn tail_boundary<M: CpuMemory>(
 }
 #[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn tail_end<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_end(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -565,11 +635,11 @@ extern "rust-preserve-none" fn tail_end<M: CpuMemory>(
 }
 #[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn tail_decode<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_decode(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -583,9 +653,8 @@ extern "rust-preserve-none" fn tail_decode<M: CpuMemory>(
     if let Some(data) = state.data {
         data.before_checked();
     }
-    if let Err(error) = state
-        .page
-        .decode_slot(state.memory, slot, current_pc, state.stats)
+    if let Err(error) =
+        unsafe { (state.ops.decode)(state.memory, state.page, slot, current_pc, state.stats) }
     {
         cpu.pc = current_pc;
         cpu.condition_flags = ConditionFlags::from_parts(kind, left, right);
@@ -603,11 +672,11 @@ extern "rust-preserve-none" fn tail_decode<M: CpuMemory>(
     trace_next!(c, next, start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_memory<M: CpuMemory, const N: usize, const WRITE: bool>(
+extern "rust-preserve-none" fn tail_memory<const N: usize, const WRITE: bool>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -627,9 +696,9 @@ extern "rust-preserve-none" fn tail_memory<M: CpuMemory, const N: usize, const W
     let data = unsafe { state.data.unwrap_unchecked() };
     let Some(pointer) = data.lookup::<N, WRITE>(address) else {
         if data.declined(address, WRITE) {
-            become tail_checked::<M, 22, false>(c, i, start, s, rem, generation, kind, left, right)
+            become tail_checked::<22, false>(c, i, start, s, rem, generation, kind, left, right)
         }
-        become tail_checked::<M, 22, true>(c, i, start, s, rem, generation, kind, left, right)
+        become tail_checked::<22, true>(c, i, start, s, rem, generation, kind, left, right)
     };
     let rd = ins.rd.index();
     if WRITE {
@@ -660,11 +729,11 @@ extern "rust-preserve-none" fn tail_memory<M: CpuMemory, const N: usize, const W
     trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_pair<M: CpuMemory, const N: usize, const WRITE: bool>(
+extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -689,9 +758,9 @@ extern "rust-preserve-none" fn tail_pair<M: CpuMemory, const N: usize, const WRI
     let data = unsafe { state.data.unwrap_unchecked() };
     let Some(pointer) = data.lookup::<N, WRITE>(address) else {
         if data.declined(address, WRITE) {
-            become tail_checked::<M, 23, false>(c, i, start, s, rem, generation, kind, left, right)
+            become tail_checked::<23, false>(c, i, start, s, rem, generation, kind, left, right)
         }
-        become tail_checked::<M, 23, true>(c, i, start, s, rem, generation, kind, left, right)
+        become tail_checked::<23, true>(c, i, start, s, rem, generation, kind, left, right)
     };
     let rd = ins.rd.index();
     let second = second.index();
@@ -770,11 +839,11 @@ extern "rust-preserve-none" fn tail_pair<M: CpuMemory, const N: usize, const WRI
 
 #[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, const FILL: bool>(
+extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -847,7 +916,17 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
         (0, false, 0)
     };
     let (count, target) = result!(
-        cpu.execute_decoded::<M, TAG>(&ins, state.memory, remaining, &mut flags, current_pc),
+        unsafe {
+            (state.ops.execute)(
+                cpu,
+                &ins,
+                TAG as u8,
+                state.memory,
+                remaining,
+                &mut flags,
+                current_pc,
+            )
+        },
         cpu,
         state,
         i,
@@ -869,7 +948,7 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired + trace_len(i, start) + count);
     }
-    if ins.may_write_code() && state.memory.instruction_identity() != state.page.checked {
+    if ins.may_write_code() && unsafe { (state.ops.identity)(state.memory) } != state.page.checked {
         cpu.pc = target;
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired + trace_len(i, start) + count);
@@ -882,7 +961,7 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
         // allow a later cached store to bypass this active monitor.
         if size <= (4096 - (address & 4095)) as usize && (!write || cpu.exclusive.size == 0) {
             let data = unsafe { state.data.unwrap_unchecked() };
-            if let Some(page) = unsafe { state.memory.interpreter_page(address, write) } {
+            if let Some(page) = unsafe { (state.ops.admit)(state.memory, address, write) } {
                 data.admit(page);
             } else {
                 data.decline(address, write);
@@ -901,11 +980,11 @@ extern "rust-preserve-none" fn tail_checked<M: CpuMemory, const TAG: usize, cons
 // operations, not a second CPU engine. No executable memory is allocated.
 #[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
+extern "rust-preserve-none" fn tail_exact_drain(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
-    s: *mut State<'_, M>,
+    s: *mut State<'_>,
     rem: u64,
     generation: u16,
     kind: u32,
@@ -934,9 +1013,8 @@ extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
         }
         let slot = (next_pc as usize & 4095) / 4;
         if state.page.instructions[slot].generation != generation {
-            if let Err(error) = state
-                .page
-                .decode_slot(state.memory, slot, next_pc, state.stats)
+            if let Err(error) =
+                unsafe { (state.ops.decode)(state.memory, state.page, slot, next_pc, state.stats) }
             {
                 return TailExit::Stop(
                     cpu.slice_fault(CpuFault::Memory { pc: next_pc, error }, state.retired),
@@ -948,15 +1026,17 @@ extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
         let i = state.page.instructions.as_ptr().wrapping_add(slot);
         let start = i;
         let (count, target) = result!(
-            execute_cold(
-                cpu,
-                &ins,
-                row.tag,
-                state.memory,
-                remaining,
-                &mut flags,
-                next_pc
-            ),
+            unsafe {
+                (state.ops.execute)(
+                    cpu,
+                    &ins,
+                    row.tag,
+                    state.memory,
+                    remaining,
+                    &mut flags,
+                    next_pc,
+                )
+            },
             cpu,
             state,
             i,
@@ -973,7 +1053,8 @@ extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
                 code_sync: true,
                 ..
             }
-        ) || (ins.may_write_code() && state.memory.instruction_identity() != state.page.checked)
+        ) || (ins.may_write_code()
+            && unsafe { (state.ops.identity)(state.memory) } != state.page.checked)
         {
             cpu.pc = next_pc;
             cpu.condition_flags = flags;
@@ -984,6 +1065,62 @@ extern "rust-preserve-none" fn tail_exact_drain<M: CpuMemory>(
             }
             return TailExit::Page(state.retired);
         }
+    }
+}
+// Only pure const-tag tails use this valid zero-sized provider. Any accidental
+// byte operation fails immediately, rather than dereferencing an invalid object.
+struct PureMemory;
+impl CpuMemory for PureMemory {
+    fn mapped_at_or_after(&self, _: u64) -> bool {
+        unreachable!("pure tail memory")
+    }
+    fn read(&self, _: u64, _: &mut [u8]) -> Result<(), trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn check(
+        &self,
+        _: u64,
+        _: usize,
+        _: trames_memory::Access,
+    ) -> Result<(), trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn check_translation(&self, _: u64) -> Result<(), trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn fetch_u32(&self, _: u64) -> Result<u32, trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn instruction_identity(&self) -> (u64, u64, u64) {
+        unreachable!("pure tail memory")
+    }
+    fn instruction_page_identity(
+        &self,
+        _: u64,
+    ) -> Result<(u64, u64, u64), trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn atomic_update<T>(
+        &mut self,
+        _: u64,
+        _: usize,
+        _: impl FnOnce(&mut [u8]) -> (T, bool),
+    ) -> Result<T, trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn exclusive_read(&mut self, _: u64, _: &mut [u8]) -> Result<u128, trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
+    }
+    fn exclusive_write(
+        &mut self,
+        _: u64,
+        _: &[u8],
+        _: Option<u128>,
+    ) -> Result<bool, trames_memory::MemoryError> {
+        unreachable!("pure tail memory")
     }
 }
 #[inline(never)]
