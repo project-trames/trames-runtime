@@ -111,7 +111,14 @@ unchanged within earlier rounds:
   dense download 4.5–4.9x; the 20–40x whole-sync estimate remains unmet. Native
   GPU/word-oracle tests, metadata budgets, platform checks and cache costs are
   recorded in [receipt](../validation/thunk-vulkan-phase1-20261130.md).
-- Thunk/Vulkan Phase 2: pending handle slab, retention and descriptor batching.
+- Thunk/Vulkan Phase 2: generational object banks, recording-local membership,
+  pool child/live-recording indices, compact dynamic layouts, paginated fixed
+  descriptor slots, one driver call per normal write/copy batch, negotiated
+  128-record guest batches and direct template packing. Four alternating cycles:
+  lookup 4.1–4.2x, interleaved 4096-resource retention 72–78x, bind 1.6–3.0x,
+  batch32 2.7–3.3x. Object heads save 16B; Backend adds 336B plus retained scratch
+  capacity. Apple/Linux, native GPU, rollback, Guest compute/render, iOS and
+  paired product checks pass. See [receipt](../validation/thunk-vulkan-phase2-20261130.md).
 - Thunk/Vulkan Phase 3: pending compact command tape and allocation acceptance.
 - Thunk/Vulkan Phase 4: pending internal fence pooling and submission scope summaries.
 - Thunk/Vulkan Phase 5: pending native stub fusion and in-slice calls across engines.

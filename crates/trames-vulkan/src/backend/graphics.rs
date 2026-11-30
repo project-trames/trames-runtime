@@ -182,6 +182,7 @@ pub(super) struct AttachmentSpec {
 }
 #[derive(Default)]
 pub(super) struct Recording {
+    pub(in crate::backend) pool_links: Vec<pool::RecordingLink>,
     pub pass: Option<dynamic::RenderScope>,
     render_area: Option<vk::Rect2D>,
     layers: u32,
@@ -195,6 +196,16 @@ pub(super) struct Recording {
     pub feedback_active: bool,
     pub feedback_buffers: BTreeMap<u32, (Rc<Object>, u64, u64)>,
     pub queries: BTreeMap<(i32, u32), (Rc<Object>, u32)>,
+}
+impl Recording {
+    pub(super) fn reset(&mut self) {
+        let mut links = std::mem::take(&mut self.pool_links);
+        links.clear();
+        *self = Self {
+            pool_links: links,
+            ..Self::default()
+        };
+    }
 }
 #[derive(Clone)]
 pub(super) struct VertexBinding {
@@ -566,7 +577,9 @@ impl Backend {
     // A backing I/O failure after preflight must not leak an unpublished object.
     pub(super) fn publish(&mut self, m: &mut impl CpuMemory, output: u64, id: u64) -> Result<()> {
         if let Err(error) = write(m, output, &id.to_le_bytes()) {
-            self.objects.remove(&id);
+            if let Some(object) = self.objects.remove(&id) {
+                self.remove_child_link(&object);
+            }
             return Err(error);
         }
         Ok(())

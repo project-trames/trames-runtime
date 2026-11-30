@@ -20,13 +20,16 @@ mod completion;
 mod compute;
 mod core_commands;
 mod core_features;
+mod dependencies;
 mod descriptors;
 mod external;
 mod feedback;
 mod graphics;
 mod namespaces;
+mod object_table;
 #[cfg(test)]
 mod overhead_tests;
+mod pool;
 mod properties;
 mod shared_memory;
 mod sync;
@@ -217,7 +220,6 @@ enum Kind {
 // Its acquisition signal needs no native GPU work. Native signals remain 1;
 // the existing indeterminate/poisoned state 2 is not treated as signaled.
 const HOST_SIGNALED: u8 = 3;
-type DescriptorResources = BTreeMap<(u32, u32), Vec<Rc<Object>>>;
 // Object Rc ownership stays on the backend's owner thread. Count each actual
 // lifetime once, including dependencies retained after the guest destroys its
 // ID; cloning a command/descriptor reference does not add another object.
@@ -239,16 +241,18 @@ impl Drop for ObjectLease {
     }
 }
 struct Object {
+    self_weak: std::rc::Weak<Object>,
+    pool: Option<Box<pool::Pool>>,
+    pool_slot: Cell<usize>,
     host_import: Cell<bool>,
     external: RefCell<Option<Box<external::Resource>>>,
     host_allocation: RefCell<Option<Arc<shared_memory::Allocation>>>,
     kind: Kind,
     raw: u64,
     device: Arc<Device>,
-    deps: RefCell<Vec<Rc<Object>>>,
-    bindings: RefCell<BTreeMap<u32, descriptors::Binding>>,
-    bound_resources: RefCell<DescriptorResources>,
-    dynamic_ranges: RefCell<BTreeMap<(u32, u32), (u64, u64)>>,
+    deps: RefCell<dependencies::Dependencies<Object>>,
+    layout_data: std::cell::OnceCell<Box<descriptors::layout::Layout>>,
+    descriptor_data: std::cell::OnceCell<Box<RefCell<descriptors::slots::Slots>>>,
     descriptor_epoch: Cell<u64>,
     push_ranges: RefCell<Vec<(u32, u32, u32)>>,
     size: u64,
@@ -284,6 +288,12 @@ struct Object {
     _count: Option<ObjectLease>,
 }
 impl Object {
+    fn descriptors(&self) -> &RefCell<descriptors::slots::Slots> {
+        self.descriptor_data.get().expect("original descriptor set")
+    }
+    fn layout(&self) -> &descriptors::layout::Layout {
+        self.layout_data.get().expect("original descriptor layout")
+    }
     fn unmap_native(&self) {
         if !self
             .host_allocation
@@ -299,11 +309,18 @@ impl Object {
         }
         self.mapped.set(0);
     }
-    fn retain(&self, other: Rc<Object>) {
+    fn retain(&self, other: Rc<Object>) -> bool {
+        let descriptor = self.kind == Kind::CommandBuffer && other.kind == Kind::DescriptorSet;
         let mut deps = self.deps.borrow_mut();
-        if !deps.iter().any(|x| Rc::ptr_eq(x, &other)) {
-            deps.push(other);
+        let inserted = deps.insert(other);
+        if inserted && descriptor {
+            let parent = deps.last().unwrap().deps.borrow()[0].clone();
+            if parent.pool.is_some() && deps.insert(parent.clone()) {
+                let link = pool::register(self, &parent);
+                self.recording.borrow_mut().pool_links.push(link);
+            }
         }
+        inserted
     }
 }
 impl Drop for Object {
@@ -409,7 +426,9 @@ fn resource_graph(
         }
         pending.extend(object.deps.borrow().iter().cloned());
         if object.kind == Kind::DescriptorSet {
-            pending.extend(object.bound_resources.borrow().values().flatten().cloned());
+            if let Some(data) = object.descriptor_data.get() {
+                pending.extend(data.borrow().resources().cloned());
+            }
         }
         resources.push(object);
     }
@@ -579,10 +598,11 @@ pub struct Backend {
     queue: vk::Queue,
     queues: BTreeMap<u64, (vk::Queue, u32, u32)>,
     family: u32,
-    objects: BTreeMap<u64, Rc<Object>>,
+    objects: object_table::ObjectTable<Object>,
     live_objects: ObjectCount,
     mappings: BTreeMap<u64, Mapping>,
     shadow_mappings: usize,
+    descriptor_scratch: descriptors::updates::Scratch,
     coherent_pending: coherent::Scope,
     submissions: Vec<Submission>,
     compiles: BTreeMap<u64, Compile>,
@@ -626,10 +646,11 @@ impl Backend {
             queue: vk::Queue::null(),
             queues: BTreeMap::new(),
             family: 0,
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             live_objects: ObjectCount::default(),
             mappings: BTreeMap::new(),
             shadow_mappings: 0,
+            descriptor_scratch: Default::default(),
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
@@ -716,17 +737,23 @@ impl Backend {
             .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))
     }
     fn put(&mut self, kind: Kind, raw: u64, deps: Vec<Rc<Object>>, size: u64, flags: u32) -> u64 {
-        let object = Rc::new(Object {
+        let object = Rc::new_cyclic(|weak| Object {
+            self_weak: if kind == Kind::CommandBuffer {
+                weak.clone()
+            } else {
+                std::rc::Weak::new()
+            },
+            pool: pool::Pool::for_kind(kind),
+            pool_slot: Cell::new(usize::MAX),
             host_import: Cell::new(false),
             external: RefCell::new(None),
             host_allocation: Default::default(),
             kind,
             raw,
             device: self.device.as_ref().unwrap().clone(),
-            deps: RefCell::new(deps),
-            bindings: RefCell::new(BTreeMap::new()),
-            bound_resources: RefCell::new(BTreeMap::new()),
-            dynamic_ranges: RefCell::new(BTreeMap::new()),
+            deps: RefCell::new(deps.into()),
+            layout_data: Default::default(),
+            descriptor_data: Default::default(),
             descriptor_epoch: Cell::new(0),
             push_ranges: RefCell::new(Vec::new()),
             size,
@@ -753,9 +780,20 @@ impl Backend {
             budget: self.budget.clone(),
             _count: Some(self.live_objects.lease()),
         });
-        let id = self.id();
-        self.objects.insert(id, object);
-        id
+        let parent = if matches!(kind, Kind::CommandBuffer | Kind::DescriptorSet) {
+            object.deps.borrow().first().cloned()
+        } else {
+            None
+        };
+        if let Some(parent) = parent.filter(|p| p.pool.is_some()) {
+            let mut children = parent.pool.as_ref().unwrap().children.borrow_mut();
+            object.pool_slot.set(children.len());
+            let id = self.objects.insert(object);
+            children.push(id);
+            id
+        } else {
+            self.objects.insert(object)
+        }
     }
     fn remove_mapping(&mut self, id: u64) -> Option<Mapping> {
         let mapping = self.mappings.remove(&id)?;
@@ -768,13 +806,16 @@ impl Backend {
             return invalid();
         }
         if matches!(kind, Kind::CommandPool | Kind::DescriptorPool) {
-            self.objects.retain(|_, x| {
-                !x.deps
-                    .borrow()
-                    .first()
-                    .is_some_and(|p| Rc::ptr_eq(p, &parent))
-            });
+            self.remove_pool_children(
+                &parent,
+                if kind == Kind::CommandPool {
+                    Kind::CommandBuffer
+                } else {
+                    Kind::DescriptorSet
+                },
+            );
         }
+        self.remove_child_link(&parent);
         self.remove_mapping(id);
         self.objects.remove(&id);
         Ok(())
@@ -1039,16 +1080,18 @@ impl Backend {
         let d = &device.native;
         let raw = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let fence = Rc::new(Object {
+            self_weak: std::rc::Weak::new(),
+            pool: None,
+            pool_slot: Cell::new(usize::MAX),
             host_import: Cell::new(false),
             external: RefCell::new(None),
             host_allocation: Default::default(),
             kind: Kind::Fence,
             raw: raw.as_raw(),
             device,
-            deps: RefCell::new(Vec::new()),
-            bindings: RefCell::new(BTreeMap::new()),
-            bound_resources: RefCell::new(BTreeMap::new()),
-            dynamic_ranges: RefCell::new(BTreeMap::new()),
+            deps: RefCell::new(Vec::new().into()),
+            layout_data: Default::default(),
+            descriptor_data: Default::default(),
             descriptor_epoch: Cell::new(0),
             push_ranges: RefCell::new(Vec::new()),
             size: 0,
@@ -2716,18 +2759,7 @@ impl Backend {
                     .get()
                     .checked_add(1)
                     .ok_or(Failure::Vk(vk::Result::ERROR_TOO_MANY_OBJECTS))?;
-                let commands: Vec<_> = self
-                    .objects
-                    .values()
-                    .filter(|c| {
-                        c.kind == Kind::CommandBuffer
-                            && c.deps.borrow().iter().any(|s| {
-                                s.kind == Kind::DescriptorSet
-                                    && Rc::ptr_eq(&s.deps.borrow()[0], &pool)
-                            })
-                    })
-                    .cloned()
-                    .collect();
+                let commands = self.descriptor_recordings(&pool);
                 if commands.iter().any(|c| c.state.get() == 3) {
                     return invalid();
                 }
@@ -2741,11 +2773,9 @@ impl Backend {
                 for c in commands {
                     c.state.set(4);
                     c.deps.borrow_mut().truncate(1);
-                    *c.recording.borrow_mut() = Recording::default();
+                    c.recording.borrow_mut().reset();
                 }
-                self.objects.retain(|_, s| {
-                    s.kind != Kind::DescriptorSet || !Rc::ptr_eq(&s.deps.borrow()[0], &pool)
-                });
+                self.remove_pool_children(&pool, Kind::DescriptorSet);
             }
             30 => self.remove(a[1], Kind::DescriptorPool)?,
             31 => self.allocate_descriptors(m, a)?,
@@ -2844,7 +2874,7 @@ impl Backend {
                             vk::CommandBufferResetFlags::from_raw(a[2] as u32),
                         )?;
                         c.deps.borrow_mut().truncate(1);
-                        *c.recording.borrow_mut() = Recording::default();
+                        c.recording.borrow_mut().reset();
                         c.state.set(0);
                     }
                 }
@@ -2886,37 +2916,43 @@ impl Backend {
                         {
                             return invalid();
                         }
-                        let ids = words64(m, a[4], bounded(a[5], 8)?)?;
-                        let offsets = words32(m, a[7], bounded(a[8], 64)?)?;
+                        let count = bounded(a[5], 8)?;
+                        let offset_count = bounded(a[8], 64)?;
+                        let mut ids = [0u64; 8];
+                        let mut offsets = [0u32; 64];
+                        descriptors::stack64(m, a[4], &mut ids[..count])?;
+                        descriptors::stack32(m, a[7], &mut offsets[..offset_count])?;
                         let mut used_offsets = 0;
-                        let mut sets = Vec::new();
-                        let mut retained = Vec::new();
-                        for (i, id) in ids.into_iter().enumerate() {
+                        let mut sets = [vk::DescriptorSet::null(); 8];
+                        let mut retained = [const { None }; 8];
+                        for (i, id) in ids[..count].iter().copied().enumerate() {
                             let s = self.object(id, Kind::DescriptorSet)?;
                             let expected = layout.deps.borrow()[a[3] as usize + i].clone();
                             let actual = s.deps.borrow()[1].clone();
-                            if *expected.bindings.borrow() != *actual.bindings.borrow() {
+                            if !Rc::ptr_eq(&expected, &actual)
+                                && expected.layout().bindings != actual.layout().bindings
+                            {
                                 return invalid();
                             }
                             let limits = dev.limits;
-                            for (&binding, meta) in actual.bindings.borrow().iter() {
-                                let (ty, count) = (meta.ty, meta.count(&s));
-                                if !matches!(ty, 8 | 9) {
-                                    continue;
-                                }
+                            let data = s.descriptors().borrow();
+                            for meta in actual.layout().dynamic.iter() {
+                                let (binding, ty, count) = (meta.binding, meta.ty, meta.count);
                                 let alignment = if ty == 8 {
                                     limits.min_uniform_buffer_offset_alignment
                                 } else {
                                     limits.min_storage_buffer_offset_alignment
                                 };
                                 for index in 0..count {
-                                    let dynamic = *offsets
+                                    let dynamic = *offsets[..offset_count]
                                         .get(used_offsets)
                                         .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
                                         as u64;
                                     used_offsets += 1;
-                                    let ranges = s.dynamic_ranges.borrow();
-                                    let Some(&(base, range)) = ranges.get(&(binding, index)) else {
+                                    let Some(&(base, range)) = data.range_at(
+                                        meta.range_base + index as usize,
+                                        (binding, index),
+                                    ) else {
                                         // PARTIALLY_BOUND also covers unused dynamic
                                         // descriptors. Their offset still occupies
                                         // its native slot; no backing is required.
@@ -2928,10 +2964,10 @@ impl Backend {
                                         }
                                         return invalid();
                                     };
-                                    let resources = s.bound_resources.borrow();
-                                    let buffer = &resources
-                                        .get(&(binding, index))
-                                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?[0];
+                                    let buffer = data
+                                        .slot_at(meta.slot_base + index as usize, (binding, index))
+                                        .and_then(|slot| slot[0].as_ref())
+                                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
                                     if !dynamic.is_multiple_of(alignment.max(1))
                                         || base
                                             .checked_add(dynamic)
@@ -2942,10 +2978,11 @@ impl Backend {
                                     }
                                 }
                             }
-                            sets.push(vk::DescriptorSet::from_raw(s.raw));
-                            retained.push(s);
+                            drop(data);
+                            sets[i] = vk::DescriptorSet::from_raw(s.raw);
+                            retained[i] = Some(s);
                         }
-                        if used_offsets != offsets.len() {
+                        if used_offsets != offset_count {
                             return invalid();
                         }
                         unsafe {
@@ -2958,11 +2995,11 @@ impl Backend {
                                 },
                                 vk::PipelineLayout::from_raw(layout.raw),
                                 a[3] as u32,
-                                &sets,
-                                &offsets,
+                                &sets[..count],
+                                &offsets[..offset_count],
                             );
                         }
-                        for set in retained {
+                        for set in retained.into_iter().flatten() {
                             c.retain(set);
                         }
                         c.retain(layout);
@@ -3226,18 +3263,7 @@ impl Backend {
             }
             53 => {
                 let pool = self.object(a[1], Kind::CommandPool)?;
-                let children: Vec<_> = self
-                    .objects
-                    .values()
-                    .filter(|x| {
-                        x.kind == Kind::CommandBuffer
-                            && x.deps
-                                .borrow()
-                                .first()
-                                .is_some_and(|p| Rc::ptr_eq(p, &pool))
-                    })
-                    .cloned()
-                    .collect();
+                let children = self.pool_children(&pool, Kind::CommandBuffer);
                 if children.iter().any(|c| c.state.get() == 3) || a[2] & !1 != 0 {
                     return invalid();
                 }
@@ -3250,7 +3276,7 @@ impl Backend {
                 for c in children {
                     c.state.set(0);
                     c.deps.borrow_mut().truncate(1);
-                    *c.recording.borrow_mut() = Recording::default();
+                    c.recording.borrow_mut().reset();
                 }
             }
             60..=76 | 94..=97 | 114 | 122..=125 | 134..=136 | 151 | 215 | 217 => {
@@ -3723,7 +3749,7 @@ mod tests {
             write_words(&mut memory, 0x1000, &record, 72).unwrap();
             assert!(b.descriptor_batch(&mut memory, args).is_err());
         }
-        args[2] = 33;
+        args[2] = 129;
         assert!(b.descriptor_batch(&mut memory, args).is_err());
         args[2] = 32;
         args[1] = 0x1ff0; // packet crosses into an unmapped page

@@ -165,29 +165,36 @@ impl Backend {
         self.publish(m, a[9], id)
     }
 
-    pub(super) fn write_descriptors(&mut self, m: &mut impl CpuMemory, a: [u64; 16]) -> Result<()> {
+    pub(super) fn prepare_descriptor_write(
+        &self,
+        m: &impl CpuMemory,
+        a: [u64; 16],
+        scratch: &mut descriptors::updates::Scratch,
+    ) -> Result<()> {
         let set = self.object(a[1], Kind::DescriptorSet)?;
         if a[5] > 10 {
             return unsupported();
         }
         let layout = set.deps.borrow()[1].clone();
-        let metadata = layout.bindings.borrow();
+        let metadata = &layout.layout().bindings;
         let shape = metadata
             .get(&(a[2] as u32))
             .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
         if a[2] > u32::MAX as u64 || a[4] == 0 || shape.ty as u64 != a[5] {
             return invalid();
         }
-        let spans = descriptors::spans(
-            &layout,
-            &set,
-            a[2] as u32,
-            a[3] as u32,
-            a[4] as u32,
-            a[5] as u32,
-        )?;
-        if spans.len() != 1 || spans[0].0 != a[2] as u32 || spans[0].1 != a[3] as u32 {
-            drop(metadata);
+        if a[3]
+            .checked_add(a[4])
+            .is_none_or(|end| end > shape.count(&set) as u64)
+        {
+            let spans = descriptors::spans(
+                &layout,
+                &set,
+                a[2] as u32,
+                a[3] as u32,
+                a[4] as u32,
+                a[5] as u32,
+            )?;
             let mut at = 0;
             for (binding, offset, count) in spans {
                 let mut part = a;
@@ -195,21 +202,19 @@ impl Backend {
                 part[3] = offset as u64;
                 part[4] = count as u64;
                 part[6] += at * 24;
-                self.write_descriptors(m, part)?;
+                self.prepare_descriptor_write(m, part, scratch)?;
                 at += count as u64;
             }
             return Ok(());
         }
-        let wire = words64(m, a[6], bounded(a[4], 64)? * 3)?;
-        let d = &set.device.native;
+        let count = bounded(a[4], 64)?;
+        let mut wire = [0u64; 192];
+        descriptors::stack64(m, a[6], &mut wire[..count * 3])?;
         let limits = set.device.limits;
-        let mut buffers = Vec::new();
-        let mut images = Vec::new();
-        let mut texels = Vec::new();
-        let mut dynamic_ranges = Vec::new();
-        let mut dependencies = Vec::new();
-        for x in wire.chunks_exact(3) {
-            let mut deps = Vec::new();
+        let begin = scratch.payload_start(a[5] as u32);
+        for (i, x) in wire[..count * 3].chunks_exact(3).enumerate() {
+            let mut dynamic_range = None;
+            let mut deps = [None, None];
             if (6..=9).contains(&a[5]) {
                 let buffer = self.object(x[0], Kind::Buffer)?;
                 let (usage, alignment, max_range) = if matches!(a[5], 6 | 8) {
@@ -239,16 +244,16 @@ impl Backend {
                 {
                     return invalid();
                 }
-                buffers.push(
+                scratch.buffers.push(
                     vk::DescriptorBufferInfo::default()
                         .buffer(vk::Buffer::from_raw(buffer.raw))
                         .offset(x[1])
                         .range(x[2]),
                 );
                 if a[5] >= 8 {
-                    dynamic_ranges.push((x[1], range));
+                    dynamic_range = Some((x[1], range));
                 }
-                deps.push(buffer);
+                deps[0] = Some(buffer);
             } else if matches!(a[5], 4 | 5) {
                 let view = self.object(x[0], Kind::BufferView)?;
                 let wanted = if a[5] == 4 {
@@ -259,14 +264,14 @@ impl Backend {
                 if view.flags & wanted.as_raw() == 0 {
                     return invalid();
                 }
-                texels.push(vk::BufferView::from_raw(view.raw));
-                deps.push(view);
+                scratch.texels.push(vk::BufferView::from_raw(view.raw));
+                deps[0] = Some(view);
             } else {
                 let mut info = vk::DescriptorImageInfo::default();
                 if a[5] <= 1 && shape.immutable.is_empty() {
                     let sampler = self.object(x[0], Kind::Sampler)?;
                     info.sampler = vk::Sampler::from_raw(sampler.raw);
-                    deps.push(sampler);
+                    deps[0] = Some(sampler);
                 }
                 if a[5] != 0 {
                     let view = self.object(x[1], Kind::ImageView)?;
@@ -300,37 +305,29 @@ impl Backend {
                     }
                     info.image_view = vk::ImageView::from_raw(view.raw);
                     info.image_layout = vk::ImageLayout::from_raw(x[2] as i32);
-                    deps.push(view);
+                    if a[5] == 1 {
+                        deps[1] = Some(view);
+                    } else {
+                        deps[0] = Some(view);
+                    }
                 }
-                images.push(info);
+                scratch.images.push(info);
             }
-            dependencies.push(deps);
+            scratch.put(
+                set.clone(),
+                (a[2] as u32, a[3] as u32 + i as u32),
+                deps,
+                dynamic_range,
+            );
         }
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(vk::DescriptorSet::from_raw(set.raw))
-            .dst_binding(a[2] as u32)
-            .dst_array_element(a[3] as u32)
-            .descriptor_type(vk::DescriptorType::from_raw(a[5] as i32));
-        let write = if (6..=9).contains(&a[5]) {
-            write.buffer_info(&buffers)
-        } else if matches!(a[5], 4 | 5) {
-            write.texel_buffer_view(&texels)
-        } else {
-            write.image_info(&images)
-        };
-        self.descriptor_pending(m, &set, dependencies.iter().flatten().cloned().collect())?;
-        unsafe {
-            d.update_descriptor_sets(&[write], &[]);
-        }
-        for (i, range) in dynamic_ranges.into_iter().enumerate() {
-            set.dynamic_ranges
-                .borrow_mut()
-                .insert((a[2] as u32, a[3] as u32 + i as u32), range);
-        }
-        let mut slots = set.bound_resources.borrow_mut();
-        for (i, deps) in dependencies.into_iter().enumerate() {
-            slots.insert((a[2] as u32, a[3] as u32 + i as u32), deps);
-        }
+        scratch.write(
+            set.raw,
+            a[2] as u32,
+            a[3] as u32,
+            a[4] as u32,
+            a[5] as u32,
+            begin,
+        );
         Ok(())
     }
 }

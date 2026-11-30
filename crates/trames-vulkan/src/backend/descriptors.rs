@@ -2,30 +2,11 @@
 //! Native descriptor layouts and variable allocations. Resource slots stay
 //! sparse and follow their live set, including after command recording.
 use super::*;
+pub(super) mod layout;
+pub(super) mod slots;
+pub(super) mod updates;
 
-pub(super) const BATCH_CAPABILITY: u64 = 16384;
-
-impl Backend {
-    /// One synchronous guest update, with the same original resource checks and
-    /// ordering as individual writes/copies. No deferred guest pointers, queue
-    /// or service thread: all payloads live through this NativeCall on its worker.
-    pub(super) fn descriptor_batch(&mut self, m: &mut impl CpuMemory, a: [u64; 16]) -> Result<()> {
-        let records = words64(m, a[1], bounded(a[2], 32)? * 9)?;
-        for record in records.chunks_exact(9) {
-            if record[1] != a[0] || !matches!(record[0], 33 | 216) {
-                return invalid();
-            }
-            let mut args = [0; 16];
-            args[..8].copy_from_slice(&record[1..]);
-            match record[0] {
-                33 => self.write_descriptors(m, args)?,
-                216 => self.copy_descriptors(m, args)?,
-                _ => unreachable!(),
-            }
-        }
-        Ok(())
-    }
-}
+pub(super) const BATCH_CAPABILITY: u64 = 16384 | (1 << 17);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Binding {
@@ -34,6 +15,8 @@ pub(super) struct Binding {
     pub stages: u32,
     pub flags: u32,
     pub immutable: Vec<u64>,
+    pub slot_base: usize,
+    pub range_base: usize,
 }
 impl Binding {
     pub fn count(&self, set: &Object) -> u32 {
@@ -182,6 +165,8 @@ impl Backend {
                         stages: row[3] as u32,
                         flags: binding_flags,
                         immutable,
+                        slot_base: 0,
+                        range_base: usize::MAX,
                     },
                 )
                 .is_some()
@@ -196,10 +181,11 @@ impl Backend {
         {
             return invalid();
         }
+        let metadata = layout::Layout::new(metadata)?;
         let mut bindings = Vec::new();
         let mut binding_flags = Vec::new();
         for (row, immutable) in wire.chunks_exact(stride).zip(&samplers) {
-            let b = &metadata[&(row[0] as u32)];
+            let b = &metadata.bindings[&(row[0] as u32)];
             let mut native = vk::DescriptorSetLayoutBinding::default()
                 .binding(row[0] as u32)
                 .descriptor_type(vk::DescriptorType::from_raw(b.ty as i32))
@@ -245,7 +231,11 @@ impl Backend {
                 0,
                 a[4] as u32,
             );
-            *self.objects[&id].bindings.borrow_mut() = metadata;
+            self.objects[&id]
+                .layout_data
+                .set(Box::new(metadata))
+                .ok()
+                .unwrap();
             self.publish(m, a[3], id)?;
         }
         Ok(())
@@ -272,7 +262,7 @@ impl Backend {
             if layout.flags & 2 != 0 && pool.flags & 2 == 0 {
                 return invalid();
             }
-            if let Some(b) = layout.bindings.borrow().values().find(|b| b.flags & 8 != 0) {
+            if let Some(b) = layout.layout().bindings.values().find(|b| b.flags & 8 != 0) {
                 if count > b.count {
                     return invalid();
                 }
@@ -290,6 +280,7 @@ impl Backend {
         }
         let raw = unsafe { pool.device.native.allocate_descriptor_sets(&info) }?;
         for (i, ((native, layout), &count)) in raw.into_iter().zip(deps).zip(&counts).enumerate() {
+            let data = slots::Slots::new(layout.clone(), count);
             let id = self.put(
                 Kind::DescriptorSet,
                 native.as_raw(),
@@ -297,6 +288,11 @@ impl Backend {
                 count as u64,
                 0,
             );
+            self.objects[&id]
+                .descriptor_data
+                .set(Box::new(RefCell::new(data)))
+                .ok()
+                .unwrap();
             self.objects[&id]
                 .descriptor_epoch
                 .set(pool.descriptor_epoch.get());
@@ -316,7 +312,7 @@ pub(super) fn spans(
     count: u32,
     ty: u32,
 ) -> Result<Vec<(u32, u32, u32)>> {
-    let bindings = layout.bindings.borrow();
+    let bindings = &layout.layout().bindings;
     let first = bindings
         .get(&binding)
         .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
@@ -381,14 +377,18 @@ impl Backend {
         self.coherent_submitted(&scope);
         Ok(())
     }
-    pub(super) fn copy_descriptors(&mut self, m: &mut impl CpuMemory, a: [u64; 16]) -> Result<()> {
+    pub(super) fn prepare_descriptor_copy(
+        &self,
+        a: [u64; 16],
+        scratch: &mut updates::Scratch,
+    ) -> Result<()> {
         let src = self.object(a[1], Kind::DescriptorSet)?;
         let dst = self.object(a[4], Kind::DescriptorSet)?;
         let source_layout = src.deps.borrow()[1].clone();
         let target_layout = dst.deps.borrow()[1].clone();
         let ty = source_layout
+            .layout()
             .bindings
-            .borrow()
             .get(&(a[2] as u32))
             .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
             .ty;
@@ -412,34 +412,29 @@ impl Backend {
         let mut ranges = Vec::new();
         for &(binding, offset, count) in &sources {
             for index in offset..offset + count {
-                let mut slot = src.bound_resources.borrow().get(&(binding, index)).cloned();
-                if slot.is_none() && ty == 0 {
-                    let meta = source_layout.bindings.borrow();
-                    let binding = &meta[&binding];
-                    if let Some(raw) = binding.immutable.get(index as usize) {
-                        slot = Some(
-                            source_layout
-                                .deps
-                                .borrow()
-                                .iter()
-                                .filter(|r| r.kind == Kind::Sampler && r.raw == *raw)
-                                .cloned()
-                                .collect(),
-                        );
+                let (mut slot, range) = scratch.source(&src, (binding, index));
+                if ty <= 1 {
+                    let meta = &source_layout.layout().bindings[&binding];
+                    if let Some(raw) = meta.immutable.get(index as usize) {
+                        let sampler = source_layout
+                            .deps
+                            .borrow()
+                            .iter()
+                            .find(|r| r.kind == Kind::Sampler && r.raw == *raw)
+                            .cloned();
+                        slot.get_or_insert_with(|| [None, None])[0] = sampler;
                     }
                 }
                 slots.push(slot);
-                ranges.push(src.dynamic_ranges.borrow().get(&(binding, index)).copied());
+                ranges.push(range);
             }
         }
-        self.descriptor_pending(m, &dst, slots.iter().flatten().flatten().cloned().collect())?;
-        let mut copies = Vec::new();
         let (mut si, mut ti, mut so, mut to) = (0, 0, 0, 0);
         while si < sources.len() && ti < targets.len() {
             let (sbind, selem, snum) = sources[si];
             let (tbind, telem, tnum) = targets[ti];
             let count = (snum - so).min(tnum - to);
-            copies.push(
+            scratch.copies.push(
                 vk::CopyDescriptorSet::default()
                     .src_set(vk::DescriptorSet::from_raw(src.raw))
                     .src_binding(sbind)
@@ -460,27 +455,43 @@ impl Backend {
                 to = 0;
             }
         }
-        unsafe {
-            dst.device.native.update_descriptor_sets(&[], &copies);
-        }
         let mut i = 0;
-        let mut out = dst.bound_resources.borrow_mut();
-        let mut dynamic = dst.dynamic_ranges.borrow_mut();
         for (binding, offset, count) in targets {
+            let immutable = !target_layout.layout().bindings[&binding]
+                .immutable
+                .is_empty();
             for index in offset..offset + count {
-                if let Some(slot) = slots[i].take() {
-                    out.insert((binding, index), slot);
-                } else {
-                    out.remove(&(binding, index));
+                let mut slot = slots[i].take().unwrap_or([None, None]);
+                if ty <= 1 && immutable {
+                    slot[0] = None;
                 }
-                if let Some(range) = ranges[i] {
-                    dynamic.insert((binding, index), range);
-                } else {
-                    dynamic.remove(&(binding, index));
-                }
+                scratch.put(dst.clone(), (binding, index), slot, ranges[i]);
                 i += 1;
             }
         }
         Ok(())
     }
+}
+
+pub(super) fn stack64(m: &impl CpuMemory, address: u64, out: &mut [u64]) -> Result<()> {
+    // Owned initialized words: byte writes cannot create invalid u64 values;
+    // the temporary byte borrow ends before words are observed or passed on.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(out))
+    };
+    m.read(address, bytes)?;
+    for word in out {
+        *word = u64::from_le(*word);
+    }
+    Ok(())
+}
+pub(super) fn stack32(m: &impl CpuMemory, address: u64, out: &mut [u32]) -> Result<()> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(out))
+    };
+    m.read(address, bytes)?;
+    for word in out {
+        *word = u32::from_le(*word);
+    }
+    Ok(())
 }

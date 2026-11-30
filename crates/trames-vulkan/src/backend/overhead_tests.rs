@@ -301,3 +301,339 @@ fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() 
     ok(&mut b, &mut m, 18, &[dev, memory]);
     assert_eq!(b.shadow_mappings, 0);
 }
+
+fn wire(m: &mut Memory, at: u64, data: &[u64]) {
+    for (i, value) in data.iter().enumerate() {
+        m.write_array(at + i as u64 * 8, value.to_le_bytes())
+            .unwrap();
+    }
+}
+fn descriptor_fixture(
+    b: &mut Backend,
+    m: &mut Memory,
+    ty: u64,
+    count: u64,
+    immutable: u64,
+) -> (u64, u64, u64) {
+    let dev = b.device_id;
+    wire(m, 0x3000, &[0, ty, count, 32, 0, immutable]);
+    ok(b, m, 23, &[dev, 0x3000, 1, OUT, 0, 6]);
+    let layout = word(m);
+    wire(m, 0x3000, &[ty, count * 8]);
+    ok(b, m, 29, &[dev, 0x3000, 1, 8, 1, OUT]);
+    let pool = word(m);
+    wire(m, 0x3000, &[layout, layout, layout]);
+    ok(b, m, 31, &[dev, pool, 0x3000, 3, 0x3100, 0]);
+    (layout, pool, m.read_u64(0x3100).unwrap())
+}
+
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_interleaved_pool_indices_track_live_recordings_and_stale_children() {
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    let family = b.family as u64;
+    let (layout, pool, set) = descriptor_fixture(&mut b, &mut m, 6, 1, 0);
+    wire(&mut m, 0x3000, &[layout]);
+    ok(&mut b, &mut m, 25, &[dev, 0x3000, 1, 0, 0, OUT]);
+    let pipeline = word(&m);
+    let mut pools = Vec::new();
+    let mut commands = Vec::new();
+    for _ in 0..2 {
+        ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+        let cp = word(&m);
+        pools.push(cp);
+        ok(&mut b, &mut m, 36, &[dev, cp, OUT, 0]);
+        commands.push(word(&m));
+    }
+    let ds_pool = b.object(pool, Kind::DescriptorPool).unwrap();
+    for round in 0..128 {
+        wire(&mut m, 0x3200, &[set]);
+        for &command in &commands {
+            ok(&mut b, &mut m, 38, &[dev, command, 0]);
+        }
+        for _ in 0..8 {
+            for i in [0, 1, 0] {
+                ok(
+                    &mut b,
+                    &mut m,
+                    42,
+                    &[dev, commands[i], pipeline, 0, 0x3200, 1, 0, 0, 0],
+                );
+            }
+        }
+        for &command in &commands {
+            let c = b.object(command, Kind::CommandBuffer).unwrap();
+            assert_eq!(
+                c.deps.borrow().len(),
+                if ds_pool.pool.is_some() { 4 } else { 3 }
+            );
+        }
+        assert_eq!(b.descriptor_recordings(&ds_pool).len(), 2);
+        let c = b.object(commands[0], Kind::CommandBuffer).unwrap();
+        if round == 0 {
+            c.state.set(3);
+            assert_ne!(
+                invoke(&mut b, &mut m, 129, &[dev, pool, 0]),
+                Invocation::Complete(0)
+            );
+            assert!(b.object(set, Kind::DescriptorSet).is_ok());
+            c.state.set(1);
+        }
+        ok(&mut b, &mut m, 53, &[dev, pools[0], 0]);
+        assert_eq!(b.descriptor_recordings(&ds_pool).len(), 1);
+        assert_eq!(
+            b.object(commands[1], Kind::CommandBuffer)
+                .unwrap()
+                .state
+                .get(),
+            1
+        );
+        ok(&mut b, &mut m, 40, &[dev, commands[1], 0]);
+        assert!(b.descriptor_recordings(&ds_pool).is_empty());
+    }
+    for &command in &commands {
+        ok(&mut b, &mut m, 38, &[dev, command, 0]);
+        ok(
+            &mut b,
+            &mut m,
+            42,
+            &[dev, command, pipeline, 0, 0x3200, 1, 0, 0, 0],
+        );
+    }
+    let sets = [
+        m.read_u64(0x3100).unwrap(),
+        m.read_u64(0x3108).unwrap(),
+        m.read_u64(0x3110).unwrap(),
+    ];
+    // Remove the middle child, then its moved sibling: both index repairs matter.
+    wire(&mut m, 0x3300, &[sets[1]]);
+    ok(&mut b, &mut m, 32, &[dev, pool, 0x3300, 1]);
+    wire(&mut m, 0x3300, &[sets[2]]);
+    ok(&mut b, &mut m, 32, &[dev, pool, 0x3300, 1]);
+    ok(&mut b, &mut m, 129, &[dev, pool, 0]);
+    for &command in &commands {
+        assert_eq!(
+            b.object(command, Kind::CommandBuffer).unwrap().state.get(),
+            4
+        );
+    }
+    assert!(b.descriptor_recordings(&ds_pool).is_empty());
+    for id in sets {
+        assert!(b.object(id, Kind::DescriptorSet).is_err());
+    }
+    assert!(b.pool_children(&ds_pool, Kind::DescriptorSet).is_empty());
+    wire(&mut m, 0x3000, &[layout]);
+    ok(&mut b, &mut m, 31, &[dev, pool, 0x3000, 1, OUT, 0]);
+    let replacement = word(&m);
+    assert!(!sets.contains(&replacement));
+    for (i, &command) in commands.iter().enumerate() {
+        ok(&mut b, &mut m, 37, &[dev, pools[i], command]);
+    }
+}
+
+thread_local! {
+    static UPDATE_NATIVE: Cell<Option<vk::PFN_vkUpdateDescriptorSets>> = const { Cell::new(None) };
+    static UPDATE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+unsafe extern "system" fn count_descriptor_updates(
+    device: vk::Device,
+    writes: u32,
+    write: *const vk::WriteDescriptorSet<'_>,
+    copies: u32,
+    copy: *const vk::CopyDescriptorSet<'_>,
+) {
+    UPDATE_CALLS.with(|c| c.set(c.get() + 1));
+    UPDATE_NATIVE.with(|f| unsafe { f.get().unwrap()(device, writes, write, copies, copy) });
+}
+fn count_updates(b: &mut Backend) {
+    let device = Arc::get_mut(b.device.as_mut().unwrap()).unwrap();
+    UPDATE_NATIVE.with(|f| f.set(Some(device.native.fp_v1_0().update_descriptor_sets)));
+    let handle = device.native.handle();
+    device.native = unsafe {
+        ash::Device::load_with(
+            |name| {
+                if name == c"vkUpdateDescriptorSets" {
+                    count_descriptor_updates as *const () as *const std::ffi::c_void
+                } else {
+                    device
+                        .instance
+                        .native
+                        .get_device_proc_addr(handle, name.as_ptr())
+                        .map_or(std::ptr::null(), |f| {
+                            f as *const () as *const std::ffi::c_void
+                        })
+                }
+            },
+            handle,
+        )
+    };
+}
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_descriptor_batch_calls_driver_once_and_copies_staged_immutable_samplers() {
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    count_updates(&mut b);
+    let device = b.device.as_ref().unwrap().clone();
+    let raw = unsafe {
+        device
+            .native
+            .create_sampler(&vk::SamplerCreateInfo::default(), None)
+    }
+    .unwrap();
+    let sampler = b.put(Kind::Sampler, raw.as_raw(), Vec::new(), 0, 0);
+    wire(&mut m, 0x3400, &[sampler]);
+    let (immutable_layout, source_pool, source) = descriptor_fixture(&mut b, &mut m, 0, 1, 0x3400);
+    let (_layout, _pool, destination) = descriptor_fixture(&mut b, &mut m, 0, 128, 0);
+    m.map(0x5000, 0x4000, Permissions::RW).unwrap();
+    let mut records = Vec::new();
+    for index in 0..96u64 {
+        wire(&mut m, 0x4000 + index * 24, &[sampler, 0, 0]);
+        records.push([33, dev, destination, 0, index, 1, 0, 0x4000 + index * 24, 0]);
+    }
+    records.push([216, dev, source, 0, 0, destination, 0, 96, 1]);
+    records.push([216, dev, destination, 0, 96, destination, 0, 97, 1]);
+    records.push([216, dev, destination, 0, 0, destination, 0, 98, 1]);
+    records.push([216, dev, destination, 0, 98, destination, 0, 99, 1]);
+    for (i, row) in records.iter().enumerate() {
+        wire(&mut m, 0x5000 + i as u64 * 72, row);
+    }
+    UPDATE_CALLS.with(|c| c.set(0));
+    ok(&mut b, &mut m, 250, &[dev, 0x5000, records.len() as u64]);
+    let rollback = std::env::var("TRAMES_VULKAN_DESCRIPTOR_BATCH_DRIVER")
+        .is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "off"));
+    UPDATE_CALLS.with(|c| assert_eq!(c.get(), if rollback { 100 } else { 1 }));
+    let dst = b.object(destination, Kind::DescriptorSet).unwrap();
+    for index in 0..100 {
+        assert_eq!(
+            dst.descriptors().borrow().get((0, index)).unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .raw,
+            raw.as_raw()
+        );
+    }
+    let held = Rc::downgrade(&b.object(sampler, Kind::Sampler).unwrap());
+    ok(&mut b, &mut m, 93, &[dev, sampler]);
+    ok(&mut b, &mut m, 30, &[dev, source_pool]);
+    ok(&mut b, &mut m, 24, &[dev, immutable_layout]);
+    assert!(
+        held.upgrade().is_some(),
+        "mutable copy owns the immutable source sampler"
+    );
+    assert_eq!(dst.descriptors().borrow().resources().count(), 100);
+    // Emptying a page removes it from iteration, retaining its allocation for
+    // reuse. Removing the first of two pages repairs the dense active index.
+    let mut slots = dst.descriptors().borrow_mut();
+    let retained = slots.get((0, 97)).unwrap().clone();
+    for index in 0..64 {
+        slots.put((0, index), [None, None], None);
+    }
+    assert_eq!(slots.resources().count(), 36);
+    for index in 64..100 {
+        slots.put((0, index), [None, None], None);
+    }
+    assert_eq!(slots.resources().count(), 0);
+    for index in [127, 0, 64] {
+        slots.put((0, index), retained.clone(), None);
+    }
+    assert_eq!(slots.resources().count(), 3);
+    slots.put((0, 127), [None, None], None);
+    assert_eq!(slots.resources().count(), 2);
+}
+
+// PHASE2_MANUAL_BENCH_BEGIN
+#[test]
+#[ignore = "manual isolated timing; requires a native Vulkan driver"]
+fn phase2_overhead_manual() {
+    use std::{hint::black_box, time::Instant};
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    let family = b.family as u64;
+    let mut ids = Vec::new();
+    for _ in 0..4096 {
+        ok(&mut b, &mut m, 48, &[dev, 0, OUT]);
+        ids.push(word(&m));
+    }
+    let mut commands = Vec::new();
+    ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+    let cp = word(&m);
+    for _ in 0..2 {
+        ok(&mut b, &mut m, 36, &[dev, cp, OUT, 0]);
+        commands.push(b.object(word(&m), Kind::CommandBuffer).unwrap());
+    }
+    let resources: Vec<_> = ids
+        .iter()
+        .map(|id| b.object(*id, Kind::Fence).unwrap())
+        .collect();
+    for resource in &resources {
+        for i in [0, 1, 0] {
+            commands[i].retain(resource.clone());
+        }
+    }
+    let start = Instant::now();
+    for i in 0..2_000_000usize {
+        black_box(
+            b.object(
+                black_box(ids[(i.wrapping_mul(2654435761)) & 4095]),
+                Kind::Fence,
+            )
+            .unwrap(),
+        );
+    }
+    let lookup = start.elapsed().as_nanos() as f64 / 2_000_000.;
+    let start = Instant::now();
+    for i in 0..100_000usize {
+        for cmd in [0, 1, 0] {
+            black_box(commands[cmd].retain(black_box(resources[i & 4095].clone())));
+        }
+    }
+    let retain = start.elapsed().as_nanos() as f64 / 300_000.;
+    for c in &commands {
+        c.deps.borrow_mut().truncate(1);
+    }
+    let (layout, _pool, set) = descriptor_fixture(&mut b, &mut m, 0, 32, 0);
+    wire(&mut m, 0x3000, &[layout]);
+    ok(&mut b, &mut m, 25, &[dev, 0x3000, 1, 0, 0, OUT]);
+    let pipeline = word(&m);
+    ok(&mut b, &mut m, 36, &[dev, cp, OUT, 0]);
+    let command = word(&m);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    wire(&mut m, 0x3200, &[set]);
+    let mut bind = [0; 16];
+    bind[..9].copy_from_slice(&[dev, command, pipeline, 0, 0x3200, 1, 0, 0, 0]);
+    b.device_call(&mut m, 42, bind).unwrap();
+    let start = Instant::now();
+    for _ in 0..30_000 {
+        b.device_call(&mut m, 42, black_box(bind)).unwrap();
+    }
+    let bind_ns = start.elapsed().as_nanos() as f64 / 30_000.;
+    let raw = unsafe {
+        b.device
+            .as_ref()
+            .unwrap()
+            .native
+            .create_sampler(&vk::SamplerCreateInfo::default(), None)
+    }
+    .unwrap();
+    let sampler = b.put(Kind::Sampler, raw.as_raw(), Vec::new(), 0, 0);
+    for i in 0..32u64 {
+        wire(&mut m, 0x4000 + i * 24, &[sampler, 0, 0]);
+        wire(
+            &mut m,
+            0x2200 + i * 72,
+            &[33, dev, set, 0, i, 1, 0, 0x4000 + i * 24, 0],
+        );
+    }
+    let mut batch = [0; 16];
+    batch[..3].copy_from_slice(&[dev, 0x2200, 32]);
+    b.descriptor_batch(&mut m, batch).unwrap();
+    let start = Instant::now();
+    for _ in 0..2_000 {
+        b.descriptor_batch(&mut m, black_box(batch)).unwrap();
+    }
+    let batch_ns = start.elapsed().as_nanos() as f64 / 2_000.;
+    eprintln!("PHASE2_METRICS {{\"lookup_ns\":{lookup},\"retain_interleaved_ns\":{retain},\"bind_ns\":{bind_ns},\"batch32_ns\":{batch_ns},\"object_bytes\":{},\"backend_bytes\":{}}}",std::mem::size_of::<Object>(),std::mem::size_of::<Backend>());
+}
+// PHASE2_MANUAL_BENCH_END

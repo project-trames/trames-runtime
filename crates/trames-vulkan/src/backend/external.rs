@@ -293,7 +293,7 @@ impl Backend {
             offset: 0,
             size: memory.size,
         }));
-        object.deps.get_mut().push(memory);
+        object.deps.get_mut().insert(memory);
         Ok(())
     }
     pub(super) fn image_fd_call(
