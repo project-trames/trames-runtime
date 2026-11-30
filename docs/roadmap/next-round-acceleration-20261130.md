@@ -368,3 +368,13 @@ Both hosts84units+integrations, Apple154/Linux159 differential, strict lint,
 actual interpreter consumer/iOS checks pass; HVF/KVM checks exclude interpreter.
 Text, all negative cells, costs and rollback in [receipt](../validation/interpreter-45b-20261130.md). Continue4.5C
 contract assessment, then5.5A.
+
+
+## Interpreter 4.5C assessment
+
+Optional unleased writable SharedDataTlb is **not implemented**: opaque FnOnce
+atomics/large callbacks still require exclusion; existing private raw accesses
+and page tokens do not prove concurrent ordinary access. Structured JIT leases
+are a narrower delivered case. No fake zero-RMW/2–3x claim, counter/fence or
+new serialization. [Concrete counterexample, scope and follow-up contract](../validation/interpreter-45c-20261130.md).
+Docs only: reuse exact4.5B validation/cohorts, no duplicate tests/builds. Continue5.5A.
