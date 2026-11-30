@@ -472,6 +472,17 @@ impl DirectFile {
         offset: Option<u64>,
         cache: &mut DiskReadCache,
     ) -> Option<Result<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.read_into(count, offset, cache, &mut out)
+            .map(|result| result.map(|()| out))
+    }
+    fn read_into(
+        &self,
+        count: usize,
+        offset: Option<u64>,
+        cache: &mut DiskReadCache,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<()>> {
         if offset.is_some_and(|n| n > i64::MAX as u64) {
             return Some(Err(Errno(22)));
         }
@@ -479,7 +490,7 @@ impl DirectFile {
             return Some(Err(Errno(9)));
         }
         if count == 0 {
-            return Some(Ok(Vec::new()));
+            return Some(Ok(()));
         }
         if trames_memory::CgroupMemoryTarget::active()
             || self.data.disk_backed() && cgroup::io_limited()
@@ -497,7 +508,7 @@ impl DirectFile {
             if let Err(e) = Vfs::check_io_range(offset, count as u64) {
                 return Some(Err(e));
             }
-            self.data.epoch_read_at(offset, count, cache)?
+            self.data.epoch_read_into(offset, count, cache, out)?
         } else {
             let mut position = self.try_position()?;
             if position.pending != 0 {
@@ -506,9 +517,11 @@ impl DirectFile {
             if let Err(e) = Vfs::check_io_range(position.value, count as u64) {
                 return Some(Err(e));
             }
-            let result = self.data.epoch_read_at(position.value, count, cache)?;
-            if let Ok(bytes) = &result {
-                position.value += bytes.len() as u64;
+            let result = self
+                .data
+                .epoch_read_into(position.value, count, cache, out)?;
+            if result.is_ok() {
+                position.value += out.len() as u64;
             }
             result
         };
@@ -521,7 +534,7 @@ impl DirectFile {
                 self.data.accessed(flags & mounts::MS_RELATIME != 0);
             }
         }
-        if result.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+        if result.is_ok() && !out.is_empty() {
             self.notify_io(inotify::ACCESS);
         }
         Some(result)
@@ -534,26 +547,25 @@ impl DirectFile {
         offset: Option<u64>,
         cache: &mut DiskReadCache,
     ) -> Option<Result<FileValue>> {
-        if offset.is_some() || count == 0 || !fd_can_read(self.prepared.0.flags) {
-            return self
-                .read(count, offset, cache)
-                .map(|result| result.map(FileValue::Bytes));
-        }
-        if trames_memory::CgroupMemoryTarget::active()
-            || self.data.disk_backed() && cgroup::io_limited()
-        {
-            return None;
-        }
-        let position = {
+        let position = if offset.is_none() && count != 0 && fd_can_read(self.prepared.0.flags) {
+            if trames_memory::CgroupMemoryTarget::active()
+                || self.data.disk_backed() && cgroup::io_limited()
+            {
+                return None;
+            }
             let mut state = self.try_position()?;
             match crate::read_reply::FileRead::begin_locked(self.file.as_ref()?, &mut state) {
-                Ok(position) => position,
+                Ok(position) => Some(position),
                 Err(Errno(11)) => return None,
                 Err(error) => return Some(Err(error)),
             }
+        } else {
+            None
         };
-        self.read(count, Some(position.offset), cache)
-            .map(|result| result.map(|bytes| FileValue::Read(ReadReply::new(bytes, position))))
+        let at = offset.or_else(|| position.as_ref().map(|p| p.offset));
+        let mut bytes = crate::read_reply::ReadBuffer::take();
+        self.read_into(count, at, cache, &mut bytes)
+            .map(|result| result.map(|()| FileValue::Read(ReadReply::buffered(bytes, position))))
     }
     pub fn write(
         &self,

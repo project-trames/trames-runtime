@@ -167,18 +167,29 @@ impl Cache {
     /// A multi-page fast read may copy resident data, but must not issue a
     /// series of new backend requests which can start waiting halfway through.
     /// None is a before-IO fallback; copied cache hits have no IO side effects.
-    pub(super) fn read_resident(&self, offset: u64, count: usize) -> Option<Result<Vec<u8>>> {
-        let mut out = Vec::new();
+    pub(super) fn read_resident_into(
+        &self,
+        offset: u64,
+        count: usize,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<()>> {
+        let before = out.len();
         if out.try_reserve_exact(count).is_err() {
             return Some(Err(crate::Errno(12)));
         }
-        while out.len() < count {
-            let at = offset + out.len() as u64;
+        while out.len() - before < count {
+            let at = offset + (out.len() - before) as u64;
             let base = at & !(PAGE_SIZE - 1);
-            let page = self.pages.read().unwrap().get(&base).cloned()?;
-            let contents = page.contents()?;
+            let Some(page) = self.pages.read().unwrap().get(&base).cloned() else {
+                out.truncate(before);
+                return None;
+            };
+            let Some(contents) = page.contents() else {
+                out.truncate(before);
+                return None;
+            };
             let within = (at - base) as usize;
-            let chunk = (count - out.len()).min(contents.valid.saturating_sub(within));
+            let chunk = (count - (out.len() - before)).min(contents.valid.saturating_sub(within));
             if chunk == 0 {
                 break;
             }
@@ -186,7 +197,7 @@ impl Cache {
             out.resize(start + chunk, 0);
             contents.bytes.copy_read(within, &mut out[start..]);
         }
-        Some(Ok(out))
+        Some(Ok(()))
     }
     pub fn page(&self, offset: u64) -> Arc<Page> {
         debug_assert!(offset.is_multiple_of(PAGE_SIZE));

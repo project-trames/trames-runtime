@@ -258,10 +258,10 @@ impl Vfs {
         };
         Ok(Some((read, job)))
     }
-    pub(super) fn complete_file_read(
+    pub(super) fn complete_file_read<B: AsRef<[u8]>>(
         o: &OpenDescription,
         node: &NodeRef,
-        result: &Result<Vec<u8>>,
+        result: &Result<B>,
         access: bool,
     ) {
         if access && result.is_ok() && o.flags.get() & O_NOATIME == 0 {
@@ -272,7 +272,7 @@ impl Vfs {
         {
             mounts::accessed(&mut notification_node.borrow_mut(), o.mount.as_deref());
         }
-        if result.as_ref().is_ok_and(|b| !b.is_empty())
+        if result.as_ref().is_ok_and(|b| !b.as_ref().is_empty())
             && !(node.borrow().seals.is_some() && o.notification.is_none())
         {
             o.notify_file_io(notification_node, inotify::ACCESS);

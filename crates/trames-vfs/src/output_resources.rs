@@ -99,6 +99,7 @@ impl FileResources {
     }
     pub(crate) fn needed(result: &Result<FileValue>) -> bool {
         matches!(result, Ok(FileValue::Bytes(bytes)) if !bytes.is_empty())
+            || matches!(result, Ok(FileValue::Read(reply)) if reply.needs_file())
             || matches!(result, Ok(FileValue::Transfer { .. }))
     }
 }

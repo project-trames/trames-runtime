@@ -864,3 +864,65 @@ fn readlink_rejects_nonpositive_int_lengths_before_importing_the_path() {
         );
     }
 }
+
+#[test]
+fn ready_local_work_keeps_its_original_output_through_copyout_wait_and_fd_reuse() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let mut vfs = trames_vfs::Vfs::default();
+    vfs.import_file(b"/data", b"abcd".to_vec()).unwrap();
+    let fd = vfs.open_at(-100, b"/data", 0, 0).unwrap();
+    let duplicate = vfs.dup(fd, 0, false).unwrap();
+    let original = vfs
+        .shared_files()
+        .lookup(fd)
+        .unwrap()
+        .unwrap()
+        .file_target()
+        .unwrap();
+    let work = trames_vfs::FileWork::new(
+        &vfs.path_queries(),
+        original,
+        trames_vfs::FileCommand::Read {
+            count: 4,
+            offset: None,
+        },
+    );
+    assert!(!work.waiting() && !work.host_work());
+    let direct = DirectSyscalls::new(vfs.direct_descriptors());
+    let (mut memory, page, address) = destination();
+    let target: Arc<dyn IoWake> = Arc::new(Wake);
+    let args = [fd as u64, address, 4, 0, 0, 0];
+    let IoAttempt::Blocked(pending) = direct.submit_file_work(
+        work,
+        FileOutput::Scalar(address),
+        63,
+        args,
+        &mut memory,
+        1,
+        &Arc::downgrade(&target),
+    ) else {
+        panic!("original output must wait");
+    };
+    assert_eq!(direct.file_completed(), 1);
+    assert_eq!(memory.read_array::<2>(address).unwrap(), *b"ab");
+    vfs.close(fd).unwrap();
+    let replacement = vfs.open_at(-100, b"/data", 2, 0).unwrap();
+    assert_eq!(replacement, fd);
+    assert_eq!(vfs.write(replacement, b"WXYZ"), Ok(4));
+    memory.write(address, b"!!").unwrap();
+    page.finish();
+    assert!(matches!(
+        direct.resume(pending, &mut memory),
+        IoAttempt::Complete(Ok(4))
+    ));
+    assert_eq!(memory.read_array::<4>(address).unwrap(), *b"!!cd");
+    assert_eq!(vfs.seek(duplicate, 0, 1), Ok(4));
+    assert_eq!(
+        direct.file_completed(),
+        1,
+        "the accepted operation never replays"
+    );
+}

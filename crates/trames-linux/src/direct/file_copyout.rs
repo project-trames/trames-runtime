@@ -14,6 +14,7 @@ struct Part {
 }
 enum Bytes {
     Owned(Vec<u8>),
+    Buffered(trames_vfs::ReadBuffer),
     Shared(Arc<[u8]>),
     Word([u8; 8]),
 }
@@ -21,6 +22,7 @@ impl Bytes {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Owned(bytes) => bytes,
+            Self::Buffered(bytes) => bytes,
             Self::Shared(bytes) => bytes,
             Self::Word(bytes) => bytes,
         }
@@ -134,9 +136,28 @@ impl FileCopyout {
                 unreachable!("pathname transport result is resumed before copyout")
             }
             Value::Read(reply) => {
-                let (bytes, position) = reply.into_parts();
-                copy = Self::new(output, Ok(Value::Bytes(bytes)));
-                copy.read_position = Some(position);
+                let direct = match output {
+                    FileOutput::Scalar(address) => Some((*address, None)),
+                    FileOutput::Vectors(parts) if parts.len() == 1 => {
+                        Some((parts[0].0, Some(parts[0].1)))
+                    }
+                    _ => None,
+                };
+                if let Some((address, limit)) = direct {
+                    let (mut bytes, position) = reply.into_buffered_parts();
+                    let count = bytes.len();
+                    if let Some(limit) = limit {
+                        bytes.truncate(limit);
+                    }
+                    copy.partial_read = true;
+                    copy.outcome = Ok(count as u64);
+                    copy.push_bytes(address, Bytes::Buffered(bytes));
+                    copy.read_position = Some(position);
+                } else {
+                    let (bytes, position) = reply.into_parts();
+                    copy = Self::new(output, Ok(Value::Bytes(bytes)));
+                    copy.read_position = Some(position);
+                }
             }
             Value::Count(count) => copy.outcome = Ok(count),
             Value::Transfer { count, from, to } => {

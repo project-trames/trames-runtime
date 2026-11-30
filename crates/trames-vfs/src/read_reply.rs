@@ -3,6 +3,61 @@
 //! owns the committed prefix; numeric FD membership cannot redirect it.
 use super::*;
 
+/// Owned output stays with its accepted read through waits and guest copyout.
+/// Each existing worker retains at most one 64KiB buffer, never a guest loan.
+/// Owned-Vec consumers explicitly detach it and keep their original API cost.
+#[derive(Default)]
+pub struct ReadBuffer(Vec<u8>);
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn reuse_buffers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TRAMES_VFS_FAST_PATHS")
+            .is_none_or(|v| v != "0" && v != "off" && v != "false")
+    })
+}
+impl ReadBuffer {
+    pub(crate) fn take() -> Self {
+        if reuse_buffers() {
+            Self(SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut())))
+        } else {
+            Self::default()
+        }
+    }
+    pub fn into_vec(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+impl std::ops::Deref for ReadBuffer {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for ReadBuffer {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        if self.0.capacity() == 0 || self.0.capacity() > 64 * 1024 || !reuse_buffers() {
+            return;
+        }
+        // During worker TLS destruction simply release the allocation. The
+        // short local slot borrow never surrounds IO, copyout or another drop.
+        let _ = SCRATCH.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if self.0.capacity() >= slot.capacity() {
+                self.0.clear();
+                *slot = std::mem::take(&mut self.0);
+            }
+        });
+    }
+}
+
 pub(crate) trait CommitRead: Send + Sync {
     fn commit(&self, copied: usize);
 }
@@ -42,8 +97,13 @@ impl Drop for FileRead {
         self.file.open.file_position.notify_pending();
     }
 }
+enum ReadLease {
+    File(FileRead),
+    Other(Box<dyn CommitRead>),
+    None,
+}
 pub struct ReadPosition {
-    resource: Box<dyn CommitRead>,
+    resource: ReadLease,
     copied: usize,
 }
 impl ReadPosition {
@@ -55,15 +115,22 @@ impl ReadPosition {
 }
 impl Drop for ReadPosition {
     fn drop(&mut self) {
-        self.resource.commit(self.copied);
+        match &self.resource {
+            ReadLease::File(file) => file.commit(self.copied),
+            ReadLease::Other(resource) => resource.commit(self.copied),
+            ReadLease::None => {}
+        }
         // The original resource then releases its position gate and readiness.
     }
 }
 pub struct ReadReply {
-    bytes: Vec<u8>,
+    bytes: ReadBuffer,
     position: ReadPosition,
 }
 impl ReadReply {
+    pub(crate) fn needs_file(&self) -> bool {
+        !self.bytes.is_empty() && matches!(self.position.resource, ReadLease::None)
+    }
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -72,15 +139,27 @@ impl ReadReply {
     }
     pub(crate) fn new(bytes: Vec<u8>, position: impl CommitRead + 'static) -> Self {
         Self {
-            bytes,
+            bytes: ReadBuffer(bytes),
             position: ReadPosition {
-                resource: Box::new(position),
+                resource: ReadLease::Other(Box::new(position)),
                 copied: 0,
             },
         }
     }
-    pub fn into_parts(self) -> (Vec<u8>, ReadPosition) {
+    pub(crate) fn buffered(bytes: ReadBuffer, position: Option<FileRead>) -> Self {
+        Self {
+            bytes,
+            position: ReadPosition {
+                resource: position.map_or(ReadLease::None, ReadLease::File),
+                copied: 0,
+            },
+        }
+    }
+    pub fn into_buffered_parts(self) -> (ReadBuffer, ReadPosition) {
         (self.bytes, self.position)
+    }
+    pub fn into_parts(self) -> (Vec<u8>, ReadPosition) {
+        (self.bytes.into_vec(), self.position)
     }
     /// An owned-byte consumer has accepted the entire result without a guest
     /// copy that could fault. Commit once, while retaining its original lease.
@@ -97,5 +176,37 @@ impl FileValue {
             Self::Read(reply) => Some(reply.into_bytes()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+    #[test]
+    fn a_retained_output_cannot_be_reused_until_it_retires() {
+        SCRATCH.with(|slot| slot.borrow_mut().clear());
+        let mut first = ReadBuffer::take();
+        first.resize(4096, 17);
+        let first_pointer = first.as_ptr();
+        let mut second = ReadBuffer::take();
+        second.resize(4096, 29);
+        assert_ne!(first_pointer, second.as_ptr());
+        assert!(first.iter().all(|&byte| byte == 17));
+        drop(first);
+        let recycled = ReadBuffer::take();
+        assert!(recycled.is_empty());
+        if reuse_buffers() {
+            assert_eq!(first_pointer, recycled.as_ptr());
+        }
+        assert!(second.iter().all(|&byte| byte == 29));
+    }
+    #[test]
+    fn detached_owned_bytes_are_not_put_back_in_the_worker_slot() {
+        let mut buffer = ReadBuffer::take();
+        buffer.extend_from_slice(b"original owned result");
+        let owned = buffer.into_vec();
+        let mut next = ReadBuffer::take();
+        next.resize(4096, 0);
+        assert_eq!(owned, b"original owned result");
     }
 }

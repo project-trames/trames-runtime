@@ -95,7 +95,7 @@ pub use file_work::{
 };
 mod read_reply;
 pub use namespace_work::{NamespaceAttempt, NamespaceCall};
-pub use read_reply::{ReadPosition, ReadReply};
+pub use read_reply::{ReadBuffer, ReadPosition, ReadReply};
 mod file_io;
 use direct_io::PipeResource;
 pub use file_io::{DirectFile, DirectFiles, FileAccess, FileEpoch, PreparedFile};

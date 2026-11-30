@@ -105,23 +105,15 @@ impl SparseFile {
         self.length = length;
     }
     pub fn read(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_into(offset, count, &mut out)?;
+        Ok(out)
+    }
+    pub(super) fn read_into(&self, offset: u64, count: usize, out: &mut Vec<u8>) -> Result<()> {
         let end = offset + count as u64;
-        let within = (offset % PAGE_SIZE) as usize;
-        if count <= PAGE_SIZE as usize - within {
-            return Ok(self
-                .bytes
-                .get(&(offset / PAGE_SIZE))
-                .and_then(|page| page.contents())
-                .map_or_else(
-                    || vec![0; count],
-                    |page| {
-                        let mut bytes = vec![0; count];
-                        page.bytes.copy_read(within, &mut bytes);
-                        bytes
-                    },
-                ));
-        }
-        let mut out = trames_shared::read_buffer(count).map_err(storage::host_errno)?;
+        let start = out.len();
+        out.try_reserve_exact(count).map_err(|_| Errno(12))?;
+        out.resize(start + count, 0);
         for (&index, page) in self
             .bytes
             .range(offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE))
@@ -134,10 +126,10 @@ impl SparseFile {
             let to = end.min(base + PAGE_SIZE);
             page.bytes.copy_read(
                 (from - base) as usize,
-                &mut out[(from - offset) as usize..(to - offset) as usize],
+                &mut out[start + (from - offset) as usize..start + (to - offset) as usize],
             );
         }
-        Ok(out)
+        Ok(())
     }
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<usize> {
         let mut written = 0;

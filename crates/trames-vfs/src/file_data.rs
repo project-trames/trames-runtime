@@ -453,13 +453,7 @@ impl PlainFile {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let Some(cache) = &self.cache else {
-            let bytes = data.read_at(offset, count, descriptors)?;
-            if out.is_empty() {
-                *out = bytes;
-            } else {
-                out.extend(bytes);
-            }
-            return Ok(());
+            return data.read_into(offset, count, descriptors, out);
         };
         let count = count.min(data.len().saturating_sub(offset) as usize);
         let before = out.len();
@@ -609,12 +603,24 @@ impl PlainFile {
         let _bytes = self.bytes.write().unwrap();
         self.mapped.store(true, Ordering::Relaxed);
     }
+    #[cfg(test)]
     pub fn epoch_read_at(
         &self,
         offset: u64,
         count: usize,
         cache: &mut DiskReadCache,
     ) -> Option<Result<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.epoch_read_into(offset, count, cache, &mut out)
+            .map(|result| result.map(|()| out))
+    }
+    pub fn epoch_read_into(
+        &self,
+        offset: u64,
+        count: usize,
+        cache: &mut DiskReadCache,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<()>> {
         let data = match self.bytes.try_read() {
             Ok(data) => data,
             Err(std::sync::TryLockError::WouldBlock) => return None,
@@ -626,10 +632,10 @@ impl PlainFile {
         if let Some(resident) = &self.cache {
             let count = count.min(data.len().saturating_sub(offset) as usize);
             if count > (trames_memory::PAGE_SIZE - offset % trames_memory::PAGE_SIZE) as usize {
-                return resident.read_resident(offset, count);
+                return resident.read_resident_into(offset, count, out);
             }
         }
-        Some(self.read_bytes(&data, offset, count, Some(cache)))
+        Some(self.read_bytes_into(&data, offset, count, Some(cache), out))
     }
     pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         self.write_transfer(offset, bytes, false, None)
@@ -911,20 +917,29 @@ impl Bytes {
         count: usize,
         cache: Option<&mut DiskReadCache>,
     ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_into(offset, count, cache, &mut out)?;
+        Ok(out)
+    }
+    fn read_into(
+        &self,
+        offset: u64,
+        count: usize,
+        cache: Option<&mut DiskReadCache>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let count = count.min(self.len().saturating_sub(offset) as usize);
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         match self {
-            Self::Tmpfs(file) => file.read(offset, count),
-            Self::Memory(b) => {
-                let mut out = Vec::new();
+            Self::Tmpfs(file) => file.read_into(offset, count, out),
+            Self::Memory(bytes) => {
                 out.try_reserve_exact(count).map_err(|_| Errno(12))?;
-                out.extend_from_slice(&b[offset as usize..offset as usize + count]);
-                Ok(out)
+                out.extend_from_slice(&bytes[offset as usize..offset as usize + count]);
+                Ok(())
             }
             Self::Disk(d) => {
-                let mut bytes = trames_shared::read_buffer(count).map_err(storage::host_errno)?;
                 let opened;
                 let file = if let Some(cache) = cache {
                     cache.file(&d.backing, false)?
@@ -937,18 +952,28 @@ impl Bytes {
                 } else {
                     None
                 };
+                let start = out.len();
+                out.try_reserve_exact(count).map_err(|_| Errno(12))?;
+                out.resize(start + count, 0);
                 #[cfg(unix)]
-                let result = file.read_at(&mut bytes, offset);
+                let result = file.read_at(&mut out[start..], offset);
                 #[cfg(not(unix))]
                 let result = (|| {
                     use std::io::{Read, Seek};
                     let mut file = file;
                     file.seek(std::io::SeekFrom::Start(offset))?;
-                    file.read(&mut bytes)
+                    file.read(&mut out[start..])
                 })();
-                let n = cgroup::complete_io(permit, result).map_err(storage::host_errno)?;
-                bytes.truncate(n);
-                Ok(bytes)
+                match cgroup::complete_io(permit, result).map_err(storage::host_errno) {
+                    Ok(n) => {
+                        out.truncate(start + n);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        out.truncate(start);
+                        Err(error)
+                    }
+                }
             }
         }
     }

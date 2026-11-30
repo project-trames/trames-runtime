@@ -24,7 +24,7 @@ remain supported. Ordinary accesses never parse configuration.
 
 | Track | Subphases | Status |
 | --- | --- | --- |
-| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–2 delivered; Phase 3 source preparation remains separate, Phase 4 pending |
+| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–3 delivered; Phase 4 pure structure prepared, body equivalence verified, cross-host type checks in progress |
 | 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | Pending |
 | 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | Pending |
 | 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
@@ -127,3 +127,39 @@ was not compiled into this delivery's products or frozen hot benchmark.
 Supplementary isolated Apple M3 four alternating controls yield 1.017x read /
 1.008x pread; the formal negative cohort remains the acceptance record. The
 regression does not reproduce in that control and its physical cause is unproved.
+
+## VFS Phase 3 delivery
+
+[Complete results, raw evidence, failures and rollback](../validation/vfs-phase3-20261130.md).
+Worker-owned read output survives waits/copyout and recycles up to 64KiB per
+existing worker; scalar/single-vector output is reusable, ordinary position
+lease inline, ready local work avoids notification/result allocation. Original
+OFD retention for pread was fixed after regression caught premature lock release.
+No disk format/durability policy change or new worker/service thread.
+
+Apple VFS 1323 pass / 2 ignored; Linux 1331 pass / 2 ignored in a full final
+process plus one existing store-reopen EBUSY, followed by an unchanged isolated
+pass and ten same-ELF controls passing. No claim of a clean final Linux full
+process; cause unproved, retain at track boundary without a production retry.
+Final direct 410 pass / 1 ignored on both; disabled buffer/read tests, strict
+lint, four products and iOS device/simulator checks pass.
+
+The 1.5x small-I/O target is **missed**: direct read 1.072x Apple / 1.025x Linux,
+pread 1.012x / 0.998x; owned-Vec M3 roughly flat. Pool removes one allocation and
+4096 requested bytes/op; inline position removes another allocation/16B per
+ordinary read. The 4MiB workload still exceeds the unchanged 256-page cache and
+has about 1.5 allocations/op from remaining work; no global zero-allocation claim.
+Same-binary pool enabled/disabled controls show only 0.3–2.0% throughput gains.
+
+Formal Apple M4 is 7.0% slower, isolated four-alternating control is 1.044x and
+does not reproduce it. Preserve both; physical cause unproved. Apple private
+stat is 3.2% slower in this comparison, also retained. M4 process RSS Apple
++3.64MiB / Linux -0.19MiB is not an attribution to the 64KiB bounded scratch.
+Multi-vector and registered io_uring buffers retain their owned-output path.
+The current flag disables recycling, not every inline completion change; full
+coarse configuration integration stays Track 6. Keep optimization enabled.
+
+Phase 4 is separate unstaged body movement: 5135 Vfs implementation lines split
+into seven modules; root 6847 -> 1718 lines. Canonical full-fragment equality
+covers bodies, signatures, attributes, comments and strings after mechanical
+parent-private visibility adjustment. No P4 source was linked into P3 measures.

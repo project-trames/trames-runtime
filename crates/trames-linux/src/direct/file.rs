@@ -971,6 +971,42 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
+        // Ready local work completes on this existing guest worker. Allocate
+        // notification state only when its actual outcome needs a boundary.
+        let work = if !work.waiting() && !work.host_work() {
+            match work.run() {
+                trames_vfs::FileOutcome::Complete(reply) => {
+                    if let Some(open) = self.fifo_reply(number, &reply) {
+                        return self.start_fifo_open(open, number, args, pid, target);
+                    }
+                    return self
+                        .complete_file_attempt(reply, output, number, args, memory, pid, target);
+                }
+                trames_vfs::FileOutcome::Owner(work) => {
+                    return IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Owner {
+                        work,
+                        output,
+                    }))
+                }
+                trames_vfs::FileOutcome::Layout(work) => {
+                    let pending = FilePending::new(Arc::default(), output, work.target().cloned());
+                    let signal = IoSignal::new(pid, target.clone());
+                    let subscriptions = vec![pending.result.subscribe(&signal)];
+                    return self.queue_layout(
+                        work,
+                        pending,
+                        number,
+                        args,
+                        signal,
+                        subscriptions,
+                        target,
+                    );
+                }
+                trames_vfs::FileOutcome::Waiting(work) => work,
+            }
+        } else {
+            work
+        };
         let result = Arc::new(FileResult::default());
         let original = work.target().cloned();
         let signal = IoSignal::new(pid, target.clone());

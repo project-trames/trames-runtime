@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An original read owns its output and OFD position through resource waits.
 use super::*;
-use crate::read_reply::FileRead;
+use crate::read_reply::{FileRead, ReadBuffer};
 
 #[cfg(test)]
 #[path = "read_tests.rs"]
@@ -12,7 +12,7 @@ pub(super) struct Cursor {
     position: Option<FileRead>,
     offset: u64,
     requested: usize,
-    bytes: Vec<u8>,
+    bytes: ReadBuffer,
 }
 impl FileTarget {
     pub(super) fn cursor_read(&self, command: &FileCommand) -> bool {
@@ -49,7 +49,7 @@ impl Cursor {
             position,
             offset,
             requested: *count,
-            bytes: Vec::new(),
+            bytes: ReadBuffer::take(),
         })
     }
 }
@@ -104,10 +104,15 @@ impl FileWork {
             Err(error) => Err(error),
         };
         let open = OpenHandle::Shared(self.target.as_ref().unwrap().0.open.clone());
-        Vfs::complete_file_read(&open.borrow(), &node, &result, requested != 0);
-        result.map(|bytes| match position {
-            Some(position) => FileValue::Read(ReadReply::new(bytes, position)),
-            None => FileValue::Bytes(bytes),
-        })
+        Vfs::complete_file_read(
+            &open.borrow(),
+            &node,
+            &result
+                .as_ref()
+                .map(|bytes| bytes.as_slice())
+                .map_err(|error| *error),
+            requested != 0,
+        );
+        result.map(|bytes| FileValue::Read(ReadReply::buffered(bytes, position)))
     }
 }

@@ -228,7 +228,10 @@ fn all_read_entries_keep_prefix_owner_position_and_original_inode_until_copyout(
                 _ => FileWork::run_inline(&v.path_queries(), target.clone(), command),
             };
             let pending = waiting(outcome);
-            assert_eq!(pending.read.as_ref().unwrap().bytes, original[7..4096]);
+            assert_eq!(
+                pending.read.as_ref().unwrap().bytes.as_slice(),
+                &original[7..4096]
+            );
             assert_eq!(target.0.open.file_position.snapshot(), 7);
             assert_eq!(
                 v.read(notify, 4096),
@@ -268,13 +271,16 @@ fn all_read_entries_keep_prefix_owner_position_and_original_inode_until_copyout(
             let mut expected = original[7..].to_vec();
             expected[4096 - 7] = 77;
             match reply.result.unwrap() {
-                FileValue::Read(reply) if !explicit => {
+                FileValue::Read(reply) => {
                     let (bytes, mut position) = reply.into_parts();
                     assert_eq!(bytes, expected);
                     assert_eq!(target.0.open.file_position.snapshot(), 7);
                     position.record(13); // A later output fault exposes only this prefix.
                     drop(position);
-                    assert_eq!(target.0.open.file_position.snapshot(), 20);
+                    assert_eq!(
+                        target.0.open.file_position.snapshot(),
+                        if explicit { 7 } else { 20 }
+                    );
                 }
                 FileValue::Bytes(bytes) if explicit => {
                     assert_eq!(bytes, expected);
