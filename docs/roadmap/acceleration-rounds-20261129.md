@@ -150,7 +150,16 @@ unchanged within earlier rounds:
   2048/8 callbacks. Dynamic site misses cost 324/392us. Apple/Linux memory units
   301/305 plus 6 integration passes each; no production optimization claimed.
   See [baseline receipt](../validation/memory-phase0-20261130.md).
-- Memory Phases 1–5: pending 16KiB native exports, TLB/signal costs,
+- Memory Phase 1: delivered mapped anonymous windows across 16KiB and pure
+  interpreter configurations, distinct software DirectPage/bounded span API and
+  JIT consumers. Apple B1 100% bounded exports, eight copy callbacks instead of
+  2048; protected exports remain hardware-only. Both startup switches/rollback,
+  16KiB neighbor/reuse, COW/ZERO/revision regressions pass. Apple/Linux memory
+  307/311 units plus 6 integrations; interpreter 83 each; native JIT 136/159.
+  Apple B3 same-binary mapped/heap is 0.904x single-thread (known regression,
+  retained default-on; lookup work follows). See
+  [phase receipt](../validation/memory-phase1-20261130.md).
+- Memory Phases 2–5: pending TLB/signal costs,
   View/anonymous miss paths, shared scalar metadata and source structure.
 - VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
   policy, hostfs lookup, read-buffer/path-cache reuse and lock/source structure.

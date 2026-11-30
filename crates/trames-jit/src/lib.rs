@@ -130,7 +130,7 @@ pub struct MemoryStats {
     pub fused_entries: u64,
     /// All blocks in those chains; no extra hot counter distinguishes scalar links.
     pub fused_blocks: u64,
-    /// Inline scalar/paired/ordered access through a protected CPU alias.
+    /// Inline scalar/paired/ordered access through a bounded direct page loan.
     pub hardware: u64,
     /// Hardware accesses using a protected bias or register-held span/address.
     pub direct: u64,

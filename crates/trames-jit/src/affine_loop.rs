@@ -419,9 +419,9 @@ impl Loop {
             }
             let Some(pointer) = (unsafe {
                 if base.read && base.write {
-                    memory.cpu_native_read_write_span(low as u64, (high - low) as usize)
+                    memory.cpu_direct_read_write_span(low as u64, (high - low) as usize)
                 } else {
-                    memory.cpu_native_span(low as u64, (high - low) as usize, base.write)
+                    memory.cpu_direct_span(low as u64, (high - low) as usize, base.write)
                 }
             }) else {
                 return Ok(None);

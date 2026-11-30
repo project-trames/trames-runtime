@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse, bounded guest address spaces. Guest addresses are never host pointers.
 #![recursion_limit = "512"]
+mod acceleration;
 mod anonymous;
 mod attachments;
 mod backing;
@@ -33,7 +34,7 @@ mod native_code;
 use mmu::PageBytes;
 #[cfg(feature = "native-code")]
 pub use native_code::{
-    NativeBatchRange, NativeCodeFixups, NativeOperand, NativePage, SharedNativePage,
+    DirectPage, NativeBatchRange, NativeCodeFixups, NativeOperand, NativePage, SharedNativePage,
 };
 /// Sanitizer-only compile policy. Production native instruction streams do not
 /// contain tracing calls or a runtime feature check.

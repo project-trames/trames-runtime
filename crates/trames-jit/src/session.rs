@@ -117,7 +117,8 @@ impl Session {
             spans.push(Rc::clone(span));
         }
     }
-    pub fn admit(&self, page: trames_memory::NativePage) {
+    pub fn admit(&self, page: impl Into<trames_memory::DirectPage>) {
+        let page = page.into();
         let slot = operand_slot(page.base);
         // Stores/atomics share the write table. Only an equal R/W alias can
         // admit RMW there; write-only pages retain their canonical helper path.

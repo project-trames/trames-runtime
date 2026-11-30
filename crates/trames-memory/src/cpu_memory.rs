@@ -84,6 +84,14 @@ pub(crate) unsafe fn native_span<M: CpuMemory + ?Sized>(
     read: bool,
     write: bool,
 ) -> Option<usize> {
+    unsafe { page_span::<M, false>(memory, address, len, read, write) }
+}
+#[cfg(feature = "native-code")]
+pub(crate) unsafe fn direct_span<M: CpuMemory + ?Sized>(memory: &mut M, address: u64, len: usize, read: bool, write: bool) -> Option<usize> {
+    unsafe { page_span::<M, true>(memory, address, len, read, write) }
+}
+#[cfg(feature = "native-code")]
+unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(memory: &mut M, address: u64, len: usize, read: bool, write: bool) -> Option<usize> {
     let address = address & 0x00ff_ffff_ffff_ffff;
     let end = address.checked_add(len as u64)?;
     if len == 0 || end > crate::ADDRESS_LIMIT {
@@ -92,7 +100,8 @@ pub(crate) unsafe fn native_span<M: CpuMemory + ?Sized>(
     let mut first = None;
     let mut page = address & !(PAGE_SIZE - 1);
     while page < end {
-        let exported = unsafe { memory.cpu_native_page(page, write) }?;
+        let exported = if DIRECT { unsafe { memory.cpu_direct_page(page, write) } }
+            else { unsafe { memory.cpu_native_page(page, write) }.map(Into::into) }?;
         let pointer = if write { exported.write } else { exported.read };
         if pointer == 0 || (read && exported.read != pointer) || exported.base != page {
             return None;
@@ -292,6 +301,31 @@ pub trait CpuMemory {
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_page(&mut self, _address: u64, _write: bool) -> Option<crate::NativePage> {
         None
+    }
+    /// Software-checked page access. Hardware aliases remain a distinct API:
+    /// NativeOperand and fault-recovered variable-length operations use only
+    /// cpu_native_page/cpu_native_span. Custom providers preserve their old path.
+    ///
+    /// # Safety
+    /// Retain only within the CPU loan, check page-contained bounds and rights
+    /// before dereference, and retire before non-admitted provider operations.
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_page(&mut self, address: u64, write: bool) -> Option<crate::DirectPage> {
+        unsafe { self.cpu_native_page(address, write) }.map(Into::into)
+    }
+    /// Exact-length software-bounded span; never a hardware remapping source.
+    /// # Safety
+    /// The direct-page loan and exact admitted extent govern every access.
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
+        unsafe { self.cpu_native_span(address, len, write) }
+    }
+    /// Combined read/write software-bounded span.
+    /// # Safety
+    /// Same direct span ownership, permissions and exact extent contract.
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { self.cpu_native_read_write_span(address, len) }
     }
     /// Export one contiguous resident protected span. This composes the existing
     /// page loans without allocation, population, permission changes or callbacks.
@@ -555,6 +589,57 @@ pub trait CpuMemory {
 }
 
 impl Memory {
+    fn export_software_page<const PUBLISH: bool>(&mut self, address: u64, write: bool) -> Option<InterpreterPage> {
+        if self.shared.is_some() || self.userfaults_active() {
+            return None;
+        }
+        let base = address & 0x00ff_ffff_ffff_f000;
+        let entry = self.translation(base)?;
+        let page = self.translated_page(entry);
+        if page.backing.is_some()
+            || page.bytes.shared().is_some()
+            || (write
+                && (!page.permissions.write
+                    || page.permissions.execute
+                    || !page.charge.write_ready()
+                    || std::sync::Arc::strong_count(&page.bytes) != 1))
+            || (!write && !page.permissions.read)
+        {
+            return None;
+        }
+        let pointer = match &*page.bytes {
+            crate::mmu::PageBytes::Zero if !write => {
+                page.charge.note_zero_read();
+                INTERPRETER_ZERO.as_ptr().cast_mut()
+            }
+            crate::mmu::PageBytes::Heap(bytes) => bytes.as_ptr().cast_mut(),
+            crate::mmu::PageBytes::Mapped { owner, offset, .. } => {
+                owner.kernel.as_ptr().wrapping_add(*offset)
+            }
+            _ => return None,
+        };
+        let readable = page.permissions.read;
+        // Interpreter stores already published their revision. A native span
+        // can be admitted before its first store, so that policy publishes once
+        // at admission using this same resolved page (no repeated translation).
+        if PUBLISH && write {
+            let page = self.translated_page_mut(entry);
+            page.data_revision = page.data_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+            self.note_parallel_write(entry.frame);
+        }
+        Some(InterpreterPage {
+            base,
+            read: if readable {
+                pointer.cast_const()
+            } else {
+                std::ptr::null()
+            },
+            write: if write { pointer } else { std::ptr::null_mut() },
+            stable: false,
+        })
+        }
+
     #[cfg(feature = "native-code")]
     fn export_native_page(
         &mut self,
@@ -756,48 +841,7 @@ impl CpuMemory for Memory {
     }
 
     unsafe fn interpreter_page(&mut self, address: u64, write: bool) -> Option<InterpreterPage> {
-        if self.shared.is_some() || self.userfaults_active() {
-            return None;
-        }
-        let base = address & 0x00ff_ffff_ffff_f000;
-        let entry = self.translation(base)?;
-        let page = self.translated_page(entry);
-        if page.backing.is_some()
-            || page.bytes.shared().is_some()
-            || (write
-                && (!page.permissions.write
-                    || page.permissions.execute
-                    || !page.charge.write_ready()
-                    || std::sync::Arc::strong_count(&page.bytes) != 1))
-            || (!write && !page.permissions.read)
-        {
-            return None;
-        }
-        let pointer = match &*page.bytes {
-            crate::mmu::PageBytes::Zero if !write => {
-                page.charge.note_zero_read();
-                INTERPRETER_ZERO.as_ptr().cast_mut()
-            }
-            crate::mmu::PageBytes::Heap(bytes) => bytes.as_ptr().cast_mut(),
-            crate::mmu::PageBytes::Mapped { owner, offset, .. } => {
-                owner.kernel.as_ptr().wrapping_add(*offset)
-            }
-            _ => return None,
-        };
-        let readable = page.permissions.read;
-        // The completed canonical store already published this serial page's
-        // dirty/data revision. No observer can inspect it during this exclusive
-        // slice; charging another revision here would double-count that store.
-        Some(InterpreterPage {
-            base,
-            read: if readable {
-                pointer.cast_const()
-            } else {
-                std::ptr::null()
-            },
-            write: if write { pointer } else { std::ptr::null_mut() },
-            stable: false,
-        })
+        self.export_software_page::<false>(address, write)
     }
 
     #[cfg(feature = "native-code")]
@@ -897,6 +941,22 @@ impl CpuMemory for Memory {
     unsafe fn cpu_native_page(&mut self, address: u64, write: bool) -> Option<crate::NativePage> {
         self.export_native_page(address, write, false)
     }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_page(&mut self, address: u64, write: bool) -> Option<crate::DirectPage> {
+        if !crate::acceleration::direct_exports() {
+            return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
+        }
+        self.export_software_page::<true>(address, write).map(Into::into)
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
+        unsafe { direct_span(self, address, len, !write, write) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { direct_span(self, address, len, true, true) }
+    }
+
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
         unsafe { native_span(self, address, len, !write, write) }
@@ -1452,5 +1512,122 @@ mod interpreter_page_tests {
             unsafe { page.write.write(13) };
         }
         assert_eq!(view.read_array::<1>(0x2000).unwrap(), [13]);
+    }
+}
+
+#[cfg(all(test, feature = "native-code"))]
+mod direct_page_tests {
+    use super::*;
+    use crate::{Permissions, parallel::Registry};
+    #[test]
+    fn serial_direct_writes_publish_revision_and_preserve_readonly_cow() {
+        if !crate::acceleration::direct_exports() {
+            return;
+        }
+        let mut m = Memory::default();
+        m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x2000, 42u64.to_le_bytes()).unwrap();
+        let before = m.revision;
+        {
+            let mut s = m.cpu_slice();
+            let p = unsafe { s.cpu_direct_page(0x2000, true) }.unwrap();
+            assert_ne!(p.read, 0);
+            assert_eq!(p.read, p.write);
+            // SAFETY: exclusive serial loan, checked writable resident page.
+            unsafe {
+                std::ptr::copy_nonoverlapping(99u64.to_le_bytes().as_ptr(), p.write as *mut u8, 8);
+            }
+        }
+        assert!(m.revision > before);
+        assert_eq!(m.read_array::<8>(0x2000).unwrap(), 99u64.to_le_bytes());
+        let child = m.clone();
+        assert!(unsafe { m.cpu_direct_page(0x2000, true) }.is_none());
+        m.write_array(0x2000, 100u64.to_le_bytes()).unwrap();
+        assert_eq!(child.read_array::<8>(0x2000).unwrap(), 99u64.to_le_bytes());
+        m.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
+        let page = unsafe { m.cpu_direct_page(0x2000, false) }.unwrap();
+        assert_ne!(page.read, 0);
+        assert_eq!(page.write, 0);
+        assert!(unsafe { m.cpu_direct_page(0x2000, true) }.is_none());
+        if crate::host_mapping_granule() > PAGE_SIZE as usize {
+            assert!(unsafe { m.cpu_native_page(0x2000, false) }.is_none());
+        }
+    }
+    #[test]
+    fn software_view_spans_keep_protected_exports_separate_and_reject_holes() {
+        if !crate::acceleration::direct_exports() {
+            return;
+        }
+        let mut m = Memory::default();
+        m.map(0x2000, 32 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        // SAFETY: sole view, idle source, no hardware/backed byte actors.
+        assert!(unsafe { v.try_exclusive_private() });
+        for page in 0..32 {
+            v.write_array(0x2000 + page * PAGE_SIZE, (42 + page).to_le_bytes())
+                .unwrap();
+        }
+        {
+            let mut s = v.cpu_slice();
+            let p = unsafe { s.cpu_direct_page(0x2000, true) }.unwrap();
+            assert_eq!(p.read, p.write);
+            if crate::host_mapping_granule() > PAGE_SIZE as usize {
+                // The software pointer cannot acquire the protected API's certificate.
+                assert!(unsafe { s.cpu_native_page(0x2000, true) }.is_none());
+            }
+            if crate::acceleration::anonymous_windows() {
+                assert!(
+                    unsafe { s.cpu_direct_span(0x2000, 2 * PAGE_SIZE as usize, true) }.is_some()
+                );
+            }
+            assert!(unsafe { s.cpu_direct_span(0x2000, 33 * PAGE_SIZE as usize, true) }.is_none());
+        }
+        drop(v);
+        m.commit_parallel().unwrap();
+    }
+    #[test]
+    fn zero_read_export_does_not_retain_a_stale_bias_after_materialization() {
+        let mut m = Memory::default();
+        m.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut v = m.parallel_view(&mut Registry::default()).unwrap();
+        // SAFETY: complete sole actor; source remains idle.
+        assert!(unsafe { v.try_exclusive_private() });
+        {
+            let mut s = v.cpu_slice();
+            assert!(s.cpu_native_stable());
+            let p = unsafe { s.cpu_direct_page(0x4000, false) };
+            s.write_array(0x4000, 77u64.to_le_bytes()).unwrap();
+            if let Some(p) = p {
+                let mut bytes = [0u8; 8];
+                // SAFETY: stable native loans explicitly permit checked scalar stores.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p.read as *const u8, bytes.as_mut_ptr(), 8);
+                }
+                assert_eq!(bytes, 77u64.to_le_bytes());
+            }
+            assert_eq!(s.read_array::<8>(0x4000).unwrap(), 77u64.to_le_bytes());
+        }
+        drop(v);
+        m.commit_parallel().unwrap();
+    }
+    #[test]
+    fn readonly_worker_direct_export_never_grants_write_permission() {
+        if !crate::acceleration::direct_exports() {
+            return;
+        }
+        let mut m = Memory::default();
+        m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x2000, 42u64.to_le_bytes()).unwrap();
+        m.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
+        let mut a = m.parallel_view(&mut Registry::default()).unwrap();
+        let mut b = a.clone();
+        // SAFETY: complete immutable view set and idle source.
+        assert!(unsafe { crate::parallel::View::try_private_epoch(&mut [&mut a, &mut b]) });
+        let p = unsafe { a.cpu_direct_page(0x2000, false) }.unwrap();
+        assert_ne!(p.read, 0);
+        assert_eq!(p.write, 0);
+        assert!(unsafe { a.cpu_direct_page(0x2000, true) }.is_none());
+        drop((a, b));
+        m.commit_parallel().unwrap();
     }
 }

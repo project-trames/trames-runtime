@@ -1360,3 +1360,23 @@ gate; LS64 and SETG cannot acquire software support through an unowned memory AB
 See [special-memory validation](../validation/jit-special-memory-20261128.md)
 for exact coverage, platform checks, emulated versus real hardware acceptance,
 4/16/64-KiB guard-layout tests, VA capacity limits and ordinary-path controls.
+
+## Software-bounded and protected CPU capabilities
+
+`cpu_native_page`/`cpu_native_span` return protected aliases certified for native
+fault recovery and remapping. `cpu_direct_page` returns a distinct `DirectPage`;
+`cpu_direct_span` admits only the exact software-checked extent. These loans may
+use private heap/kernel pointers and cannot supply `NativeOperand::alias`.
+Bounded scalar BiasTlb and fixed region/affine spans use the direct capability;
+MOPS, exclusive operands and NativeOperand retain the protected API. There is
+no conversion from DirectPage to NativePage. The existing raw unsafe alias API
+continues to require its protected-source contract; no global pointer-validation
+lookup is added to ordinary aliases or accesses.
+
+Direct admission reuses interpreter_page qualification. Writable unstable ZERO
+reads retain the protected path, so later zero materialization cannot leave a
+cached software ZERO bias. Serial native span admission publishes data revision
+before its first possible store, using the same resolved page; interpreter
+admission avoids duplicating its canonical store publication. Physical slot
+allocation is independent of whether the host can protect a single guest 4KiB
+page. The original host-granule slot-owner accounting still controls retirement.

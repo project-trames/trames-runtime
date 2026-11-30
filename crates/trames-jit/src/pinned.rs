@@ -1364,7 +1364,7 @@ unsafe extern "C" fn access<
                     && op.opcode.is_some()
                     && op.size as u64 <= PAGE_SIZE - address % PAGE_SIZE
                 {
-                    if let Some(page) = unsafe { memory.cpu_native_page(address, !op.load) } {
+                    if let Some(page) = unsafe { memory.cpu_direct_page(address, !op.load) } {
                         unsafe { &*f.session }.admit(page);
                     } else if let Some(page) = unsafe {
                         f.shared_enabled

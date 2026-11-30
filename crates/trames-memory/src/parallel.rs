@@ -1396,6 +1396,27 @@ impl CpuMemory for View {
         unsafe { self.shared_native_batch(ranges, operation) }
     }
     #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_page(&mut self, address: u64, write: bool) -> Option<crate::DirectPage> {
+        if !crate::acceleration::direct_exports() {
+            return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
+        }
+        let page = unsafe { self.interpreter_page(address, write) }?;
+        // Writable unmaterialized ZERO is unstable across a later write export.
+        // Keep its protected path rather than cache a stale software ZERO bias.
+        if !page.stable {
+            return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
+        }
+        Some(page.into())
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
+        unsafe { crate::cpu_memory::direct_span(self, address, len, !write, write) }
+    }
+    #[cfg(feature = "native-code")]
+    unsafe fn cpu_direct_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        unsafe { crate::cpu_memory::direct_span(self, address, len, true, true) }
+    }
+    #[cfg(feature = "native-code")]
     unsafe fn cpu_native_page(&mut self, address: u64, write: bool) -> Option<crate::NativePage> {
         if !self.cpu_native_available() {
             return None;

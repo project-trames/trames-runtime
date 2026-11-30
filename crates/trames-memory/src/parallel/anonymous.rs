@@ -20,9 +20,7 @@ pub(crate) struct Anonymous {
     pub(super) native_allowed: bool,
     chunks: Mutex<BTreeMap<u64, u64>>,
     executable_ranges: usize,
-    #[cfg(feature = "native-code")]
     mmu: mmu::Pool,
-    #[cfg(feature = "native-code")]
     space: u64,
     #[cfg(feature = "native-code")]
     cpu: mmu::Lazy,
@@ -117,9 +115,7 @@ impl Anonymous {
             .collect();
         let executable_ranges = ranges.values().filter(|r| r.permissions.execute).count();
         Self {
-            #[cfg(feature = "native-code")]
             mmu: _mmu.clone(),
-            #[cfg(feature = "native-code")]
             space: memory.identity,
             #[cfg(feature = "native-code")]
             cpu: mmu::Lazy::default(),
@@ -395,14 +391,16 @@ impl Anonymous {
                     .entry(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)
                     .or_insert_with(new_backing_identity);
             }
-            #[cfg(feature = "native-code")]
             let resident = r.store.get_with_slot(base, || {
-                (!self.hardware && self.cpu.available() && !r.permissions.execute)
-                    .then(|| self.mmu.slot(self.space, base))
-                    .flatten()
+                let windows = crate::acceleration::anonymous_windows() || {
+                    #[cfg(feature = "native-code")] { self.cpu.available() }
+                    #[cfg(not(feature = "native-code"))] { false }
+                };
+                // Physical 4KiB slots do not require 4KiB CPU protection.
+                // Pool budget/allocation failure retains the existing heap fallback.
+                (!self.hardware && windows && !r.permissions.execute)
+                    .then(|| self.mmu.slot(self.space, base)).flatten()
             });
-            #[cfg(not(feature = "native-code"))]
-            let resident = r.store.get(base);
             // This store is private to the VM: fork adopts reached pages and
             // gives unreached child ranges a new store. Existing coordinator
             // wrappers/pins retain another Arc and stay guarded. Registering a

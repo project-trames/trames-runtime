@@ -437,7 +437,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
                 {
                     // SAFETY: prior loans are gone; native execution performs
                     // only bounded scalar accesses until the next helper/return.
-                    if let Some(page) = unsafe { memory.cpu_native_page(address, !op.load) } {
+                    if let Some(page) = unsafe { memory.cpu_direct_page(address, !op.load) } {
                         unsafe { &*frame.session }.admit(page);
                     }
                 }

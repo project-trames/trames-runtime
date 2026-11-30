@@ -81,3 +81,43 @@ impl Slots {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sixteen_k_group_keeps_all_four_k_neighbors_until_last_owner() {
+        let mapping = Mapping::new().unwrap();
+        let address = mapping.kernel.as_ptr();
+        let slots = Slots::new(16384);
+        for i in 0..4 {
+            slots.retain(address, i * 4096);
+            // SAFETY: sole test owner of this mapped 1MiB physical allocation.
+            unsafe {
+                std::ptr::write_bytes(address.add(i * 4096), (i + 1) as u8, 4096);
+            }
+        }
+        slots.retain(address, 16384);
+        unsafe {
+            std::ptr::write_bytes(address.add(16384), 0x77, 4096);
+        }
+        for i in 0..3 {
+            slots.release(address, i * 4096);
+            assert_eq!(slots.retired_bytes.load(Ordering::Relaxed), 0);
+            // No host-granule discard while the fourth 4KiB slot is live.
+            assert_eq!(unsafe { address.add(3 * 4096).read() }, 4);
+        }
+        slots.release(address, 3 * 4096);
+        assert_eq!(slots.retired_bytes.load(Ordering::Relaxed), 16384);
+        // Retiring one complete host group never discards its live neighbor.
+        assert_eq!(unsafe { address.add(16384).read() }, 0x77);
+        slots.retain(address, 4096); // MADV_FREE_REUSE on Apple before reuse.
+        unsafe {
+            std::ptr::write_bytes(address.add(4096), 0, 4096);
+        }
+        slots.release(address, 4096);
+        assert_eq!(slots.retired_bytes.load(Ordering::Relaxed), 32768);
+        slots.release(address, 16384);
+        assert_eq!(slots.retired_bytes.load(Ordering::Relaxed), 49152);
+    }
+}

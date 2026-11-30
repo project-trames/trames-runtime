@@ -27,7 +27,7 @@ fn b1() {
         v.write_array(BASE + (p * 4096) as u64, (p as u64).to_le_bytes())
             .unwrap();
     }
-    let (mut native, mut software) = (0, 0);
+    let (mut native, mut software, mut bounded) = (0, 0, 0);
     {
         let mut s = v.cpu_slice();
         for p in 0..BYTES / 4096 {
@@ -35,6 +35,7 @@ fn b1() {
             // SAFETY: exclusive CPU loan owns all exports; no pointer or byte reference escapes.
             native += usize::from(unsafe { s.cpu_native_page(a, true) }.is_some());
             software += usize::from(unsafe { s.interpreter_page(a, true) }.is_some());
+            bounded += usize::from(unsafe { s.cpu_direct_page(a, true) }.is_some());
         }
     }
     let (private_bytes, runs, longest) = v.benchmark_private_runs(BASE, BYTES / 2).unwrap();
@@ -64,7 +65,7 @@ fn b1() {
         );
     }
     println!(
-        "B1 bytes={BYTES} pages={} native_guarded_hits={native} interpreter_direct_hits={software} copy_bytes={copied} private_run_qualified_bytes={private_bytes} private_runs={runs} longest_run={longest} actual_copy_callbacks={chunks}",
+        "B1 bytes={BYTES} pages={} native_guarded_hits={native} interpreter_direct_hits={software} bounded_native_hits={bounded} copy_bytes={copied} private_run_qualified_bytes={private_bytes} private_runs={runs} longest_run={longest} actual_copy_callbacks={chunks}",
         BYTES / 4096
     );
     drop(v);

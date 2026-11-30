@@ -23,7 +23,7 @@ impl NativeOperand {
     }
     /// # Safety
     /// Source is a current protected CpuMemory export, never an ordinary Rust
-    /// byte reference or unchecked host pointer. Retain the original loan until
+    /// byte reference, DirectPage, or unchecked host pointer. Retain the original loan until
     /// this alias is replaced/dropped, before any non-admitted CpuMemory call.
     /// The source and target intervals are host-granule aligned and non-executable.
     pub unsafe fn alias(&mut self, offset: usize, source: usize, len: usize) -> bool {
@@ -57,6 +57,25 @@ pub struct NativePage {
     pub base: u64,
     pub read: usize,
     pub write: usize,
+}
+
+/// Software-bounded private CPU page loan. These pointers may name kernel/heap
+/// storage and MUST NOT be supplied to NativeOperand::alias or fault-based
+/// variable-length instructions. Callers check page bounds before every access;
+/// the cpu_native_page retirement/permission contract otherwise applies.
+#[derive(Clone, Copy)]
+pub struct DirectPage {
+    pub base: u64,
+    pub read: usize,
+    pub write: usize,
+}
+impl From<NativePage> for DirectPage {
+    fn from(page: NativePage) -> Self { Self { base: page.base, read: page.read, write: page.write } }
+}
+impl From<crate::InterpreterPage> for DirectPage {
+    fn from(page: crate::InterpreterPage) -> Self {
+        Self { base: page.base, read: page.read as usize, write: page.write as usize }
+    }
 }
 
 /// Frozen-View RAM metadata. Unlike NativePage, bytes require the original

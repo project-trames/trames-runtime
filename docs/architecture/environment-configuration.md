@@ -229,3 +229,15 @@ instrumentation retain their observation boundaries. At most 32 completed calls
 run before returning to the existing worker control/timer checks; finite credit
 continues there without a new quantum or discarded instructions. Video/audio,
 asynchronous GPU waits and source checkpoints retain their original dispatch.
+
+Memory allocation/export switches are cold **host process** environment options:
+`TRAMES_MEMORY_ANONYMOUS_WINDOWS=0` restores the old physical-slot eligibility
+(4KiB native-code CPU aliases); default-on extends contiguous physical windows
+to Apple 16KiB pages and interpreter-only builds. `TRAMES_MEMORY_DIRECT_EXPORTS=0`
+restores protected-only page/span admission for JIT bounded scalar/region paths.
+Default-on software DirectPage loans reuse interpreter permissions and private
+ownership, with per-access page bounds in generated scalar code. These values
+are cached at startup; they do not add ordinary load/store checks. Interpreter
+software loans retain their existing flag and behavior. Variable-length MOPS and
+NativeOperand remapping continue to require protected aliases. These two host
+switches are process-wide, rather than per-VM manifest flags.

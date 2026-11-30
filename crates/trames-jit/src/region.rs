@@ -469,9 +469,9 @@ impl SpanPlan {
             let clean = base & 0x00ff_ffff_ffff_ffff;
             let pointer = unsafe {
                 if span.read && span.write {
-                    memory.cpu_native_read_write_span(clean, lengths[i])
+                    memory.cpu_direct_read_write_span(clean, lengths[i])
                 } else {
-                    memory.cpu_native_span(clean, lengths[i], span.write)
+                    memory.cpu_direct_span(clean, lengths[i], span.write)
                 }
             }?;
             biases[i] = (pointer as u64).wrapping_sub(base);
