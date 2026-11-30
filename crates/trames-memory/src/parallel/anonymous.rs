@@ -3,7 +3,10 @@
 use super::*;
 use std::sync::Mutex;
 
-type FrameCache = [Mutex<BTreeMap<u64, Arc<Frame>>>; 16];
+type FrameCache = [parking_lot::RwLock<BTreeMap<u64, Arc<Frame>>>; 64];
+fn shard(base: u64) -> usize {
+    ((base >> 12) ^ (base >> 18)) as usize & 63
+}
 
 struct Range {
     end: u64,
@@ -98,7 +101,11 @@ impl Anonymous {
                         && Arc::ptr_eq(&old.store, &source.store)
                 })
                 .map(|old| old.pages.clone())
-                .unwrap_or_else(|| Arc::new(std::array::from_fn(|_| Mutex::new(BTreeMap::new())))),
+                .unwrap_or_else(|| {
+                    Arc::new(std::array::from_fn(|_| {
+                        parking_lot::RwLock::new(BTreeMap::new())
+                    }))
+                }),
         }
     }
     pub(super) fn freeze(
@@ -269,7 +276,7 @@ impl Anonymous {
                 #[cfg(test)]
                 crate::anonymous::note_prune_scope();
                 for shard in range.pages.iter() {
-                    let mut pages = shard.lock().unwrap();
+                    let mut pages = shard.write();
                     let retired: Vec<_> = pages
                         .range(change.clone())
                         .filter_map(|(&base, frame)| {
@@ -354,8 +361,8 @@ impl Anonymous {
     }
     pub(super) fn cached(&self, address: u64) -> Option<&Frame> {
         let r = self.range(address)?;
-        let shard = ((address / PAGE_SIZE) & 15) as usize;
-        let pointer = Arc::as_ptr(r.pages[shard].lock().unwrap().get(&address)?);
+        let shard = shard(address);
+        let pointer = Arc::as_ptr(r.pages[shard].read().get(&address)?);
         // SAFETY: the frozen range owns every Arc until Snapshot teardown or a
         // unique joined replacement. Inserts never move/remove its Frame heap
         // objects. No mutable reference to a published Frame is constructed.
@@ -381,8 +388,14 @@ impl Anonymous {
                 return Err(MemoryError::Permission { address, access });
             }
         }
-        let shard = ((base / PAGE_SIZE) & 15) as usize;
-        let mut pages = r.pages[shard].lock().unwrap();
+        let shard = shard(base);
+        if let Some(frame) = r.pages[shard].read().get(&base) {
+            let pointer = Arc::as_ptr(frame);
+            // SAFETY: immutable Snapshot ownership retains this insert-only
+            // Frame cache; pruning requires no live View and bumps tlb_epoch.
+            return Ok(Some(unsafe { &*pointer }));
+        }
+        let mut pages = r.pages[shard].write();
         let frame = pages.entry(base).or_insert_with(|| {
             if self.hardware {
                 self.chunks
@@ -393,13 +406,20 @@ impl Anonymous {
             }
             let resident = r.store.get_with_slot(base, || {
                 let windows = crate::acceleration::anonymous_windows() || {
-                    #[cfg(feature = "native-code")] { self.cpu.available() }
-                    #[cfg(not(feature = "native-code"))] { false }
+                    #[cfg(feature = "native-code")]
+                    {
+                        self.cpu.available()
+                    }
+                    #[cfg(not(feature = "native-code"))]
+                    {
+                        false
+                    }
                 };
                 // Physical 4KiB slots do not require 4KiB CPU protection.
                 // Pool budget/allocation failure retains the existing heap fallback.
                 (!self.hardware && windows && !r.permissions.execute)
-                    .then(|| self.mmu.slot(self.space, base)).flatten()
+                    .then(|| self.mmu.slot(self.space, base))
+                    .flatten()
             });
             // This store is private to the VM: fork adopts reached pages and
             // gives unreached child ranges a new store. Existing coordinator
@@ -435,6 +455,8 @@ impl Anonymous {
                 hardware_track_writes: false,
                 hardware_write_epoch: None,
                 backed: false,
+                #[cfg(feature = "native-code")]
+                has_backing: false,
                 dynamic_code: r.permissions.execute && r.permissions.write,
                 private_access: if private {
                     PrivateMode::Exclusive as u8

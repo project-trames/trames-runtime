@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Worker-local rows, recycled only within their immutable snapshot generation.
+use super::*;
+#[derive(Default)]
+pub(super) struct Table {
+    entries: Box<[Cell<Translation>]>,
+}
+impl Table {
+    fn new(slots: usize) -> Self {
+        assert!(slots.is_power_of_two() && (256..=4096).contains(&slots));
+        Self {
+            entries: (0..slots).map(|_| Cell::new(Translation::EMPTY)).collect(),
+        }
+    }
+    #[inline(always)]
+    pub(super) fn entry(&self, base: u64) -> &Cell<Translation> {
+        let slot = ((base >> 12) ^ (base >> 22)) as usize & (self.entries.len() - 1);
+        // SAFETY: every live View owns a nonempty power-of-two table. The only
+        // empty placeholder is installed during Drop, after all access ends.
+        unsafe { self.entries.get_unchecked(slot) }
+    }
+    fn clear(&mut self) {
+        self.entries.fill(Cell::new(Translation::EMPTY));
+    }
+}
+pub(super) struct Retired {
+    table: Table,
+    epoch: u64,
+    hardware: bool,
+}
+impl Snapshot {
+    pub(super) fn invalidate_tlb_epoch(&mut self) {
+        self.tlb_epoch = self.tlb_epoch.wrapping_add(1);
+        if self.tlb_epoch == 0 {
+            self.tlbs.get_mut().clear();
+        }
+    }
+    pub(super) fn take_tlb(&self) -> Table {
+        if self.reuse_tlb {
+            if let Some(mut retired) = self.tlbs.lock().pop() {
+                if retired.epoch != self.tlb_epoch || retired.hardware {
+                    retired.table.clear();
+                }
+                return retired.table;
+            }
+        }
+        // Hardware execution keeps its original software metadata capacity.
+        Table::new(if self.hardware {
+            TRANSLATION_SLOTS
+        } else {
+            crate::acceleration::view_tlb_slots()
+        })
+    }
+}
+impl View {
+    pub(super) fn retire_tlb(&mut self) {
+        if self.snapshot.reuse_tlb {
+            let table = std::mem::take(&mut self.translations); // empty Box allocates nothing
+            let mut spare = self.snapshot.tlbs.lock();
+            if spare.len() < 64 {
+                spare.push(Retired {
+                    table,
+                    epoch: self.cached_tlb_epoch,
+                    hardware: self.hardware_mode,
+                });
+            }
+        }
+    }
+    pub(super) fn clear_tlb(&mut self) {
+        self.translations.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn source() -> (Memory, Registry, u64) {
+        let mut memory = Memory::default();
+        let base = 0x1000_0000;
+        memory.map(base, 32 * PAGE_SIZE, Permissions::RW).unwrap();
+        (memory, Registry::default(), base)
+    }
+    #[test]
+    fn table_covers_eight_mib_and_folds_four_mib_strides() {
+        let table = Table::new(2048);
+        let pointers: BTreeSet<_> = (0..2048)
+            .map(|i| table.entry(0x1000_0000 + i * PAGE_SIZE) as *const _ as usize)
+            .collect();
+        assert_eq!(pointers.len(), 2048);
+        let table = Table::new(1024);
+        assert!(!std::ptr::eq(table.entry(0), table.entry(4 << 20)));
+    }
+    #[test]
+    fn unchanged_snapshot_reuses_hot_rows_without_sharing_live_cells() {
+        if !crate::acceleration::reuse_tlb() {
+            return;
+        }
+        let (mut memory, mut registry, base) = source();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
+        let allocation = view.translations.entries.as_ptr();
+        let tag = view.translations.entry(base).get().tag;
+        drop(view);
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert_eq!(view.translations.entries.as_ptr(), allocation);
+        assert_eq!(view.translations.entry(base).get().tag, tag);
+        let clone = view.clone();
+        assert_ne!(
+            view.translations.entries.as_ptr(),
+            clone.translations.entries.as_ptr()
+        );
+        clone.translations.entry(base).set(Translation::EMPTY);
+        assert_eq!(view.translations.entry(base).get().tag, tag);
+    }
+    #[test]
+    fn inplace_permission_change_invalidates_a_recycled_table() {
+        let (mut memory, mut registry, base) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.write_array(base, [0x73; 8]).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        view.read_array::<8>(base).unwrap();
+        let snapshot = Arc::as_ptr(&view.snapshot) as usize;
+        let epoch = view.cached_tlb_epoch;
+        drop(view);
+        memory
+            .protect(base, 32 * PAGE_SIZE, Permissions::R)
+            .unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        assert_eq!(
+            Arc::as_ptr(&view.snapshot) as usize,
+            snapshot,
+            "exercise in-place refresh"
+        );
+        assert_ne!(view.cached_tlb_epoch, epoch);
+        assert_eq!(view.translations.entry(base).get().tag, 0);
+        assert_eq!(view.read_array::<8>(base), Ok([0x73; 8]));
+        assert_eq!(
+            view.write_array(base, [0; 8]),
+            Err(MemoryError::Permission {
+                address: base,
+                access: Access::Write
+            })
+        );
+    }
+    #[test]
+    fn reclaimed_anonymous_rows_never_reuse_retired_frame_pointers() {
+        let (mut memory, mut registry, base) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.write_array(base, [0x91; 8]).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        view.read_array::<8>(base).unwrap();
+        let epoch = view.cached_tlb_epoch;
+        drop(view);
+        memory.unmap(base, PAGE_SIZE).unwrap();
+        memory.reclaim_unused();
+        memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        assert_ne!(view.cached_tlb_epoch, epoch);
+        assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
+        view.write_array(base, [0x2a; 8]).unwrap();
+        assert_eq!(view.read_array::<8>(base), Ok([0x2a; 8]));
+    }
+    #[test]
+    fn hardware_mode_transitions_erase_software_alias_rows() {
+        let (mut memory, mut registry, base) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.read_array::<8>(base).unwrap();
+        assert_ne!(view.translations.entry(base).get().tag, 0);
+        view.enable_hardware();
+        assert_eq!(view.translations.entry(base).get().tag, 0);
+        assert!(view.clone().hardware_mode);
+        assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
+    }
+    #[test]
+    fn concurrent_first_touch_keeps_one_insert_only_frame() {
+        let (mut memory, mut registry, base) = source();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let pointers = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4)
+                .map(|_| {
+                    let view = view.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
+                        view.frame(base, Access::Read).unwrap() as *const _ as usize
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<BTreeSet<_>>()
+        });
+        assert_eq!(pointers.len(), 1);
+    }
+    #[test]
+    fn repeated_private_write_exports_skip_only_unmonitored_dirty_publication() {
+        let (mut memory, mut registry, base) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.write_array(base, 0u64.to_le_bytes()).unwrap();
+        // SAFETY: the single admitted View owns this VM until it is dropped.
+        assert!(unsafe { View::try_private_epoch(&mut [&mut view]) });
+        let page = unsafe { view.interpreter_page(base, true) }.unwrap();
+        // SAFETY: current, bounded exclusive write export; loan ends here.
+        unsafe {
+            page.write.cast::<u64>().write_unaligned(11);
+        }
+        let before = view
+            .frame(base, Access::Read)
+            .unwrap()
+            .bytes
+            .instruction_revision();
+        let page = unsafe { view.interpreter_page(base, true) }.unwrap();
+        unsafe {
+            page.write.cast::<u64>().write_unaligned(12);
+        }
+        let after = view
+            .frame(base, Access::Read)
+            .unwrap()
+            .bytes
+            .instruction_revision();
+        if crate::acceleration::idempotent_exports() {
+            assert_eq!(after, before);
+        }
+        assert_eq!(view.read_array::<8>(base), Ok(12u64.to_le_bytes()));
+        let (_, token, _) = view.with_exclusive_read(base, 8, false, |_| ()).unwrap();
+        let before = view
+            .frame(base, Access::Read)
+            .unwrap()
+            .bytes
+            .instruction_revision();
+        let page = unsafe { view.interpreter_page(base, true) }.unwrap();
+        unsafe {
+            page.write.cast::<u64>().write_unaligned(13);
+        }
+        let after = view
+            .frame(base, Access::Read)
+            .unwrap()
+            .bytes
+            .instruction_revision();
+        assert_ne!(
+            after, before,
+            "an initialized exclusive monitor revokes the shortcut"
+        );
+        let (_, replacement, _) = view.with_exclusive_read(base, 8, false, |_| ()).unwrap();
+        assert_ne!(replacement, token);
+    }
+    #[test]
+    fn layout_receipt() {
+        println!(
+            "memory_p3_flags slots={} reuse={} exports={}",
+            crate::acceleration::view_tlb_slots(),
+            crate::acceleration::reuse_tlb(),
+            crate::acceleration::idempotent_exports()
+        );
+        println!(
+            "memory_p3_layout View={} Frame={} Table={} Snapshot={} Anonymous={} Store={}",
+            std::mem::size_of::<View>(),
+            std::mem::size_of::<Frame>(),
+            std::mem::size_of::<Table>(),
+            std::mem::size_of::<Snapshot>(),
+            std::mem::size_of::<super::super::anonymous::Anonymous>(),
+            std::mem::size_of::<crate::anonymous::Store>()
+        );
+    }
+}

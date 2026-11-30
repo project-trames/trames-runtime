@@ -3,8 +3,8 @@
 use crate::PAGE_SIZE;
 use std::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::OnceLock,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 const REGION: usize = 64;
@@ -408,10 +408,12 @@ impl MutablePage {
     pub unsafe fn from_resource_mapping(mapping: crate::SharedMapping) -> Self {
         let revision = mapping.external_revision.clone();
         let resource = std::sync::Arc::new(mapping);
-        assert!(resource
-            .allocation_offset()
-            .checked_add(PAGE)
-            .is_some_and(|end| end <= resource.allocation_len()));
+        assert!(
+            resource
+                .allocation_offset()
+                .checked_add(PAGE)
+                .is_some_and(|end| end <= resource.allocation_len())
+        );
         let mut page = Self::with_storage(Bytes::External {
             pointer: resource.pointer() as usize,
             _owner: resource.clone(),
@@ -507,6 +509,17 @@ impl MutablePage {
         self.unmaterialized.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(super) fn has_reservations(&self) -> bool {
+        #[cfg(feature = "native-code")]
+        {
+            !self.native_unmonitored.load(Ordering::Relaxed)
+        }
+        #[cfg(not(feature = "native-code"))]
+        {
+            self.reservations.get().is_some()
+        }
+    }
     pub(crate) fn changed(&self, guard: &mut Guard<'_>, offset: usize, len: usize) {
         let version = self.version.fetch_add(1, Ordering::Release).wrapping_add(1);
         guard.invalidate(offset, len, version);
@@ -1187,7 +1200,7 @@ mod tests {
         assert_ne!(page.lock(0, 16).reservation(0), token);
     }
     use std::{
-        sync::{mpsc, Arc},
+        sync::{Arc, mpsc},
         time::Duration,
     };
 

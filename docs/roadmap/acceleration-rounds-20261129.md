@@ -166,8 +166,15 @@ unchanged within earlier rounds:
   Apple 31/33/15%, Linux 28/32/15%; common B5 registry lookups <2ns. B3 adds a
   measured 1–4% regression; arbitrary >1MiB interval fallback remains linear.
   See [phase receipt](../validation/memory-phase2-20261130.md).
-- Memory Phases 3–5: pending View/anonymous miss paths, shared scalar metadata
-  and source structure.
+- Memory Phase 3: delivered configurable boxed View TLB (default 2048),
+  epoch-checked snapshot-local recycling, 64 reader shards and idempotent private
+  write exports. Native memory 319/323, default 299/302, workers 79 each, CPU/
+  product/iOS checks pass. Incremental B3 Apple 2.26x/2.58x, Linux 1.23x/1.70x;
+  fresh Phase-0 comparison reaches the 2.5x lower bound only on Apple 4-worker.
+  Apple B4 regresses ~3%; 48KiB per retained software table/cold pool locks are
+  recorded in the [phase receipt](../validation/memory-phase3-20261130.md).
+- Memory Phases 4–5: pending shared scalar metadata/lock costs and source
+  structure.
 - VFS Phases 0–4: pending metadata/small-I/O baselines, logical WAL/durability
   policy, hostfs lookup, read-buffer/path-cache reuse and lock/source structure.
 

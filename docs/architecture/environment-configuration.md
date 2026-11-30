@@ -241,3 +241,19 @@ are cached at startup; they do not add ordinary load/store checks. Interpreter
 software loans retain their existing flag and behavior. Variable-length MOPS and
 NativeOperand remapping continue to require protected aliases. These two host
 switches are process-wide, rather than per-VM manifest flags.
+
+
+Additional cold host-process memory options (cached on first use):
+
+- `TRAMES_MEMORY_VIEW_TLB_SLOTS`: 256, 512, 1024, 2048 or 4096; default 2048.
+  Invalid values select the default. Software View tables use this capacity;
+  hardware snapshots and the coordinator retain 256. A row is 24 bytes, so the
+  default box is 48KiB. Selecting 1024 uses 24KiB, and 256 uses 6KiB.
+- `TRAMES_MEMORY_TLB_REUSE=0` disables snapshot-local box/hot-row recycling.
+  Default on retains up to 64 actor tables per snapshot. Snapshot epoch and
+  hardware-mode changes clear incompatible rows before reuse.
+- `TRAMES_MEMORY_IDEMPOTENT_EXPORTS=0` restores full dirty/monitor publication
+  on every private write-page export. Default on skips repeated publication only
+  for fully dirty, non-executable private pages with no initialized monitor.
+  Ordinary stores, executable invalidation and monitored writes retain their
+  existing protocol. This flag is read at snapshot admission, not per store.

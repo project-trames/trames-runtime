@@ -358,11 +358,15 @@ reservation wrap, complete musl and an ordinary same-page CPU workload.
 
 ## Permission TLB
 
-[The permission-cached TLB](soft-tlb.md) packs virtual-page identity and access
-rights into one 16-byte entry. Hits reuse validated permission facts, with
-coordinator mapping/protection flushes and immutable worker snapshots. This
-changes translation work only: region guards, live backing faults, COW, native
-admission, dirty publication and ARM atomic ordering keep the model above.
+The [permission-cached TLB](../../crates/trames-memory/src/parallel/translation.rs)
+packs virtual-page identity, access rights, frame token and optional protected
+CPU address into a 24-byte entry. The coordinator keeps 256 inline rows. Software
+Views default to 2048 boxed rows; hardware snapshots keep 256. Hits reuse validated
+permission facts. Recycled View tables retain rows only within the same Snapshot
+and tlb_epoch; in-place mapping/reclaim updates advance that epoch before a new
+View can observe retired frame tokens. Changing hardware mode clears the rows.
+Region guards, live backing faults, COW, native admission, dirty publication and
+ARM atomic ordering keep the model above.
 
 ## Hardware-protected ordinary RAM
 
@@ -1380,3 +1384,32 @@ before its first possible store, using the same resolved page; interpreter
 admission avoids duplicating its canonical store publication. Physical slot
 allocation is independent of whether the host can protect a single guest 4KiB
 page. The original host-granule slot-owner accounting still controls retirement.
+
+
+### Recycled View translations and anonymous cache readers (Memory Phase 3)
+
+A snapshot-local parking_lot mutex pools at most 64 retired translation boxes.
+View creation/drop takes this cold object lock; no ordinary access takes it.
+Only integer frame tokens/CPU aliases are cached, without extra byte owners.
+A new View refreshes publication, NUMA nodes and private admission. Snapshot
+identity plus the stored tlb_epoch prevents pooled pointers surviving in-place
+mprotect, remap, anonymous pruning or reclaim. Hardware tables are cleared on
+reuse; software/hardware transitions clear before using another access model.
+The 48KiB default software box avoids moving an inline table in worker messages,
+and stays allocated only up to the VM's retained actor peak (capped at 64 boxes).
+
+Canonical anonymous residents and frozen Frames use 64 parking_lot RwLock shards.
+Already-created pages take a shared read lock; true first touch rechecks under
+that shard's write lock. Native extent admission keeps its existing object lock
+and lock order. Range pruning keeps ordered BTreeMap queries and requires the
+original joined/unique snapshot boundary. No page-service thread is introduced.
+
+Protected native page export uses a cached has_backing bit instead of a BTreeSet
+lookup. This differs from the existing backed bit, which means charge_reads;
+non-charging backings still retain their original protected-export restriction.
+Repeated private write export can reuse full dirty publication only for a
+non-executable, already fully dirty page whose root/anonymous dirty membership
+is present and which has never initialized software reservations. Any monitor
+initialization revokes this shortcut. Shared RW regions, external native slices,
+code epochs and the public SharedPage changed/revision contract keep their
+original synchronization. View data_page_identity still declines page skipping.

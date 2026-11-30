@@ -13,3 +13,22 @@ pub(crate) fn direct_exports() -> bool {
     static VALUE: OnceLock<bool> = OnceLock::new();
     *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_DIRECT_EXPORTS"))
 }
+
+pub(crate) fn view_tlb_slots() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("TRAMES_MEMORY_VIEW_TLB_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| matches!(v, 256 | 512 | 1024 | 2048 | 4096))
+            .unwrap_or(2048)
+    })
+}
+pub(crate) fn reuse_tlb() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_TLB_REUSE"))
+}
+pub(crate) fn idempotent_exports() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| enabled("TRAMES_MEMORY_IDEMPOTENT_EXPORTS"))
+}

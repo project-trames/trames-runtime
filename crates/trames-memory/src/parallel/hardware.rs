@@ -59,13 +59,13 @@ impl View {
         access: Access,
     ) -> Result<Translation, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations[Translation::slot(base)].get();
+        let entry = self.translations.entry(base).get();
         if entry.matches(base, Translation::VALID | Translation::access_bit(access)) {
             return Ok(entry);
         }
         Memory::end(address, 1)?;
         self.frame_slow(address, access)?;
-        Ok(self.translations[Translation::slot(base)].get())
+        Ok(self.translations.entry(base).get())
     }
     #[inline(always)]
     pub(super) fn mmu_read_entry<const N: usize>(

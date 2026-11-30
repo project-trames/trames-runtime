@@ -411,6 +411,7 @@ impl Memory {
             return 0; // uncommitted worker effects still own their original frames
         }
         if self.parallel_anonymous_dirty || !changes.is_empty() {
+            snapshot.invalidate_tlb_epoch();
             snapshot.anonymous.refresh(&self.anonymous, &changes);
             self.anonymous_retired.clear();
             self.parallel_anonymous_dirty = false;
@@ -436,6 +437,9 @@ impl Memory {
                     })
             })
             .collect();
+        if !retired.is_empty() {
+            snapshot.invalidate_tlb_epoch();
+        }
         for base in &retired {
             drop(snapshot.remove_frame(*base));
         }
@@ -459,6 +463,7 @@ impl Memory {
         // view uses the immutable full-snapshot path instead. No raw pointer,
         // permission check or guest byte synchronization changes here.
         let snapshot = Arc::get_mut(&mut cache.snapshot).expect("unique joined snapshot");
+        snapshot.invalidate_tlb_epoch();
         registry.metrics.incremental_updates += 1;
         let anonymous_changes = self.anonymous_index_changes();
         let mapping_changes = std::mem::take(&mut self.parallel_mappings);
@@ -595,10 +600,12 @@ impl Memory {
         if snapshot.dirty_pages.len() < self.frames.len().div_ceil(64) {
             // All worker writes have been committed. A new bitmap changes no
             // page identity or exclusive-monitor generation.
-            debug_assert!(snapshot
-                .dirty_pages
-                .iter()
-                .all(|word| word.load(Ordering::Relaxed) == 0));
+            debug_assert!(
+                snapshot
+                    .dirty_pages
+                    .iter()
+                    .all(|word| word.load(Ordering::Relaxed) == 0)
+            );
             snapshot.dirty_pages = (0..self.frames.len().div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect();

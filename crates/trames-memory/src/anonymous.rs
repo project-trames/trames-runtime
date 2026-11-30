@@ -13,14 +13,17 @@ struct NativeRanges {
     refused: BTreeSet<u64>,
 }
 pub(super) struct Store {
-    pages: [Mutex<BTreeMap<u64, Arc<Resident>>>; 16],
+    pages: [parking_lot::RwLock<BTreeMap<u64, Arc<Resident>>>; 64],
     account: Arc<Account>,
     native: Option<Mutex<NativeRanges>>,
+}
+fn store_shard(base: u64) -> usize {
+    ((base >> 12) ^ (base >> 18)) as usize & 63
 }
 impl Store {
     fn new(account: Arc<Account>) -> Arc<Self> {
         Arc::new(Self {
-            pages: std::array::from_fn(|_| Mutex::new(BTreeMap::new())),
+            pages: std::array::from_fn(|_| parking_lot::RwLock::new(BTreeMap::new())),
             native: account
                 .native_allowed()
                 .then(|| Mutex::new(NativeRanges::default())),
@@ -38,9 +41,11 @@ impl Store {
         if self.native.is_some() {
             return self.get_native(base, slot);
         }
-        self.pages[((base / PAGE_SIZE) & 15) as usize]
-            .lock()
-            .unwrap()
+        if let Some(resident) = self.lookup(base) {
+            return resident;
+        }
+        self.pages[store_shard(base)]
+            .write()
             .entry(base)
             .or_insert_with(|| {
                 Arc::new(Resident {
@@ -66,9 +71,8 @@ impl Store {
             .as_ref()
             .and_then(|n| n.ranges.range(..=base).next_back())
             .filter(|(start, r)| base - **start < r.len() as u64);
-        self.pages[((base / PAGE_SIZE) & 15) as usize]
-            .lock()
-            .unwrap()
+        self.pages[store_shard(base)]
+            .write()
             .entry(base)
             .or_insert_with(|| {
                 if let Some((&start, range)) = range {
@@ -90,25 +94,17 @@ impl Store {
             .clone()
     }
     pub fn lookup(&self, base: u64) -> Option<Arc<Resident>> {
-        self.pages[((base / PAGE_SIZE) & 15) as usize]
-            .lock()
-            .unwrap()
-            .get(&base)
-            .cloned()
+        self.pages[store_shard(base)].read().get(&base).cloned()
     }
     pub fn remove(&self, base: u64) {
-        self.pages[((base / PAGE_SIZE) & 15) as usize]
-            .lock()
-            .unwrap()
-            .remove(&base);
+        self.pages[store_shard(base)].write().remove(&base);
     }
     pub fn populated(&self, start: u64, end: u64) -> Vec<u64> {
         let mut out = Vec::new();
         for shard in &self.pages {
             out.extend(
                 shard
-                    .lock()
-                    .unwrap()
+                    .read()
                     .range(start..end)
                     .filter_map(|(&base, p)| p.charge.present().then_some(base)),
             );
@@ -139,7 +135,7 @@ impl Store {
         } else {
             pages.fill(0);
             for shard in &self.pages {
-                for (&at, p) in shard.lock().unwrap().range(start..end) {
+                for (&at, p) in shard.read().range(start..end) {
                     pages[((at - start) / PAGE_SIZE) as usize] = u8::from(p.charge.present());
                 }
             }
@@ -173,7 +169,7 @@ impl Store {
     ) -> Result<(), MemoryError> {
         let native = self.native.as_ref().map(|n| n.lock().unwrap());
         for shard in &self.pages {
-            for (&base, page) in shard.lock().unwrap().range(start..end) {
+            for (&base, page) in shard.read().range(start..end) {
                 if page.charge.resident()
                     && !native.as_ref().is_some_and(|n| {
                         n.ranges
@@ -247,9 +243,8 @@ impl Store {
                 .filter(|&a| a < r.len() && a.is_multiple_of(PAGE_SIZE as usize))
             {
                 let address = base + offset as u64;
-                self.pages[((address / PAGE_SIZE) & 15) as usize]
-                    .lock()
-                    .unwrap()
+                self.pages[store_shard(address)]
+                    .write()
                     .entry(address)
                     .or_insert_with(|| {
                         let page = Arc::new(RangePage {
@@ -272,13 +267,11 @@ impl Store {
         }
         // Get and install take this object lock before the shards. No page can
         // acquire a competing canonical allocation while a range is admitted.
-        if self.pages.iter().any(|s| {
-            s.lock()
-                .unwrap()
-                .range(base..base + len as u64)
-                .next()
-                .is_some()
-        }) {
+        if self
+            .pages
+            .iter()
+            .any(|s| s.read().range(base..base + len as u64).next().is_some())
+        {
             native.refused.insert(base);
             return Ok(None);
         }
@@ -484,7 +477,7 @@ impl Anonymous {
             #[cfg(test)]
             note_prune_scope();
             for shard in &change.store.pages {
-                let mut pages = shard.lock().unwrap();
+                let mut pages = shard.write();
                 let retired: Vec<_> = pages
                     .range(change.start..change.end)
                     .filter_map(|(&base, _)| {
@@ -754,7 +747,7 @@ pub(crate) fn note_index_visit() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parallel::Registry, CpuMemory};
+    use crate::{CpuMemory, parallel::Registry};
 
     #[test]
     fn huge_accessible_vmas_keep_sparse_metadata_and_precise_faults() {
@@ -1104,7 +1097,7 @@ mod tests {
 #[cfg(test)]
 mod native_tests {
     use super::*;
-    use crate::{parallel::Registry, CpuMemory, HardwareRange, HardwareStorage};
+    use crate::{CpuMemory, HardwareRange, HardwareStorage, parallel::Registry};
     use std::sync::atomic::AtomicUsize;
     struct Native {
         pointer: usize,
@@ -1224,11 +1217,11 @@ mod native_tests {
         view.enable_hardware();
         assert_ne!(view.hardware_view_version().0, old_version);
         assert!(!view.hardware_ranges_enabled());
-        assert!(unsafe {
-            view.export_hardware_range(0x200000, || panic!("controlled coarse export"))
-        }
-        .unwrap()
-        .is_none());
+        assert!(
+            unsafe { view.export_hardware_range(0x200000, || panic!("controlled coarse export")) }
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             view.read_array::<8>(0x203000).unwrap(),
             713u64.to_le_bytes()
@@ -1273,14 +1266,15 @@ mod native_tests {
             CpuMemory::resident(&v, 0x202000, 3 * PAGE_SIZE),
             Some(Ok(vec![0, 1, 0]))
         );
-        assert!(m
-            .anonymous
-            .containing(0x203000)
-            .unwrap()
-            .1
-            .store
-            .lookup(0x203000)
-            .is_none());
+        assert!(
+            m.anonymous
+                .containing(0x203000)
+                .unwrap()
+                .1
+                .store
+                .lookup(0x203000)
+                .is_none()
+        );
         assert_eq!(v.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
         assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
         drop(v);
@@ -1312,23 +1306,29 @@ mod native_tests {
         let (mut m, mut r) = setup(64 << 20);
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
-        assert!(unsafe {
-            v.export_hardware_range(0x200000, || {
-                panic!("bounded quota cannot admit untracked hardware stores")
-            })
-        }
-        .unwrap()
-        .is_none());
+        assert!(
+            unsafe {
+                v.export_hardware_range(0x200000, || {
+                    panic!("bounded quota cannot admit untracked hardware stores")
+                })
+            }
+            .unwrap()
+            .is_none()
+        );
         drop(v);
         let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
         m.write_array(0x203000, 713u64.to_le_bytes()).unwrap();
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
-        assert!(unsafe {
-            v.export_hardware_range(0x200000, || panic!("never replace reached canonical bytes"))
-        }
-        .unwrap()
-        .is_none());
+        assert!(
+            unsafe {
+                v.export_hardware_range(0x200000, || {
+                    panic!("never replace reached canonical bytes")
+                })
+            }
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(v.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
     }
     #[test]
@@ -1386,7 +1386,7 @@ mod native_tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::{parallel::Registry, CpuMemory};
+    use crate::{CpuMemory, parallel::Registry};
     #[test]
     fn live_anonymous_additions_reach_running_views_without_rebuilding_old_frames() {
         let mut m = Memory::new(2 * PAGE_SIZE as usize);

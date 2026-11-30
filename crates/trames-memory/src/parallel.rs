@@ -21,6 +21,7 @@ mod retirement;
 #[cfg(test)]
 mod sharing;
 mod snapshot;
+mod translation;
 use super::*;
 use std::sync::{Arc, Weak};
 
@@ -298,6 +299,8 @@ pub(super) struct Frame {
     hardware_track_writes: bool,
     hardware_write_epoch: Option<Arc<AtomicU64>>,
     backed: bool,
+    #[cfg(feature = "native-code")]
+    has_backing: bool,
     dynamic_code: bool,
     // Bit 0: unique private storage. Bit 1: also immutable for this snapshot.
     private_access: u8,
@@ -604,6 +607,8 @@ fn prepare_frame(
         lazy_cpu: std::sync::OnceLock::new(),
         base,
         root_frame,
+        #[cfg(feature = "native-code")]
+        has_backing: page.backing.is_some(),
         backed: page
             .backing
             .as_ref()
@@ -688,6 +693,10 @@ pub(super) struct Snapshot {
     reservations: BTreeMap<u64, u64>,
     code_epoch: Arc<AtomicU64>,
     users: Arc<Users>,
+    tlb_epoch: u64,
+    tlbs: parking_lot::Mutex<Vec<translation::Retired>>,
+    reuse_tlb: bool,
+    idempotent_exports: bool,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -735,7 +744,8 @@ pub struct View {
     nodes: vma_policy::NodePolicies,
     snapshot: Arc<Snapshot>,
     publication: Option<Arc<layout::Publication>>,
-    translations: [Cell<Translation>; TRANSLATION_SLOTS],
+    translations: translation::Table,
+    cached_tlb_epoch: u64,
     mmu_cache: mmu::Cache,
     hardware_chunks: [Cell<(u64, u64)>; 16],
     private_mode: PrivateMode,
@@ -750,12 +760,15 @@ impl Clone for View {
             self.publication.clone(),
             self.nodes.clone(),
         );
-        view.hardware_mode = self.hardware_mode;
+        if self.hardware_mode {
+            view.enable_hardware();
+        }
         view
     }
 }
 impl Drop for View {
     fn drop(&mut self) {
+        self.retire_tlb();
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
                 idle.notify_atomic();
@@ -776,15 +789,18 @@ impl View {
         nodes: vma_policy::NodePolicies,
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
+        let cached_tlb_epoch = snapshot.tlb_epoch;
+        let translations = snapshot.take_tlb();
         Self {
             snapshot,
             nodes,
             publication,
+            cached_tlb_epoch,
             mmu_cache: mmu::Cache::default(),
             hardware_chunks: std::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
-            translations: std::array::from_fn(|_| Cell::new(Translation::EMPTY)),
+            translations,
         }
     }
     /// Bind layout-stop readiness before publishing this execution actor.
@@ -906,7 +922,7 @@ impl View {
     #[inline]
     fn frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let cached = self.translations[Translation::slot(base)].get();
+        let cached = self.translations.entry(base).get();
         if cached.matches(base, Translation::access_bit(access)) {
             // SAFETY: a view's snapshot owns an immutable frame slab and page
             // table. Only successfully checked frames populate this view's
@@ -920,12 +936,13 @@ impl View {
     fn frame_slow(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let Some(&index) = self.snapshot.pages.get(&base) else {
-            if self
-                .snapshot
-                .reservations
-                .range(..=address)
-                .next_back()
-                .is_some_and(|(_, end)| address < *end)
+            if !self.snapshot.reservations.is_empty()
+                && self
+                    .snapshot
+                    .reservations
+                    .range(..=address)
+                    .next_back()
+                    .is_some_and(|(_, end)| address < *end)
             {
                 return Err(MemoryError::Permission { address, access });
             }
@@ -945,7 +962,7 @@ impl View {
                 if frame.charge.write_ready() {
                     entry.tag |= Translation::RESIDENT;
                 }
-                self.translations[Translation::slot(base)].set(entry);
+                self.translations.entry(base).set(entry);
                 return Ok(frame);
             }
             return Err(MemoryError::Unmapped(address));
@@ -986,7 +1003,7 @@ impl View {
         if frame.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
         }
-        self.translations[Translation::slot(base)].set(entry);
+        self.translations.entry(base).set(entry);
         Ok(frame)
     }
     #[inline]
@@ -1049,6 +1066,23 @@ impl View {
             }
         }
     }
+    #[inline]
+    fn native_write_published(&self, frame: &Frame) -> bool {
+        self.snapshot.idempotent_exports
+            && !frame.permissions.execute
+            && frame.bytes.dirty.load(Ordering::Relaxed) == u64::MAX
+            && frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| !page.has_reservations())
+            && if frame.root_frame == usize::MAX {
+                self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
+            } else {
+                self.snapshot.dirty_pages[frame.root_frame / 64].load(Ordering::Relaxed)
+                    & (1 << (frame.root_frame % 64))
+                    != 0
+            }
+    }
     fn load_frame(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
         if frame.backed && frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none() {
             frame.charge.check_available()?;
@@ -1058,7 +1092,7 @@ impl View {
     fn ensure_resident(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
         // Fork can revoke write admission on a retained immutable View. Recheck
         // the same relaxed page state before reusing its paid translation.
-        let cell = &self.translations[Translation::slot(frame.base)];
+        let cell = &self.translations.entry(frame.base);
         let mut entry = cell.get();
         if entry.matches(frame.base, Translation::RESIDENT) && frame.charge.write_ready() {
             return Ok(());
@@ -1258,10 +1292,12 @@ impl CpuMemory for View {
             }
             let storage = frame.bytes.mutable()?;
             if write {
-                let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
-                self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
-                // Materialize zero storage inside the canonical private guard.
-                let _ = guard.write(0, PAGE_SIZE as usize);
+                if !self.native_write_published(frame) {
+                    let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                    self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
+                    // Materialize zero storage inside the canonical private guard.
+                    let _ = guard.write(0, PAGE_SIZE as usize);
+                }
             } else {
                 frame.charge.note_zero_read();
                 // A writable zero page currently points at static ZERO. A
@@ -1434,7 +1470,7 @@ impl CpuMemory for View {
         // Never export an executable write: it must publish the code epoch at
         // the canonical store boundary before another compiled instruction.
         if (frame.permissions.execute && write)
-            || self.snapshot.backed_pages.contains(&base)
+            || frame.has_backing
             || frame.error.is_some()
             || !frame.charge.write_ready()
             || (frame.bytes.constant.is_none()
@@ -1462,7 +1498,7 @@ impl CpuMemory for View {
         }
         let writable =
             write && frame.permissions.write && self.private_mode == PrivateMode::Exclusive;
-        if writable {
+        if writable && !self.native_write_published(frame) {
             // Only one actor owns this anonymous page for the frozen epoch.
             // Publish all potentially touched private fragments and invalidate
             // reservations before unguarded scalar stores. An exclusive guest
@@ -1698,7 +1734,7 @@ impl CpuMemory for View {
                 frame.charge.ensure_write()?;
                 let mut ready = entry;
                 ready.tag |= Translation::RESIDENT;
-                self.translations[Translation::slot(frame.base)].set(ready);
+                self.translations.entry(frame.base).set(ready);
             }
             self.write_resident_fragment(frame, offset, &bytes);
             Ok(())
@@ -2132,6 +2168,10 @@ impl Memory {
         );
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
+            tlb_epoch: 0,
+            tlbs: parking_lot::Mutex::new(Vec::new()),
+            reuse_tlb: crate::acceleration::reuse_tlb(),
+            idempotent_exports: crate::acceleration::idempotent_exports(),
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,
@@ -2417,6 +2457,9 @@ impl View {
     /// storage can be exported on demand under the original page region lock.
     pub fn enable_hardware(&mut self) {
         self.private_mode = PrivateMode::Guarded;
+        if !self.hardware_mode {
+            self.clear_tlb();
+        }
         self.hardware_mode = true;
     }
     /// Mapping identity is independent of ordinary data writes. The second
@@ -2500,7 +2543,7 @@ impl View {
         if !self.hardware_mode {
             return None;
         }
-        let entry = self.translations[Translation::slot(address)].get();
+        let entry = self.translations.entry(address).get();
         entry
             .matches(address, Translation::VALID)
             .then(|| self.snapshot.frame_token(entry.frame))
@@ -2529,7 +2572,7 @@ impl View {
         }
         // Same frozen-snapshot ownership and permission bits as frame_slow.
         // Dynamic residency, code and backing versions are read from Frame.
-        self.translations[Translation::slot(address)].set(entry);
+        self.translations.entry(address).set(entry);
     }
     /// Existing hardware bytes only: no source load, RAM allocation, quota charge
     /// or byte borrow. A fresh executor may prepare metadata for retained pages.
@@ -3465,7 +3508,7 @@ impl View {
         let mut entry = self.operand_translation(address, Access::Read)?;
         let original = entry.cpu;
         entry.cpu = 0;
-        self.translations[Translation::slot(base)].set(entry);
+        self.translations.entry(base).set(entry);
         Ok(original)
     }
     pub fn benchmark_private_access(&self, address: u64) -> Result<u8, MemoryError> {
@@ -3473,7 +3516,7 @@ impl View {
     }
     pub fn benchmark_cached_alias(&self, address: u64) -> Option<usize> {
         let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations[Translation::slot(base)].get();
+        let entry = self.translations.entry(base).get();
         entry.matches(base, Translation::VALID).then_some(entry.cpu)
     }
 }
