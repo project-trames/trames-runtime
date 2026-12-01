@@ -98,6 +98,8 @@ impl Eq for RegisterFile {}
 pub struct Cpu {
     execution: trames_engine::ExecutionOptions,
     native_calls: bool,
+    // Pointer-free reached-RET observation, under the decoder identity contract.
+    return_cache: Option<(u64, (u64, u64, u64))>,
     vulkan_calls: bool,
     video_calls: bool,
     audio_calls: bool,
@@ -582,13 +584,25 @@ impl Cpu {
     }
     pub fn set_native_stub_fusion(&mut self, enabled: bool) {
         self.execution.native_stub_fusion = enabled;
+        if !enabled {
+            self.return_cache = None;
+        }
     }
     pub fn native_return(&mut self, memory: &impl CpuMemory, credit: u64) -> bool {
-        if !self.execution.native_stub_fusion || credit == 0 { return false; }
-        // Native functions may overwrite their own stub, revoke execute access,
-        // or replace its page. Observe the reached RET after those effects.
-        // A failed fetch remains pending for the ordinary CPU fault path.
-        if memory.fetch_u32(self.pc).ok() != Some(0xd65f03c0) { return false; }
+        if !self.execution.native_stub_fusion || credit == 0 {
+            return false;
+        }
+        // Native effects have ended all old CPU/provider byte loans. Cache only
+        // the reached word's validity, using the same complete identity contract
+        // as CodePage.checked, never a guest pointer or an x30 target.
+        let identity = memory.instruction_identity();
+        if self.return_cache != Some((self.pc, identity)) {
+            self.return_cache = None;
+            if memory.fetch_u32(self.pc).ok() != Some(0xd65f03c0) {
+                return false;
+            }
+            self.return_cache = Some((self.pc, identity));
+        }
         self.pc = self.x(30); // Exact ordinary RET target; next fetch handles alignment.
         true
     }
@@ -781,6 +795,25 @@ mod tests {
         assert!(c.native_return(&m, 1));
         assert_eq!(c.pc, 0x2003);
         c.pc = 0x1000;
+        c.set_x(30, 0x3005);
+        assert!(c.native_return(&m, 1));
+        assert_eq!(c.pc, 0x3005, "cache must read the current return target");
+        c.pc = 0x1000;
+        m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert!(
+            !c.native_return(&m, 1),
+            "warm cache must observe execute revocation"
+        );
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        assert!(c.native_return(&m, 1));
+        c.pc = 0x1000;
+        let other = code(&[0xd503201f]);
+        assert!(
+            !c.native_return(&other, 1),
+            "same PC in another mm is not a cached RET"
+        );
+        assert!(c.native_return(&m, 1));
+        c.pc = 0x1000;
         c.set_native_stub_fusion(false);
         assert!(!c.native_return(&m, 1));
         c.set_native_stub_fusion(true);
@@ -790,6 +823,24 @@ mod tests {
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         assert!(!c.native_return(&m, 1));
         assert_eq!(c.pc, 0x1000);
+        m.protect(
+            0x1000,
+            PAGE_SIZE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        m.write_array(0x1000, 0xd65f03c0u32.to_le_bytes()).unwrap();
+        assert!(c.native_return(&m, 1));
+        c.pc = 0x1000;
+        m.write_array(0x1000, 0xd503201fu32.to_le_bytes()).unwrap();
+        assert!(
+            !c.native_return(&m, 1),
+            "warm RET must observe code stores without a permission toggle"
+        );
     }
     #[test]
     fn zero_register_writes_and_w_register_zero_extension() {

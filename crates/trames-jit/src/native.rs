@@ -129,6 +129,8 @@ struct Block {
     context: bool,
     flow: Flow,
 }
+#[path = "native_stub.rs"]
+mod native_stub;
 // Keep decoded memory ownership out of the hot Block/Node layout. The existing
 // optional pointer also owns legacy single-access embeddings without epochs.
 enum MemoryOps {
@@ -137,6 +139,7 @@ enum MemoryOps {
     #[allow(clippy::vec_box)]
     Fused(Vec<Box<crate::memory_ops::Operation>>),
     Boundary(crate::system_ops::Boundary),
+    NativeStub(native_stub::Stub),
     Window(Box<exclusive::Window>),
     Mops(mops::Plan),
     Instruction(u32),
@@ -147,6 +150,7 @@ impl MemoryOps {
             Self::Single(op) => Some(op),
             Self::Fused(_)
             | Self::Boundary(_)
+            | Self::NativeStub(_)
             | Self::Window(_)
             | Self::Mops(_)
             | Self::Instruction(_) => None,
@@ -154,6 +158,9 @@ impl MemoryOps {
     }
     fn instructions(&self) -> u64 {
         match self {
+            // Like Boundary, include credit for the pending HLT, even though
+            // Registry retires it only after authorization/effects.
+            Self::NativeStub(_) => 4,
             Self::Window(window) => window.instructions(),
             Self::Mops(plan) => plan.instructions(),
             _ => 1,
@@ -163,7 +170,7 @@ impl MemoryOps {
         match self {
             Self::Single(op) => op.host_words(),
             Self::Fused(ops) => ops.iter().map(|op| op.host_words()).sum(),
-            Self::Boundary(_) | Self::Instruction(_) => 0,
+            Self::Boundary(_) | Self::NativeStub(_) | Self::Instruction(_) => 0,
             Self::Window(window) => window.host_words(),
             Self::Mops(plan) => plan.host_words(),
         }
@@ -498,6 +505,7 @@ struct Cold {
 }
 pub(super) struct Cache {
     statistics: bool,
+    native_stub_fusion: bool,
     region_options: (bool, bool, bool, bool),
     cooperative: bool,
     shared_options: (bool, bool),
@@ -517,6 +525,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             statistics: crate::statistics_from_environment().unwrap_or(cfg!(test)),
+            native_stub_fusion: true,
             region_options: (true, true, true, true),
             cooperative: false,
             shared_options: (true, true),
@@ -551,6 +560,7 @@ impl Cache {
             // Code shape is fixed at compilation, never checked by guest code.
             *self = Self {
                 statistics: enabled,
+                native_stub_fusion: self.native_stub_fusion,
                 region_options: self.region_options,
                 shared_options: self.shared_options,
                 ..Self::default()
@@ -565,9 +575,13 @@ impl Cache {
             options.index_spans,
         );
         let shared = (options.shared_memory, options.shared_batches);
-        if self.region_options != regions || self.shared_options != shared {
+        if self.region_options != regions
+            || self.shared_options != shared
+            || self.native_stub_fusion != options.native_stub_fusion
+        {
             *self = Self {
                 statistics: options.statistics,
+                native_stub_fusion: options.native_stub_fusion,
                 region_options: regions,
                 shared_options: shared,
                 ..Default::default()
@@ -822,7 +836,11 @@ impl Cache {
         }
         // Cold fetch/decode can reach providers. Old data loans end before it.
         self.cold.session.invalidate();
-        let (block, memory_op) = if let Some(plan) = mops::Plan::compile(memory, pc, limit)? {
+        let (block, memory_op) = if let Some(stub) =
+            native_stub::Stub::compile(memory, pc, limit, mode, self.native_stub_fusion)?
+        {
+            (None, Some(Box::new(MemoryOps::NativeStub(stub))))
+        } else if let Some(plan) = mops::Plan::compile(memory, pc, limit)? {
             (None, Some(Box::new(MemoryOps::Mops(plan))))
         } else if let Some(window) = exclusive::Window::compile(memory, pc, limit, mode)? {
             (None, Some(Box::new(MemoryOps::Window(Box::new(window)))))
@@ -886,13 +904,11 @@ impl Cache {
             .serial
             .checked_add(1)
             .expect("worker code generation exhausted");
-        let affine_loop = affine_loop::Loop::compile_with_windows(
-            memory,
-            pc,
-            limit,
-            mode,
-            self.region_options.0,
-        )?;
+        let affine_loop = if matches!(memory_op.as_deref(), Some(MemoryOps::NativeStub(_))) {
+            None
+        } else {
+            affine_loop::Loop::compile_with_windows(memory, pc, limit, mode, self.region_options.0)?
+        };
         self.cold.compilation.host_words +=
             affine_loop.as_ref().map_or(0, |trace| trace.host_words());
         let loop_target = block.as_ref().and_then(|b| {
@@ -1497,6 +1513,22 @@ impl Cache {
                         return Err(error);
                     }
                 }
+            }
+            if let Some(MemoryOps::NativeStub(stub)) =
+                self.node(handle).and_then(|n| n.memory.as_deref())
+            {
+                let stub = *stub;
+                stub.prepare(cpu, pc);
+                self.last = Some(handle);
+                if cpu.native_call_target().is_some() {
+                    return Ok(Executed {
+                        instructions: 3,
+                        blocks: 1,
+                        exit: Exit::NativeCall,
+                    });
+                }
+                self.cold.fault_progress = (3, 1);
+                return Err(crate::system_ops::Boundary { word: 0xd44a8a40 }.fault(pc + 12));
             }
             if let Some(MemoryOps::Boundary(boundary)) =
                 self.node(handle).and_then(|n| n.memory.as_deref())

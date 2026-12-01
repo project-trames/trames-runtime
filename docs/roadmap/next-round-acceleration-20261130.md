@@ -405,3 +405,16 @@ implemented**, scanned bytes remaincounted, existing writer grants lack complete
 observation/retirement proof. Apple78/Linux79 units, actualdriver26/12, strict
 lint, four products+iOS and affectedguest1/4coherent bytechecks pass.
 [Full scope, writer gap, costs and rollback](../validation/thunk-55b-20261130.md). Continue5.5C.
+
+
+## Vulkan/Thunk 5.5C partial delivery
+
+Linux JIT four-word reached prefix terminal plus pointer-free code-identity RET
+cache; full Registry five-word authorization and effect loan boundary preserved.
+Four cohorts28 processes: enabled native-route component1.068–1.125x; disabled
+negative controls retained. Largegzip350.596→352.107ms,2.622x native misses1.70.
+157 native/159 differential/84 interpreter+integrations, Apple154 fallback,
+45 actual-worker filtered tests, strictboth, four products+iOS pass. No-exit
+Session/DataTlb/BiasTlb/Span retention and directIBTC continuation unimplemented;
+op79 writes guest memory. Costs, failures, rollback and scope in [receipt](../validation/thunk-55c-20261130.md).
+Continue Track6 engineering closure.

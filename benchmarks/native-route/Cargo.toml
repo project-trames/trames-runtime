@@ -1,0 +1,28 @@
+[package]
+name = "trames-native-route-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+# Isolated measurement harness: no production executor/dependency cycle.
+[workspace]
+
+[features]
+native-jit = ["trames-jit/native-aarch64"]
+
+[dependencies]
+trames-jit = { path = "../../crates/trames-jit", default-features = false }
+trames-interpreter = { path = "../../crates/trames-interpreter" }
+trames-engine = { path = "../../crates/trames-engine" }
+trames-execution = { path = "../../crates/trames-execution" }
+trames-memory = { path = "../../crates/trames-memory" }
+trames-accel = { path = "../../crates/trames-accel" }
+trames-vulkan = { path = "../../crates/trames-vulkan" }
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+
+[patch.crates-io]
+wayland-backend = { path = "../../vendor/wayland-backend" }
