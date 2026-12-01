@@ -46,7 +46,7 @@ needless_late_init = "allow"
 manual_checked_ops = "allow"
 
 [profile.release]
-overflow-checks = true
+overflow-checks = false
 lto = "thin"
 
 [patch.crates-io]

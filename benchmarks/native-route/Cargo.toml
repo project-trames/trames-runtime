@@ -21,7 +21,7 @@ trames-accel = { path = "../../crates/trames-accel" }
 trames-vulkan = { path = "../../crates/trames-vulkan" }
 
 [profile.release]
-overflow-checks = true
+overflow-checks = false
 lto = "thin"
 
 [patch.crates-io]
