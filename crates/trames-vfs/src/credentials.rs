@@ -885,6 +885,10 @@ impl Vfs {
             return Err(Errno(22));
         }
         let mut view = self.clone();
+        // This is a credential-only metadata view, not a forked task. Keep the
+        // original terminal authority so legacy devpts bindings (e.g. the
+        // systemd console) do not lose their source while checking existence.
+        view.terminal_task = self.terminal_task.clone();
         if !effective {
             view.credentials.fsuid = self.credentials.uid;
             view.credentials.fsgid = self.credentials.gid;

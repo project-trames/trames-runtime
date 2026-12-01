@@ -1614,4 +1614,71 @@ mod fd_admission_tests {
         assert!(!view.query.as_ref().unwrap().original);
         assert!(view.fd_kind(fd).is_ok());
     }
+    #[test]
+    fn access_to_bound_legacy_tty_retains_the_original_task_authority() {
+        struct Task(PidNamespace);
+        impl TerminalSignals for Task {
+            fn signal(&self, _: u32, _: u32, _: u32) {
+                panic!("metadata must not signal a tty")
+            }
+            fn clear_session(&self, _: u32, _: u32) {
+                panic!("metadata must not change a tty")
+            }
+            fn hangup(&self, _: u32, _: u32, _: u32) {
+                panic!("metadata must not hang up a tty")
+            }
+        }
+        impl TerminalTask for Task {
+            fn namespace(&self) -> &PidNamespace {
+                &self.0
+            }
+            fn access(&self) -> TerminalAccess {
+                panic!("metadata must not perform tty I/O")
+            }
+            fn ignored(&self, _: u32) -> bool {
+                panic!("unexpected tty policy query")
+            }
+            fn orphaned(&self) -> bool {
+                panic!("unexpected tty policy query")
+            }
+            fn subscribe_job(&self, _: &Arc<IoSignal>) -> Option<IoSubscription> {
+                panic!("unexpected tty wait")
+            }
+            fn visible(&self, _: u32) -> u32 {
+                panic!("unexpected tty id query")
+            }
+            fn foreground(&self, _: u32, _: u32) -> Result<u32> {
+                panic!("unexpected tty group query")
+            }
+            fn acquire(&self, _: &Arc<Pty>, _: bool, _: bool, _: bool) -> Result<()> {
+                panic!("metadata must not acquire a tty")
+            }
+            fn detach(&self, _: &Arc<Pty>, _: bool) -> Result<()> {
+                panic!("metadata must not detach a tty")
+            }
+        }
+        let mut owner = Vfs::default();
+        owner.set_runtime_info(1, RuntimeInfo::default());
+        owner.enable_terminal().unwrap();
+        let fd = owner.open_at(AT_FDCWD, b"/console", 0x42, 0o600).unwrap();
+        owner.close(fd).unwrap();
+        owner
+            .mount(Some(b"/dev/pts/0"), b"/console", None, 4096, None)
+            .unwrap();
+        let namespace = owner.pid_namespace().clone();
+        owner.bind_terminal_task(|| Arc::new(Task(namespace)));
+        let query = owner.path_queries();
+        assert_eq!(
+            query.stat_at(AT_FDCWD, b"/console", false),
+            Some(owner.stat_at(AT_FDCWD, b"/console"))
+        );
+        for effective in [false, true] {
+            for nofollow in [false, true] {
+                assert_eq!(
+                    query.access_at(AT_FDCWD, b"/console", 0, effective, nofollow),
+                    Some(Ok(()))
+                );
+            }
+        }
+    }
 }
