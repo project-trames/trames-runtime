@@ -435,6 +435,10 @@ pub fn epoll_scatter(
     address: u64,
     events: &[(u32, u64)],
 ) -> Result<u64, Errno> {
+    // Normalize the data top byte once, as epoll_buffer does at admission.
+    // A valid events slice is bounded by isize::MAX / size_of::<(u32,u64)>(),
+    // so these stride additions cannot wrap u64 even for a public caller.
+    let address = address & 0x00ff_ffff_ffff_ffff;
     for (i, (events, data)) in events.iter().enumerate() {
         memory
             .write_array(address + i as u64 * 16, events.to_le_bytes())

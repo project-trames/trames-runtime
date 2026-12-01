@@ -1,0 +1,17 @@
+{
+  "checks": [
+    {
+      "name": "overflow-audit-apple-journal.log.gz",
+      "sha256": "eef97e9420aa97706b795580ed5cd0fa1266891d7caf8428aa492d722bc8644b"
+    },
+    {
+      "name": "overflow-audit-apple-check.log.gz",
+      "sha256": "532bde5d0b12b9d703a5b71202db90d6b9b0f6015cc266b5ae9251055e5f8bad"
+    },
+    {
+      "name": "overflow-audit-linux.log.gz",
+      "sha256": "3cd8dce123dc3fc6fd3ed71f8368adf515336a33bfce63d97da62f4a3cc6b3fc"
+    }
+  ],
+  "overflow_checks": "true in this hardening commit; profile-only followup is separate"
+}

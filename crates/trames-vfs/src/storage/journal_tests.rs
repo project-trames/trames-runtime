@@ -120,14 +120,16 @@ fn logical_subtree_exchange_attributes_reference_pruning_and_undo() {
     transaction(&mut image, vec![Op::Path(b"/link".to_vec(), None)]);
     assert!(!image.nodes.contains_key(&3));
     let stable = image.encode().unwrap();
-    assert!(image
-        .apply(
-            [Op::Path(b"/invalid".to_vec(), Some(999))],
-            9,
-            100,
-            image.limits
-        )
-        .is_err());
+    assert!(
+        image
+            .apply(
+                [Op::Path(b"/invalid".to_vec(), Some(999))],
+                9,
+                100,
+                image.limits
+            )
+            .is_err()
+    );
     assert_eq!(image.encode().unwrap(), stable);
     assert_ne!(before, stable);
 }
@@ -202,4 +204,28 @@ fn logical_reader_fixtures() {
     wal[30] ^= 1;
     fs::write(dir.join("manifest"), start).unwrap();
     fs::write(dir.join("manifest.wal"), wal).unwrap();
+}
+
+#[test]
+fn derived_length_and_reference_overflow_rollback_before_publication() {
+    let mut image = base();
+    let original = image.encoded_len;
+    image.encoded_len = usize::MAX - 8;
+    assert!(matches!(
+        image.apply([Op::Path(b"/new".to_vec(), Some(1))], 1, 2, image.limits),
+        Err(Errno(75))
+    ));
+    assert_eq!(image.encoded_len, usize::MAX - 8);
+    assert_eq!(image.nodes[&1].references, 1);
+    assert!(!image.paths.contains_key(b"/new".as_slice()));
+    image.encoded_len = original;
+    image.nodes.get_mut(&1).unwrap().references = usize::MAX;
+    assert!(matches!(
+        image.apply([Op::Path(b"/new".to_vec(), Some(1))], 1, 2, image.limits),
+        Err(Errno(75))
+    ));
+    assert_eq!(image.encoded_len, original);
+    assert_eq!(image.nodes[&1].references, usize::MAX);
+    assert_eq!(image.sequence, 0);
+    assert!(!image.paths.contains_key(b"/new".as_slice()));
 }

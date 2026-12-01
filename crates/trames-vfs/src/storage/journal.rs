@@ -230,15 +230,19 @@ impl Image {
         if d.at != body.len() {
             return Err(Errno(22));
         }
-        let mut encoded_len = 60 + paths.keys().map(|key| 12 + key.len()).sum::<usize>();
+        let mut encoded_len = paths.keys().try_fold(60usize, |sum, key| {
+            sum.checked_add(12 + key.len()).ok_or(Errno(75))
+        })?;
         for ino in paths.values() {
-            nodes.get_mut(ino).ok_or(Errno(22))?.references += 1;
+            let record = nodes.get_mut(ino).ok_or(Errno(22))?;
+            record.references = record.references.checked_add(1).ok_or(Errno(75))?;
         }
-        encoded_len += nodes
+        encoded_len = nodes
             .values()
             .filter(|n| n.references != 0)
-            .map(Record::encoded_len)
-            .sum::<usize>();
+            .try_fold(encoded_len, |sum, record| {
+                sum.checked_add(record.encoded_len()).ok_or(Errno(75))
+            })?;
         Ok(Self {
             sequence,
             next_inode,
@@ -296,20 +300,32 @@ impl Image {
             }
         }
         if let Some(old) = self.paths.remove(&key) {
-            self.encoded_len -= 12 + key.len();
+            self.encoded_len = self
+                .encoded_len
+                .checked_sub(12 + key.len())
+                .ok_or(Errno(75))?;
             let record = self.nodes.get_mut(&old).ok_or(Errno(22))?;
-            record.references -= 1;
+            record.references = record.references.checked_sub(1).ok_or(Errno(22))?;
             if record.references == 0 {
-                self.encoded_len -= record.encoded_len();
+                self.encoded_len = self
+                    .encoded_len
+                    .checked_sub(record.encoded_len())
+                    .ok_or(Errno(75))?;
             }
         }
         if let Some(ino) = inode {
             let record = self.nodes.get_mut(&ino).ok_or(Errno(22))?;
             if record.references == 0 {
-                self.encoded_len += record.encoded_len();
+                self.encoded_len = self
+                    .encoded_len
+                    .checked_add(record.encoded_len())
+                    .ok_or(Errno(75))?;
             }
-            record.references += 1;
-            self.encoded_len += 12 + key.len();
+            record.references = record.references.checked_add(1).ok_or(Errno(75))?;
+            self.encoded_len = self
+                .encoded_len
+                .checked_add(12 + key.len())
+                .ok_or(Errno(75))?;
             self.paths.insert(key, ino);
         }
         Ok(())
@@ -366,11 +382,17 @@ impl Image {
                         if let Some(old) = self.nodes.get(&ino) {
                             record.references = old.references;
                             if old.references != 0 {
-                                self.encoded_len -= old.encoded_len();
+                                self.encoded_len = self
+                                    .encoded_len
+                                    .checked_sub(old.encoded_len())
+                                    .ok_or(Errno(75))?;
                             }
                         }
                         if record.references != 0 {
-                            self.encoded_len += record.encoded_len();
+                            self.encoded_len = self
+                                .encoded_len
+                                .checked_add(record.encoded_len())
+                                .ok_or(Errno(75))?;
                         }
                         self.nodes.insert(ino, record);
                     }
@@ -826,6 +848,10 @@ impl DiskStore {
             &state.operations,
             &mut state.scratch,
         )?;
+        let end = state
+            .wal_len
+            .checked_add(state.scratch.len() as u64)
+            .ok_or(Errno(75))?;
         let permit = cgroup::admit_io(state.scratch.len() as u64, true).map_err(host_errno)?;
         self.journal_file(state)?;
         let undo = state
@@ -865,7 +891,7 @@ impl DiskStore {
             }
             return Err(error);
         }
-        state.wal_len += state.scratch.len() as u64;
+        state.wal_len = end;
         state.wal_dirty = true;
         self.wal_bytes.store(state.wal_len, Ordering::Relaxed);
         self.wal_records.fetch_add(1, Ordering::Relaxed);
