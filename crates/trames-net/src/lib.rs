@@ -560,9 +560,17 @@ impl Network {
             ));
         }
         let backend = match &self.0 {
-            // Raw TCP and UDP operate on the guest IP link, including on a host-backed
-            // environment. Ordinary host sockets keep their native transport.
-            Backend::Native(_) if matches!((family, kind, protocol), (2 | 10, 3, 6 | 17)) => {
+            // Raw transports and ICMP keep the Linux packet/option ABI even
+            // on host-backed networks. The gateway still uses unprivileged
+            // native echo sockets for external ICMP, without host raw sockets.
+            // In particular, Darwin's datagram ICMP framing and lack of Linux
+            // RECVERR options must not leak into Debian's ping socket.
+            Backend::Native(_)
+                if matches!(
+                    (family, kind, protocol),
+                    (2 | 10, 3, 6 | 17) | (2, 2 | 3, 1) | (10, 2 | 3, 58)
+                ) =>
+            {
                 SocketBackend::Virtual(self.1.root_stack()?.socket(family, kind, protocol)?)
             }
             Backend::Native(n) => SocketBackend::Hybrid(hybrid::Socket::new(

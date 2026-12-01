@@ -2,6 +2,61 @@
 use super::*;
 
 #[test]
+fn host_backed_ping_uses_linux_options_and_payloads_in_both_families() {
+    for (family, protocol, peer, level, error_option, request, reply) in [
+        (2, 1, "127.0.0.1:0", 0, 11, 8, 0),
+        (10, 58, "[::1]:0", 41, 25, 128, 129),
+    ] {
+        for kind in [2, 3] {
+            let net = crate::Network::new(NetworkMode::Full);
+            let socket = net.socket(family, kind, protocol).unwrap();
+            socket.set_option(level, error_option, 1).unwrap();
+            assert_eq!(socket.get_option(level, error_option), Ok(1));
+            socket.set_option(1, 29, 1).unwrap();
+            if kind == 3 {
+                if family == 2 {
+                    socket.set_option(255, 1, 1 << request).unwrap();
+                } else {
+                    let mut filter = [0; 32];
+                    filter[16] = 1;
+                    socket.set_option_bytes(58, 1, &filter).unwrap();
+                }
+            }
+            let mut data = echo(family, 0x4321);
+            data.extend_from_slice(b"debian-iputils");
+            // The IPv6 pseudo-header uses loopback, just like echo().
+            if family == 2 {
+                smoltcp::wire::Icmpv4Packet::new_unchecked(&mut data).fill_checksum();
+            } else {
+                smoltcp::wire::Icmpv6Packet::new_unchecked(&mut data)
+                    .fill_checksum(&Ipv6Addr::LOCALHOST, &Ipv6Addr::LOCALHOST);
+            }
+            // iputils alternates MSG_CONFIRM after successful IPv6 replies.
+            for flags in [0, 0x800, 0, 0x800] {
+                socket.send(&data, flags, Some(peer.parse().unwrap())).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let received = loop {
+                    match socket.recv(128, 0) {
+                        Ok(received) => break received,
+                        Err(NetError(11)) => {
+                            assert!(Instant::now() < deadline);
+                            crate::wait(&[(socket.clone(), 1)], Duration::from_millis(1)).unwrap();
+                        }
+                        Err(error) => panic!("family={family} kind={kind}: {error:?}"),
+                    }
+                };
+                let offset = if family == 2 && kind == 3 { 20 } else { 0 };
+                assert_eq!(received.data.len(), offset + data.len());
+                assert_eq!(received.data[offset], reply);
+                assert_eq!(&received.data[offset + 8..], b"debian-iputils");
+                assert!(received.ip.timestamp.is_some());
+            }
+            assert!(crate::Network::new(NetworkMode::Off).socket(family, kind, protocol).is_err());
+        }
+    }
+}
+
+#[test]
 fn virtual_gateway_echo_replies_in_both_ip_families() {
     let fabric = Fabric::new().unwrap();
     let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();

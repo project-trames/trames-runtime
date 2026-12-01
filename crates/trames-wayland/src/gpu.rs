@@ -2,7 +2,7 @@
 //! Native image capabilities: no guest pointer, Vk handle, coordinator Rc, byte
 //! borrow or pixel readback crosses into the compositor/UI.
 use crate::State;
-use std::{io, sync::Arc};
+use std::{collections::VecDeque, io, sync::Arc};
 
 /// # Safety
 /// Implementors own the native image, memory and completion primitive through
@@ -31,6 +31,57 @@ pub unsafe trait GpuImage: Send + Sync {
         false
     }
 }
+fn enqueue_pending(queue: &mut VecDeque<Arc<dyn GpuImage>>, image: Arc<dyn GpuImage>) {
+    if image.mailbox() {
+        // Keep a completed candidate, or the oldest pending fence if none has
+        // completed. Replacing every candidate with the newest unfinished frame
+        // starves presentation under continuous fast production (e.g. vkmark).
+        // Queue cancellation releases no independent producer or UI leases.
+        let keep = queue
+            .iter()
+            .rposition(|old| old.mailbox() && matches!(old.ready(), Ok(true)))
+            .or_else(|| queue.iter().position(|old| old.mailbox()));
+        let mut index = 0;
+        queue.retain(|old| {
+            let retain = !old.mailbox() || Some(index) == keep;
+            index += 1;
+            retain
+        });
+    }
+    if queue.len() < 64 {
+        queue.push_back(image);
+    }
+}
+
+fn take_ready(queue: &mut VecDeque<Arc<dyn GpuImage>>) -> io::Result<Option<Arc<dyn GpuImage>>> {
+    let Some(image) = queue.front() else {
+        return Ok(None);
+    };
+    if image.mailbox() {
+        // Prefer the newest completed mailbox image, but never overtake FIFO
+        // entries belonging to an earlier swapchain generation.
+        if let Some(index) = queue
+            .iter()
+            .take_while(|image| image.mailbox())
+            .enumerate()
+            .filter(|(_, image)| matches!(image.ready(), Ok(true)))
+            .map(|(index, _)| index)
+            .last()
+        {
+            queue.drain(..index);
+            return Ok(queue.pop_front());
+        }
+    }
+    match image.ready() {
+        Ok(true) => Ok(queue.pop_front()),
+        Ok(false) => Ok(None),
+        Err(error) => {
+            queue.pop_front();
+            Err(error)
+        }
+    }
+}
+
 impl State {
     pub(crate) fn enqueue_gpu(&mut self, id: u64, image: Arc<dyn GpuImage>) {
         let (w, h) = image.dimensions();
@@ -40,12 +91,7 @@ impl State {
         if let Some(s) = self.surfaces.get_mut(&id) {
             // Cancellation drops only the queue lease, never a producer/UI
             // lease. Retain FIFO entries from a preceding swapchain generation.
-            if image.mailbox() {
-                s.gpu_pending.retain(|old| !old.mailbox());
-            }
-            if s.gpu_pending.len() < 64 {
-                s.gpu_pending.push_back(image);
-            }
+            enqueue_pending(&mut s.gpu_pending, image);
         }
     }
     /// True only while an eligible producer fence is still pending. FIFO
@@ -65,18 +111,14 @@ impl State {
             {
                 continue;
             }
-            match image.ready() {
-                Ok(false) => {
+            let image = match take_ready(&mut s.gpu_pending) {
+                Ok(Some(image)) => image,
+                Ok(None) => {
                     waiting_for_gpu = true;
                     continue;
                 }
-                Err(_) => {
-                    s.gpu_pending.pop_front();
-                    continue;
-                }
-                Ok(true) => {}
-            }
-            let image = s.gpu_pending.pop_front().unwrap();
+                Err(_) => continue,
+            };
             let (w, h) = image.dimensions();
             let (w, h) = if s.transform & 1 != 0 { (h, w) } else { (w, h) };
             if !w.is_multiple_of(s.scale as u32) || !h.is_multiple_of(s.scale as u32) {
@@ -144,7 +186,7 @@ impl GpuBudget {
 impl Drop for GpuPermit {
     fn drop(&mut self) {
         self.0
-             .0
+            .0
             .count
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.0.notify();
@@ -154,7 +196,7 @@ impl Drop for GpuPermit {
 #[cfg(test)]
 mod acquisition_tests {
     use super::*;
-    use std::sync::{mpsc, Arc};
+    use std::sync::{Arc, mpsc};
     struct Wake(mpsc::Sender<()>);
     impl trames_shared::IoWake for Wake {
         fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
@@ -184,5 +226,74 @@ mod acquisition_tests {
         signal.reset();
         budget.notify();
         assert!(recv.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Image {
+        sequence: u32,
+        ready: AtomicBool,
+        mailbox: bool,
+    }
+    // SAFETY: diagnostic images have no native resources; ready models a producer fence.
+    unsafe impl GpuImage for Image {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.sequence, 64)
+        }
+        fn native_handle(&self) -> trames_graphics::NativeHandle {
+            trames_graphics::NativeHandle::Empty
+        }
+        fn ready(&self) -> io::Result<bool> {
+            Ok(self.ready.load(Ordering::Acquire))
+        }
+        fn mailbox(&self) -> bool {
+            self.mailbox
+        }
+    }
+    fn frame(sequence: u32, ready: bool, mailbox: bool) -> Arc<Image> {
+        Arc::new(Image {
+            sequence,
+            ready: AtomicBool::new(ready),
+            mailbox,
+        })
+    }
+    #[test]
+    fn continuous_mailbox_production_does_not_starve_completed_frames() {
+        let mut queue = VecDeque::new();
+        for sequence in 1..=100 {
+            let completing = frame(sequence, false, true);
+            enqueue_pending(&mut queue, completing.clone());
+            assert!(take_ready(&mut queue).unwrap().is_none());
+            for offset in 1..=10 {
+                enqueue_pending(&mut queue, frame(sequence + offset, false, true));
+                assert!(queue.len() <= 2);
+            }
+            completing.ready.store(true, Ordering::Release);
+            enqueue_pending(&mut queue, frame(sequence + 11, false, true));
+            let displayed = take_ready(&mut queue)
+                .unwrap()
+                .expect("a completed frame must survive continuous production");
+            assert_eq!(displayed.dimensions().0, sequence);
+            // The next iteration starts with a fresh producer/fence interval.
+            queue.clear();
+        }
+    }
+    #[test]
+    fn newest_ready_mailbox_frame_wins_without_crossing_fifo() {
+        let mut queue = VecDeque::new();
+        enqueue_pending(&mut queue, frame(1, false, true));
+        enqueue_pending(&mut queue, frame(2, true, true));
+        assert_eq!(take_ready(&mut queue).unwrap().unwrap().dimensions().0, 2);
+        let fifo = frame(3, false, false);
+        enqueue_pending(&mut queue, fifo.clone());
+        enqueue_pending(&mut queue, frame(4, true, true));
+        assert!(take_ready(&mut queue).unwrap().is_none());
+        fifo.ready.store(true, Ordering::Release);
+        assert_eq!(take_ready(&mut queue).unwrap().unwrap().dimensions().0, 3);
+        assert_eq!(take_ready(&mut queue).unwrap().unwrap().dimensions().0, 4);
     }
 }

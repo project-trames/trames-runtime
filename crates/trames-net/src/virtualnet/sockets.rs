@@ -1210,6 +1210,14 @@ impl Socket {
         if control != Default::default() && self.kind != 2 && !self.raw_transport() {
             return Err(NetError(95));
         }
+        // Linux MSG_CONFIRM is a datagram/raw neighbour-reachability hint.
+        // This stack owns neighbour discovery; the hint carries no payload or
+        // send-order semantics. iputils uses it after receiving an IPv6 reply.
+        let flags = if matches!(self.kind, 2..=4) {
+            flags & !0x800
+        } else {
+            flags
+        };
         if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_OOB) != 0
             || flags & MSG_OOB != 0 && self.kind != 1
         {
