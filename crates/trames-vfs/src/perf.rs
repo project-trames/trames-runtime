@@ -686,22 +686,17 @@ impl Event {
         }
         Ok(words.into_iter().flat_map(u64::to_le_bytes).collect())
     }
-    pub fn ioctl(
-        &self,
-        request: u32,
-        argument: u64,
-        memory: &mut impl trames_memory::CpuMemory,
-    ) -> Result<u64> {
-        match request {
-            0x2400 | 0x2401 | 0x2403 => {
-                if argument & !1 != 0 {
-                    return Err(Errno(22));
-                }
+    pub(super) fn task_control(&self, enabled: bool) {
+        if self.connected.load(Ordering::Relaxed) {
+            self.control(if enabled {0x2400} else {0x2401}, false);
+        }
+    }
+    fn control(&self, request: u32, grouped: bool) {
                 let mut state = self.group.lock();
                 state.settle(self.clock.read());
                 let leader = state.members[&self.id].leader;
                 for (&id, counter) in &mut state.members {
-                    if argument & 1 != 0 && counter.leader == leader || id == self.id {
+                    if grouped && counter.leader == leader || id == self.id {
                         counter.control(request);
                         if let Some(family) = &counter.family {
                             family.control(request);
@@ -713,6 +708,19 @@ impl Event {
                 if request == 0x2400 {
                     self.clock.register(&self.group, false, true);
                 }
+    }
+    pub fn ioctl(
+        &self,
+        request: u32,
+        argument: u64,
+        memory: &mut impl trames_memory::CpuMemory,
+    ) -> Result<u64> {
+        match request {
+            0x2400 | 0x2401 | 0x2403 => {
+                if argument & !1 != 0 {
+                    return Err(Errno(22));
+                }
+                self.control(request, argument & 1 != 0);
                 Ok(0)
             }
             0x80082407 => {
@@ -842,6 +850,7 @@ impl DescriptorFactory {
         Ok(Reservation {
             slot: self.files.reserve()?,
             factory: self,
+            owner: None,
         })
     }
 }
@@ -850,8 +859,13 @@ impl DescriptorFactory {
 pub struct Reservation<'a> {
     slot: fd_table::ReservedFd,
     factory: &'a DescriptorFactory,
+    owner: Option<&'a ProcessView>,
 }
-impl Reservation<'_> {
+impl<'a> Reservation<'a> {
+    pub fn owned_by(mut self, owner: &'a ProcessView) -> Self {
+        self.owner = Some(owner);
+        self
+    }
     pub fn publish(
         self,
         attr: Attr,
@@ -878,6 +892,7 @@ impl Reservation<'_> {
             cpus,
             settings,
         )?;
+        if let Some(owner) = self.owner { owner.own_perf_event(&event); }
         let description = events::anonymous_descriptor(
             factory.open_id(),
             if cloexec { O_CLOEXEC } else { 0 },

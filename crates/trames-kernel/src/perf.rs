@@ -2,7 +2,7 @@
 //! Task-scoped software perf admission; accepted events retain the actual clock.
 use crate::signal::{IoRoutes, IoTask};
 use trames_memory::CpuMemory;
-use trames_vfs::{perf::Attr, DescriptorFactory, Errno, FdFlags};
+use trames_vfs::{DescriptorFactory, Errno, FdFlags, perf::Attr};
 mod open;
 pub use open::OpenCall;
 
@@ -80,7 +80,8 @@ impl IoRoutes {
         } else {
             target.proc_view.perf_clock()
         };
-        slot.publish(attr, clock, leader, output, a[4] & 8 != 0, cpus)
+        slot.owned_by(&caller.proc_view)
+            .publish(attr, clock, leader, output, a[4] & 8 != 0, cpus)
             .map(u64::from)
     }
 }

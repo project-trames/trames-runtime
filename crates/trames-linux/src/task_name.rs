@@ -19,7 +19,7 @@ pub(crate) fn prepare(
     memory: &impl CpuMemory,
     output: &mut CopiedOutput,
 ) -> Result<u64, Errno> {
-    if a[0] == 15 {
+    if a[0] as u32 == 15 {
         let mut value = [0; 15];
         let mut count = 0;
         for i in 0..15 {

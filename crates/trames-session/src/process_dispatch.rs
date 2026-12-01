@@ -197,6 +197,7 @@ impl Dispatch {
             syscalls: Some(crate::worker_syscalls::Snapshot {
                 diagnostics: Some(p.linux.syscall_diagnostics(id)),
                 name: p.linux.command_name.clone(),
+                auxiliary: p.linux.auxiliary.clone(),
                 session_keys: p.linux.session_keys.clone(),
                 personality: p.linux.personality.clone(),
                 memory_policy: p.linux.memory_policy.clone(),

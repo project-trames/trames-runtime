@@ -1,0 +1,371 @@
+{
+  "baseline": "670cee373689f048be30a085fc764d383588c320",
+  "results": {
+    "apple": {
+      "conformance": {
+        "passed": 566,
+        "failed": 0,
+        "ignored": 7
+      },
+      "fresh_process_repeats": 10,
+      "cases_each": 11
+    },
+    "linux": {
+      "conformance": {
+        "passed": 566,
+        "failed": 0,
+        "ignored": 7
+      },
+      "fresh_process_repeats": 10,
+      "cases_each": 11
+    }
+  },
+  "source": "source.json",
+  "linux_references": {
+    "https://raw.githubusercontent.com/torvalds/linux/v6.12/kernel/events/core.c": "f73132fdb58a7b170ad1e5419e7e4b48984166923b4fdeed0ed0cbe2f6a7af5a",
+    "https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/arm64/include/asm/elf.h": "591276f0a727f97902f1e279fe044608fab17624290fe8d05e7f9c328592717f",
+    "https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/arm64/include/uapi/asm/auxvec.h": "ab5118f0766284fda95075b8d2082d451270c4e3ff9099fc1fd7a8a6e1981de2"
+  },
+  "files": [
+    {
+      "file": "prctl-aarch64-apple-ios-sim.log.gz",
+      "sha256": "e59f2f34c683de2da9408f64769aa3a5fc7726dec42dfde96745d7988783f413",
+      "uncompressed_sha256": "6c9206a46e79cb6765312eddcce3f67d96b73db600b0d8498d566c20c0951aff"
+    },
+    {
+      "file": "prctl-aarch64-apple-ios.log.gz",
+      "sha256": "babd86646bed97bb961eb087df5d36a5855f1a27b04792e1e7414f1fe10078b1",
+      "uncompressed_sha256": "b487d431373bd3958ce768d65417e0aacfdcb391c117056423ef9f8ba15df84d"
+    },
+    {
+      "file": "prctl-check.log.gz",
+      "sha256": "6b5d86447fdad35f2ca0ca1b8928e45522eaeb1cf5b0ed034b740bbb383af1df",
+      "uncompressed_sha256": "5de1417fd00bfafdb689b309c7d3d160c755fcb8f5b22fbb69213a8ab3c8b51c"
+    },
+    {
+      "file": "prctl-clippy-apple.log.gz",
+      "sha256": "6bd1dcf7e41596060f48fd3903a7fee97c27af46469dff97adb7628f64daf7f7",
+      "uncompressed_sha256": "165c89105993f2884b962f8bc47a05c008f69b48a7314a3c51837091d49e9076"
+    },
+    {
+      "file": "prctl-clippy-linux.log.gz",
+      "sha256": "0b264a9ee1a0fa91bf8eba8f83e0786adcff10c53bcc745724722e3334052b5c",
+      "uncompressed_sha256": "7c241b7851f2b7c55453727b4aa01a3edd01ec05eba725ace0410861906823a4"
+    },
+    {
+      "file": "prctl-conformance-apple-final.log.gz",
+      "sha256": "9d8d360a2435858351d9bf05fb2410802f29025733cb953fe30ee4dacfcae1ef",
+      "uncompressed_sha256": "32ae84d8fed9c158e82069efe2d5622e219169caaa3e770882f874feae03dc98"
+    },
+    {
+      "file": "prctl-conformance-apple-final2.log.gz",
+      "sha256": "213fd2ddcf6596f8dafde84dc7181acd46ffcc733181ddee40b4c3183ce9db36",
+      "uncompressed_sha256": "56f68fe2a02a51c27924f7fe54b6675be21399416457c0839c78e5c4d9b82db2"
+    },
+    {
+      "file": "prctl-conformance-apple-final3.log.gz",
+      "sha256": "4e31f5ffcf254bbd83157c2c63989b18c26499ef452412da359cdf9475a3601e",
+      "uncompressed_sha256": "9bdb52c79ba5fe416709e7a8d56809465ba35439f910d039ad1453f0bce5e0d3"
+    },
+    {
+      "file": "prctl-conformance-apple-final4.log.gz",
+      "sha256": "340a13195391522e37d641c497573bd8147ceb3a7bc3ffd58039639e1ee4788a",
+      "uncompressed_sha256": "b0ce60ddd861528cd46d27a8306ad9ee2fcad53486900f71bfc4cf76c0c30853"
+    },
+    {
+      "file": "prctl-conformance-apple-final5.log.gz",
+      "sha256": "fd7a562d0113394b108469ee9f1d236fd3744f41186b4b5d55e620df323b78c4",
+      "uncompressed_sha256": "d6d1584a1454d987487aafee662b4aba29884f99f84ce80e35225306d81aaa8c"
+    },
+    {
+      "file": "prctl-conformance-apple.log.gz",
+      "sha256": "eb90c385ea114d28196f393a0d00b25c94acdd516a533ca157d6770d049550f4",
+      "uncompressed_sha256": "58954de84b95ad18a590a8a078e89746e4a9ff510f755f465877d27e3f991388"
+    },
+    {
+      "file": "prctl-conformance-linux-final.log.gz",
+      "sha256": "b9979a27f339816e92266f4a110eb0e6e9314a9971f2b649183804a566dddc7f",
+      "uncompressed_sha256": "fe824505f8d135dd4eb2dde26364dc3820bac1786bfa485849f87e3f417125cd"
+    },
+    {
+      "file": "prctl-conformance-linux-final3.log.gz",
+      "sha256": "a900416b996a5d67da5a4e17c5dbea4e04c3f42f985667a55abeeb76f73b8c4b",
+      "uncompressed_sha256": "bcd91350cd884085eedd79f5f458941dbcc99068e8932502fb3c32af8e058ad2"
+    },
+    {
+      "file": "prctl-conformance-linux-final4.log.gz",
+      "sha256": "c46e3cda04e2bed49670bf0b6a5abdf62e8b56080002db8b678a0be4212a4601",
+      "uncompressed_sha256": "a058160136a21e31ab5570a34b1ba213431bf6b4d14ebdc6be2c1c63d576d0fa"
+    },
+    {
+      "file": "prctl-conformance-linux-final5.log.gz",
+      "sha256": "f29a5056468a539cd63c5ba34fc48c1578cf147eb1960baa726397aa9c6b23d2",
+      "uncompressed_sha256": "42ae4687b35f54f22d516fd97c6269024c8feb559822bb5c9759cbbd61ce0093"
+    },
+    {
+      "file": "prctl-failures-before.log.gz",
+      "sha256": "c00e61ece5cbd275b4145aad37dec761f073e54ade22d2da3c87a83e13453153",
+      "uncompressed_sha256": "d1125c344a0be3a325503a6e34bdc7a7b8f66ee6d4a11fed85812d5a32ebb62d"
+    },
+    {
+      "file": "prctl-failures-diagnostic.log.gz",
+      "sha256": "577845af23c662e494617d31573b1ba8a699d56f260ad4d6f22711330d3d704d",
+      "uncompressed_sha256": "004e6d11fa2b1accdd2edd59a73ade783e4c58d9791c919de17316d1cf4bdd56"
+    },
+    {
+      "file": "prctl-final-android-check.log.gz",
+      "sha256": "507c724b161d675f76c0af98922b0facb8a4bbbcacff68d7bc5e448a36bfe680",
+      "uncompressed_sha256": "709d98ff0adc53daac797c04b3e3bf2e046feeb658b45f91a72957749857fafa"
+    },
+    {
+      "file": "prctl-final-ffi-check.log.gz",
+      "sha256": "98e689bbd5811bdc8358a9f1511d52207796c2c3d3ae0b9873e06e47268a09b4",
+      "uncompressed_sha256": "4b06c9fd51c9e7c7918e540f84421a20877011d48eb47422d4bdca970b6db3d2"
+    },
+    {
+      "file": "prctl-final-linux-check.log.gz",
+      "sha256": "0c5e3ae7df45f04f21fce3aa392fb15357207b4db431637818df1f7f7203eb1f",
+      "uncompressed_sha256": "2ff531d8c1c4133f37cc9625e8b939d9d7baa9a94ba017e7ed22d3cbafa790f1"
+    },
+    {
+      "file": "prctl-final-mac-check.log.gz",
+      "sha256": "08150e7e675aa9477c7b52c19b109e786595c0b2beebb165fac1a481de1a11e5",
+      "uncompressed_sha256": "2b54457d6d74b56baf3b46f621badebe8a7ef35ee4dabb51f3ed8a18068816a6"
+    },
+    {
+      "file": "prctl-ios-check-status.log.gz",
+      "sha256": "9b698a72d6568ea92bbb50141d0fa1879e4b03fd6daca4a502c890071976c4b6",
+      "uncompressed_sha256": "efcc250222f00922ca04e0af3c42591f97e905811a6a634c4573541a7057849b"
+    },
+    {
+      "file": "prctl-linux-four-isolated.log.gz",
+      "sha256": "82dcbb7e782077ba7727c4654398479b825d150b8cf265b537e2dd275f515dde",
+      "uncompressed_sha256": "be24fe5592a32a7da6845001887d05a392e406d4d93e2b0d92a10c3f5d8bc804"
+    },
+    {
+      "file": "prctl-perf-apple.log.gz",
+      "sha256": "22a897bf26b7d51e79c0e7b3d27868e4ab3a873797962c2e2ee89a6a7824bae7",
+      "uncompressed_sha256": "e0cecf9e49b00fa050b0917afc8928dafd1fc2ecf778e95fd75a0efddeea8ca6"
+    },
+    {
+      "file": "prctl-product-status.log.gz",
+      "sha256": "9e23e7aa53f7f78e1ef4b16b1156ae13133e62309fb7937359f946e66669618c",
+      "uncompressed_sha256": "0c39b4a030a42d3434bb350ee15a07f0108ca33ee2e6ecd4d0f58274f9e982da"
+    },
+    {
+      "file": "prctl-stress-apple-final.log.gz",
+      "sha256": "04db64cb8b9fce8842303742c4b0b58a46a98857e3a0f175ad1284d16fedb25c",
+      "uncompressed_sha256": "5d1f79e103b71281cdd8cd43d6d8105625fb8bc4ba3b4df0387f1b3d8f238d0c"
+    },
+    {
+      "file": "prctl-stress-apple-final5.log.gz",
+      "sha256": "04db64cb8b9fce8842303742c4b0b58a46a98857e3a0f175ad1284d16fedb25c",
+      "uncompressed_sha256": "5d1f79e103b71281cdd8cd43d6d8105625fb8bc4ba3b4df0387f1b3d8f238d0c"
+    },
+    {
+      "file": "prctl-stress-apple.log.gz",
+      "sha256": "9274276f1d21325c892272e0f0e9d5ab31ee977ea73fc40fda390260bbc7bcd0",
+      "uncompressed_sha256": "536979ce0bf0513748905a176792dfe3dc3486bfe38762540db9d7c29a2e799a"
+    },
+    {
+      "file": "prctl-stress-linux-final5.log.gz",
+      "sha256": "88a15cfd7cce409f3b10286d049661b56eb1835f54e076badef11b2f324e75e2",
+      "uncompressed_sha256": "affae7d4e075e0c8fd4dd0e50cdfae13f3bfacaf28443c1bcb49f691b27be8c7"
+    },
+    {
+      "file": "prctl-units-apple-sockets-permitted.log.gz",
+      "sha256": "bf80116b1c2ff0ea62f47637b5576c45fa8c39eabf596d815a47ee07b83f04f0",
+      "uncompressed_sha256": "117a2f77ab4539e01790e3210a381f698134b05680399bd5c598dbb96d998c3a"
+    },
+    {
+      "file": "prctl-units-apple.log.gz",
+      "sha256": "6f0a4eda8a18ba407570f94df4120133098063d8b291cada1f9ef5b21e6f4b73",
+      "uncompressed_sha256": "784a5b194e4a96555be570b7ce7b877bb424e8bfbed6dc5ffe7e282c0ec0a198"
+    },
+    {
+      "file": "prctl-units-linux.log.gz",
+      "sha256": "1a33bfe9c1f1b969415f6382643c3f1f85a509fcabfd1a316615627aacd6290a",
+      "uncompressed_sha256": "ee5653c27599a1f40aca16ea327c627f86a9ac8a7f68daa365f77e149b0b219b"
+    },
+    {
+      "file": "prctl-vfs-apple-sockets-permitted.log.gz",
+      "sha256": "ea29d2f65057a51087acba32fed64918202319d992ae442775d85d9a4baf869f",
+      "uncompressed_sha256": "80af9e39d09d41602429dedd815d1bd05851085ff3604131fade8f1e67563d56"
+    },
+    {
+      "file": "prctl-vfs-apple.log.gz",
+      "sha256": "00ccf3ce4f2fff5ee7a0436d85263d09c999aa8bce63465a58a34a1a88f52863",
+      "uncompressed_sha256": "f1546068fbe8d5f4f5c90070f5fea60c008ea2de81d24c2a74dfc5e11aed654d"
+    },
+    {
+      "file": "stress-apple-0.log.gz",
+      "sha256": "aac39ed6b2dbb89d177229e480f6c42d6b28ad33f766b290af87c0d06c1466e0",
+      "uncompressed_sha256": "37229aaf069d3112a4185f224f1efd2beca2b3cf9cf4239466b2bbdf16b39cd1"
+    },
+    {
+      "file": "stress-apple-1.log.gz",
+      "sha256": "eb59c5d5b48ebe81c1d27b5706fa1a7eaba451a6875fa684eaf798f1116aa461",
+      "uncompressed_sha256": "e37b4e27963833f30b89e61df7b41c2617acdf13878af8f2e7821871e256241d"
+    },
+    {
+      "file": "stress-apple-2.log.gz",
+      "sha256": "28e5efaa1cf2ec87135c43d8d947370e1de705a520a2232b5e2b7afbea07f262",
+      "uncompressed_sha256": "28ba41fb47f7d0443a56a60288b35c7edb26dd1acd19032ac6bafaf6aa9ffe23"
+    },
+    {
+      "file": "stress-apple-3.log.gz",
+      "sha256": "aac39ed6b2dbb89d177229e480f6c42d6b28ad33f766b290af87c0d06c1466e0",
+      "uncompressed_sha256": "37229aaf069d3112a4185f224f1efd2beca2b3cf9cf4239466b2bbdf16b39cd1"
+    },
+    {
+      "file": "stress-apple-4.log.gz",
+      "sha256": "11cff1a9f4c14bd5dd489f7739215e32b4cc18bb852a1b5c925c2000b73cb29b",
+      "uncompressed_sha256": "866ce72af2c485ef386b19d387533a2dc79912d97a8c46f2454677e11cdf5f51"
+    },
+    {
+      "file": "stress-apple-5.log.gz",
+      "sha256": "28e5efaa1cf2ec87135c43d8d947370e1de705a520a2232b5e2b7afbea07f262",
+      "uncompressed_sha256": "28ba41fb47f7d0443a56a60288b35c7edb26dd1acd19032ac6bafaf6aa9ffe23"
+    },
+    {
+      "file": "stress-apple-6.log.gz",
+      "sha256": "28e5efaa1cf2ec87135c43d8d947370e1de705a520a2232b5e2b7afbea07f262",
+      "uncompressed_sha256": "28ba41fb47f7d0443a56a60288b35c7edb26dd1acd19032ac6bafaf6aa9ffe23"
+    },
+    {
+      "file": "stress-apple-7.log.gz",
+      "sha256": "f1780aa779a43af0d5334409f008b191e46e4abc2c2a2f64438bf17bbbfc7907",
+      "uncompressed_sha256": "52000980bc526012399f60d1d9b0a967c5419b60c248771710b8953c86d8c7f9"
+    },
+    {
+      "file": "stress-apple-8.log.gz",
+      "sha256": "9b2ed808aaa35531218a71df673b6640c6a579dc5906b89903d3b2acc619753c",
+      "uncompressed_sha256": "616289a0385a8e99b3115b0d69800a72261966739b521be1c5fcfbe17fb0fab4"
+    },
+    {
+      "file": "stress-apple-9.log.gz",
+      "sha256": "fd48e365cba5f53419f85e6ac3c93dce5602d1a630ab1f0292c73f3c3a08ed9f",
+      "uncompressed_sha256": "199b2a4921c5f2a477a571cf6ce0d30bf343602744bd6aa8017f7a2d455faca6"
+    },
+    {
+      "file": "stress-final5-apple-0.log.gz",
+      "sha256": "6aa47b2993e1e94161a4f069ada3668dd11bacee277fe269849c39596cc0cdc6",
+      "uncompressed_sha256": "abdb567e727256f14cd6e8198082b622ef04344c40d09fcf2bd8bd2fda71a4ec"
+    },
+    {
+      "file": "stress-final5-apple-1.log.gz",
+      "sha256": "1746ab5cf17f5b217b096e31a21f87eef191b8031e8b4734233767dc93df92ee",
+      "uncompressed_sha256": "c5a7c86f150fc4066304df6539e84293325d013d7adca4651842b6f74d097dc7"
+    },
+    {
+      "file": "stress-final5-apple-2.log.gz",
+      "sha256": "c2fc44101b564dfebbf8de74ad0024c9a6be917674445d7d3cca7bb288a6bbe2",
+      "uncompressed_sha256": "ef8bf55f78e56a48b55903ad3404422ca6bbe2f7219f5ee33ddbfacd70d74fb4"
+    },
+    {
+      "file": "stress-final5-apple-3.log.gz",
+      "sha256": "c2fc44101b564dfebbf8de74ad0024c9a6be917674445d7d3cca7bb288a6bbe2",
+      "uncompressed_sha256": "ef8bf55f78e56a48b55903ad3404422ca6bbe2f7219f5ee33ddbfacd70d74fb4"
+    },
+    {
+      "file": "stress-final5-apple-4.log.gz",
+      "sha256": "7da15468c50655d92f2faa64a3aaeb0e10380498717096c0ce9fd107c696a2ad",
+      "uncompressed_sha256": "35b1ba2d391f36d4b2ccd35ea4c69b460921b97fcd5a1d419bee765e748d5654"
+    },
+    {
+      "file": "stress-final5-apple-5.log.gz",
+      "sha256": "0c60998efa9ccc4cb5faaa6f171d92f329d880060c4784ba7577d058cf839a95",
+      "uncompressed_sha256": "b24ad0b9652b81a6da6f6bfa099928ebca20ff6b8c987f009463b88f7b6c4bed"
+    },
+    {
+      "file": "stress-final5-apple-6.log.gz",
+      "sha256": "d1c409eb3364b90d5130a105dd6f137a093b068a9a3e5b11ec0cf97234f605d0",
+      "uncompressed_sha256": "0d0a2c60e4f3080cfd8423faa953733ee827eb95796fffa128844129cc555e19"
+    },
+    {
+      "file": "stress-final5-apple-7.log.gz",
+      "sha256": "cd6c969579fc474660311294347fbdf31c6e72bec6137b0103f0908eb6abd583",
+      "uncompressed_sha256": "c668b1e807e2b794f32474140c2578bcb1d1384d3424d83190f98d3c69682e7b"
+    },
+    {
+      "file": "stress-final5-apple-8.log.gz",
+      "sha256": "6c20622b07577df988b727b6f3152ccb13fc086ac119fb595769780f63c3a15f",
+      "uncompressed_sha256": "995ca7f42f1217ce1791cea892f626b1030ce4b85ecc1dfd6dd335c565f0c4e8"
+    },
+    {
+      "file": "stress-final5-apple-9.log.gz",
+      "sha256": "a0a87f23a542e6e27170122ca7569d8325800d80f4d6a4c78c4d85ba51f4a284",
+      "uncompressed_sha256": "1071f9fba3bd30974767fc6812a00b50202c2c6577f4f498b9d396d5893a5c46"
+    },
+    {
+      "file": "stress-final5-linux-0.log.gz",
+      "sha256": "52e50d59cd0806e13c4b67df8e4925970e021e7d8611b740cde4dfb6437c28fa",
+      "uncompressed_sha256": "39c3ce014c5a0c49756ec8eb03f97a31588f3a7ef7bd7d58ac01e395fddcae0c"
+    },
+    {
+      "file": "stress-final5-linux-1.log.gz",
+      "sha256": "c60dba9bc706f9bdba658f9242b56bf52eab0ec168dc43504128d60d703f9e61",
+      "uncompressed_sha256": "3d0a83fc355c34ce367b57d5ff62ee32690c5b76ee0fd5ca83f8d1edf9840def"
+    },
+    {
+      "file": "stress-final5-linux-2.log.gz",
+      "sha256": "c604ffaae3bb5ea7dff52cef9088d232eb12efc04a92f9606132181a9913c1d5",
+      "uncompressed_sha256": "5aefa9283392a424ac9716f2e87f45b9b52d62017030fa50d965747ba855726d"
+    },
+    {
+      "file": "stress-final5-linux-3.log.gz",
+      "sha256": "0edeab0effd4f81501cd61b19b82fbbf79c9535db7ebfdfdbee8cda1d8e94ec1",
+      "uncompressed_sha256": "99fb930bf61462d0a41e273841b15bff936cbb441d49acb0712fb5a98c98c3eb"
+    },
+    {
+      "file": "stress-final5-linux-4.log.gz",
+      "sha256": "ec99a8d81d98fdd6e6e7a557412d6d9ddcdd0b950424471ce58b352814c5955a",
+      "uncompressed_sha256": "09ee404b93fb6fb60c932d23f09ff00bd0882a87fa13df8ee6fefd82c66d1f13"
+    },
+    {
+      "file": "stress-final5-linux-5.log.gz",
+      "sha256": "da94b8c5ba830e99073402b9329b3401d0e806acfbd743515ba50530c0b954de",
+      "uncompressed_sha256": "f508098ffcd8cd667286054a5a10f9091736c025a9dcdf1656e11f906bdba907"
+    },
+    {
+      "file": "stress-final5-linux-6.log.gz",
+      "sha256": "5da7a9dfc00267c4828b5f50549eaa8158a99623ea67457a9575cfa26c31c100",
+      "uncompressed_sha256": "873d76f23e93d8a1015ff59837c95c003e90d388faf263602b19ecf4af873bbe"
+    },
+    {
+      "file": "stress-final5-linux-7.log.gz",
+      "sha256": "02e97ad4a483b47fa3e34ae4aeb47a6fc3a6e44de028589b3ff0c35b5778ba8d",
+      "uncompressed_sha256": "9bc4d26a31ee4beae0fcbd9191ad98bd6a91bf2201bf63e3178f235b454ce9b9"
+    },
+    {
+      "file": "stress-final5-linux-8.log.gz",
+      "sha256": "02e97ad4a483b47fa3e34ae4aeb47a6fc3a6e44de028589b3ff0c35b5778ba8d",
+      "uncompressed_sha256": "9bc4d26a31ee4beae0fcbd9191ad98bd6a91bf2201bf63e3178f235b454ce9b9"
+    },
+    {
+      "file": "stress-final5-linux-9.log.gz",
+      "sha256": "02e97ad4a483b47fa3e34ae4aeb47a6fc3a6e44de028589b3ff0c35b5778ba8d",
+      "uncompressed_sha256": "9bc4d26a31ee4beae0fcbd9191ad98bd6a91bf2201bf63e3178f235b454ce9b9"
+    },
+    {
+      "file": "stress-final5-stress-apple.json.gz",
+      "sha256": "05e31b8bc1e8d62d65a4fe8fe149d95a38b8704c329f5641f2bf5e73795a7697",
+      "uncompressed_sha256": "8d86bf90e3a459ae400b0405171d37c8dbd1b035c7b4a684795afd04938b1c02"
+    },
+    {
+      "file": "stress-final5-stress-linux.json.gz",
+      "sha256": "b92d9c51990dbd696e2af633d29a1366fa8695032ee965c19e645477ef280b8b",
+      "uncompressed_sha256": "7c9a0bb0269b44012f5de5c8065f878bfcc2fe694ae8ade8f17f9b519a8216db"
+    },
+    {
+      "file": "stress-stress-apple.json.gz",
+      "sha256": "3fe64c40c8423165f9b19968316c5a565587eb81bd0a63572e38066769fb2851",
+      "uncompressed_sha256": "4da30b5e894687985e93bec2fa103d5faa1971e5a5f18ab6d639416a3aa9ab04"
+    }
+  ],
+  "notes": [
+    "First socket-denied runs and permitted exact reruns retained.",
+    "Early log prctl-conformance-apple.log contains sparse NUL gaps from competing writers; never used as a final result.",
+    "Library, lint and four-product checks are reused for subsequent test-only fixture changes."
+  ]
+}

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::{frame_copy_tests::Faults, Signals};
+use crate::signal::{Signals, frame_copy_tests::Faults};
 use std::time::Duration;
-use trames_memory::{Permissions, PAGE_SIZE};
+use trames_memory::{PAGE_SIZE, Permissions};
 fn task(routes: &IoRoutes, id: u32) -> Signals {
     let signals = Signals {
         io_directory: routes.directory.clone(),

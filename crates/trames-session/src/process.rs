@@ -2496,8 +2496,8 @@ impl<C: Cpu> Kernel<C> {
             },
             426 => self.uring_call(pid, p, a),
             277 => self.seccomp(p, a).map(Some),
-            167 if a[0] == 21 => Ok(Some(p.seccomp.mode() as u64)),
-            167 if a[0] == 22 => match a[1] {
+            167 if a[0] as u32 == 21 => Ok(Some(p.seccomp.mode() as u64)),
+            167 if a[0] as u32 == 22 => match a[1] {
                 // PR_SET_SECCOMP uses mode 1/2, while seccomp(2) uses
                 // operation 0/1. Keep validation and actual filters shared.
                 1 => self.seccomp(p, [0, 0, 0, 0, 0, 0]).map(Some),
@@ -2629,9 +2629,15 @@ impl<C: Cpu> Kernel<C> {
                 let call=trames_linux::TaskCopyCall::keys(p.linux.session_keys.clone(),p.linux.vfs.key_registry(),p.linux.vfs.credentials.clone(),a);
                 self.begin_task_copy_call(pid,p,call)
             },
-            167 if matches!(a[0],2|15|16|37)=>{
-                let call=match a[0] {
+            167 if a[0] as u32 == 0x4155_5856 => {
+                if a[3] != 0 || a[4] != 0 { return Err(Errno(22)); }
+                let call = trames_linux::TaskCopyCall::auxiliary(a[1],a[2],&p.linux.auxiliary);
+                self.begin_task_copy_call(pid,p,call)
+            },
+            167 if matches!(a[0] as u32,2|15|16|37|40)=>{
+                let call=match a[0] as u32 {
                     2=>trames_linux::TaskCopyCall::scalar(a[1],p.parentage.death_signal()),
+                    40=>trames_linux::TaskCopyCall::pointer(a[1],p.linux.clear_tid_address()),
                     37=>trames_linux::TaskCopyCall::scalar(a[1],u32::from(p.family.subreaper())),
                     _=>trames_linux::TaskCopyCall::name(p.linux.command_name.clone(),a),
                 };

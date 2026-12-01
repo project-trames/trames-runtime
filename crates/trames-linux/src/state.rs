@@ -86,7 +86,7 @@ pub struct Linux {
     pub personality: crate::TaskPersonality,
     pub command_name: trames_vfs::TaskName,
     pub argument_pointers: Vec<u64>,
-    pub auxiliary: Vec<u8>,
+    pub auxiliary: std::sync::Arc<Vec<u8>>,
     heap: crate::heap::Heap,
     thread_addresses: std::sync::Arc<trames_execution::ThreadAddresses>,
 }
@@ -203,7 +203,7 @@ impl Linux {
             personality: Default::default(),
             command_name: Default::default(),
             argument_pointers: Vec::new(),
-            auxiliary: Vec::new(),
+            auxiliary: Default::default(),
             heap: crate::heap::Heap::new(brk_base),
             thread_addresses: Default::default(),
         }

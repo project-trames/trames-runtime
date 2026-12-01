@@ -145,7 +145,8 @@ mod tests {
                 mov(1, flags),
                 0xd4000001,
                 0xaa0003f3,
-                0x17fffffc,
+                0x91000694, // completed syscall observations, x20 += 1
+                0x17fffffb,
             ];
             for (n, word) in code.iter().enumerate() {
                 p.memory
@@ -169,9 +170,15 @@ mod tests {
             k.per_cpu = vec![Duration::ZERO; 2];
             k.processes.insert(1, p);
             k.processes.insert(2, peer);
-            assert!(k
-                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 50_000, true)
-                .unwrap());
+            // A shared epoch budget is not per-task progress: a hot worker
+            // can exhaust it before a peer starts. Count completed guest calls
+            // independently of their result, then verify the original ABI.
+            for _ in 0..128 {
+                let limit = k.instructions + 1_000_000;
+                assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
+                if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(20) >= 1) { break; }
+            }
+            assert!(k.processes.values().all(|p| p.cpu.x(20) >= 1), "every task must execute the fixture");
             assert!(k.syscalls > 100);
             assert!(
                 k.processes.values().all(|p| p.cpu.x(19) == expected as u64),

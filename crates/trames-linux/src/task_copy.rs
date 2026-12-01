@@ -57,8 +57,14 @@ impl TaskCopyCall {
         }
     }
     pub fn scalar(address: u64, value: u32) -> Self {
+        Self::scalar_bytes(address, &value.to_le_bytes())
+    }
+    pub fn pointer(address: u64, value: u64) -> Self {
+        Self::scalar_bytes(address, &value.to_le_bytes())
+    }
+    fn scalar_bytes(address: u64, bytes: &[u8]) -> Self {
         let mut output = CopiedOutput::default();
-        output.push_scalar(address, &value.to_le_bytes());
+        output.push_scalar(address, bytes);
         Self {
             owner: None,
             args: [0; 6],
@@ -66,6 +72,28 @@ impl TaskCopyCall {
             output,
             key: None,
             value: Some(0),
+            fault: None,
+            result: None,
+        }
+    }
+    pub fn auxiliary(address: u64, size: u64, bytes: &[u8]) -> Self {
+        // Linux v6.12 AArch64 saved_auxv: 2*(22 base + 2 arch + 1 NULL)
+        // machine words. Preserve any additional Trames transport entries.
+        let capacity = bytes.len().max(400);
+        let count = size.min(capacity as u64) as usize;
+        let mut output = CopiedOutput::default();
+        if count != 0 {
+            let mut data = bytes[..bytes.len().min(count)].to_vec();
+            data.resize(count, 0);
+            output.push(address, data);
+        }
+        Self {
+            owner: None,
+            args: [0; 6],
+            input: Default::default(),
+            output,
+            key: None,
+            value: Some(capacity as u64),
             fault: None,
             result: None,
         }

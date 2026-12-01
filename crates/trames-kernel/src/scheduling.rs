@@ -19,6 +19,8 @@ pub struct Attributes {
     // High word: policy. Low word: signed nice. sched_setattr changes both.
     cpu: AtomicU64,
     io: AtomicU32,
+    timer_slack: AtomicU64,
+    default_timer_slack: AtomicU64,
     credentials: Arc<trames_vfs::CredentialState>,
 }
 impl Default for Attributes {
@@ -27,6 +29,8 @@ impl Default for Attributes {
             affinity: AtomicU64::new(u64::MAX),
             cpu: AtomicU64::new(0),
             io: AtomicU32::new(NO_IO_CONTEXT),
+            timer_slack: AtomicU64::new(50_000),
+            default_timer_slack: AtomicU64::new(50_000),
             credentials: Arc::default(),
         }
     }
@@ -77,7 +81,21 @@ impl Attributes {
     pub(crate) fn set_io_priority(&self, priority: u32) {
         self.io.store(priority, Ordering::Relaxed);
     }
+    pub fn timer_slack(&self) -> u64 {
+        self.timer_slack.load(Ordering::Relaxed)
+    }
+    pub fn set_timer_slack(&self, value: u64) {
+        // Linux ignores SET_TIMERSLACK for RT/deadline tasks. Slack permits a
+        // later wakeup, never requires one; existing exact deadlines remain valid.
+        if matches!(self.policy(), 1 | 2 | 6) { return; }
+        self.timer_slack.store(if value == 0 {
+            self.default_timer_slack.load(Ordering::Relaxed)
+        } else { value }, Ordering::Relaxed);
+    }
     pub fn inherit(&self, parent: &Self) {
+        let slack = parent.timer_slack();
+        self.default_timer_slack.store(slack, Ordering::Relaxed);
+        self.timer_slack.store(slack, Ordering::Relaxed);
         self.set_affinity(parent.affinity());
         let (policy, mut nice) = parent.cpu();
         if policy & RESET_ON_FORK != 0 {
@@ -163,4 +181,22 @@ pub fn assign_cpus(ready: impl IntoIterator<Item = (u32, u64)>, count: usize) ->
             (pid, slot)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod timer_slack_tests {
+    use super::*;
+    #[test]
+    fn fork_default_is_the_parents_current_slack_and_rt_set_is_ignored() {
+        let parent=Attributes::default();assert_eq!(parent.timer_slack(),50_000);
+        parent.set_timer_slack(123456);
+        let child=Attributes::default();child.inherit(&parent);
+        child.set_timer_slack(17);child.set_timer_slack(0);
+        assert_eq!(child.timer_slack(),123456);
+        parent.set_timer_slack(0);assert_eq!(parent.timer_slack(),50_000);
+        for policy in [1,2,6] {
+            child.update_cpu(|_,nice|Some((policy,nice)));
+            child.set_timer_slack(42);assert_eq!(child.timer_slack(),123456);
+        }
+    }
 }

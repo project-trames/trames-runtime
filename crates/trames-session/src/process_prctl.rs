@@ -4,7 +4,8 @@ use super::*;
 use trames_memory::CpuMemory;
 
 pub(crate) fn entry(a: [u64; 6]) -> bool {
-    !trames_linux::credential_entry(167, a) && !matches!(a[0], 21 | 22 | trames_linux::PR_SET_VMA)
+    !trames_linux::credential_entry(167, a)
+        && !matches!(a[0] as u32 as u64, 21 | 22 | trames_linux::PR_SET_VMA)
 }
 pub(crate) fn call<C: Cpu>(
     cpu: &mut C,
@@ -15,6 +16,8 @@ pub(crate) fn call<C: Cpu>(
     a: [u64; 6],
     memory: &mut impl CpuMemory,
 ) -> Option<Result<u64, Errno>> {
+    let mut a = a;
+    a[0] = a[0] as u32 as u64;
     Some(match a[0] {
         0x5961_6d61 => trace.0.set_ptracer(trace.1, a[1]), // PR_SET_PTRACER
         1 if a[1] > 64 => Err(Errno(22)),
@@ -24,6 +27,21 @@ pub(crate) fn call<C: Cpu>(
         }
         2 => memory
             .write(a[1], &parent?.death_signal().to_le_bytes())
+            .map(|()| 0)
+            .map_err(|_| Errno(14)),
+        13 => Ok(0), // PR_TIMING_STATISTICAL
+        14 if a[1] == 0 => Ok(0),
+        29 => {
+            trace.0.scheduling.set_timer_slack(a[1]);
+            Ok(0)
+        }
+        30 => Ok(trace.0.scheduling.timer_slack()),
+        31 | 32 => {
+            trace.0.proc_view.task_perf_events(a[0] == 32);
+            Ok(0)
+        }
+        40 => memory
+            .write_array(a[1], trace.0.thread_addresses()?.clear_tid().to_le_bytes())
             .map(|()| 0)
             .map_err(|_| Errno(14)),
         15 | 16 => trames_linux::task_name_call(name, a, memory),

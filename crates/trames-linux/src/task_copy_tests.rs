@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::direct::file::copyout_tests::{install, Deferred};
-use trames_memory::{Memory, Permissions, PAGE_SIZE};
+use crate::direct::file::copyout_tests::{Deferred, install};
+use trames_memory::{Memory, PAGE_SIZE, Permissions};
 use trames_vfs::{KeyOperation, KeyResult};
 fn memory() -> (Memory, Arc<Deferred>) {
     let mut memory = Memory::default();
@@ -143,9 +143,11 @@ fn key_description_holds_original_key_until_copy_success_error_or_cancel() {
         keys.join(&registry, &credentials, Some(b"later".to_vec()))
             .unwrap();
         let observer = SessionKeys::default();
-        assert!(observer
-            .access(&registry, &credentials, id as i32, KeyOperation::Describe)
-            .is_ok());
+        assert!(
+            observer
+                .access(&registry, &credentials, id as i32, KeyOperation::Describe)
+                .is_ok()
+        );
         memory.write(0x2ff8, &[0x77; 8]).unwrap();
         if mode == 1 {
             memory.unmap(0x3000, PAGE_SIZE).unwrap();
@@ -329,9 +331,11 @@ fn bare_exit_releases_original_key_copy_and_group_exit_cancels_other_metadata_ca
         keys.join(&registry, &credentials, Some(b"later".to_vec()))
             .unwrap();
         let observer = SessionKeys::default();
-        assert!(observer
-            .access(&registry, &credentials, id as i32, KeyOperation::Describe)
-            .is_ok());
+        assert!(
+            observer
+                .access(&registry, &credentials, id as i32, KeyOperation::Describe)
+                .is_ok()
+        );
         cpu.registers[..6].copy_from_slice(&[16, 0x3000, 0, 0, 0, 0]);
         cpu.registers[8] = 167;
         assert_eq!(
@@ -350,5 +354,34 @@ fn bare_exit_releases_original_key_copy_and_group_exit_cancels_other_metadata_ca
             observer.access(&registry, &credentials, id as i32, KeyOperation::Describe),
             Err(Errno(126))
         ));
+    }
+}
+
+#[test]
+fn prctl_tid_and_auxv_resume_faulting_output_without_restarting() {
+    for pointer in [true, false] {
+        let (mut memory, page) = memory();
+        let mut call = if pointer {
+            TaskCopyCall::pointer(0x3000, 0x1234)
+        } else {
+            TaskCopyCall::auxiliary(0x2ff8, 400, &[7; 16])
+        };
+        assert_eq!(call.check(&mut memory), None);
+        if !pointer {
+            assert_eq!(memory.read_array::<8>(0x2ff8).unwrap(), [7; 8]);
+            memory.write_array(0x2ff8, [99; 8]).unwrap();
+        }
+        page.finish();
+        assert_eq!(
+            call.check(&mut memory),
+            Some(Ok(if pointer { 0 } else { 400 }))
+        );
+        if pointer {
+            assert_eq!(memory.read_u64(0x3000).unwrap(), 0x1234);
+        } else {
+            assert_eq!(memory.read_array::<8>(0x2ff8).unwrap(), [99; 8]);
+            assert_eq!(memory.read_array::<8>(0x3000).unwrap(), [7; 8]);
+            assert_eq!(memory.read_array::<16>(0x3008).unwrap(), [0; 16]);
+        }
     }
 }

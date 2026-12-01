@@ -421,7 +421,7 @@ impl Seccomp {
 }
 /// All supported policy controls run on the calling executor.
 pub(crate) fn local_entry(number: u32, a: [u64; 6]) -> bool {
-    number == 277 || number == 167 && matches!(a[0], 21 | 22)
+    number == 277 || number == 167 && matches!(a[0] as u32, 21 | 22)
 }
 pub(crate) enum Attempt {
     Complete(Result<u64, Errno>),
@@ -1090,7 +1090,7 @@ mod tests {
                 let log = p.linux.vfs.kernel_log_capability();
                 p.linux.command_name.set(b"unknown-entry-long-name");
                 p.linux.vfs.credentials = trames_vfs::Credentials::user(1234, 1234);
-                for (index, word) in [0xd4000001u32, 0xaa0003f3, 0x17fffffe].iter().enumerate() {
+                for (index, word) in [0xd4000001u32, 0xaa0003f3, 0x91000694, 0x17fffffd].iter().enumerate() {
                     p.memory
                         .write_array(0x4000 + index as u64 * 4, word.to_le_bytes())
                         .unwrap();
@@ -1118,15 +1118,14 @@ mod tests {
                 k.per_cpu = vec![Duration::ZERO; 2];
                 k.processes.insert(1, p);
                 k.processes.insert(2, peer);
-                assert!(k
-                    .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 20_000, true)
-                    .unwrap());
+                for _ in 0..128 {
+                    let limit = k.instructions + 1_000_000;
+                    assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
+                    if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(20) >= 1) { break; }
+                }
+                assert!(k.processes.values().all(|p| p.cpu.x(20) >= 1), "number={number} policy={policy:?} tasks={:?}",k.processes.iter().map(|(id,p)|(id,p.cpu.pc,p.cpu.x(19),p.cpu.x(20))).collect::<Vec<_>>());
                 assert!(k.syscalls > 100);
-                let expected = if policy == Some(0x5002a) {
-                    (-42i64) as u64
-                } else {
-                    (-38i64) as u64
-                };
+                let expected = if policy == Some(0x5002a) { (-42i64) as u64 } else { (-38i64) as u64 };
                 for task in k.processes.values() {
                     assert_eq!(task.cpu.x(19), expected);
                 }
@@ -1413,7 +1412,7 @@ mod tests {
         use super::super::tests::{kernel, process};
         let mut p = process();
         program(&mut p.memory, 0x5002a);
-        for (n, w) in [0xd4000001u32, 0xaa0003f9, 0x14000000].iter().enumerate() {
+        for (n, w) in [0xd4000001u32, 0xaa0003f9, 0xd280003a, 0x14000000].iter().enumerate() {
             p.memory
                 .write_array(0x4000 + n as u64 * 4, w.to_le_bytes())
                 .unwrap();
@@ -1467,13 +1466,12 @@ mod tests {
         }
         release_tx.send(()).unwrap();
         locker.join().unwrap();
-        assert!(k
-            .parallel_epoch(
-                &mut trames_linux::CapturedOutput::default(),
-                k.instructions + 100_000,
-                true
-            )
-            .unwrap());
+        for _ in 0..128 {
+            let limit=k.instructions+1_000_000;
+            assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
+            if k.processes.read(&1).cpu.x(26)==1 {break;}
+        }
+        assert_eq!(k.processes.read(&1).cpu.x(26),1,"accepted TSYNC call must complete before observing its policy");
         let p = k.processes.read(&1);
         assert_eq!(p.cpu.x(25), 0);
         assert_eq!(p.seccomp.decision(172, 0, [0; 6]), 0x5002a);
@@ -2258,6 +2256,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -2500,6 +2499,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -2612,6 +2612,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
+            auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -2751,6 +2752,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
+            auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -2877,6 +2879,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
+            auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -3010,6 +3013,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -3948,7 +3952,8 @@ mod tests {
             0xd4000001,
             0xd2800728, // mov x8, close
             0xd4000001,
-            0x17fffffb, // loop
+            0x91000694, // completed dup/close pairs
+            0x17fffffa, // loop
         ];
         for (index, word) in code.into_iter().enumerate() {
             p.memory
@@ -3976,14 +3981,16 @@ mod tests {
             kernel.processes.insert(id, peer);
         }
         kernel.processes.insert(1, p);
-        for _ in 0..4 {
+        for _ in 0..128 {
+            let limit=kernel.instructions+1_000_000;
             assert!(kernel
-                .parallel_round(&mut trames_linux::CapturedOutput::default(), 100_000)
+                .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
                 .unwrap());
-            if kernel.worker_syscalls > 100 {
+            if kernel.worker_syscalls > 100 && kernel.processes.values().all(|p| p.cpu.x(20)>=1) {
                 break;
             }
         }
+        assert!(kernel.processes.values().all(|p|p.cpu.x(20)>=1));
         assert!(kernel.worker_syscalls > 100);
         assert_eq!(
             kernel.syscalls, kernel.worker_syscalls,
@@ -4006,6 +4013,7 @@ mod tests {
         let mut snapshot = crate::worker_syscalls::Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),
@@ -4071,10 +4079,11 @@ mod tests {
                     0xd2800461,
                     0xd2800008 | (number << 5),
                     0xd4000001,
-                    0x17fffffc,
+                    0x91000694,
+                    0x17fffffb,
                 ]
             } else {
-                vec![0xd2800008u32 | (number << 5), 0xd4000001, 0x17ffffff]
+                vec![0xd2800008u32 | (number << 5), 0xd4000001, 0x91000694, 0x17fffffe]
             };
             for (index, word) in code.into_iter().enumerate() {
                 p.memory
@@ -4106,17 +4115,19 @@ mod tests {
             // Host scheduling and instrumentation can end a round after just one
             // syscall per task. Assert guest progress, not a host-time throughput.
             for _ in 0..128 {
+                let limit=kernel.instructions+1_000_000;
                 assert!(kernel
-                    .parallel_round(&mut trames_linux::CapturedOutput::default(), 100_000)
+                    .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
                     .unwrap());
                 assert_eq!(
                     kernel.syscalls, kernel.worker_syscalls,
                     "identity queries must not checkpoint"
                 );
-                if kernel.worker_syscalls > 100 {
+                if kernel.worker_syscalls > 100 && kernel.processes.values().all(|p| p.cpu.x(20) >= 1) {
                     break;
                 }
             }
+            assert!(kernel.processes.values().all(|p| p.cpu.x(20) >= 1), "every task must execute the fixture");
             assert!(
             kernel.worker_syscalls > 100,
             "allowed calls must stay on their workers: worker={} owner={} instructions={} tasks={:?}",
@@ -4609,6 +4620,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
+            auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -4681,6 +4693,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4745,6 +4758,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4802,6 +4816,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4869,6 +4884,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4936,6 +4952,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -5005,6 +5022,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
+            auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -5069,6 +5087,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
+            auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),

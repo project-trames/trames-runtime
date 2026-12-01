@@ -1902,7 +1902,7 @@
         let mut p = process();
         p.linux.arguments = vec![b"first".to_vec()];
         p.linux.environment = vec![b"LIVE=value".to_vec()];
-        p.linux.auxiliary = vec![23; 32];
+        p.linux.auxiliary = vec![23; 32].into();
         p.linux.argument_pointers = vec![0x1000];
         p.memory.write(0x1000, b"first\0").unwrap();
         let before = k.process_info(

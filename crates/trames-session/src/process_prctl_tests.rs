@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::tests::{kernel, process};
 use super::*;
-use trames_memory::{Permissions, PAGE_SIZE};
+use trames_memory::{PAGE_SIZE, Permissions};
 
 fn words<C: Cpu>(p: &mut Process<C>, at: u64, code: &[u32]) {
     p.memory
@@ -134,7 +134,13 @@ fn residual_prctl_family_runs_without_join_and_proc_observes_name_before_drain()
         k.processes.insert(2, peer);
         assert!(k.parallel_epoch(&mut output, 1_000_000, true).unwrap());
         let root = k.processes.read(&1);
-        eprintln!("prctl CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} returned={:?} live_name={}",root.memory.read_array::<4>(0x2800).unwrap(),k.parallel_rounds,k.cohort_return_syscalls,output.seen);
+        eprintln!(
+            "prctl CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} returned={:?} live_name={}",
+            root.memory.read_array::<4>(0x2800).unwrap(),
+            k.parallel_rounds,
+            k.cohort_return_syscalls,
+            output.seen
+        );
         assert_eq!(
             root.memory.read_array::<4>(0x2800).unwrap(),
             1u32.to_le_bytes()
@@ -199,13 +205,14 @@ fn faulting_source_setname_keeps_the_original_comm_and_completes_once() {
     }
     k.processes.insert(1, root);
     k.processes.insert(2, peer);
-    assert!(k
-        .parallel_epoch(
+    assert!(
+        k.parallel_epoch(
             &mut trames_linux::CapturedOutput::default(),
             1_000_000,
             true
         )
-        .unwrap());
+        .unwrap()
+    );
     let root = k.processes.read(&1);
     assert_eq!(root.cpu.x(19), 0u64.wrapping_sub(14));
     assert_eq!(root.cpu.x(20), 0);
@@ -280,4 +287,133 @@ fn task_comm_forks_by_value_and_proc_namespace_rebinding_preserves_live_name() {
             .command,
         b"after-rebind"
     );
+}
+
+#[test]
+fn common_prctl_controls_use_the_original_worker_task_and_saved_auxv() {
+    for (slots, filtered) in [(1, false), (4, false), (1, true), (4, true)] {
+        let mut k = kernel();
+        k.cpu_count = 4;
+        k.workers = crate::workers::Pool::new(slots);
+        k.per_cpu = vec![Duration::ZERO; 4];
+        let mut root = process();
+        root.linux.fork_tid(0x7788);
+        root.linux.auxiliary = [7u64, 11, 0, 0]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+            .into();
+        if filtered {
+            root.memory
+                .write_array(0x1300, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0x14, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+            root.memory
+                .write_array(0x1400, [6, 0, 0, 0, 0, 0, 0xff, 0x7f])
+                .unwrap();
+            root.linux.vfs.credentials.caps.no_new_privs.set();
+            assert_eq!(k.seccomp(&mut root, [1, 0, 0x1300, 0, 0, 0]), Ok(0));
+        }
+        let mut code = Vec::new();
+        for (option, arg, size, result) in [
+            (13, 0, 0, 19),
+            (14, 0, 0, 21),
+            (14, 1, 0, 22),
+            (29, 123456, 0, 23),
+            (30, 0, 0, 24),
+            (29, 0, 0, 25),
+            (30, 0, 0, 26),
+            (40, 0x1500, 0, 27),
+            (0x41555856, 0x1600, 16, 28),
+            (0x41555856, 0, 0, 29),
+        ] {
+            for (reg, value) in [(0, option), (1, arg), (2, size), (3, 0), (4, 0), (8, 167)] {
+                mov(&mut code, reg, value);
+            }
+            code.push(0xd4000001);
+            code.push(0xaa0003e0 | result);
+        }
+        mov(&mut code, 0, 0x2800);
+        mov(&mut code, 1, 1);
+        code.push(0xb9000001);
+        code.extend(wait());
+        words(&mut root, 0x4000, &code);
+        root.signals.io.scheduling.set_affinity((1 << slots) - 1);
+        words(&mut root, 0x5000, &[0x14000000]);
+        let mut peer = root.fork();
+        peer.vm_id = 2;
+        peer.tgid = 2;
+        peer.cpu.set_pc(0x5000);
+        peer.family.set_parent(1);
+        k.processes.insert(2, peer);
+        k.processes.insert(1, root);
+        for _ in 0..128 {
+            let limit = k.instructions + 100_000;
+            assert!(
+                k.parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                    .unwrap()
+            );
+            if k.processes.read(&1).memory.read_array::<4>(0x2800).unwrap() == 1u32.to_le_bytes() {
+                break;
+            }
+        }
+        let p = k.processes.read(&1);
+        assert_eq!(
+            p.memory.read_array::<4>(0x2800).unwrap(),
+            1u32.to_le_bytes()
+        );
+        for r in [19, 21, 23, 25, 27] {
+            assert_eq!(p.cpu.x(r), 0, "register {r}");
+        }
+        assert_eq!(p.cpu.x(22), (-22i64) as u64);
+        assert_eq!(p.cpu.x(24), 123456);
+        assert_eq!(p.cpu.x(26), 50000);
+        assert_eq!(p.cpu.x(28), 400);
+        assert_eq!(p.cpu.x(29), 400);
+        assert_eq!(p.memory.read_u64(0x1500).unwrap(), 0x7788);
+        assert_eq!(p.memory.read_u64(0x1600).unwrap(), 7);
+        assert_eq!(p.memory.read_u64(0x1608).unwrap(), 11);
+        assert_eq!(k.service_requests, 0);
+        assert!(k.cohort_return_syscalls.is_empty());
+    }
+}
+
+#[test]
+fn prctl_slack_forks_by_value_and_exec_preserves_the_original_state() {
+    let mut k = kernel();
+    let mut p = process();
+    assert_eq!(
+        k.syscall(
+            1,
+            &mut p,
+            167,
+            [29, 123456, 0, 0, 0, 0],
+            &mut trames_linux::CapturedOutput::default()
+        ),
+        Ok(Some(0))
+    );
+    let child = p.fork();
+    child.signals.io.scheduling.set_timer_slack(9);
+    child.signals.io.scheduling.set_timer_slack(0);
+    assert_eq!(child.signals.io.scheduling.timer_slack(), 123456);
+    assert_eq!(p.signals.io.scheduling.timer_slack(), 123456);
+    p.signals.exec();
+    assert_eq!(p.signals.io.scheduling.timer_slack(), 123456);
+    p.signals.io.scheduling.set_timer_slack(0);
+    assert_eq!(p.signals.io.scheduling.timer_slack(), 50000);
+    for (args, expected) in [
+        ([40, 0xffff, 0, 0, 0, 0], Err(Errno(14))),
+        ([0x41555856, u64::MAX, 0, 0, 0, 0], Ok(Some(400))),
+        ([0x41555856, 0x1800, 1, 1, 0, 0], Err(Errno(22))),
+    ] {
+        assert_eq!(
+            k.syscall(
+                1,
+                &mut p,
+                167,
+                args,
+                &mut trames_linux::CapturedOutput::default()
+            ),
+            expected
+        );
+    }
 }

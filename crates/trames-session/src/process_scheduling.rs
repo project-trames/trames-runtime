@@ -98,7 +98,7 @@ mod tests {
                         .enumerate()
                         .map(|(r, value)| 0xd2800000 | ((value as u32) << 5) | r as u32)
                         .collect();
-                    code.extend([0xd2800008 | (number << 5), 0xd4000001, 0xaa0003e6]);
+                    code.extend([0xd2800008 | (number << 5), 0xd4000001, 0xaa0003e6, 0x91000694]);
                     code.push(0x14000000 | ((-(code.len() as i32)) as u32 & 0x03ff_ffff));
                     for (i, word) in code.into_iter().enumerate() {
                         p.memory
@@ -122,17 +122,16 @@ mod tests {
                     } else {
                         expected
                     };
-                    for _ in 0..4 {
+                    for _ in 0..128 {
                         assert!(
                             k.parallel_round(
                                 &mut trames_linux::CapturedOutput::default(),
-                                k.instructions + 30_000
+                                k.instructions + 1_000_000
                             )
                             .unwrap(),
                             "{number} {cpus} {decision:?}"
                         );
-                        if k.worker_syscalls > 0
-                            && k.processes.values().any(|p| p.cpu.x(6) == expected)
+                        if k.processes.values().all(|p| p.cpu.x(20) >= 1)
                         {
                             break;
                         }
@@ -150,8 +149,8 @@ mod tests {
                     );
                     assert_eq!(k.service_requests, 0);
                     assert!(
-                        k.processes.values().any(|p| p.cpu.x(6) == expected),
-                        "{number} result {expected}"
+                        k.processes.values().all(|p| p.cpu.x(20) >= 1 && p.cpu.x(6) == expected),
+                        "{number} result {expected} decision={decision:?} tasks={:?}",k.processes.iter().map(|(id,p)|(id,p.cpu.pc,p.cpu.x(6),p.cpu.x(20))).collect::<Vec<_>>()
                     );
                     if decision.is_some() {
                         assert_eq!(

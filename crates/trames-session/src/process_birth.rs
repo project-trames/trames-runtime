@@ -179,7 +179,7 @@ impl Birth {
         // The actual argv memory reader is a separate resource.
         info.arguments = p.linux.arguments.clone();
         info.environment = p.linux.environment.clone();
-        info.auxiliary = p.linux.auxiliary.clone();
+        info.auxiliary = p.linux.auxiliary.as_ref().clone();
         p.signals.io.bind_proc_limits(&p.limits);
         p.signals.io.proc_view.bind_counters(&source.counters);
         p.signals.io.proc_view.publish_time(p.cpu_time);

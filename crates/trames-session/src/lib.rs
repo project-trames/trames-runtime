@@ -672,8 +672,8 @@ impl<C: Cpu> Runtime<C> {
         loop {
             let key = elf.memory.read_u64(aux)?;
             let value = elf.memory.read_u64(aux + 8)?;
-            linux.auxiliary.extend(key.to_le_bytes());
-            linux.auxiliary.extend(value.to_le_bytes());
+            std::sync::Arc::make_mut(&mut linux.auxiliary).extend(key.to_le_bytes());
+            std::sync::Arc::make_mut(&mut linux.auxiliary).extend(value.to_le_bytes());
             aux += 16;
             if key == 0 {
                 break;

@@ -1019,9 +1019,9 @@ fn blocking_accept_returns_the_only_slot_for_a_connecting_peer_without_service()
         k.per_cpu = vec![Duration::ZERO; 2];
         k.processes.insert(1, p);
         k.processes.insert(2, peer);
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(10);
         loop {
-            let limit = k.instructions + 100_000;
+            let limit = k.instructions + 1_000_000;
             assert!(k
                 .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
                 .unwrap(), "cohort refused: instructions={} rounds={} states={:?} accepted={:?} connected={:?}", k.instructions, k.parallel_rounds,
@@ -1195,14 +1195,14 @@ fn all_blocked_related_accepts_are_adopted_without_an_interactive_service() {
     );
     let _a = std::net::TcpStream::connect(address).unwrap();
     let _b = std::net::TcpStream::connect(address).unwrap();
-    assert!(k
-        .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 100_000, true)
-        .unwrap());
-    // A budget boundary may join before the second pinned task runs.
-    if k.processes.read(&2).memory.read_u64(0x1800).unwrap() == u64::MAX {
-        assert!(k
-            .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 200_000, true)
-            .unwrap());
+    // Both retained accepts must finish their guest copyout; a fixed pair of
+    // cohort budgets does not guarantee either pinned actor has run its store.
+    let until=Instant::now()+Duration::from_secs(10);
+    loop {
+        let limit=k.instructions+1_000_000;
+        assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
+        if k.processes.values().all(|p|p.memory.read_u64(0x1800).unwrap()!=u64::MAX) {break;}
+        assert!(Instant::now()<until,"both accepted operations must complete");
     }
     for p in k.processes.values() {
         assert!(p.memory.read_u64(0x1800).unwrap() < MAX_FDS as u64);
@@ -1324,9 +1324,9 @@ fn filtered_unix_rights_resume_on_one_worker_after_owner_fd_reuse_without_rechec
         ],
     );
     drop(custody);
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(10);
     loop {
-        let limit = k.instructions + 100_000;
+        let limit = k.instructions + 1_000_000;
         assert!(k
             .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
             .unwrap());

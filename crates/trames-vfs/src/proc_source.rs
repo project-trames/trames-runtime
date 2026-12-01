@@ -775,6 +775,7 @@ pub struct ProcessView {
     perf_domain: std::sync::OnceLock<crate::perf::Domain>,
     perf_cgroup: std::sync::OnceLock<CgroupTask>,
     perf_retired: parking_lot::Mutex<bool>,
+    perf_owned: std::sync::OnceLock<parking_lot::Mutex<Vec<std::sync::Weak<crate::perf::Event>>>>,
     perf_exec: Arc<std::sync::atomic::AtomicU64>,
     state: AtomicU32,
     counters: std::sync::OnceLock<Arc<ProcCounters>>,
@@ -792,6 +793,7 @@ impl Default for ProcessView {
             perf_domain: Default::default(),
             perf_cgroup: Default::default(),
             perf_retired: Default::default(),
+            perf_owned: Default::default(),
             perf_exec: Default::default(),
             state: Default::default(),
             counters: Default::default(),
@@ -912,6 +914,18 @@ impl ProcessView {
     }
     pub fn perf_observing(&self) -> bool {
         self.perf.get().is_some_and(crate::perf::Clock::observing)
+    }
+    pub fn own_perf_event(&self, event: &Arc<crate::perf::Event>) {
+        let mut owned = self.perf_owned.get_or_init(Default::default).lock();
+        owned.retain(|event| event.strong_count() != 0);
+        owned.push(Arc::downgrade(event));
+    }
+    pub fn task_perf_events(&self, enabled: bool) {
+        // Linux selects events opened by this thread, including remote/CPU
+        // targets and inherited branches, not all events observing this task.
+        let Some(owned) = self.perf_owned.get() else { return; };
+        let events: Vec<_> = owned.lock().iter().filter_map(std::sync::Weak::upgrade).collect();
+        for event in events { event.task_control(enabled); }
     }
     pub fn exec_perf(&self) {
         self.perf_exec.fetch_add(1, Ordering::Relaxed);

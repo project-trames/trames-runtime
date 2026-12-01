@@ -255,6 +255,7 @@
         crate::worker_syscalls::Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),

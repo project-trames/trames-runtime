@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use std::time::Duration;
-use trames_memory::{CpuMemory, Memory, MemoryError, Permissions, PAGE_SIZE};
+use trames_memory::{CpuMemory, Memory, MemoryError, PAGE_SIZE, Permissions};
 
 const BASE: u64 = 0x10000;
 fn memory() -> Memory {
@@ -591,9 +591,10 @@ fn pinned_ring_admission_uses_the_environment_uid_and_original_mm_and_retries_li
     // Failed admission and a temporary successful map both return their quota.
     m.unmap(MAP, 129 * PAGE_SIZE).unwrap();
     v.memory_resource_limits().set(8, 64 * 1024);
-    assert!(file
-        .pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
-        .is_ok());
+    assert!(
+        file.pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -950,4 +951,32 @@ fn ring_mapping_growth_and_zero_size_remap_fail_without_losing_the_original_buff
         PAGE_SIZE.to_le_bytes()
     );
     assert_eq!(event.peek(1).0, 0);
+}
+
+#[test]
+fn prctl_perf_selects_event_creator_and_controls_inherited_branches() {
+    let owner = ProcessView::default();
+    let other = ProcessView::default();
+    let target = ProcessView::default();
+    let child = ProcessView::default();
+    let mut inherited = attr(1, 0, false);
+    inherited.inherit = true;
+    let event = Event::new(inherited, target.perf_clock(), None).unwrap();
+    let independent = Event::new(attr(1, 0, false), target.perf_clock(), None).unwrap();
+    owner.own_perf_event(&event);
+    other.own_perf_event(&independent);
+    child.inherit_perf(&target, false);
+    let clock = child.perf_clock();
+    let group = clock.0.groups.lock().inherited[0].clone();
+    for enabled in [false, true] {
+        owner.task_perf_events(enabled);
+        assert_eq!(event.group.lock().members[&event.id].enabled, enabled);
+        assert!(independent.group.lock().members[&independent.id].enabled);
+        let mut state = group.lock();
+        state.settle(clock.read());
+        assert!(state.members.values().all(|c| c.enabled == enabled));
+    }
+    // An inherited FD is not owned by the child thread for prctl purposes.
+    child.task_perf_events(false);
+    assert!(event.group.lock().members[&event.id].enabled);
 }

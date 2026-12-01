@@ -130,7 +130,7 @@ impl<C: Cpu> Kernel<C> {
         }
         if matches!(number, 97 | 268 | 277)
             || number == 436 && args[2] & 2 != 0
-            || number == 167 && args[0] == 22
+            || number == 167 && args[0] as u32 == 22
         {
             self.publish_proc_task(p.rekey.unwrap_or(pid), p);
         }
@@ -296,7 +296,7 @@ impl<C: Cpu> Process<C> {
                 Vec::new()
             },
             auxiliary: if demand.auxiliary() {
-                self.linux.auxiliary.clone()
+                self.linux.auxiliary.as_ref().clone()
             } else {
                 Vec::new()
             },
@@ -961,7 +961,7 @@ mod tests {
         let mut kernel = super::super::tests::kernel();
         let mut first = super::super::tests::process();
         first.linux.command_name.set(b"proc-before");
-        first.linux.auxiliary = vec![23; 32];
+        first.linux.auxiliary = vec![23; 32].into();
         kernel.install_proc_source(&first, None);
         kernel.publish_task(1, &first);
         let source = kernel.proc_source.as_ref().unwrap().clone();

@@ -89,6 +89,7 @@ impl ExitResources<'_> {
 pub(super) struct Snapshot {
     pub diagnostics: Option<trames_linux::SyscallDiagnostics>,
     pub name: trames_vfs::TaskName,
+    pub auxiliary: Arc<Vec<u8>>,
     pub session_keys: trames_vfs::SessionKeys,
     pub personality: trames_linux::TaskPersonality,
     pub memory_policy: Arc<trames_linux::TaskMemoryPolicy>,
@@ -1107,9 +1108,10 @@ impl Snapshot {
             93 | 94 => self.exit_files.is_some(),
             100 | 142 | 153 | 165 | 241 | 434 | 438 => true,
             96 => self.io_signals.thread_addresses().is_some(),
-            167 => match cpu.x(0) {
+            167 => match cpu.x(0) as u32 {
                 1 | 2 => self.io_signals.parentage().is_some(),
                 36 | 37 => self.io_signals.family().is_some(),
+                40 => self.io_signals.thread_addresses().is_some(),
                 _ => crate::process::prctl::entry(std::array::from_fn(|i| cpu.x(i))),
             },
             _ => false,
@@ -1783,6 +1785,7 @@ mod tests {
         let snapshot = Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),
@@ -1931,6 +1934,7 @@ mod tests {
         let snapshot = Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),
@@ -2001,6 +2005,7 @@ mod tests {
         let mut snapshot = Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),
@@ -2114,6 +2119,7 @@ mod tests {
         let snapshot = Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),
@@ -2192,6 +2198,7 @@ mod tests {
         let snapshot = Snapshot {
             diagnostics: None,
             name: Default::default(),
+            auxiliary: Default::default(),
             session_keys: Default::default(),
             personality: Default::default(),
             memory_policy: Default::default(),

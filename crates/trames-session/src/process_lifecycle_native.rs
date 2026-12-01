@@ -437,12 +437,8 @@ mod tests {
             .write_array(0x2000, 0x3000u64.to_le_bytes())
             .unwrap();
         p.memory.write(0x3000, &[0xa5; 32]).unwrap();
-        p.linux
-            .auxiliary
-            .extend(trames_vulkan::AUXV_KEY.to_le_bytes());
-        p.linux
-            .auxiliary
-            .extend(trames_vulkan::PROFILE.to_le_bytes());
+        Arc::make_mut(&mut p.linux.auxiliary).extend(trames_vulkan::AUXV_KEY.to_le_bytes());
+        Arc::make_mut(&mut p.linux.auxiliary).extend(trames_vulkan::PROFILE.to_le_bytes());
         p.cpu.set_vulkan_calls(true);
         let family = p.family.clone();
         let context = p.gpu_context(&k.gpu_budget, &k.gpu_display);
@@ -653,8 +649,8 @@ mod tests {
             p.memory
                 .map_backed(0x4000, vec![code], false, Permissions::RX, true)
                 .unwrap();
-            p.linux.auxiliary.extend(key.to_le_bytes());
-            p.linux.auxiliary.extend(module.to_le_bytes());
+            Arc::make_mut(&mut p.linux.auxiliary).extend(key.to_le_bytes());
+            Arc::make_mut(&mut p.linux.auxiliary).extend(module.to_le_bytes());
             p.cpu.set_vulkan_calls(true);
             p.cpu.set_video_calls(true);
             p.cpu.set_audio_calls(true);

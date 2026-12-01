@@ -1,5 +1,7 @@
 # 六条性能主线：本轮交付、回退和遗留总表
 
+> 2026-12-01 follow-up: the three legacy conformance failures are resolved; Apple/Linux each pass566, fail0, ignore7. See [prctl and fixture completion](prctl-conformance-20261201.md). Earlier receipts below remain historical.
+
 > 2026-12-01 update: the four previously open mechanisms are now implemented.
 > See [current delivery, scoped fallbacks, costs and remaining failures](../validation/four-gaps-20261201.md).
 > The original results and chronology below remain historical evidence.
