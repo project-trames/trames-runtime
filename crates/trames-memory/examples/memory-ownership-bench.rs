@@ -146,7 +146,7 @@ fn b2(n: usize) {
         m.commit_parallel().unwrap();
     }
 }
-fn parallel_case(workers: usize, n: usize, shared: bool) {
+fn parallel_case(workers: usize, n: usize, shared: bool, raw: bool) {
     let bytes = if shared { PAGE_SIZE as usize } else { 8 << 20 };
     let mut m = mapped(bytes);
     let mut first = m.parallel_view(&mut Registry::default()).unwrap();
@@ -166,7 +166,8 @@ fn parallel_case(workers: usize, n: usize, shared: bool) {
     // SAFETY: the complete execution set is idle here; source remains idle
     // until every worker joins. Same original ownership API as the scheduler.
     assert!(unsafe {
-        View::try_private_epoch(&mut views.iter_mut().collect::<Vec<_>>())
+        if raw { View::try_shared_raw_epoch(&mut views.iter_mut().collect::<Vec<_>>()) }
+        else { View::try_private_epoch(&mut views.iter_mut().collect::<Vec<_>>()) }
     });
     let gate = Arc::new(Barrier::new(workers + 1));
     let joins: Vec<_> = views
@@ -240,14 +241,14 @@ fn main() {
     if case == "all" || case == "b2" {
         b2(n.unwrap_or(10_000_000));
     }
-    if case == "all" || case == "b3" {
+    if case == "all" || case == "b3" || case == "raw-b3" {
         for w in [1, 4] {
-            parallel_case(w, n.unwrap_or(2_000_000), false);
+            parallel_case(w, n.unwrap_or(2_000_000), false, case == "raw-b3");
         }
     }
-    if case == "all" || case == "b4" {
+    if case == "all" || case == "b4" || case == "raw-b4" {
         for w in [2, 4] {
-            parallel_case(w, n.unwrap_or(1_000_000), true);
+            parallel_case(w, n.unwrap_or(1_000_000), true, case == "raw-b4");
         }
     }
     if case == "all" || case == "b5" {

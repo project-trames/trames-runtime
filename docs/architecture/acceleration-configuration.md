@@ -1,4 +1,4 @@
-# Acceleration configuration after engineering6B
+# Current acceleration configuration
 
 CPU options stay in environment `[flags]`: JIT/interpreter code shape, data TLB,
 scheduling and native_stub_fusion. Native timing, CPU statistics/encoding audits,
@@ -69,3 +69,28 @@ readers with the new logical WAL writer; storage rollback preserves new readers
 and deferred ordinary durability, as documented in VFS phase1.
 
 [This phase's measurements and verification](../validation/engineering-6b-20261130.md).
+
+## 2026-12-01 four-feature completion
+
+Existing per-environment `[flags]` also select the new CPU paths:
+
+| Flag / profile | Default | Rollback scope |
+| --- | --- | --- |
+| `interpreter_data_tlb` | true | false selects legacy shared admission for interpreter CPUs and disables their DataTlb |
+| `jit_shared_memory` | true | false selects legacy admission for native JIT and disables its original shared native rows |
+| `native_stub_fusion` | true | false disables engine-owned native continuation together with prefix/RET fusion |
+| `TRAMES_MEMORY_FAST_PATHS` | on | off additionally prevents new raw RAM eligibility; it is process-wide |
+| `TRAMES_VULKAN_FAST_PATHS` | on | off disables optional coherent token page skipping together with prior coarse Vulkan accelerators |
+| release `overflow-checks` | false | true in Runtime, all four product roots and standalone native-route workspace, then rebuild |
+
+When multiple CPUs share an address space, every CPU must permit raw admission.
+No per-store configuration lookup was added. A custom/hardware CPU defaults to
+legacy admission. CPU flags are existing manifest fields, whereas the two TRAMES
+variables remain startup-scoped host controls. Token metadata and typed atomics
+remain part of the common memory API even with optional fast paths disabled.
+There is no new independent switch for every inner mechanism.
+
+[Current implementation/evidence/negative results](../validation/four-gaps-20261201.md)
+and [ownership/effects contract](shared-raw-tokens-continuation.md). Full source
+rollback uses paired Runtime/product pins; storage compatibility and deferred
+ordinary disk durability requirements above continue to apply.

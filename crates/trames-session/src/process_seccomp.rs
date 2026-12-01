@@ -944,7 +944,7 @@ mod tests {
                     // A budget can expire before a host worker first starts.
                     // Require both guest observations, rather than assuming
                     // that one fixed epoch scheduled every task.
-                    for _ in 0..8 {
+                    for _ in 0..128 {
                         let limit = k.instructions + 20_000;
                         assert!(k
                             .parallel_epoch(
@@ -953,7 +953,7 @@ mod tests {
                                 true
                             )
                             .unwrap());
-                        if k.processes.values().all(|p| p.cpu.x(19) == expected) {
+                        if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(19) == expected) {
                             break;
                         }
                     }
@@ -1053,12 +1053,12 @@ mod tests {
                 } else {
                     expected
                 } as u64;
-                for _ in 0..8 {
+                for _ in 0..128 {
                     let limit = k.instructions + 20_000;
                     assert!(k
                         .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
                         .unwrap());
-                    if k.processes.values().all(|p| p.cpu.x(19) == expected) {
+                    if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(19) == expected) {
                         break;
                     }
                 }

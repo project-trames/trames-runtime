@@ -292,14 +292,14 @@ fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() 
     b.coherent_sync_scope(&mut m, &scope, true).unwrap();
     let native = b.object(memory, Kind::Memory).unwrap().mapped.get() as *mut u8;
     assert_eq!(unsafe { native.add(4).read_volatile() }, value);
-    assert!(trames_memory::CpuMemory::data_page_identity(&m, 0x10001).is_some());
+    assert!(trames_memory::CpuMemory::data_page_identity(&mut m, 0x10001).is_some());
     let mut view = m.parallel_view(&mut Default::default()).unwrap();
-    assert!(trames_memory::CpuMemory::data_page_identity(&view, 0x10000).is_none());
+    assert!(trames_memory::CpuMemory::data_page_identity(&mut view, 0x10000).is_some());
     view.write_array(AT, 0x2345u64.to_le_bytes()).unwrap();
     unsafe { native.add(128).write_volatile(0xe3); }
     let before = b.transfers.coherent_upload_scanned_bytes;
     b.coherent_sync_scope(&mut view, &scope, true).unwrap();
-    assert_eq!(b.transfers.coherent_upload_scanned_bytes, before + 4093);
+    assert_eq!(b.transfers.coherent_upload_scanned_bytes, before + if page_skip { 0 } else { 4093 });
     assert_eq!(unsafe { native.add(128).read_volatile() }, 0xe3);
     view.write_array(0x10081, [0xa7]).unwrap();
     b.coherent_sync_scope(&mut view, &scope, true).unwrap();

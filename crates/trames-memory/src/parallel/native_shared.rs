@@ -46,6 +46,7 @@ impl View {
         }
         let base = address & 0x00ff_ffff_ffff_f000;
         let frame = self.shared_native_frame(base, !write, write)?;
+        if self.raw_frame(frame) { return None; }
         let page = frame.bytes.mutable()?;
         let mut guard = page.raw_lock(0, PAGE_SIZE as usize);
         let mut export = guard.native_ram(write)?;

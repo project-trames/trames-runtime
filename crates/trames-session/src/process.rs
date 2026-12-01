@@ -3949,12 +3949,13 @@ impl<C: Cpu> Kernel<C> {
     ) {
         // Count actual Memory roots, including blocked/zombie processes. vm_id
         // alone cannot detect a retired handle or an alias in a host callback.
-        let mut spaces = BTreeMap::<u64, (usize, usize)>::new();
+        let mut spaces = BTreeMap::<u64, (usize, usize, bool)>::new();
         for p in self.processes.values() {
             let (identity, owners) = p.memory.coordinator_ownership();
-            let counts = spaces.entry(identity).or_default();
+            let counts = spaces.entry(identity).or_insert((0, owners, true));
             counts.0 += 1;
             counts.1 = owners;
+            counts.2 &= p.cpu.shared_raw_memory();
         }
         let mut groups = BTreeMap::<u64, Vec<&mut trames_memory::parallel::View>>::new();
         for (id, _, view) in views {
@@ -3962,7 +3963,7 @@ impl<C: Cpu> Kernel<C> {
             groups.entry(identity).or_default().push(view.as_mut());
         }
         for (identity, mut group) in groups {
-            let (local, owners) = spaces[&identity];
+            let (local, owners, raw) = spaces[&identity];
             if local != owners {
                 continue;
             }
@@ -3975,10 +3976,10 @@ impl<C: Cpu> Kernel<C> {
             // View and queue synchronization, never coordinate bytes. Services take
             // this very View while its CPU is parked, never another byte owner;
             // async disk jobs use host buffers only. Admission requires matching
-            // snapshots and no external View in any generation. Multiple CPUs
-            // can bypass locks only for immutable, physically private frames;
-            // shared/custom/retained fork storage and RW frames remain guarded.
-            if unsafe { trames_memory::parallel::View::try_private_epoch(&mut group) } {
+            // snapshots and no external View in any generation. Raw-capable CPUs use the admitted initialized anonymous RAM cohort;
+            // custom, backed, monitored and retained fork storage keep their
+            // original access protocol. CPU rollback selects legacy admission.
+            if unsafe { if raw { trames_memory::parallel::View::try_shared_raw_epoch(&mut group) } else { trames_memory::parallel::View::try_private_epoch(&mut group) } } {
                 if group.len() == 1 {
                     self.parallel_memory.metrics.exclusive_private_views += 1;
                 } else {

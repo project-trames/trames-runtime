@@ -4,7 +4,7 @@ use crate::PAGE_SIZE;
 use std::{
     cell::UnsafeCell,
     sync::OnceLock,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 mod stripes;
@@ -120,14 +120,17 @@ impl Bytes {
 }
 // Keep read-mostly byte/monitor metadata at least one cache line away from
 // held. A relaxed monitor load must not downgrade the contended lock line.
-// Explicit layout avoids padding/alignment expansion of the 160B native header.
+// Explicit layout avoids cache-line alignment expansion; observation adds 16B.
 #[repr(C)]
 pub struct MutablePage {
     monitored_regions: AtomicU64,
     unmaterialized: AtomicBool,
     unmonitored: AtomicBool,
     pub(crate) cgroup_ready: AtomicBool,
+    raw: AtomicBool,
+    pub(crate) writers: AtomicU32,
     pub(crate) identity: u64,
+    observation: Observation,
     // Published once while every byte/metadata actor is quiescent; never moved
     // or changed afterward. Ordinary accesses need no pointer acquire/barrier.
     stripes: UnsafeCell<Option<Box<stripes::Stripes>>>,
@@ -144,6 +147,12 @@ pub struct MutablePage {
     held: AtomicU64,
     #[cfg(test)]
     acquisitions: AtomicU64,
+}
+
+struct Observation {
+    enabled: AtomicBool,
+    dirty: AtomicBool,
+    epoch: AtomicU64,
 }
 
 struct ReservationRows {
@@ -232,8 +241,9 @@ impl MutablePage {
         // cold physical-export contract. Hardware actors never modify Bytes.
         unsafe { &*self.bytes.get() }
     }
-    /// Private-epoch software loan. The caller proves frozen exclusive/read-only
-    /// ownership; no hardware fault boundary or byte reference is exported.
+    /// Software geometry only. The caller proves frozen exclusive/read-only
+    /// ownership OR a complete raw cohort with no overlapping Rust references.
+    /// No hardware fault boundary or guest byte reference is exported.
     pub(super) unsafe fn private_raw_base(&self, write: bool) -> Option<*mut u8> {
         match self.storage() {
             Bytes::Heap(bytes) => Some(bytes.as_ptr().cast::<u8>().cast_mut()),
@@ -361,13 +371,9 @@ impl MutablePage {
             );
             storage
         } else {
-            allocate(
-                if matches!(self.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_none()) {
-                    None
-                } else {
-                    Some(guard.read(0, PAGE))
-                },
-            )?
+            if matches!(self.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_none()) {
+                allocate(None)?
+            } else { guard.with_read(0, PAGE, |bytes| allocate(Some(bytes)))? }
         };
         assert!(!storage.pointer().is_null());
         // SAFETY: the full byte lock excludes all readers/writers; the caller
@@ -465,12 +471,12 @@ impl MutablePage {
     /// Scoped access, using the very same region guard as CPU/native workers.
     pub fn with_read<T>(&self, offset: usize, len: usize, f: impl FnOnce(&[u8]) -> T) -> T {
         let guard = self.lock(offset, len);
-        f(guard.read(offset, len))
+        guard.external_read(offset, len, f)
     }
     pub fn with_write<T>(&self, offset: usize, len: usize, f: impl FnOnce(&mut [u8]) -> T) -> T {
         let mut guard = self.lock(offset, len);
         self.changed(&mut guard, offset, len);
-        f(guard.write(offset, len))
+        guard.external_write(offset, len, f)
     }
     /// Read an allocation before its first publication to concurrent actors.
     ///
@@ -526,8 +532,68 @@ impl MutablePage {
         !self.unmonitored.load(Ordering::Relaxed)
     }
     pub(crate) fn changed(&self, guard: &mut Guard<'_>, offset: usize, len: usize) {
+        self.observed_write();
         let version = self.version.fetch_add(1, Ordering::Release).wrapping_add(1);
         guard.invalidate(offset, len, version);
+    }
+    pub(crate) fn observed_write(&self) {
+        if self.observation.enabled.load(Ordering::Relaxed) {
+            let observation = &self.observation;
+            if !observation.dirty.load(Ordering::Relaxed) {
+                observation.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    pub(super) fn raw_compatible(&self) -> bool { self.raw.load(Ordering::Relaxed) }
+    pub(super) fn supports_raw(&self) -> bool {
+        self.raw_compatible() && !self.has_reservations()
+            && matches!(self.storage(), Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_))
+    }
+    /// All byte actors are idle and no legacy atomic callback can execute in
+    /// this admitted epoch. Permanent staging prevents future guest references.
+    pub(super) unsafe fn prepare_raw(&self) -> bool {
+        if self.raw_compatible() || self.unmaterialized_zero() || self.has_reservations()
+            || !(self.storage().as_ptr() as usize).is_multiple_of(16)
+            || !matches!(self.storage(), Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)) { return false; }
+        self.raw.store(true, Ordering::Relaxed); true
+    }
+    pub(super) unsafe fn raw_read_borrow(&self, offset: usize, len: usize) -> Guard<'_> {
+        Guard::new(self, mask(offset, len), 6)
+    }
+    pub(super) unsafe fn raw_borrow(&self, offset: usize, len: usize) -> Guard<'_> {
+        // The frozen epoch pins this allocation; this is a cold capability,
+        // not a region lock or an ordinary access counter.
+        unsafe { self.writer().begin(); }
+        Guard::new(self, mask(offset, len), 5)
+    }
+    pub(crate) fn writer(&self) -> crate::PageWriter {
+        crate::PageWriter { active: &self.writers, version: &self.version }
+    }
+    pub(crate) fn data_token(&self) -> Option<(u64, u64, u64)> {
+        // The full original guard serializes rearming with checked writers.
+        // Live cached raw writers are represented by their slice-scoped grant.
+        // Observation is optional: do not spin behind a live byte callback.
+        let regions = if let Some(stripes) = self.stripes() {
+            if !stripes.try_lock(u64::MAX) { return None; }
+            Regions::new(self, u64::MAX, true)
+        } else {
+            self.held.compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed).ok()?;
+            Regions::new(self, u64::MAX, false)
+        };
+        let _guard = regions.into_bytes();
+        if self.writers.load(Ordering::Acquire) != 0 || self.has_external_revision()
+            || !matches!(self.storage(), Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)) {
+            return None;
+        }
+        let observation = &self.observation;
+        observation.enabled.store(true, Ordering::Relaxed);
+        let mut epoch = observation.epoch.load(Ordering::Relaxed);
+        if observation.dirty.load(Ordering::Relaxed) {
+            epoch = epoch.wrapping_add(1);
+            observation.epoch.store(epoch, Ordering::Relaxed);
+            observation.dirty.store(false, Ordering::Relaxed);
+        }
+        Some((self.identity, epoch, self.version.load(Ordering::Acquire)))
     }
     pub fn revision(&self) -> u64 {
         self.version.load(Ordering::Acquire).wrapping_add(
@@ -613,7 +679,10 @@ impl MutablePage {
             unmaterialized: AtomicBool::new(unmaterialized),
             unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
+            raw: AtomicBool::new(false),
+            writers: AtomicU32::new(0),
             identity: crate::new_backing_identity(),
+            observation: Observation { enabled: AtomicBool::new(false), dirty: AtomicBool::new(false), epoch: AtomicU64::new(0) },
             version: AtomicU64::new(0),
             held: AtomicU64::new(0),
             stripes: UnsafeCell::new(None),
@@ -886,6 +955,7 @@ impl RawGuard<'_> {
             stripes: page.stripes().map_or(std::ptr::null(), stripes::Stripes::pointer),
             unmonitored: &page.unmonitored,
             version: &page.version,
+            writer: page.writer(),
         })
     }
     pub fn read_into(&self, offset: usize, out: &mut [u8]) {
@@ -966,10 +1036,10 @@ impl<'a> Guard<'a> {
     }
     #[inline]
     pub(crate) fn is_exclusive(&self) -> bool {
-        self.page.addr() & 3 == 1
+        self.page.addr() & 7 == 1
     }
     fn is_readonly(&self) -> bool {
-        self.page.addr() & 3 == 2
+        matches!(self.page.addr() & 7, 2 | 6)
     }
     fn is_locked(&self) -> bool {
         matches!(self.page.addr() & 3, 0 | 3)
@@ -1035,6 +1105,10 @@ impl<'a> Guard<'a> {
             _ => SoftwarePointer::Unsupported,
         }
     }
+    pub(super) fn read_pointer(&self, offset: usize, len: usize) -> *const u8 {
+        self.covers(offset, len);
+        self.page().storage().as_ptr().cast::<u8>().wrapping_add(offset)
+    }
     /// Checked ordinary transfer without constructing a reference into RAM.
     #[inline]
     pub(super) fn copy_read_into(&self, offset: usize, out: &mut [u8]) {
@@ -1055,6 +1129,7 @@ impl<'a> Guard<'a> {
     }
     #[inline]
     pub fn read(&self, offset: usize, len: usize) -> &[u8] {
+        debug_assert!(!matches!(self.page.addr() & 7, 5 | 6), "raw epoch RAM requires staged callbacks");
         self.covers(offset, len);
         // SAFETY: UnsafeCell is transparent over u8; bounds and ownership of
         // every touched region were checked. The reference ends before unlock.
@@ -1068,6 +1143,7 @@ impl<'a> Guard<'a> {
         self.page().storage().write_ptr(&self.page().unmaterialized).wrapping_add(offset)
     }
     pub fn write(&mut self, offset: usize, len: usize) -> &mut [u8] {
+        debug_assert!(!matches!(self.page.addr() & 7, 5 | 6), "raw epoch RAM requires staged callbacks");
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, len);
         // SAFETY: the live exclusive region mask excludes every overlapping
@@ -1090,7 +1166,9 @@ impl<'a> Guard<'a> {
         // permits overlap. No byte reference is alive across this mutable call.
         unsafe {
             let ptr = self.page().storage().write_ptr(&self.page().unmaterialized);
-            std::ptr::copy(ptr.add(source), ptr.add(destination), len);
+            if self.page().raw_compatible() {
+                crate::raw::move_bytes(ptr.add(source), ptr.add(destination), len);
+            } else { std::ptr::copy(ptr.add(source), ptr.add(destination), len); }
         }
     }
     pub fn reservation(&self, slot: usize) -> u64 {
@@ -1223,6 +1301,7 @@ impl<'a> Guard<'a> {
 }
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        if self.page.addr() & 7 == 5 { unsafe { self.page().writer().end(); } }
         if self.page.addr() & 3 == 3 {
             if let Bytes::Hardware(storage) = self.page().storage() {
                 // Scoped callbacks can write or unwind; conservatively publish

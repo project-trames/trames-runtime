@@ -15,6 +15,19 @@ use std::{
 use trames_engine::{Cpu, DecodeStats, SliceOutcome};
 use trames_memory::parallel::View;
 
+struct NativeContinuation<F>(F);
+// SAFETY: the read-only catalog contains only immutable guest byte reads; the
+// worker closure below preserves the frozen View and never executes guest code.
+unsafe impl<F> trames_engine::NativeHandler<View> for NativeContinuation<F>
+where F: FnMut(&mut View, trames_engine::NativeCall) -> Option<trames_engine::NativeReturn> {
+    fn read_only(&self, call: trames_engine::NativeCall) -> bool {
+        trames_accel::native::Registry::read_only(call.module, call.function)
+    }
+    fn invoke(&mut self, memory: &mut View, call: trames_engine::NativeCall) -> Option<trames_engine::NativeReturn> {
+        (self.0)(memory, call)
+    }
+}
+
 /// Local interpreter polls, not scheduler quanta. Completing one of these does
 /// not send a message, wait for peers, or give up the CPU or memory view.
 pub(crate) const POLL_INSTRUCTIONS: u64 = 65_536;
@@ -1124,7 +1137,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             let resumed_policy = matches!(job.pending_cpu,Some(SliceOutcome::Syscall {..})) && job.seccomp_entry.is_some();
                             let already_accounted = job.pending_cpu.is_some() && std::mem::take(&mut job.pending_accounted);
                             let fresh_entry = job.pending_cpu.is_none();
-                            let mut inline_retired = 0;
+                            let inline_retired = 0;
                             let mut inline_error = None;
                             let mut inline_gpu = None;
                             let mut inline_continue = false;
@@ -1150,72 +1163,40 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 if let Some(perf)=&perf_execution {perf.kernel(false);}
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
                                 let perf_run_at=(C::EXACT_INSTRUCTIONS && perf_budget.is_some()).then(Instant::now);
-                                // Reuse this user-access scope for synchronous calls. Each
-                                // engine entry still drops operand loans before Registry runs;
-                                // no Rust CPU alias or shared-page write loan crosses effects.
-                                let mut calls = 0;
-                                let result = loop {
-                                    let result = work.cpu.run_scheduled(
-                                        &mut engine,
-                                        work.memory.as_deref_mut().expect("worker view"),
-                                        budget.saturating_sub(inline_retired),
-                                        stepping || work.control.precise_budget() || perf_budget.is_some(),
-                                    );
-                                    let result = match result {
-                                        SliceOutcome::Yield { instructions } => SliceOutcome::Yield { instructions: instructions + inline_retired },
-                                        SliceOutcome::Syscall { instructions } => SliceOutcome::Syscall { instructions: instructions + inline_retired },
-                                        SliceOutcome::NativeCall { instructions, pc, module, function } => SliceOutcome::NativeCall { instructions: instructions + inline_retired, pc, module, function },
-                                        other => other,
-                                    };
-                                    let SliceOutcome::NativeCall { instructions: before, pc, module, function } = result else { break result; };
-                                    // Stateful services retain the existing asynchronous admission
-                                    // and source-checkpoint path. Instrumented/debugger/perf runs
-                                    // keep their original observation boundaries.
-                                    if !C::EXACT_INSTRUCTIONS || !work.cpu.inline_native_calls() || stepping
-                                        || profile_native_overlap || perf_execution.is_some()
-                                        || matches!(module, trames_video::PROFILE | trames_audio::PROFILE)
-                                        || module == trames_vulkan::PROFILE && (epoch.is_none() || work.gpu.is_none()) {
-                                        break result;
-                                    }
-                                    work.cpu.clear_exclusive();
-                                    let args = [work.cpu.x(0), work.cpu.x(1), work.cpu.x(2)];
-                                    let native = if module == trames_vulkan::PROFILE {
-                                        match registry.authorize_stateful(work.memory.as_deref().expect("worker view"), pc, module, function) {
-                                            Err(error) => Err(error),
-                                            Ok(()) => {
-                                                let epoch = epoch.as_ref().expect("inline GPU epoch");
-                                                let call = crate::gpu::Call { pc, operation: args[0], args };
-                                                match crate::gpu::Pending::new(call).progress(work.gpu.as_ref().expect("inline GPU authority"), work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed)) {
-                                                    crate::gpu::Attempt::Complete(value) => value,
-                                                    pending => { inline_gpu = Some(pending); break result; }
+                                let result = if C::EXACT_INSTRUCTIONS && work.cpu.inline_native_calls()
+                                    && !stepping && !profile_native_overlap && perf_execution.is_none() {
+                                    let mut calls = 0;
+                                    let pid = work.pid;
+                                    let gpu = &work.gpu;
+                                    let mut handler = NativeContinuation(|memory: &mut View, call: trames_engine::NativeCall| {
+                                        let trames_engine::NativeCall { pc, module, function, args } = call;
+                                        if matches!(module, trames_video::PROFILE | trames_audio::PROFILE) { return None; }
+                                        let result = if module == trames_vulkan::PROFILE {
+                                            let (Some(epoch), Some(gpu)) = (epoch.as_ref(), gpu.as_ref()) else { return None; };
+                                            match registry.authorize_stateful(memory, pc, module, function) {
+                                                Err(error) => Err(error),
+                                                Ok(()) => {
+                                                    let call = crate::gpu::Call { pc, operation: args[0], args };
+                                                    match crate::gpu::Pending::new(call).progress(gpu, memory, pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed)) {
+                                                        crate::gpu::Attempt::Complete(value) => value,
+                                                        pending => { inline_gpu = Some(pending); return None; }
+                                                    }
                                                 }
                                             }
+                                        } else { registry.invoke(memory, pc, module, function, args) };
+                                        match result {
+                                            Ok(value) => { calls += 1; Some(trames_engine::NativeReturn { value: value.value, fallback: value.fallback }) }
+                                            Err(error) => { inline_error = Some(error); None }
                                         }
-                                    } else {
-                                        registry.invoke(work.memory.as_deref_mut().expect("worker view"), pc, module, function, args)
-                                    };
-                                    match native {
-                                        Ok(value) => {
-                                            work.cpu.set_x(0, value.value);
-                                            work.cpu.set_x(1, u64::from(value.fallback));
-                                            work.cpu.set_pc(pc + 4);
-                                            inline_retired = before + 1;
-                                            if !value.fallback && work.cpu.native_return(work.memory.as_deref_mut().expect("worker view"), budget.saturating_sub(inline_retired)) {
-                                                inline_retired += 1;
-                                            }
-                                            calls += 1;
-                                            // Bound control/timer observation latency, using the
-                                            // existing worker quantum rather than a new poller.
-                                            if inline_retired >= budget || calls == 32 {
-                                                inline_continue = inline_retired < budget;
-                                                break SliceOutcome::Yield { instructions: inline_retired };
-                                            }
-                                        }
-                                        Err(error) => {
-                                            inline_error = Some(error);
-                                            break result;
-                                        }
-                                    }
+                                    });
+                                    let result = work.cpu.run_scheduled_native(&mut engine,
+                                        work.memory.as_deref_mut().expect("worker view"), budget,
+                                        stepping || work.control.precise_budget() || perf_budget.is_some(), &mut handler);
+                                    inline_continue = calls == 32 && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget);
+                                    result
+                                } else {
+                                    work.cpu.run_scheduled(&mut engine, work.memory.as_deref_mut().expect("worker view"), budget,
+                                        stepping || work.control.precise_budget() || perf_budget.is_some())
                                 };
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
                                     perf_pacing.observe(*instructions,at.elapsed());

@@ -126,13 +126,9 @@ impl<M: NativeMemory> Access for Transport<'_, M> {
         }
         self.flush(writes)?;
         self.memory.fence(Ordering::SeqCst);
-        let result = self.memory.atomic_update(address, 4, |bytes| {
-            let value = u32::from_le_bytes(bytes.try_into().expect("four-byte CAS"));
-            if value == old {
-                bytes.copy_from_slice(&new.to_le_bytes());
-            }
-            (value, value == old)
-        });
+        let result = self.memory.atomic_op(address, 4, trames_memory::AtomicOp::CompareExchange {
+            expected: old as u128, replacement: new as u128,
+        }).map(|old| old as u32);
         self.memory.fence(Ordering::SeqCst);
         self.failed(result.map_err(Into::into))
     }

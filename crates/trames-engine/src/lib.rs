@@ -4,6 +4,8 @@
 use std::fmt;
 use trames_execution::{Aarch64State, Features, Registers, SmeConfig, SmeState};
 use trames_memory::{parallel::View, Memory, MemoryError};
+mod native;
+pub use native::{DeferredNative, NativeCall, NativeHandler, NativeReturn};
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DecodeStats {
@@ -219,6 +221,8 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// Hardware keeps its architectural exception/BTI return path.
     fn native_return(&mut self, _: &mut View, _: u64) -> bool { false }
     fn inline_native_calls(&self) -> bool { false }
+    /// Opt in only when every production atomic uses the typed/shared model.
+    fn shared_raw_memory(&self) -> bool { false }
     fn clear_exclusive(&mut self);
     fn fault_retired(&self) -> u64;
     fn decode_stats(&self) -> DecodeStats;
@@ -268,5 +272,13 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
         _precise: bool,
     ) -> SliceOutcome {
         self.run_parallel(engine, memory, budget)
+    }
+    /// Execute synchronous native calls inside the existing CPU entry. A
+    /// deferred call returns the original pending HLT without retiring it.
+    fn run_scheduled_native<H: NativeHandler<View>>(
+        &mut self, engine: &mut Self::Engine, memory: &mut View,
+        budget: u64, precise: bool, _handler: &mut H,
+    ) -> SliceOutcome {
+        self.run_scheduled(engine, memory, budget, precise)
     }
 }

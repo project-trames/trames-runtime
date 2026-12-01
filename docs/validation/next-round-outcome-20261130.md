@@ -1,5 +1,9 @@
 # 六条性能主线：本轮交付、回退和遗留总表
 
+> 2026-12-01 update: the four previously open mechanisms are now implemented.
+> See [current delivery, scoped fallbacks, costs and remaining failures](../validation/four-gaps-20261201.md).
+> The original results and chronology below remain historical evidence.
+
 本轮已逐子阶段完成实现、定向验证、交错对照或明确的可行性审计，并配对发布到四个产品。
 **这不代表原计划的所有功能和性能数字均已达标。** 下表是本轮收口状态；阶段文档中的
 “下一阶段待做”保留当时语境，以本表为当前索引。输入指纹、所有者修订和推进记录见

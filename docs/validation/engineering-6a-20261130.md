@@ -1,5 +1,9 @@
 # Engineering 6A — release arithmetic gate remains open
 
+> 2026-12-01 update: the four previously open mechanisms are now implemented.
+> See [current delivery, scoped fallbacks, costs and remaining failures](../validation/four-gaps-20261201.md).
+> The original results and chronology below remain historical evidence.
+
 Runtime base1488f25f. **No global overflow-checks switch is shipped.** Root,
 Runtime and all Mac/Linux/Android workspace release profiles remain true.
 No false-profile performance gain, text reduction, safety audit completion or

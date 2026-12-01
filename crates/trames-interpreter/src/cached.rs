@@ -272,7 +272,12 @@ impl Instruction {
         let kind = ((word >> 22) & 3) as u8;
         let amount = ((word >> 10) & 63) as u8;
         let branch_offset = sign_extend((((word >> 5) & 0x7ffff) as u64) << 2, 21);
-        let op = if word == 0xd503201f {
+        let op = if word == 0xd44a8a40 {
+            // Pending virtual HLT has no memory effects. The engine handler
+            // classifies/retire loans before invocation; final exits still drop
+            // the owning slice loan, including unsupported-call faults.
+            Op::FallbackPure { memory: false, code_sync: false }
+        } else if word == 0xd503201f {
             Op::Nop
         } else if word & 0xffe0001f == 0xd4000001 {
             Op::Svc
@@ -978,6 +983,24 @@ impl Cpu {
         cache: &mut Cache,
         cooperative: bool,
     ) -> SliceOutcome {
+        self.execute_cached_native(memory, budget, cache, cooperative, &mut trames_engine::DeferredNative)
+    }
+    pub(super) fn run_worker_native<H: trames_engine::NativeHandler<trames_memory::parallel::View>>(
+        &mut self, engine: &mut super::Engine, memory: &mut trames_memory::parallel::View,
+        budget: u64, cooperative: bool, handler: &mut H,
+    ) -> SliceOutcome {
+        if !self.decoded.slots.is_empty() {
+            self.decoded.slots = Vec::new(); self.decoded.data = None;
+        }
+        engine.decoded.stats = self.decoded.stats;
+        let result = self.execute_cached_native(memory, budget, &mut engine.decoded, cooperative, handler);
+        self.decoded.stats = engine.decoded.stats;
+        result
+    }
+    fn execute_cached_native<M: CpuMemory, H: trames_engine::NativeHandler<M>>(
+        &mut self, memory: &mut M, budget: u64, cache: &mut Cache,
+        cooperative: bool, handler: &mut H,
+    ) -> SliceOutcome {
         // Initialize once per execution slice, outside hot code-page lookups.
         if cache.slots.is_empty() && budget != 0 {
             cache.slots.resize_with(SLOTS, || None);
@@ -999,17 +1022,19 @@ impl Cpu {
         let _loan = data
             .as_ref()
             .map(|data| DataTlb::borrow(data, memory.interpreter_stable()));
-        self.cached_slice(memory, budget, cache, data.as_deref(), cooperative)
+        self.cached_slice(memory, budget, cache, data.as_deref(), cooperative, handler)
     }
-    fn cached_slice<M: CpuMemory>(
+    fn cached_slice<M: CpuMemory, H: trames_engine::NativeHandler<M>>(
         &mut self,
         memory: &mut M,
         budget: u64,
         cache: &mut Cache,
         data: Option<&DataTlb>,
         cooperative: bool,
+        handler: &mut H,
     ) -> SliceOutcome {
         let mut executed = 0;
+        let mut native_calls = 0;
         while executed < budget {
             if self.pc & 3 != 0 {
                 return self.slice_fault(
@@ -1045,7 +1070,21 @@ impl Cpu {
                 cooperative,
             ) {
                 TailExit::Page(count) => executed = count,
-                TailExit::Stop(outcome) => return outcome,
+                TailExit::Stop(outcome) => {
+                    let SliceOutcome::NativeCall { instructions, pc, module, function } = outcome else { return outcome; };
+                    if !self.execution.native_stub_fusion || !handler.enabled() { return outcome; }
+                    let call = trames_engine::NativeCall { pc, module, function,
+                        args: [self.x(0), self.x(1), self.x(2)] };
+                    if !handler.read_only(call) { if let Some(data) = data { data.clear(); } }
+                    self.clear_exclusive();
+                    let Some(value) = handler.invoke(memory, call) else { return outcome; };
+                    self.set_x(0, value.value); self.set_x(1, u64::from(value.fallback));
+                    self.pc = pc.wrapping_add(4);
+                    executed = instructions + 1;
+                    if !value.fallback && self.native_return(memory, budget.saturating_sub(executed)) { executed += 1; }
+                    native_calls += 1;
+                    if native_calls == 32 { return SliceOutcome::Yield { instructions: executed }; }
+                }
             }
         }
         SliceOutcome::Yield {
@@ -1641,11 +1680,11 @@ unsafe fn load_value<const N: usize>(p: *mut u8) -> u128 {
     // helper call survives for scalar byte/half/word/doubleword instructions.
     unsafe {
         match N {
-            1 => p.read() as u128,
-            2 => u16::from_le(p.cast::<u16>().read_unaligned()) as u128,
-            4 => u32::from_le(p.cast::<u32>().read_unaligned()) as u128,
-            8 => u64::from_le(p.cast::<u64>().read_unaligned()) as u128,
-            16 => u128::from_le(p.cast::<u128>().read_unaligned()),
+            1 => u8::from_le_bytes(trames_memory::read_guest_array::<1>(p)) as u128,
+            2 => u16::from_le_bytes(trames_memory::read_guest_array::<2>(p)) as u128,
+            4 => u32::from_le_bytes(trames_memory::read_guest_array::<4>(p)) as u128,
+            8 => u64::from_le_bytes(trames_memory::read_guest_array::<8>(p)) as u128,
+            16 => u128::from_le_bytes(trames_memory::read_guest_array::<16>(p)),
             // SAFETY: the static handler tables are selected only for the
             // matching validated private decoded operation/constant width.
             _ => std::hint::unreachable_unchecked(),
@@ -1656,11 +1695,11 @@ unsafe fn load_value<const N: usize>(p: *mut u8) -> u128 {
 unsafe fn store_value<const N: usize>(p: *mut u8, value: u128) {
     unsafe {
         match N {
-            1 => p.write(value as u8),
-            2 => p.cast::<u16>().write_unaligned((value as u16).to_le()),
-            4 => p.cast::<u32>().write_unaligned((value as u32).to_le()),
-            8 => p.cast::<u64>().write_unaligned((value as u64).to_le()),
-            16 => p.cast::<u128>().write_unaligned(value.to_le()),
+            1 => trames_memory::write_guest_array(p, [value as u8]),
+            2 => trames_memory::write_guest_array(p, (value as u16).to_le_bytes()),
+            4 => trames_memory::write_guest_array(p, (value as u32).to_le_bytes()),
+            8 => trames_memory::write_guest_array(p, (value as u64).to_le_bytes()),
+            16 => trames_memory::write_guest_array(p, value.to_le_bytes()),
             // SAFETY: the static handler tables are selected only for the
             // matching validated private decoded operation/constant width.
             _ => std::hint::unreachable_unchecked(),

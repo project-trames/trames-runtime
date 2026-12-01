@@ -57,6 +57,7 @@ pub struct NativePage {
     pub base: u64,
     pub read: usize,
     pub write: usize,
+    pub writer: crate::PageWriter,
 }
 
 /// Software-bounded private CPU page loan. These pointers may name kernel/heap
@@ -68,6 +69,7 @@ pub struct DirectPage {
     pub base: u64,
     pub read: usize,
     pub write: usize,
+    pub writer: crate::PageWriter,
 }
 impl From<NativePage> for DirectPage {
     fn from(page: NativePage) -> Self {
@@ -75,6 +77,7 @@ impl From<NativePage> for DirectPage {
             base: page.base,
             read: page.read,
             write: page.write,
+            writer: page.writer,
         }
     }
 }
@@ -84,6 +87,7 @@ impl From<crate::InterpreterPage> for DirectPage {
             base: page.base,
             read: page.read as usize,
             write: page.write as usize,
+            writer: page.writer,
         }
     }
 }
@@ -99,6 +103,7 @@ pub struct SharedNativePage {
     pub base: u64,
     pub read: usize,
     pub write: usize,
+    pub writer: crate::PageWriter,
     pub held: *const std::sync::atomic::AtomicU64,
     /// Optional eight 128-byte-stride lock words. CLZ(region_mask) & 7 selects
     /// the word, retaining the original mask; null selects the original held.

@@ -72,12 +72,12 @@ impl Anonymous {
     }
     /// # Safety
     /// Complete idle execution set, inherited from View::try_private_epoch.
-    pub(super) unsafe fn prepare_stripes(&self, invalidate: &mut impl FnMut(u64)) {
+    pub(super) unsafe fn prepare_backend<const RAW: bool>(&self, invalidate: &mut impl FnMut(u64)) {
         let mut visit = |range: &Range| {
             for shard in range.pages.iter() {
                 for frame in shard.read().values() {
                     // SAFETY: only original uniquely owned private frames qualify.
-                    if unsafe { frame.prepare_stripes() } {
+                    if unsafe { if RAW { frame.prepare_raw() } else { frame.prepare_stripes() } } {
                         invalidate(frame.base);
                     }
                 }

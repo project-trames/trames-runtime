@@ -23,6 +23,7 @@ impl Entry {
 pub(super) struct DataTlb {
     rows: Box<[Cell<Entry>; SLOTS * 2]>,
     filled: RefCell<Vec<u16>>,
+    writers: Box<[Cell<trames_memory::PageWriter>; SLOTS]>,
     stable: Cell<bool>,
     declined: [Cell<u64>; 2],
     #[cfg(test)]
@@ -45,6 +46,7 @@ impl Default for DataTlb {
         Self {
             rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
             filled: RefCell::new(Vec::with_capacity(SLOTS * 2)),
+            writers: Box::new(std::array::from_fn(|_| Cell::new(trames_memory::PageWriter::NONE))),
             stable: Cell::new(false),
             declined: [Cell::new(EMPTY), Cell::new(EMPTY)],
             #[cfg(test)]
@@ -82,6 +84,7 @@ impl DataTlb {
     }
     pub fn clear(&self) {
         for slot in self.filled.borrow_mut().drain(..) {
+            if slot as usize >= SLOTS { unsafe { self.writers[slot as usize - SLOTS].replace(trames_memory::PageWriter::NONE).end(); } }
             self.rows[slot as usize].set(Entry::EMPTY);
         }
         self.stable.set(false);
@@ -115,6 +118,9 @@ impl DataTlb {
             }
             if self.rows[index].get().tag == EMPTY {
                 self.filled.borrow_mut().push(index as u16);
+            }
+            if index >= SLOTS {
+                unsafe { self.writers[index - SLOTS].replace(page.writer).end(); page.writer.begin(); }
             }
             self.rows[index].set(Entry {
                 tag: page.base,
@@ -154,6 +160,7 @@ mod tests {
                 read: bytes.as_ptr(),
                 write: bytes.as_mut_ptr(),
                 stable: true,
+                writer: trames_memory::PageWriter::NONE,
             });
             assert_eq!(
                 data.lookup::<8, true>(base + 4088),
@@ -195,6 +202,7 @@ mod tests {
             read: bytes.as_ptr(),
             write: bytes.as_mut_ptr(),
             stable: false,
+            writer: trames_memory::PageWriter::NONE,
         };
         data.admit(page);
         data.before_checked();

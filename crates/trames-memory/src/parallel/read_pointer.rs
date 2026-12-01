@@ -30,7 +30,7 @@ impl View {
     }
     #[cold]
     #[inline(never)]
-    fn qualify_software_read(
+    pub(super) fn qualify_software_read(
         &self,
         mut entry: Translation,
         offset: usize,
@@ -44,11 +44,12 @@ impl View {
         } else {
             // Any owned region excludes a full storage transfer. Do not lock the
             // entire page: a caller may hold another disjoint callback region.
-            let guard = self.frame_guard(frame, offset, len);
+            let guard = self.frame_read_guard(frame, offset, len);
             match guard.software_pointer() {
                 page::SoftwarePointer::Ready(pointer) => {
                     entry.read_data = pointer as usize;
                     entry.tag |= Translation::CANONICAL;
+                    if self.raw_frame(frame) { entry.cpu |= Translation::RAW; }
                     // A deferred source can publish an already-striped page
                     // after this row was filled with no resident storage.
                     // Cache the loaded page's immutable domain, not that
@@ -63,7 +64,7 @@ impl View {
                 page::SoftwarePointer::Unsupported => entry.tag &= !Translation::SOFTWARE_READ,
             }
         }
-        self.translations.entry(frame.base).set(entry);
+        self.install_translation(entry);
         entry
     }
     /// Canonical software RAM, retaining all original region RMWs/atomics.
@@ -82,6 +83,9 @@ impl View {
             if entry.tag & Translation::CANONICAL == 0 {
                 return None;
             }
+        }
+        if entry.cpu & Translation::RAW != 0 && self.raw_enabled {
+            return Some(unsafe { crate::raw::read_array((entry.read_data as *const u8).add(offset)) });
         }
         let frame = self.snapshot.frame_token(entry.frame);
         // SAFETY: cold original permission/error checks, page bounds and paid
@@ -106,6 +110,12 @@ impl View {
             return false;
         }
         let frame = self.snapshot.frame_token(entry.frame);
+        if entry.cpu & Translation::RAW != 0 && self.raw_enabled {
+            if !frame.charge.write_ready() { return false; }
+            self.grant_raw_write(frame, entry);
+            unsafe { crate::raw::write_array((entry.read_data as *mut u8).add(offset), bytes); }
+            return true;
+        }
         // Retain the original relaxed write-admission check: fork can revoke
         // it on retained Views even though their physical pointer remains live.
         let mut guard = unsafe {
@@ -148,7 +158,7 @@ impl View {
         } else {
             entry.tag |= checked;
         }
-        self.translations.entry(frame.base).set(entry);
+        self.install_translation(entry);
         entry
     }
 }

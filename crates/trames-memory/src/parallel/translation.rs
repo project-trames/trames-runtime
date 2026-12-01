@@ -11,6 +11,8 @@ pub(super) struct Entry {
     pub(super) read_data: usize,
 }
 impl Entry {
+    pub(super) const RAW: usize = 1;
+    pub(super) const WRITE_GRANT: usize = 2;
     pub(super) const VALID: u64 = crate::Translation::VALID;
     pub(super) const RESIDENT: u64 = crate::Translation::RESIDENT;
     pub(super) const READ_SHIFT: u32 = 6;
@@ -45,7 +47,7 @@ impl Entry {
         crate::Translation {
             tag: self.tag,
             frame: self.frame,
-            cpu: self.cpu,
+            cpu: self.cpu & !3,
         }
     }
     #[inline(always)]
@@ -151,6 +153,16 @@ impl Snapshot {
     }
 }
 impl View {
+    pub(super) fn install_translation(&self, mut entry: Translation) {
+        let base = entry.tag & !(PAGE_SIZE - 1);
+        let row = self.translations.entry(base);
+        let old = row.get();
+        if old.cpu & Translation::WRITE_GRANT != 0 {
+            if old.matches(base, Translation::VALID) { entry.cpu |= Translation::WRITE_GRANT; }
+            else { self.retire_raw_page(old.tag & !(PAGE_SIZE - 1)); }
+        }
+        row.set(entry);
+    }
     pub(super) fn retire_tlb(&mut self) {
         let table = std::mem::take(&mut self.translations); // empty Box allocates nothing
         let mut spare = self.snapshot.tlbs.lock();
@@ -163,12 +175,14 @@ impl View {
         }
     }
     pub(super) fn clear_cached_page(&self, base: u64) {
+        self.retire_raw_page(base);
         let row = self.translations.entry(base);
         if row.get().matches(base, Translation::VALID) {
             row.set(Translation::EMPTY);
         }
     }
     pub(super) fn clear_tlb(&mut self) {
+        self.retire_raw_writes();
         self.translations.clear();
     }
 }

@@ -917,6 +917,30 @@ impl Operation {
             if !address.is_multiple_of(self.size as u64) {
                 return Err(fault(trames_memory::MemoryError::Alignment(address)));
             }
+            if memory.raw_concurrent(address) {
+                if self.load {
+                    let mut bytes = [0; 16];
+                    let token = memory.exclusive_read(address, &mut bytes[..self.size]).map_err(fault)?;
+                    if self.ordered { memory.fence(std::sync::atomic::Ordering::Acquire); }
+                    let element = if self.second.is_some() { self.size / 2 } else { self.size };
+                    let mut first = [0; 8]; first[..element].copy_from_slice(&bytes[..element]);
+                    cpu.set_x(self.rt, u64::from_le_bytes(first));
+                    if let Some(second) = self.second {
+                        let mut next = [0; 8]; next[..element].copy_from_slice(&bytes[element..self.size]); cpu.set_x(second, u64::from_le_bytes(next));
+                    }
+                    cpu.set_exclusive(address, self.size, token);
+                } else {
+                    let mut bytes = [0; 16];
+                    let element = if self.second.is_some() { self.size / 2 } else { self.size };
+                    bytes[..element].copy_from_slice(&cpu.x(self.rt).to_le_bytes()[..element]);
+                    if let Some(second) = self.second { bytes[element..self.size].copy_from_slice(&cpu.x(second).to_le_bytes()[..element]); }
+                    let token = cpu.take_exclusive(address, self.size);
+                    if self.ordered { memory.fence(std::sync::atomic::Ordering::Release); }
+                    let written = memory.exclusive_write(address, &bytes[..self.size], token).map_err(fault)?;
+                    cpu.set_x(exclusive.status, u64::from(!written));
+                }
+                cpu.pc = pc.wrapping_add(4); return Ok(true);
+            }
             let direct = if self.load {
                 let (values, token, direct) = memory
                     .cpu_exclusive_read(address, self.size, self.ordered, |bytes| unsafe {
@@ -976,6 +1000,30 @@ impl Operation {
             } else {
                 (1u64 << (element * 8)) - 1
             };
+            if memory.raw_concurrent(address) {
+                use trames_memory::AtomicOp;
+                let operand = inputs[0] as u128 | (inputs[1] as u128) << 64;
+                let operation = match atomic {
+                    Atomic::Cas { .. } => {
+                        let expected = if pair && element == 4 { (inputs[0] & mask) as u128 | ((inputs[1] & mask) as u128) << 32 } else { operand };
+                        let replacement = if pair && element == 4 { (inputs[2] & mask) as u128 | ((inputs[3] & mask) as u128) << 32 }
+                            else { inputs[2] as u128 | (inputs[3] as u128) << 64 };
+                        AtomicOp::CompareExchange { expected, replacement }
+                    }
+                    Atomic::RmwPair => match word & 0xff20fc00 { 0x19201000 => AtomicOp::Clear(operand), 0x19203000 => AtomicOp::Set(operand), _ => AtomicOp::Swap(operand) },
+                    Atomic::Rmw { .. } => match (word >> 12) & 15 {
+                        0 => AtomicOp::Add(operand), 1 => AtomicOp::Clear(operand), 2 => AtomicOp::Xor(operand),
+                        3 => AtomicOp::Set(operand), 4 => AtomicOp::SignedMax(operand), 5 => AtomicOp::SignedMin(operand),
+                        6 => AtomicOp::Max(operand), 7 => AtomicOp::Min(operand), _ => AtomicOp::Swap(operand),
+                    },
+                };
+                if release { memory.fence(std::sync::atomic::Ordering::Release); }
+                let old = memory.atomic_op(address, self.size, operation).map_err(fault)?;
+                if acquire { memory.fence(std::sync::atomic::Ordering::Acquire); }
+                cpu.set_x(if rmw { self.rt } else { compare }, old as u64 & mask);
+                if let Some(second) = second { cpu.set_x(second, (old >> (element * 8)) as u64 & mask); }
+                cpu.pc = pc.wrapping_add(4); return Ok(true);
+            }
             let (old, direct) = memory
                 .cpu_atomic_chunk(address, self.size, release, acquire, |bytes| {
                     let old = unsafe { code.call_atomic(bytes.as_mut_ptr(), &inputs) };

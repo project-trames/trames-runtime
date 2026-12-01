@@ -2,6 +2,100 @@
 //! Once-only opaque atomic callbacks over private host bytes, still region-owned.
 use super::Guard;
 impl Guard<'_> {
+    pub(crate) fn with_read<T>(
+        &self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> T {
+        self.callback_read::<false, _>(offset, len, operation)
+    }
+    pub(super) fn external_read<T>(
+        &self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> T {
+        self.callback_read::<true, _>(offset, len, operation)
+    }
+    fn callback_read<const EXTERNAL: bool, T>(
+        &self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(&[u8]) -> T,
+    ) -> T {
+        if !matches!(self.page.addr() & 7, 5 | 6) && !(EXTERNAL && self.page().raw_compatible()) {
+            return operation(self.read(offset, len));
+        }
+        let mut bytes = [0u8; super::PAGE];
+        self.copy_read_into(offset, &mut bytes[..len]);
+        operation(&bytes[..len])
+    }
+    pub(crate) fn with_write<T>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(&mut [u8]) -> T,
+    ) -> T {
+        self.callback_write::<false, _>(offset, len, operation)
+    }
+    pub(super) fn external_write<T>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(&mut [u8]) -> T,
+    ) -> T {
+        self.callback_write::<true, _>(offset, len, operation)
+    }
+    fn callback_write<const EXTERNAL: bool, T>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(&mut [u8]) -> T,
+    ) -> T {
+        if !matches!(self.page.addr() & 7, 5 | 6) && !(EXTERNAL && self.page().raw_compatible()) {
+            return operation(self.write(offset, len));
+        }
+        struct Writeback {
+            pointer: *mut u8,
+            len: usize,
+            before: [u8; super::PAGE],
+            bytes: [u8; super::PAGE],
+        }
+        impl Drop for Writeback {
+            fn drop(&mut self) {
+                let mut at = 0;
+                while at < self.len {
+                    if self.before[at] == self.bytes[at] {
+                        at += 1;
+                        continue;
+                    }
+                    let first = at;
+                    at += 1;
+                    while at < self.len && self.before[at] != self.bytes[at] {
+                        at += 1;
+                    }
+                    unsafe {
+                        crate::raw::copy(
+                            self.bytes.as_ptr().add(first),
+                            self.pointer.add(first),
+                            at - first,
+                        );
+                    }
+                }
+            }
+        }
+        let pointer = self.write_pointer(offset, len);
+        let mut stage = Writeback {
+            pointer,
+            len,
+            before: [0; super::PAGE],
+            bytes: [0; super::PAGE],
+        };
+        self.copy_read_into(offset, &mut stage.before[..len]);
+        stage.bytes[..len].copy_from_slice(&stage.before[..len]);
+        operation(&mut stage.bytes[..len])
+    }
     /// The original region/hardware guard stays held through callback, writeback
     /// and unwind. No guest slice is lent; callbacks still execute exactly once.
     pub(in crate::parallel) fn staged_atomic<T>(

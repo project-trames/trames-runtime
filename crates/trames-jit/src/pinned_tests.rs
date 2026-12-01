@@ -339,6 +339,7 @@ fn cached_exact_prefixes_reuse_rx_without_invalidating_warm_rows() {
     for (i, pc) in [0x1000, 0x1004, 0x1000, 0x1004].into_iter().enumerate() {
         // A metadata-only fake loan, never dereferenced by these scalar words.
         cache.cold.session.admit(trames_memory::NativePage {
+            writer: trames_memory::PageWriter::NONE,
             base: 0x40000,
             read: 0x80000,
             write: 0x80000,

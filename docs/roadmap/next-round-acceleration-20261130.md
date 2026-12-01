@@ -1,5 +1,9 @@
 # Next-round acceleration execution ledger — 2026-11-30
 
+> 2026-12-01 update: the four previously open mechanisms are now implemented.
+> See [current delivery, scoped fallbacks, costs and remaining failures](../validation/four-gaps-20261201.md).
+> The original results and chronology below remain historical evidence.
+
 Owner input:
 `/Users/main/.gemini/antigravity/brain/022c6bcd-cc3a-4d81-92da-1e289d5924e6/next-round-acceleration-plan.md`.
 Input SHA-256: `65c9977edc6cf6411bc55611de3a9a62baaa67c3d4d2e51ff0f8877f1fca0a9f`.

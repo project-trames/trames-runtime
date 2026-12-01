@@ -41,18 +41,12 @@ impl Cpu {
             if ins & (1 << 22) != 0 {
                 memory.fence(std::sync::atomic::Ordering::Release);
             }
-            let old = memory
-                .atomic_update(address, 16, |data| {
-                    let old = u128::from_le_bytes(data.try_into().unwrap());
-                    let value = match pair {
-                        0x19201000 => old & !input,
-                        0x19203000 => old | input,
-                        _ => input,
-                    };
-                    data.copy_from_slice(&value.to_le_bytes());
-                    (old, true)
-                })
-                .map_err(fault)?;
+            let operation = match pair {
+                0x19201000 => trames_memory::AtomicOp::Clear(input),
+                0x19203000 => trames_memory::AtomicOp::Set(input),
+                _ => trames_memory::AtomicOp::Swap(input),
+            };
+            let old = memory.atomic_op(address, 16, operation).map_err(fault)?;
             if ins & (1 << 23) != 0 {
                 memory.fence(std::sync::atomic::Ordering::Acquire);
             }

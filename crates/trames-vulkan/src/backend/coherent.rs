@@ -219,9 +219,8 @@ impl CoherentBytes {
             token_bytes: 0,
         })
     }
-    pub(super) fn initialize(&mut self, m: &impl CpuMemory, guest: u64) -> Result<()> {
-        m.read(guest, &mut self.bytes)?;
-        if self.page_skip && m.data_page_identity(guest).is_some() && self.page_tokens.is_empty() {
+    pub(super) fn initialize(&mut self, m: &mut impl CpuMemory, guest: u64) -> Result<()> {
+        if self.page_skip && self.page_tokens.is_empty() {
             let count = (guest as usize % PAGE_SIZE as usize + self.bytes.len())
                 .div_ceil(PAGE_SIZE as usize);
             let charge = (count * std::mem::size_of::<Option<(u64, u64, u64)>>()) as u64;
@@ -229,16 +228,24 @@ impl CoherentBytes {
             // the original mapping operation. No shared-writer counters added.
             if self.budget.reserve(charge) {
                 if self.page_tokens.try_reserve_exact(count).is_ok() {
-                    self.page_tokens.extend((0..count).map(|i| {
-                        m.data_page_identity(
-                            ((guest & !(PAGE_SIZE - 1)) + i as u64 * PAGE_SIZE).max(guest),
-                        )
-                    }));
+                    self.page_tokens.resize(count, None);
                     self.token_bytes = charge;
                 } else {
                     self.budget.release(charge);
                 }
             }
+        }
+        let mut at = 0;
+        while at < self.bytes.len() {
+            let address = guest + at as u64;
+            let n = (self.bytes.len() - at).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
+            let index = ((address & !(PAGE_SIZE - 1)) - (guest & !(PAGE_SIZE - 1))) as usize / PAGE_SIZE as usize;
+            let before = if self.page_tokens.is_empty() { None } else { m.data_page_identity(address) };
+            m.read(address, &mut self.bytes[at..at + n])?;
+            if let Some(slot) = self.page_tokens.get_mut(index) {
+                *slot = if before == m.data_page_identity(address) { before } else { None };
+            }
+            at += n;
         }
         Ok(())
     }
@@ -430,7 +437,7 @@ pub(super) fn synchronize(
         if let Some(slot) = coherent.page_tokens.get_mut(page_index) {
             // Partial upload cannot certify untouched bytes in this fragment.
             // Readback can preserve unsent CPU inputs, so it never marks clean.
-            *slot = if up && complete_fragment { token } else { None };
+            *slot = if up && complete_fragment && token == m.data_page_identity(address) { token } else { None };
         }
         if up {
             metrics.upload_bytes += count as u64;
@@ -839,7 +846,7 @@ mod tests {
         memory
             .map(0x1000, PAGE_SIZE, trames_memory::Permissions::RW)
             .unwrap();
-        bytes.initialize(&memory, 0x1000).unwrap();
+        bytes.initialize(&mut memory, 0x1000).unwrap();
         let tokens = std::mem::size_of::<Option<(u64, u64, u64)>>();
         assert_eq!(bytes.page_tokens.len(), 1);
         assert_eq!(budget.used(), 4096 + tokens as u64);
@@ -854,17 +861,17 @@ mod tests {
         let limited = crate::Budget::for_guest_memory(4096);
         let mut bounded = CoherentBytes::new(4096, limited.clone()).unwrap();
         bounded.page_skip = true;
-        bounded.initialize(&memory, 0x1000).unwrap();
+        bounded.initialize(&mut memory, 0x1000).unwrap();
         assert!(bounded.page_tokens.is_empty());
         assert_eq!(limited.used(), 4096);
         drop(bounded);
         assert_eq!(limited.used(), 0);
-        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        let mut view = memory.parallel_view(&mut Default::default()).unwrap();
         let mut bytes = CoherentBytes::new(4096, budget.clone()).unwrap();
         bytes.page_skip = true;
-        bytes.initialize(&view, 0x1000).unwrap();
-        assert!(bytes.page_tokens.is_empty());
-        assert_eq!(budget.used(), 4096);
+        bytes.initialize(&mut view, 0x1000).unwrap();
+        assert_eq!(bytes.page_tokens.len(), 1);
+        assert_eq!(budget.used(), 4096 + tokens as u64);
         drop(bytes);
         assert_eq!(budget.used(), 0);
     }

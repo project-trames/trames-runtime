@@ -12,6 +12,7 @@ pub(super) struct Session {
     shared: std::cell::OnceCell<UnsafeCell<Box<[super::SharedOperandPage]>>>,
     shared_filled: RefCell<Vec<u16>>,
     filled: RefCell<Vec<u16>>,
+    writers: Box<[Cell<trames_memory::PageWriter>]>,
     spans: RefCell<Vec<Rc<super::pinned::region::SpanCache>>>,
     depth: Cell<u32>,
     frame: Box<UnsafeCell<MaybeUninit<MixedFrame<()>>>>,
@@ -26,6 +27,7 @@ impl Default for Session {
             shared: Default::default(),
             shared_filled: RefCell::new(Vec::new()),
             filled: RefCell::new(Vec::with_capacity(OPERAND_PAGES * 2)),
+            writers: (0..OPERAND_PAGES).map(|_| Cell::new(trames_memory::PageWriter::NONE)).collect(),
             spans: RefCell::new(Vec::new()),
             depth: Cell::new(0),
             frame: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
@@ -57,6 +59,7 @@ impl Session {
             // SAFETY: indices come only from the bounded mask in admit; the
             // worker is outside native execution, or paused in its own helper.
             unsafe {
+                if slot as usize >= OPERAND_PAGES { self.writers[slot as usize - OPERAND_PAGES].replace(trames_memory::PageWriter::NONE).end(); }
                 self.pages().add(slot as usize).write(OperandPage::EMPTY);
             }
         }
@@ -88,6 +91,7 @@ impl Session {
                 } else {
                     row.read().finish();
                 }
+                if write { page.writer.begin(); }
                 row.write(super::SharedOperandPage {
                     tag: page.base,
                     bias: (pointer as u64).wrapping_sub(page.base),
@@ -99,7 +103,7 @@ impl Session {
                         std::ptr::null()
                     },
                     stripes: page.stripes,
-                    padding: [0; 2],
+                    padding: [if write { page.writer.active as usize as u64 } else { 0 }, 0],
                 });
             }
         }
@@ -143,6 +147,9 @@ impl Session {
                 let row = self.pages().add(index);
                 if (*row).tag == OperandPage::EMPTY.tag {
                     self.filled.borrow_mut().push(index as u16);
+                }
+                if index >= OPERAND_PAGES {
+                    self.writers[index - OPERAND_PAGES].replace(page.writer).end(); page.writer.begin();
                 }
                 row.write(OperandPage {
                     tag: page.base,
@@ -293,6 +300,7 @@ mod tests {
     fn page(base: u64) -> trames_memory::NativePage {
         // Metadata-only test values. Never interpreted as actual byte pointers.
         trames_memory::NativePage {
+            writer: trames_memory::PageWriter::NONE,
             base,
             read: 0x80000 + base as usize,
             write: 0x80000 + base as usize,

@@ -196,6 +196,13 @@ impl Scope {
     pub fn saved_environment(&self) -> (u64, u64) {
         self.saved
     }
+    /// Temporarily restore this scope's caller environment for a Rust/native
+    /// callback, then resume the exact guest control/status on drop.
+    pub fn caller_environment(&self) -> Self {
+        let saved = host::save();
+        host::restore(self.saved);
+        Self { saved, _thread: PhantomData }
+    }
     pub fn new(control: u32, status: u32) -> Self {
         let saved = host::save();
         set_control(control);

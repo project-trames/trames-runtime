@@ -259,7 +259,7 @@ impl View {
         }
         // Same frozen-snapshot ownership and permission bits as frame_slow.
         // Dynamic residency, code and backing versions are read from Frame.
-        self.translations.entry(address).set(entry);
+        self.install_translation(entry);
     }
     /// Existing hardware bytes only: no source load, RAM allocation, quota charge
     /// or byte borrow. A fresh executor may prepare metadata for retained pages.

@@ -260,6 +260,11 @@ impl Cpu {
         memory: &mut impl CpuMemory,
         budget: u64,
     ) -> SliceOutcome {
+        self.run_borrowed_native::<RETRY, COOPERATIVE, _, _>(engine, memory, budget, &mut trames_engine::DeferredNative)
+    }
+    fn run_borrowed_native<const RETRY: bool, const COOPERATIVE: bool, M: CpuMemory, H: trames_engine::NativeHandler<M>>(
+        &mut self, engine: &mut Engine, memory: &mut M, budget: u64, handler: &mut H,
+    ) -> SliceOutcome {
         #[cfg(all(
             feature = "native-aarch64",
             target_arch = "aarch64",
@@ -282,6 +287,10 @@ impl Cpu {
             budget
         };
         let mut retired = 0;
+        #[cfg(all(feature = "native-aarch64", target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+        let mut native_calls = 0;
+        #[cfg(not(all(feature = "native-aarch64", target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+        let _ = handler;
         while retired < budget {
             #[cfg(all(
                 feature = "native-aarch64",
@@ -345,12 +354,22 @@ impl Cpu {
                             };
                         }
                         native::Exit::NativeCall => {
-                            return SliceOutcome::NativeCall {
-                                instructions: retired,
-                                pc: self.inner.pc,
-                                module: self.inner.x(16),
-                                function: self.inner.x(17),
+                            let call = trames_engine::NativeCall { pc: self.inner.pc,
+                                module: self.inner.x(16), function: self.inner.x(17),
+                                args: [self.inner.x(0), self.inner.x(1), self.inner.x(2)] };
+                            if !self.execution.unwrap_or_default().native_stub_fusion || !handler.enabled() {
+                                return SliceOutcome::NativeCall { instructions: retired, pc: call.pc, module: call.module, function: call.function };
                             }
+                            if !handler.read_only(call) { engine.native.invalidate_operands(); }
+                            self.inner.clear_exclusive();
+                            let Some(value) = handler.invoke(memory, call) else {
+                                return SliceOutcome::NativeCall { instructions: retired, pc: call.pc, module: call.module, function: call.function };
+                            };
+                            self.inner.set_x(0, value.value); self.inner.set_x(1, u64::from(value.fallback));
+                            self.inner.pc = call.pc.wrapping_add(4); retired += 1;
+                            if !value.fallback && self.inner.native_return(memory, budget.saturating_sub(retired)) { retired += 1; }
+                            native_calls += 1;
+                            if native_calls == 32 { return SliceOutcome::Yield { instructions: retired }; }
                         }
                         native::Exit::Syscall => {
                             engine.stats.direct_syscall_exits += 1;
@@ -549,6 +568,7 @@ impl Backend for Cpu {
         self.inner.restore_architectural_state(state);
     }
     fn inline_native_calls(&self) -> bool { self.inner.inline_native_calls() }
+    fn shared_raw_memory(&self) -> bool { self.execution.unwrap_or_default().shared_memory }
     fn native_return(&mut self, memory: &mut View, credit: u64) -> bool {
         self.inner.native_return(memory, credit)
     }
@@ -601,6 +621,22 @@ impl Backend for Cpu {
     ) -> SliceOutcome {
         self.run_slice(engine, memory, budget)
     }
+    fn run_scheduled_native<H: trames_engine::NativeHandler<View>>(
+        &mut self, engine: &mut Engine, memory: &mut View, budget: u64,
+        precise: bool, handler: &mut H,
+    ) -> SliceOutcome {
+        memory.begin_cpu();
+        self.fault_retired = 0;
+        #[cfg(all(feature = "native-aarch64", target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+        {
+            if !precise && self.execution.unwrap_or_default().cooperative {
+                return self.run_borrowed_native::<true, true, _, _>(engine, memory, budget, handler);
+            }
+            self.run_borrowed_native::<true, false, _, _>(engine, memory, budget, handler)
+        }
+        #[cfg(not(all(feature = "native-aarch64", target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+        { self.inner.run_scheduled_native(&mut engine.interpreter, memory, budget, precise, handler) }
+    }
     fn run_scheduled(
         &mut self,
         engine: &mut Engine,
@@ -638,4 +674,13 @@ fn statistics_from_environment() -> Option<bool> {
         "0" | "false" => Some(false),
         _ => None,
     }
+}
+
+#[cfg(all(test, feature = "native-aarch64", target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+#[path = "../../trames-engine/test-support/native_continuation.rs"]
+mod native_continuation_tests;
+#[cfg(all(test, feature = "native-aarch64", target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+#[test]
+fn native_continuation_preserves_loans_and_exact_short_credits() {
+    native_continuation_tests::check::<Cpu>();
 }

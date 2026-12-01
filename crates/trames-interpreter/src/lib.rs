@@ -1219,8 +1219,21 @@ mod native_tests {
     }
 }
 
+struct HostNative<'a, H> { handler: &'a mut H, scope: &'a trames_compute::Scope }
+// SAFETY: delegates the original effect contract, changing only this host
+// thread's FP environment for the synchronous callback; no guest authority.
+unsafe impl<M, H: trames_engine::NativeHandler<M>> trames_engine::NativeHandler<M> for HostNative<'_, H> {
+    fn enabled(&self) -> bool { self.handler.enabled() }
+    fn read_only(&self, call: trames_engine::NativeCall) -> bool { self.handler.read_only(call) }
+    fn invoke(&mut self, memory: &mut M, call: trames_engine::NativeCall) -> Option<trames_engine::NativeReturn> {
+        let _host = self.scope.caller_environment();
+        self.handler.invoke(memory, call)
+    }
+}
+
 impl trames_engine::Cpu for Cpu {
     fn inline_native_calls(&self) -> bool { self.execution.native_stub_fusion }
+    fn shared_raw_memory(&self) -> bool { self.execution.interpreter_data_tlb }
     fn native_return(&mut self, memory: &mut trames_memory::parallel::View, credit: u64) -> bool {
         self.native_return(memory, credit)
     }
@@ -1294,6 +1307,17 @@ impl trames_engine::Cpu for Cpu {
     ) -> SliceOutcome {
         self.run_with_engine(engine, memory, budget)
     }
+    fn run_scheduled_native<H: trames_engine::NativeHandler<trames_memory::parallel::View>>(
+        &mut self, engine: &mut Engine, memory: &mut trames_memory::parallel::View,
+        budget: u64, precise: bool, handler: &mut H,
+    ) -> SliceOutcome {
+        memory.begin_cpu();
+        self.fault_retired = 0;
+        let scope = trames_compute::Scope::new(self.fpcr, self.fpsr);
+        let result = self.run_worker_native(engine, memory, budget,
+            !precise && self.execution.interpreter_cooperative, &mut HostNative { handler, scope: &scope });
+        self.fpsr |= trames_compute::status(); drop(scope); result
+    }
     fn run_scheduled(
         &mut self,
         engine: &mut Engine,
@@ -1331,3 +1355,12 @@ mod lookup_tests;
 
 #[cfg(test)]
 mod memory_encoding_tests;
+
+#[cfg(test)]
+#[path = "../../trames-engine/test-support/native_continuation.rs"]
+mod native_continuation_tests;
+#[cfg(test)]
+#[test]
+fn native_continuation_preserves_loans_and_exact_short_credits() {
+    native_continuation_tests::check::<Cpu>();
+}

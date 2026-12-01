@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! NativeCall v1 catalog: bounded guest-memory operations and versioned musl
 //! adapters. Matching guest code never grants host pointers or kernel authority.
+pub(crate) mod raw_reads;
 use serde::Serialize;
 use std::time::Instant;
 #[cfg(test)]
@@ -291,6 +292,11 @@ impl Default for Registry {
     }
 }
 impl Registry {
+    /// These catalog arms only read guest byte chunks. They cannot enter guest
+    /// code, mutate mappings/permissions, or invoke mutable provider callbacks.
+    pub fn read_only(module: u64, function: u64) -> bool {
+        module == PROFILE && matches!(function, 4..=13 | 20..=27)
+    }
     /// Optional diagnostics. Disabled calls do not read the host clock.
     pub fn set_timing(&mut self, enabled: bool) {
         self.timing = enabled;
@@ -594,14 +600,8 @@ impl Registry {
                     let count = (limit - offset)
                         .min((PAGE_SIZE - la % PAGE_SIZE) as usize)
                         .min((PAGE_SIZE - ra % PAGE_SIZE) as usize);
-                    let (value, ld, rd) = memory.with_read_pair(la, ra, count, |left, right| {
-                        if function == 4 {
-                            let value = trames_native::compare(left, right);
-                            (value != 0).then_some(value)
-                        } else {
-                            trames_native::compare_strings(left, right)
-                        }
-                    })?;
+                    let (value, ld, rd) = unsafe { memory.with_read_pair_pointer(la, ra, count,
+                        |left, right| raw_reads::compare(left, right, count, function != 4)) }?;
                     self.record_read(count, ld);
                     self.record_read(count, rd);
                     if let Some(value) = value {
@@ -624,7 +624,7 @@ impl Registry {
                     let address = (dst & 0x00ffffffffffffff) + offset as u64;
                     let count = (limit - offset).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
                     let (index, direct) =
-                        memory.with_read_chunk(address, count, trames_native::first_zero)?;
+                        unsafe { memory.with_read_pointer(address, count, |pointer| raw_reads::first_zero(pointer, count)) }?;
                     self.record_read(count, direct);
                     if let Some(index) = index {
                         return done((offset + index) as u64);
@@ -647,17 +647,9 @@ impl Registry {
                         let at = (dst & 0x00ffffffffffffff) + offset as u64;
                         (offset, remaining.min((PAGE_SIZE - at % PAGE_SIZE) as usize))
                     };
-                    let (index, direct) = memory.with_read_chunk(
-                        (dst & 0x00ffffffffffffff) + offset as u64,
-                        count,
-                        |bytes| {
-                            if function == 6 {
-                                trames_native::first_byte(bytes, src as u8)
-                            } else {
-                                trames_native::last_byte(bytes, src as u8)
-                            }
-                        },
-                    )?;
+                    let (index, direct) = unsafe { memory.with_read_pointer(
+                        (dst & 0x00ffffffffffffff) + offset as u64, count,
+                        |pointer| raw_reads::byte(pointer, count, src as u8, function == 7)) }?;
                     self.record_read(count, direct);
                     if let Some(index) = index {
                         return done(dst.wrapping_add((offset + index) as u64));

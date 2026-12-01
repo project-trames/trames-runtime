@@ -9,6 +9,8 @@ pub use attachments::SegmentAttachment;
 pub use backing::SharedAnonymousPages;
 #[cfg(feature = "bench-internals")]
 pub mod benchmark;
+mod atomic;
+pub use atomic::AtomicOp;
 mod cpu_memory;
 mod fault_accounting;
 mod page_fault;
@@ -86,7 +88,7 @@ pub use backing::{
     MappingRemap, PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
     backing_changed, backing_invalidated, external_memory_changed,
 };
-pub use cpu_memory::{CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage};
+pub use cpu_memory::{CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, PageWriter};
 pub use native_access::{NativeAccessError, NativeMemory, Transfer};
 pub use reservations::MAX_RESERVATIONS;
 use residency::{Account, Charge};
@@ -2108,3 +2110,13 @@ mod fork_tests {
         assert!(parent.read(0x1000, &mut bytes).is_ok());
     }
 }
+
+/// # Safety
+/// Current CPU page/extent loan covers N initialized bytes; no Rust guest byte
+/// reference exists. Other architectures require the original exclusive guard.
+#[inline(always)]
+pub unsafe fn read_guest_array<const N: usize>(pointer: *const u8) -> [u8; N] { unsafe { raw::read_array(pointer) } }
+/// # Safety
+/// Same retained loan and exact bounds, with original writable permission.
+#[inline(always)]
+pub unsafe fn write_guest_array<const N: usize>(pointer: *mut u8, bytes: [u8; N]) { unsafe { raw::write_array(pointer, bytes) } }

@@ -16,12 +16,13 @@ pages. Zero credit executes nothing. It always reads current x30. Warm permissio
 revocation, code patch including W+X, mm changes and flag disable invalidate or
 bypass cached validation. There is no data pointer/borrow inside this cache.
 
-The current CPU Session::Borrow ends and invalidates data rows before external
-Registry/Vulkan effects. No function-name based whitelist bypasses this boundary.
-Vulkan op79 is a concrete guest-memory write. A future no-exit trampoline needs
-explicit provider/FP scope and effect ownership before retaining DataTlb/BiasTlb/
-Span loans or returning directly through IBTC. Removing validation merely because
-a function is called query/strlen/memcmp would not establish this contract.
-No new policy/lock/thread/barrier compensates for a missing proof.
+The 2026-12-01 continuation keeps the engine entry and qualified cached rows
+across audited read-only native calls. Mutating/unknown effects invalidate data
+rows before Registry/Vulkan effects. Vulkan op79 writes guest output and therefore
+uses that boundary. Pending work retains exactly-once asynchronous resumption.
+See [the current effect/FP/ownership contract](shared-raw-tokens-continuation.md).
+The JIT still uses its existing generated-code/Rust bridge and validates Registry
+transport; there is no all-machine-code tail trampoline.
 
-[Measurements, limitations and rollback](../validation/thunk-55c-20261130.md).
+[Historical prefix measurements](../validation/thunk-55c-20261130.md) and
+[current continuation evidence and rollback](../validation/four-gaps-20261201.md).

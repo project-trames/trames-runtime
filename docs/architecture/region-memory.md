@@ -1482,3 +1482,11 @@ pages retain the same immutable physical backend across later publication.
 unleased-RW proof](canonical-ram-rows.md). Scalar/bulk helpers form no guest slice,
 but all original regions remain. Opaque/ordered/native callbacks are not uniformly
 small or repeatable, so no blanket zero-RMW provider admission is claimed.
+
+## 2026-12-01 shared raw extension
+
+Complete idle admission now supports initialized owned anonymous RAM across
+workers, reliable optional page observations and tracked writable capabilities.
+See [the current ownership/compiler contract](shared-raw-tokens-continuation.md)
+and [validation and rollback](../validation/four-gaps-20261201.md). Earlier phase
+receipts retain the guarded behavior measured at their recorded commits.

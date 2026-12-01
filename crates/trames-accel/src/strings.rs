@@ -42,18 +42,12 @@ pub(crate) fn execute(
     while offset < limit {
         let at = (source & 0x00ff_ffff_ffff_ffff) + offset as u64;
         let count = (limit - offset).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-        let ((nul, found), direct) = memory.with_read_chunk(at, count, |bytes| {
-            let nul = trames_native::first_zero(bytes);
-            let reached = &bytes[..nul.map_or(bytes.len(), |i| i + 1)];
-            let found = if copy {
-                None
-            } else if function == 12 {
-                trames_native::last_byte(reached, src as u8)
-            } else {
-                trames_native::first_byte(reached, src as u8)
-            };
+        let ((nul, found), direct) = unsafe { memory.with_read_pointer(at, count, |pointer| {
+            let nul = crate::native::raw_reads::first_zero(pointer, count);
+            let reached = nul.map_or(count, |i| i + 1);
+            let found = if copy { None } else { crate::native::raw_reads::byte(pointer, reached, src as u8, function == 12) };
             (nul, found)
-        })?;
+        }) }?;
         registry.record_read(count, direct);
         if let Some(index) = found {
             last = Some(offset + index);

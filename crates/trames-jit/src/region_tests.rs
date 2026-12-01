@@ -558,6 +558,7 @@ fn readonly_region_compilation_keeps_existing_data_tlb_rows() {
     let _borrow = cache.borrowed_session();
     // Metadata-only synthetic row; these scalar guest words never dereference it.
     cache.cold.session.admit(trames_memory::NativePage {
+            writer: trames_memory::PageWriter::NONE,
         base: 0x40000,
         read: 0x80000,
         write: 0x80000,

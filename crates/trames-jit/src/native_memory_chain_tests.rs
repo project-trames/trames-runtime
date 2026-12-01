@@ -789,6 +789,7 @@ fn adjacent_colliding_tag_cannot_admit_an_unmapped_page_tail() {
             let mut bytes = vec![0x5au8; 8192];
             let alias = unsafe { bytes.as_mut_ptr().add(4096) } as usize;
             cache.cold.session.admit(trames_memory::NativePage {
+            writer: trames_memory::PageWriter::NONE,
                 base: 0x20000000,
                 read: alias,
                 write: 0,

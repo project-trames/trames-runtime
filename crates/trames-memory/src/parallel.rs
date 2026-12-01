@@ -29,6 +29,7 @@ mod snapshot;
 mod translation;
 use translation::Entry as Translation;
 mod read_pointer;
+mod raw_access;
 use super::*;
 use std::sync::{Arc, Weak};
 
@@ -234,6 +235,7 @@ impl ConcurrentPage {
         if len == 0 {
             return;
         }
+        if let Some(storage) = self.mutable() { storage.observed_write(); }
         // One bit per 64-byte fragment. No unrelated clean bytes are written
         // back over an alias; full-page snapshots would lose concurrent edits.
         let first = offset / 64;
@@ -338,6 +340,17 @@ impl Frame {
                 // SAFETY: original physical uniqueness excludes other VMs,
                 // backing providers and retained byte capabilities.
                 return unsafe { page.prepare_stripes() };
+            }
+        }
+        false
+    }
+    unsafe fn prepare_raw(&self) -> bool {
+        if cfg!(target_arch = "aarch64") && self.permissions.write && !self.permissions.execute
+            && !self.has_backing && self.direct && self.charge.write_ready()
+            && self.private_access & PrivateMode::Exclusive as u8 != 0 {
+            if let Some(page) = self.bytes.mutable() {
+                if page.raw_compatible() && page.has_reservations() { return true; }
+                return unsafe { page.prepare_raw() };
             }
         }
         false
@@ -505,6 +518,8 @@ pub struct View {
     hardware_chunks: [Cell<(u64, u64)>; 16],
     private_mode: PrivateMode,
     hardware_mode: bool,
+    raw_enabled: bool,
+    raw_writes: std::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
@@ -523,6 +538,7 @@ impl Clone for View {
 }
 impl Drop for View {
     fn drop(&mut self) {
+        self.retire_raw_writes();
         self.retire_tlb();
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
@@ -555,6 +571,8 @@ impl View {
             hardware_chunks: std::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
+            raw_enabled: false,
+            raw_writes: Default::default(),
             translations,
         }
     }
@@ -607,7 +625,20 @@ impl View {
     /// This set must contain every execution actor of the VM. Admission checks
     /// identical snapshots and the all-generations View count, not host aliases.
     pub unsafe fn try_private_epoch(views: &mut [&mut Self]) -> bool {
+        unsafe { Self::admit_epoch::<false>(views) }
+    }
+    /// # Safety
+    /// Same complete-cohort custody as try_private_epoch. Additionally every
+    /// CPU/kernel/native atomic uses atomic_op/exclusive_read/exclusive_write;
+    /// no opaque atomic_update or native exclusive byte callback can run until
+    /// the cohort is retired. No new View or external page owner may appear.
+    pub unsafe fn try_shared_raw_epoch(views: &mut [&mut Self]) -> bool {
+        unsafe { Self::admit_epoch::<true>(views) }
+    }
+    unsafe fn admit_epoch<const RAW: bool>(views: &mut [&mut Self]) -> bool {
         for view in views.iter_mut() {
+            view.retire_raw_writes();
+            view.raw_enabled = false;
             view.private_mode = PrivateMode::Guarded;
         }
         let Some(first) = views.first() else {
@@ -639,9 +670,9 @@ impl View {
                 // SAFETY: original complete idle/physical-private admission.
                 unsafe {
                     for frame in snapshot.frames.iter() {
-                        if frame.prepare_stripes() { invalidate(frame.base); }
+                        if if RAW { frame.prepare_raw() } else { frame.prepare_stripes() } { invalidate(frame.base); }
                     }
-                    snapshot.anonymous.prepare_stripes(&mut invalidate);
+                    snapshot.anonymous.prepare_backend::<RAW>(&mut invalidate);
                 }
                 let epoch = if changed {
                     // SAFETY: every affected active cell was cleared; cached
@@ -664,6 +695,7 @@ impl View {
         };
         for view in views {
             view.private_mode = mode;
+            view.raw_enabled = RAW && view.snapshot.fast_reads && cfg!(target_arch = "aarch64") && !view.userfaults_active();
         }
         true
     }

@@ -761,10 +761,9 @@ impl Memory {
                         while dirty != 0 {
                             let first = dirty.trailing_zeros() as usize;
                             let count = (dirty >> first).trailing_ones() as usize;
-                            if let Err(error) = self.write(
-                                frame.base + (first * 64) as u64,
-                                guard.read(first * 64, count * 64),
-                            ) {
+                            if let Err(error) = guard.with_read(first * 64, count * 64, |bytes| self.write(
+                                frame.base + (first * 64) as u64, bytes,
+                            )) {
                                 frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
                                 return Err(error);
                             }

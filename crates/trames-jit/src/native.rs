@@ -370,6 +370,7 @@ impl SharedOperandPage {
     unsafe fn finish(self) {
         if let Some(version) = unsafe { self.version.as_ref() } {
             version.fetch_add(1, Ordering::Release);
+            if self.padding[0] != 0 { unsafe { (*(self.padding[0] as *const std::sync::atomic::AtomicU32)).fetch_sub(1, Ordering::Release); } }
         }
     }
 }
@@ -601,6 +602,7 @@ impl Cache {
     fn accepts(&self, node: &Node, pc: u64) -> bool {
         (self.cooperative && node.region.is_some()) || node.accepts(pc)
     }
+    pub(super) fn invalidate_operands(&self) { self.cold.session.invalidate(); }
     pub(super) fn borrowed_session(&self) -> session::Borrow {
         session::Session::borrow(&self.cold.session)
     }
@@ -1445,7 +1447,12 @@ impl Cache {
             self.remember_indirect(handle, checked);
         }
         let Some(block) = self.node(handle).and_then(|n| n.block.as_ref()) else {
-            self.cold.session.invalidate();
+            // Prefix/HLT terminals only change architectural registers. The
+            // engine's classified handler retires loans before unknown effects.
+            if !matches!(self.node(handle).and_then(|n| n.memory.as_deref()),
+                Some(MemoryOps::NativeStub(_) | MemoryOps::Boundary(_))) {
+                self.cold.session.invalidate();
+            }
             if let Some(op) = self
                 .node(handle)
                 .and_then(|n| n.memory.as_deref().and_then(MemoryOps::single))

@@ -341,3 +341,30 @@ mod scalar_write_tests {
         check!(1);check!(2);check!(4);check!(8);check!(16);check!(32);
     }
 }
+
+/// Overlapping raw guest transfer. Load each complete chunk before its stores;
+/// reverse chunks when the destination follows the source. No guest reference.
+/// # Safety
+/// Both complete extents are retained, writable/readable under the CPU loan.
+#[inline]
+pub(crate) unsafe fn move_bytes(source: *const u8, destination: *mut u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if destination.addr() <= source.addr() {
+            unsafe { copy(source, destination, len); } return;
+        }
+        let mut left = len;
+        while left >= 64 {
+            left -= 64;
+            unsafe { core::arch::asm!(
+                "ldp q0, q1, [{src}]", "ldp q2, q3, [{src}, #32]",
+                "stp q0, q1, [{dst}]", "stp q2, q3, [{dst}, #32]",
+                src=in(reg) source.add(left), dst=in(reg) destination.add(left),
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(nostack, preserves_flags)); }
+        }
+        while left >= 8 { left -= 8; unsafe { write_array(destination.add(left), read_array::<8>(source.add(left))); } }
+        while left != 0 { left -= 1; unsafe { write_array(destination.add(left), read_array::<1>(source.add(left))); } }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe { std::ptr::copy(source, destination, len); }
+}

@@ -48,9 +48,22 @@ impl View {
             // SAFETY: admission proves exclusive or immutable epoch ownership;
             // frame bits exclude other VMs and writable read-only admission.
             unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
+        } else if self.raw_enabled && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
+            unsafe { storage.raw_borrow(offset, len) }
         } else {
             storage.lock(offset, len)
         }
+    }
+    #[inline]
+    pub(super) fn page_read_guard<'a>(&self, bytes: &'a ConcurrentPage, private_access: u8, offset: usize, len: usize) -> page::Guard<'a> {
+        let storage = bytes.mutable().expect("mutable page");
+        if self.raw_enabled && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
+            unsafe { storage.raw_read_borrow(offset, len) }
+        } else { self.page_guard(bytes, private_access, offset, len) }
+    }
+    #[inline]
+    pub(super) fn frame_read_guard<'a>(&self, frame: &'a Frame, offset: usize, len: usize) -> page::Guard<'a> {
+        self.page_read_guard(&frame.bytes, frame.private_access, offset, len)
     }
     #[inline]
     pub(super) fn page_guard_pair<'a>(
@@ -66,6 +79,8 @@ impl View {
         if mode != 0 {
             // SAFETY: same epoch/physical ownership proof for both subranges.
             unsafe { storage.unlocked_pair(a, b, len, mode == PrivateMode::ReadOnly as u8) }
+        } else if self.raw_enabled && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
+            unsafe { storage.raw_borrow(a.min(b), a.abs_diff(b) + len) }
         } else {
             storage.lock_pair(a, b, len)
         }
@@ -132,7 +147,7 @@ impl View {
                 {
                     entry.tag |= Translation::SOFTWARE_READ;
                 }
-                self.translations.entry(base).set(entry);
+                self.install_translation(entry);
                 return Ok(frame);
             }
             return Err(MemoryError::Unmapped(address));
@@ -187,7 +202,7 @@ impl View {
         {
             entry.tag |= Translation::SOFTWARE_READ;
         }
-        self.translations.entry(base).set(entry);
+        self.install_translation(entry);
         Ok(frame)
     }
     #[inline]
@@ -224,7 +239,7 @@ impl View {
                     .expect("hardware page")
                     .copy_read(offset, out);
             } else {
-                let guard = self.frame_guard(frame, offset, out.len());
+                let guard = self.frame_read_guard(frame, offset, out.len());
                 guard.copy_read_into(offset, out);
             }
         }
@@ -295,7 +310,7 @@ impl View {
         frame.charge.ensure_write()?;
         if entry.matches(frame.base, Translation::VALID) {
             entry.tag |= Translation::RESIDENT;
-            cell.set(entry);
+            self.install_translation(entry);
         }
         Ok(())
     }
@@ -369,6 +384,17 @@ impl View {
     }
     #[inline]
     pub(super) fn write_resident_fragment(&self, frame: &Frame, offset: usize, input: &[u8]) {
+        if !input.is_empty() && self.raw_frame(frame) {
+            let mut entry = self.translations.entry(frame.base).get();
+            if entry.matches(frame.base, Translation::VALID) {
+                if entry.tag & Translation::CANONICAL == 0 { entry = self.qualify_software_read(entry, offset, input.len()); }
+                if entry.cpu & Translation::RAW != 0 {
+                    self.grant_raw_write(frame, entry);
+                    unsafe { crate::raw::copy(input.as_ptr(), (entry.read_data as *mut u8).add(offset), input.len()); }
+                    return;
+                }
+            }
+        }
         if self.hardware_mode {
             let mut raw = frame
                 .bytes
@@ -402,8 +428,13 @@ impl View {
                 true,
             ));
         }
+        if frame.bytes.mutable().is_some_and(|page| page.raw_compatible() && !page.has_reservations()) {
+            // A legacy software monitor on a non-raw View must invalidate raw
+            // cached selection at the next complete idle admission.
+            self.snapshot.striped_tlb_epoch.store(self.snapshot.tlb_epoch.load(Ordering::Relaxed).wrapping_sub(1), Ordering::Relaxed);
+        }
         let guard = self.frame_guard(frame, offset, len);
-        let value = operation(guard.read(offset, len));
+        let value = guard.with_read(offset, len, operation);
         Ok((
             value,
             (frame.bytes.identity as u128) << 64 | guard.reservation(offset / 16) as u128,
@@ -430,7 +461,7 @@ impl View {
             return Ok((false, true));
         }
         self.ensure_resident(frame, address)?;
-        if !operation(guard.write(offset, len)) {
+        if !guard.with_write(offset, len, operation) {
             return Ok((false, true));
         }
         self.changed(frame, &mut guard, offset, len);
@@ -439,6 +470,13 @@ impl View {
 }
 
 impl CpuMemory for View {
+    fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
+        if self.hardware_mode || self.userfaults_active() { return None; }
+        let frame = self.frame(address & 0x00ff_ffff_ffff_ffff, Access::Read).ok()?;
+        if frame.backed || frame.error.is_some() || frame.bytes.source.is_some() { return None; }
+        self.retire_raw_page(frame.base);
+        frame.bytes.mutable()?.data_token()
+    }
     fn interpreter_stable(&self) -> bool {
         !self.hardware_mode && !self.userfaults_active()
     }
@@ -471,7 +509,7 @@ impl CpuMemory for View {
                     || !frame.charge.write_ready()
                     || self.snapshot.account.pressure_possible()
                     || crate::CgroupMemoryTarget::active()
-                    || self.private_mode != PrivateMode::Exclusive))
+                    || (self.private_mode != PrivateMode::Exclusive && !(self.raw_frame(frame)))))
         {
             return None;
         }
@@ -482,7 +520,7 @@ impl CpuMemory for View {
             }
             bytes.as_ptr().cast_mut()
         } else {
-            if self.private_mode as u8 & frame.private_access == 0 {
+            if self.private_mode as u8 & frame.private_access == 0 && !(self.raw_frame(frame)) {
                 return None;
             }
             let storage = frame.bytes.mutable()?;
@@ -491,7 +529,7 @@ impl CpuMemory for View {
                     let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
                     self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
                     // Materialize zero storage inside the canonical private guard.
-                    let _ = guard.write(0, PAGE_SIZE as usize);
+                    guard.copy_write_from(0, &[]);
                 }
             } else {
                 frame.charge.note_zero_read();
@@ -511,6 +549,7 @@ impl CpuMemory for View {
             },
             write: if write { pointer } else { std::ptr::null_mut() },
             stable,
+            writer: if write { frame.bytes.mutable()?.writer() } else { crate::PageWriter::NONE },
         })
     }
 
@@ -573,6 +612,11 @@ impl CpuMemory for View {
         len: usize,
         operation: impl FnOnce(&[u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
+        if self.raw_concurrent(address) {
+            let mut bytes = crate::ordered::Operand([0; 8]);
+            self.read(address, &mut bytes.0[..len])?; self.fence(Ordering::Acquire);
+            return Ok((operation(&bytes.0[..len]), false));
+        }
         if !crate::ordered::valid(len) {
             return Err(MemoryError::InvalidRange);
         }
@@ -587,6 +631,12 @@ impl CpuMemory for View {
         len: usize,
         operation: impl FnOnce(&mut [u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
+        if self.raw_concurrent(address) {
+            if !crate::ordered::valid(len) { return Err(MemoryError::InvalidRange); }
+            let mut bytes = crate::ordered::Operand([0; 8]); let value = operation(&mut bytes.0[..len]);
+            self.fence(Ordering::Release); self.write(address, &bytes.0[..len])?;
+            return Ok((value, false));
+        }
         if !crate::ordered::valid(len) {
             return Err(MemoryError::InvalidRange);
         }
@@ -645,10 +695,12 @@ impl CpuMemory for View {
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_direct_span(&mut self, address: u64, len: usize, write: bool) -> Option<usize> {
+        if write && self.raw_range(address, len) { return None; }
         unsafe { crate::cpu_memory::direct_span(self, address, len, !write, write) }
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_direct_read_write_span(&mut self, address: u64, len: usize) -> Option<usize> {
+        if self.raw_range(address, len) { return None; }
         unsafe { crate::cpu_memory::direct_span(self, address, len, true, true) }
     }
     #[cfg(feature = "native-code")]
@@ -674,7 +726,7 @@ impl CpuMemory for View {
             return None;
         }
         let cpu = if entry.cpu != 0 {
-            entry.cpu
+            entry.cpu & !3
         } else if frame.root_frame == usize::MAX {
             {
                 let guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
@@ -702,6 +754,7 @@ impl CpuMemory for View {
             self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
         }
         Some(crate::NativePage {
+            writer: if write { frame.bytes.mutable()?.writer() } else { crate::PageWriter::NONE },
             base,
             read: if frame.permissions.read { cpu } else { 0 },
             write: if writable { cpu } else { 0 },
@@ -817,8 +870,8 @@ impl CpuMemory for View {
         let value = if let Some(bytes) = &frame.bytes.constant {
             operation(&bytes[offset..offset + len])
         } else {
-            let guard = self.frame_guard(frame, offset, len);
-            operation(guard.read(offset, len))
+            let guard = self.frame_read_guard(frame, offset, len);
+            guard.with_read(offset, len, operation)
         };
         Ok((value, true))
     }
@@ -837,7 +890,7 @@ impl CpuMemory for View {
         // Match native/CPU writes: invalidate reservations and code even when
         // the external callback unwinds. No borrow escapes this call.
         self.changed(frame, &mut guard, offset, len);
-        Ok((operation(guard.write(offset, len)), true))
+        Ok((guard.with_write(offset, len, operation), true))
     }
     fn cpu_store_chunk<T>(
         &mut self,
@@ -936,7 +989,14 @@ impl CpuMemory for View {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         if N != 0 && N <= PAGE_SIZE as usize - offset {
-            let entry = self.operand_translation(address, Access::Write)?;
+            let mut entry = self.operand_translation(address, Access::Write)?;
+            if entry.tag & Translation::CANONICAL == 0 && self.raw_enabled {
+                let frame = self.snapshot.frame_token(entry.frame);
+                if self.raw_frame(frame) {
+                    self.ensure_resident(frame, address)?;
+                    entry = self.qualify_software_read(self.translations.entry(frame.base).get(), offset, N);
+                }
+            }
             if matches!(N, 1 | 2 | 4 | 8 | 16)
                 && (self.software_write_entry(entry, offset, bytes)
                     || self.mmu_write_entry(entry, offset, bytes))
@@ -950,7 +1010,7 @@ impl CpuMemory for View {
                 frame.charge.ensure_write()?;
                 let mut ready = entry;
                 ready.tag |= Translation::RESIDENT;
-                self.translations.entry(frame.base).set(ready);
+                self.install_translation(ready);
             }
             self.write_resident_fragment(frame, offset, &bytes);
             Ok(())
@@ -1035,15 +1095,32 @@ impl CpuMemory for View {
             frame.bytes.instruction_revision(),
         ))
     }
+    fn raw_concurrent(&self, address: u64) -> bool {
+        self.frame(address & 0x00ff_ffff_ffff_ffff, Access::Read).ok().is_some_and(|frame| self.raw_frame(frame))
+    }
+    fn atomic_op(&mut self, address: u64, len: usize, operation: crate::AtomicOp) -> Result<u128, MemoryError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.raw_concurrent(address) { return self.raw_atomic(address, len, operation); }
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) { return Err(MemoryError::InvalidRange); }
+        if !address.is_multiple_of(len as u64) { return Err(MemoryError::Alignment(address)); }
+        self.atomic_update_guarded::<true, _>(address, len, |bytes| {
+            let mut value = [0; 16]; value[..len].copy_from_slice(bytes);
+            let old = u128::from_le_bytes(value); let (next, written) = operation.apply(old, len);
+            if written { bytes.copy_from_slice(&next.to_le_bytes()[..len]); } (old, written)
+        })
+    }
     fn atomic_update<T>(
         &mut self,
         address: u64,
         len: usize,
         update: impl FnOnce(&mut [u8]) -> (T, bool),
     ) -> Result<T, MemoryError> {
+        assert!(!self.raw_concurrent(address), "opaque atomic callback violates raw epoch admission");
         self.atomic_update_guarded::<true, T>(address, len, update)
     }
     fn exclusive_read(&mut self, address: u64, out: &mut [u8]) -> Result<u128, MemoryError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.raw_concurrent(address) { return self.raw_exclusive_read(address, out); }
         self.with_exclusive_read(address, out.len(), false, |bytes| {
             out.copy_from_slice(bytes)
         })
@@ -1055,6 +1132,8 @@ impl CpuMemory for View {
         bytes: &[u8],
         token: Option<u128>,
     ) -> Result<bool, MemoryError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.raw_concurrent(address) { return self.raw_exclusive_write(address, bytes, token); }
         self.with_exclusive_write(address, bytes.len(), token, false, |out| {
             out.copy_from_slice(bytes);
             true
