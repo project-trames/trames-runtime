@@ -22,14 +22,19 @@ remain supported. Ordinary accesses never parse configuration.
 
 ## Ordered implementation status
 
-| Track | Subphases | Status |
+| Track | Subphases | Current outcome |
 | --- | --- | --- |
-| 1 VFS | 0 baseline; 1 logical WAL/deferred durability; 2 hostfs; 3 small I/O; 4 structure | Phases 0–4 delivered; original performance misses retained |
-| 2 memory | 2A stable direct read; 2B-1 striped ownership; 2B-2 audited shared raw | 2A / 2B-1 delivered; 2B-2 canonical foundation delivered, unleased zero-RMW gap retained |
-| 3 JIT | 3.5A span hit/group/heat; B pointer windows; C local register promotion; D shared CFG | 3.5A/B/C delivered; D pending |
-| 4 interpreter | 4.5A shared static handlers; B checked dispatch; C qualified shared data rows | Pending |
-| 5 thunk/Vulkan | 5.5A recording; B trustworthy page observations; C native continuation | Pending |
-| 6 engineering | explicit arithmetic audit; release A/B; configuration; touched-file splits | Pending |
+| 1 VFS | 0–4 | Delivered; hostfs/IO performance misses and cold sync costs retained |
+| 2 memory | 2A / 2B-1 / 2B-2 | Implemented; complete unleased shared zero-RMW remains open |
+| 3 JIT | 3.5A/B/C/D | Delivered; last full microgate10/12, gzip1.70x goal missed |
+| 4 interpreter | 4.5A/B; optionalC assessed | Shared handlers/checked callbacks delivered; unleased shared rows not implemented; final text passes64KiB, misses50KiB |
+| 5 thunk/Vulkan | 5.5A/B/C | Partial implementations delivered; true dirty tokens/no-exit continuation and numeric misses remain |
+| 6 engineering | 6A audit / 6B coarse controls / 6C structure | 6B/C delivered; global overflow checks remain true, no false-profile A/B |
+
+[Final all-track delivery/gap/regression/rollback matrix](../validation/next-round-outcome-20261130.md).
+All phase work has been implemented or explicitly assessed for this round; this
+is not a claim every proposed feature or numerical goal was achieved. Earlier
+progress sections below preserve their original chronology.
 
 ## Corrections that must survive implementation
 
@@ -452,3 +457,29 @@ GuardedB2 .9381x and empty-record regressions retained, causes unproved. Both-ho
 on/off units, driver26/12+off coherent1/1, native157/differential159, interpreter84,
 four products+iOS pass. Strict memory lint retains only old items-after-test
 exception until6C. [Migration/receipts/costs](../validation/engineering-6b-20261130.md). Continue6C/final index.
+
+
+## Engineering6C delivered / final engineering closure
+
+Five touched files' inline test bodies externalized with exact SHA/reconstruction
+proof, unchanged571 conformance tests and explicit original child paths. Both-host
+moved tests/compilation pass, Linux17 nativeJIT tests pass. All-target memory lint
+now strict without old exceptions. Production bodies unchanged;6B product/iOS/
+throughput checks reused. Final normalized text refresh Apple+51744B/Linux+51280B,
+strict64KiB passes, desired50KiB stillmisses544/80B. Process6250/Direct3266/nativeJIT
+4014 lines remain; progressive split only. [Proof, receipts and costs](../validation/engineering-6c-20261130.md).
+All six tracks have been implemented/assessed for this round; performance misses
+and incomplete protocols remain explicitly open, not silently passed.
+
+
+## Engineering6C delivered / final engineering closure
+
+Five touched files' inline test bodies externalized with exact SHA/reconstruction
+proof, unchanged571 conformance tests and explicit original child paths. Both-host
+moved tests/compilation pass, Linux17 nativeJIT tests pass. All-target memory lint
+now strict without old exceptions. Production bodies unchanged;6B product/iOS/
+throughput checks reused. Final normalized text refresh Apple+51744B/Linux+51280B,
+strict64KiB passes, desired50KiB stillmisses544/80B. Process6250/Direct3266/nativeJIT
+4014 lines remain; progressive split only. [Proof, receipts and costs](../validation/engineering-6c-20261130.md).
+All six tracks have been implemented/assessed for this round; performance misses
+and incomplete protocols remain explicitly open, not silently passed.

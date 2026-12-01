@@ -1,0 +1,85 @@
+{
+  "baseline_runtime": "964f80780b41c5ae99acc0f2eb569e9247adda52",
+  "files": [
+    {
+      "owner": "crates/trames-session/src/process.rs",
+      "destination": "crates/trames-session/src/process/tests.rs",
+      "test_body_sha256": "cb1ccae44ad2d285514244cb8f9892a9f878d1d3e33da7341744128191b60304",
+      "body_bytes": 170229,
+      "before_sha256": "26048187532e2e0fa1ffa63d0919460018047bc3dddaa0cad6399da707bad4d2",
+      "after_sha256": "49f878265f3740707a1c1d30dc96568e40cbb7639f46917bafb5c120f283be4b",
+      "before_lines": 10454,
+      "after_lines": 6250,
+      "unchanged_prefix_sha256": "fe417f595544efd8a4e256010e824685b8efa9db595f2971912550f97d01ba3a",
+      "module_name": "tests",
+      "visibility_changes": 0,
+      "notes": "Exact owner reconstructed by inline substitution; child module paths preserved.",
+      "destination_sha256": "21951a5ec7014bb7e382572a47065fce296671785da8edc14ed98882f0a33440"
+    },
+    {
+      "owner": "crates/trames-session/src/workers.rs",
+      "destination": "crates/trames-session/src/workers/tests.rs",
+      "test_body_sha256": "14a3561038854b064e374d89e6de68ca56dc871f463af0f84c432bf06ecf9a0e",
+      "body_bytes": 159417,
+      "before_sha256": "93f51fd7a59ea9ce1c6642a262f9e55723ea76f7fcd5d2294a51ace5d2411d18",
+      "after_sha256": "f07bea98a9d01032efb1841f8aaa3bd12d459d647130b16e06574f6d590b0399",
+      "before_lines": 5513,
+      "after_lines": 1666,
+      "unchanged_prefix_sha256": "fb2a3a7d4c956259fab3aa3e0b30cdb93da90f370afb0c2d1ef57e8eebc33575",
+      "module_name": "tests",
+      "visibility_changes": 0,
+      "notes": "Two explicit child path attributes preserve original physical files/module hierarchy. Removing only these attributes gives byte-identical original test body; no function body changes.",
+      "destination_sha256": "a60ab692484ad563a147b22aa253b295cabd6ce932cacadd3b5091dfb2b65e9f",
+      "path_attributes_added": [
+        "tests/aio_exit_tests.rs",
+        "tests/signal_delivery_tests.rs"
+      ]
+    },
+    {
+      "owner": "crates/trames-linux/src/direct.rs",
+      "destination": "crates/trames-linux/src/direct/tests.rs",
+      "test_body_sha256": "0bacba2affe0044f21e015e2aa59d47254b85b0594052f9d5042aab07b944ded",
+      "body_bytes": 99518,
+      "before_sha256": "2c2b0295884424388eaa54aa731265a32ec17152dab5e0f82401219e8717014f",
+      "after_sha256": "8e590dc38121fb893796b2f3064db5f5b92465004e04b3575c1ba3f8ebae9b88",
+      "before_lines": 5666,
+      "after_lines": 3266,
+      "unchanged_prefix_sha256": "8ab2465de29ffb7c7d959bc641017d10c98941bc877f79a3e55d3db8e4e5dadb",
+      "module_name": "tests",
+      "visibility_changes": 0,
+      "notes": "Exact owner reconstructed by inline substitution; child module paths preserved.",
+      "destination_sha256": "b6c0897214828fe3abb9cefae7f7021a34cf67cccc03d5fcb7609d6608f67e8e"
+    },
+    {
+      "owner": "crates/trames-jit/src/native.rs",
+      "destination": "crates/trames-jit/src/native/tests.rs",
+      "test_body_sha256": "5f981234741ea32ba04b17e2b005a0c719e62dc6fcd67a1480888dab6a7f71a7",
+      "body_bytes": 26042,
+      "before_sha256": "ffb72cc201840e1d28fe8bc0a4ecf9781d2645c86e0c0c09be9fc30b07991813",
+      "after_sha256": "faf9f149fa95c674f613dcfbcbd435c770f6ce8eaa5f459942ca5db917fc3284",
+      "before_lines": 4646,
+      "after_lines": 4014,
+      "unchanged_prefix_sha256": "861e8fb701bf5dfe2b827683fd89a74a9d431d2f3cfb43adab6d4287bb0047de",
+      "module_name": "tests",
+      "visibility_changes": 0,
+      "notes": "Exact owner reconstructed by inline substitution; child module paths preserved.",
+      "destination_sha256": "872c1af9176d256bf7cedb42c2410b572e1b8bb88162c25571450d90e621674f"
+    },
+    {
+      "owner": "crates/trames-memory/src/parallel/native.rs",
+      "destination": "crates/trames-memory/src/parallel/native/tests.rs",
+      "test_body_sha256": "04468a5ca514fb09a5a6788558beec1acbaa1976a4292f5872f0a708de7bdc82",
+      "body_bytes": 14353,
+      "before_sha256": "985c975696bd22620b1fcc66230949cdfa9c2496b34d10b2175c67ff6de671ef",
+      "after_sha256": "4569f6cd92dcabdf8cb7f863622d4567e98f5c9db5d8c87869b9a02ecb57c1a5",
+      "before_lines": 931,
+      "after_lines": 569,
+      "unchanged_prefix_sha256": "533d3c251fe29d622921ef9c4e8b82715f78528bdf5e60d7307a008464a623bf",
+      "module_name": "tests",
+      "visibility_changes": 0,
+      "notes": "Bench-only impl precedes external test declaration, body unchanged.",
+      "destination_sha256": "280349e70cd33b773c0b6bcc73ae8d639de7891dba6837bee8842a17de960e89",
+      "unchanged_bench_impl_sha256": "16d57c55dbd0966ab57b56e4fd4f6b9e504962ec8efa9b560d5380515408d00e"
+    }
+  ]
+}
