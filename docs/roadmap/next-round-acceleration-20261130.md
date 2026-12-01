@@ -418,3 +418,11 @@ negative controls retained. Largegzip350.596→352.107ms,2.622x native misses1.7
 Session/DataTlb/BiasTlb/Span retention and directIBTC continuation unimplemented;
 op79 writes guest memory. Costs, failures, rollback and scope in [receipt](../validation/thunk-55c-20261130.md).
 Continue Track6 engineering closure.
+
+
+## Engineering 6A audit gate
+
+Selected security arithmetic sites inspected; global release overflow checks
+remain true because cross-object journal/residency/descriptor bounds are not
+fully proved. No false-profile A/B or claimed gain. [Concrete outstanding
+proof obligations](../validation/engineering-6a-20261130.md). Continue6B/6C, retain this implementation gap.

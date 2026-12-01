@@ -1,0 +1,20 @@
+{
+  "review_kind": "Selected boundary and arithmetic sites, not exhaustive all-functions proof",
+  "source_sha256": {
+    "crates/trames-memory/src/lib.rs": "c92b0d590dfc0559340aa6d7742f0fadc923453450a918fa2d37a9fa0fa8e029",
+    "crates/trames-memory/src/residency.rs": "347835e43cc390fd6bafbddb49ccadfe6319df0b9d6a3c3edc4545833fd93b5c",
+    "crates/trames-memory/src/cgroup_memory.rs": "8e79b5b91cfcf3a0e039a8ece7efb9651af7d058f7c3a734d9fa29eaa1e022cb",
+    "crates/trames-memory/src/cgroup_memory/reservation.rs": "8e617c94624d78b03c9d6145ef638e25920445e0b0c06062b7163c6b50aebefb",
+    "crates/trames-memory/src/cpu_memory.rs": "a4ca29208c542b2b38e420d20e9afa118eaae1aecbf678089376809b7ed7a119",
+    "crates/trames-memory/src/user_copy.rs": "0137c6efb4b14d14a3590a965d5e88a8695854f84b6c951a3cf799d7fc610d0d",
+    "crates/trames-memory/src/process_transfer.rs": "b2bea127545c5bf83f430c1968f9c52367065b639eb91cb3bc9e6ae23dbe0614",
+    "crates/trames-vfs/src/file_work.rs": "8475c83138ca29a7f54e625f7bafb4901e168be92a8668da2c9913a47c642680",
+    "crates/trames-vfs/src/file_work/read.rs": "7bbaf3ea81177d5799f79c78857ea896dcbe4f456afb85d75fca91698d2a947f",
+    "crates/trames-vfs/src/file_work/write.rs": "3098b943cc18b3dabeb26285bbcef748d167eca3c89ec150c734a0823fac1d7b",
+    "crates/trames-vfs/src/storage/journal.rs": "cf0a75018732096283afdeb97b304dfba7d0e2890774b95fec78b0cf83a8e59f",
+    "crates/trames-vfs/src/storage/wal.rs": "b02e59ea312a49f93014b54a393784c9fcd19a92537f0f517b32489b10a2cced",
+    "crates/trames-vulkan/src/backend/descriptors.rs": "253a6bf0218780e0bd6ca9ac3c9532b24ebb82ca8c325c38b4880a934d1f4386",
+    "crates/trames-shared/src/lib.rs": "d4c61d6e065e5f144ec991ecc0aa82c87c7e6c7f24616d8d3a39039a9063a917",
+    "crates/trames-linux/src/direct.rs": "2c2b0295884424388eaa54aa731265a32ec17152dab5e0f82401219e8717014f"
+  }
+}
