@@ -38,12 +38,7 @@ pub(in crate::backend) struct Slots {
 }
 impl Slots {
     pub(in crate::backend) fn new(layout: Rc<Object>, variable: u32) -> Self {
-        static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *FLAT.get_or_init(|| {
-            std::env::var("TRAMES_VULKAN_DESCRIPTOR_SLOTS").map_or(true, |v| {
-                !matches!(v.as_str(), "0" | "false" | "off" | "sparse")
-            })
-        });
+        let enabled = crate::acceleration::enabled();
         let store = (|| {
             if !enabled {
                 return None;

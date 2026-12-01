@@ -49,11 +49,7 @@ impl Pool {
         if !matches!(kind, Kind::CommandPool | Kind::DescriptorPool) {
             return None;
         }
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| {
-            std::env::var("TRAMES_VULKAN_POOL_INDEX")
-                .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-        }) {
+        if !crate::acceleration::enabled() {
             return None;
         }
         Some(Box::new(Self {

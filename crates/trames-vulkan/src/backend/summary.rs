@@ -3,11 +3,7 @@
 //! visits command buffers and current sets, never a complete static resource DAG.
 use super::*;
 pub(super) fn enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("TRAMES_VULKAN_SUBMISSION_SUMMARIES")
-            .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-    })
+    crate::acceleration::enabled()
 }
 /// Bound buffers/images are immutable after admission. Views and framebuffers
 /// have a fixed structural closure; shaders/layouts/pipelines own no guest RAM.

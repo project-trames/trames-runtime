@@ -241,10 +241,7 @@ impl View {
             state,
             offset,
             len,
-            !self.snapshot.lazy_versions
-                || frame.has_backing
-                || self.snapshot.hardware
-                || self.hardware_mode,
+            frame.has_backing || self.snapshot.hardware || self.hardware_mode,
         );
         if len != 0
             && frame.root_frame == usize::MAX
@@ -266,8 +263,7 @@ impl View {
     }
     #[inline]
     pub(super) fn native_write_published(&self, frame: &Frame) -> bool {
-        self.snapshot.idempotent_exports
-            && !frame.permissions.execute
+        !frame.permissions.execute
             && frame.bytes.dirty.load(Ordering::Relaxed) == u64::MAX
             && frame
                 .bytes
@@ -636,7 +632,7 @@ impl CpuMemory for View {
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_direct_page(&mut self, address: u64, write: bool) -> Option<crate::DirectPage> {
-        if !crate::acceleration::direct_exports() {
+        if !crate::acceleration::fast_paths() {
             return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
         }
         let page = unsafe { self.interpreter_page(address, write) }?;

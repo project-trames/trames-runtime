@@ -208,16 +208,8 @@ impl CoherentBytes {
             return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into());
         }
         bytes.resize(size, 0);
-        static WORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let words = *WORDS.get_or_init(|| {
-            std::env::var("TRAMES_VULKAN_COHERENT_WORDS")
-                .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-        });
-        static PAGE_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let page_skip = *PAGE_SKIP.get_or_init(|| {
-            std::env::var("TRAMES_VULKAN_COHERENT_PAGE_SKIP")
-                .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-        });
+        let words = crate::acceleration::enabled();
+        let page_skip = crate::acceleration::enabled();
         Ok(Self {
             bytes,
             budget,
@@ -684,7 +676,7 @@ mod tests {
     #[test]
     fn hardware_coherent_transfers_use_cpu_bytes_without_revoking_hardware() {
         use std::{cell::UnsafeCell, sync::atomic::AtomicUsize};
-        use trames_memory::{HardwareStorage, Permissions, PAGE_SIZE};
+        use trames_memory::{HardwareStorage, PAGE_SIZE, Permissions};
         struct Storage {
             bytes: Box<UnsafeCell<[u8; PAGE_SIZE as usize]>>,
             borrows: AtomicUsize,

@@ -426,3 +426,29 @@ Selected security arithmetic sites inspected; global release overflow checks
 remain true because cross-object journal/residency/descriptor bounds are not
 fully proved. No false-profile A/B or claimed gain. [Concrete outstanding
 proof obligations](../validation/engineering-6a-20261130.md). Continue6B/6C, retain this implementation gap.
+
+
+## Engineering6B delivered
+
+17 fine environment variables removed with no aliases; Snapshot loses3 policy
+bools/hot branches; stable rows/reuse/version/export policy fixed. Memory/VFS
+coarse controls retained, Vulkan onecoarse control added. CPU manifest flags and
+diagnostics stay. Process-level scope and full rollback limits explicit. Four
+cohorts112 processes, all checksums match; Apple original4-workerB3 .9023x,
+GuardedB2 .9381x and empty-record regressions retained, causes unproved. Both-host
+on/off units, driver26/12+off coherent1/1, native157/differential159, interpreter84,
+four products+iOS pass. Strict memory lint retains only old items-after-test
+exception until6C. [Migration/receipts/costs](../validation/engineering-6b-20261130.md). Continue6C/final index.
+
+
+## Engineering6B delivered
+
+17 fine environment variables removed with no aliases; Snapshot loses3 policy
+bools/hot branches; stable rows/reuse/version/export policy fixed. Memory/VFS
+coarse controls retained, Vulkan onecoarse control added. CPU manifest flags and
+diagnostics stay. Process-level scope and full rollback limits explicit. Four
+cohorts112 processes, all checksums match; Apple original4-workerB3 .9023x,
+GuardedB2 .9381x and empty-record regressions retained, causes unproved. Both-host
+on/off units, driver26/12+off coherent1/1, native157/differential159, interpreter84,
+four products+iOS pass. Strict memory lint retains only old items-after-test
+exception until6C. [Migration/receipts/costs](../validation/engineering-6b-20261130.md). Continue6C/final index.

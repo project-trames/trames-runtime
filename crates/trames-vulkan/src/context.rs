@@ -161,13 +161,7 @@ impl Context {
             backend: Mutex::new(OwnedBackend(backend)),
             available: Arc::default(),
             display: display.clone(),
-            quiet_unlock: cfg!(target_arch = "aarch64") && {
-                static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ENABLED.get_or_init(|| {
-                    std::env::var("TRAMES_VULKAN_QUIET_UNLOCK")
-                        .map_or(true, |s| !matches!(s.as_str(), "0" | "false" | "off"))
-                })
-            },
+            quiet_unlock: cfg!(target_arch = "aarch64") && crate::acceleration::enabled(),
             retirement: Mutex::default(),
         });
         display.register_context(&(inner.clone() as Arc<dyn crate::display::SuspensionFence>));
@@ -242,7 +236,7 @@ impl Context {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
-    use trames_memory::{Memory, Permissions, PAGE_SIZE};
+    use trames_memory::{Memory, PAGE_SIZE, Permissions};
     struct Unlocked(Context, mpsc::Sender<()>);
     impl trames_shared::IoWake for Unlocked {
         fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {

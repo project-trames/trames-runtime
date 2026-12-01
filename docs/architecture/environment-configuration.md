@@ -230,37 +230,34 @@ run before returning to the existing worker control/timer checks; finite credit
 continues there without a new quantum or discarded instructions. Video/audio,
 asynchronous GPU waits and source checkpoints retain their original dispatch.
 
-Memory allocation/export switches are cold **host process** environment options:
-`TRAMES_MEMORY_ANONYMOUS_WINDOWS=0` restores the old physical-slot eligibility
-(4KiB native-code CPU aliases); default-on extends contiguous physical windows
-to Apple 16KiB pages and interpreter-only builds. `TRAMES_MEMORY_DIRECT_EXPORTS=0`
-restores protected-only page/span admission for JIT bounded scalar/region paths.
-Default-on software DirectPage loans reuse interpreter permissions and private
-ownership, with per-access page bounds in generated scalar code. These values
-are cached at startup; they do not add ordinary load/store checks. Interpreter
-software loans retain their existing flag and behavior. Variable-length MOPS and
-NativeOperand remapping continue to require protected aliases. These two host
-switches are process-wide, rather than per-VM manifest flags.
+## Subsystem acceleration rollback (engineering6B)
 
+Cold host-process options, default on, sampled once on first admission:
 
-Additional cold host-process memory options (cached on first use):
+- `TRAMES_MEMORY_FAST_PATHS=0`: disables stable RAM read pointers, striped
+  admission, anonymous export windows and direct software exports together.
+- `TRAMES_VULKAN_FAST_PATHS=0`: selects original tree/sparse descriptor stores,
+  retain scans, pool scans, byte coherent merge, no clean tokens/summaries,
+  original fence/import policy and mutex unlock wake behavior together.
+- `TRAMES_VFS_FAST_PATHS=0`: retains its hostfs/read-buffer rollback behavior;
+  ordinary storage durability remains deferred. No switch enables per-op fsync.
 
-- `TRAMES_MEMORY_VIEW_TLB_SLOTS`: 256, 512, 1024, 2048 or 4096; default 2048.
-  Invalid values select the default. Software View tables use this capacity;
-  hardware snapshots and the coordinator retain 256. A row is 24 bytes, so the
-  default box is 48KiB. Selecting 1024 uses 24KiB, and 256 uses 6KiB.
-- `TRAMES_MEMORY_TLB_REUSE=0` disables snapshot-local box/hot-row recycling.
-  Default on retains up to 64 actor tables per snapshot. Snapshot epoch and
-  hardware-mode changes clear incompatible rows before reuse.
-- `TRAMES_MEMORY_IDEMPOTENT_EXPORTS=0` restores full dirty/monitor publication
-  on every private write-page export. Default on skips repeated publication only
-  for fully dirty, non-executable private pages with no initialized monitor.
-  Ordinary stores, executable invalidation and monitored writes retain their
-  existing protocol. This flag is read at snapshot admission, not per store.
+`0`, `false`, `off` disable; other/missing values enable. These are process
+options, **not per-environment manifest fields**; CPU `[flags]` above remain
+per environment. Native timing, Vulkan trace/library selection and CPU statistics
+remain separate diagnostics. Changing a process option requires process restart.
 
-`TRAMES_MEMORY_LAZY_VERSIONS=0` restores eager ConcurrentPage version updates;
-default on skips them only for anonymous data writes with no code/backing/hardware
-observer and no software monitor in the actual written 64B regions. The option
-is captured in Snapshot at admission. Existing public SharedPage slice writes
-still update versions. It is independent of repeated-export reuse: disabling both
-this option and TRAMES_MEMORY_IDEMPOTENT_EXPORTS restores both eager mechanisms.
+The former memory ANONYMOUS_WINDOWS, DIRECT_EXPORTS, VIEW_TLB_SLOTS, TLB_REUSE,
+IDEMPOTENT_EXPORTS, LAZY_VERSIONS variables and eleven Vulkan per-stage variables
+are removed with **no aliases**. Old names have no effect. Software View table
+capacity is fixed2048, hardware/coordinator256; stable TLB recycling, repeated
+export publication suppression and lazy version policy are unconditional and
+retain their original code/backing/monitor conditions. Three Snapshot bools and
+their hot branches are removed. Current translation rows are32B, so software
+boxes occupy64KiB, up to64 spare boxes per snapshot; capacities are not a memory
+reservation until allocated. No new ordinary-store counter/fence is introduced.
+
+For exact removed names, costs, process-vs-manifest scope and rollback limits see
+[configuration migration](acceleration-configuration.md). Historical per-phase
+receipts describe the controls at their recorded commits; they are not current
+configuration instructions.

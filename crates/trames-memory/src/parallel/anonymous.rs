@@ -77,7 +77,9 @@ impl Anonymous {
             for shard in range.pages.iter() {
                 for frame in shard.read().values() {
                     // SAFETY: only original uniquely owned private frames qualify.
-                    if unsafe { frame.prepare_stripes() } { invalidate(frame.base); }
+                    if unsafe { frame.prepare_stripes() } {
+                        invalidate(frame.base);
+                    }
                 }
             }
         };
@@ -434,7 +436,7 @@ impl Anonymous {
                     .or_insert_with(new_backing_identity);
             }
             let resident = r.store.get_with_slot(base, || {
-                let windows = crate::acceleration::anonymous_windows() || {
+                let windows = crate::acceleration::fast_paths() || {
                     #[cfg(feature = "native-code")]
                     {
                         self.cpu.available()

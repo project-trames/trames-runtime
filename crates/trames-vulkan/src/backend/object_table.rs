@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Owner-local generational handles. The ordinary bank is a single array probe;
 //! additional banks avoid imposing a million-object ceiling on host-managed use.
-use super::{BTreeMap, Ordering, Rc, DOMAIN};
+use super::{BTreeMap, DOMAIN, Ordering, Rc};
 const INDEX_BITS: u32 = 20;
 const CAPACITY: usize = 1 << INDEX_BITS;
 const GENERATIONS: u32 = (1 << (32 - INDEX_BITS)) - 1;
@@ -106,12 +106,7 @@ pub(super) struct ObjectTable<T> {
 }
 impl<T> Default for ObjectTable<T> {
     fn default() -> Self {
-        static SLAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let slab = *SLAB.get_or_init(|| {
-            std::env::var("TRAMES_VULKAN_OBJECT_TABLE").map_or(true, |v| {
-                !matches!(v.as_str(), "0" | "false" | "off" | "tree")
-            })
-        });
+        let slab = crate::acceleration::enabled();
         Self::new(slab)
     }
 }

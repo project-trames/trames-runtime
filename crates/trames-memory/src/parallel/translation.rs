@@ -130,43 +130,43 @@ impl Snapshot {
         let epoch = self.tlb_epoch.load(Ordering::Relaxed).wrapping_add(1);
         // One cold load/store, not an ordinary-access counter/RMW or fence.
         self.tlb_epoch.store(epoch, Ordering::Relaxed);
-        if epoch == 0 { self.tlbs.lock().clear(); }
+        if epoch == 0 {
+            self.tlbs.lock().clear();
+        }
         epoch
     }
     pub(super) fn take_tlb(&self) -> Table {
-        if self.reuse_tlb {
-            if let Some(mut retired) = self.tlbs.lock().pop() {
-                if retired.epoch != self.tlb_epoch.load(Ordering::Relaxed) || retired.hardware {
-                    retired.table.clear();
-                }
-                return retired.table;
+        if let Some(mut retired) = self.tlbs.lock().pop() {
+            if retired.epoch != self.tlb_epoch.load(Ordering::Relaxed) || retired.hardware {
+                retired.table.clear();
             }
+            return retired.table;
         }
         // Hardware execution keeps its original software metadata capacity.
         Table::new(if self.hardware {
             TRANSLATION_SLOTS
         } else {
-            crate::acceleration::view_tlb_slots()
+            2048
         })
     }
 }
 impl View {
     pub(super) fn retire_tlb(&mut self) {
-        if self.snapshot.reuse_tlb {
-            let table = std::mem::take(&mut self.translations); // empty Box allocates nothing
-            let mut spare = self.snapshot.tlbs.lock();
-            if spare.len() < 64 {
-                spare.push(Retired {
-                    table,
-                    epoch: self.cached_tlb_epoch,
-                    hardware: self.hardware_mode,
-                });
-            }
+        let table = std::mem::take(&mut self.translations); // empty Box allocates nothing
+        let mut spare = self.snapshot.tlbs.lock();
+        if spare.len() < 64 {
+            spare.push(Retired {
+                table,
+                epoch: self.cached_tlb_epoch,
+                hardware: self.hardware_mode,
+            });
         }
     }
     pub(super) fn clear_cached_page(&self, base: u64) {
         let row = self.translations.entry(base);
-        if row.get().matches(base, Translation::VALID) { row.set(Translation::EMPTY); }
+        if row.get().matches(base, Translation::VALID) {
+            row.set(Translation::EMPTY);
+        }
     }
     pub(super) fn clear_tlb(&mut self) {
         self.translations.clear();
@@ -194,9 +194,6 @@ mod tests {
     }
     #[test]
     fn unchanged_snapshot_reuses_hot_rows_without_sharing_live_cells() {
-        if !crate::acceleration::reuse_tlb() {
-            return;
-        }
         let (mut memory, mut registry, base) = source();
         let view = memory.parallel_view(&mut registry).unwrap();
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
@@ -326,9 +323,7 @@ mod tests {
             .unwrap()
             .bytes
             .instruction_revision();
-        if crate::acceleration::idempotent_exports() {
-            assert_eq!(after, before);
-        }
+        assert_eq!(after, before);
         assert_eq!(view.read_array::<8>(base), Ok(12u64.to_le_bytes()));
         let (_, token, _) = view.with_exclusive_read(base, 8, false, |_| ()).unwrap();
         let before = view
@@ -355,9 +350,8 @@ mod tests {
     #[test]
     fn layout_receipt() {
         println!(
-            "memory_p4_page_header bytes={} lazy_versions={}",
-            std::mem::size_of::<page::MutablePage>(),
-            crate::acceleration::lazy_versions()
+            "memory_p4_page_header bytes={} lazy_versions=true",
+            std::mem::size_of::<page::MutablePage>()
         );
         println!(
             "frame_offsets bytes={} charge={} base={} root={} permissions={} private={} error={} write_error={}",
@@ -370,12 +364,7 @@ mod tests {
             std::mem::offset_of!(Frame, error),
             std::mem::offset_of!(Frame, write_error)
         );
-        println!(
-            "memory_p3_flags slots={} reuse={} exports={}",
-            crate::acceleration::view_tlb_slots(),
-            crate::acceleration::reuse_tlb(),
-            crate::acceleration::idempotent_exports()
-        );
+        println!("memory_p3_flags slots=2048 reuse=true exports=true");
         println!(
             "memory_p3_layout View={} Frame={} Table={} Snapshot={} Anonymous={} Store={}",
             std::mem::size_of::<View>(),

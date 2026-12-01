@@ -964,7 +964,7 @@ impl CpuMemory for Memory {
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_direct_page(&mut self, address: u64, write: bool) -> Option<crate::DirectPage> {
-        if !crate::acceleration::direct_exports() {
+        if !crate::acceleration::fast_paths() {
             return unsafe { self.cpu_native_page(address, write) }.map(Into::into);
         }
         self.export_software_page::<true>(address, write)
@@ -1547,7 +1547,7 @@ mod direct_page_tests {
     use crate::{Permissions, parallel::Registry};
     #[test]
     fn serial_direct_writes_publish_revision_and_preserve_readonly_cow() {
-        if !crate::acceleration::direct_exports() {
+        if !crate::acceleration::fast_paths() {
             return;
         }
         let mut m = Memory::default();
@@ -1581,7 +1581,7 @@ mod direct_page_tests {
     }
     #[test]
     fn software_view_spans_keep_protected_exports_separate_and_reject_holes() {
-        if !crate::acceleration::direct_exports() {
+        if !crate::acceleration::fast_paths() {
             return;
         }
         let mut m = Memory::default();
@@ -1601,7 +1601,7 @@ mod direct_page_tests {
                 // The software pointer cannot acquire the protected API's certificate.
                 assert!(unsafe { s.cpu_native_page(0x2000, true) }.is_none());
             }
-            if crate::acceleration::anonymous_windows() {
+            if crate::acceleration::fast_paths() {
                 assert!(
                     unsafe { s.cpu_direct_span(0x2000, 2 * PAGE_SIZE as usize, true) }.is_some()
                 );
@@ -1638,7 +1638,7 @@ mod direct_page_tests {
     }
     #[test]
     fn readonly_worker_direct_export_never_grants_write_permission() {
-        if !crate::acceleration::direct_exports() {
+        if !crate::acceleration::fast_paths() {
             return;
         }
         let mut m = Memory::default();

@@ -143,11 +143,7 @@ impl Backend {
         let mut scratch = std::mem::take(&mut self.descriptor_scratch);
         scratch.track_sources = records.iter().any(|r| r[0] == 216);
         let result = (|| {
-            static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let enabled = *BATCH.get_or_init(|| {
-                std::env::var("TRAMES_VULKAN_DESCRIPTOR_BATCH_DRIVER")
-                    .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-            });
+            let enabled = crate::acceleration::enabled();
             for record in records {
                 // Vulkan applies all writes before all copies. Preserve legacy
                 // mixed packets by ending a segment before a write after a copy.

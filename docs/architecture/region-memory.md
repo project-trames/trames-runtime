@@ -1,5 +1,11 @@
 # Guarded guest memory regions
 
+> Configuration update: individual acceleration variables in this historical
+> architecture record were removed in engineering6B. Use the [current subsystem
+> controls and migration table](acceleration-configuration.md); old names have no
+> effect. Core CPU `[flags]` remain available.
+
+
 Owner direction: reduce the memory regression and coarse page exclusion. Ordinary
 guest races may produce different allowed results on different runs; the runtime
 does not invent a race error or deterministic global ordering. Synchronized

@@ -51,11 +51,7 @@ pub(super) struct Dependencies<T> {
 }
 impl<T> From<Vec<Rc<T>>> for Dependencies<T> {
     fn from(items: Vec<Rc<T>>) -> Self {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| {
-            std::env::var("TRAMES_VULKAN_RETAIN_INDEX")
-                .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-        });
+        let enabled = crate::acceleration::enabled();
         Self::new(items, enabled)
     }
 }

@@ -9,11 +9,7 @@ use std::alloc::{alloc_zeroed, dealloc};
 pub(super) const MAP_SHARED: u64 = 0x5348_4152_4544;
 
 pub(super) fn dedicated_imports_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("TRAMES_VULKAN_DEDICATED_IMPORTS")
-            .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-    })
+    crate::acceleration::enabled()
 }
 
 /// Only generic coherent driver allocations can acquire implementation padding.

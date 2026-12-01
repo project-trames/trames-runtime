@@ -662,7 +662,7 @@ fn executable_data_exports_keep_read_and_code_write_authority_separate() {
 
 #[test]
 fn lazy_anonymous_raw_runs_coalesce_without_a_native_code_requirement() {
-    if !crate::acceleration::anonymous_windows() { return; }
+    if !crate::acceleration::fast_paths() { return; }
     use crate::NativeMemory;
     thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     unsafe fn copy(dst:*mut u8,src:*const u8,len:usize) {

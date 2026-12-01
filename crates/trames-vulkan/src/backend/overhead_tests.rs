@@ -237,8 +237,7 @@ fn hardware_dedicated_small_buffers_import_complete_granules_without_native_dedi
 #[test]
 #[ignore = "requires a native Vulkan coherent-memory driver"]
 fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() {
-    let page_skip = std::env::var("TRAMES_VULKAN_COHERENT_PAGE_SKIP")
-        .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"));
+    let page_skip = crate::acceleration::enabled();
     let (mut b, mut m, _) = setup();
     let (buffer, memory, required) = host_buffer_memory(&mut b, &mut m, 4096, false);
     let dev = b.device_id;
@@ -513,8 +512,7 @@ fn hardware_descriptor_batch_calls_driver_once_and_copies_staged_immutable_sampl
     }
     UPDATE_CALLS.with(|c| c.set(0));
     ok(&mut b, &mut m, 250, &[dev, 0x5000, records.len() as u64]);
-    let rollback = std::env::var("TRAMES_VULKAN_DESCRIPTOR_BATCH_DRIVER")
-        .is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "off"));
+    let rollback = !crate::acceleration::enabled();
     UPDATE_CALLS.with(|c| assert_eq!(c.get(), if rollback { 100 } else { 1 }));
     let dst = b.object(destination, Kind::DescriptorSet).unwrap();
     for index in 0..100 {

@@ -49,11 +49,7 @@ const LIMIT: usize = 16_384;
 // grows its descriptor cache in batches of 100 after the first ten sets.
 const MAX_ALLOCATION: u64 = 64 << 20;
 fn private_fences_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("TRAMES_VULKAN_PRIVATE_FENCES")
-            .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "off"))
-    })
+    crate::acceleration::enabled()
 }
 static DOMAIN: AtomicU64 = AtomicU64::new(1);
 type Result<T> = std::result::Result<T, Failure>;

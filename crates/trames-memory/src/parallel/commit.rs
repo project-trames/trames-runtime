@@ -586,9 +586,6 @@ impl Memory {
         let mut snapshot = Snapshot {
             tlb_epoch: AtomicU64::new(0),
             tlbs: parking_lot::Mutex::new(Vec::new()),
-            reuse_tlb: crate::acceleration::reuse_tlb(),
-            idempotent_exports: crate::acceleration::idempotent_exports(),
-            lazy_versions: crate::acceleration::lazy_versions(),
             fast_reads: crate::acceleration::fast_paths(),
             striped_tlb_epoch: AtomicU64::new(u64::MAX),
             striped_anonymous_epoch: AtomicU64::new(u64::MAX),

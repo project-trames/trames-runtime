@@ -339,9 +339,9 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
         });
         assert_eq!(all.len(), sites.len());
-        assert_eq!(claim(&sites, &bound, 0x1000), None);
+        assert_eq!(claim(&sites, bound, 0x1000), None);
         for index in 0..512 {
-            assert!(find_site(&sites, &bound, 0x700000000004 + index * 4096).is_some());
+            assert!(find_site(&sites, bound, 0x700000000004 + index * 4096).is_some());
         }
     }
 }

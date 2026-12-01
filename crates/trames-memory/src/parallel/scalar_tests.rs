@@ -23,11 +23,7 @@ fn unmonitored_data_writes_keep_dirty_bytes_without_a_version_rmw() {
     }
     let frame = v.frame(BASE, Access::Read).unwrap();
     let after = frame.bytes.instruction_revision();
-    if crate::acceleration::lazy_versions() {
-        assert_eq!(after, before);
-    } else {
-        assert_ne!(after, before);
-    }
+    assert_eq!(after, before);
     assert_eq!(v.read_array::<8>(BASE), Ok(127u64.to_le_bytes()));
     assert_ne!(frame.bytes.dirty.load(Ordering::Relaxed), 0);
     // Public native slice writes retain the existing SharedPage version API.
@@ -126,9 +122,7 @@ fn a_monitor_does_not_add_version_rmw_to_unrelated_regions() {
         .unwrap()
         .bytes
         .instruction_revision();
-    if crate::acceleration::lazy_versions() {
-        assert_eq!(after, before);
-    }
+    assert_eq!(after, before);
     assert!(
         v.exclusive_write(BASE, &8u64.to_le_bytes(), Some(token))
             .unwrap()
