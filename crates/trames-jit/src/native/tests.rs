@@ -569,7 +569,7 @@
             (10001, 12, 23, 1000, 1000)
         );
         assert_eq!(cache.links[scalar.slot], native_edge);
-        let source = cache.handle(cache.cold.index[&(0x1000, 64, mode)]);
+        let source = cache.handle(cache.cold.index[&(0x1000, 64, mode, view.instruction_identity().0)]);
         assert_eq!(
             cache
                 .node(source)

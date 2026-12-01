@@ -32,7 +32,7 @@ fn exercise(words: &[u32], state: &Aarch64State, expected: &[u8], budget: u64, m
     m.write(0x10000, &original).unwrap();
     let mut cpu = Cpu::new(0, 0);
     cpu.restore_architectural_state(state);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     let mut bytes = vec![0; 0x20000];
     if mode == 0 {
         assert_eq!(finish(&mut cpu, &mut engine, &mut m, budget), 4);
@@ -185,7 +185,7 @@ fn absent_mops_faults_at_reached_pc_without_interpreter_entry() {
         for word in triple(base, 0, 1, 2) {
             let mut m = memory(&[0x91000529, word]);
             let mut cpu = Cpu::new(0x1000, 0x2800);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             assert!(matches!(
                 cpu.run_slice(&mut engine, &mut m, 64),
                 SliceOutcome::Fault(_)
@@ -231,7 +231,7 @@ fn mops_memory_faults_publish_the_real_stage_dirty_prefix_and_original_error() {
                 cpu.set_x(1, if base == 0x19c00400 { 0x83 } else { 0x10000 });
                 cpu.set_x(2, 12000);
                 cpu.set_x(9, 10);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 let result = cpu.run_slice(&mut engine, &mut m, 64);
                 let SliceOutcome::Fault(trames_engine::CpuFault::Memory { pc, error }) = result
                 else {
@@ -276,7 +276,7 @@ fn mops_writes_share_the_original_reservation_domain_without_clearing_read_only_
         cpu.set_x(0, 0x20000);
         cpu.set_x(1, if base == 0x19c00400 { 0x83 } else { 0x10000 });
         cpu.set_x(2, 16381);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(finish(&mut cpu, &mut engine, &mut m, 64), 4);
         assert_eq!(m.exclusive_read(0x10000, &mut bytes).unwrap(), source);
         assert_ne!(m.exclusive_read(0x20000, &mut bytes).unwrap(), destination);
@@ -325,7 +325,7 @@ fn mops_preserves_independent_top_bytes_and_zero_length_ignores_unmapped_operand
         cpu.set_x(18, 0xabff_ffff_ffff_ffff);
         cpu.set_x(17, 0xcdff_ffff_ffff_ffff);
         cpu.set_x(29, 0);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(finish(&mut cpu, &mut engine, &mut memory, 1), 4);
         assert_eq!(
             (cpu.x(18), cpu.x(17), cpu.x(29)),
@@ -366,7 +366,7 @@ fn revoked_private_mops_aliases_rejoin_checked_transport_without_interpreter_ent
         cpu.set_x(0, 0x20000);
         cpu.set_x(1, if base == 0x19c00400 { 0x83 } else { 0x10000 });
         cpu.set_x(2, 8197);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(finish(&mut cpu, &mut engine, &mut memory, 64), 4);
         assert_eq!(
             unsafe {

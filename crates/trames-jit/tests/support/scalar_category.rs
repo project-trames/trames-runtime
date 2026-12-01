@@ -110,7 +110,7 @@ fn every_llvm_scalar_selector_executes_or_rejects_absent_host_features_without_f
     }
     let mut a = memory(&[]);
     let mut b = memory(&[]);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     let mut count = 0;
     for (i, line) in EXECUTION.lines().enumerate() {
         let (raw, form) = line.split_once(' ').unwrap();
@@ -278,7 +278,7 @@ fn original_invalid_scalar_forms_fault_without_interpreter_or_warm_fetches_and_r
         let state = initial();
         let mut c = Cpu::new(0, 0);
         c.restore_architectural_state(&state);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         for attempt in 0..3 {
             let before = (m.fetches.get(), e.compilation_stats().blocks);
             // An absent-feature gate can fault before installing a descriptor.

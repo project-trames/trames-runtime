@@ -870,6 +870,15 @@ bytes, with the existing region and hardware-borrow gates. A store-level lock
 serializes only first extent admission against first page creation; normal byte
 operations add no range lock, ordinary barrier or new permission policy.
 
+Subpage wrappers forward their aligned offset through HardwareRange's page
+borrow hooks. Providers that do not implement a narrower gate retain the original
+complete-extent gate. KVM revokes only the borrowed 4 KiB hardware alias under
+the allocation's existing gate; nested page and complete-extent loans share that
+object's counts. Ending a complete-extent loan restores only gaps between pages
+with remaining loans, so borrowed bytes are never briefly made accessible. The
+canonical bytes, region ownership, lease notifications and guest permissions
+remain the same.
+
 Only architectural-ceiling local and aggregate budgets admit this path. Explicit
 resident-byte caps retain per-page admission. Native extent wrappers do not charge
 all virtual bytes: their owning account queries provider residency metadata when
@@ -1305,6 +1314,14 @@ base/width, valid operand aliases and spill-free allocation; required initial GP
 and NZCV loads precede LR. Already resident private RW anonymous CPU aliases retain
 ownership until native SC/exit. Unique serial pages, including pages previously
 promoted for software reservations, and proven exclusive worker epochs qualify.
+Frozen raw cohorts also qualify for the same closed window. Their existing
+checked raw write grant is enrolled before LR, and a `DirectPage` loan exposes
+only the exact decoded operand to the fixed-width LR/SC code. Other admitted
+guest actors retain ordinary ARM access and monitor interference; no Rust guest
+byte reference, region lock or new synchronization spans the window. The loan
+cannot be reused as a protected `NativeOperand` alias. Compilation recognizes
+the window even when private native exports are unavailable (for example under
+a cgroup context); the original Memory/View admission still decides execution.
 Original dirty/version publication precedes the loan. No region guard, callback,
 Rust frame traffic or service thread spans the hardware monitor. Exact LR and SC
 fault sites use the existing recovery registry, preserve the host frame and
@@ -1319,7 +1336,7 @@ remain dynamic memory boundaries; capability/encoding/allocation checks stay in
 cold compilation. The emitted window contains only original LR/SC and native ALU
 instructions between monitor creation and consumption.
 
-Shared pages, helpers, slice exits, callbacks, oversized/register-spilling windows
+Guarded shared pages, helpers, slice exits, callbacks, oversized/register-spilling windows
 and custom providers use native instruction fragments at the existing exclusive
 byte transaction. LR reads canonical bytes and records the original 16-byte token,
 then CLREX closes the hardware monitor before Rust returns. Conditional SC checks

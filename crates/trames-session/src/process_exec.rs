@@ -1913,7 +1913,9 @@ impl<C: Cpu> Pending<C> {
                 self.ready.store(true, std::sync::atomic::Ordering::Release);
             }
         }
-        self.readiness.notify_locked();
+        // Readiness is checked through the atomic flag, after registering the
+        // subscription. Pair its arm RMW even when completion wins that race.
+        self.readiness.notify_atomic();
     }
     fn resume(self: &Arc<Self>, executor: &dyn Executor<C>) {
         let retry = {

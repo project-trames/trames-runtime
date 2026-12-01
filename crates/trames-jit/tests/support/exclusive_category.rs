@@ -59,7 +59,7 @@ pub(super) fn compare_exclusive_sequence(
             trames_memory::parallel::View::try_private_epoch(&mut [view.as_mut().unwrap()])
         });
     }
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     let retired = if let Some(view) = &mut view {
         run(&mut actual, &mut engine, view, budget)
     } else {
@@ -172,7 +172,7 @@ fn exclusive_monitor_survives_helpers_and_task_migration_but_rejects_aba() {
         cpu.set_x(1, 0x2000);
         cpu.set_x(2, 0x2040);
         cpu.set_x(4, 99);
-        let mut first = Engine::default();
+        let mut first = crate::instrumented_engine();
         assert_eq!(
             outcome(&cpu.run_parallel(&mut first, &mut view, 1)),
             ("yield", 1)
@@ -184,7 +184,7 @@ fn exclusive_monitor_survives_helpers_and_task_migration_but_rejects_aba() {
             writer.write_array(0x2080, [7; 8]).unwrap();
         }
         let (cpu, last) = std::thread::spawn(move || {
-            let mut last = Engine::default();
+            let mut last = crate::instrumented_engine();
             assert_eq!(
                 outcome(&cpu.run_parallel(&mut last, &mut view, 64)),
                 ("syscall", 3)
@@ -233,7 +233,7 @@ fn exclusive_faults_have_precise_pc_retirement_and_no_status_writeback() {
                 let mut actual = Cpu::new(0, 0);
                 expected.restore_architectural_state(&state);
                 actual.restore_architectural_state(&state);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 let x = expected.run_slice(&mut a, 64);
                 let y = actual.run_slice(&mut engine, &mut b, 64);
                 if matches!(x, SliceOutcome::Fault(_)) {
@@ -272,7 +272,7 @@ fn exclusive_zero_registers_aliases_pressure_and_unmatched_stores_remain_native(
         let mut c = Cpu::new(0x1000, 0);
         c.set_x(1, 0x10000);
         c.set_x(4, 99);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         assert_eq!(run(&mut c, &mut e, &mut m, 64), words.len() as u64);
         if NATIVE_COMPILED {
             assert_eq!(e.stats.fallback_instructions, 0, "{words:x?}");
@@ -289,7 +289,7 @@ fn exclusive_zero_registers_aliases_pressure_and_unmatched_stores_remain_native(
     m.write_array(0x2000, 4u64.to_le_bytes()).unwrap();
     let mut c = Cpu::new(0x1000, 0);
     c.set_x(1, 0x2000);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert_eq!(run(&mut c, &mut e, &mut m, 64), words.len() as u64);
     if NATIVE_COMPILED {
         assert_eq!(e.stats.fallback_instructions, 0);
@@ -305,7 +305,7 @@ fn promoted_serial_pages_and_warm_cache_budget_cuts_reenter_hardware_windows() {
     m.write_array(0x10000, 10u64.to_le_bytes()).unwrap();
     let mut c = Cpu::new(0x1000, 0);
     c.set_x(1, 0x10000);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     // First single-stepping LR promotes bytes to the existing shared-page
     // reservation representation. Its unique owner must remain native-admitted.
     assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 1)), ("yield", 1));
@@ -329,17 +329,23 @@ fn promoted_serial_pages_and_warm_cache_budget_cuts_reenter_hardware_windows() {
 
 #[test]
 fn shared_exclusive_retry_loops_preserve_updates_without_a_new_algorithm_lock() {
+    for raw in [false, true] {
     let words = [0xc85ffc20, 0x91000400, 0xc803fc20, 0xb5ffffa3, 0xd4000001];
     let mut m = memory(&words);
     let mut registry = trames_memory::parallel::Registry::default();
-    let views: Vec<_> = (0..4)
+    let mut views: Vec<_> = (0..4)
         .map(|_| m.parallel_view(&mut registry).unwrap())
         .collect();
+    if raw {
+        // SAFETY: all idle views and the original root are owned here until join.
+        let mut cohort: Vec<_> = views.iter_mut().collect();
+        assert!(unsafe { trames_memory::parallel::View::try_shared_raw_epoch(&mut cohort) });
+    }
     let workers: Vec<_> = views
         .into_iter()
         .map(|mut view| {
             std::thread::spawn(move || {
-                let mut e = Engine::default();
+                let mut e = crate::instrumented_engine();
                 let mut c = Cpu::new(0x1000, 0);
                 c.set_x(1, 0x2000);
                 for _ in 0..200 {
@@ -363,6 +369,7 @@ fn shared_exclusive_retry_loops_preserve_updates_without_a_new_algorithm_lock() 
     }
     m.commit_parallel().unwrap();
     assert_eq!(m.read_u64(0x2000).unwrap(), 800);
+    }
 }
 
 #[test]
@@ -380,7 +387,7 @@ fn independent_llvm_exclusive_encodings_keep_all_register_aliases_native() {
             m.write(0x10000, &[0x55; 32]).unwrap();
             let mut c = Cpu::new(0x1000, 0x10000);
             c.set_x(1, 0x10000);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             assert_eq!(run(&mut c, &mut e, &mut m, budget), 3);
             assert!(c.x(3) <= 1);
             let element = 1usize << (pair[0] >> 30);
@@ -429,7 +436,7 @@ fn closed_window_misalignment_uses_hardware_recovery_and_original_fault_boundary
 ))]
 #[test]
 fn revoked_exclusive_aliases_rejoin_checked_faults_with_exact_prefix_and_monitor() {
-    use trames_memory::{Access, InstructionEpochs, MemoryError, NativePage};
+    use trames_memory::{Access, InstructionEpochs, MemoryError, DirectPage};
     struct Revoked {
         memory: Memory,
         alias: usize,
@@ -458,7 +465,7 @@ fn revoked_exclusive_aliases_rejoin_checked_faults_with_exact_prefix_and_monitor
         fn cpu_hardware_ordering(&self) -> bool {
             true
         }
-        unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<NativePage> {
+        unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<DirectPage> {
             let page = unsafe { self.memory.cpu_exclusive_page(address, len) }?;
             self.alias = page.read;
             assert_eq!(
@@ -573,7 +580,7 @@ fn revoked_exclusive_aliases_rejoin_checked_faults_with_exact_prefix_and_monitor
             alias: 0,
             load,
         };
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         let actual = c.run_slice(&mut e, &mut revoked, 64);
         let expected = r.run_slice(&mut reference_memory, 64);
         assert!(revoked.alias != 0);

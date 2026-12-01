@@ -10,6 +10,15 @@ mod scalar_category;
 #[path = "support/abstract_memory_category.rs"]
 mod abstract_memory_category;
 
+// Coverage assertions inspect emitted routes and memory/link counters. These
+// fixtures opt in explicitly; production and the disabled-statistics comparison
+// below retain their existing defaults.
+fn instrumented_engine() -> Engine {
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    engine
+}
+
 fn memory(words: &[u32]) -> Memory {
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
@@ -89,7 +98,7 @@ fn compare_memory_sequence_statistics(
     let mut actual = Cpu::new(0, 0);
     expected.restore_architectural_state(state);
     actual.restore_architectural_state(state);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     if let Some(enabled) = statistics {
         engine.set_statistics(enabled);
     }
@@ -649,7 +658,7 @@ fn unavailable_crypto_extensions_fault_before_any_interpreter_implementation() {
         let mut m = memory(&[0x91000400, word, 0xd4000001]);
         let mut c = Cpu::new(0x1000, 0);
         let before = c.architectural_state().vectors;
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         let out = c.run_slice(&mut e, &mut m, 64);
         assert!(
             matches!(
@@ -824,7 +833,7 @@ fn trap_and_native_call_category_caches_boundaries_without_interpreter_entry() {
             r.set_x(16, module);
             c.set_x(17, 7);
             r.set_x(17, 7);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             for budget in [1, 64, 64] {
                 let x = r.run_slice(&mut a, budget);
                 let y = c.run_slice(&mut e, &mut b, budget);
@@ -852,7 +861,7 @@ fn architectural_counter_category_and_clock_samples_share_the_host_domain() {
             // even for the architecturally relaxed counter aliases.
             let mut m = memory(&[0xd5033fdf, word | rd, 0xd4000001]);
             let mut c = Cpu::new(0x1000, 0);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             let before = trames_interpreter::counter::read();
             assert!(matches!(
                 c.run_slice(&mut e, &mut m, 64),
@@ -892,7 +901,7 @@ fn maintenance_only_checks_translation_and_zeroes_one_guest_cache_line() {
         m.protect(0x2000, PAGE_SIZE, permission).unwrap();
         let mut c = Cpu::new(0x1000, 0);
         c.set_x(1, 0x2fff);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 5));
         if NATIVE_COMPILED {
             assert_eq!(e.stats.fallback_instructions, 0);
@@ -912,7 +921,7 @@ fn maintenance_only_checks_translation_and_zeroes_one_guest_cache_line() {
     .unwrap();
     let mut c = Cpu::new(0x1000, 0);
     c.set_x(1, 0x207f);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 2));
     m.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
     assert_eq!(m.read_array::<64>(0x2000).unwrap(), [0xa5; 64]);
@@ -930,7 +939,7 @@ fn cached_native_call_rechecks_current_opt_ins_and_instruction_identity() {
     c.set_x(16, 0x10006);
     c.set_x(17, 17);
     c.set_vulkan_calls(true);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert!(matches!(
         c.run_slice(&mut e, &mut m, 1),
         SliceOutcome::NativeCall {
@@ -976,7 +985,7 @@ fn random_register_category_publishes_architectural_success_flags() {
         for rd in [0, 30, 31] {
             let mut m = memory(&[base | rd, 0xd4000001]);
             let mut c = Cpu::new(0x1000, 0);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             let mut state = initial();
             state.nzcv = 0xf0000000;
             c.restore_architectural_state(&state);
@@ -1333,7 +1342,7 @@ fn backing_callbacks_see_host_fp_environment_and_cannot_pollute_guest_status() {
         s.vectors[22] = 0;
         s.vectors[1] = (1f32.to_bits() as u128) * 0x00000001000000010000000100000001;
         c.restore_architectural_state(&s);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         let before_tls: u64;
         unsafe {
             std::arch::asm!("mrs {v},tpidr_el0",v=out(reg)before_tls,options(nomem,nostack,preserves_flags));
@@ -1372,6 +1381,37 @@ fn backing_callbacks_see_host_fp_environment_and_cannot_pollute_guest_status() {
             );
             assert_eq!(&backing.bytes.lock().unwrap()[..4], &2f32.to_le_bytes());
             assert_eq!(e.memory_stats().staged, 2);
+        }
+    }
+    // The first callback can precede every guest FP operation. It must still
+    // see host controls and cannot leak its status/vector noise into the guest.
+    for fail in [false, true] {
+        let _host = trames_host_compute::Scope::new(1 << 22, 0x10);
+        let mut bytes = vec![0; PAGE_SIZE as usize];
+        bytes[..8].copy_from_slice(&123u64.to_le_bytes());
+        let backing = Arc::new(Backing { bytes: Mutex::new(bytes), version: AtomicU64::new(0), fail });
+        let mut m = memory(&[0xf9400020, 0xf9000420, 0xd4000001]); // LDR; STR +8; SVC
+        m.map_backed(0x10000, vec![backing.clone()], true, Permissions::RW, false).unwrap();
+        let mut c = Cpu::new(0x1000, 0);
+        let mut state = initial();
+        state.registers[1] = 0x10000;
+        state.fpcr = 2 << 22;
+        state.fpsr = 4;
+        c.restore_architectural_state(&state);
+        let mut e = crate::instrumented_engine();
+        let result = c.run_slice(&mut e, &mut m, 64);
+        assert_eq!(environment(), (1 << 22, 0x10));
+        assert_eq!(c.architectural_state().fpcr, state.fpcr);
+        assert_eq!(c.architectural_state().fpsr, state.fpsr);
+        assert_eq!(c.architectural_state().vectors, state.vectors);
+        assert_eq!(e.stats.fallback_instructions, 0);
+        if fail {
+            assert!(matches!(result, SliceOutcome::Fault(_)));
+            assert_eq!(c.fault_retired(), 0);
+            assert_eq!(c.pc(), 0x1000);
+        } else {
+            assert_eq!(outcome(&result), ("syscall", 3));
+            assert_eq!(&backing.bytes.lock().unwrap()[8..16], &123u64.to_le_bytes());
         }
     }
 }
@@ -1658,7 +1698,7 @@ fn fp_neon_hot_loops_keep_exact_budgets_without_per_instruction_entry() {
 fn fp_cached_code_and_status_are_revalidated_after_instruction_replacement() {
     let mut m = memory(&[0x1e622820, 0xd4000001]);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     let mut state = initial();
     state.vectors[1] = 2f64.to_bits() as u128;
     state.vectors[2] = 3f64.to_bits() as u128;
@@ -1698,7 +1738,7 @@ fn a_running_fp_loop_observes_parallel_code_publication_at_its_block_guard() {
     s.vectors[1] = 1f64.to_bits() as u128;
     s.registers[0] = 0;
     c.restore_architectural_state(&s);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     c.run_parallel(&mut e, &mut reader, 96);
     c.restore_architectural_state(&s);
     let start = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -1751,7 +1791,7 @@ fn fp_entries_preserve_host_environment_on_yield_syscall_and_guest_fault() {
             state.vectors[2] = 0;
             state.registers[1] = 0xdead0000;
             c.restore_architectural_state(&state);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             let _ = c.run_slice(&mut e, &mut m, budget);
             assert_eq!(environment(), before);
             assert_ne!(c.architectural_state().fpsr & 2, 0);
@@ -1908,7 +1948,7 @@ fn shared_native_ldadd_is_atomic_without_a_new_synchronization_path() {
         cpu.set_x(1, 0x2000);
         cpu.set_x(2, 4096);
         cpu.set_x(4, 1);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         assert_eq!(
             outcome(&cpu.run_parallel(&mut e, &mut view, 32768)),
             ("syscall", 4096 * 4 + 1)
@@ -2137,7 +2177,7 @@ fn guest_release_acquire_publishes_canonical_data_between_workers() {
         for (reg, value) in [(1, 0x2000), (2, 0x2008), (3, 0x2010), (4, 256)] {
             cpu.set_x(reg, value);
         }
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         let start = std::time::Instant::now();
         loop {
             let exit = cpu.run_parallel(&mut engine, &mut view, 4096);
@@ -2183,7 +2223,7 @@ fn hardware_alias_loop_preserves_state_and_canonical_bytes() {
         let mut actual = Cpu::new(0, 0);
         expected.restore_architectural_state(&state);
         actual.restore_architectural_state(&state);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         let x = expected.run_slice(&mut a, 1000);
         let mut registry = trames_memory::parallel::Registry::default();
         let y = if parallel {
@@ -2233,7 +2273,7 @@ fn integer_blocks_preserve_exact_state_and_budgets() {
         let mut actual = Cpu::new(0x1000, 0);
         expected.restore_architectural_state(&initial());
         actual.restore_architectural_state(&initial());
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         loop {
             let x = expected.run_slice(&mut a, budget);
             let y = actual.run_slice(&mut engine, &mut b, budget);
@@ -2301,7 +2341,7 @@ fn whitelist_encoding_corpus_matches_interpreter() {
         let mut actual = Cpu::new(0x1000, 0);
         expected.restore_architectural_state(&initial());
         actual.restore_architectural_state(&initial());
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(
             outcome(&expected.run_slice(&mut a, 1)),
             outcome(&actual.run_slice(&mut engine, &mut b, 1)),
@@ -2324,7 +2364,7 @@ fn whitelist_encoding_corpus_matches_interpreter() {
 fn branch_link_fault_accounting_and_page_boundary() {
     let mut m = memory(&[0xd28000e0, 0x94000002, 0xd2800060, 0xd4000001]);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 3));
     assert_eq!((c.x(0), c.x(30), c.pc()), (7, 0x1008, 0x1010));
     m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
@@ -2347,7 +2387,7 @@ fn branch_link_fault_accounting_and_page_boundary() {
 fn invalidation_rechecks_code_permissions_replacements_and_spaces() {
     let mut m = memory(&[0xd2800020]);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     for value in 1..=4 {
         if value != 1 {
             m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
@@ -2390,7 +2430,7 @@ fn exclusive_reservation_survives_native_block_and_slice() {
     m.write_array(0x2000, 41u64.to_le_bytes()).unwrap();
     let mut c = Cpu::new(0x1000, 0);
     c.set_x(1, 0x2000);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 2)), ("yield", 2));
     let mut reservation = c.interpreter().clone();
     assert!(reservation.take_exclusive(0x2000, 8).is_some());
@@ -2407,7 +2447,7 @@ fn exclusive_reservation_survives_native_block_and_slice() {
 fn pending_native_exit_and_parallel_view_keep_dispatch_boundaries() {
     let mut m = memory(&[0xd28000e0, 0xd44a8a40, 0xd4000001]);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     c.set_native_calls(true);
     c.set_x(16, 0x10001);
     c.set_x(17, 2);
@@ -2446,7 +2486,7 @@ fn compiled_syscalls_publish_arguments_once_and_resume_without_replay() {
     for budget in [1, 2, 7, 8, 64] {
         let mut m = memory(&words);
         let mut c = Cpu::new(0x1000, 0);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         let mut count = 0;
         loop {
             match c.run_slice(&mut e, &mut m, budget) {
@@ -2493,7 +2533,7 @@ fn compiled_syscalls_publish_arguments_once_and_resume_without_replay() {
 fn syscall_at_page_end_and_reserved_exception_encodings_keep_precise_faults() {
     let mut m = memory(&[]);
     let mut c = Cpu::new(0x1ffc, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
     m.write_array(0x1ffc, 0xd4000001u32.to_le_bytes()).unwrap();
     m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
@@ -2508,7 +2548,7 @@ fn syscall_at_page_end_and_reserved_exception_encodings_keep_precise_faults() {
     for word in [0xd4000002, 0xd4000003, 0xd4200000, 0xd4400000] {
         let mut m = memory(&[0xd2800020, word]);
         let mut c = Cpu::new(0x1000, 0);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         assert!(
             matches!(c.run_slice(&mut e, &mut m, 64), SliceOutcome::Fault(_)),
             "{word:08x}"
@@ -2525,7 +2565,7 @@ fn register_cache_uses_one_load_and_writeback_for_a_chain() {
     let mut m = memory(&words);
     let mut c = Cpu::new(0x1000, 0);
     c.set_x(0, 9);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 17));
     assert_eq!(c.x(0), 25);
     let cold = e.compilation_stats();
@@ -2575,7 +2615,7 @@ fn dirty_eviction_source_aliases_and_deferred_flags_match_interpreter() {
             let mut b = memory(&words);
             let mut expected = trames_interpreter::Cpu::new(0x1000, 0);
             let mut actual = Cpu::new(0x1000, 0);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             expected.restore_architectural_state(&initial());
             actual.restore_architectural_state(&initial());
             loop {
@@ -2601,7 +2641,7 @@ fn linked_loop_keeps_exact_budgets_and_avoids_native_reentry() {
     let mut memory_a = memory(&words);
     let mut memory_b = memory(&words);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     c.run_slice(&mut e, &mut memory_a, 128);
     for budget in [0, 1, 2, 3, 63, 64, 65, 4097, 10000] {
         let mut expected = trames_interpreter::Cpu::new(0x1000, 0);
@@ -2626,7 +2666,7 @@ fn linked_loop_keeps_exact_budgets_and_avoids_native_reentry() {
 fn syscall_continuations_use_current_arguments_and_revalidate_code_changes() {
     let mut m = memory(&[0x91000400, 0xd4000001, 0x17fffffe]);
     let mut c = Cpu::new(0x1008, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     for i in 0..16 {
         c.set_x(0, 1000 + i);
         c.set_x(8, if i & 1 == 0 { 93 } else { 172 });
@@ -2658,7 +2698,7 @@ fn cross_page_links_keep_budget_code_and_execute_permission_boundaries() {
     m.write_array(0x2000, 0xd4000001u32.to_le_bytes()).unwrap();
     m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     for _ in 0..8 {
         c.set_pc(0x1000);
         assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 2));
@@ -2710,7 +2750,7 @@ fn parallel_code_write_breaks_a_running_native_chain_at_its_epoch_guard() {
     let mut reader = m.parallel_view(&mut registry).unwrap();
     let mut writer = reader.clone();
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     c.run_parallel(&mut e, &mut reader, 128);
     c.set_x(0, 0);
     c.set_pc(0x1000);
@@ -2737,7 +2777,7 @@ fn parallel_code_write_breaks_a_running_native_chain_at_its_epoch_guard() {
 fn adjacent_syscalls_always_return_to_runtime_between_entries() {
     let mut m = memory(&[0xd4000001, 0xd4000001]);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     for _ in 0..8 {
         c.set_pc(0x1000);
         assert_eq!(outcome(&c.run_slice(&mut e, &mut m, 64)), ("syscall", 1));
@@ -2799,7 +2839,7 @@ fn memory_embeddings_without_epoch_capability_never_follow_native_links() {
     }
     let mut m = memory(&[0x91000400, 0x17ffffff]);
     let mut c = Cpu::new(0x1000, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     c.run_slice(&mut e, &mut m, 128);
     let before = e.link_stats();
     let mut plain = Plain(m);
@@ -2885,7 +2925,7 @@ fn scalar_flags_sp_and_bit_operations_are_native_and_match_reference() {
                 let mut actual = Cpu::new(0x1000, 0);
                 expected.restore_architectural_state(&state);
                 actual.restore_architectural_state(&state);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 let reference = expected.run_slice(&mut a, 1);
                 let compiled = actual.run_slice(&mut engine, &mut b, 1);
                 assert_eq!(
@@ -2922,7 +2962,7 @@ fn conditional_countdown_links_and_retires_exactly_without_fallback() {
             let mut actual = Cpu::new(0x1000, 0);
             expected.set_x(1, 127);
             actual.set_x(1, 127);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             loop {
                 let x = expected.run_slice(&mut a, budget);
                 let y = actual.run_slice(&mut engine, &mut b, budget);
@@ -2961,7 +3001,7 @@ fn conditional_and_register_branches_preserve_flags_links_and_aliases() {
             let mut actual = Cpu::new(0x1000, 0);
             expected.restore_architectural_state(&state);
             actual.restore_architectural_state(&state);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             assert_eq!(
                 outcome(&expected.run_slice(&mut a, 1)),
                 outcome(&actual.run_slice(&mut engine, &mut b, 1))
@@ -2987,7 +3027,7 @@ fn conditional_and_register_branches_preserve_flags_links_and_aliases() {
             let mut actual = Cpu::new(0x1000, 0);
             expected.restore_architectural_state(&state);
             actual.restore_architectural_state(&state);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             expected.run_slice(&mut a, 1);
             actual.run_slice(&mut engine, &mut b, 1);
             assert_eq!(
@@ -3032,7 +3072,7 @@ fn crc_and_flag_extensions_use_native_lowerings_with_exact_nzcv() {
                 let mut actual = Cpu::new(0x1000, 0);
                 expected.restore_architectural_state(&state);
                 actual.restore_architectural_state(&state);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 if NATIVE_COMPILED {
                     let host = <Cpu as Backend>::features();
                     let present = if word & 0x7fe0e000 == 0x1ac04000 {
@@ -3105,7 +3145,7 @@ fn scalar_alias_pressure_long_products_and_sink_registers_match_reference() {
         let mut actual = Cpu::new(0x1000, 0);
         expected.restore_architectural_state(&state);
         actual.restore_architectural_state(&state);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(
             format!("{:?}", expected.run_slice(&mut a, 1)),
             format!("{:?}", actual.run_slice(&mut engine, &mut b, 1)),
@@ -3145,7 +3185,7 @@ fn host_extensions_are_direct_when_present_and_sigill_when_absent() {
         actual.set_x(1, u64::MAX);
         expected.set_x(2, 1 << 63);
         actual.set_x(2, 1 << 63);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         let features = <Cpu as Backend>::features();
         let present = [features.hwcap, features.hwcap2][feature_word] & (1 << bit) != 0;
         let outcome = actual.run_slice(&mut engine, &mut b, 1);
@@ -3170,7 +3210,7 @@ fn host_extensions_are_direct_when_present_and_sigill_when_absent() {
     if NATIVE_COMPILED && <Cpu as Backend>::features().hwcap2 & (1 << 34) == 0 {
         let mut m = memory(&[0x91000400, 0xdac01c20]);
         let mut c = Cpu::new(0x1000, 0);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         assert!(matches!(
             c.run_slice(&mut e, &mut m, 64),
             SliceOutcome::Fault(trames_engine::CpuFault::Instruction { pc: 0x1004, .. })
@@ -3235,7 +3275,7 @@ fn scalar_memory_address_modes_widths_signs_and_register_aliases_match_reference
                             let mut actual = Cpu::default();
                             expected.restore_architectural_state(&state);
                             actual.restore_architectural_state(&state);
-                            let mut engine = Engine::default();
+                            let mut engine = crate::instrumented_engine();
                             let reference = expected.run_slice(&mut a, 1);
                             let compiled = actual.run_slice(&mut engine, &mut b, 1);
                             let retired = u64::from(matches!(
@@ -3276,7 +3316,7 @@ fn scalar_memory_address_modes_widths_signs_and_register_aliases_match_reference
         let mut b = data_memory(word);
         let mut expected = trames_interpreter::Cpu::new(0x1000, 0);
         let mut actual = Cpu::new(0x1000, 0);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         expected.run_slice(&mut a, 1);
         actual.run_slice(&mut engine, &mut b, 1);
         assert_eq!(
@@ -3333,7 +3373,7 @@ fn memory_faults_cross_page_and_writeback_are_precise() {
                 actual.set_x(1, address);
                 expected.set_x(0, 0xfedcba9876543210);
                 actual.set_x(0, 0xfedcba9876543210);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 let x = expected.run_slice(&mut a, 1);
                 let y = actual.run_slice(&mut engine, &mut b, 1);
                 assert_eq!(
@@ -3360,7 +3400,7 @@ fn memory_faults_cross_page_and_writeback_are_precise() {
     for word in [0xf9400020, 0xf9000020, 0xa9400820, 0xa9000820, 0x69400820] {
         let mut m = data_memory(word);
         let mut c = Cpu::new(0x1000, 0);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         c.set_x(1, 0x2ffd);
         c.set_x(0, 0x1234567812345678);
         assert!(matches!(
@@ -3399,7 +3439,7 @@ fn native_store_invalidates_exclusives_and_cached_code_in_memory_and_views() {
         let mut c = Cpu::new(0x1000, 0);
         c.set_x(1, 0x2000);
         c.set_x(2, 99);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         if parallel {
             let mut registry = trames_memory::parallel::Registry::default();
             let mut v = m.parallel_view(&mut registry).unwrap();
@@ -3429,7 +3469,7 @@ fn native_store_invalidates_exclusives_and_cached_code_in_memory_and_views() {
         )
         .unwrap();
         let mut cpu = Cpu::new(0x1004, 0);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         if parallel {
             let mut registry = trames_memory::parallel::Registry::default();
             let mut v = code.parallel_view(&mut registry).unwrap();
@@ -3485,7 +3525,7 @@ fn scalar_view_borrows_match_reference_and_preserve_fork_cow() {
             let mut va = a.parallel_view(&mut ra).unwrap();
             let mut vb = b.parallel_view(&mut rb).unwrap();
             let mut ea = trames_interpreter::Engine::default();
-            let mut eb = Engine::default();
+            let mut eb = crate::instrumented_engine();
             assert_eq!(
                 outcome(&expected.run_parallel(&mut ea, &mut va, 1)),
                 outcome(&actual.run_parallel(&mut eb, &mut vb, 1))
@@ -3588,7 +3628,7 @@ fn native_full_store_does_not_read_a_staging_only_backing() {
         let mut state = cpu.architectural_state();
         state.vectors[0] = 0x8877665544332211;
         cpu.restore_architectural_state(&state);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(
             outcome(&cpu.run_slice(&mut engine, &mut m, 1)),
             ("yield", 1)
@@ -3625,8 +3665,8 @@ fn separate_native_load_and_store_do_not_make_guest_rmw_atomic() {
     let mut c2 = Cpu::new(0x1000, 0);
     c1.set_x(1, 0x2000);
     c2.set_x(1, 0x2000);
-    let mut e1 = Engine::default();
-    let mut e2 = Engine::default();
+    let mut e1 = crate::instrumented_engine();
+    let mut e2 = crate::instrumented_engine();
     assert_eq!(outcome(&c1.run_parallel(&mut e1, &mut a, 1)), ("yield", 1));
     assert_eq!(outcome(&c2.run_parallel(&mut e2, &mut b, 1)), ("yield", 1));
     assert_eq!((c1.x(0), c2.x(0)), (0, 0));
@@ -3682,7 +3722,7 @@ fn fused_memory_loops_keep_state_and_retirement_at_every_budget() {
             let mut actual = Cpu::new(0, 0);
             expected.restore_architectural_state(&state);
             actual.restore_architectural_state(&state);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             let mut registry = trames_memory::parallel::Registry::default();
             let mut view = parallel.then(|| b.parallel_view(&mut registry).unwrap());
             for _ in 0..256 {
@@ -3736,7 +3776,7 @@ fn fused_memory_faults_publish_the_exact_dirty_prefix_and_do_not_replay() {
                 let mut actual = Cpu::new(0, 0);
                 expected.restore_architectural_state(&state);
                 actual.restore_architectural_state(&state);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 let mut registry = trames_memory::parallel::Registry::default();
                 let mut view = parallel.then(|| b.parallel_view(&mut registry).unwrap());
                 for _ in 0..8 {
@@ -3800,7 +3840,7 @@ fn parallel_code_write_interrupts_a_running_fused_memory_loop() {
     let mut writer = reader.clone();
     let mut cpu = Cpu::new(0x1000, 0);
     cpu.set_x(1, 0x2000);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     cpu.run_parallel(&mut engine, &mut reader, 128);
     reader.write_array(0x2000, 0u64.to_le_bytes()).unwrap();
     cpu.set_x(0, 0);
@@ -3890,7 +3930,7 @@ fn hardware_alias_scalar_forms_keep_live_bindings_flags_and_writeback() {
         let mut actual = Cpu::new(0, 0);
         expected.restore_architectural_state(&state);
         actual.restore_architectural_state(&state);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(
             outcome(&expected.run_slice(&mut a, 64)),
             outcome(&actual.run_slice(&mut engine, &mut b, 64)),
@@ -4081,7 +4121,7 @@ fn hardware_faults_rejoin_checked_access_with_exact_cpu_state() {
             exports: 0,
             store,
         };
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(
             outcome(&expected.run_slice(&mut a, 64)),
             outcome(&actual.run_slice(&mut engine, &mut revoked, 64))
@@ -4108,7 +4148,7 @@ fn hardware_alias_loans_end_at_permissions_replacement_fork_and_worker_boundarie
         .unwrap();
     let mut cpu = Cpu::new(0x1000, 0);
     cpu.set_x(1, 0x10000);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     assert_eq!(
         outcome(&cpu.run_slice(&mut engine, &mut m, 64)),
         ("syscall", 5)
@@ -4191,7 +4231,7 @@ fn hardware_alias_readonly_and_sparse_pages_share_the_frozen_memory_model() {
         cpu.set_x(1, 0x10000);
         cpu.set_x(2, 0x20000);
         cpu.set_x(4, 0x1000030000);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert_eq!(
             outcome(&cpu.run_parallel(&mut engine, view, 64)),
             ("syscall", 7)
@@ -4240,7 +4280,7 @@ fn affine_address_reuse_rechecks_changed_bases_indices_sp_and_operand_width() {
             reference.restore_architectural_state(&state);
             let mut actual = Cpu::default();
             actual.restore_architectural_state(&state);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             let x = reference.run_slice(&mut a, 64);
             let y = if parallel {
                 let mut registry = trames_memory::parallel::Registry::default();
@@ -4297,7 +4337,7 @@ fn affine_runs_join_only_adjacent_admitted_pages_and_never_bridge_holes() {
     let mut cpu = Cpu::new(0x1000, 0);
     cpu.set_x(1, 0x10000);
     cpu.set_x(2, 0x11000);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     assert_eq!(
         outcome(&cpu.run_parallel(&mut engine, &mut view, 64)),
         ("syscall", 5)
@@ -4384,7 +4424,7 @@ fn lazy_private_heap_loops_use_hardware_without_checked_memory_bridges() {
     let mut cpu = Cpu::new(0x1000, 0x2ff0);
     cpu.set_x(1, 0x40000);
     cpu.set_x(2, 1024);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     assert!(matches!(
         cpu.run_slice(&mut engine, &mut view, 10000),
         SliceOutcome::Syscall { instructions: 5121 }
@@ -4464,7 +4504,7 @@ fn warm_memory_blocks_reuse_hardware_page_loans_within_one_cpu_borrow() {
         let mut cpu = Cpu::new(0x1000, 0x2ff0);
         cpu.set_x(0, 0x40000);
         cpu.set_x(1, 1000);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert!(matches!(
             cpu.run_slice(&mut engine, &mut view, 10000),
             SliceOutcome::Syscall { instructions } if instructions == if scalar_bridge { 8001 } else { 6001 }
@@ -4575,7 +4615,7 @@ fn one_mib_separated_buffers_keep_hardware_page_loans_warm() {
     cpu.set_x(0, 0x40000);
     cpu.set_x(1, 0x140000);
     cpu.set_x(4, 1000);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     assert!(matches!(
         cpu.run_slice(&mut engine, &mut view, 10000),
         SliceOutcome::Syscall { instructions: 5001 }

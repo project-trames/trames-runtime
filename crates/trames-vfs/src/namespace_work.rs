@@ -1174,6 +1174,70 @@ impl NamespaceWork {
 mod tests {
     use super::*;
     #[test]
+    fn worker_unmounts_a_devpts_instance_after_path_queries() {
+        for disk in [false, true] {
+            for flags in [0, 2] {
+                struct Temp(std::path::PathBuf);
+                impl Drop for Temp {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                let temp = Temp(std::env::temp_dir().join(format!(
+                    "trames-devpts-unmount-{}-{disk}-{flags}",
+                    std::process::id()
+                )));
+                let mut owner = if disk {
+                    std::fs::create_dir(&temp.0).unwrap();
+                    Vfs::open_disk(&temp.0, DiskOptions::default()).unwrap()
+                } else {
+                    Vfs::default()
+                };
+                owner.set_runtime_info(1, RuntimeInfo::default());
+                owner.mkdir_at(AT_FDCWD, b"/pts", 0o755).unwrap();
+                owner
+                    .mount(
+                        Some(b"devpts_test"),
+                        b"/pts",
+                        Some(b"devpts"),
+                        0,
+                        Some(b"newinstance,ptmxmode=0666"),
+                    )
+                    .unwrap();
+                let paths = owner.path_queries();
+                let stat = paths.stat_at(AT_FDCWD, b"/pts/ptmx", false);
+                assert!(matches!(stat, Some(Ok(_))), "{stat:?}");
+                let work = paths.namespace_work(NamespaceCall::Umount {
+                    target: b"/pts".to_vec(),
+                    flags,
+                });
+                let mut outcome = work.run();
+                let mut reply = None;
+                for _ in 0..8 {
+                    outcome = match outcome {
+                        FileOutcome::Complete(value) => {
+                            reply = Some(value);
+                            break;
+                        }
+                        FileOutcome::Owner(work) => work.resume_owner(&mut owner),
+                        FileOutcome::Waiting(work) => work.run(),
+                        _ => panic!("unexpected devpts unmount layout"),
+                    };
+                }
+                let reply = reply.expect("devpts unmount failed to complete");
+                assert_eq!(
+                    reply.result.map(|value| match value {
+                        FileValue::Count(n) => n,
+                        _ => panic!("expected unmount count"),
+                    }),
+                    Ok(0)
+                );
+                assert_eq!(owner.stat_at(AT_FDCWD, b"/pts/ptmx"), Err(Errno(2)));
+            }
+        }
+    }
+
+    #[test]
     fn empty_chmod_and_chown_at_fdcwd_use_the_live_cwd_instead_of_a_numeric_descriptor() {
         let mut owner = Vfs::default();
         owner.mkdir_at(AT_FDCWD, b"/before", 0o755).unwrap();

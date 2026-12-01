@@ -17,6 +17,8 @@ from run import classify, digest, execute, guest_binary, guest_terminal, guest_w
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runner', type=Path, required=True, help='Product interpreter CLI (trames-run)')
+    parser.add_argument('--executor', choices=['interpreter', 'software-jit'], default='interpreter',
+                        help='Recorded engine identity; the runner build receipt must establish this backend')
     parser.add_argument('--rootfs', type=Path, required=True, help='Pinned Alpine archive')
     parser.add_argument('--exec-file', action='append', default=[], metavar='/GUEST=HOST', help='Additional executable fixture files imported into every clean store')
     parser.add_argument('--binaries', type=Path, required=True)
@@ -71,7 +73,7 @@ def main():
     binaries = args.binaries.resolve()
     runfiles = [path for path in sorted((binaries / 'runfiles').rglob('*')) if path.is_file()]
     plan.update(
-        suites=suites, executor='interpreter', network=args.network, process_context='pid2',
+        suites=suites, executor=args.executor, network=args.network, process_context='pid2',
         cpus=args.cpus, timeout=args.timeout, fresh_store=True,
         writable_sysfs_fixture=any(s['name'] in ('mount', 'rename') for s in suites),
         runtime_sha256=digest(args.runner), rootfs_sha256=digest(args.rootfs),

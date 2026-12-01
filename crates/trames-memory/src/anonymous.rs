@@ -310,10 +310,10 @@ unsafe impl crate::HardwareStorage for RangePage {
         self.range.is_live()
     }
     fn begin_host_access(&self) {
-        self.range.begin_host_access();
+        self.range.begin_host_page(self.offset);
     }
     fn end_host_access(&self) {
-        self.range.end_host_access();
+        self.range.end_host_page(self.offset);
     }
     fn publish_host_write(&self, offset: usize, len: usize) {
         self.range.publish_host_write(self.offset + offset, len);

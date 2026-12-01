@@ -1061,6 +1061,23 @@ impl Vfs {
         // map first turns every proc FD snapshot into a full rootfs scan.
         let volatile = node.borrow().volatile;
         if volatile {
+            // A retained mount root already identifies its original object.
+            // In particular, a devpts root belongs to that instance's FS, not
+            // this process's pseudo cache. Deferring to that unrelated cache
+            // loses the operand again after a disk-backed walk resumes.
+            if let Some(mount) = mount.as_ref().filter(|m| Arc::ptr_eq(&m.root, node)) {
+                return Ok(ResolvedPath {
+                    key: mount.root_path(),
+                    mount: Some(mount.clone()),
+                    directory_inode: Some(node.clone()),
+                    fuse_entry: None,
+                    indexed_position: None,
+                    #[cfg(all(feature = "hostfs", unix))]
+                    host_position: None,
+                    retained_directory: None,
+                    proc_binding: None,
+                });
+            }
             if let Some(mount) = mount.as_ref().filter(|m| m.kind == Kind::Cgroup) {
                 // cgroup directories and control files have original shared
                 // filesystem identities; no process/proc snapshot is needed.

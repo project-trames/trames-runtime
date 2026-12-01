@@ -95,7 +95,7 @@ fn remaining_encodings_fault_from_native_cache_without_any_interpreter_entry() {
         let state = initial();
         let mut c = Cpu::new(0, 0);
         c.restore_architectural_state(&state);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         for attempt in 0..3 {
             let before = (m.fetches.get(), e.compilation_stats().blocks);
             let budget = [1, 2, 64][if m.epochs { attempt } else { i % 3 }];
@@ -184,7 +184,7 @@ fn native_unknown_faults_after_a_page_edge_retire_only_the_reached_prefix() {
             let mut r = trames_interpreter::Cpu::new(0, 0);
             c.restore_architectural_state(&state);
             r.restore_architectural_state(&state);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             let mut ended = false;
             for _ in 0..3 {
                 let x = c.run_slice(&mut e, &mut a, budget);
@@ -216,7 +216,7 @@ fn all_native_error_nodes_survive_eviction_and_zero_budget_does_not_decode() {
     let state = initial();
     let mut c = Cpu::new(0, 0);
     c.restore_architectural_state(&state);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert!(matches!(
         c.run_slice(&mut e, &mut m, 0),
         SliceOutcome::Yield { instructions: 0 }
@@ -250,7 +250,7 @@ fn compile_selected_interpreter_configuration_retains_its_original_execution() {
     }
     let mut m = memory(&[0x91000400, 0xd4000001]);
     let mut c = Cpu::new(0x1000, 0x2000);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     assert!(matches!(
         c.run_slice(&mut e, &mut m, 64),
         SliceOutcome::Syscall { instructions: 2 }

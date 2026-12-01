@@ -193,6 +193,8 @@ impl Default for Session {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedLogin {
     pub user: String,
+    /// Both IDs were resolved from a valid matching guest passwd record.
+    pub user_found: bool,
     pub uid: u32,
     pub gid: u32,
     pub home: String,
@@ -246,6 +248,7 @@ pub fn resolve_login(vfs: &mut trames_vfs::Vfs, session: &Session) -> ResolvedLo
     };
     let mut uid = 0u32;
     let mut gid = 0u32;
+    let mut user_found = false;
     let mut passwd_home = String::new();
     let mut passwd_shell = String::new();
     if let Some(content) = read_passwd(vfs) {
@@ -259,10 +262,13 @@ pub fn resolve_login(vfs: &mut trames_vfs::Vfs, session: &Session) -> ResolvedLo
                 continue;
             }
             let _pass = parts.next();
-            if let Some(u) = parts.next().and_then(|v| v.parse::<u32>().ok()) {
+            let user_id = parts.next().and_then(|v| v.parse::<u32>().ok());
+            let group_id = parts.next().and_then(|v| v.parse::<u32>().ok());
+            user_found = user_id.is_some() && group_id.is_some();
+            if let Some(u) = user_id {
                 uid = u;
             }
-            if let Some(g) = parts.next().and_then(|v| v.parse::<u32>().ok()) {
+            if let Some(g) = group_id {
                 gid = g;
             }
             let _gecos = parts.next();
@@ -301,6 +307,7 @@ pub fn resolve_login(vfs: &mut trames_vfs::Vfs, session: &Session) -> ResolvedLo
     };
     ResolvedLogin {
         user,
+        user_found,
         uid,
         gid,
         home,

@@ -133,7 +133,7 @@ fn every_system_hint_is_a_state_preserving_native_boundary_in_the_current_profil
             state.nzcv = flags << 28;
             let mut c = Cpu::new(0, 0);
             c.restore_architectural_state(&state);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             let out = c.run_slice(&mut e, &mut m, 1);
             assert!(
                 matches!(out, SliceOutcome::Yield { instructions: 1 }),
@@ -163,7 +163,7 @@ fn all_system_counter_random_operands_preserve_unrelated_banks_or_exact_host_rej
         let mut m = memory(&[0xd5033fdf, word, 0xd4000001]);
         let mut state = initial();
         let mut c = Cpu::new(0, 0);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         c.restore_architectural_state(&state);
         let before = trames_interpreter::counter::read();
         let out = c.run_slice(&mut e, &mut m, 64);
@@ -241,7 +241,7 @@ fn unrecognized_system_words_fault_without_entering_the_interpreter_and_keep_pag
         let state = initial();
         let mut c = Cpu::new(0, 0);
         c.restore_architectural_state(&state);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         for attempt in 0..3 {
             let before = (m.fetches.get(), e.compilation_stats().blocks);
             let budget = [1, 2, 64][if m.epochs { attempt } else { i % 3 }];
@@ -364,7 +364,7 @@ fn hints_keep_the_original_guest_reservation_token_across_slice_boundaries() {
             }
             let mut cpu = Cpu::new(0x1000, 0x2ff0);
             cpu.set_x(2, 0x10000);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             let loaded = if let Some(view) = &mut view {
                 cpu.run_slice(&mut engine, view, 1)
             } else {

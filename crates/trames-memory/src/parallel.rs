@@ -175,6 +175,11 @@ impl ConcurrentPage {
             || self.version.load(Ordering::Acquire),
             |bytes| bytes.revision(),
         )
+        .wrapping_add(if self.private_source {
+            0
+        } else {
+            self.source.as_ref().map_or(0, |source| source.instruction_revision())
+        })
     }
     fn new(
         bytes: [u8; PAGE_SIZE as usize],

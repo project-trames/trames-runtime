@@ -54,6 +54,7 @@ pub(super) struct Frame<M> {
     pub guest_status: u64,
     pub host_control: u64,
     pub host_status: u64,
+    pub host_saved: u64,
     pub operation: *const crate::memory_ops::Operation,
     pub after: u64,
     pub before: u64,
@@ -88,7 +89,7 @@ std::arch::global_asm!(include_str!("pinned_abi.S"),
     span_helper=const offset!(span_helper), span_access=const offset!(span_access),
     fp_active=const offset!(fp_active), guest_control=const offset!(guest_control),
     guest_status=const offset!(guest_status), host_control=const offset!(host_control),
-    host_status=const offset!(host_status),
+    host_status=const offset!(host_status), host_saved=const offset!(host_saved),
 );
 unsafe extern "C" {
     #[cfg(not(test))]
@@ -1657,6 +1658,7 @@ fn prepare<M: CpuMemory>(
         guest_status: (status & 0x0800009f) as u64,
         host_control: 0,
         host_status: 0,
+        host_saved: 0,
         operation: std::ptr::null(),
         after: 0,
         before: 0,
@@ -1717,6 +1719,7 @@ pub(super) fn execute<M: CpuMemory>(
             frame.pc,
             BLOCK_LIMIT.min((PAGE_SIZE - (frame.pc & (PAGE_SIZE - 1))) / 4),
             cache.node(source).unwrap().key.2,
+            checked.0,
         );
         let Some(slot) = cache.cold.index.get(&key).copied() else {
             break;

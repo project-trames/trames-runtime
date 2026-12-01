@@ -72,7 +72,7 @@ impl View {
                 .any(|base| self.raw_concurrent(base))
     }
     #[cfg(target_arch = "aarch64")]
-    fn raw_address(
+    pub(super) fn raw_address(
         &self,
         address: u64,
         len: usize,

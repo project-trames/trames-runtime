@@ -97,6 +97,19 @@
     msr fpcr,x16
     msr fpsr,x17
 .endm
+.macro SAVE_HOST_FP
+    // Integer-only native entries never change FP state. Capture before the
+    // first guest FP operation or Rust callback, once per native entry.
+    ldr x16,[x25,#{host_saved}]
+    cbnz x16,9f
+    mrs x16,fpcr
+    mrs x17,fpsr
+    str x16,[x25,#{host_control}]
+    str x17,[x25,#{host_status}]
+    mov x16,#1
+    str x16,[x25,#{host_saved}]
+9:
+.endm
 .macro HOST_FP
     ldr x16,[x25,#{host_control}]
     ldr x17,[x25,#{host_status}]
@@ -134,10 +147,7 @@ trames_jit_pinned_enter:
     stp d14,d15,[sp,#144]
     mov x25,x0
     str x1,[x25,#{entry}]
-    mrs x16,fpcr
-    mrs x17,fpsr
-    str x16,[x25,#{host_control}]
-    str x17,[x25,#{host_status}]
+    str xzr,[x25,#{host_saved}]
     LOAD_GPRS
     ldr x16,[x25,#{entry}]
     br x16
@@ -154,8 +164,10 @@ trames_jit_pinned_leave:
     ldr x17,[x25,#{fp_active}]
     cbz x17,1f
     SAVE_VECTORS
-1:  HOST_FP
-    ldp d8,d9,[sp,#96]
+1:  ldr x17,[x25,#{host_saved}]
+    cbz x17,2f
+    HOST_FP
+2:  ldp d8,d9,[sp,#96]
     ldp d10,d11,[sp,#112]
     ldp d12,d13,[sp,#128]
     ldp d14,d15,[sp,#144]
@@ -176,6 +188,7 @@ trames_jit_pinned_fp_enter:
     bti c
     ldr x16,[x25,#{fp_active}]
     cbnz x16,1f
+    SAVE_HOST_FP
     LOAD_VECTORS
     mov x16,#1
     str x16,[x25,#{fp_active}]
@@ -196,18 +209,22 @@ trames_jit_pinned_fp_enter:
     .cfi_def_cfa_offset 176
     .cfi_offset x30,-176
     SAVE_GPRS
+    SAVE_HOST_FP
     ldr x17,[x25,#{fp_active}]
     cbz x17,1f
     SAVE_VECTORS
-1:  HOST_FP
-    mov x0,x25
+    HOST_FP
+1:  mov x0,x25
     ldr x16,[x25,#\callback]
     blr x16
-    HOST_FP
     ldr x17,[x25,#{fp_active}]
     cbz x17,2f
+    // Restoring guest controls replaces callback FP state directly. Restoring
+    // host controls first would immediately overwrite them a second time.
     LOAD_VECTORS
-2:  LOAD_GPRS
+    b 3f
+2:  HOST_FP
+3:  LOAD_GPRS
     ldp x30,x18,[sp],#16
     ret
     .cfi_endproc

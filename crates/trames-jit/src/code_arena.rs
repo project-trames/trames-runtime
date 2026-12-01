@@ -16,6 +16,9 @@ pub(super) struct Arena {
 pub(super) struct Page {
     pointer: *mut libc::c_void,
     length: usize,
+    // A separate Linux RW alias only appends unpublished bytes. Neither VMA
+    // is writable and executable; published fragments remain immutable.
+    writer: *mut libc::c_void,
     used: Cell<usize>,
 }
 #[cfg(test)]
@@ -40,6 +43,61 @@ fn protect(page: &Page, flags: i32) -> io::Result<()> {
 }
 impl Page {
     fn new(length: usize) -> io::Result<Rc<Self>> {
+        // Android executable-memfd policies vary by app/SELinux domain. Keep
+        // its established anonymous W^X path; failed Linux setup uses it too.
+        #[cfg(target_os = "linux")]
+        if let Ok(page) = Self::aliases(length) {
+            return Ok(page);
+        }
+        Self::anonymous(length)
+    }
+    #[cfg(target_os = "linux")]
+    fn aliases(length: usize) -> io::Result<Rc<Self>> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: owned, bounded memfd; neither mapping is exposed before both
+        // succeed. The mappings retain the file after its descriptor closes.
+        unsafe {
+            let raw = libc::memfd_create(c"trames-code".as_ptr(), libc::MFD_CLOEXEC);
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = OwnedFd::from_raw_fd(raw);
+            if libc::ftruncate(file.as_raw_fd(), length as libc::off_t) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let writer = libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            );
+            if writer == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let pointer = libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            );
+            if pointer == libc::MAP_FAILED {
+                let error = io::Error::last_os_error();
+                libc::munmap(writer, length);
+                return Err(error);
+            }
+            Ok(Rc::new(Self {
+                pointer,
+                writer,
+                length,
+                used: Cell::new(0),
+            }))
+        }
+    }
+    fn anonymous(length: usize) -> io::Result<Rc<Self>> {
         // SAFETY: fresh anonymous storage, never writable and executable together.
         let pointer = unsafe {
             libc::mmap(
@@ -57,6 +115,7 @@ impl Page {
         Ok(Rc::new(Self {
             pointer,
             length,
+            writer: std::ptr::null_mut(),
             used: Cell::new(0),
         }))
     }
@@ -74,17 +133,27 @@ impl Page {
         {
             return Ok(None);
         }
-        if used != 0 {
+        let aliases = !owner.writer.is_null();
+        if !aliases && used != 0 {
             protect(owner, libc::PROT_READ | libc::PROT_WRITE)?;
         }
-        // Nothing in this RW interval allocates, calls user code or can unwind.
         // Existing fragments are quiescent and their bytes are never rewritten.
+        // Only this cache can reach the writer; the append cursor never retreats.
         let pointer = unsafe { owner.pointer.cast::<u8>().add(start) };
+        let writer = if aliases {
+            unsafe { owner.writer.cast::<u8>().add(start) }
+        } else {
+            pointer
+        };
         unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), pointer.cast(), words.len());
-            super::flush(pointer as usize, bytes);
+            std::ptr::copy_nonoverlapping(words.as_ptr(), writer.cast(), words.len());
+            super::flush(writer as usize, pointer as usize, bytes);
         }
-        if let Err(error) = protect(owner, libc::PROT_READ | libc::PROT_EXEC) {
+        if let Err(error) = if aliases {
+            Ok(())
+        } else {
+            protect(owner, libc::PROT_READ | libc::PROT_EXEC)
+        } {
             if used != 0 && protect(owner, libc::PROT_READ | libc::PROT_EXEC).is_err() {
                 // A previously published page must never escape in NX/RW state.
                 // Lost executable protection is fatal, just like allocator OOM;
@@ -165,6 +234,9 @@ impl Drop for Page {
         // All fragment fixups were retired before the last owning Code dropped.
         unsafe {
             libc::munmap(self.pointer, self.length);
+            if !self.writer.is_null() {
+                libc::munmap(self.writer, self.length);
+            }
         }
     }
 }
@@ -176,8 +248,7 @@ mod tests {
     fn words(value: u32) -> [u32; 2] {
         [0xd2800000 | (value << 5), RET]
     }
-    fn permissions(code: &Code) -> String {
-        let address = code.pointer as usize;
+    fn permissions_at(address: usize) -> String {
         std::fs::read_to_string("/proc/self/maps")
             .unwrap()
             .lines()
@@ -201,13 +272,41 @@ mod tests {
         assert!(Rc::ptr_eq(&a._owner, &b._owner));
         assert_eq!(b.pointer as usize - a.pointer as usize, 64);
         assert_eq!(a.published_words(), expected);
-        assert_eq!(permissions(&a), "r-xp");
+        assert_eq!(
+            permissions_at(a.pointer as usize),
+            if a._owner.writer.is_null() {
+                "r-xp"
+            } else {
+                "r-xs"
+            }
+        );
         assert_eq!(unsafe { a.call_memory(std::ptr::null_mut(), 0) }, 42);
         assert_eq!(unsafe { b.call_memory(std::ptr::null_mut(), 0) }, 99);
         drop(a);
         assert!(weak.upgrade().is_some());
         drop(b);
         assert!(weak.upgrade().is_none());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alias_publication_flushes_the_execute_address_and_preserves_previous_fragments() {
+        let page = Page::aliases(4096).unwrap();
+        assert_ne!(page.pointer, page.writer);
+        assert_eq!(permissions_at(page.pointer as usize), "r-xs");
+        assert_eq!(permissions_at(page.writer as usize), "rw-s");
+        let first = unsafe { Page::append(&page, &words(42), &[]) }
+            .unwrap()
+            .unwrap();
+        for value in 0..40 {
+            let next = unsafe { Page::append(&page, &words(value), &[]) }
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                unsafe { next.call_memory(std::ptr::null_mut(), 0) },
+                value as u64
+            );
+            assert_eq!(unsafe { first.call_memory(std::ptr::null_mut(), 0) }, 42);
+        }
     }
     #[test]
     fn independent_caches_and_large_fragments_keep_separate_page_owners() {
@@ -227,12 +326,30 @@ mod tests {
     #[test]
     fn failed_append_restores_rx_before_falling_back_to_a_new_page() {
         let arena = Arena::default();
-        let a = unsafe { arena.publish(&words(42), &[]) }.unwrap();
+        let owner = Page::anonymous(4096).unwrap();
+        *arena.current.borrow_mut() = Rc::downgrade(&owner);
+        let a = unsafe { Page::append(&owner, &words(42), &[]) }
+            .unwrap()
+            .unwrap();
         FAIL_RX.with(|n| n.set(1));
         let b = unsafe { arena.publish(&words(99), &[]) }.unwrap();
         assert!(!Rc::ptr_eq(&a._owner, &b._owner));
-        assert_eq!(permissions(&a), "r-xp");
-        assert_eq!(permissions(&b), "r-xp");
+        assert_eq!(
+            permissions_at(a.pointer as usize),
+            if a._owner.writer.is_null() {
+                "r-xp"
+            } else {
+                "r-xs"
+            }
+        );
+        assert_eq!(
+            permissions_at(b.pointer as usize),
+            if b._owner.writer.is_null() {
+                "r-xp"
+            } else {
+                "r-xs"
+            }
+        );
         assert_eq!(unsafe { a.call_memory(std::ptr::null_mut(), 0) }, 42);
         assert_eq!(unsafe { b.call_memory(std::ptr::null_mut(), 0) }, 99);
     }

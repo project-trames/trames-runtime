@@ -82,6 +82,7 @@ fn epoch_budget_and_normal_returns_preserve_the_complete_host_abi() {
             unsafe { trames_jit_pinned_canary((&mut frame as *mut Frame<Memory>).cast(), entry) },
             0
         );
+        assert_eq!(frame.host_saved, 0, "integer entry must not touch FP state");
         assert_eq!(budget - frame.remaining, expected);
         assert_eq!(frame.blocks, u64::from(expected != 0));
         assert_eq!(frame.nzcv, 0xf0000000);
@@ -212,6 +213,66 @@ fn legacy_cold_continuations_never_enter_a_resident_entry() {
     );
     assert!(result.exit == Exit::Syscall);
 }
+#[test]
+fn musl_nontrivial_free_exclusive_retry_makes_progress() {
+    // The mallocng retry uses a 32-bit status register distinct from its value
+    // under ordinary, guarded and raw memory admission. Use the normal cache
+    // entry so the closed native window can own the complete LR/SC sequence.
+    for mode in 0..3 {
+        for statistics in [false, true] {
+            let mut m = Memory::default();
+            m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            for (i, word) in [
+                0x885ffc02u32,
+                0x2a020022,
+                0x8803fc02,
+                0x35ffffa3,
+                0xd4000001,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                m.write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+                    .unwrap();
+            }
+            m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+            m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write_array(0x40160, 2u32.to_le_bytes()).unwrap();
+            let mut cache = Cache::default();
+            cache.statistics = statistics;
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(0, 0x40160);
+            cpu.set_x(1, 4);
+            cpu.set_x(3, 1);
+            fn run(cache: &mut Cache, cpu: &mut Cpu, m: &mut impl CpuMemory) {
+                for _ in 0..16 {
+                    let result = cache.execute(cpu, m, 64).unwrap();
+                    if result.exit == Exit::Syscall {
+                        return;
+                    }
+                }
+                panic!("exclusive retry failed to reach SVC at {:#x}", cpu.pc);
+            }
+            if mode != 0 {
+                let mut a = m.parallel_view(&mut Default::default()).unwrap();
+                let mut b = a.clone();
+                if mode == 2 {
+                    // SAFETY: both idle views and the root are owned by this test.
+                    assert!(unsafe {
+                        trames_memory::parallel::View::try_shared_raw_epoch(&mut [&mut a, &mut b])
+                    });
+                    assert!(a.raw_concurrent(0x40160));
+                }
+                run(&mut cache, &mut cpu, &mut a);
+            } else {
+                run(&mut cache, &mut cpu, &mut m);
+            }
+            assert_eq!(cpu.x(3), 0);
+            assert_eq!(m.read_array::<4>(0x40160).unwrap(), 6u32.to_le_bytes());
+        }
+    }
+}
+
 #[test]
 fn non_window_exclusive_blocks_keep_the_same_resident_entry() {
     let mut m = memory();

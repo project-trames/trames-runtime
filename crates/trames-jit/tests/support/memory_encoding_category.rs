@@ -99,7 +99,7 @@ fn rejected_memory_words_fault_directly_in_cold_and_warm_caches_with_original_pa
         let state = initial();
         let mut c = Cpu::new(0, 0);
         c.restore_architectural_state(&state);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         for attempt in 0..3 {
             let before = (m.fetches.get(), e.compilation_stats().blocks);
             if attempt != 0 && before.1 == 0 {
@@ -198,7 +198,7 @@ fn decode_fault_keeps_the_original_reservation_for_explicit_cpu_resumption() {
             let mut reference = trames_interpreter::Cpu::new(0, 0);
             native.restore_architectural_state(&state);
             reference.restore_architectural_state(&state);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             let mut faulted = false;
             for _ in 0..4 {
                 let x = native.run_slice(&mut engine, &mut a, budget);

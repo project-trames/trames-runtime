@@ -127,7 +127,7 @@ fn all_sampled_fp_simd_errors_fault_directly_and_revalidate_without_decoder_entr
         let state = initial();
         let mut c = Cpu::new(0, 0);
         c.restore_architectural_state(&state);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         for attempt in 0..3 {
             let before = (m.fetches.get(), e.compilation_stats().blocks);
             // An absent-feature gate can fault before installing a descriptor.

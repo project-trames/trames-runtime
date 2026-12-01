@@ -41,6 +41,11 @@ pub trait PageSource: Send + Sync {
     fn generation(&self) -> u64 {
         0
     }
+    /// Live byte changes made through the original file, independent of the
+    /// exported page's own CPU-write version. Queried on decode-cache misses.
+    fn instruction_revision(&self) -> u64 {
+        0
+    }
 }
 /// A file VMA's cold mremap hook. The caller owns original mm custody and
 /// restores moved pages if the provider rejects the destination VMA.
@@ -217,6 +222,11 @@ pub trait PageBacking: Send + Sync {
     fn external_code_updates(&self) -> bool {
         false
     }
+    /// Cold executable-frame admission. A canonical file provider can notify
+    /// this existing CPU code counter when original file IO changes its bytes,
+    /// including while the CPU still owns a borrowed View. Retain it weakly;
+    /// data-only mappings and ordinary byte accesses do not register a watcher.
+    fn watch_instruction_epoch(&self, _epoch: &Arc<AtomicU64>) {}
     /// Anonymous shared zeros need a charge only on writes; file data is charged
     /// on the first actual read or write, never on VMA/permission metadata.
     fn charge_reads(&self) -> bool {

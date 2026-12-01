@@ -47,7 +47,7 @@ fn unadvertised_lse128_ls64_and_unowned_tag_setting_mops_fault_before_emulation(
     for word in words {
         let mut memory = memory(&[0x91000529, word, 0xd4000001]);
         let mut cpu = Cpu::new(0x1000, 0x2800);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         assert!(
             matches!(cpu.run_slice(&mut engine, &mut memory, 64), SliceOutcome::Fault(trames_engine::CpuFault::Instruction { pc: 0x1004, instruction }) if instruction == word)
         );

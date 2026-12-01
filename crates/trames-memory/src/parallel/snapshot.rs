@@ -644,6 +644,13 @@ impl Memory {
             let adoption = snapshot.hardware
                 && snapshot.anonymous.cached(base).is_some_and(|old| {
                     old.permissions == frame.permissions
+                        && old.hardware_track_writes == frame.hardware_track_writes
+                        && old.root_frame == frame.root_frame
+                        && match (&old.hardware_write_epoch, &frame.hardware_write_epoch) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        }
                         && old.code_revision == frame.code_revision
                         && old.bytes.identity == frame.bytes.identity
                         && old.error == frame.error

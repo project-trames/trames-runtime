@@ -305,7 +305,10 @@ UPSTREAM_WAIT_TIMEOUTS = {
     # Creates 1000 watched directories before a five-second epoll workload.
     # The original case takes about 22s on the private-store guest fixture.
     'inotify': {'Inotify.EpollNoDeadlock': 60},
-    'mmap_eternal': {'MmapEternalTest.PageTableLeak': 90},
+    # Upstream calls this an eternal test and documents runs over 900 seconds.
+    # It performs over three million sparse map/unmap iterations; keep the
+    # original workload and classify a shorter watchdog as incomplete coverage.
+    'mmap_eternal': {'MmapEternalTest.PageTableLeak': 1800},
     'flock': {'FlockTest.BlockingLockNoBlockingForSharedLocks': 45},
     'ppoll': {'PpollTest.SignalMaskBlocksSignal': 45},
     'vfork': {

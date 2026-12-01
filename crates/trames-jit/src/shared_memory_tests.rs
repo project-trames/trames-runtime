@@ -582,6 +582,65 @@ fn shared_primary_decline_can_hit_a_valid_direct_private_fallback() {
 }
 
 #[test]
+fn raw_shared_semaphore_cleanup_preserves_exclusive_progress() {
+    // Original musl cleanup coordinates; production cgroup context also
+    // exercises providers that decline private native aliases.
+    for controlled in [false, true] {
+        let target = std::sync::Arc::new(trames_memory::CgroupMemoryTarget::default());
+        let _scope = target.scope();
+        if controlled {
+            target.set(Some(trames_memory::MemoryCgroup::new(None)));
+        }
+        for statistics in [false, true] {
+            for precise in [true, false] {
+                let start = 0x700000065730;
+                let address = 0x1130dac4;
+                let mut root = Memory::default();
+                root.map(start & !(PAGE_SIZE - 1), PAGE_SIZE, Permissions::RW)
+                    .unwrap();
+                for (i, word) in [
+                    0x885ffc01u32,
+                    0x51000421,
+                    0x8802fc01,
+                    0x35ffffa2,
+                    0xd4000001,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    root.write_array(start + i as u64 * 4, word.to_le_bytes())
+                        .unwrap();
+                }
+                root.protect(start & !(PAGE_SIZE - 1), PAGE_SIZE, Permissions::RX)
+                    .unwrap();
+                root.map(address & !(PAGE_SIZE - 1), PAGE_SIZE, Permissions::RW)
+                    .unwrap();
+                root.write_array(address, 1u32.to_le_bytes()).unwrap();
+                let mut a = root.parallel_view(&mut Default::default()).unwrap();
+                let mut b = a.clone();
+                // SAFETY: this test owns the complete idle cohort and source root.
+                assert!(unsafe {
+                    trames_memory::parallel::View::try_shared_raw_epoch(&mut [&mut a, &mut b])
+                });
+                assert!(a.raw_concurrent(address));
+                let mut cpu = crate::Cpu::new(start, 0);
+                cpu.set_x(0, address);
+                cpu.set_x(2, 1);
+                let mut engine = crate::Engine::default();
+                engine.set_statistics(statistics);
+                let result = cpu.run_scheduled(&mut engine, &mut a, 4096, precise);
+                assert!(
+                    matches!(result, trames_engine::SliceOutcome::Syscall { .. }),
+                    "{result:?}, precise={precise}, controlled={controlled}"
+                );
+                assert_eq!(cpu.x(2), 0);
+                assert_eq!(b.read_array::<4>(address).unwrap(), 0u32.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn raw_shared_scalars_use_direct_rows_and_interoperate_with_typed_atomics() {
     let mut root = memory(&[0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001]);
     let mut a=root.parallel_view(&mut Default::default()).unwrap(); let mut b=a.clone();

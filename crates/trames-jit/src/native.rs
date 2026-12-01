@@ -33,7 +33,9 @@ mod pinned;
 mod session;
 
 type Identity = (u64, u64, u64);
-type Key = (u64, u64, u8);
+// Retain independent translations when a worker alternates address spaces.
+// Epochs still validate code; the stable mm identity only partitions the index.
+type Key = (u64, u64, u8, u64);
 pub(super) const BLOCK_LIMIT: u64 = 64;
 // A dynamically linked libc/TLS/package-manager working set exceeds 128
 // blocks. Keep RX storage bounded while retaining that ordinary hot code.
@@ -43,7 +45,7 @@ const _: () = assert!((CACHE_LIMIT - 1) * 8 / 4096 < 1 << 12);
 // Exact-budget prefixes are transient scheduling fragments, not another
 // executable working set. One reserved slot keeps them out of ordinary eviction.
 const PREFIX_SLOT: usize = CACHE_LIMIT - 1;
-const _: () = assert!(PREFIX_SLOT > 0);
+const _: () = assert!(PREFIX_SLOT > 0 && CACHE_LIMIT <= u16::MAX as usize + 1);
 const NO_SLOT: u64 = CACHE_LIMIT as u64;
 const IBTC_SLOTS: usize = 512;
 // Legacy scalar/memory and pinned entries have independent target tables.
@@ -496,7 +498,7 @@ unsafe extern "C" fn memory_access<M: CpuMemory, const HARDWARE: bool, const FP:
 struct Cold {
     code_arena: CodeArena,
     session: Rc<session::Session>,
-    index: BTreeMap<Key, usize>,
+    index: std::collections::HashMap<Key, usize>,
     serial: u64,
     victim: usize,
     fault_progress: (u64, u64),
@@ -513,6 +515,8 @@ pub(super) struct Cache {
     cold: Box<Cold>,
     nodes: Box<[Option<Box<Node>>; CACHE_LIMIT]>,
     referenced: Box<[Cell<bool>; CACHE_LIMIT]>,
+    linked_nodes: Vec<u16>,
+    linked_slots: Box<[bool]>,
     // Addresses never move; only this worker writes cells, between native calls.
     links: Box<[usize; LINK_WORDS]>,
     tails: Box<[usize; CACHE_LIMIT]>,
@@ -536,6 +540,8 @@ impl Default for Cache {
             // compilation, so an idle worker does not touch the full bound.
             nodes: unsafe { Box::new_zeroed().assume_init() },
             referenced: Box::new(std::array::from_fn(|_| Cell::new(false))),
+            linked_nodes: Vec::new(),
+            linked_slots: vec![false; CACHE_LIMIT].into_boxed_slice(),
             links: empty_links(),
             tails: vec![0; CACHE_LIMIT]
                 .into_boxed_slice()
@@ -635,17 +641,35 @@ impl Cache {
     }
     fn unlink_all(&mut self) {
         self.cold.session.invalidate();
-        self.links.fill(0);
+        self.links[IBTC_BASE..].fill(0);
         for tag in (IBTC_BASE..LINK_WORDS).step_by(2) {
             self.links[tag] = usize::MAX;
         }
-        self.tails.fill(0);
-        for node in self.nodes.iter_mut().flatten() {
-            node.next = None;
-            node.edges = [None; LINK_ARMS];
-            node.incoming.clear();
+        for slot in self.linked_nodes.drain(..) {
+            let slot = slot as usize;
+            self.linked_slots[slot] = false;
+            // Only remember_edge publishes these cells, and it registers both
+            // endpoints before publication. Untouched slots are already empty.
+            for edge in 0..LINK_ARMS {
+                self.links[slot + edge * CACHE_LIMIT] = 0;
+            }
+            self.tails[slot] = 0;
+            if let Some(node) = &mut self.nodes[slot] {
+                node.next = None;
+                node.edges = [None; LINK_ARMS];
+                node.incoming.clear();
+            }
         }
         self.last = None;
+    }
+    fn track_linked_node(&mut self, slot: usize) {
+        // Only Rust-side link publication touches this bounded cold index.
+        // Keep membership across slot eviction/reuse until unlink_all drains
+        // it: a replacement can acquire links before the next code epoch.
+        if !self.linked_slots[slot] {
+            self.linked_slots[slot] = true;
+            self.linked_nodes.push(slot as u16);
+        }
     }
     fn detach_incoming(&mut self, source: Handle, edge: usize, target: Handle, index: usize) {
         let incoming = &mut self.nodes[target.slot].as_mut().unwrap().incoming;
@@ -777,7 +801,7 @@ impl Cache {
         mode: u8,
         checked: Identity,
     ) -> Result<Handle, CpuFault> {
-        let key = (pc, limit, mode);
+        let key = (pc, limit, mode, checked.0);
         let candidate = self
             .hot
             .and_then(|h| self.node(h).filter(|n| n.key == key).map(|_| h));
@@ -953,6 +977,8 @@ impl Cache {
         self.links[slot] != 0 || self.links[slot + CACHE_LIMIT] != 0
     }
     fn remember_edge(&mut self, source: Handle, target: Handle, edge: usize) {
+        self.track_linked_node(source.slot);
+        self.track_linked_node(target.slot);
         let old = self.node(source).unwrap().edges[edge];
         if old != Some(target) {
             if let Some(old) = old.filter(|&h| self.node(h).is_some()) {
@@ -1001,6 +1027,7 @@ impl Cache {
             None
         };
         if region_edge == Some(None) {
+            self.track_linked_node(source.slot);
             self.nodes[source.slot].as_mut().unwrap().next = Some(target);
             self.remember_indirect(target, checked);
             return;
@@ -1322,6 +1349,7 @@ impl Cache {
                             pc,
                             BLOCK_LIMIT.min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4),
                             mode,
+                            checked.0,
                         )
                     && node.instructions() <= budget
             })
@@ -1889,6 +1917,7 @@ impl Cache {
                     pc,
                     BLOCK_LIMIT.min((PAGE_SIZE - (pc & (PAGE_SIZE - 1))) / 4),
                     self.node(source).unwrap().key.2,
+                    fused.checked.0,
                 );
                 self.links_stats.lookups += 1;
                 let Some(slot) = self.cold.index.get(&key).copied() else {
@@ -3808,7 +3837,8 @@ fn compile_body(
     }))
 }
 
-/// Thread-affine executable mapping. Never writable while callable; mappings
+/// Thread-affine immutable executable fragments. Separate RW append aliases on
+/// Linux only write unpublished bytes; anonymous mappings toggle W^X. Mappings
 /// are released on eviction/worker drop. No Rust allocation becomes executable.
 pub(super) struct Code {
     pointer: *mut libc::c_void,
@@ -3965,7 +3995,7 @@ impl Drop for Code {
         // The page outlives every fragment, including this retired site's token.
     }
 }
-unsafe fn flush(start: usize, length: usize) {
+unsafe fn flush(written: usize, executable: usize, length: usize) {
     let ctr: u64;
     // SAFETY: mandated AArch64 instruction publication sequence. These cache
     // barriers occur only when publishing code, never on ordinary guest data.
@@ -3973,15 +4003,15 @@ unsafe fn flush(start: usize, length: usize) {
         std::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr, options(nomem, nostack));
         let dline = 4usize << ((ctr >> 16) & 15);
         let iline = 4usize << (ctr & 15);
-        let end = start + length;
-        let mut address = start & !(dline - 1);
+        let end = written + length;
+        let mut address = written & !(dline - 1);
         while address < end {
             std::arch::asm!("dc cvau, {address}", address = in(reg) address, options(nostack));
             address += dline;
         }
         std::arch::asm!("dsb ish", options(nostack));
-        address = start & !(iline - 1);
-        while address < end {
+        address = executable & !(iline - 1);
+        while address < executable + length {
             std::arch::asm!("ic ivau, {address}", address = in(reg) address, options(nostack));
             address += iline;
         }

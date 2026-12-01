@@ -251,6 +251,19 @@ pub unsafe trait HardwareStorage: Send + Sync {
 /// Residency queries inspect host metadata only, never guest byte references.
 pub unsafe trait HardwareRange: HardwareStorage {
     fn len(&self) -> usize;
+    /// Borrow one aligned guest page. Providers may revoke only that page;
+    /// the default retains the complete-range exclusion contract. Overlapping
+    /// page and complete-range borrows must stay excluded until both end.
+    fn begin_host_page(&self, offset: usize) {
+        assert!(offset.is_multiple_of(crate::PAGE_SIZE as usize));
+        assert!(offset < self.len());
+        self.begin_host_access();
+    }
+    fn end_host_page(&self, offset: usize) {
+        assert!(offset.is_multiple_of(crate::PAGE_SIZE as usize));
+        assert!(offset < self.len());
+        self.end_host_access();
+    }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }

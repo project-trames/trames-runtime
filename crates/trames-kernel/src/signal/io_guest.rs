@@ -175,7 +175,7 @@ impl IoRoutes {
         let global = self.namespace.global(pid as u32).ok_or(Errno(3))?;
         let task = self.directory.proc_task(global).ok_or(Errno(3))?;
         if task.tgid() != global && flags & trames_vfs::PIDFD_THREAD == 0 {
-            return Err(Errno(2));
+            return Err(Errno(22));
         }
         let target = Self::task_pidfd(&task, global).ok_or(Errno(3))?;
         factory

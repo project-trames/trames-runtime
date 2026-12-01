@@ -408,23 +408,24 @@ pub trait CpuMemory {
         None
     }
     /// Admit one closed, same-address native LL/SC window on already resident
-    /// private RW RAM, preserving the original natural-alignment requirement
+    /// private or cohort-admitted raw RW RAM, preserving natural alignment
     /// once for the whole window. `len` is the decoded width 1/2/4/8/16.
     /// No ownership/permission changes or allocation on decline.
     /// Publication precedes the window; no software monitor is live across it.
     ///
     /// # Safety
     /// Discard all prior loans first. Until this loan ends, access only this
-    /// page through the protected CPU alias, without a CpuMemory call, helper,
+    /// exact decoded operand through this CPU pointer, without a CpuMemory call, helper,
     /// callback, slice exit or escaping hardware reservation. No byte reference
-    /// or concurrent actor may overlap the window. Handle LR/SC faults through
+    /// may overlap the window. Concurrent guest accesses require the provider's
+    /// existing raw-cohort admission and retain hardware LL/SC outcomes. Handle faults through
     /// the existing native-code recovery registry before returning to Rust.
     #[cfg(feature = "native-code")]
     unsafe fn cpu_exclusive_page(
         &mut self,
         _address: u64,
         _len: usize,
-    ) -> Option<crate::NativePage> {
+    ) -> Option<crate::DirectPage> {
         None
     }
     /// Optional cold capability for chaining derived executable code. Every
@@ -1046,13 +1047,16 @@ impl CpuMemory for Memory {
         unsafe { native_span(self, address, len, true, true) }
     }
     #[cfg(feature = "native-code")]
-    unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::NativePage> {
+    unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::DirectPage> {
         // The existing guest alignment contract is admitted once for both
         // instructions. Some hosts accept misaligned exclusives in hardware.
         if !address.is_multiple_of(len as u64) {
             return None;
         }
-        self.export_native_page(address, true, true)
+        if let Some(shared) = &self.shared {
+            return unsafe { shared.borrow_mut().cpu_exclusive_page(address, len) };
+        }
+        self.export_native_page(address, true, true).map(Into::into)
     }
     #[inline]
     fn userfaults_active(&self) -> bool {

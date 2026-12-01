@@ -3339,6 +3339,13 @@
     }
     #[test]
     fn live_wayland_gpu_auth_finishes_real_and_invalid_grants_without_owner_handoff() {
+        for operation in [110, 111] {
+            for bytes in [8, 16, 32, 40, 128] {
+                live_wayland_gpu_auth_case(operation, bytes);
+            }
+        }
+    }
+    fn live_wayland_gpu_auth_case(operation: u64, bytes: u64) {
         let mut vfs = trames_vfs::Vfs::default();
         let _server = vfs.enable_wayland(b"/run/user/0").unwrap();
         let fd = vfs.local_create(1 | trames_vfs::O_NONBLOCK, 0).unwrap();
@@ -3356,7 +3363,8 @@
             let control = Arc::new(Control::new(100));
             let (mut work, mut memory) = gpu_query_work(context, control.clone());
             work.gpu.as_mut().unwrap().auth = auth.clone();
-            work.cpu.set_x(0, 110);
+            work.cpu.set_x(0, operation);
+            work.cpu.set_x(2, bytes);
             trames_memory::CpuMemory::write_array(
                 work.memory.as_deref_mut().unwrap(),
                 0x2008,
@@ -3374,7 +3382,7 @@
                 Some(Event::EpochStopped(0))
             ));
             let done = epoch.drain().pop().unwrap();
-            if candidate == fd {
+            if candidate == fd && bytes >= 16 {
                 assert_eq!(done.cpu.x(0), (-8i64) as u64);
             } else {
                 assert_eq!(done.cpu.x(0), (-1_000_000_000i64) as u64);

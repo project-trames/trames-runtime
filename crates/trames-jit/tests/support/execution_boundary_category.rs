@@ -187,7 +187,7 @@ fn stale_vector_checked_hardware_and_mixed_entries_retry_all_epoch_channels_with
                         let mut cpu = Cpu::new(0, 0);
                         reference.restore_architectural_state(&state());
                         cpu.restore_architectural_state(&state());
-                        let mut engine = Engine::default();
+                        let mut engine = crate::instrumented_engine();
                         for _ in 0..16 {
                             let host = host_fp_state();
                             let actual = cpu.run_slice(&mut engine, &mut m, budget);
@@ -230,7 +230,7 @@ fn stale_linked_scalar_entries_reuse_unchanged_pages_without_interpreter_fetch_o
         for hardware in [false, true] {
             let mut m = Changing::new(populated(&words), index, Hook::Identity, hardware);
             let mut cpu = Cpu::new(0x1000, 0);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             assert!(matches!(
                 cpu.run_slice(&mut engine, &mut m, 4),
                 SliceOutcome::Yield { instructions: 4 }
@@ -278,7 +278,7 @@ fn repeated_invalidation_yields_after_two_empty_entries_then_resumes_exactly() {
                     m.remaining.set(100);
                     let mut cpu = Cpu::new(0, 0);
                     cpu.restore_architectural_state(&state());
-                    let mut engine = Engine::default();
+                    let mut engine = crate::instrumented_engine();
                     let host = host_fp_state();
                     assert!(matches!(
                         cpu.run_slice(&mut engine, &mut m, budget),
@@ -368,7 +368,7 @@ fn retry_after_a_dirty_prefix_preserves_yield_syscall_native_call_and_fault_tota
                     cpu.restore_architectural_state(&prefix_state());
                     reference.set_native_calls(true);
                     cpu.set_native_calls(true);
-                    let mut engine = Engine::default();
+                    let mut engine = crate::instrumented_engine();
                     for _ in 0..8 {
                         let host = host_fp_state();
                         let actual = cpu.run_slice(&mut engine, &mut m, budget);
@@ -411,7 +411,7 @@ fn repeated_target_invalidation_yields_only_the_committed_prefix_then_resumes() 
             let mut reference_memory = populated(&words);
             let mut reference = trames_interpreter::Cpu::new(0, 0);
             reference.restore_architectural_state(&prefix_state());
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             assert!(matches!(
                 cpu.run_slice(&mut engine, &mut m, 64),
                 SliceOutcome::Yield { instructions: 2 }
@@ -458,7 +458,7 @@ fn empty_native_entries_preserve_every_architectural_nzcv_combination() {
                     state.nzcv = flags << 28;
                     let mut cpu = Cpu::new(0, 0);
                     cpu.restore_architectural_state(&state);
-                    let mut engine = Engine::default();
+                    let mut engine = crate::instrumented_engine();
                     assert!(matches!(
                         cpu.run_slice(&mut engine, &mut m, 64),
                         SliceOutcome::Yield { instructions: 0 }
@@ -493,7 +493,7 @@ fn a_cooperative_invalidation_exit_preserves_the_original_exclusive_reservation(
                 state.registers[18] = cookie;
                 let mut cpu = Cpu::new(0, 0);
                 cpu.restore_architectural_state(&state);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 assert!(matches!(
                     cpu.run_slice(&mut engine, &mut m, 64),
                     SliceOutcome::Yield { instructions: 2 }
@@ -568,7 +568,7 @@ fn guest_self_modification_revalidates_memory_helper_exits_in_all_execution_mode
                 reference.restore_architectural_state(&state);
                 cpu.set_native_calls(true);
                 reference.set_native_calls(true);
-                let mut engine = Engine::default();
+                let mut engine = crate::instrumented_engine();
                 let mut re = trames_interpreter::Engine::default();
                 for _ in 0..16 {
                     let actual = if let Some(view) = &mut vb {

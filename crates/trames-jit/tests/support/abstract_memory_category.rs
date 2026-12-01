@@ -251,7 +251,7 @@ fn compare(
     let mut reference = trames_interpreter::Cpu::new(0, 0);
     actual.restore_architectural_state(&state);
     reference.restore_architectural_state(&state);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     let mut finished = false;
     for _ in 0..8 {
         let actual_exit = actual.run_slice(&mut engine, &mut a, budget);
@@ -370,7 +370,7 @@ fn missing_host_extensions_fault_before_abstract_provider_data_callbacks() {
             let state = state_for(word, name, offset, false, false);
             let mut cpu = Cpu::new(0, 0);
             cpu.restore_architectural_state(&state);
-            let mut engine = Engine::default();
+            let mut engine = crate::instrumented_engine();
             assert!(
                 matches!(cpu.run_slice(&mut engine,&mut memory,64),SliceOutcome::Fault(trames_engine::CpuFault::Instruction{pc:0x1000,instruction}) if instruction==word)
             );
@@ -401,7 +401,7 @@ fn abstract_cas_publishes_only_successful_transactions_in_the_original_reservati
             let mut r = trames_interpreter::Cpu::new(0, 0);
             c.restore_architectural_state(&state);
             r.restore_architectural_state(&state);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             assert_eq!(
                 format!("{:?}", c.run_slice(&mut e, &mut a, 64)),
                 format!("{:?}", r.run_slice(&mut b, 64))

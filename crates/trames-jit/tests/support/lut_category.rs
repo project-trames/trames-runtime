@@ -18,7 +18,7 @@ fn full_lut_encoding_space_runs_real_host_instructions_or_exact_host_rejections(
     }
     let mut m = memory(&[]);
     let mut c = Cpu::new(0, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     let mut state = oracle::state();
     let mut count = 0;
     let positive = available();
@@ -74,7 +74,7 @@ fn all_lut_packed_index_values_and_table_destination_aliases_match_independent_b
     }
     let mut m = memory(&[]);
     let mut c = Cpu::new(0, 0);
-    let mut e = Engine::default();
+    let mut e = crate::instrumented_engine();
     let mut count = 0;
     for (base, index, bits, segment) in oracle::forms() {
         for (d, n, reg) in [
@@ -186,7 +186,7 @@ fn lut_missing_host_faults_retire_only_dirty_prefix_and_preserve_original_reserv
                 let mut r = trames_interpreter::Cpu::new(0, 0);
                 c.restore_architectural_state(&state);
                 r.restore_architectural_state(&state);
-                let mut e = Engine::default();
+                let mut e = crate::instrumented_engine();
                 assert!(matches!(
                     r.run_slice(&mut b, 2),
                     SliceOutcome::Yield { instructions: 2 }
@@ -234,7 +234,7 @@ fn lut_syscall_resumption_and_guest_authorized_code_changes_keep_original_author
         let words = [word, 0xd4000001, 0x17fffffe];
         let mut a = memory(&words);
         let mut b = memory(&words);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         let mut c = Cpu::new(0, 0);
         let mut r = trames_interpreter::Cpu::new(0, 0);
         let state = oracle::state();

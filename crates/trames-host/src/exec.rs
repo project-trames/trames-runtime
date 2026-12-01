@@ -23,6 +23,8 @@ pub const LIMIT: usize = 65536;
 pub struct Request {
     pub argv: Vec<String>,
     pub environment: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub cwd: Option<String>,
     pub tty: bool,
     pub size: Option<(u16, u16)>,
@@ -390,6 +392,32 @@ fn prepare(
         (child, input, output, None)
     };
     host.close_all();
+    if let Some(user) = &r.user {
+        if user.is_empty() {
+            return Err("empty exec user".into());
+        }
+        let login = trames_distro::environment::resolve_login(
+            &mut child,
+            &trames_distro::environment::Session {
+                user: user.clone(),
+                ..Default::default()
+            },
+        );
+        // Minimal images may omit passwd's conventional root entry. An unknown
+        // non-root account must never inherit the resolver's root fallback.
+        if !login.user_found && user != "root" {
+            return Err(format!("unknown exec user: {user}").into());
+        }
+        if (login.uid, login.gid) != (child.credentials.euid, child.credentials.egid) {
+            let mut credentials = trames_vfs::Credentials::user(login.uid, login.gid);
+            credentials.user_namespace = child.credentials.user_namespace.clone();
+            credentials.landlock = child.credentials.landlock.clone();
+            if login.uid == 0 {
+                credentials.caps = child.credentials.caps.clone();
+            }
+            child.credentials = credentials;
+        }
+    }
     if let Some(cwd) = &r.cwd {
         child.chdir(cwd.as_bytes())?;
     }
@@ -434,6 +462,70 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exec_wire_accepts_old_and_user_requests_but_rejects_unknown_fields() {
+        let mut wire = serde_json::json!({
+            "argv": ["true"], "environment": [], "cwd": null,
+            "tty": false, "size": null
+        });
+        assert!(serde_json::from_value::<Request>(wire.clone())
+            .unwrap()
+            .user
+            .is_none());
+        wire["user"] = "root".into();
+        assert_eq!(
+            serde_json::from_value::<Request>(wire.clone())
+                .unwrap()
+                .user
+                .as_deref(),
+            Some("root")
+        );
+        wire["unexpected"] = true.into();
+        assert!(serde_json::from_value::<Request>(wire).is_err());
+    }
+    #[test]
+    fn selected_exec_user_has_guest_credentials_and_unknown_accounts_do_not_become_root() {
+        let mut root = Vfs::default();
+        root.mkdir_at(trames_vfs::AT_FDCWD, b"/etc", 0o755).unwrap();
+        root.import_file(b"/etc/passwd", b"root:x:0:0:root:/:/bin/sh\ndev:x:1000:1001:Dev:/:/bin/sh\nbroken:x:no:1001:Bad:/:/bin/sh\n".to_vec()).unwrap();
+        let fd = root
+            .open_at(trames_vfs::AT_FDCWD, b"/root-secret", 0x42, 0o600)
+            .unwrap();
+        root.close(fd).unwrap();
+        let request = |user: &str| Request {
+            argv: vec!["true".into()],
+            user: Some(user.into()),
+            ..Default::default()
+        };
+        let (_, mut launch) = prepare(&root, &request("dev"), &[]).unwrap();
+        assert_eq!(
+            (
+                launch.vfs.credentials.uid,
+                launch.vfs.credentials.euid,
+                launch.vfs.credentials.fsuid
+            ),
+            (1000, 1000, 1000)
+        );
+        assert_eq!(
+            (
+                launch.vfs.credentials.gid,
+                launch.vfs.credentials.egid,
+                launch.vfs.credentials.fsgid
+            ),
+            (1001, 1001, 1001)
+        );
+        assert_eq!(launch.vfs.credentials.caps.effective, 0);
+        assert!(launch
+            .vfs
+            .open_at(trames_vfs::AT_FDCWD, b"/root-secret", 0, 0)
+            .is_err());
+        assert!(prepare(&root, &request("missing"), &[]).is_err());
+        assert!(prepare(&root, &request("broken"), &[]).is_err());
+        let (_, launch) = prepare(&root, &request("root"), &[]).unwrap();
+        assert_eq!(launch.vfs.credentials, root.credentials);
+        let (_, launch) = prepare(&Vfs::default(), &request("root"), &[]).unwrap();
+        assert_eq!(launch.vfs.credentials.euid, 0);
+    }
     #[test]
     fn late_request_admission_notifies_before_new_sources_or_responses_are_waited_on() {
         for invalid_cwd in [false, true] {

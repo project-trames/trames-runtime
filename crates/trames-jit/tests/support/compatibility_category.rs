@@ -134,7 +134,7 @@ fn compatibility_memory_faults_keep_dirty_prefixes_destinations_writeback_and_pa
                     let mut actual = Cpu::new(0, 0);
                     expected.restore_architectural_state(&state);
                     actual.restore_architectural_state(&state);
-                    let mut engine = Engine::default();
+                    let mut engine = crate::instrumented_engine();
                     for _ in 0..4 {
                         let x = expected.run_slice(&mut a, budget);
                         let y = actual.run_slice(&mut engine, &mut b, budget);
@@ -199,7 +199,7 @@ fn masked_pointer_and_zeroing_memory_reuse_native_aliases_after_warmup() {
         m.write(0x10000, &vec![0; hardware_span() as usize])
             .unwrap();
         let mut cpu = Cpu::new(0x1000, 0x2800);
-        let mut engine = Engine::default();
+        let mut engine = crate::instrumented_engine();
         for _ in 0..8 {
             cpu.set_pc(0x1000);
             cpu.set_x(1, 0xa5aa_0000_0001_0000);

@@ -225,7 +225,7 @@ impl FilePage {
             // Admission publishes the existing source bytes, not a content write.
             drop(storage);
             if let Some(state) = state {
-                state.changed(Some(range));
+                state.admitted(range);
             }
             return Ok(());
         }
@@ -276,7 +276,7 @@ impl FilePage {
         self.changed();
         drop(storage);
         if let Some(state) = state {
-            state.changed(Some(range));
+            state.admitted(range);
         }
         Ok(())
     }
@@ -310,6 +310,9 @@ impl FilePage {
     }
 }
 impl trames_memory::PageSource for FilePage {
+    fn instruction_revision(&self) -> u64 {
+        self.version.load(Ordering::Relaxed).wrapping_add(self.external_version())
+    }
     fn requires_io(&self) -> bool {
         let bytes = self.bytes.read().unwrap();
         let source = if self.external_version() != self.loaded_generation.load(Ordering::Relaxed) {
@@ -349,6 +352,11 @@ struct RangeChange {
     after: u64,
     bytes: Range<u64>,
 }
+#[derive(Default)]
+struct MappingHistory {
+    ranges: VecDeque<RangeChange>,
+    code: Vec<std::sync::Weak<AtomicU64>>,
+}
 pub(super) struct MappingState {
     identity: u64,
     generation: AtomicU64,
@@ -357,7 +365,7 @@ pub(super) struct MappingState {
     metadata_length: trames_shared::LogicalSize,
     length: LiveLength,
     stable: bool,
-    changes: SharedCell<VecDeque<RangeChange>>,
+    changes: SharedCell<MappingHistory>,
 }
 impl MappingState {
     fn new(data: &FileData, stable: bool, inode: Option<trames_shared::LogicalSize>) -> Arc<Self> {
@@ -400,9 +408,16 @@ impl MappingState {
         )
     }
     pub(super) fn changed(&self, bytes: Option<Range<u64>>) {
+        self.record_change(bytes, true);
+    }
+    fn admitted(&self, bytes: Range<u64>) {
+        self.record_change(Some(bytes), false);
+    }
+    fn record_change(&self, bytes: Option<Range<u64>>, code_changed: bool) {
         // Generation and interval history form one metadata transaction. A
         // second publisher must not attach its range to another writer's token.
-        let mut changes = self.changes.borrow_mut();
+        let mut history = self.changes.borrow_mut();
+        let changes = &mut history.ranges;
         if bytes.is_none() {
             self.metadata_generation.fetch_add(1, Ordering::Relaxed);
         }
@@ -430,6 +445,20 @@ impl MappingState {
         } else {
             changes.clear(); // layout/EOF/source changes never use a range hint
         }
+        // Original file IO can change canonical executable bytes while a CPU
+        // retains its current View. Reuse the file's metadata transaction and
+        // the CPU's existing code counter; no global file-write invalidation,
+        // additional byte lock or per-access observer is needed.
+        if code_changed {
+            history.code.retain(|observer| {
+                if let Some(epoch) = observer.upgrade() {
+                    epoch.fetch_add(1, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         trames_memory::backing_changed();
     }
     fn changes_since(&self, generation: u64) -> Option<Vec<Range<u64>>> {
@@ -437,7 +466,8 @@ impl MappingState {
         if generation == current {
             return Some(Vec::new());
         }
-        let changes = self.changes.borrow();
+        let history = self.changes.borrow();
+        let changes = &history.ranges;
         // A snapshot may have observed a generation inside a coalesced range.
         // Returning that whole range is conservative. Token gaps (including
         // inode-source changes outside this log) require a full refresh.
@@ -1097,6 +1127,14 @@ impl FileMapping {
     }
 }
 impl PageBacking for FileMapping {
+    fn watch_instruction_epoch(&self, epoch: &Arc<AtomicU64>) {
+        let observer = Arc::downgrade(epoch);
+        let mut history = self.state.changes.borrow_mut();
+        history.code.retain(|observer| observer.strong_count() != 0);
+        if !history.code.iter().any(|existing| existing.ptr_eq(&observer)) {
+            history.code.push(observer);
+        }
+    }
     fn reclaimed(&self, group: &trames_memory::MemoryCgroup) -> bool {
         self.page
             .reclaimed_owner
@@ -2348,7 +2386,7 @@ mod tests {
         for page in 0..130 {
             state.changed(Some(page * PAGE_SIZE * 2..page * PAGE_SIZE * 2 + PAGE_SIZE));
         }
-        assert_eq!(state.changes.borrow().len(), 128);
+        assert_eq!(state.changes.borrow().ranges.len(), 128);
         assert!(state.changes_since(after_layout).is_none());
         let state = MappingState::new(&data, false, None);
         let before_gap = state.domain().1;
@@ -2357,6 +2395,29 @@ mod tests {
         }
         state.changed(Some(0..PAGE_SIZE));
         assert!(state.changes_since(before_gap).is_none());
+    }
+    #[test]
+    fn file_writes_invalidate_code_in_an_already_borrowed_cpu_view() {
+        use trames_memory::{parallel::Registry, CpuMemory};
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"live-code", 0).unwrap();
+        let data = v.memfd_create(b"unrelated-data", 0).unwrap();
+        v.truncate_fd(fd, PAGE_SIZE).unwrap();
+        v.write(fd, &0xd2800020u32.to_le_bytes()).unwrap();
+        let mut memory = Memory::default();
+        mapped(&v, &mut memory, fd, 0x10000, PAGE_SIZE, true, Permissions::RX);
+        let mut registry = Registry::default();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let before = view.instruction_identity();
+        assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd2800020);
+        let page_before = view.instruction_page_identity(0x10000).unwrap();
+        v.write(data, b"data-only IO must not discard unrelated code").unwrap();
+        assert_eq!(view.instruction_identity(), before);
+        v.seek(fd, 0, 0).unwrap();
+        v.write(fd, &0xd2800060u32.to_le_bytes()).unwrap();
+        assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd2800060);
+        assert_ne!(view.instruction_identity(), before);
+        assert_ne!(view.instruction_page_identity(0x10000).unwrap(), page_before);
     }
     #[test]
     fn backing_epochs_rebuild_only_changed_file_pages_and_still_check_eof_and_cow() {

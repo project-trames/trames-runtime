@@ -142,8 +142,13 @@ impl Pending {
         // waiting for the context subscribe to its unlock notification.
         self.context_subscription = None;
         if self.compile.is_none() {
+            // Compact records still carry the fd in their second word; only
+            // resolve it when that word belongs to the declared wire extent.
             let authenticated =
-                if matches!(self.call.operation, 110 | 111) && self.call.args[2] == 128 {
+                if matches!(self.call.operation, 110 | 111)
+                    && (16..=128).contains(&self.call.args[2])
+                    && self.call.args[2].is_multiple_of(8)
+                {
                     let Some(address) = self.call.args[1].checked_add(8) else {
                         return Attempt::Complete(Err(Error::InvalidEntry));
                     };

@@ -4,3 +4,4 @@ __pycache__/
 /tests/fixtures/bin/
 
 /benchmarks/native-route/target/
+.DS_Store

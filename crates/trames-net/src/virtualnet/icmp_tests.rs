@@ -1,6 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+#[test]
+fn virtual_gateway_echo_replies_in_both_ip_families() {
+    let fabric = Fabric::new().unwrap();
+    let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+    for (family, address, protocol, request, reply) in [
+        (2, "10.0.0.1:0", 1, 8, 0),
+        (10, "[fd00::1]:0", 58, 128, 129),
+    ] {
+        let socket = net.socket(family, 2, protocol).unwrap();
+        let data = [request, 0, 0, 0, 0, 0, 0, 7, b'e', b'c', b'h', b'o'];
+        assert_eq!(socket.send(&data, 0, Some(address.parse().unwrap())), Ok(data.len()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let received = loop {
+            match socket.recv(64, 0) {
+                Ok(received) => break received,
+                Err(NetError(11)) => {
+                    assert!(std::time::Instant::now() < deadline, "gateway {address} did not reply");
+                    crate::wait(&[(socket.clone(), 1)], Duration::from_millis(1)).unwrap();
+                }
+                Err(error) => panic!("gateway {address}: {error:?}"),
+            }
+        };
+        assert_eq!(received.data[0], reply);
+        assert_eq!(&received.data[8..], b"echo");
+    }
+}
+
 fn echo(family: u32, id: u16) -> Vec<u8> {
     let mut data = vec![if family == 2 { 8 } else { 128 }, 0, 0, 0, 0, 0, 0, 1];
     data[4..6].copy_from_slice(&id.to_be_bytes());

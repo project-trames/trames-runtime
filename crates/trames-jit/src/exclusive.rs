@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Closed private LL/SC windows. Integer lowering and register allocation are
+//! Closed LL/SC windows on private or admitted raw RAM. Integer lowering and register allocation are
 //! shared with ordinary blocks. No helper or register-frame traffic occurs
 //! between the real LR and SC; open/shared sequences use the existing monitor.
 use super::{Assembler, Block, Code, CompileContext, Compiled, Flow, Frame};
@@ -57,7 +57,7 @@ impl Window {
         limit: u64,
         mode: u8,
     ) -> Result<Option<Self>, CpuFault> {
-        if mode & 16 == 0 || limit < 2 || !memory.fetch_u32(pc).is_ok_and(exclusive) {
+        if mode & 8 == 0 || limit < 2 || !memory.fetch_u32(pc).is_ok_and(exclusive) {
             return Ok(None);
         }
         let Some(first) = Operation::compile(memory, pc)? else {
@@ -136,8 +136,9 @@ impl Window {
             });
         };
         let clean = address & 0x00ff_ffff_ffff_ffff;
-        // Protected CPU alias, not a raw Rust byte pointer. LR/SC faults resume
-        // at exact emitted fixups with the host ABI/frame still live.
+        // The provider admits only this exact naturally aligned operand. Raw
+        // cohorts share its hardware monitor; private aliases retain their
+        // original fault fixups with the host ABI/frame still live.
         frame.link_pcs = (page.read + (clean - page.base) as usize) as *const u64;
         let status = unsafe {
             self.block

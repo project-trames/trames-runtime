@@ -1755,9 +1755,15 @@ mod tests {
             k.per_cpu = vec![Duration::ZERO; 2];
             k.processes.insert(1, p);
             k.processes.insert(2, peer);
-            assert!(k
-                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 100_000, true)
-                .unwrap());
+            // The busy peer shares the bounded epoch's instruction budget.
+            // Observe handler progress across bounded scheduling returns;
+            // owner/service handoffs remain forbidden by the assertions below.
+            for _ in 0..16 {
+                assert!(k
+                    .parallel_epoch(&mut trames_linux::CapturedOutput::default(), k.instructions + 100_000, true)
+                    .unwrap());
+                if k.processes.read(&1).cpu.x(28) == 77 { break; }
+            }
             let p = k.processes.read(&1);
             assert_eq!(p.cpu.x(28), 77);
             assert_eq!(

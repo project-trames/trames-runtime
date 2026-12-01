@@ -1018,7 +1018,11 @@ impl<C: Cpu> Kernel<C> {
             };
             return Ok(None);
         };
-        let authenticated = if matches!(a[0], 110 | 111) && a[2] == 128 {
+        // The fd is the second word in both compact and legacy records.
+        let authenticated = if matches!(a[0], 110 | 111)
+            && (16..=128).contains(&a[2])
+            && a[2].is_multiple_of(8)
+        {
             let address = a[1]
                 .checked_add(8)
                 .ok_or(trames_accel::native::Error::InvalidEntry)?;

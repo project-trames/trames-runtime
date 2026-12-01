@@ -2119,6 +2119,9 @@ impl<C: Cpu> Epoch<C> {
         // is latched in the signal; a later release finds the published wait.
         self.publish_deadline(deadline);
         if ready || deadline.is_some() {
+            if ready {
+                self.next_deadline.store(0, Ordering::Relaxed);
+            }
             #[cfg(all(test, trames_interpreter_conformance))]
             if let Some(events) = q.domains.events.as_ref().filter(|_| !source) {
                 let _ = events.send(crate::workers::Event::VmReady);
@@ -3025,6 +3028,10 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
             .iter()
             .find(|wait| Arc::ptr_eq(&wait.signal, signal))
         {
+            // A completed image/custody wait may have no runnable CPU yet.
+            // Return an existing busy slot for its source continuation, just
+            // as for dormant-mm preparation and resource maintenance above.
+            self.next_deadline.store(0, Ordering::Relaxed);
             #[cfg(all(test, trames_interpreter_conformance))]
             let source = q.domains.source_lifecycle
                 && crate::process::lifecycle::eligible(
@@ -3131,6 +3138,34 @@ mod tests {
         let signal = trames_vfs::IoSignal::new(1, Arc::downgrade(&target));
         wait.bind(&trames_kernel::signal::IoTask::default(), &signal);
         assert!(wake.called.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn completed_checkpoint_wait_reclaims_a_busy_slot_even_without_a_ready_cpu() {
+        for early in [false, true] {
+            let epoch = Epoch::new(Arc::new(Control::new(100)));
+            epoch.add(job(1, &epoch));
+            epoch.add(job(2, &epoch));
+            let original = epoch.take(0).unwrap();
+            epoch.checkpoint(original, SliceOutcome::Syscall { instructions: 0 });
+            let checkpoint = epoch.take_checkpoint().unwrap();
+            let busy = epoch.take(0).unwrap();
+            assert!(!epoch.should_yield(0, Instant::now(), true));
+            let signal = trames_vfs::IoSignal::new(1, epoch.io_target.clone());
+            if early {
+                signal.notify();
+            }
+            epoch.defer_checkpoint(checkpoint, signal.clone(), Vec::new());
+            if !early {
+                assert!(!epoch.should_yield(0, Instant::now(), true));
+                signal.notify();
+            }
+            assert!(epoch.should_yield(0, Instant::now(), true));
+            let checkpoint = epoch.take_checkpoint().expect("completed original wait");
+            epoch.restore_checkpoint(checkpoint, true);
+            epoch.park(busy, None);
+            epoch.stop();
+            assert_eq!(epoch.drain().len(), 2);
+        }
     }
     #[test]
     fn a_resource_deadline_reclaims_its_original_checkpoint_without_a_notification() {

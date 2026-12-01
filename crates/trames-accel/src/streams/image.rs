@@ -17,10 +17,16 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
     // dladdr does not dereference `symbol`. The returned image belongs to the
     // running host binary, never to guest memory or a guest-provided ELF.
     if unsafe { dladdr(symbol, info.as_mut_ptr()) } == 0 {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        return loaded_elf_bounds(symbol);
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         return None;
     }
     let base = unsafe { info.assume_init().base.cast::<u8>() };
     if base.is_null() {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        return loaded_elf_bounds(symbol);
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         return None;
     }
     let read32 =
@@ -89,5 +95,91 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
             }
         }
         (low < high).then_some((low, high))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn loaded_elf_bounds(symbol: *const c_void) -> Option<(u64, u64)> {
+    // Static musl has no dladdr result. Use the loader's native ELF64 program
+    // headers, whose dlpi_addr is a relocation bias (zero for static ET_EXEC).
+    // These are link.h's stable prefixes; later loader fields are not read.
+    #[repr(C)]
+    struct Header {
+        kind: u32,
+        flags: u32,
+        offset: u64,
+        address: u64,
+        physical: u64,
+        file_size: u64,
+        memory_size: u64,
+        alignment: u64,
+    }
+    #[repr(C)]
+    struct Info {
+        bias: u64,
+        name: *const c_char,
+        headers: *const Header,
+        count: u16,
+    }
+    struct Search {
+        address: u64,
+        bounds: Option<(u64, u64)>,
+    }
+    unsafe extern "C" fn visit(info: *mut Info, size: usize, data: *mut c_void) -> c_int {
+        if info.is_null() || size < std::mem::size_of::<Info>() {
+            return 0;
+        }
+        // The loader owns these headers throughout this synchronous callback.
+        let info = unsafe { &*info };
+        if info.headers.is_null() || info.count > 1024 {
+            return 0;
+        }
+        let search = unsafe { &mut *data.cast::<Search>() };
+        let headers = unsafe { std::slice::from_raw_parts(info.headers, info.count as usize) };
+        let (mut low, mut high, mut contains) = (u64::MAX, 0, false);
+        for header in headers {
+            if header.kind != 1 || header.flags & 4 == 0 {
+                continue;
+            }
+            let Some(start) = info.bias.checked_add(header.address) else {
+                return 0;
+            };
+            let Some(end) = start.checked_add(header.memory_size) else {
+                return 0;
+            };
+            contains |= start <= search.address && search.address < end;
+            low = low.min(start);
+            high = high.max(end);
+        }
+        if contains && low < high {
+            search.bounds = Some((low, high));
+            return 1;
+        }
+        0
+    }
+    unsafe extern "C" {
+        fn dl_iterate_phdr(
+            callback: unsafe extern "C" fn(*mut Info, usize, *mut c_void) -> c_int,
+            data: *mut c_void,
+        ) -> c_int;
+    }
+    let mut search = Search {
+        address: symbol as u64,
+        bounds: None,
+    };
+    unsafe { dl_iterate_phdr(visit, (&mut search as *mut Search).cast()) };
+    search.bounds
+}
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn loader_headers_identify_own_static_or_dynamic_code_and_reject_foreign_addresses() {
+        let address = bounds as *const () as *const c_void;
+        let (low, high) = loaded_elf_bounds(address).unwrap();
+        assert!(low <= address as u64 && (address as u64) < high);
+        assert!(loaded_elf_bounds(std::ptr::null()).is_none());
+        assert!(loaded_elf_bounds(usize::MAX as *const c_void).is_none());
     }
 }

@@ -43,6 +43,59 @@ fn link(cache: &mut Cache, memory: &impl CpuMemory, from: u64, to: u64) -> (Hand
     cache.connect(from, to, checked);
     (from, to)
 }
+
+#[test]
+fn alternating_address_spaces_keep_independent_code_at_the_same_guest_pc() {
+    let mut memories = [memory(&[0x91000400, 0xd4000001]), memory(&[0x91001c00, 0xd4000001])];
+    assert_ne!(memories[0].instruction_identity().0, memories[1].instruction_identity().0);
+    let mut cache = Cache::default();
+    for _ in 0..16 {
+        for (index, memory) in memories.iter_mut().enumerate() {
+            let mut cpu = Cpu::new(0x1000, 0);
+            let result = cache.execute(&mut cpu, memory, 64).unwrap();
+            assert!(result.exit == Exit::Syscall);
+            assert_eq!(result.instructions, 2);
+            assert_eq!(cpu.x(0), [1, 7][index]);
+        }
+    }
+    assert_eq!(cache.compilation_stats().blocks, 2);
+    // A real code change still replaces the owning mm's translation only.
+    memories[0].protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    memories[0].write_array(0x1000, 0x91002400u32.to_le_bytes()).unwrap();
+    memories[0].protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    for (index, memory) in memories.iter_mut().enumerate() {
+        let mut cpu = Cpu::new(0x1000, 0);
+        let result = cache.execute(&mut cpu, memory, 64).unwrap();
+        assert!(result.exit == Exit::Syscall);
+        assert_eq!(cpu.x(0), [9, 7][index]);
+    }
+    assert_eq!(cache.compilation_stats().blocks, 3);
+}
+
+#[test]
+fn unlinking_visits_only_linked_slots_and_includes_an_evicted_slots_replacement() {
+    let words: Vec<_> = (0..192).flat_map(|_| [0x91000400, 0xd4000001]).collect();
+    let memory = memory(&words);
+    let checked = memory.instruction_identity();
+    let mut cache = Cache::default();
+    for index in 0..128 {
+        cache.lookup(&memory, 0x1000 + index * 8, 64, 24, checked).unwrap();
+    }
+    let (source, _) = link(&mut cache, &memory, 0x1000, 0x1008);
+    assert_eq!(cache.linked_nodes.len(), 2);
+    cache.remove(source.slot);
+    cache.cold.victim = source.slot;
+    let (replacement, _) = link(&mut cache, &memory, 0x1400, 0x1408);
+    assert_eq!(replacement.slot, source.slot);
+    assert_eq!(cache.linked_nodes.len(), 3);
+    cache.unlink_all();
+    assert!(cache.linked_nodes.is_empty());
+    assert!(cache.linked_slots.iter().all(|linked| !linked));
+    assert!(cache.nodes.iter().flatten().all(|node|
+        node.next.is_none() && node.edges.iter().all(Option::is_none) && node.incoming.is_empty()));
+    assert!(cache.links[..IBTC_BASE].iter().all(|entry| *entry == 0));
+    assert!(cache.tails.iter().all(|entry| *entry == 0));
+}
 fn run(cache: &mut Cache, cpu: &mut Cpu, memory: &mut impl CpuMemory, budget: u64) -> u64 {
     let mut retired = 0;
     loop {

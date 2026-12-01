@@ -585,6 +585,9 @@ impl Registry {
                 done(dst)
             }
             3 => {
+                if len == 0 {
+                    return done(dst);
+                }
                 let transfer =
                     unsafe { memory.fill_raw_with(dst, src as u8, len, trames_native::fill_raw)? };
                 self.record_transfer(transfer);
@@ -699,6 +702,21 @@ mod tests {
         }
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         m
+    }
+    #[test]
+    fn zero_length_fill_does_not_access_an_unmapped_destination() {
+        let mut memory = memory(3);
+        let mut registry = Registry::default();
+        assert_eq!(
+            registry.invoke(&mut memory, 0x100c, PROFILE, 3, [1, 255, 0]).unwrap().value,
+            1
+        );
+        assert_eq!(registry.metrics.faults, 0);
+        assert_eq!(registry.metrics.bytes_written, 0);
+        assert!(matches!(
+            registry.invoke(&mut memory, 0x100c, PROFILE, 3, [1, 255, 1]),
+            Err(Error::Memory(MemoryError::Unmapped(1)))
+        ));
     }
     #[test]
     fn timing_is_optional_without_changing_counts_or_memory() {

@@ -220,7 +220,8 @@ impl Gateway {
         // their policy route is recorded for reply delivery. Routed container
         // destinations otherwise keep their normal native forwarding meaning.
         if local_gateway
-            && (ns.managed_uplink && dest.port() == 53
+            && (matches!(h.protocol, 1 | 58)
+                || ns.managed_uplink && dest.port() == 53
                 || !crate::conntrack::key(&p).is_some_and(|k| self.routed.contains_key(&k)))
         {
             return self.node.port.receive_packet(p);

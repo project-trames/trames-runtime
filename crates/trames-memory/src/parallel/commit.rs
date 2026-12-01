@@ -215,6 +215,9 @@ pub(super) fn prepare_frame(
         }
     };
     if page.permissions.execute {
+        if let Some(backing) = page.backing.as_ref().filter(|backing| !backing.private_copy) {
+            backing.object.watch_instruction_epoch(&registry.code_epoch);
+        }
         bytes.executable.store(true, Ordering::Relaxed);
     }
 

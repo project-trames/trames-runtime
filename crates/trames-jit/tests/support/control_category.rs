@@ -32,7 +32,7 @@ fn every_control_encoding_matches_independent_whole_state_or_reached_host_reject
         return;
     }
     let mut m = memory(&[]);
-    let mut engine = Engine::default();
+    let mut engine = crate::instrumented_engine();
     let mut count = [0u64; 2];
     for (i, (raw, row)) in WORDS.lines().zip(ROWS.lines()).enumerate() {
         let word = u32::from_str_radix(raw, 16).unwrap();
@@ -155,7 +155,7 @@ fn extension_reached_fault_retires_exact_prefix_without_changing_cpu_banks() {
                 r.run_slice(&mut b, 2),
                 SliceOutcome::Yield { instructions: 2 }
             ));
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             let mut prefix = 0;
             loop {
                 let actual = c.run_slice(&mut e, &mut a, budget);
@@ -201,7 +201,7 @@ fn native_extension_loops_keep_flags_exact_budgets_and_syscall_resumption() {
                 let mut r = trames_interpreter::Cpu::new(0, 0);
                 c.restore_architectural_state(&state);
                 r.restore_architectural_state(&state);
-                let mut e = Engine::default();
+                let mut e = crate::instrumented_engine();
                 let mut syscalls = 0;
                 for _ in 0..256 {
                     let x = c.run_slice(&mut e, &mut a, budget);
@@ -259,7 +259,7 @@ fn extension_target_fault_and_code_permission_changes_rejoin_original_authority(
             let mut r = trames_interpreter::Cpu::new(0, 0);
             c.restore_architectural_state(&state);
             r.restore_architectural_state(&state);
-            let mut e = Engine::default();
+            let mut e = crate::instrumented_engine();
             for attempt in 0..3 {
                 c.restore_architectural_state(&state);
                 r.restore_architectural_state(&state);
@@ -363,7 +363,7 @@ fn original_invalid_control_forms_fault_without_interpreter_or_warm_fetches_and_
         let state = initial();
         let mut c = Cpu::new(0, 0);
         c.restore_architectural_state(&state);
-        let mut e = Engine::default();
+        let mut e = crate::instrumented_engine();
         for attempt in 0..3 {
             let before = (m.fetches.get(), e.compilation_stats().blocks);
             // An absent-feature gate can fault before installing a descriptor.

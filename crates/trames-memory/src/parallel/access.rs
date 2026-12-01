@@ -769,13 +769,26 @@ impl CpuMemory for View {
         unsafe { crate::cpu_memory::native_span(self, address, len, true, true) }
     }
     #[cfg(feature = "native-code")]
-    unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::NativePage> {
+    unsafe fn cpu_exclusive_page(&mut self, address: u64, len: usize) -> Option<crate::DirectPage> {
+        #[cfg(target_arch = "aarch64")]
+        if self.raw_concurrent(address) {
+            // The frozen raw cohort already permits CPU races on these bytes.
+            // Resolve and publish the existing write grant before LR; the
+            // closed window then has no helper that can destroy its monitor.
+            let (pointer, _) = self.raw_address(address, len, true).ok()?;
+            let clean = address & 0x00ff_ffff_ffff_ffff;
+            let base = clean & !(PAGE_SIZE - 1);
+            let cpu = (pointer as usize) - (clean - base) as usize;
+            return Some(crate::DirectPage {
+                base, read: cpu, write: cpu, writer: crate::PageWriter::NONE,
+            });
+        }
         if self.private_mode != PrivateMode::Exclusive || !address.is_multiple_of(len as u64) {
             return None;
         }
         // Same frozen private-epoch proof and publication as scalar aliases.
         // The caller closes the hardware reservation before ending this loan.
-        unsafe { self.cpu_native_page(address, true) }
+        unsafe { self.cpu_native_page(address, true) }.map(Into::into)
     }
     #[inline]
     fn userfaults_active(&self) -> bool {

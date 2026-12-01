@@ -32,6 +32,17 @@ fn fixture() -> (Task, Task, IoRoutes, trames_vfs::Vfs, Faults) {
         Faults::new(0x2000),
     )
 }
+#[test]
+fn pidfd_nonleader_requires_the_supported_thread_flag() {
+    let (_source, _leader, routes, vfs, _memory) = fixture();
+    let thread = task(&routes, 3);
+    routes.directory.publish(&thread.signals.io, 3, 2, 2, 0, 0);
+    let factory = vfs.descriptor_factory();
+    assert_eq!(routes.pidfd_open(&factory, 3, 0), Err(Errno(22)));
+    assert!(routes.pidfd_open(&factory, 3, trames_vfs::PIDFD_THREAD).is_ok());
+    assert!(routes.pidfd_open(&factory, 2, 0).is_ok());
+    assert_eq!(routes.pidfd_open(&factory, 4, 0), Err(Errno(3)));
+}
 fn info(memory: &mut impl CpuMemory, address: u64, signo: u32, code: i32, value: u64) {
     let mut bytes = [0; 128];
     bytes[..4].copy_from_slice(&signo.to_le_bytes());
