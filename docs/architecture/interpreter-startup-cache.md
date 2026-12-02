@@ -37,10 +37,28 @@ original short-lived loans. The declined-export cache has 32 direct-mapped tags
 per direction; it caches eligibility, never an access result or permissions.
 Every declined access still executes the canonical operation.
 
-Cold decoding still fetches only the reached instruction. A conservative compact
-tag filter avoids expanding/repacking neighbors for which none of the existing
-fusion rules can apply. Actual fusion still uses the original detailed rules and
-only reached words. Native-stub authorization remains unchanged.
+Cold decoding asks `CpuMemory::fetch_instruction_words` for at most 16 words,
+bounded by the same page and the next already-decoded slot. The default provider
+fetches only the reached instruction. Memory opts into a prefix only for
+non-writable, unbacked resident code with no active userfault handling. A software
+View can also batch normalized file-backed code: the canonical reached-page
+operation loads and charges that page, then copies initialized bytes using its
+existing storage guard. Writable code, hardware Views and userfault-controlled
+providers retain single-word fetches. Execute-only pages need execute permission,
+not an added read permission. No raw guest byte loan escapes the fetch.
+
+Decoding stops at control flow or a generic fallback, even if the fetched prefix
+contains additional words. Predecode neither retires instructions nor performs
+their data accesses; precise budgets, faults and native-stub authorization stay
+with execution. Canonical code identity checks invalidate prefetched words after
+publication/remapping. `DecodeStats.instructions` counts decoded words, including
+ones not yet executed, and must not be interpreted as retired work.
+
+A conservative compact tag filter avoids expanding/repacking neighbors for which
+none of the existing fusion rules can apply. Adjacent batch words reuse the
+previous decoded form; actual fusion uses the original detailed rules. Unknown
+providers and live Memory backing callbacks keep their exact one-word behavior,
+including callback counts and reached-PC failures.
 
 The `cache-stats` compile feature prints per-DataTlb clear calls, cleared rows,
 admission attempts and unstable exported-page counts on destruction. It adds no
@@ -52,8 +70,7 @@ Cross-syscall data loans are deliberately unchanged: the Memory/View owner can
 retire storage at slice boundaries, even if guest mapping/permission versions
 look unchanged. Retaining them requires ownership guarantees as well as mapping
 versions. Backed-file loans remain checked because residency/EOF/accounting also
-matter for read-only pages. Bulk speculative decode is not introduced; an
-immutable page-fetch contract would first have to preserve fetch failures,
-publication and provider side effects. These remaining costs are not claimed as
-solved, and a benchmark's lack of gain is not a reason to leave structurally
-unnecessary invalidation in place.
+matter for read-only pages. These remaining costs are not claimed as solved, and
+a benchmark's lack of gain is not a reason to leave structurally unnecessary
+invalidation in place. See the [bulk decode validation](../validation/interpreter-decode-20261203.md)
+for the incremental application and fixed-work measurements.

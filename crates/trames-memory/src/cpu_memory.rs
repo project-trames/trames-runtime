@@ -558,6 +558,24 @@ pub trait CpuMemory {
     fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError>;
     fn check_translation(&self, address: u64) -> Result<(), MemoryError>;
     fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError>;
+    /// Fetch a bounded prefix of instruction words from the reached code page.
+    /// Providers may return more than one word only when the additional bytes
+    /// cannot cause an earlier fault or observable provider operation. All words
+    /// share the reached page's execute permission and instruction identity;
+    /// callers must still execute each decoded instruction at its original PC.
+    /// Unknown providers fetch exactly one word, preserving their side effects.
+    fn fetch_instruction_words(
+        &self,
+        address: u64,
+        words: &mut [u32],
+    ) -> Result<usize, MemoryError> {
+        if words.is_empty() {
+            return Ok(0);
+        }
+        words[0] = self.fetch_u32(address)?;
+        Ok(1)
+    }
+
     fn instruction_identity(&self) -> (u64, u64, u64);
     fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError>;
     /// Optional unchanged-page observation at a native checkpoint, after CPU
@@ -1241,6 +1259,13 @@ impl CpuMemory for Memory {
     fn fetch_u32(&self, a: u64) -> Result<u32, MemoryError> {
         Memory::fetch_u32(self, a)
     }
+    fn fetch_instruction_words(
+        &self,
+        address: u64,
+        words: &mut [u32],
+    ) -> Result<usize, MemoryError> {
+        Memory::fetch_instruction_words(self, address, words)
+    }
     #[inline]
     fn instruction_identity(&self) -> (u64, u64, u64) {
         Memory::instruction_identity(self)
@@ -1424,11 +1449,152 @@ pub(crate) fn c_string(
     Err(MemoryError::Limit)
 }
 
+/// The output is initialized host-owned storage, never a guest byte loan.
+pub(crate) fn instruction_bytes(words: &mut [u32]) -> &mut [u8] {
+    // SAFETY: u32 accepts every bit pattern; the exclusive output slice supplies
+    // the complete allocation and no reference to its words is used concurrently.
+    unsafe {
+        std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(words))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{PageBacking, Permissions, PAGE_SIZE};
     use std::sync::{Arc, Weak};
+    #[test]
+    fn instruction_prefixes_keep_page_execute_and_writable_boundaries() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        for n in 0..1024u32 {
+            memory
+                .write_array(0x1000 + n as u64 * 4, n.to_le_bytes())
+                .unwrap();
+        }
+        let mut words = [u32::MAX; 16];
+        assert!(matches!(
+            memory.fetch_instruction_words(0x1000, &mut words),
+            Err(MemoryError::Permission { .. })
+        ));
+        memory
+            .protect(
+                0x1000,
+                PAGE_SIZE,
+                Permissions {
+                    read: false,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            memory.fetch_instruction_words(0x1004, &mut words).unwrap(),
+            16
+        );
+        assert_eq!(words, std::array::from_fn(|i| i as u32 + 1));
+        assert_eq!(
+            memory.fetch_instruction_words(0x1ffc, &mut words).unwrap(),
+            1
+        );
+        assert_eq!(words[0], 1023);
+        assert!(matches!(
+            memory.fetch_instruction_words(0x1001, &mut words),
+            Err(MemoryError::Alignment(0x1001))
+        ));
+        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        assert_eq!(
+            view.fetch_instruction_words(0x1004, &mut words).unwrap(),
+            16
+        );
+        assert_eq!(words, std::array::from_fn(|i| i as u32 + 1));
+        assert_eq!(view.fetch_instruction_words(0x1ffc, &mut words).unwrap(), 1);
+        assert!(matches!(
+            view.fetch_instruction_words(0x2000, &mut words),
+            Err(MemoryError::Unmapped(0x2000))
+        ));
+        drop(view);
+        memory
+            .protect(
+                0x1000,
+                PAGE_SIZE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            memory.fetch_instruction_words(0x1000, &mut words).unwrap(),
+            1
+        );
+        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        assert_eq!(view.fetch_instruction_words(0x1000, &mut words).unwrap(), 1);
+    }
+    #[test]
+    fn instruction_prefixes_do_not_expand_live_backing_callbacks() {
+        use std::sync::atomic::AtomicUsize;
+        struct Source(AtomicUsize);
+        impl PageBacking for Source {
+            fn parallel_key(&self) -> Option<(u64, u64)> {
+                Some((0xdec0de, 0))
+            }
+            fn cpu_borrow_safe(&self) -> bool {
+                true
+            }
+            fn check(&self, _: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+                self.0.store(out.len(), Ordering::Relaxed);
+                for (n, byte) in out.iter_mut().enumerate() {
+                    let at = offset + n;
+                    *byte = ((at / 4) as u32).to_le_bytes()[at % 4];
+                }
+                Ok(())
+            }
+            fn write(&self, _: usize, _: &[u8]) -> Result<(), MemoryError> {
+                Err(MemoryError::BackingIo(13))
+            }
+            fn sync(&self) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn version(&self) -> u64 {
+                0
+            }
+            fn writable(&self) -> bool {
+                false
+            }
+            fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+                Err(MemoryError::InvalidRange)
+            }
+        }
+        let source = Arc::new(Source(AtomicUsize::new(0)));
+        let mut memory = Memory::default();
+        memory
+            .map_backed(0x1000, vec![source.clone()], false, Permissions::RX, false)
+            .unwrap();
+        let mut words = [u32::MAX; 16];
+        assert_eq!(
+            memory.fetch_instruction_words(0x1004, &mut words).unwrap(),
+            1
+        );
+        assert_eq!(words[0], 1);
+        assert_eq!(source.0.load(Ordering::Relaxed), 4);
+        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        source.0.store(0, Ordering::Relaxed);
+        assert_eq!(
+            view.fetch_instruction_words(0x1004, &mut words).unwrap(),
+            16
+        );
+        assert_eq!(words, std::array::from_fn(|i| i as u32 + 1));
+        assert_eq!(
+            source.0.load(Ordering::Relaxed),
+            0,
+            "the View already owns complete page storage"
+        );
+    }
     #[test]
     fn data_observation_separates_page_writes_replacement_and_shared_execution() {
         let mut m = Memory::default();

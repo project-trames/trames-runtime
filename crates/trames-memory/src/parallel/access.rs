@@ -1140,6 +1140,36 @@ impl CpuMemory for View {
         self.read_fragment(frame, offset, &mut bytes);
         Ok(u32::from_le_bytes(bytes))
     }
+    fn fetch_instruction_words(
+        &self,
+        address: u64,
+        words: &mut [u32],
+    ) -> Result<usize, MemoryError> {
+        if words.is_empty() {
+            return Ok(0);
+        }
+        if !address.is_multiple_of(4) {
+            return Err(MemoryError::Alignment(address));
+        }
+        // Resolve/charge/load only the reached page, exactly as fetch_u32 does.
+        // A View has normalized even file-backed sources into complete page
+        // storage; read_fragment cannot fault or invoke another backing read.
+        let (frame, offset) = self.reached(address, 4, Access::Execute)?;
+        let count = if frame.permissions.write || self.hardware_mode || self.userfaults_active() {
+            1
+        } else {
+            words.len().min((PAGE_SIZE as usize - offset) / 4)
+        };
+        self.read_fragment(
+            frame,
+            offset,
+            crate::cpu_memory::instruction_bytes(&mut words[..count]),
+        );
+        for word in &mut words[..count] {
+            *word = u32::from_le(*word);
+        }
+        Ok(count)
+    }
     fn instruction_epochs(&self) -> Option<crate::InstructionEpochs<'_>> {
         Some(crate::InstructionEpochs([
             self.snapshot

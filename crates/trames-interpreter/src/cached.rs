@@ -739,23 +739,61 @@ impl CodePage {
         pc: u64,
         stats: &mut super::DecodeStats,
     ) -> Result<(), trames_memory::MemoryError> {
-        // Decode only the reached PC: no speculative page reads,
-        // early faults, or decoding of never-executed page contents.
-        let word = memory.fetch_u32(pc)?;
-        let instruction = if self.extensions {
-            extensions::decode(word)
-        } else {
-            Instruction::decode(word)
-        };
-        let instruction = if self.fast_memory {
-            instruction
-        } else {
-            instruction.checked_memory()
-        };
+        // Providers opt into a side-effect-free same-page prefix. Unknown,
+        // live backing and writable-code providers still fetch only this PC.
+        let limit = (PAGE_WORDS - slot).min(16);
+        let limit = (1..limit)
+            .find(|&n| self.instructions[slot + n].generation == self.generation)
+            .unwrap_or(limit);
+        let mut words = [0u32; 16];
+        let count = memory.fetch_instruction_words(pc, &mut words[..limit])?;
+        assert!(
+            count != 0 && count <= limit,
+            "invalid instruction fetch prefix"
+        );
+        let mut previous = None;
+        for (n, word) in words[..count].iter().copied().enumerate() {
+            let instruction = if self.extensions {
+                extensions::decode(word)
+            } else {
+                Instruction::decode(word)
+            };
+            let instruction = if self.fast_memory {
+                instruction
+            } else {
+                instruction.checked_memory()
+            };
+            self.install_word(slot + n, word, instruction, previous);
+            stats.instructions += 1;
+            if matches!(
+                instruction.op,
+                Op::Svc
+                    | Op::Branch { .. }
+                    | Op::RegisterBranch { .. }
+                    | Op::ConditionalBranch { .. }
+                    | Op::CompareBranch { .. }
+                    | Op::TestBranch { .. }
+                    | Op::CompareRegistersBranch(_)
+                    | Op::Memory { .. }
+                    | Op::FallbackWrite
+                    | Op::FallbackPure { .. }
+            ) {
+                break;
+            }
+            previous = Some(instruction);
+        }
+        Ok(())
+    }
+    fn install_word(
+        &mut self,
+        slot: usize,
+        word: u32,
+        instruction: Instruction,
+        previous: Option<Instruction>,
+    ) {
         self.words[slot] = word;
         self.instructions[slot] = CompactInst::pack(instruction, self.generation);
-        stats.instructions += 1;
-        // The reached HLT proves the three MOVs are in this executable page.
+        // The fetched HLT proves the three MOVs are in this executable page.
         // Fusing those MOVs is valid even if the following RET is later changed;
         // Registry still authorizes the complete five-word stub before effects.
         if word == 0xd44a8a40
@@ -772,14 +810,16 @@ impl CodePage {
                 self.instructions[slot - 3].native_stub(((words[2] >> 5) & 0xffff) as u16);
             }
         }
-        // Form pairs only from words that have actually executed.
-        // No lookahead fetch can move a fault before its reached PC.
+        // All words were reached individually or supplied by the provider's
+        // no-fault same-page fetch. Adjacent batch words reuse their decoded
+        // form instead of expanding the just-packed predecessor again.
         if self.fusion
             && slot != 0
             && self.instructions[slot - 1].generation == self.generation
             && self.instructions[slot - 1].may_fuse_before(self.instructions[slot])
         {
-            let previous = self.instructions[slot - 1].expand_cold(self.words[slot - 1]);
+            let previous = previous
+                .unwrap_or_else(|| self.instructions[slot - 1].expand_cold(self.words[slot - 1]));
             self.instructions[slot - 1] =
                 CompactInst::pack(previous.followed_by(instruction), self.generation);
         }
@@ -792,7 +832,6 @@ impl CodePage {
                 .followed_by(self.instructions[slot + 1].expand_cold(self.words[slot + 1]));
             self.instructions[slot] = CompactInst::pack(instruction, self.generation);
         }
-        Ok(())
     }
 }
 #[derive(Debug, Default)]
@@ -2070,6 +2109,103 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn readonly_decode_batches_do_not_retire_or_fault_unreached_instructions() {
+        // The second instruction faults on data access, not during decode.
+        let words = [0x91000400, 0xf9400022, 0x91000400, 0xd4000001];
+        for budget in [1, 2, 3, 2048] {
+            let mut m = memory(&words);
+            m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+            let mut reference = m.clone();
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(1, 0x9000);
+            let mut oracle = cpu.clone();
+            let actual = cpu.run_slice(&mut m, budget);
+            let expected = oracle.run_reference(&mut reference, budget);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            equal(&cpu, &oracle);
+            assert_eq!(cpu.decode_stats().instructions, 4);
+            assert_eq!(cpu.x(0), 1);
+        }
+        let mut m = memory(&[0x91000400; 32]);
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.run_slice(&mut m, 1);
+        assert_eq!(cpu.decode_stats().instructions, 16);
+        assert_eq!(cpu.x(0), 1);
+        // Changing a prefetched, never-retired word must invalidate that prefix.
+        m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x1004, 0x91001c00u32.to_le_bytes()).unwrap();
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        cpu.run_slice(&mut m, 1);
+        assert_eq!(cpu.x(0), 8);
+    }
+    #[test]
+    fn decode_batches_stop_at_control_flow_and_keep_writable_code_incremental() {
+        let words = [0x91000400, 0x14000002, 0x91000400, 0xd4000001];
+        let mut m = memory(&words);
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.run_slice(&mut m, 1);
+        assert_eq!(cpu.decode_stats().instructions, 1);
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.run_slice(&mut m, 1);
+        assert_eq!(cpu.decode_stats().instructions, 2);
+        let page = cpu
+            .decoded
+            .slots
+            .iter()
+            .flatten()
+            .find(|p| p.base == 0x1000)
+            .unwrap();
+        assert_ne!(page.instructions[2].generation, page.generation);
+    }
+    #[test]
+    fn cold_readonly_fusion_preserves_every_budget_in_serial_and_worker_views() {
+        fn compare(actual: &mut impl CpuMemory, expected: &mut impl CpuMemory, budget: u64) {
+            let mut cpu = Cpu::new(0x1000, 0x2ff0);
+            cpu.set_x(1, 0x2000);
+            cpu.set_x(2, 7);
+            cpu.set_nzcv(11);
+            let mut oracle = cpu.clone();
+            let mut engine = super::super::Engine::default();
+            loop {
+                let a = cpu.run_with_engine(&mut engine, actual, budget);
+                let b = oracle.run_reference(expected, budget);
+                assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                equal(&cpu, &oracle);
+                assert_eq!(
+                    actual.read_array::<16>(0x2000).unwrap(),
+                    expected.read_array::<16>(0x2000).unwrap()
+                );
+                if matches!(a, SliceOutcome::Syscall { .. }) {
+                    break;
+                }
+                assert!(matches!(a, SliceOutcome::Yield { .. }));
+            }
+        }
+        // Load/add/store plus flags/branch fusion: all successors are decoded
+        // before the first cold instruction executes. Exercise every cut point.
+        let words = [
+            0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+        ];
+        for budget in (1..=36).chain([2048]) {
+            let mut actual = memory(&words);
+            actual.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+            actual.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+            let mut expected = actual.clone();
+            compare(&mut actual, &mut expected, budget);
+            let mut actual = actual.parallel_view(&mut Default::default()).unwrap();
+            let mut expected = expected.parallel_view(&mut Default::default()).unwrap();
+            assert!(unsafe {
+                trames_memory::parallel::View::try_private_epoch(&mut [&mut actual])
+            });
+            assert!(unsafe {
+                trames_memory::parallel::View::try_private_epoch(&mut [&mut expected])
+            });
+            compare(&mut actual, &mut expected, budget);
+        }
+    }
+    #[test]
     fn decoded_forms_keep_width_and_register_roles() {
         for base in [
             0x11001400, 0x0b000000, 0x4b000000, 0x0a000000, 0x2a000000, 0x4a000000, 0x52824680,
@@ -2245,7 +2381,14 @@ mod tests {
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         cpu.run_slice(&mut memory, 1);
         assert_eq!(cpu.x(0), 7);
-        assert_eq!(cpu.decode_stats().instructions, decoded + 1);
+        let refreshed = cpu.decode_stats().instructions;
+        assert!(
+            refreshed > decoded,
+            "remapping invalidates the decoded prefix"
+        );
+        cpu.pc = 0x1000;
+        cpu.run_slice(&mut memory, 1);
+        assert_eq!(cpu.decode_stats().instructions, refreshed);
         // Find two conflicting pages and exercise both ways, including eviction.
         let set = |base: u64| {
             ((base >> 12).wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SETS.ilog2())) as usize

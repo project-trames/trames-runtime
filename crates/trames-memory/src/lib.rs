@@ -1571,6 +1571,38 @@ impl Memory {
         Ok(())
     }
 
+    /// Bounded, page-contained instruction prefetch for ordinary resident RAM.
+    /// Live backing callbacks retain their exact one-word fetch behavior.
+    pub fn fetch_instruction_words(
+        &self,
+        address: u64,
+        words: &mut [u32],
+    ) -> Result<usize, MemoryError> {
+        if words.is_empty() {
+            return Ok(0);
+        }
+        if let Some(shared) = &self.shared {
+            return shared.borrow().fetch_instruction_words(address, words);
+        }
+        if !address.is_multiple_of(4) {
+            return Err(MemoryError::Alignment(address));
+        }
+        let page = self.page_for_access(address, 4, Access::Execute)?;
+        let offset = (address & (PAGE_SIZE - 1)) as usize;
+        let count = if page.permissions.write || page.backing.is_some() || self.userfaults_active()
+        {
+            1
+        } else {
+            words.len().min((PAGE_SIZE as usize - offset) / 4)
+        };
+        page.read_bytes(offset, cpu_memory::instruction_bytes(&mut words[..count]))
+            .map_err(|e| e.at_access(address))?;
+        for word in &mut words[..count] {
+            *word = u32::from_le(*word);
+        }
+        Ok(count)
+    }
+
     pub fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError> {
         if let Some(shared) = &self.shared {
             return shared.borrow().fetch_u32(address);
