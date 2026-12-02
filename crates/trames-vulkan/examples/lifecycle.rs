@@ -64,7 +64,12 @@ fn try_request(
     b.invoke(m, op, PACKET, 128)
 }
 fn complete(b: &mut Backend, m: &mut Memory, op: u64, args: &[u64]) {
-    assert_eq!(request(b, m, op, args), Invocation::Complete(0));
+    let result = match request(b, m, op, args) {
+        Invocation::Complete(value) => value,
+        Invocation::Pending(job) => poll(b, m, job).unwrap(),
+        Invocation::Checkpoint => panic!("unexpected checkpoint for operation {op}"),
+    };
+    assert_eq!(result, 0);
 }
 fn word(m: &Memory, address: u64) -> u64 {
     let mut bytes = [0; 8];

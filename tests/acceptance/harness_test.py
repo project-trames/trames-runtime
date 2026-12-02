@@ -10,6 +10,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import ast
+import socket
+import struct
+import threading
 from unittest.mock import patch
 from common import guest_path, digest, identity, load_manifest, save, tree_digest
 import run
@@ -173,5 +177,47 @@ class HarnessTests(unittest.TestCase):
         subprocess.run(['tar','--xattrs','--xattrs-include=*','--acls','-xzf',str(archive),'-C',str(restored)],check=True)
         self.assertEqual(tree_digest(restored),before)
 
+
+class ShimRpcTests(unittest.TestCase):
+    def rpc(self, method, wire):
+        manifest=json.loads((Path(__file__).with_name('services.json')).read_text())
+        source=next(c['script'] for c in manifest['cases'] if c['id']=='containerd.shim-startup')
+        source=source.split("<<'CHECK'\n",1)[1].rsplit('\nCHECK',1)[0]
+        tree=ast.parse(source)
+        helpers=ast.Module(body=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))],type_ignores=[])
+        namespace={};exec(compile(helpers,'services.json','exec'),namespace)
+        client,server=socket.socketpair()
+        client.settimeout(2);server.settimeout(2)
+        class Peer:
+            def __enter__(self):return self
+            def __exit__(self,*_):client.close()
+            def settimeout(self,value):client.settimeout(value)
+            def connect(self,address):pass
+            def sendall(self,data):client.sendall(data)
+            def recv(self,count):return client.recv(count)
+        def respond():
+            with server:
+                server.recv(4096)
+                if wire:server.sendall(wire)
+        thread=threading.Thread(target=respond);thread.start()
+        try:
+            with patch.object(socket,'socket',return_value=Peer()):
+                return namespace['rpc']('unused',method,b'')
+        finally:
+            client.close();thread.join(3)
+            self.assertFalse(thread.is_alive())
+
+    def test_shutdown_accepts_closed_transport_but_connect_does_not(self):
+        self.assertIsNone(self.rpc('Shutdown',b''))
+        with self.assertRaisesRegex(AssertionError,'unexpected TTRPC EOF'):
+            self.rpc('Connect',b'')
+
+    def test_shutdown_rejects_partial_header_body_and_invalid_stream(self):
+        for wire in [b'\0',struct.pack('>IIBB',5,1,2,0)+b'\0',struct.pack('>IIBB',0,2,2,0)]:
+            with self.subTest(wire=wire),self.assertRaises(AssertionError):self.rpc('Shutdown',wire)
+
+    def test_complete_empty_response_is_preserved(self):
+        for method in ['Connect','Shutdown']:
+            self.assertEqual(self.rpc(method,struct.pack('>IIBB',0,1,2,0)),b'')
 
 if __name__=='__main__':unittest.main()

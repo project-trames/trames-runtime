@@ -915,7 +915,12 @@ impl NamespaceWork {
         }
     }
     pub(super) fn interruptible_wait(&self) -> bool {
+        // Local bind waits for internal socket/filesystem exclusion, not for
+        // peer I/O. A caught handler cannot turn that transaction into EINTR.
+        // Keep daemon-backed pathname interruption on its existing FUSE path.
         self.capabilities.is_none()
+            && (!matches!(self.call, NamespaceCall::LocalBind { .. })
+                || self.fuse_request().is_some())
     }
     pub(super) fn run(&mut self, paths: &PathQueries) -> NamespaceRun {
         self.execute(&mut paths.view.borrow_mut())
@@ -1173,6 +1178,39 @@ impl NamespaceWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unix_bind_wait_keeps_its_original_socket_until_publication() {
+        let mut owner = Vfs::default();
+        let fd = owner.local_create(1, 0).unwrap();
+        let socket = owner
+            .descriptor_factory()
+            .local_operation(fd)
+            .unwrap()
+            .unwrap();
+        let binding = socket.bind_lock.try_enter().unwrap();
+        let address = b"\x01\0/bind-signal\0".to_vec();
+        let work = owner
+            .path_queries()
+            .namespace_work(NamespaceCall::LocalBind {
+                socket: socket.clone(),
+                address: address.clone(),
+            });
+        let FileOutcome::Waiting(work) = work.run() else {
+            panic!("bind must wait for its original socket lock");
+        };
+        assert!(!work.ready());
+        assert!(
+            !work.interruptible_wait(),
+            "internal bind exclusion must not return EINTR"
+        );
+        owner.close(fd).unwrap();
+        assert_eq!(owner.eventfd(42, 0).unwrap(), fd);
+        drop(binding);
+        assert!(work.ready());
+        assert!(matches!(finish(work), Ok(FileValue::Count(0))));
+        assert_eq!(socket.name(false).unwrap(), address);
+        assert_eq!(owner.read(fd, 8).unwrap(), 42u64.to_le_bytes());
+    }
     #[test]
     fn worker_unmounts_a_devpts_instance_after_path_queries() {
         for disk in [false, true] {

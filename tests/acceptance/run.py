@@ -217,7 +217,7 @@ def run(a):
                     environment = dict(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LANG='C', LC_ALL='C', TZ='UTC')
                     if a.backend == 'native':
                         if a.native_container:
-                            argv = ['/usr/bin/sudo','-n',str(a.native_container),'--quiet','--settings=no','--register=no','--machine='+root.parent.name.replace('_','-'),'--capability=CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_SYS_RESOURCE,CAP_BPF,CAP_PERFMON','--system-call-filter=add_key keyctl request_key bpf','--private-network','--console=read-only','--resolv-conf=off','--timezone=off','--link-journal=no','--directory='+str(root),'--chdir=/work','--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin','--setenv=LC_ALL=C','--setenv=TZ=UTC','--setenv=HOME=/work','--setenv=TMPDIR=/tmp','--setenv=PYTHONHASHSEED=0','/bin/sh','/acceptance/case.sh']
+                            argv = ['/usr/bin/sudo','-n',str(a.native_container),'--quiet','--settings=no','--register=no','--machine='+root.parent.name.replace('_','-').rstrip('-'),'--capability=CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_SYS_RESOURCE,CAP_BPF,CAP_PERFMON','--system-call-filter=add_key keyctl request_key bpf','--private-network','--console=read-only','--resolv-conf=off','--timezone=off','--link-journal=no','--directory='+str(root),'--chdir=/work','--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin','--setenv=LC_ALL=C','--setenv=TZ=UTC','--setenv=HOME=/work','--setenv=TMPDIR=/tmp','--setenv=PYTHONHASHSEED=0','/bin/sh','/acceptance/case.sh']
                         else: argv = namespace_command(root,native_helper)
                     else:
                         environment['TRAMES_KVM_TRANSPORT'] = a.transport

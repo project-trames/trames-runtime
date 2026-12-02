@@ -238,8 +238,10 @@ fn musl_nontrivial_free_exclusive_retry_makes_progress() {
             m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
             m.map(0x40000, PAGE_SIZE, Permissions::RW).unwrap();
             m.write_array(0x40160, 2u32.to_le_bytes()).unwrap();
-            let mut cache = Cache::default();
-            cache.statistics = statistics;
+            let mut cache = Cache {
+                statistics,
+                ..Cache::default()
+            };
             let mut cpu = Cpu::new(0x1000, 0);
             cpu.set_x(0, 0x40160);
             cpu.set_x(1, 4);
