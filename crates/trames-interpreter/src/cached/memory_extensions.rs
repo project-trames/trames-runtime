@@ -79,7 +79,7 @@ fn structure_address(cpu: &Cpu, ins: &Instruction, form: Structure) -> (u64, Opt
     (address, next)
 }
 #[inline(always)]
-pub(super) fn structure_fast<const LOAD: bool>(
+pub(super) fn structure_fast<const LOAD: bool, const BACKED: bool>(
     cpu: &mut Cpu,
     ins: &Instruction,
     form: Structure,
@@ -87,7 +87,14 @@ pub(super) fn structure_fast<const LOAD: bool>(
 ) -> Option<()> {
     let (address, next) = structure_address(cpu, ins, form);
     let size = form.bytes as usize * form.vectors as usize;
-    let pointer = if LOAD {
+    let mut buffered;
+    let pointer = if BACKED {
+        buffered = [0u8; 64];
+        if !data.read_backed(address, &mut buffered[..size]) {
+            return None;
+        }
+        buffered.as_mut_ptr()
+    } else if LOAD {
         data.lookup_span::<false>(address, size)?
     } else {
         data.lookup_span::<true>(address, size)?

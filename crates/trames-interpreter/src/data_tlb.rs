@@ -14,6 +14,17 @@ struct Entry {
     tag: u64,
     pointer: *mut u8,
 }
+#[derive(Clone, Copy, Debug)]
+struct ReadEntry {
+    base: u64,
+    reader: Option<trames_memory::InterpreterRead>,
+}
+impl ReadEntry {
+    const EMPTY: Self = Self {
+        base: EMPTY,
+        reader: None,
+    };
+}
 impl Entry {
     const EMPTY: Self = Self {
         tag: EMPTY,
@@ -23,10 +34,12 @@ impl Entry {
 #[derive(Debug)]
 pub(super) struct DataTlb {
     #[cfg(feature = "cache-stats")]
-    stats: [Cell<u64>; 4],
+    stats: [Cell<u64>; 6],
     rows: Box<[Cell<Entry>; SLOTS * 2]>,
     filled: RefCell<Vec<u16>>,
     written: RefCell<Vec<u16>>,
+    backed: Box<[Cell<ReadEntry>; SLOTS]>,
+    backed_filled: RefCell<Vec<u16>>,
     writers: Box<[Cell<trames_memory::PageWriter>; SLOTS]>,
     stable: Cell<bool>,
     frozen: Cell<bool>,
@@ -36,6 +49,8 @@ pub(super) struct DataTlb {
     pub declines: Cell<usize>,
     #[cfg(test)]
     pub admissions: Cell<usize>,
+    #[cfg(test)]
+    pub backed_hits: Cell<usize>,
     #[cfg(test)]
     pub structure_hits: Cell<usize>,
     #[cfg(test)]
@@ -57,6 +72,8 @@ impl Default for DataTlb {
             rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
             filled: RefCell::new(Vec::with_capacity(SLOTS)),
             written: RefCell::new(Vec::with_capacity(SLOTS)),
+            backed: Box::new(std::array::from_fn(|_| Cell::new(ReadEntry::EMPTY))),
+            backed_filled: RefCell::new(Vec::with_capacity(SLOTS)),
             writers: Box::new(std::array::from_fn(|_| {
                 Cell::new(trames_memory::PageWriter::NONE)
             })),
@@ -68,6 +85,8 @@ impl Default for DataTlb {
             declines: Cell::new(0),
             #[cfg(test)]
             admissions: Cell::new(0),
+            #[cfg(test)]
+            backed_hits: Cell::new(0),
             #[cfg(test)]
             structure_hits: Cell::new(0),
             #[cfg(test)]
@@ -106,11 +125,18 @@ impl DataTlb {
         #[cfg(feature = "cache-stats")]
         {
             self.stats[0].set(self.stats[0].get() + 1);
-            self.stats[1].set(self.stats[1].get() + self.filled.borrow().len() as u64);
+            self.stats[1].set(
+                self.stats[1].get()
+                    + self.filled.borrow().len() as u64
+                    + self.backed_filled.borrow().len() as u64,
+            );
         }
         self.end_writes();
         for slot in self.filled.borrow_mut().drain(..) {
             self.rows[slot as usize].set(Entry::EMPTY);
+        }
+        for slot in self.backed_filled.borrow_mut().drain(..) {
+            self.backed[slot as usize].set(ReadEntry::EMPTY);
         }
         self.stable.set(self.frozen.get());
         self.clear_declined();
@@ -155,6 +181,46 @@ impl DataTlb {
         if !self.stable.get() {
             self.clear();
         }
+    }
+    #[inline(always)]
+    fn backed_slot(address: u64) -> usize {
+        let clean = address & 0x00ff_ffff_ffff_ffff;
+        (((clean >> 12) ^ (clean >> 21)) as usize) & (SLOTS - 1)
+    }
+    pub fn has_backed(&self, address: u64) -> bool {
+        self.backed[Self::backed_slot(address)].get().base == address & 0x00ff_ffff_ffff_f000
+    }
+    pub fn admit_backed(&self, address: u64, reader: trames_memory::InterpreterRead) {
+        #[cfg(feature = "cache-stats")]
+        self.stats[4].set(self.stats[4].get() + 1);
+        let slot = Self::backed_slot(address);
+        if self.backed[slot].get().base == EMPTY {
+            self.backed_filled.borrow_mut().push(slot as u16);
+        }
+        self.backed[slot].set(ReadEntry {
+            base: address & 0x00ff_ffff_ffff_f000,
+            reader: Some(reader),
+        });
+    }
+    #[inline]
+    pub fn read_backed(&self, address: u64, out: &mut [u8]) -> bool {
+        let row = self.backed[Self::backed_slot(address)].get();
+        let offset = (address & 0x00ff_ffff_ffff_ffff).wrapping_sub(row.base);
+        if offset >= 4096 || out.len() > 4096 - offset as usize {
+            return false;
+        }
+        // SAFETY: this row is used only in a live, scope-validated CPU Loan.
+        // The reader's Frame is owned by that View, and this operand is in-page.
+        let read = unsafe { row.reader.unwrap_unchecked().copy(offset as usize, out) };
+        #[cfg(feature = "cache-stats")]
+        if read {
+            self.stats[5].set(self.stats[5].get() + 1);
+        }
+        #[cfg(test)]
+        if read {
+            self.backed_hits.set(self.backed_hits.get() + 1);
+        }
+        read
     }
     pub fn admit(&self, page: InterpreterPage) {
         #[cfg(test)]
@@ -216,7 +282,7 @@ pub(super) struct Loan {
 impl Drop for Loan {
     fn drop(&mut self) {
         // Write observation must end while the View is live, on every exit.
-        // Read rows own no callbacks or metadata and remain inert until entry
+        // Read rows own no callbacks or storage and remain inert until entry
         // proves that the same admitted provider lifetime is still borrowed.
         if self.owner.scope.get().is_some() && !std::thread::panicking() {
             self.owner.end_writes();
@@ -234,11 +300,13 @@ impl Drop for Loan {
 impl Drop for DataTlb {
     fn drop(&mut self) {
         eprintln!(
-            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={}",
+            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={} backed_admits={} backed_hits={}",
             self.stats[0].get(),
             self.stats[1].get(),
             self.stats[2].get(),
-            self.stats[3].get()
+            self.stats[3].get(),
+            self.stats[4].get(),
+            self.stats[5].get()
         );
     }
 }

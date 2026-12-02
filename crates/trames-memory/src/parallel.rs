@@ -510,12 +510,21 @@ impl SnapshotCache {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum PrivateMode {
     Guarded = 0,
     Exclusive = 1,
     ReadOnly = 2,
+}
+
+/// A previously checked worker page, read through its original residency and
+/// byte-ownership rules. This is metadata, never a borrowed guest byte pointer.
+#[derive(Clone, Copy, Debug)]
+pub struct InterpreterRead {
+    frame: std::ptr::NonNull<Frame>,
+    mode: PrivateMode,
+    raw: bool,
 }
 /// The original mm's all-generation View lifetime and optional idle waiters.
 /// The readiness object is allocated only when a real retirement must wait.

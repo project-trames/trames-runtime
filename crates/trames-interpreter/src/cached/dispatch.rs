@@ -52,6 +52,7 @@ struct MemoryVtable {
     page: PageLookup,
     identity: unsafe fn(*mut ()) -> (u64, u64, u64),
     admit: unsafe fn(*mut (), u64, bool) -> Option<trames_memory::InterpreterPage>,
+    read: unsafe fn(*mut (), u64) -> Option<trames_memory::InterpreterRead>,
 }
 struct Provider<M>(std::marker::PhantomData<M>);
 impl<M: CpuMemory> Provider<M> {
@@ -78,6 +79,7 @@ impl<M: CpuMemory> Provider<M> {
         page: Self::page,
         identity: Self::identity,
         admit: Self::admit,
+        read: Self::read,
     };
     #[inline(never)]
     unsafe fn checked<const TAG: usize>(
@@ -152,6 +154,9 @@ impl<M: CpuMemory> Provider<M> {
     ) -> Option<trames_memory::InterpreterPage> {
         unsafe { (&mut *memory.cast::<M>()).interpreter_page(address, write) }
     }
+    unsafe fn read(memory: *mut (), address: u64) -> Option<trames_memory::InterpreterRead> {
+        unsafe { (&mut *memory.cast::<M>()).interpreter_read(address) }
+    }
 }
 type Handler = for<'a> extern "rust-preserve-none" fn(
     *mut Cpu,
@@ -165,70 +170,70 @@ type Handler = for<'a> extern "rust-preserve-none" fn(
     u64,
 ) -> TailExit;
 static ALL: [Handler; 64] = [
-    tail_op::<0>,              // 0
-    tail_op::<1>,              // 1
-    tail_op::<2>,              // 2
-    tail_op::<3>,              // 3
-    tail_op::<4>,              // 4
-    tail_op::<5>,              // 5
-    tail_op::<6>,              // 6
-    tail_op::<7>,              // 7
-    tail_op::<8>,              // 8
-    tail_op::<9>,              // 9
-    tail_op::<10>,             // 10
-    tail_op::<11>,             // 11
-    tail_op::<12>,             // 12
-    tail_op::<13>,             // 13
-    tail_op::<14>,             // 14
-    tail_op::<15>,             // 15
-    tail_op::<16>,             // 16
-    tail_op::<17>,             // 17
-    tail_op::<18>,             // 18
-    tail_op::<19>,             // 19
-    tail_op::<20>,             // 20
-    tail_op::<21>,             // 21
-    tail_checked::<22, false>, // 22
-    tail_checked::<23, false>, // 23
-    tail_checked::<24, false>, // 24
-    tail_checked::<25, false>, // 25
-    tail_op::<26>,             // 26
-    tail_op::<27>,             // 27
-    tail_memory::<1, false>,   // 28
-    tail_memory::<2, false>,   // 29
-    tail_memory::<4, false>,   // 30
-    tail_memory::<8, false>,   // 31
-    tail_memory::<16, false>,  // 32
-    tail_memory::<1, true>,    // 33
-    tail_memory::<2, true>,    // 34
-    tail_memory::<4, true>,    // 35
-    tail_memory::<8, true>,    // 36
-    tail_memory::<16, true>,   // 37
-    tail_pair::<8, false>,     // 38
-    tail_pair::<16, false>,    // 39
-    tail_pair::<32, false>,    // 40
-    tail_pair::<8, true>,      // 41
-    tail_pair::<16, true>,     // 42
-    tail_pair::<32, true>,     // 43
-    tail_op::<44>,             // 44
-    tail_checked::<45, false>, // 45
-    tail_op::<46>,             // 46
-    tail_op::<47>,             // 47
-    tail_op::<48>,             // 48
-    tail_op::<49>,             // 49
-    tail_op::<50>,             // 50
-    tail_op::<51>,             // 51
-    tail_checked::<52, false>, // 52
-    tail_op::<53>,             // 53
-    tail_op::<54>,             // 54
-    tail_op::<55>,             // 55
-    tail_checked::<51, false>, // 56
-    tail_checked::<50, false>, // 57
-    tail_checked::<54, false>, // 58
-    tail_checked::<55, false>, // 59
-    tail_op::<60>,             // 60
-    tail_op::<61>,             // 61
-    tail_invalid,              // 62
-    tail_end,                  // 63
+    tail_op::<0>,                    // 0
+    tail_op::<1>,                    // 1
+    tail_op::<2>,                    // 2
+    tail_op::<3>,                    // 3
+    tail_op::<4>,                    // 4
+    tail_op::<5>,                    // 5
+    tail_op::<6>,                    // 6
+    tail_op::<7>,                    // 7
+    tail_op::<8>,                    // 8
+    tail_op::<9>,                    // 9
+    tail_op::<10>,                   // 10
+    tail_op::<11>,                   // 11
+    tail_op::<12>,                   // 12
+    tail_op::<13>,                   // 13
+    tail_op::<14>,                   // 14
+    tail_op::<15>,                   // 15
+    tail_op::<16>,                   // 16
+    tail_op::<17>,                   // 17
+    tail_op::<18>,                   // 18
+    tail_op::<19>,                   // 19
+    tail_op::<20>,                   // 20
+    tail_op::<21>,                   // 21
+    tail_checked::<22, false>,       // 22
+    tail_checked::<23, false>,       // 23
+    tail_checked::<24, false>,       // 24
+    tail_checked::<25, false>,       // 25
+    tail_op::<26>,                   // 26
+    tail_op::<27>,                   // 27
+    tail_memory::<1, false, false>,  // 28
+    tail_memory::<2, false, false>,  // 29
+    tail_memory::<4, false, false>,  // 30
+    tail_memory::<8, false, false>,  // 31
+    tail_memory::<16, false, false>, // 32
+    tail_memory::<1, true, false>,   // 33
+    tail_memory::<2, true, false>,   // 34
+    tail_memory::<4, true, false>,   // 35
+    tail_memory::<8, true, false>,   // 36
+    tail_memory::<16, true, false>,  // 37
+    tail_pair::<8, false, false>,    // 38
+    tail_pair::<16, false, false>,   // 39
+    tail_pair::<32, false, false>,   // 40
+    tail_pair::<8, true, false>,     // 41
+    tail_pair::<16, true, false>,    // 42
+    tail_pair::<32, true, false>,    // 43
+    tail_op::<44>,                   // 44
+    tail_checked::<45, false>,       // 45
+    tail_op::<46>,                   // 46
+    tail_op::<47>,                   // 47
+    tail_op::<48>,                   // 48
+    tail_op::<49>,                   // 49
+    tail_op::<50>,                   // 50
+    tail_op::<51>,                   // 51
+    tail_checked::<52, false>,       // 52
+    tail_op::<53>,                   // 53
+    tail_op::<54>,                   // 54
+    tail_op::<55>,                   // 55
+    tail_checked::<51, false>,       // 56
+    tail_checked::<50, false>,       // 57
+    tail_checked::<54, false>,       // 58
+    tail_checked::<55, false>,       // 59
+    tail_op::<60>,                   // 60
+    tail_op::<61>,                   // 61
+    tail_invalid,                    // 62
+    tail_end,                        // 63
 ];
 // Raw CPU/row pointers are confined to this synchronous call. State holds no
 // competing Cpu reference; no pointer is retained on return or across slices.
@@ -408,7 +413,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
             unsafe { std::hint::unreachable_unchecked() }
         };
         let data = unsafe { state.data.unwrap_unchecked() };
-        if let Some(value) = fusion::load_fast(cpu, &ins, form, data) {
+        if let Some(value) = fusion::load_fast::<false>(cpu, &ins, form, data) {
             if fusion::load_taken(value, form) {
                 cpu.pc = pc(state, i).wrapping_add(4).wrapping_add(form.branch);
                 become tail_boundary(
@@ -429,7 +434,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
         if data.declined(address, false) {
             become tail_checked::<54, false>(c, i, start, s, rem, generation, kind, left, right);
         }
-        become tail_checked::<54, true>(c, i, start, s, rem, generation, kind, left, right);
+        become tail_backed_op::<54>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 55 {
         let ins = unsafe { (*i).expand::<55>(0) };
@@ -437,7 +442,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
             unsafe { std::hint::unreachable_unchecked() }
         };
         let data = unsafe { state.data.unwrap_unchecked() };
-        if fusion::pair_fast(cpu, &ins, form, data).is_some() {
+        if fusion::pair_fast::<false>(cpu, &ins, form, data).is_some() {
             trace_next!(c, i.wrapping_add(2), start, s, rem, generation, flags)
         }
         let address =
@@ -445,6 +450,9 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
                 .wrapping_add(if form.post() { 0 } else { form.offset });
         if data.declined(address, !form.load()) {
             become tail_checked::<55, false>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        if form.load() {
+            become tail_backed_op::<55>(c, i, start, s, rem, generation, kind, left, right);
         }
         become tail_checked::<55, true>(c, i, start, s, rem, generation, kind, left, right);
     }
@@ -463,10 +471,10 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
         let data = unsafe { state.data.unwrap_unchecked() };
         let completed = match ins.op {
             Op::Structure(form) if TAG == 60 => {
-                memory_extensions::structure_fast::<true>(cpu, &ins, form, data)
+                memory_extensions::structure_fast::<true, false>(cpu, &ins, form, data)
             }
             Op::Structure(form) => {
-                memory_extensions::structure_fast::<false>(cpu, &ins, form, data)
+                memory_extensions::structure_fast::<false, false>(cpu, &ins, form, data)
             }
             Op::Ordered(form) => memory_extensions::ordered_fast(cpu, &ins, form, data),
             _ => unsafe { std::hint::unreachable_unchecked() },
@@ -481,12 +489,12 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
                 _ => unsafe { std::hint::unreachable_unchecked() },
             };
             if TAG == 60 {
-                if data.declined(address, write) {
+                if data.declined(address, false) {
                     become tail_checked::<50, false>(
                         c, i, start, s, rem, generation, kind, left, right,
                     );
                 }
-                become tail_checked::<50, true>(c, i, start, s, rem, generation, kind, left, right);
+                become tail_backed_op::<60>(c, i, start, s, rem, generation, kind, left, right);
             }
             if data.declined(address, write) {
                 become tail_checked::<TAG, false>(
@@ -808,8 +816,73 @@ extern "rust-preserve-none" fn tail_decode(
     let flags = ConditionFlags::from_parts(kind, left, right);
     trace_next!(c, next, start, s, rem, generation, flags)
 }
+// Separate tail entries keep file-reader buffers and ordinary Rust calls out
+// of the anonymous/raw hot handlers' register allocation and stack frames.
 #[inline(never)]
-extern "rust-preserve-none" fn tail_memory<const N: usize, const WRITE: bool>(
+extern "rust-preserve-none" fn tail_backed_op<const TAG: usize>(
+    c: *mut Cpu,
+    i: *const CompactInst,
+    start: *const CompactInst,
+    s: *mut State<'_>,
+    rem: u64,
+    generation: u16,
+    kind: u32,
+    left: u64,
+    right: u64,
+) -> TailExit {
+    let state = unsafe { &mut *s };
+    let cpu = unsafe { &mut *c };
+    let ins = unsafe { (*i).expand::<TAG>(0) };
+    let data = unsafe { state.data.unwrap_unchecked() };
+    let flags = ConditionFlags::from_parts(kind, left, right);
+    let (done, count, target) = match ins.op {
+        Op::LoadBranch(form) => {
+            let value = fusion::load_fast::<true>(cpu, &ins, form, data);
+            let target = value
+                .filter(|&v| fusion::load_taken(v, form))
+                .map(|_| pc(state, i).wrapping_add(4).wrapping_add(form.branch));
+            (value.is_some(), 2, target)
+        }
+        Op::Pair2(form) => (
+            fusion::pair_fast::<true>(cpu, &ins, form, data).is_some(),
+            2,
+            None,
+        ),
+        Op::Structure(form) => (
+            memory_extensions::structure_fast::<true, true>(cpu, &ins, form, data).is_some(),
+            1,
+            None,
+        ),
+        _ => unsafe { std::hint::unreachable_unchecked() },
+    };
+    if !done {
+        if TAG == 60 {
+            become tail_checked::<50, true>(c, i, start, s, rem, generation, kind, left, right);
+        }
+        become tail_checked::<TAG, true>(c, i, start, s, rem, generation, kind, left, right);
+    }
+    if let Some(target) = target {
+        cpu.pc = target;
+        become tail_boundary(
+            c,
+            i.wrapping_add(count),
+            start,
+            s,
+            rem,
+            generation,
+            kind,
+            left,
+            right,
+        );
+    }
+    trace_next!(c, i.wrapping_add(count), start, s, rem, generation, flags)
+}
+#[inline(never)]
+extern "rust-preserve-none" fn tail_memory<
+    const N: usize,
+    const WRITE: bool,
+    const BACKED: bool,
+>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
@@ -831,9 +904,21 @@ extern "rust-preserve-none" fn tail_memory<const N: usize, const WRITE: bool>(
     let (address, writeback) = memory_address(cpu, ins);
     // This handler is selected only by the enabled, loan-owning table.
     let data = unsafe { state.data.unwrap_unchecked() };
-    let Some(pointer) = data.lookup::<N, WRITE>(address) else {
+    let mut buffered;
+    let pointer = if BACKED {
+        buffered = [0u8; N];
+        if !data.read_backed(address, &mut buffered) {
+            become tail_checked::<22, true>(c, i, start, s, rem, generation, kind, left, right)
+        }
+        buffered.as_mut_ptr()
+    } else if let Some(pointer) = data.lookup::<N, WRITE>(address) {
+        pointer
+    } else {
         if data.declined(address, WRITE) {
             become tail_checked::<22, false>(c, i, start, s, rem, generation, kind, left, right)
+        }
+        if !WRITE {
+            become tail_memory::<N, false, true>(c, i, start, s, rem, generation, kind, left, right)
         }
         become tail_checked::<22, true>(c, i, start, s, rem, generation, kind, left, right)
     };
@@ -866,7 +951,7 @@ extern "rust-preserve-none" fn tail_memory<const N: usize, const WRITE: bool>(
     trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool>(
+extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool, const BACKED: bool>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
@@ -893,9 +978,21 @@ extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool>(
     };
     let (address, writeback) = memory_address(cpu, ins);
     let data = unsafe { state.data.unwrap_unchecked() };
-    let Some(pointer) = data.lookup::<N, WRITE>(address) else {
+    let mut buffered;
+    let pointer = if BACKED {
+        buffered = [0u8; N];
+        if !data.read_backed(address, &mut buffered) {
+            become tail_checked::<23, true>(c, i, start, s, rem, generation, kind, left, right)
+        }
+        buffered.as_mut_ptr()
+    } else if let Some(pointer) = data.lookup::<N, WRITE>(address) {
+        pointer
+    } else {
         if data.declined(address, WRITE) {
             become tail_checked::<23, false>(c, i, start, s, rem, generation, kind, left, right)
+        }
+        if !WRITE {
+            become tail_pair::<N, false, true>(c, i, start, s, rem, generation, kind, left, right)
         }
         become tail_checked::<23, true>(c, i, start, s, rem, generation, kind, left, right)
     };
@@ -1099,10 +1196,17 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
         // allow a later cached store to bypass this active monitor.
         if size <= (4096 - (address & 4095)) as usize && (!write || cpu.exclusive.size == 0) {
             let data = unsafe { state.data.unwrap_unchecked() };
-            if let Some(page) = unsafe { (state.ops.admit)(state.memory, address, write) } {
-                data.admit(page);
-            } else {
-                data.decline(address, write);
+            if write || !data.has_backed(address) {
+                if let Some(page) = unsafe { (state.ops.admit)(state.memory, address, write) } {
+                    data.admit(page);
+                } else if let Some(reader) = (!write)
+                    .then(|| unsafe { (state.ops.read)(state.memory, address) })
+                    .flatten()
+                {
+                    data.admit_backed(address, reader);
+                } else {
+                    data.decline(address, write);
+                }
             }
         }
     }

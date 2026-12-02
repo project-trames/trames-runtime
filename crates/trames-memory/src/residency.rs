@@ -384,6 +384,9 @@ impl Charge {
     pub(super) fn write_ready(&self) -> bool {
         matches!(self.state.load(Ordering::Relaxed), 2 | 3 | 8)
     }
+    pub(super) fn read_ready(&self) -> bool {
+        matches!(self.state.load(Ordering::Relaxed), 2 | 3 | 5 | 6 | 8)
+    }
     pub(super) fn attach_cache(
         &self,
         cache: Arc<crate::cgroup_memory::SharedCharge>,
@@ -483,11 +486,11 @@ impl Charge {
         }
     }
     pub(super) fn ensure(&self) -> Result<(), MemoryError> {
-        if self.resident() || self.state.load(Ordering::Relaxed) == 8 {
+        if self.read_ready() {
             return Ok(());
         }
         let mut owner = self.ownership.lock();
-        if self.resident() || self.state.load(Ordering::Relaxed) == 8 {
+        if self.read_ready() {
             return Ok(());
         }
         self.take(&mut owner, false)

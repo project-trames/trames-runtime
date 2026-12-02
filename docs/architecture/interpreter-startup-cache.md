@@ -23,8 +23,8 @@ CodePage allocation. All raw row pointers used by a trace belong to that page.
 Before a cache lookup can replace it, the trace is fully counted; after lookup,
 only the newly returned page/generation and newly derived row pointer are used.
 Neither an old row nor an old trace start is dereferenced or subtracted after a
-page switch. Decode/checked callbacks are synchronous. No pointer or reference
-escapes `run`; no guest memory lifetime is extended. The million-cross-page
+page switch. Decode/checked callbacks are synchronous. No State-derived code-row
+pointer escapes `run`; no guest memory lifetime is extended. The million-cross-page
 small-stack test checks the explicit-tail-call path, in addition to existing
 permission, replacement, exact-budget, publication and provider-switch tests.
 
@@ -61,7 +61,9 @@ providers and live Memory backing callbacks keep their exact one-word behavior,
 including callback counts and reached-PC failures.
 
 The `cache-stats` compile feature prints per-DataTlb clear calls, cleared rows,
-admission attempts and unstable exported-page counts on destruction. It adds no
+raw admission attempts, unstable exported-page counts, and backed-reader
+admissions/hits on destruction. Cleared rows include both raw and metadata banks.
+It adds no
 counters or logging in normal production builds. For the iPad CLI diagnostic:
 `cargo build --release -p trames-cli -p trames-cpu --bin trames-run --features trames-cpu/cache-stats`.
 Normal CLI `--metrics` already reports decode lookups, misses and instructions.
@@ -94,8 +96,39 @@ existing complete-loan revocation. Unstable writable zero pages remain excluded
 from stable read retention, independently of measured benchmark benefit.
 
 This does not reuse addresses across unrelated worker Views or snapshots and
-does not retain write grants across syscalls. Backed-file loans remain checked
-because residency/EOF/accounting also matter for read-only pages. Those costs
-are not claimed as solved. See the [bulk decode validation](../validation/interpreter-decode-20261203.md)
-and [read-retention validation](../validation/interpreter-loans-20261203.md)
-for incremental application and fixed-work measurements.
+does not retain write grants across syscalls.
+
+Read-charged backing pages use a separate 512-entry metadata bank, probed only
+after the original raw-address lookup misses and the declined-export cache does
+not already rule out admission. Known declined pages go directly to their
+original checked handler. `InterpreterRead` caches the
+reached Frame and the View's original ownership selection, not a raw guest byte
+address. Admission follows a successful canonical read: source loading, EOF,
+permission and first-touch accounting have already succeeded. Serial Memory and
+unknown providers do not opt in; live backing callbacks keep their old behavior.
+
+Each metadata hit reads the same relaxed residency state as `Charge::ensure`.
+If reclamation revoked it, no output is copied and the exact original instruction
+returns to the checked path, including quota/pressure failure and fault retirement.
+Once the canonical read recharges it, the same Frame accessor can hit again.
+The shared `page_access_guard` selects exactly the same private/raw/region access
+as an ordinary View read. Shared file writes remain visible. This introduces no
+file-specific mutex, global lock or stronger memory order, and creates no guest
+byte reference outside that existing guard. Immutable mapping errors/permissions
+remain covered by View scope revalidation; replacement/truncation cannot reuse a
+reader in a new View. Metadata addresses are inert between slices, exactly like
+the retained raw read rows, and own no Frame or storage lease.
+
+Scalar/vector loads, pairs, contiguous structures, load/branch fusion and paired
+load fusion can use these readers. Two fused pairs retain separate read guards
+and separate temporary results even when their operands overlap; gaps are not
+read or locked. Writes and ordered/acquire operations keep their original paths:
+copying to a temporary is not a substitute for an acquire on canonical storage.
+File readers use separate explicit-tail-call entries, keeping temporary buffers and
+ordinary calls out of the anonymous handlers' register allocation and stack
+frames. No residency test is added to the successful anonymous raw-address path.
+
+See [bulk decode](../validation/interpreter-decode-20261203.md),
+[read retention](../validation/interpreter-loans-20261203.md) and
+[backed readers](../validation/interpreter-backed-20261203.md) for incremental
+application and fixed-work measurements.

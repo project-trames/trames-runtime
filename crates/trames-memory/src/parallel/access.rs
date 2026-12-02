@@ -2,6 +2,65 @@
 //! Hot View access, checked CPU operands and bounded native admission.
 use super::*;
 
+// One ownership selector for canonical reads and cached page metadata.
+#[inline]
+fn page_access_guard(
+    private: PrivateMode,
+    raw: bool,
+    read: bool,
+    bytes: &ConcurrentPage,
+    private_access: u8,
+    offset: usize,
+    len: usize,
+) -> page::Guard<'_> {
+    let storage = bytes.mutable().expect("mutable page");
+    let mode = private as u8 & private_access;
+    if read && raw && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
+        unsafe { storage.raw_read_borrow(offset, len) }
+    } else if mode != 0 {
+        // SAFETY: original admitted exclusive/immutable ownership and frame bits.
+        unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
+    } else if raw && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
+        unsafe { storage.raw_borrow(offset, len) }
+    } else {
+        storage.lock(offset, len)
+    }
+}
+
+impl InterpreterRead {
+    /// Copy a reached operand without repeating translation or immutable checks.
+    /// False leaves the output untouched and requires a canonical checked read.
+    /// # Safety
+    /// The exporting View must be live in its original admitted scope. The
+    /// operand must lie completely in this page. No callback or exclusive may
+    /// intervene without ending/revalidating the accessor, as for raw CPU loans.
+    #[inline]
+    pub unsafe fn copy(self, offset: usize, out: &mut [u8]) -> bool {
+        debug_assert!(offset <= PAGE_SIZE as usize && out.len() <= PAGE_SIZE as usize - offset);
+        let frame = unsafe { self.frame.as_ref() };
+        // Identical relaxed admission as Charge::ensure, not a new quota policy.
+        // Invalidation may revoke RSS while keeping the old byte owner alive.
+        if !frame.charge.read_ready() {
+            return false;
+        }
+        if let Some(bytes) = &frame.bytes.constant {
+            out.copy_from_slice(&bytes[offset..offset + out.len()]);
+        } else {
+            let guard = page_access_guard(
+                self.mode,
+                self.raw,
+                true,
+                &frame.bytes,
+                frame.private_access,
+                offset,
+                out.len(),
+            );
+            guard.copy_read_into(offset, out);
+        }
+        true
+    }
+}
+
 impl View {
     fn atomic_update_guarded<const STAGED: bool, T>(
         &mut self,
@@ -42,20 +101,15 @@ impl View {
         offset: usize,
         len: usize,
     ) -> page::Guard<'a> {
-        let storage = bytes.mutable().expect("mutable page");
-        let mode = self.private_mode as u8 & private_access;
-        if mode != 0 {
-            // SAFETY: admission proves exclusive or immutable epoch ownership;
-            // frame bits exclude other VMs and writable read-only admission.
-            unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
-        } else if self.raw_enabled
-            && private_access & PrivateMode::Exclusive as u8 != 0
-            && storage.supports_raw()
-        {
-            unsafe { storage.raw_borrow(offset, len) }
-        } else {
-            storage.lock(offset, len)
-        }
+        page_access_guard(
+            self.private_mode,
+            self.raw_enabled,
+            false,
+            bytes,
+            private_access,
+            offset,
+            len,
+        )
     }
     #[inline]
     pub(super) fn page_read_guard<'a>(
@@ -65,15 +119,15 @@ impl View {
         offset: usize,
         len: usize,
     ) -> page::Guard<'a> {
-        let storage = bytes.mutable().expect("mutable page");
-        if self.raw_enabled
-            && private_access & PrivateMode::Exclusive as u8 != 0
-            && storage.supports_raw()
-        {
-            unsafe { storage.raw_read_borrow(offset, len) }
-        } else {
-            self.page_guard(bytes, private_access, offset, len)
-        }
+        page_access_guard(
+            self.private_mode,
+            self.raw_enabled,
+            true,
+            bytes,
+            private_access,
+            offset,
+            len,
+        )
     }
     #[inline]
     pub(super) fn frame_read_guard<'a>(
@@ -535,11 +589,35 @@ impl CpuMemory for View {
 
     fn interpreter_scope(&self) -> Option<crate::InterpreterScope> {
         // Stable private/raw RAM cannot move within this admitted View lifetime.
-        // Read-charged backings and unstable writable zero storage are excluded.
-        // Clones and all new cohort admissions revoke this scope.
+        // Raw loans exclude read-charged backings and unstable writable zeros;
+        // metadata readers keep their live accounting/guards. Clones and new
+        // cohort admissions revoke both kinds of cached access.
         self.interpreter_available()
             .then_some(self.interpreter_scope)
             .flatten()
+    }
+
+    unsafe fn interpreter_read(&mut self, address: u64) -> Option<crate::InterpreterRead> {
+        if self.hardware_mode || self.userfaults_active() {
+            return None;
+        }
+        let frame = self
+            .frame(address & 0x00ff_ffff_ffff_ffff, Access::Read)
+            .ok()?;
+        if !frame.backed
+            || frame.error.is_some()
+            || !frame.charge.read_ready()
+            || (frame.bytes.constant.is_none() && frame.bytes.mutable().is_none())
+        {
+            return None;
+        }
+        // A prior canonical read resolved source/EOF errors and loaded this
+        // immutable snapshot's page. Keep its frame, not a relocatable byte loan.
+        Some(InterpreterRead {
+            frame: std::ptr::NonNull::from(frame),
+            mode: self.private_mode,
+            raw: self.raw_enabled,
+        })
     }
 
     unsafe fn interpreter_page(

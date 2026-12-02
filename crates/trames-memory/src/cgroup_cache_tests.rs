@@ -63,6 +63,40 @@ fn mapped(page: &Arc<CachePage>, shared: bool) -> Memory {
 }
 
 #[test]
+fn interpreter_reader_rechecks_live_residency_without_losing_shared_bytes() {
+    let cache = CachePage::new();
+    let mut memory = mapped(&cache, true);
+    memory.set_limit(PAGE_SIZE as usize).unwrap();
+    let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+    assert!(unsafe { view.interpreter_read(BASE) }.is_none());
+    assert_eq!(view.read_array::<8>(BASE).unwrap(), [9; 8]);
+    assert!(unsafe { view.interpreter_page(BASE, false) }.is_none());
+    let reader = unsafe { view.interpreter_read(BASE) }.unwrap();
+    let mut bytes = [0; 8];
+    assert!(unsafe { reader.copy(0, &mut bytes) });
+    assert_eq!(bytes, [9; 8]);
+    cache.bytes.copy_write(0, &[13; 8]);
+    assert!(unsafe { reader.copy(0, &mut bytes) });
+    assert_eq!(bytes, [13; 8]);
+    cache.owners.invalidate_cache();
+    assert_eq!(memory.resident_bytes(), 0);
+    bytes = [77; 8];
+    assert!(!unsafe { reader.copy(0, &mut bytes) });
+    assert_eq!(bytes, [77; 8], "revocation must not copy uncharged bytes");
+    memory.set_limit(0).unwrap();
+    assert!(matches!(
+        view.read_array::<8>(BASE),
+        Err(MemoryError::Limit)
+    ));
+    assert!(!unsafe { reader.copy(0, &mut bytes) });
+    memory.set_limit(PAGE_SIZE as usize).unwrap();
+    assert_eq!(view.read_array::<8>(BASE).unwrap(), [13; 8]);
+    assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+    assert!(unsafe { reader.copy(0, &mut bytes) });
+    assert_eq!(bytes, [13; 8]);
+}
+
+#[test]
 fn shared_aliases_and_fork_keep_one_first_owner_until_the_original_cache_page_dies() {
     let a = MemoryCgroup::new(None);
     let b = MemoryCgroup::new(None);

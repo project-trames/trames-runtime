@@ -200,8 +200,10 @@ pub trait CpuMemory {
     }
     /// Revalidate dormant stable read addresses once at CPU entry. Returning the
     /// same scope guarantees unchanged storage, read permission and admitted
-    /// ownership since that scope exported them. A different View, storage
-    /// backend admission or ownership transition must use a different scope.
+    /// ownership for stable byte loans. Page-reader metadata stays live in the
+    /// same scope, but its accessor still checks dynamic residency/byte storage.
+    /// A different View, storage backend admission or ownership transition must
+    /// use a different scope.
     /// Unknown providers retain strictly slice-local loans.
     fn interpreter_scope(&self) -> Option<InterpreterScope> {
         None
@@ -217,6 +219,15 @@ pub trait CpuMemory {
     /// unstable loans; stable loans survive only ordinary scalar accesses and
     /// immutable instruction fetch. Never lend executable pages for writing.
     unsafe fn interpreter_page(&mut self, _address: u64, _write: bool) -> Option<InterpreterPage> {
+        None
+    }
+    /// Cache a reached read's page metadata when a raw byte loan is unavailable.
+    /// The accessor still applies the provider's live read-admission and byte
+    /// ownership rules; failure must re-enter the canonical checked read.
+    /// # Safety
+    /// Same live slice/scope-revalidation contract as interpreter_page. No
+    /// accessor may run after the provider lifetime or ownership scope changes.
+    unsafe fn interpreter_read(&mut self, _address: u64) -> Option<crate::InterpreterRead> {
         None
     }
 

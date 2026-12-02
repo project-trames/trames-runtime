@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded, lazily decoded code pages. No executable memory or host guest pointers.
 use super::data_tlb::DataTlb;
+#[cfg(test)]
+mod backed_tests;
 mod compact;
 use compact::CompactInst;
 mod dispatch;
@@ -2125,7 +2127,9 @@ mod tests {
         std::thread::spawn(move || {
             // Moving an inactive Engine must not access its expired read rows.
             let mut replacement = memory(&[0xf9400020, 0xd4000001]);
-            replacement.write_array(0x2000, 123u64.to_le_bytes()).unwrap();
+            replacement
+                .write_array(0x2000, 123u64.to_le_bytes())
+                .unwrap();
             cpu.pc = 0x1000;
             cpu.run_with_engine(&mut engine, &mut replacement, 2048);
             assert_eq!(cpu.x(0), 123);

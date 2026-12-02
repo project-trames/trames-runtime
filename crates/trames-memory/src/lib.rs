@@ -49,6 +49,7 @@ mod native_exclusive;
 mod ordered;
 pub mod parallel;
 pub use parallel::page::MutablePage as SharedPage;
+pub use parallel::InterpreterRead;
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
 mod mm_control;

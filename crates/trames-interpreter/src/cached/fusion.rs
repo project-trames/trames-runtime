@@ -225,14 +225,23 @@ pub(super) fn load_taken(value: u64, form: LoadBranch) -> bool {
         == form.nonzero
 }
 #[inline(always)]
-pub(super) fn load_fast(
+pub(super) fn load_fast<const BACKED: bool>(
     cpu: &mut Cpu,
     ins: &Instruction,
     form: LoadBranch,
     data: &DataTlb,
 ) -> Option<u64> {
     let address = cpu.slot_read(ins.rn.index()).wrapping_add(form.offset);
-    let pointer = data.lookup_span::<false>(address, form.size as usize)?;
+    let mut buffered;
+    let pointer = if BACKED {
+        buffered = [0u8; 8];
+        if !data.read_backed(address, &mut buffered[..form.size as usize]) {
+            return None;
+        }
+        buffered.as_mut_ptr()
+    } else {
+        data.lookup_span::<false>(address, form.size as usize)?
+    };
     let value = unsafe {
         match form.size {
             1 => load_value::<1>(pointer),
@@ -304,7 +313,7 @@ pub(super) fn first_pair(ins: &Instruction, form: Pair2) -> Instruction {
     }
 }
 #[inline(always)]
-pub(super) fn pair_fast(
+pub(super) fn pair_fast<const BACKED: bool>(
     cpu: &mut Cpu,
     ins: &Instruction,
     form: Pair2,
@@ -315,13 +324,31 @@ pub(super) fn pair_fast(
     let delta = form.delta as isize;
     let lowest = first_address.wrapping_add(if delta < 0 { delta as u64 } else { 0 });
     let span = 16 + delta.unsigned_abs();
-    let pointer = if form.load() {
-        data.lookup_span::<false>(lowest, span)?
+    let mut first_bytes;
+    let mut second_bytes;
+    let (first, second) = if BACKED {
+        if (lowest & 4095) as usize + span > 4096 {
+            return None;
+        }
+        first_bytes = [0u8; 16];
+        second_bytes = [0u8; 16];
+        // Separate original operands/guards, without touching their gap.
+        // Keep earlier read values even when the pairs overlap.
+        if !data.read_backed(first_address, &mut first_bytes)
+            || !data.read_backed(first_address.wrapping_add(delta as u64), &mut second_bytes)
+        {
+            return None;
+        }
+        (first_bytes.as_mut_ptr(), second_bytes.as_mut_ptr())
     } else {
-        data.lookup_span::<true>(lowest, span)?
+        let pointer = if form.load() {
+            data.lookup_span::<false>(lowest, span)?
+        } else {
+            data.lookup_span::<true>(lowest, span)?
+        };
+        let first = pointer.wrapping_add(if delta < 0 { delta.unsigned_abs() } else { 0 });
+        (first, first.wrapping_offset(delta))
     };
-    let first = pointer.wrapping_add(if delta < 0 { delta.unsigned_abs() } else { 0 });
-    let second = first.wrapping_offset(delta);
     // The entire span is in one private, borrowed page. Execute writebacks and
     // source reads in original order, including a second store of the new base.
     unsafe {
