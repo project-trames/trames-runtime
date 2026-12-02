@@ -493,6 +493,19 @@ impl View {
             .anonymous
             .export_range(base, len as usize, Access::Write, allocate)
     }
+    /// Retain an already admitted, uniform private RW native extent for an
+    /// optional hardware block leaf. This creates/touches no guest page and
+    /// refuses bounded, userfault, cgroup and post-admission COW obligations.
+    pub fn hardware_block_range(&self, address: u64) -> Option<Arc<dyn crate::HardwareRange>> {
+        if !self.hardware_mode || !self.hardware_ranges_enabled() {
+            return None;
+        }
+        let len = crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        let base = address & !(len - 1);
+        self.snapshot
+            .anonymous
+            .hardware_block_range(base, len as usize)
+    }
     /// Export one admitted page from the same storage used by CPU/native/VFS.
     ///
     /// # Safety

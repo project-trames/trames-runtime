@@ -11,6 +11,7 @@ pub(super) struct Resident {
 struct NativeRanges {
     ranges: BTreeMap<u64, Arc<dyn crate::HardwareRange>>,
     refused: BTreeSet<u64>,
+    block_epochs: BTreeMap<u64, u64>,
 }
 pub(super) struct Store {
     pages: [parking_lot::RwLock<BTreeMap<u64, Arc<Resident>>>; 64],
@@ -216,6 +217,28 @@ impl Store {
                 .is_some_and(|(&base, r)| address - base < r.len() as u64)
         })
     }
+    pub fn hardware_block_range(
+        &self,
+        base: u64,
+        len: usize,
+    ) -> Option<Arc<dyn crate::HardwareRange>> {
+        if !self.account.native_allowed() {
+            return None;
+        }
+        let native = self.native.as_ref()?.lock().unwrap();
+        // Only forks after this fresh range was admitted can introduce COW
+        // obligations in its bytes. An older fork elsewhere in the mm must not
+        // permanently disable blocks for subsequently allocated private RAM.
+        if native.block_epochs.get(&base).copied() != Some(self.account.cow_epoch()) {
+            return None;
+        }
+        native
+            .ranges
+            .get(&base)
+            .filter(|r| r.len() == len && r.is_live())
+            .cloned()
+    }
+
     pub fn export_range(
         &self,
         base: u64,
@@ -259,6 +282,7 @@ impl Store {
             }
             self.account.peak_bytes();
             native.ranges.remove(&base);
+            native.block_epochs.remove(&base);
             native.refused.insert(base);
             return Ok(None);
         }
@@ -283,6 +307,7 @@ impl Store {
             return Err(MemoryError::InvalidRange);
         }
         self.account.register_native(&range);
+        native.block_epochs.insert(base, self.account.cow_epoch());
         native.ranges.insert(base, range.clone());
         Ok(Some(range))
     }
@@ -471,6 +496,7 @@ impl Anonymous {
                             sampled_account = Some(account);
                         }
                         native.ranges.remove(&base);
+                        native.block_epochs.remove(&base);
                     }
                 }
             }
@@ -1299,6 +1325,42 @@ mod native_tests {
             child.read_array::<8>(0x203000).unwrap(),
             919u64.to_le_bytes()
         );
+    }
+    #[test]
+    fn blocks_track_forks_after_admission_and_withdraw_partial_permissions() {
+        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        // Exercise the same already-forked account inherited by later mappings.
+        m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x10000, [7u8]).unwrap();
+        let old_child = m.clone();
+        assert_ne!(m.account.cow_epoch(), 0);
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        assert!(v.hardware_block_range(0x200000).is_none());
+        unsafe { v.export_hardware_range(0x200000, || Ok(Native::new())) }
+            .unwrap()
+            .unwrap();
+        assert!(v.hardware_block_range(0x201000).is_some());
+        drop(v);
+        m.protect(0x203000, PAGE_SIZE, Permissions::R).unwrap();
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        assert!(v.hardware_block_range(0x200000).is_none());
+        drop(v);
+        m.protect(0x203000, PAGE_SIZE, Permissions::RW).unwrap();
+        // Uniform VMAs may remain split; inspect the original admitted store to
+        // test the COW generation independently of VMA coalescing decisions.
+        let store = m.anonymous.containing(0x200000).unwrap().1.store.clone();
+        assert!(store
+            .hardware_block_range(0x200000, HARDWARE_MAPPING_CHUNK_SIZE as usize)
+            .is_some());
+        m.write_array(0x10000, [9u8]).unwrap();
+        let new_child = m.clone();
+        assert!(store
+            .hardware_block_range(0x200000, HARDWARE_MAPPING_CHUNK_SIZE as usize)
+            .is_none());
+        assert_eq!(old_child.read_array::<1>(0x10000).unwrap(), [7]);
+        assert_eq!(new_child.read_array::<1>(0x10000).unwrap(), [9]);
     }
     #[test]
     fn native_range_admission_keeps_strict_quotas_and_existing_pages_authoritative() {

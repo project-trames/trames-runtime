@@ -244,6 +244,17 @@ impl Anonymous {
             }
         }
     }
+    pub(super) fn hardware_block_range(
+        &self,
+        base: u64,
+        len: usize,
+    ) -> Option<Arc<dyn crate::HardwareRange>> {
+        let r = self.range(base)?;
+        if base.checked_add(len as u64)? > r.end || r.permissions != Permissions::RW {
+            return None;
+        }
+        r.store.hardware_block_range(base, len)
+    }
     pub(super) fn export_range(
         &self,
         base: u64,
