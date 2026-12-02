@@ -2900,7 +2900,7 @@ fn futex_ready_tickets_do_not_wake_a_reused_pid_or_timeout_a_woken_task() {
     let mut p = k.processes.remove(&1).unwrap();
     p.state = State::Futex {
         wait: new,
-        deadline: Some(Instant::now()),
+        deadline: Some(Instant::now().into()),
     };
     assert!(k.resume_event(&mut p));
     assert_eq!(p.cpu.x(0), 0); // completed wake wins over the later timeout
@@ -2947,7 +2947,7 @@ fn futex_requeue_retains_stopped_registration_and_deadline_until_continue() {
         .unwrap();
     waiter.state = State::Futex {
         wait,
-        deadline: Some(deadline),
+        deadline: Some(deadline.into()),
     };
     Kernel::queue_one(2, &mut waiter, 19, 1);
     assert!(k.deliver(2, &mut waiter).unwrap());
@@ -2962,7 +2962,9 @@ fn futex_requeue_retains_stopped_registration_and_deadline_until_continue() {
     assert_eq!(k.futexes.wake((0, 1, 0x2000), 1, 2), 1);
     assert!(!k.resume_futex_ready());
     let mut p = k.processes.remove(&2).unwrap();
-    assert!(matches!(p.state, State::Futex { deadline: Some(d), .. } if d == deadline));
+    assert!(
+        matches!(p.state, State::Futex { deadline: Some(ref d), .. } if d.host() == Some(deadline))
+    );
     Kernel::queue_one(2, &mut p, 18, 1);
     assert!(k.resume_event(&mut p));
     assert!(matches!(p.state, State::Ready));
@@ -3085,7 +3087,7 @@ fn retained_futex_deadline_does_not_spin_the_live_cohort_owner() {
         .unwrap();
     k.processes.get_mut(&1).unwrap().state = State::Futex {
         wait,
-        deadline: Some(Instant::now()),
+        deadline: Some(Instant::now().into()),
     };
     assert_eq!(k.parallel_timeout(), Duration::from_millis(10));
     k.processes.get_mut(&1).unwrap().vm_id = 999;

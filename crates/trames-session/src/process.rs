@@ -132,7 +132,7 @@ enum State {
     Delivery(Arc<crate::run_queue::Delivery>),
     Futex {
         wait: std::sync::Arc<crate::futex::Wait>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::futex::Deadline>,
     },
     #[cfg_attr(
         not(all(test, trames_interpreter_conformance)),
@@ -1198,6 +1198,7 @@ impl<C: Cpu> Kernel<C> {
         let state = io
             .poll_host(&host.vfs)
             .map_err(|_| RuntimeError::Arguments("host session poll failed"))?;
+        host.vfs.monotonic.runtime_pause(io.paused());
         if state == HostState::Cancelled || io.cancellation_requested() {
             return Err(RuntimeError::Cancelled);
         }
@@ -2692,7 +2693,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             },
             101 | 115 => {
-                p.state = match crate::worker_syscalls::sleep_wait(&p.memory,number,a,self.started,Some(p.linux.boot_clock()),&p.signals.io,None)? {
+                p.state = match crate::worker_syscalls::sleep_wait(&p.memory,number,a,self.started,&p.linux.vfs.monotonic,Some(p.linux.boot_clock()),&p.signals.io,None)? {
                     crate::run_queue::WaitState::Sleep{deadline,remaining}=>State::Sleep(deadline,remaining),
                     crate::run_queue::WaitState::ClockSleep(wait)=>State::ClockSleep(wait),
                     _=>unreachable!(),
@@ -5092,7 +5093,10 @@ impl<C: Cpu> Kernel<C> {
                 .then(|| p.linux.vfs.next_timerfd_deadline().filter(|d| *d > now))
                 .flatten();
             let poll = (!local_wait && matches!(p.state, State::Blocked(22 | 72 | 73 | 441, _)))
-                .then_some(p.poll_deadline)
+                .then(|| {
+                    p.poll_deadline
+                        .and_then(|d| p.linux.vfs.monotonic.host_deadline(d))
+                })
                 .flatten();
             let socket = (!local_wait && matches!(p.state, State::Blocked(..)))
                 .then_some(p.socket_deadline)
@@ -5101,14 +5105,17 @@ impl<C: Cpu> Kernel<C> {
                 timeout = timeout.min(deadline.saturating_duration_since(now));
             }
             if let State::Futex {
-                deadline: Some(d), ..
+                deadline: Some(ref d),
+                ..
             } = p.state
             {
                 // Same-VM futex waiters are retained by the worker deadline
                 // queue. Their owner snapshot can already be expired while a
                 // live epoch runs; using it here makes control poll forever.
                 if !worker_vms.contains(&p.vm_id) {
-                    timeout = timeout.min(d.saturating_duration_since(now));
+                    if let Some(d) = d.host() {
+                        timeout = timeout.min(d.saturating_duration_since(now));
+                    }
                 }
             }
             if let State::Signal(wait) = &p.state {
@@ -5237,6 +5244,10 @@ pub(super) fn run<C: Cpu>(
         },
         |continuation| continuation.started,
     );
+    if !runtime.linux.vfs.monotonic.enabled() {
+        runtime.linux.vfs.monotonic = trames_shared::monotonic::Monotonic::session(false, false);
+    }
+    runtime.linux.vfs.monotonic.epoch(started);
     runtime.linux.set_uring_clock(started);
     super::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, started)?;
     let mut linux = std::mem::replace(&mut runtime.linux, Linux::new(0));
@@ -5332,7 +5343,7 @@ pub(super) fn run<C: Cpu>(
         backend_error: None,
         completed: None,
         source_completed: false,
-        futexes: Default::default(),
+        futexes: crate::futex::Futexes::with_clock(root.linux.vfs.monotonic.clone()),
         #[cfg(all(test, trames_interpreter_conformance))]
         futex_ready: Vec::new(),
         parallel_memory: trames_memory::parallel::Registry::default(),
@@ -5408,7 +5419,9 @@ pub(super) fn run<C: Cpu>(
         idle: Duration::ZERO,
         load: Arc::default(),
         next_resource: Arc::new(std::sync::atomic::AtomicU64::new(2)),
-        timers: Default::default(),
+        timers: Arc::new(trames_kernel::timers::Timers::with_clock(
+            root.linux.vfs.monotonic.clone(),
+        )),
         native: trames_accel::native::Registry::default(),
         gpu_budget: runtime.memory_limits.gpu_budget(),
         gpu_display: runtime.vulkan_display.clone(),

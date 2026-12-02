@@ -3,7 +3,14 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trames_engine::Cpu;
 use trames_memory::{Memory, MemoryError};
-fn sample<C: Cpu>(origin: Instant, boot: trames_linux::Boottime) -> trames_linux::vdso::TimeBase {
+fn sample<C: Cpu>(
+    origin: Instant,
+    boot: trames_linux::Boottime,
+    mono: &trames_shared::monotonic::Monotonic,
+) -> trames_linux::vdso::TimeBase {
+    if mono.paused() {
+        return Default::default();
+    }
     let mut best = None;
     for _ in 0..8 {
         let before = Instant::now();
@@ -14,9 +21,10 @@ fn sample<C: Cpu>(origin: Instant, boot: trames_linux::Boottime) -> trames_linux
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let continuous = boot.elapsed();
+        let guest = mono.now();
         let after = Instant::now();
         let width = after.duration_since(before);
-        let elapsed = after
+        let elapsed = guest
             .saturating_duration_since(origin)
             .saturating_sub(width / 2);
         if best.as_ref().is_none_or(|(previous, _)| width < *previous) {
@@ -62,10 +70,15 @@ pub(super) fn initialize<C: Cpu>(
         return Ok(());
     };
     let boot = linux.boot_clock();
+    let mono = linux.vfs.monotonic.clone();
+    let origin = mono.epoch(origin);
     linux.vdso_clock = trames_linux::vdso::bind(
         memory,
         base,
-        std::sync::Arc::new(move || sample::<C>(origin, boot)),
+        std::sync::Arc::new(move || sample::<C>(origin, boot, &mono)),
     )?;
+    if let Some(clock) = &linux.vdso_clock {
+        linux.vfs.monotonic.observe(clock.clone());
+    }
     Ok(())
 }

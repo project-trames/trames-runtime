@@ -35,6 +35,7 @@ pub struct RetainedWait {
     pub number: u32,
     pub args: [u64; 6],
     pub deadline: Option<Instant>,
+    clock: trames_shared::monotonic::Monotonic,
     pub mask: Option<u64>,
     remaining: u64,
     timeout_write: bool,
@@ -103,6 +104,7 @@ impl RetainedWait {
         number: u32,
         args: [u64; 6],
         saved: Option<Instant>,
+        clock: &trames_shared::monotonic::Monotonic,
     ) -> Result<(Option<Instant>, bool), Errno> {
         if saved.is_some() {
             return Ok((saved, Self::remaining(number, args) != 0));
@@ -125,7 +127,7 @@ impl RetainedWait {
             && duration.is_some_and(|duration| !duration.is_zero());
         Ok((
             duration
-                .map(|duration| Instant::now().checked_add(duration).ok_or(Errno(22)))
+                .map(|duration| clock.now().checked_add(duration).ok_or(Errno(22)))
                 .transpose()?,
             write,
         ))
@@ -142,9 +144,10 @@ impl RetainedWait {
         number: u32,
         args: [u64; 6],
         saved: Option<Instant>,
+        clock: &trames_shared::monotonic::Monotonic,
     ) -> Result<(Option<Instant>, Option<u64>, u64, bool), Errno> {
         let (pointer, length) = mask_descriptor(memory, number, args)?;
-        let (deadline, timeout_write) = Self::timeout(memory, number, args, saved)?;
+        let (deadline, timeout_write) = Self::timeout(memory, number, args, saved, clock)?;
         let mask = mask_value(memory, pointer, length)?;
         if matches!(number, 22 | 441) {
             direct::epoll_buffer(memory, args)?;
@@ -158,7 +161,7 @@ impl RetainedWait {
         args: [u64; 6],
         saved: Option<Instant>,
     ) -> Option<Result<Self, Errno>> {
-        let parameters = match Self::parameters(memory, number, args, saved) {
+        let parameters = match Self::parameters(memory, number, args, saved, fds.monotonic()) {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
@@ -206,6 +209,7 @@ impl RetainedWait {
             _ => return None,
         };
         Some(Ok(Self {
+            clock: fds.monotonic().clone(),
             dynamic_sources: sources.dynamic(),
             sources,
             number,
@@ -224,7 +228,7 @@ impl RetainedWait {
         args: [u64; 6],
         saved: Option<Instant>,
     ) -> Option<Result<Self, Errno>> {
-        let parameters = match Self::parameters(memory, number, args, saved) {
+        let parameters = match Self::parameters(memory, number, args, saved, &vfs.monotonic) {
             Ok(p) => p,
             Err(error) => return Some(Err(error)),
         };
@@ -242,10 +246,12 @@ impl RetainedWait {
         number: u32,
         args: [u64; 6],
         parameters: (Option<Instant>, Option<u64>, u64, bool),
+        clock: trames_shared::monotonic::Monotonic,
         error: Errno,
     ) -> Self {
         let (deadline, mask, remaining, timeout_write) = parameters;
         Self {
+            clock,
             sources: Sources::Poll(RetainedPoll::empty()),
             number,
             args,
@@ -399,8 +405,11 @@ impl RetainedWait {
             Ok((count, outputs))
         }
     }
+    pub fn host_deadline(&self) -> Option<Instant> {
+        self.deadline.and_then(|d| self.clock.host_deadline(d))
+    }
     pub fn expired(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.deadline.is_some_and(|d| self.clock.now() >= d)
     }
     pub fn copy_output(
         &self,
@@ -497,7 +506,7 @@ impl RetainedWait {
         if !copy.timeout_done && self.timeout_write {
             if let Some(deadline) = self.deadline {
                 if copy.timeout.is_none() {
-                    let d = deadline.saturating_duration_since(Instant::now());
+                    let d = deadline.saturating_duration_since(self.clock.now());
                     let mut timeout = crate::copy_replay::Replay::default();
                     timeout.capture(self.remaining, &d.as_secs().to_le_bytes());
                     timeout.capture(self.remaining + 8, &(d.subsec_nanos() as u64).to_le_bytes());
@@ -564,11 +573,15 @@ impl RetainedWait {
         }
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
-        match &self.sources {
+        let mut subscriptions = match &self.sources {
             Sources::Poll(p) => p.subscribe(signal),
             Sources::Select(s) => s.subscribe(signal),
             Sources::Epoll(fd) => fd.subscribe(signal),
+        };
+        if self.deadline.is_some() {
+            subscriptions.extend(self.clock.subscribe(signal));
         }
+        subscriptions
     }
     pub fn poll_resources(&self) -> Vec<Arc<dyn DirectPoll>> {
         match &self.sources {

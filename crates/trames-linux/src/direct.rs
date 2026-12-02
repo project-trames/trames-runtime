@@ -358,15 +358,24 @@ impl PendingIo {
             || self.poll_uring.as_ref().is_some_and(|w| w.external())
     }
     pub fn wake_deadline(&self) -> Option<Instant> {
-        [self.deadline, self.resource_deadline]
-            .into_iter()
-            .flatten()
-            .chain(
-                self._subscriptions
-                    .iter()
-                    .filter_map(IoSubscription::deadline),
-            )
-            .min()
+        [
+            // An accepted wait can be parked on a copy fault or resource
+            // lock. Only its active timeout may wake the scheduler.
+            self.deadline.and_then(|deadline| {
+                self.retained_poll
+                    .as_ref()
+                    .map_or(Some(deadline), |w| w.host_deadline())
+            }),
+            self.resource_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            self._subscriptions
+                .iter()
+                .filter_map(IoSubscription::deadline),
+        )
+        .min()
     }
 }
 // Ready attempts must remain allocation-free. A parked PendingIo moves into an
@@ -1279,6 +1288,9 @@ impl DirectSyscalls {
     pub fn with_vdso_clock(mut self, clock: Option<std::sync::Arc<crate::vdso::Clock>>) -> Self {
         self.vdso_clock = clock;
         self
+    }
+    pub fn monotonic(&self) -> &trames_shared::monotonic::Monotonic {
+        self.descriptors.monotonic()
     }
     pub fn with_boot_clock(mut self, clock: trames_shared::boottime::Boottime) -> Self {
         self.boot_clock = Some(clock);

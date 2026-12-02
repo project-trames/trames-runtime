@@ -69,6 +69,17 @@ impl<C: Cpu> Parked<C> {
         self.compiles.remove(pid);
         self.jobs.remove(pid)
     }
+    /// Host projections across a whole-session suspension change together.
+    pub fn reindex_deadlines(&mut self) {
+        self.deadlines.clear();
+        self.indexed.clear();
+        for (&pid, job) in &self.jobs {
+            if let Some(deadline) = job.wake_deadline() {
+                self.deadlines.insert((deadline, pid));
+                self.indexed.insert(pid, deadline);
+            }
+        }
+    }
     pub fn next_deadline(&self) -> Option<Instant> {
         self.deadlines.first().map(|&(deadline, _)| deadline)
     }

@@ -85,22 +85,39 @@ struct Registry {
 }
 pub struct Timers {
     registry: Arc<RwLock<Registry>>,
+    schedules: [DeadlineIndex; 2],
+    wake: Mutex<Option<Weak<dyn TimerWake>>>,
+}
+struct DeadlineIndex {
+    clock: trames_shared::monotonic::Monotonic,
     schedule: Mutex<BTreeSet<(Instant, i32)>>,
     origin: Instant,
     next: AtomicU64,
-    wake: Mutex<Option<Weak<dyn TimerWake>>>,
 }
 impl Default for Timers {
     fn default() -> Self {
+        Self::with_clock(Default::default())
+    }
+}
+impl Timers {
+    pub fn monotonic(&self) -> &trames_shared::monotonic::Monotonic {
+        &self.schedules[1].clock
+    }
+    pub fn with_clock(clock: trames_shared::monotonic::Monotonic) -> Self {
         Self {
             registry: Arc::new(RwLock::new(Registry {
                 next_id: 1,
                 timers: BTreeMap::new(),
                 reserved: Default::default(),
             })),
-            schedule: Default::default(),
-            origin: Instant::now(),
-            next: AtomicU64::new(u64::MAX),
+            schedules: [trames_shared::monotonic::Monotonic::default(), clock].map(|clock| {
+                DeadlineIndex {
+                    origin: clock.now(),
+                    clock,
+                    schedule: Default::default(),
+                    next: AtomicU64::new(u64::MAX),
+                }
+            }),
             wake: Default::default(),
         }
     }
@@ -111,8 +128,8 @@ fn export(
     state: &State,
     micros: bool,
     lazy: bool,
+    now: Instant,
 ) -> Result<(), Errno> {
-    let now = Instant::now();
     let left = state.deadline.map_or(Duration::ZERO, |deadline| {
         if lazy && deadline <= now && !state.interval.is_zero() {
             let ns = state.interval.as_nanos()
@@ -226,6 +243,17 @@ impl Timers {
     pub fn bind(&self, wake: Weak<dyn TimerWake>) {
         *self.wake.lock().unwrap() = Some(wake);
     }
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.schedules
+            .iter()
+            .filter_map(DeadlineIndex::next_deadline)
+            .min()
+    }
+    pub fn due(&self) -> bool {
+        self.next_deadline().is_some_and(|d| d <= Instant::now())
+    }
+}
+impl DeadlineIndex {
     fn ticks(&self, d: Instant) -> u64 {
         d.saturating_duration_since(self.origin)
             .as_nanos()
@@ -233,10 +261,12 @@ impl Timers {
     }
     pub fn next_deadline(&self) -> Option<Instant> {
         let ticks = self.next.load(Ordering::Relaxed);
-        (ticks != u64::MAX).then(|| self.origin + Duration::from_nanos(ticks))
-    }
-    pub fn due(&self) -> bool {
-        self.next_deadline().is_some_and(|d| d <= Instant::now())
+        if ticks == u64::MAX {
+            None
+        } else {
+            self.clock
+                .host_deadline(self.origin + Duration::from_nanos(ticks))
+        }
     }
     fn publish(&self, schedule: &BTreeSet<(Instant, i32)>) {
         self.next.store(
@@ -244,12 +274,15 @@ impl Timers {
             Ordering::Relaxed,
         );
     }
-    fn reschedule(&self, id: i32, old: Option<Instant>, new: Option<Instant>) {
+}
+impl Timers {
+    fn reschedule(&self, clock: u32, id: i32, old: Option<Instant>, new: Option<Instant>) {
+        let index = &self.schedules[usize::from(clock == 1)];
         if old == new {
             return;
         }
         let earlier = {
-            let mut schedule = self.schedule.lock().unwrap();
+            let mut schedule = index.schedule.lock().unwrap();
             let previous = schedule.first().map(|(d, _)| *d);
             if let Some(d) = old {
                 schedule.remove(&(d, id));
@@ -257,7 +290,7 @@ impl Timers {
             if let Some(d) = new {
                 schedule.insert((d, id));
             }
-            self.publish(&schedule);
+            index.publish(&schedule);
             schedule
                 .first()
                 .is_some_and(|(d, _)| previous.is_none_or(|p| *d < p))
@@ -286,7 +319,7 @@ impl Timers {
         state.deleted = true;
         let old = state.deadline.take();
         if timer.signal != 0 {
-            self.reschedule(id, old, None);
+            self.reschedule(timer.clock, id, old, None);
         }
     }
     pub fn clear_process(&self, tgid: u32, exec: bool) {
@@ -311,14 +344,19 @@ impl Timers {
         if !self.due() {
             return;
         }
+        for index in &self.schedules {
+            self.tick_index(index);
+        }
+    }
+    fn tick_index(&self, index: &DeadlineIndex) {
         let due = {
-            let mut schedule = self.schedule.lock().unwrap();
-            let until = Instant::now();
+            let mut schedule = index.schedule.lock().unwrap();
+            let until = index.clock.now();
             let due: Vec<_> = schedule.range(..=(until, i32::MAX)).copied().collect();
             for entry in &due {
                 schedule.remove(entry);
             }
-            self.publish(&schedule);
+            index.publish(&schedule);
             due
         };
         // Process each accepted expiration once. Sub-microsecond periodic
@@ -330,11 +368,11 @@ impl Timers {
             if state.deleted || state.deadline != Some(deadline) {
                 continue;
             }
-            let now = Instant::now();
+            let now = index.clock.now();
             let elapsed = now.saturating_duration_since(deadline);
             state.deadline =
                 period_remaining(elapsed, state.interval).and_then(|left| now.checked_add(left));
-            self.reschedule(id, Some(deadline), state.deadline);
+            self.reschedule(timer.clock, id, Some(deadline), state.deadline);
             timer.deliver(id, &mut state, elapsed);
         }
     }
@@ -405,7 +443,12 @@ impl Timers {
                                 if value.is_zero() {
                                     None
                                 } else {
-                                    Some(Instant::now().checked_add(value).ok_or(Errno(22))?)
+                                    Some(
+                                        self.monotonic()
+                                            .now()
+                                            .checked_add(value)
+                                            .ok_or(Errno(22))?,
+                                    )
                                 },
                             ))
                         })
@@ -439,17 +482,31 @@ impl Timers {
                             return Err(Errno(22));
                         }
                         if let Some(address) = address {
-                            export(&mut output, address, &state, true, false)?;
+                            export(
+                                &mut output,
+                                address,
+                                &state,
+                                true,
+                                false,
+                                self.monotonic().now(),
+                            )?;
                         }
                         if let Some((interval, deadline)) = new {
                             let old = state.deadline;
                             state.interval = interval;
                             state.deadline = deadline;
                             state.overrun = 0;
-                            self.reschedule(id, old, deadline);
+                            self.reschedule(timer.clock, id, old, deadline);
                         }
                     } else if let Some(address) = address {
-                        export(&mut output, address, &State::default(), true, false)?;
+                        export(
+                            &mut output,
+                            address,
+                            &State::default(),
+                            true,
+                            false,
+                            self.monotonic().now(),
+                        )?;
                     }
                 }
             }
@@ -536,6 +593,7 @@ impl Timers {
                                 &mut output,
                             )?;
                         } else {
+                            let clock = &self.schedules[usize::from(timer.clock == 1)].clock;
                             let new = new
                                 .map(|(interval, value)| -> Result<_, Errno> {
                                     let deadline = if value.is_zero() {
@@ -549,17 +607,26 @@ impl Timers {
                                                     .duration_since(UNIX_EPOCH)
                                                     .map_err(|_| Errno(5))?
                                             } else {
-                                                started.elapsed()
+                                                clock
+                                                    .now()
+                                                    .saturating_duration_since(clock.epoch(started))
                                             };
                                             value.saturating_sub(now)
                                         };
-                                        Some(Instant::now().checked_add(delta).ok_or(Errno(22))?)
+                                        Some(clock.now().checked_add(delta).ok_or(Errno(22))?)
                                     };
                                     Ok((interval, deadline))
                                 })
                                 .transpose()?;
                             if let Some(address) = address {
-                                export(&mut output, address, &state, false, timer.signal == 0)?;
+                                export(
+                                    &mut output,
+                                    address,
+                                    &state,
+                                    false,
+                                    timer.signal == 0,
+                                    clock.now(),
+                                )?;
                             }
                             if let Some((interval, deadline)) = new {
                                 let old = state.deadline;
@@ -567,7 +634,7 @@ impl Timers {
                                 state.deadline = deadline;
                                 state.overrun = 0;
                                 if timer.signal != 0 {
-                                    self.reschedule(id, old, deadline);
+                                    self.reschedule(timer.clock, id, old, deadline);
                                 }
                             }
                         }
@@ -718,7 +785,7 @@ mod tests {
             s.deadline = Some(deadline);
             s.interval = Duration::from_nanos(1);
         }
-        t.reschedule(id, None, Some(deadline));
+        t.reschedule(timer.clock, id, None, Some(deadline));
         t.tick();
         assert!(task.process().bits() & (1 << 13) != 0);
         let first = task.process().take(14).unwrap();
@@ -782,7 +849,7 @@ mod tests {
                         let mut s = timer.state.lock().unwrap();
                         let old = s.deadline;
                         s.deadline = Some(Instant::now() + Duration::from_secs(1 + i % 2));
-                        t.reschedule(id, old, s.deadline);
+                        t.reschedule(timer.clock, id, old, s.deadline);
                     }
                 });
             }
@@ -808,7 +875,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(*t.schedule.lock().unwrap(), expected);
+        assert_eq!(*t.schedules[1].schedule.lock().unwrap(), expected);
         assert_eq!(t.next_deadline(), expected.first().map(|(d, _)| *d));
     }
 }

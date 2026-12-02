@@ -6,6 +6,11 @@ use trames_kernel::{signal::IoTask, timers::CpuSleep};
 use trames_vfs::{BootTimer, Errno, IoSignal};
 
 enum Source {
+    Monotonic {
+        clock: trames_shared::monotonic::Monotonic,
+        deadline: Instant,
+        subscription: Mutex<Option<trames_vfs::IoSubscription>>,
+    },
     Process(Arc<CpuSleep>),
     Boot {
         timer: BootTimer,
@@ -18,6 +23,20 @@ pub(super) struct ClockSleep {
     remainder: u64,
 }
 impl ClockSleep {
+    pub fn monotonic(
+        clock: &trames_shared::monotonic::Monotonic,
+        deadline: Instant,
+        remainder: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            source: Source::Monotonic {
+                clock: clock.clone(),
+                deadline,
+                subscription: Default::default(),
+            },
+            remainder,
+        })
+    }
     pub fn new(
         clock: u32,
         value: Duration,
@@ -46,11 +65,14 @@ impl ClockSleep {
     pub fn ready(&self) -> bool {
         match &self.source {
             Source::Process(wait) => wait.ready(),
-            Source::Boot { .. } => self.remaining().is_zero(),
+            Source::Monotonic { .. } | Source::Boot { .. } => self.remaining().is_zero(),
         }
     }
     fn remaining(&self) -> Duration {
         match &self.source {
+            Source::Monotonic {
+                clock, deadline, ..
+            } => deadline.saturating_duration_since(clock.now()),
             Source::Process(wait) => wait.remaining(),
             Source::Boot { timer, .. } => timer
                 .deadline
@@ -59,12 +81,22 @@ impl ClockSleep {
     }
     pub fn deadline(&self) -> Option<Instant> {
         match &self.source {
+            Source::Monotonic {
+                clock, deadline, ..
+            } => clock.host_deadline(*deadline),
             Source::Boot { fallback, .. } => Some(*fallback),
             Source::Process(_) => None,
         }
     }
     pub fn bind(&self, signal: &Arc<IoSignal>) -> std::io::Result<()> {
         match &self.source {
+            Source::Monotonic {
+                clock,
+                subscription,
+                ..
+            } => {
+                *subscription.lock().unwrap() = clock.subscribe(signal);
+            }
             Source::Process(wait) => wait.bind(signal),
             Source::Boot {
                 timer,

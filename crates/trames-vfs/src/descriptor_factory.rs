@@ -25,6 +25,7 @@ impl PreparedPair {
 
 #[derive(Clone)]
 pub struct DescriptorFactory {
+    monotonic: trames_shared::monotonic::Monotonic,
     pub(super) files: SharedFiles,
     ids: Arc<OpenIds>,
     pub(super) sem_undo: sysv_semaphore::UndoMember,
@@ -59,6 +60,7 @@ pub(super) fn next_id(ids: &OpenIds) -> u64 {
 impl Vfs {
     pub fn descriptor_factory(&self) -> DescriptorFactory {
         DescriptorFactory {
+            monotonic: self.monotonic.clone(),
             files: self.shared_files(),
             ids: self.next_open.clone(),
             ipc_namespace: self.ipc_namespace.clone(),
@@ -485,7 +487,10 @@ impl DescriptorFactory {
             return Err(Errno(22));
         }
         TimerFd::check_alarm(clock, self.local_credentials())?;
-        self.anonymous(flags, events::Anonymous::Timer(TimerFd::new(clock)))
+        self.anonymous(
+            flags,
+            events::Anonymous::Timer(TimerFd::with_clock(clock, self.monotonic.clone())),
+        )
     }
     pub fn inotify_init(&self, flags: u32) -> Result<u32> {
         if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {

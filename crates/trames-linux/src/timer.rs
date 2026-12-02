@@ -105,14 +105,17 @@ pub(crate) fn timerfd_update(
             } else if matches!(timer.clock, 7 | 9) {
                 boot.map_or_else(|| started.elapsed(), |b| b.elapsed())
             } else {
-                started.elapsed()
+                timer
+                    .monotonic
+                    .now()
+                    .saturating_duration_since(timer.monotonic.epoch(started))
             };
             value.saturating_sub(now)
         };
         let deadline = if value.is_zero() {
             None
         } else {
-            Some(Instant::now().checked_add(delta).ok_or(Errno(22))?)
+            Some(timer.monotonic.now().checked_add(delta).ok_or(Errno(22))?)
         };
         Some((
             interval,

@@ -36,7 +36,7 @@ pub fn clock_read(
     boot: Option<crate::Boottime>,
     task: Option<&trames_vfs::ProcessView>,
 ) -> Result<u64, Errno> {
-    let out = clock_snapshot(number, id, started, boot, task)?;
+    let out = clock_snapshot(number, id, started, boot, task, &Default::default())?;
     if number == 114 && address == 0 {
         return Ok(0);
     }
@@ -49,6 +49,7 @@ pub(crate) fn clock_snapshot(
     started: Instant,
     boot: Option<crate::Boottime>,
     task: Option<&trames_vfs::ProcessView>,
+    monotonic: &trames_shared::monotonic::Monotonic,
 ) -> Result<[u8; 16], Errno> {
     // clockid_t is a signed 32-bit Linux ABI argument, including raw SVCs.
     let id = id as u32;
@@ -75,7 +76,9 @@ pub(crate) fn clock_snapshot(
         } else if matches!(id, 7 | 9) {
             boot.map_or_else(|| started.elapsed(), |b| b.elapsed())
         } else {
-            started.elapsed()
+            monotonic
+                .now()
+                .saturating_duration_since(monotonic.epoch(started))
         };
         (elapsed.as_secs(), elapsed.subsec_nanos() as u64)
     };

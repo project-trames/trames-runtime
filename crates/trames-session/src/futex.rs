@@ -192,7 +192,39 @@ impl Default for Inner {
     }
 }
 #[derive(Clone, Default)]
-pub(super) struct Futexes(Arc<Inner>);
+pub(super) struct Futexes(Arc<Inner>, trames_shared::monotonic::Monotonic);
+impl Futexes {
+    pub fn with_clock(clock: trames_shared::monotonic::Monotonic) -> Self {
+        Self(Default::default(), clock)
+    }
+    pub fn clock(&self) -> &trames_shared::monotonic::Monotonic {
+        &self.1
+    }
+}
+#[derive(Clone)]
+pub(super) struct Deadline {
+    clock: trames_shared::monotonic::Monotonic,
+    at: std::time::Instant,
+}
+impl Deadline {
+    pub fn new(at: std::time::Instant, clock: &trames_shared::monotonic::Monotonic) -> Self {
+        Self {
+            at,
+            clock: clock.clone(),
+        }
+    }
+    pub fn host(&self) -> Option<std::time::Instant> {
+        self.clock.host_deadline(self.at)
+    }
+}
+impl From<std::time::Instant> for Deadline {
+    fn from(at: std::time::Instant) -> Self {
+        Self {
+            at,
+            clock: Default::default(),
+        }
+    }
+}
 
 /// Cloned task states retain the same synchronized registration. Interruption
 /// and exit cancel it explicitly; final-owner Drop is a cleanup backstop.

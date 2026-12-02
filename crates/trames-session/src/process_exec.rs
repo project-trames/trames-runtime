@@ -1816,6 +1816,7 @@ impl Request {
         .map_err(image_error)?;
         runtime.linux.set_uring_clock(clock_origin);
         runtime.linux.set_boot_clock(boot_clock);
+        runtime.linux.vfs.monotonic = execute_vfs.monotonic.clone();
         crate::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, clock_origin)
             .map_err(|_| Errno(12))?;
         if runtime.memory.resident_bytes() > options.memory_limits.per_process {

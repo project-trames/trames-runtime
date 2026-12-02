@@ -108,7 +108,7 @@ impl Dispatch {
         let waiting = if let State::Futex { wait, deadline } = &p.state {
             Some(crate::run_queue::WaitState::Futex {
                 wait: wait.clone(),
-                deadline: *deadline,
+                deadline: deadline.clone(),
             })
         } else if let State::ClockSleep(ref wait) = p.state {
             Some(crate::run_queue::WaitState::ClockSleep(wait.clone()))

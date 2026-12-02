@@ -331,12 +331,33 @@ pub(super) fn sleep_wait(
     number: u32,
     a: [u64; 6],
     started: Instant,
+    monotonic: &trames_shared::monotonic::Monotonic,
     boot: Option<trames_linux::Boottime>,
     task: &trames_kernel::signal::IoTask,
     signal: Option<&Arc<trames_vfs::IoSignal>>,
 ) -> Result<crate::run_queue::WaitState, Errno> {
     use crate::run_queue::WaitState;
     let clock = a[0] as u32;
+    // Linux backs relative CLOCK_REALTIME sleeps (including glibc nanosleep)
+    // with CLOCK_MONOTONIC. Absolute realtime still uses the wall clock.
+    let absolute = number == 115 && a[1] & 1 != 0;
+    if monotonic.enabled() && (number == 101 || clock == 1 || clock == 0 && !absolute) {
+        let (value, rem) = sleep_request(memory, number, a)?;
+        let origin = if absolute {
+            monotonic.epoch(started)
+        } else {
+            monotonic.now()
+        };
+        let wait = crate::clock_sleep::ClockSleep::monotonic(
+            monotonic,
+            origin.checked_add(value).ok_or(Errno(22))?,
+            rem,
+        );
+        if let Some(signal) = signal {
+            wait.bind(signal).map_err(|_| Errno(5))?;
+        }
+        return Ok(WaitState::ClockSleep(wait));
+    }
     if number == 115 && matches!(clock, 2 | 7) {
         let (value, rem) = sleep_request(memory, number, a)?;
         let wait = crate::clock_sleep::ClockSleep::new(
@@ -378,10 +399,19 @@ fn pi_deadline(memory: &impl CpuMemory, address: u64) -> Result<Option<Instant>,
         .ok_or(Errno(22))
 }
 
+#[cfg(all(test, trames_interpreter_conformance))]
 pub(super) fn futex_wait_parameters(
     memory: &impl CpuMemory,
     a: [u64; 6],
     started: Instant,
+) -> Result<(u32, Option<Instant>), Errno> {
+    futex_wait_time(memory, a, started, &Default::default())
+}
+fn futex_wait_time(
+    memory: &impl CpuMemory,
+    a: [u64; 6],
+    started: Instant,
+    clock: &trames_shared::monotonic::Monotonic,
 ) -> Result<(u32, Option<Instant>), Errno> {
     let bitset = a[1] & 127 == 9;
     let bits = if bitset { a[5] as u32 } else { u32::MAX };
@@ -404,13 +434,13 @@ pub(super) fn futex_wait_parameters(
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| Errno(5))?
             } else {
-                started.elapsed()
+                clock.now().saturating_duration_since(clock.epoch(started))
             };
             duration = duration.saturating_sub(now);
         } else if a[1] & 256 != 0 {
             return Err(Errno(38));
         }
-        Some(Instant::now().checked_add(duration).ok_or(Errno(22))?)
+        Some(clock.now().checked_add(duration).ok_or(Errno(22))?)
     };
     Ok((bits, deadline))
 }
@@ -1014,6 +1044,7 @@ impl Snapshot {
                 cpu.x(8) as u32,
                 std::array::from_fn(|i| cpu.x(i)),
                 self.started,
+                self.direct.monotonic(),
                 self.direct.boot_clock(),
                 &self.io_signals,
                 self.io_wake.as_ref(),
@@ -1047,15 +1078,29 @@ impl Snapshot {
                     false,
                 )?;
                 return match wait {
-                    Some(wait) => Ok(crate::run_queue::WaitState::Futex { wait, deadline }),
+                    Some(wait) => Ok(crate::run_queue::WaitState::Futex {
+                        wait,
+                        deadline: deadline.map(Into::into),
+                    }),
                     None => Ok(crate::run_queue::WaitState::Sleep {
                         deadline: Instant::now(),
                         remaining: 0,
                     }),
                 };
             }
-            let (bits, deadline) =
-                futex_wait_parameters(memory, std::array::from_fn(|i| cpu.x(i)), self.started)?;
+            let host = Default::default();
+            let clock = if cpu.x(1) & 256 != 0 {
+                &host
+            } else {
+                self.direct.monotonic()
+            };
+            let (bits, deadline) = futex_wait_time(
+                memory,
+                std::array::from_fn(|i| cpu.x(i)),
+                self.started,
+                clock,
+            )?;
+            let deadline = deadline.map(|at| crate::futex::Deadline::new(at, clock));
             let wait =
                 self.futex
                     .table

@@ -711,6 +711,7 @@ pub(crate) fn execute<C: Cpu>(
                         number,
                         args,
                         snapshot.started,
+                        snapshot.direct.monotonic(),
                         snapshot.direct.boot_clock(),
                         &snapshot.io_signals,
                         snapshot.io_wake.as_ref(),

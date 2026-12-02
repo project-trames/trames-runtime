@@ -150,7 +150,14 @@ impl DirectSyscalls {
         let bytes = if let Some(cpu) = cpu {
             cpu.map(|elapsed| crate::time_read::cpu_clock_snapshot(number, elapsed))
         } else {
-            crate::time_read::clock_snapshot(number, args[0], started, self.boot_clock, task)
+            crate::time_read::clock_snapshot(
+                number,
+                args[0],
+                started,
+                self.boot_clock,
+                task,
+                self.descriptors.monotonic(),
+            )
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,

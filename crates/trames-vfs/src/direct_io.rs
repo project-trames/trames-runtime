@@ -1988,10 +1988,20 @@ pub struct DirectFds(
     pub(super) Option<SharedFiles>,
     pub(super) Option<Arc<dyn SignalReader>>,
     pub(super) Option<cgroup::CgroupAccess>,
+    pub(super) trames_shared::monotonic::Monotonic,
 );
 impl DirectFds {
+    pub fn monotonic(&self) -> &trames_shared::monotonic::Monotonic {
+        &self.4
+    }
     pub fn with_files(&self, files: SharedFiles) -> Self {
-        Self(self.0.clone(), Some(files), self.2.clone(), self.3.clone())
+        Self(
+            self.0.clone(),
+            Some(files),
+            self.2.clone(),
+            self.3.clone(),
+            self.4.clone(),
+        )
     }
     pub fn descriptor_limit(&self) -> u32 {
         self.1
@@ -2327,6 +2337,7 @@ impl Vfs {
             Some(self.shared_files()),
             self.signal_reader.borrow().clone(),
             Some(self.cgroup_access()),
+            self.monotonic.clone(),
         )
     }
     /// A cold poll admission retains the actual OFD before its caller-context

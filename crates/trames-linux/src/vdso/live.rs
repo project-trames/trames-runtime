@@ -26,6 +26,9 @@ impl Clock {
         let Ok(_writer) = self.writer.try_lock() else {
             return;
         };
+        self.publish();
+    }
+    fn publish(&self) {
         let time = (self.sample)();
         // The initialized shared file is page aligned and permanently retained.
         // Host writes are aligned atomic words; guest AArch64 uses the matching
@@ -52,6 +55,12 @@ impl Clock {
             cell(index + 2).store(value, Ordering::Relaxed);
         }
         cell(0).store(sequence.wrapping_add(2), Ordering::Release);
+    }
+}
+impl trames_shared::monotonic::ClockObserver for Clock {
+    fn clock_changed(&self) {
+        let _guard = self.writer.lock().unwrap();
+        self.publish();
     }
 }
 impl PageBacking for Clock {

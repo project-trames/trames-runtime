@@ -68,10 +68,20 @@ impl<C: Cpu> Kernel<C> {
         )?;
         if let Some(timeout) = timeout {
             if p.poll_deadline.is_none() {
-                p.poll_deadline = Some(Instant::now().checked_add(timeout).ok_or(Errno(22))?);
+                p.poll_deadline = Some(
+                    p.linux
+                        .vfs
+                        .monotonic
+                        .now()
+                        .checked_add(timeout)
+                        .ok_or(Errno(22))?,
+                );
             }
         }
-        if !ready.is_empty() || p.poll_deadline.is_some_and(|d| Instant::now() >= d) {
+        if !ready.is_empty()
+            || p.poll_deadline
+                .is_some_and(|d| p.linux.vfs.monotonic.now() >= d)
+        {
             trames_linux::epoll_scatter(&mut p.memory, a[1], &ready)?;
             if let Some(mask) = p.signals.wait_mask.take() {
                 p.signals.set_mask(mask);
@@ -484,8 +494,8 @@ impl<C: Cpu> Kernel<C> {
             }
             State::Futex {
                 ref wait,
-                deadline: Some(d),
-            } if Instant::now() >= d && wait.timeout() => {
+                deadline: Some(ref d),
+            } if d.host().is_some_and(|d| Instant::now() >= d) && wait.timeout() => {
                 p.state = State::Ready;
                 p.cpu.set_x(0, error(Errno(110)));
                 p.trace.record(p.cpu.x(0));
@@ -580,7 +590,10 @@ impl<C: Cpu> Kernel<C> {
                         }
                         Ok(())
                     })?;
-                    p.state = State::Futex { wait, deadline };
+                    p.state = State::Futex {
+                        wait,
+                        deadline: deadline.map(Into::into),
+                    };
                     Ok(None)
                 } else {
                     let effect = crate::worker_syscalls::futex_queue(

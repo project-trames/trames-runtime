@@ -353,8 +353,10 @@ impl<C: Cpu> Kernel<C> {
                 }
                 return Err(RuntimeError::Cancelled);
             }
+            let paused = io.paused();
+            host.vfs.monotonic.runtime_pause(paused);
             if let Some(epoch) = epoch {
-                epoch.pause_host(io.paused());
+                epoch.pause_host(paused);
             }
             if let Some(signal) = io.root_signal() {
                 host.root.host_signal(signal);
@@ -422,7 +424,8 @@ impl<C: Cpu> Kernel<C> {
                 State::Blocked(22 | 441, args) => {
                     let pending = p.pending_bits();
                     pending & !p.signals.mask != 0
-                        || p.poll_deadline.is_some_and(|d| d <= now)
+                        || p.poll_deadline
+                            .is_some_and(|d| d <= p.linux.vfs.monotonic.now())
                         || p.linux
                             .vfs
                             .epoll_ready_signals(args[0] as u32, pending, |kind, events| {
@@ -444,9 +447,11 @@ impl<C: Cpu> Kernel<C> {
                 State::Ready | State::Gpu { .. } | State::Blocked(..) => true,
                 State::ClockSleep(ref w) => w.ready(),
                 State::Sleep(d, _) => d <= now,
-                State::Futex { deadline, .. } | State::Sigwait { deadline, .. } => {
-                    deadline.is_some_and(|d| d <= now)
-                }
+                State::Futex { ref deadline, .. } => deadline
+                    .as_ref()
+                    .and_then(|d| d.host())
+                    .is_some_and(|d| d <= now),
+                State::Sigwait { deadline, .. } => deadline.is_some_and(|d| d <= now),
                 _ => false,
             }
         }))

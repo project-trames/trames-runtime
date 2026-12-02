@@ -21,12 +21,13 @@ impl Parameters {
         number: u32,
         args: [u64; 6],
         saved: Option<Instant>,
+        clock: &trames_shared::monotonic::Monotonic,
     ) -> Result<(Option<Instant>, Option<u64>, u64, bool), Errno> {
         if self.descriptor.is_none() {
             self.descriptor = Some(mask_descriptor(memory, number, args)?);
         }
         if self.deadline.is_none() {
-            self.deadline = Some(RetainedWait::timeout(memory, number, args, saved)?);
+            self.deadline = Some(RetainedWait::timeout(memory, number, args, saved, clock)?);
         }
         if self.mask.is_none() {
             let (pointer, length) = self.descriptor.unwrap();
@@ -86,10 +87,13 @@ impl WaitInput {
         Option<trames_memory::PageFault>,
     ) {
         let reader = file_input::Reader::new(memory, &self.bytes);
-        let parameters = match self
-            .parameters
-            .import(&reader, self.number, self.args, self.saved)
-        {
+        let parameters = match self.parameters.import(
+            &reader,
+            self.number,
+            self.args,
+            self.saved,
+            source.monotonic(),
+        ) {
             Ok(parameters) => parameters,
             Err(error) => return (Some(Err(error)), reader.fault()),
         };
@@ -155,6 +159,7 @@ impl WaitInput {
                     self.number,
                     self.args,
                     parameters,
+                    descriptors.monotonic().clone(),
                     error,
                 )));
             }

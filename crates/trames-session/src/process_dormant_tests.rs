@@ -166,7 +166,7 @@ fn cold_futex_timeout_and_sleep_deadline_resume_on_the_original_queue() {
                     .futexes
                     .wait((0, 3, 0x1000), 3, u32::MAX, || Ok::<_, Errno>(()))
                     .unwrap(),
-                deadline: Some(deadline),
+                deadline: Some(deadline.into()),
             }
         } else {
             State::Sleep(deadline, 0)
@@ -181,7 +181,7 @@ fn cold_futex_timeout_and_sleep_deadline_resume_on_the_original_queue() {
                     .futexes
                     .wait((0, 3, 0x1000), 4, u32::MAX, || Ok::<_, Errno>(()))
                     .unwrap(),
-                deadline: Some(deadline),
+                deadline: Some(deadline.into()),
             }
         } else {
             State::Sleep(deadline, 0)

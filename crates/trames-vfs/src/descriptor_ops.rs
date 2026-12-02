@@ -61,7 +61,13 @@ impl Vfs {
                     if *direct_revision == revision {
                         return (
                             snapshot.clone(),
-                            DirectFds(direct.clone(), Some(self.shared_files()), None, None),
+                            DirectFds(
+                                direct.clone(),
+                                Some(self.shared_files()),
+                                None,
+                                None,
+                                self.monotonic.clone(),
+                            ),
                         );
                     }
                 }
@@ -87,7 +93,13 @@ impl Vfs {
         }
         let snapshot = FdFlags(entries.into(), Some(self.shared_files()));
         cache.flags = Some((revision, snapshot.clone()));
-        let direct = DirectFds(direct.into(), Some(self.shared_files()), None, None);
+        let direct = DirectFds(
+            direct.into(),
+            Some(self.shared_files()),
+            None,
+            None,
+            self.monotonic.clone(),
+        );
         cache.direct = Some((revision, direct.0.clone()));
         (snapshot, direct)
     }

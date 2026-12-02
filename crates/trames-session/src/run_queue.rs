@@ -39,7 +39,7 @@ pub(super) enum WaitState {
     Custody(Arc<crate::process::tasks::AdmissionWait>),
     Futex {
         wait: Arc<Wait>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::futex::Deadline>,
     },
     ClockSleep(Arc<crate::clock_sleep::ClockSleep>),
     Cgroup(Instant),
@@ -528,7 +528,9 @@ impl WaitState {
     }
     fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Futex { deadline, .. } => *deadline,
+            Self::Futex { deadline, .. } => {
+                deadline.as_ref().and_then(crate::futex::Deadline::host)
+            }
             Self::Sleep { deadline, .. } | Self::Cgroup(deadline) => Some(*deadline),
             Self::ClockSleep(wait) => wait.deadline(),
             Self::OwnerEvent
@@ -1558,6 +1560,7 @@ impl<C: Cpu> Epoch<C> {
         assert!(self.timers.set(timers.clone()).is_ok());
         let target: Arc<dyn trames_kernel::timers::TimerWake> = self.clone();
         timers.bind(Arc::downgrade(&target));
+        timers.monotonic().observe(self.clone());
     }
     fn deadline_ticks(&self, deadline: Instant) -> u64 {
         deadline
@@ -2968,6 +2971,14 @@ impl<C: Cpu> Epoch<C> {
     }
 }
 
+impl<C: Cpu> trames_shared::monotonic::ClockObserver for Epoch<C> {
+    fn clock_changed(&self) {
+        let mut q = self.queues.lock().unwrap();
+        q.parked.reindex_deadlines();
+        self.next_deadline.store(0, Ordering::Relaxed);
+        self.notify(&mut q);
+    }
+}
 impl<C: Cpu> trames_kernel::timers::TimerWake for Epoch<C> {
     fn timers_changed(&self) {
         let mut q = self.queues.lock().unwrap();
@@ -4227,7 +4238,7 @@ mod tests {
         task.affinity = 2;
         task.waiting = Some(WaitState::Futex {
             wait,
-            deadline: Some(Instant::now() + Duration::from_millis(1)),
+            deadline: Some((Instant::now() + Duration::from_millis(1)).into()),
         });
         epoch.add(task);
         // A worker sleeps until the actual deadline; no polling retry loop.
@@ -4264,7 +4275,7 @@ mod tests {
             wait: table
                 .wait((0, 1, 0x1000), 1, 1, || Ok::<_, ()>(()))
                 .unwrap(),
-            deadline: Some(Instant::now() + Duration::from_secs(3600)),
+            deadline: Some((Instant::now() + Duration::from_secs(3600)).into()),
         });
         epoch.add(task);
         let peer = epoch.clone();

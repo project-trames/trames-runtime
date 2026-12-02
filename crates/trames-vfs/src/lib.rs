@@ -993,6 +993,7 @@ impl ProcRefresh {
 }
 
 pub struct Vfs {
+    pub monotonic: trames_shared::monotonic::Monotonic,
     // Compatibility embedders retain their source at the original task root.
     // Resolver/control projections and forks get a fresh empty slot: copying
     // this into a resolver would close an actor -> Files -> VFS lifetime cycle.
@@ -1135,6 +1136,7 @@ impl Vfs {
             file_size_limit: self.file_size_limit.fork(),
             memory_resource_limits: self.memory_resource_limits.fork(),
             file_size_signal: self.file_size_signal.clone(),
+            monotonic: self.monotonic.clone(),
             next_open: self.next_open.clone(),
             proc_accessed: self.proc_accessed.clone(),
             proc_refresh: self.proc_refresh.clone(),
@@ -1199,6 +1201,7 @@ impl Vfs {
             file_size_limit: FileSizeLimit::default(),
             memory_resource_limits: MemoryResourceLimits::default(),
             file_size_signal: Cell::new(false),
+            monotonic: Default::default(),
             next_open: Arc::new(descriptor_factory::OpenIds::default()),
             proc_accessed: Cell::new(false),
             proc_refresh: Cell::new(ProcRefresh::Independent),

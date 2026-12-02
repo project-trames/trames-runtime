@@ -48,7 +48,7 @@ pub(super) struct Call {
     args: [u64; 6],
     input: CopiedInput,
     words: Vec<Word>,
-    deadline: Option<Option<Instant>>,
+    deadline: Option<Option<futex::Deadline>>,
 }
 fn flags(flags: u32, value: u64) -> Result<(), Errno> {
     // The advertised ABI supports the same U32 private/shared form as Linux
@@ -90,9 +90,10 @@ impl Call {
         address: u64,
         clock: u32,
         started: Instant,
-    ) -> Result<Option<Instant>, Error> {
-        if let Some(deadline) = self.deadline {
-            return Ok(deadline);
+        monotonic: &trames_shared::monotonic::Monotonic,
+    ) -> Result<Option<futex::Deadline>, Error> {
+        if let Some(deadline) = &self.deadline {
+            return Ok(deadline.clone());
         }
         let deadline = if address == 0 {
             None
@@ -112,15 +113,21 @@ impl Call {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| Errno(5))?
             } else {
-                started.elapsed()
+                monotonic
+                    .now()
+                    .saturating_duration_since(monotonic.epoch(started))
             };
-            Some(
-                Instant::now()
+            let host = Default::default();
+            let clock = if clock == 1 { monotonic } else { &host };
+            Some(futex::Deadline::new(
+                clock
+                    .now()
                     .checked_add(Duration::new(seconds, nanos as u32).saturating_sub(now))
                     .ok_or(Errno(22))?,
-            )
+                clock,
+            ))
         };
-        self.deadline = Some(deadline);
+        self.deadline = Some(deadline.clone());
         Ok(deadline)
     }
     fn vector(&mut self, memory: &impl CpuMemory, count: usize) -> Result<(), Error> {
@@ -160,7 +167,7 @@ impl Call {
                 if a[2] as u32 != 0 || !(1..=128).contains(&count) || a[0] == 0 {
                     return Err(Errno(22).into());
                 }
-                let deadline = self.timeout(memory, a[3], a[4] as u32, started)?;
+                let deadline = self.timeout(memory, a[3], a[4] as u32, started, table.clock())?;
                 self.vector(memory, count as usize)?;
                 let keys = self
                     .words
@@ -181,7 +188,7 @@ impl Call {
                 let f = a[3] as u32;
                 flags(f, a[1])?;
                 flags(f, a[2])?;
-                let deadline = self.timeout(memory, a[4], a[5] as u32, started)?;
+                let deadline = self.timeout(memory, a[4], a[5] as u32, started, table.clock())?;
                 if a[2] == 0 {
                     return Err(Errno(22).into());
                 }
@@ -441,7 +448,7 @@ mod tests {
             panic!("original vector");
         };
         assert!(
-            matches!(&wait, WaitState::Futex { deadline: Some(deadline), .. } if *deadline < started + Duration::from_secs(11))
+            matches!(&wait, WaitState::Futex { deadline: Some(deadline), .. } if deadline.host().unwrap() < started + Duration::from_secs(11))
         );
         assert_eq!(table.wake((0, 7, 0x3004), 1, 1), 0);
         assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 1);

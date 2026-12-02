@@ -20,6 +20,7 @@ struct State {
     absolute: Option<Duration>,
 }
 pub struct TimerFd {
+    pub monotonic: trames_shared::monotonic::Monotonic,
     pub clock: u32,
     state: Mutex<State>,
     pub(crate) readiness: Arc<Readiness>,
@@ -34,8 +35,20 @@ impl TimerFd {
             Ok(())
         }
     }
+    #[cfg(test)]
     pub(crate) fn new(clock: u32) -> Arc<Self> {
+        Self::with_clock(clock, Default::default())
+    }
+    pub(crate) fn with_clock(
+        clock: u32,
+        monotonic: trames_shared::monotonic::Monotonic,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            monotonic: if clock == 1 {
+                monotonic
+            } else {
+                Default::default()
+            },
             clock,
             state: Mutex::new(State {
                 deadline: None,
@@ -53,7 +66,7 @@ impl TimerFd {
     fn change<T>(&self, f: impl FnOnce(&mut State, Instant) -> T) -> T {
         let mut state = self.state.lock().unwrap();
         let before = state.epoch;
-        let result = f(&mut state, Instant::now());
+        let result = f(&mut state, self.monotonic.now());
         let changed = state.epoch != before;
         drop(state);
         if changed {
@@ -64,8 +77,20 @@ impl TimerFd {
     /// Snapshot old state and optionally replace it in the same transaction.
     /// Reset/disarm also notifies waiters so their cached deadline is rebuilt.
     pub fn update(&self, new: Option<(Duration, Option<Instant>)>) -> (Duration, Duration) {
-        self.update_mode(new.map(|(i, d)| (i, d, None)))
-            .expect("ordinary timers have no native setup")
+        // This public helper accepts host Instants. The syscall importer already
+        // supplies times in the timer's own clock domain to update_mode.
+        self.update_mode(new.map(|(interval, deadline)| {
+            let deadline = deadline.map(|d| {
+                if self.monotonic.enabled() {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    self.monotonic.now() + remaining
+                } else {
+                    d
+                }
+            });
+            (interval, deadline, None)
+        }))
+        .expect("ordinary timers have no native setup")
     }
     pub fn update_mode(
         &self,
@@ -130,6 +155,7 @@ impl TimerFd {
     }
     pub(crate) fn subscribe(&self, signal: &Arc<crate::IoSignal>) -> Vec<crate::IoSubscription> {
         let mut subscriptions = vec![self.readiness.subscribe(signal)];
+        subscriptions.extend(self.monotonic.subscribe(signal));
         subscriptions.extend(
             self.native_fds()
                 .into_iter()
@@ -144,7 +170,11 @@ impl TimerFd {
                 state.deadline
             });
         }
-        self.state.lock().unwrap().deadline
+        self.state
+            .lock()
+            .unwrap()
+            .deadline
+            .and_then(|d| self.monotonic.host_deadline(d))
     }
     pub(crate) fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         self.change(|state, now| {
@@ -282,6 +312,27 @@ impl State {
 mod tests {
     use super::*;
     use crate::{Vfs, O_NONBLOCK};
+    #[test]
+    fn monotonic_timer_keeps_its_remaining_time_across_session_pause() {
+        let clock = trames_shared::monotonic::Monotonic::session(true, true);
+        let timer = TimerFd::with_clock(1, clock.clone());
+        let delay = Duration::from_millis(10);
+        timer
+            .update_mode(Some((Duration::ZERO, Some(clock.now() + delay), None)))
+            .unwrap();
+        std::thread::sleep(delay * 2);
+        assert_eq!(timer.update(None).1, delay);
+        assert_eq!(timer.read(8), Err(Errno(11)));
+        assert!(timer.deadline().is_none());
+        clock.set_paused(false);
+        let remaining = timer
+            .deadline()
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining);
+        assert_eq!(timer.read(8).unwrap(), 1u64.to_le_bytes());
+        assert_eq!(timer.read(8), Err(Errno(11)));
+    }
     #[test]
     fn alarm_clocks_enforce_guest_capabilities_and_use_sleep_aware_native_waits() {
         let mut v = Vfs::default();
