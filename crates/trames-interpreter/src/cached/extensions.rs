@@ -211,10 +211,9 @@ mod tests {
                 cpu.run_with_engine(&mut engine, &mut m, 2048);
             }
             assert_eq!(cpu.x(0), 7);
-            #[cfg(target_arch = "aarch64")]
             assert_eq!(
                 engine.decoded.data.as_ref().unwrap().ordered_hits.get() != 0,
-                expected_hit
+                cfg!(target_arch = "aarch64") && expected_hit
             );
         }
     }
