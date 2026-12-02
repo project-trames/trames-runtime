@@ -96,3 +96,40 @@ fn millions_of_memory_tail_transitions_fit_in_a_small_host_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn millions_of_cross_page_transfers_preserve_flags_and_constant_stack() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut memory = Memory::default();
+            memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+            for (pc, word) in [
+                (0x1000, 0x91000400u32), // add x0,x0,#1
+                (0x1004, 0x140003ff),    // b 0x2000
+                (0x2000, 0xf1000421),    // subs x1,x1,#1
+                (0x2004, 0x54000040),    // b.eq 0x200c
+                (0x2008, 0x17fffbfe),    // b 0x1000
+                (0x200c, 0xd4000001),    // svc
+            ] {
+                memory.write_array(pc, word.to_le_bytes()).unwrap();
+            }
+            memory
+                .protect(0x1000, PAGE_SIZE * 2, Permissions::RX)
+                .unwrap();
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(1, 1_000_000);
+            assert!(matches!(
+                cpu.run_slice(&mut memory, 5_000_001),
+                SliceOutcome::Syscall {
+                    instructions: 5_000_000
+                }
+            ));
+            assert_eq!(cpu.x(0), 1_000_000);
+            assert_eq!(cpu.nzcv(), 6);
+            assert_eq!(cpu.pc, 0x2010);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

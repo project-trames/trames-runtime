@@ -6,6 +6,7 @@ use std::{
 };
 use trames_memory::InterpreterPage;
 const SLOTS: usize = 512;
+const DECLINED_SLOTS: usize = 32;
 const EMPTY: u64 = 1 << 57;
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
@@ -21,11 +22,14 @@ impl Entry {
 }
 #[derive(Debug)]
 pub(super) struct DataTlb {
+    #[cfg(feature = "cache-stats")]
+    stats: [Cell<u64>; 4],
     rows: Box<[Cell<Entry>; SLOTS * 2]>,
     filled: RefCell<Vec<u16>>,
     writers: Box<[Cell<trames_memory::PageWriter>; SLOTS]>,
     stable: Cell<bool>,
-    declined: [Cell<u64>; 2],
+    frozen: Cell<bool>,
+    declined: [Cell<u64>; DECLINED_SLOTS * 2],
     #[cfg(test)]
     pub declines: Cell<usize>,
     #[cfg(test)]
@@ -44,13 +48,16 @@ impl std::panic::UnwindSafe for DataTlb {}
 impl Default for DataTlb {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "cache-stats")]
+            stats: std::array::from_fn(|_| Cell::new(0)),
             rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
             filled: RefCell::new(Vec::with_capacity(SLOTS * 2)),
             writers: Box::new(std::array::from_fn(|_| {
                 Cell::new(trames_memory::PageWriter::NONE)
             })),
             stable: Cell::new(false),
-            declined: [Cell::new(EMPTY), Cell::new(EMPTY)],
+            frozen: Cell::new(false),
+            declined: std::array::from_fn(|_| Cell::new(EMPTY)),
             #[cfg(test)]
             declines: Cell::new(0),
             #[cfg(test)]
@@ -85,6 +92,11 @@ impl DataTlb {
         (check < 4096).then(|| row.pointer.wrapping_byte_add(clean as usize))
     }
     pub fn clear(&self) {
+        #[cfg(feature = "cache-stats")]
+        {
+            self.stats[0].set(self.stats[0].get() + 1);
+            self.stats[1].set(self.stats[1].get() + self.filled.borrow().len() as u64);
+        }
         for slot in self.filled.borrow_mut().drain(..) {
             if slot as usize >= SLOTS {
                 unsafe {
@@ -95,14 +107,20 @@ impl DataTlb {
             }
             self.rows[slot as usize].set(Entry::EMPTY);
         }
-        self.stable.set(false);
+        self.stable.set(self.frozen.get());
         for page in &self.declined {
             page.set(EMPTY);
         }
     }
     #[inline(always)]
+    fn declined_slot(address: u64, write: bool) -> usize {
+        let clean = address & 0x00ff_ffff_ffff_ffff;
+        (((clean >> 12) ^ (clean >> 21)) as usize & (DECLINED_SLOTS - 1))
+            + if write { DECLINED_SLOTS } else { 0 }
+    }
+    #[inline(always)]
     pub fn declined(&self, address: u64, write: bool) -> bool {
-        self.declined[write as usize].get() == address & 0x00ff_ffff_ffff_f000
+        self.declined[Self::declined_slot(address, write)].get() == address & 0x00ff_ffff_ffff_f000
     }
     pub fn decline(&self, address: u64, write: bool) {
         // Cache export eligibility only within a frozen provider. Every actual
@@ -110,7 +128,7 @@ impl DataTlb {
         if self.stable.get() {
             #[cfg(test)]
             self.declines.set(self.declines.get() + 1);
-            self.declined[write as usize].set(address & 0x00ff_ffff_ffff_f000);
+            self.declined[Self::declined_slot(address, write)].set(address & 0x00ff_ffff_ffff_f000);
         }
     }
     pub fn before_checked(&self) {
@@ -119,6 +137,18 @@ impl DataTlb {
         }
     }
     pub fn admit(&self, page: InterpreterPage) {
+        #[cfg(feature = "cache-stats")]
+        {
+            self.stats[2].set(self.stats[2].get() + 1);
+            self.stats[3].set(self.stats[3].get() + u64::from(!page.stable));
+        }
+        // Frozen Views retain stable storage across checked accesses. A writable
+        // zero page can materialize at a different address: leave that page on
+        // the checked path without revoking all the unrelated stable loans.
+        // Mutable Memory providers still use their original short-lived loans.
+        if self.frozen.get() && !page.stable {
+            return;
+        }
         let slot = (((page.base >> 12) ^ (page.base >> 21)) as usize) & (SLOTS - 1);
         for (index, pointer) in [(slot, page.read.cast_mut()), (slot + SLOTS, page.write)] {
             if pointer.is_null() {
@@ -142,6 +172,7 @@ impl DataTlb {
     }
     pub fn borrow(owner: &Rc<Self>, stable: bool) -> Loan {
         owner.clear();
+        owner.frozen.set(stable);
         owner.stable.set(stable);
         Loan {
             owner: Rc::clone(owner),
@@ -153,7 +184,21 @@ pub(super) struct Loan {
 }
 impl Drop for Loan {
     fn drop(&mut self) {
+        self.owner.frozen.set(false);
         self.owner.clear();
+    }
+}
+
+#[cfg(feature = "cache-stats")]
+impl Drop for DataTlb {
+    fn drop(&mut self) {
+        eprintln!(
+            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={}",
+            self.stats[0].get(),
+            self.stats[1].get(),
+            self.stats[2].get(),
+            self.stats[3].get()
+        );
     }
 }
 
@@ -203,6 +248,42 @@ mod tests {
             assert!(data.lookup::<8, false>(0x2000).is_none());
         }
         assert!(!data.declined(0x2000, false));
+    }
+    #[test]
+    fn unstable_zero_does_not_revoke_other_frozen_loans() {
+        let data = Rc::new(DataTlb::default());
+        let _loan = DataTlb::borrow(&data, true);
+        let bytes = [42u8; 4096];
+        let zero = [0u8; 4096];
+        data.admit(InterpreterPage {
+            base: 0x2000,
+            read: bytes.as_ptr(),
+            write: std::ptr::null_mut(),
+            stable: true,
+            writer: trames_memory::PageWriter::NONE,
+        });
+        data.admit(InterpreterPage {
+            base: 0x3000,
+            read: zero.as_ptr(),
+            write: std::ptr::null_mut(),
+            stable: false,
+            writer: trames_memory::PageWriter::NONE,
+        });
+        data.before_checked();
+        assert!(data.lookup::<8, false>(0x2000).is_some());
+        assert!(data.lookup::<8, false>(0x3000).is_none());
+        for base in [0x4000, 0x5000] {
+            data.decline(base, false);
+        }
+        for base in [0x4000, 0x5000] {
+            assert!(data.declined(base, false));
+            assert!(!data.declined(base, true));
+        }
+        // Full revocation still ends every loan but retains frozen eligibility.
+        data.clear();
+        assert!(data.lookup::<8, false>(0x2000).is_none());
+        data.decline(0x6000, false);
+        assert!(data.declined(0x6000, false));
     }
     #[test]
     fn loan_unwind_and_unstable_helpers_erase_every_borrowed_pointer() {

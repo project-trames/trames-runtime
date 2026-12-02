@@ -10,8 +10,12 @@ pub(super) enum TailExit {
 struct State<'a> {
     memory: *mut (),
     ops: &'static MemoryVtable,
-    page: &'a mut CodePage,
-    stats: &'a mut super::super::DecodeStats,
+    // Cache owns the allocation. This pointer is used only until the next
+    // page lookup; that lookup may reuse the current box. No old row/trace
+    // pointer is accessed after switching, and nothing escapes run().
+    page: *mut CodePage,
+    cache: &'a mut Cache,
+    hot: [u16; 32],
     data: Option<&'a DataTlb>,
     retired: u64,
     cooperative: bool,
@@ -19,6 +23,14 @@ struct State<'a> {
 type CheckedResult = Result<(Event, u64, u64), CpuFault>;
 type Checked =
     unsafe fn(&mut Cpu, &Instruction, *mut (), u64, &mut ConditionFlags, u64) -> CheckedResult;
+type PageLookup = unsafe fn(
+    *mut (),
+    &mut Cache,
+    u64,
+    bool,
+    bool,
+    bool,
+) -> Result<*mut CodePage, trames_memory::MemoryError>;
 struct MemoryVtable {
     checked: [Checked; 15],
     execute: unsafe fn(
@@ -37,6 +49,7 @@ struct MemoryVtable {
         u64,
         &mut super::super::DecodeStats,
     ) -> Result<(), trames_memory::MemoryError>,
+    page: PageLookup,
     identity: unsafe fn(*mut ()) -> (u64, u64, u64),
     admit: unsafe fn(*mut (), u64, bool) -> Option<trames_memory::InterpreterPage>,
 }
@@ -62,6 +75,7 @@ impl<M: CpuMemory> Provider<M> {
         ],
         execute: Self::execute,
         decode: Self::decode,
+        page: Self::page,
         identity: Self::identity,
         admit: Self::admit,
     };
@@ -109,6 +123,24 @@ impl<M: CpuMemory> Provider<M> {
         stats: &mut super::super::DecodeStats,
     ) -> Result<(), trames_memory::MemoryError> {
         page.decode_slot(unsafe { &mut *memory.cast::<M>() }, slot, pc, stats)
+    }
+    unsafe fn page(
+        memory: *mut (),
+        cache: &mut Cache,
+        pc: u64,
+        fast: bool,
+        extensions: bool,
+        fusion: bool,
+    ) -> Result<*mut CodePage, trames_memory::MemoryError> {
+        cache
+            .page(
+                unsafe { &*memory.cast::<M>() },
+                pc,
+                fast,
+                extensions,
+                fusion,
+            )
+            .map(|(page, _)| std::ptr::from_mut(page))
     }
     unsafe fn identity(memory: *mut ()) -> (u64, u64, u64) {
         unsafe { &*memory.cast::<M>() }.instruction_identity()
@@ -203,22 +235,25 @@ static ALL: [Handler; 64] = [
 pub(super) fn run<M: CpuMemory>(
     cpu: &mut Cpu,
     memory: &mut M,
-    page: &mut CodePage,
-    stats: &mut super::super::DecodeStats,
+    page: *mut CodePage,
+    cache: &mut Cache,
     quota: (u64, u64),
     data: Option<&DataTlb>,
     cooperative: bool,
 ) -> TailExit {
     let (credit, retired) = quota;
     let slot = (cpu.pc as usize & 4095) / 4;
-    let inst = page.instructions.as_mut_ptr().wrapping_add(slot);
-    let generation = page.generation;
+    let inst = unsafe { (*page).instructions.as_mut_ptr() }.wrapping_add(slot);
+    let generation = unsafe { (*page).generation };
     let (kind, left, right) = cpu.condition_flags.parts();
+    let mut hot = [u16::MAX; 32];
+    hot[hot_slot(cpu.pc)] = cache.last_slot;
     let mut state = State {
         memory: std::ptr::from_mut(memory).cast(),
         ops: &Provider::<M>::OPS,
         page,
-        stats,
+        cache,
+        hot,
         data,
         retired,
         cooperative,
@@ -234,16 +269,18 @@ pub(super) fn run<M: CpuMemory>(
     }
 }
 #[inline(always)]
+fn hot_slot(address: u64) -> usize {
+    (((address >> 12) ^ (address >> 17)) & 31) as usize
+}
+#[inline(always)]
 fn trace_len(inst: *const CompactInst, start: *const CompactInst) -> u64 {
     // Both pointers denote rows of the same live 1025-slot allocation.
     (inst.addr().wrapping_sub(start.addr()) >> 4) as u64
 }
 #[inline(always)]
 fn pc(state: &State<'_>, inst: *const CompactInst) -> u64 {
-    state
-        .page
-        .base
-        .wrapping_add(trace_len(inst, state.page.instructions.as_ptr()) * 4)
+    unsafe { (*state.page).base }
+        .wrapping_add(trace_len(inst, unsafe { &mut *state.page }.instructions.as_ptr()) * 4)
 }
 macro_rules! trace_next {
     ($c:ident, $i:expr, $start:ident, $s:ident, $rem:ident, $gen:ident, $flags:ident) => {{
@@ -622,7 +659,7 @@ extern "rust-preserve-none" fn tail_boundary(
     state.retired = state.retired.wrapping_add(count);
     let next_rem = rem.saturating_sub(count);
     let flags = ConditionFlags::from_parts(kind, left, right);
-    let external = target & !4095 != state.page.base;
+    let external = target & !4095 != unsafe { (*state.page).base };
     let backward = target <= pc(state, i).wrapping_sub(4);
     if (!state.cooperative || backward || external) && count >= rem {
         cpu.pc = target;
@@ -631,13 +668,67 @@ extern "rust-preserve-none" fn tail_boundary(
             instructions: state.retired,
         });
     }
-    if external || target & 3 != 0 {
+    if target & 3 != 0 {
         cpu.pc = target;
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired);
     }
-    let next = state
-        .page
+    let generation = if external {
+        if let Some(data) = state.data {
+            data.before_checked();
+        }
+        // Keep indices, not persistent raw pointers: a normal cache lookup can
+        // reborrow/reuse any CodePage. Derive a fresh pointer only after its tag
+        // and the canonical instruction identity have matched. All entries in
+        // this per-run table were selected with the same execution options.
+        let hot = hot_slot(target);
+        let slot = state.hot[hot];
+        let hit = if slot != u16::MAX {
+            let checked = unsafe { (state.ops.identity)(state.memory) };
+            state.cache.slots[slot as usize]
+                .as_deref_mut()
+                .and_then(|page| {
+                    (page.base == target & !4095 && page.checked == checked)
+                        .then(|| std::ptr::from_mut(page))
+                })
+        } else {
+            None
+        };
+        if let Some(page) = hit {
+            state.cache.recent[slot as usize / WAYS] = (slot as usize % WAYS) as u8;
+            state.cache.stats.lookups += 1;
+            state.page = page;
+        } else {
+            // Settle the old trace before the cache can evict its page. Misses
+            // retain the original execute-permission/page-identity checks.
+            match unsafe {
+                (state.ops.page)(
+                    state.memory,
+                    state.cache,
+                    target,
+                    state.data.is_some(),
+                    cpu.execution.interpreter_cached_extensions,
+                    cpu.execution.interpreter_fusion,
+                )
+            } {
+                Ok(page) => {
+                    state.page = page;
+                    state.hot[hot] = state.cache.last_slot;
+                }
+                Err(error) => {
+                    cpu.pc = target;
+                    cpu.condition_flags = flags;
+                    return TailExit::Stop(
+                        cpu.slice_fault(CpuFault::Memory { pc: target, error }, state.retired),
+                    );
+                }
+            }
+        }
+        unsafe { (*state.page).generation }
+    } else {
+        generation
+    };
+    let next = unsafe { &mut *state.page }
         .instructions
         .as_mut_ptr()
         .wrapping_add((target as usize & 4095) / 4);
@@ -664,7 +755,7 @@ extern "rust-preserve-none" fn tail_end(
     right: u64,
 ) -> TailExit {
     let state = unsafe { &*s };
-    let target = state.page.base.wrapping_add(4096);
+    let target = unsafe { (*state.page).base }.wrapping_add(4096);
     unsafe {
         (*c).pc = target;
     }
@@ -690,9 +781,15 @@ extern "rust-preserve-none" fn tail_decode(
     if let Some(data) = state.data {
         data.before_checked();
     }
-    if let Err(error) =
-        unsafe { (state.ops.decode)(state.memory, state.page, slot, current_pc, state.stats) }
-    {
+    if let Err(error) = unsafe {
+        (state.ops.decode)(
+            state.memory,
+            &mut *state.page,
+            slot,
+            current_pc,
+            &mut state.cache.stats,
+        )
+    } {
         cpu.pc = current_pc;
         cpu.condition_flags = ConditionFlags::from_parts(kind, left, right);
         return TailExit::Stop(cpu.slice_fault(
@@ -704,7 +801,10 @@ extern "rust-preserve-none" fn tail_decode(
         ));
     }
     // Refresh the byte-access grant after the cold mutable code-page borrow.
-    let next = state.page.instructions.as_mut_ptr().wrapping_add(slot);
+    let next = unsafe { &mut *state.page }
+        .instructions
+        .as_mut_ptr()
+        .wrapping_add(slot);
     let flags = ConditionFlags::from_parts(kind, left, right);
     trace_next!(c, next, start, s, rem, generation, flags)
 }
@@ -894,7 +994,7 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
     let slot = (current_pc as usize & 4095) / 4;
     let ins = unsafe {
         (*i).expand::<TAG>(if matches!(TAG, 24 | 25 | 52) {
-            state.page.words[slot]
+            (&*state.page).words[slot]
         } else {
             0
         })
@@ -984,7 +1084,9 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired + trace_len(i, start) + count);
     }
-    if ins.may_write_code() && unsafe { (state.ops.identity)(state.memory) } != state.page.checked {
+    if ins.may_write_code()
+        && unsafe { (state.ops.identity)(state.memory) } != unsafe { (*state.page).checked }
+    {
         cpu.pc = target;
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired + trace_len(i, start) + count);
@@ -1044,22 +1146,31 @@ extern "rust-preserve-none" fn tail_exact_drain(
                 instructions: state.retired,
             });
         }
-        if next_pc & !4095 != state.page.base || next_pc & 3 != 0 {
+        if next_pc & !4095 != unsafe { (*state.page).base } || next_pc & 3 != 0 {
             return TailExit::Page(state.retired);
         }
         let slot = (next_pc as usize & 4095) / 4;
-        if state.page.instructions[slot].generation != generation {
-            if let Err(error) =
-                unsafe { (state.ops.decode)(state.memory, state.page, slot, next_pc, state.stats) }
-            {
+        if unsafe { &mut *state.page }.instructions[slot].generation != generation {
+            if let Err(error) = unsafe {
+                (state.ops.decode)(
+                    state.memory,
+                    &mut *state.page,
+                    slot,
+                    next_pc,
+                    &mut state.cache.stats,
+                )
+            } {
                 return TailExit::Stop(
                     cpu.slice_fault(CpuFault::Memory { pc: next_pc, error }, state.retired),
                 );
             }
         }
-        let row = state.page.instructions[slot];
-        let ins = row.expand_cold(state.page.words[slot]);
-        let i = state.page.instructions.as_ptr().wrapping_add(slot);
+        let row = unsafe { &mut *state.page }.instructions[slot];
+        let ins = row.expand_cold(unsafe { &*state.page }.words[slot]);
+        let i = unsafe { &mut *state.page }
+            .instructions
+            .as_ptr()
+            .wrapping_add(slot);
         let start = i;
         let (count, target) = result!(
             unsafe {
@@ -1090,7 +1201,7 @@ extern "rust-preserve-none" fn tail_exact_drain(
                 ..
             }
         ) || (ins.may_write_code()
-            && unsafe { (state.ops.identity)(state.memory) } != state.page.checked)
+            && unsafe { (state.ops.identity)(state.memory) } != unsafe { (*state.page).checked })
         {
             cpu.pc = next_pc;
             cpu.condition_flags = flags;

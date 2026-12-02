@@ -18,7 +18,8 @@ use dispatch::TailExit;
 use std::rc::Rc;
 use trames_memory::{CpuMemory, PAGE_SIZE};
 
-const SLOTS: usize = 128;
+// Allocated lazily per worker: at most ~40 MiB of decoded rows/words.
+const SLOTS: usize = 2048;
 const WAYS: usize = 2;
 const SETS: usize = SLOTS / WAYS;
 const PAGE_WORDS: usize = PAGE_SIZE as usize / 4;
@@ -773,7 +774,11 @@ impl CodePage {
         }
         // Form pairs only from words that have actually executed.
         // No lookahead fetch can move a fault before its reached PC.
-        if self.fusion && slot != 0 && self.instructions[slot - 1].generation == self.generation {
+        if self.fusion
+            && slot != 0
+            && self.instructions[slot - 1].generation == self.generation
+            && self.instructions[slot - 1].may_fuse_before(self.instructions[slot])
+        {
             let previous = self.instructions[slot - 1].expand_cold(self.words[slot - 1]);
             self.instructions[slot - 1] =
                 CompactInst::pack(previous.followed_by(instruction), self.generation);
@@ -781,6 +786,7 @@ impl CodePage {
         if self.fusion
             && slot + 1 < PAGE_WORDS
             && self.instructions[slot + 1].generation == self.generation
+            && self.instructions[slot].may_fuse_before(self.instructions[slot + 1])
         {
             let instruction = instruction
                 .followed_by(self.instructions[slot + 1].expand_cold(self.words[slot + 1]));
@@ -789,10 +795,11 @@ impl CodePage {
         Ok(())
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Cache {
     slots: Vec<Option<Box<CodePage>>>,
-    recent: [u8; SETS],
+    recent: Vec<u8>,
+    last_slot: u16,
     data: Option<Rc<DataTlb>>,
     pub(super) stats: super::DecodeStats,
 }
@@ -801,17 +808,6 @@ pub(super) struct Cache {
 // unwinding. Cache::clone starts empty; an inactive moved cache owns the sole Rc
 // and no live guest pointers. No safe API exposes or shares that Rc.
 unsafe impl Send for Cache {}
-impl Default for Cache {
-    fn default() -> Self {
-        Self {
-            // Dispatch placeholders and fork state need no decoded pages yet.
-            slots: Vec::new(),
-            recent: [0; SETS],
-            data: None,
-            stats: super::DecodeStats::default(),
-        }
-    }
-}
 impl Clone for Cache {
     fn clone(&self) -> Self {
         Self::default()
@@ -853,6 +849,7 @@ impl Cache {
             second
         };
         self.recent[set] = (slot % WAYS) as u8;
+        self.last_slot = slot as u16;
         let checked = memory.instruction_identity();
         self.stats.lookups += 1;
         if self.slots[slot].as_ref().is_some_and(|p| {
@@ -957,6 +954,7 @@ impl Cpu {
         // to a runtime. Release that old per-task working set on the transition.
         if !self.decoded.slots.is_empty() {
             self.decoded.slots = Vec::new();
+            self.decoded.recent = Vec::new();
             self.decoded.data = None;
         }
         engine.decoded.stats = self.decoded.stats;
@@ -972,15 +970,7 @@ impl Cpu {
     ) -> SliceOutcome {
         // Move the derived cache out once per slice; architectural state stays
         // directly accessible throughout execution, with no copy or FFI bounce.
-        let mut cache = std::mem::replace(
-            &mut self.decoded,
-            Cache {
-                slots: Vec::new(),
-                recent: [0; SETS],
-                data: None,
-                stats: super::DecodeStats::default(),
-            },
-        );
+        let mut cache = std::mem::take(&mut self.decoded);
         let result = self.execute_cached(memory, budget, &mut cache, cooperative);
         self.decoded = cache;
         result
@@ -1012,6 +1002,7 @@ impl Cpu {
     ) -> SliceOutcome {
         if !self.decoded.slots.is_empty() {
             self.decoded.slots = Vec::new();
+            self.decoded.recent = Vec::new();
             self.decoded.data = None;
         }
         engine.decoded.stats = self.decoded.stats;
@@ -1031,6 +1022,7 @@ impl Cpu {
         // Initialize once per execution slice, outside hot code-page lookups.
         if cache.slots.is_empty() && budget != 0 {
             cache.slots.resize_with(SLOTS, || None);
+            cache.recent.resize(SETS, 0);
         }
         // Keep the small pending flag recipe separate from the register file.
         // Common handlers may retain it in host locals; fallback/exit boundaries
@@ -1075,14 +1067,14 @@ impl Cpu {
             if let Some(data) = data {
                 data.before_checked();
             }
-            let (page, stats) = match cache.page(
+            let page = match cache.page(
                 memory,
                 self.pc,
                 data.is_some(),
                 self.execution.interpreter_cached_extensions,
                 self.execution.interpreter_fusion,
             ) {
-                Ok(page) => page,
+                Ok((page, _)) => std::ptr::from_mut(page),
                 Err(error) => {
                     return self.slice_fault(CpuFault::Memory { pc: self.pc, error }, executed)
                 }
@@ -1091,7 +1083,7 @@ impl Cpu {
                 self,
                 memory,
                 page,
-                stats,
+                cache,
                 (budget - executed, executed),
                 data,
                 cooperative,
@@ -2258,7 +2250,7 @@ mod tests {
         let set = |base: u64| {
             ((base >> 12).wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SETS.ilog2())) as usize
         };
-        let aliases: Vec<_> = (3..1024u64)
+        let aliases: Vec<_> = (3..(SETS as u64 * 8))
             .map(|n| n * PAGE_SIZE)
             .filter(|&base| set(base) == set(0x1000))
             .take(2)
@@ -2391,10 +2383,11 @@ mod tests {
                 error: trames_memory::MemoryError::Alignment(0x1005)
             })
         ));
+        let pages = SLOTS as u64 + 64;
         memory
             .map(
                 0x100000,
-                PAGE_SIZE * 256,
+                PAGE_SIZE * pages,
                 Permissions {
                     read: true,
                     write: true,
@@ -2402,13 +2395,13 @@ mod tests {
                 },
             )
             .unwrap();
-        for page in 0..256u64 {
+        for page in 0..pages {
             let word = 0xd2800000u32 | ((page as u32) << 5);
             memory
                 .write(0x100000 + page * PAGE_SIZE, &word.to_le_bytes())
                 .unwrap();
         }
-        for page in (0..256u64).chain(0..256) {
+        for page in (0..pages).chain(0..pages) {
             cpu.pc = 0x100000 + page * PAGE_SIZE;
             assert!(matches!(
                 cpu.run_slice(&mut memory, 1),

@@ -26,6 +26,16 @@ const ONES: [u64; 64] = {
     rows
 };
 impl CompactInst {
+    /// Conservative tag filter for the fusion rules. Most reached neighbors
+    /// cannot fuse; do not expand and repack them merely to discover that.
+    pub fn may_fuse_before(self, next: Self) -> bool {
+        match next.tag {
+            21 => matches!(self.tag, 5 | 6 | 8 | 9),
+            19 => matches!(self.tag, 22 | 28..=32),
+            23 | 38..=43 => matches!(self.tag, 23 | 38..=43),
+            _ => false,
+        }
+    }
     pub fn native_stub(&mut self, function: u16) {
         self.tag = 61;
         self.imm = (self.imm & 0xffff) | ((function as u64) << 32);
