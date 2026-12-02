@@ -688,26 +688,26 @@ impl Event {
     }
     pub(super) fn task_control(&self, enabled: bool) {
         if self.connected.load(Ordering::Relaxed) {
-            self.control(if enabled {0x2400} else {0x2401}, false);
+            self.control(if enabled { 0x2400 } else { 0x2401 }, false);
         }
     }
     fn control(&self, request: u32, grouped: bool) {
-                let mut state = self.group.lock();
-                state.settle(self.clock.read());
-                let leader = state.members[&self.id].leader;
-                for (&id, counter) in &mut state.members {
-                    if grouped && counter.leader == leader || id == self.id {
-                        counter.control(request);
-                        if let Some(family) = &counter.family {
-                            family.control(request);
-                        }
-                    }
+        let mut state = self.group.lock();
+        state.settle(self.clock.read());
+        let leader = state.members[&self.id].leader;
+        for (&id, counter) in &mut state.members {
+            if grouped && counter.leader == leader || id == self.id {
+                counter.control(request);
+                if let Some(family) = &counter.family {
+                    family.control(request);
                 }
-                state.sync();
-                state.publish_userpages();
-                if request == 0x2400 {
-                    self.clock.register(&self.group, false, true);
-                }
+            }
+        }
+        state.sync();
+        state.publish_userpages();
+        if request == 0x2400 {
+            self.clock.register(&self.group, false, true);
+        }
     }
     pub fn ioctl(
         &self,
@@ -892,7 +892,9 @@ impl<'a> Reservation<'a> {
             cpus,
             settings,
         )?;
-        if let Some(owner) = self.owner { owner.own_perf_event(&event); }
+        if let Some(owner) = self.owner {
+            owner.own_perf_event(&event);
+        }
         let description = events::anonymous_descriptor(
             factory.open_id(),
             if cloexec { O_CLOEXEC } else { 0 },

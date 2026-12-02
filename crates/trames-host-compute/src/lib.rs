@@ -201,7 +201,10 @@ impl Scope {
     pub fn caller_environment(&self) -> Self {
         let saved = host::save();
         host::restore(self.saved);
-        Self { saved, _thread: PhantomData }
+        Self {
+            saved,
+            _thread: PhantomData,
+        }
     }
     pub fn new(control: u32, status: u32) -> Self {
         let saved = host::save();

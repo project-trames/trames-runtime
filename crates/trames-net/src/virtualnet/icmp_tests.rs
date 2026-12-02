@@ -33,7 +33,9 @@ fn host_backed_ping_uses_linux_options_and_payloads_in_both_families() {
             }
             // iputils alternates MSG_CONFIRM after successful IPv6 replies.
             for flags in [0, 0x800, 0, 0x800] {
-                socket.send(&data, flags, Some(peer.parse().unwrap())).unwrap();
+                socket
+                    .send(&data, flags, Some(peer.parse().unwrap()))
+                    .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let received = loop {
                     match socket.recv(128, 0) {
@@ -51,7 +53,9 @@ fn host_backed_ping_uses_linux_options_and_payloads_in_both_families() {
                 assert_eq!(&received.data[offset + 8..], b"debian-iputils");
                 assert!(received.ip.timestamp.is_some());
             }
-            assert!(crate::Network::new(NetworkMode::Off).socket(family, kind, protocol).is_err());
+            assert!(crate::Network::new(NetworkMode::Off)
+                .socket(family, kind, protocol)
+                .is_err());
         }
     }
 }
@@ -66,13 +70,19 @@ fn virtual_gateway_echo_replies_in_both_ip_families() {
     ] {
         let socket = net.socket(family, 2, protocol).unwrap();
         let data = [request, 0, 0, 0, 0, 0, 0, 7, b'e', b'c', b'h', b'o'];
-        assert_eq!(socket.send(&data, 0, Some(address.parse().unwrap())), Ok(data.len()));
+        assert_eq!(
+            socket.send(&data, 0, Some(address.parse().unwrap())),
+            Ok(data.len())
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let received = loop {
             match socket.recv(64, 0) {
                 Ok(received) => break received,
                 Err(NetError(11)) => {
-                    assert!(std::time::Instant::now() < deadline, "gateway {address} did not reply");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "gateway {address} did not reply"
+                    );
                     crate::wait(&[(socket.clone(), 1)], Duration::from_millis(1)).unwrap();
                 }
                 Err(error) => panic!("gateway {address}: {error:?}"),

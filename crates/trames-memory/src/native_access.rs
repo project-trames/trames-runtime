@@ -79,12 +79,23 @@ pub trait NativeMemory: CpuMemory {
     /// # Safety
     /// The callback performs only bounded raw reads (no guest references,
     /// writes, reentry or retained pointers) during the original byte loan.
-    unsafe fn with_read_pointer<T>(&self, address: u64, len: usize, operation: impl FnOnce(*const u8) -> T) -> Result<(T, bool), NativeAccessError> {
+    unsafe fn with_read_pointer<T>(
+        &self,
+        address: u64,
+        len: usize,
+        operation: impl FnOnce(*const u8) -> T,
+    ) -> Result<(T, bool), NativeAccessError> {
         self.with_read_chunk(address, len, |bytes| operation(bytes.as_ptr()))
     }
     /// # Safety
     /// Same raw read contract for both original, independently checked ranges.
-    unsafe fn with_read_pair_pointer<T>(&self, left: u64, right: u64, len: usize, operation: impl FnOnce(*const u8, *const u8) -> T) -> Result<(T, bool, bool), NativeAccessError> {
+    unsafe fn with_read_pair_pointer<T>(
+        &self,
+        left: u64,
+        right: u64,
+        len: usize,
+        operation: impl FnOnce(*const u8, *const u8) -> T,
+    ) -> Result<(T, bool, bool), NativeAccessError> {
         self.with_read_pair(left, right, len, |a, b| operation(a.as_ptr(), b.as_ptr()))
     }
     fn with_read_chunk<T>(

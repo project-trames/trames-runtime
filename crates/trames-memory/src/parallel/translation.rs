@@ -158,8 +158,11 @@ impl View {
         let row = self.translations.entry(base);
         let old = row.get();
         if old.cpu & Translation::WRITE_GRANT != 0 {
-            if old.matches(base, Translation::VALID) { entry.cpu |= Translation::WRITE_GRANT; }
-            else { self.retire_raw_page(old.tag & !(PAGE_SIZE - 1)); }
+            if old.matches(base, Translation::VALID) {
+                entry.cpu |= Translation::WRITE_GRANT;
+            } else {
+                self.retire_raw_page(old.tag & !(PAGE_SIZE - 1));
+            }
         }
         row.set(entry);
     }

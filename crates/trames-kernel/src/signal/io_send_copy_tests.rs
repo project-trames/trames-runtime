@@ -39,7 +39,9 @@ fn pidfd_nonleader_requires_the_supported_thread_flag() {
     routes.directory.publish(&thread.signals.io, 3, 2, 2, 0, 0);
     let factory = vfs.descriptor_factory();
     assert_eq!(routes.pidfd_open(&factory, 3, 0), Err(Errno(22)));
-    assert!(routes.pidfd_open(&factory, 3, trames_vfs::PIDFD_THREAD).is_ok());
+    assert!(routes
+        .pidfd_open(&factory, 3, trames_vfs::PIDFD_THREAD)
+        .is_ok());
     assert!(routes.pidfd_open(&factory, 2, 0).is_ok());
     assert_eq!(routes.pidfd_open(&factory, 4, 0), Err(Errno(3)));
 }

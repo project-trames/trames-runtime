@@ -71,11 +71,9 @@ fn first_monitor_waits_for_the_writer_and_later_aba_invalidates_it() {
         assert_eq!(value, 42u64.to_le_bytes());
         token_tx.send(token).unwrap();
         finish_rx.recv().unwrap();
-        assert!(
-            !reader
-                .exclusive_write(BASE, &43u64.to_le_bytes(), Some(token))
-                .unwrap()
-        );
+        assert!(!reader
+            .exclusive_write(BASE, &43u64.to_le_bytes(), Some(token))
+            .unwrap());
     });
     started_rx.recv().unwrap();
     assert!(!held.has_reservations_in(1));
@@ -123,9 +121,8 @@ fn a_monitor_does_not_add_version_rmw_to_unrelated_regions() {
         .bytes
         .instruction_revision();
     assert_eq!(after, before);
-    assert!(
-        v.exclusive_write(BASE, &8u64.to_le_bytes(), Some(token))
-            .unwrap()
-    );
+    assert!(v
+        .exclusive_write(BASE, &8u64.to_le_bytes(), Some(token))
+        .unwrap());
     assert_eq!(v.read_array::<8>(BASE + 64), Ok(9u64.to_le_bytes()));
 }

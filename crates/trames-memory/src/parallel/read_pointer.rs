@@ -49,7 +49,9 @@ impl View {
                 page::SoftwarePointer::Ready(pointer) => {
                     entry.read_data = pointer as usize;
                     entry.tag |= Translation::CANONICAL;
-                    if self.raw_frame(frame) { entry.cpu |= Translation::RAW; }
+                    if self.raw_frame(frame) {
+                        entry.cpu |= Translation::RAW;
+                    }
                     // A deferred source can publish an already-striped page
                     // after this row was filled with no resident storage.
                     // Cache the loaded page's immutable domain, not that
@@ -85,7 +87,9 @@ impl View {
             }
         }
         if entry.cpu & Translation::RAW != 0 && self.raw_enabled {
-            return Some(unsafe { crate::raw::read_array((entry.read_data as *const u8).add(offset)) });
+            return Some(unsafe {
+                crate::raw::read_array((entry.read_data as *const u8).add(offset))
+            });
         }
         let frame = self.snapshot.frame_token(entry.frame);
         // SAFETY: cold original permission/error checks, page bounds and paid
@@ -111,9 +115,13 @@ impl View {
         }
         let frame = self.snapshot.frame_token(entry.frame);
         if entry.cpu & Translation::RAW != 0 && self.raw_enabled {
-            if !frame.charge.write_ready() { return false; }
+            if !frame.charge.write_ready() {
+                return false;
+            }
             self.grant_raw_write(frame, entry);
-            unsafe { crate::raw::write_array((entry.read_data as *mut u8).add(offset), bytes); }
+            unsafe {
+                crate::raw::write_array((entry.read_data as *mut u8).add(offset), bytes);
+            }
             return true;
         }
         // Retain the original relaxed write-admission check: fork can revoke
@@ -417,37 +425,67 @@ mod canonical_tests {
     fn deferred_striped_source_uses_the_loaded_pages_lock_domain() {
         struct Source(Arc<crate::SharedPage>);
         impl crate::PageSource for Source {
-            fn load(&self) -> Result<Arc<crate::SharedPage>, MemoryError> { Ok(self.0.clone()) }
+            fn load(&self) -> Result<Arc<crate::SharedPage>, MemoryError> {
+                Ok(self.0.clone())
+            }
         }
         impl crate::PageBacking for Source {
-            fn charge_reads(&self) -> bool { false }
-            fn parallel_key(&self) -> Option<(u64, u64)> { Some((0x73_2b2, 0)) }
+            fn charge_reads(&self) -> bool {
+                false
+            }
+            fn parallel_key(&self) -> Option<(u64, u64)> {
+                Some((0x73_2b2, 0))
+            }
             fn page_source(&self) -> Option<Arc<dyn crate::PageSource>> {
                 Some(Arc::new(Source(self.0.clone())))
             }
-            fn check(&self, _: u64) -> Result<(), MemoryError> { Ok(()) }
+            fn check(&self, _: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
             fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
-                self.0.with_read(offset, out.len(), |bytes| out.copy_from_slice(bytes)); Ok(())
+                self.0
+                    .with_read(offset, out.len(), |bytes| out.copy_from_slice(bytes));
+                Ok(())
             }
             fn write(&self, offset: usize, input: &[u8]) -> Result<(), MemoryError> {
-                self.0.with_write(offset, input.len(), |bytes| bytes.copy_from_slice(input)); Ok(())
+                self.0
+                    .with_write(offset, input.len(), |bytes| bytes.copy_from_slice(input));
+                Ok(())
             }
-            fn sync(&self) -> Result<(), MemoryError> { Ok(()) }
-            fn version(&self) -> u64 { 0 }
-            fn writable(&self) -> bool { true }
+            fn sync(&self) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn version(&self) -> u64 {
+                0
+            }
+            fn writable(&self) -> bool {
+                true
+            }
             fn next_page(&self, _: u64) -> Result<Arc<dyn crate::PageBacking>, MemoryError> {
                 Err(MemoryError::InvalidRange)
             }
         }
         let page = Arc::new(crate::SharedPage::new([73; PAGE_SIZE as usize]));
         // SAFETY: sole unpublished owner, before provider or VM publication.
-        unsafe { page.prepare_stripes(); }
+        unsafe {
+            page.prepare_stripes();
+        }
         let mut m = Memory::default();
-        m.map_backed(0x40000, vec![Arc::new(Source(page.clone()))], true, Permissions::RW, false).unwrap();
+        m.map_backed(
+            0x40000,
+            vec![Arc::new(Source(page.clone()))],
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
         let mut v = m.parallel_view(&mut Registry::default()).unwrap();
         v.operand_translation(0x40000, Access::Read).unwrap();
         let frame = v.frame(0x40000, Access::Read).unwrap();
-        assert!(frame.bytes.mutable().is_none(), "exercise deferred physical storage");
+        assert!(
+            frame.bytes.mutable().is_none(),
+            "exercise deferred physical storage"
+        );
         v.write_array(0x40000, [73; 8]).unwrap();
         assert_eq!(v.read_array::<8>(0x40000), Ok([73; 8]));
         // Hold raw metadata ownership only, so a hypothetical wrong-domain
@@ -459,13 +497,24 @@ mod canonical_tests {
             entered.send(()).unwrap();
             complete.send(v.read_array::<8>(0x40000)).unwrap();
         });
-        enter.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        let early = completed.recv_timeout(std::time::Duration::from_millis(30)).ok();
+        enter
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let early = completed
+            .recv_timeout(std::time::Duration::from_millis(30))
+            .ok();
         let escaped = early.is_some();
         drop(guard);
-        let output = early.unwrap_or_else(|| completed.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let output = early.unwrap_or_else(|| {
+            completed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        });
         reader.join().unwrap();
-        assert!(!escaped, "deferred canonical row bypassed the loaded stripe domain");
+        assert!(
+            !escaped,
+            "deferred canonical row bypassed the loaded stripe domain"
+        );
         assert_eq!(output, Ok([73; 8]));
     }
     #[test]

@@ -239,11 +239,20 @@ impl CoherentBytes {
         while at < self.bytes.len() {
             let address = guest + at as u64;
             let n = (self.bytes.len() - at).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
-            let index = ((address & !(PAGE_SIZE - 1)) - (guest & !(PAGE_SIZE - 1))) as usize / PAGE_SIZE as usize;
-            let before = if self.page_tokens.is_empty() { None } else { m.data_page_identity(address) };
+            let index = ((address & !(PAGE_SIZE - 1)) - (guest & !(PAGE_SIZE - 1))) as usize
+                / PAGE_SIZE as usize;
+            let before = if self.page_tokens.is_empty() {
+                None
+            } else {
+                m.data_page_identity(address)
+            };
             m.read(address, &mut self.bytes[at..at + n])?;
             if let Some(slot) = self.page_tokens.get_mut(index) {
-                *slot = if before == m.data_page_identity(address) { before } else { None };
+                *slot = if before == m.data_page_identity(address) {
+                    before
+                } else {
+                    None
+                };
             }
             at += n;
         }
@@ -437,7 +446,11 @@ pub(super) fn synchronize(
         if let Some(slot) = coherent.page_tokens.get_mut(page_index) {
             // Partial upload cannot certify untouched bytes in this fragment.
             // Readback can preserve unsent CPU inputs, so it never marks clean.
-            *slot = if up && complete_fragment && token == m.data_page_identity(address) { token } else { None };
+            *slot = if up && complete_fragment && token == m.data_page_identity(address) {
+                token
+            } else {
+                None
+            };
         }
         if up {
             metrics.upload_bytes += count as u64;
@@ -683,7 +696,7 @@ mod tests {
     #[test]
     fn hardware_coherent_transfers_use_cpu_bytes_without_revoking_hardware() {
         use std::{cell::UnsafeCell, sync::atomic::AtomicUsize};
-        use trames_memory::{HardwareStorage, PAGE_SIZE, Permissions};
+        use trames_memory::{HardwareStorage, Permissions, PAGE_SIZE};
         struct Storage {
             bytes: Box<UnsafeCell<[u8; PAGE_SIZE as usize]>>,
             borrows: AtomicUsize,

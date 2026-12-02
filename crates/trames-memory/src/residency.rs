@@ -103,7 +103,10 @@ impl Account {
             .store(new_backing_identity(), Ordering::Relaxed);
     }
     pub(super) fn resident_bytes(&self) -> usize {
-        self.local.used.load(Ordering::Relaxed).saturating_add(self.native_resident())
+        self.local
+            .used
+            .load(Ordering::Relaxed)
+            .saturating_add(self.native_resident())
     }
     pub(super) fn record_peak(&self, bytes: usize) -> usize {
         let peak = self.peak.load(Ordering::Relaxed);
@@ -154,7 +157,9 @@ impl Account {
                 .filter_map(std::sync::Weak::upgrade)
                 .collect()
         };
-        ranges.iter().fold(0usize, |total, range| total.saturating_add(range.resident_bytes()))
+        ranges.iter().fold(0usize, |total, range| {
+            total.saturating_add(range.resident_bytes())
+        })
     }
     fn available(&self) -> usize {
         let local = self

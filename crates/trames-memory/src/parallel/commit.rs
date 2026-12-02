@@ -215,7 +215,11 @@ pub(super) fn prepare_frame(
         }
     };
     if page.permissions.execute {
-        if let Some(backing) = page.backing.as_ref().filter(|backing| !backing.private_copy) {
+        if let Some(backing) = page
+            .backing
+            .as_ref()
+            .filter(|backing| !backing.private_copy)
+        {
             backing.object.watch_instruction_epoch(&registry.code_epoch);
         }
         bytes.executable.store(true, Ordering::Relaxed);
@@ -764,9 +768,9 @@ impl Memory {
                         while dirty != 0 {
                             let first = dirty.trailing_zeros() as usize;
                             let count = (dirty >> first).trailing_ones() as usize;
-                            if let Err(error) = guard.with_read(first * 64, count * 64, |bytes| self.write(
-                                frame.base + (first * 64) as u64, bytes,
-                            )) {
+                            if let Err(error) = guard.with_read(first * 64, count * 64, |bytes| {
+                                self.write(frame.base + (first * 64) as u64, bytes)
+                            }) {
                                 frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
                                 return Err(error);
                             }

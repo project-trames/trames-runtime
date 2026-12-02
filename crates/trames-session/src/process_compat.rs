@@ -175,10 +175,17 @@ mod tests {
             // independently of their result, then verify the original ABI.
             for _ in 0..128 {
                 let limit = k.instructions + 1_000_000;
-                assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
-                if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(20) >= 1) { break; }
+                assert!(k
+                    .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                    .unwrap());
+                if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(20) >= 1) {
+                    break;
+                }
             }
-            assert!(k.processes.values().all(|p| p.cpu.x(20) >= 1), "every task must execute the fixture");
+            assert!(
+                k.processes.values().all(|p| p.cpu.x(20) >= 1),
+                "every task must execute the fixture"
+            );
             assert!(k.syscalls > 100);
             assert!(
                 k.processes.values().all(|p| p.cpu.x(19) == expected as u64),

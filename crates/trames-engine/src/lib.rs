@@ -219,10 +219,16 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// Software backends can retire a reached RET without entering a new CPU
     /// slice. The caller has committed HLT and supplies remaining exact credit.
     /// Hardware keeps its architectural exception/BTI return path.
-    fn native_return(&mut self, _: &mut View, _: u64) -> bool { false }
-    fn inline_native_calls(&self) -> bool { false }
+    fn native_return(&mut self, _: &mut View, _: u64) -> bool {
+        false
+    }
+    fn inline_native_calls(&self) -> bool {
+        false
+    }
     /// Opt in only when every production atomic uses the typed/shared model.
-    fn shared_raw_memory(&self) -> bool { false }
+    fn shared_raw_memory(&self) -> bool {
+        false
+    }
     fn clear_exclusive(&mut self);
     fn fault_retired(&self) -> u64;
     fn decode_stats(&self) -> DecodeStats;
@@ -276,8 +282,12 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// Execute synchronous native calls inside the existing CPU entry. A
     /// deferred call returns the original pending HLT without retiring it.
     fn run_scheduled_native<H: NativeHandler<View>>(
-        &mut self, engine: &mut Self::Engine, memory: &mut View,
-        budget: u64, precise: bool, _handler: &mut H,
+        &mut self,
+        engine: &mut Self::Engine,
+        memory: &mut View,
+        budget: u64,
+        precise: bool,
+        _handler: &mut H,
     ) -> SliceOutcome {
         self.run_scheduled(engine, memory, budget, precise)
     }

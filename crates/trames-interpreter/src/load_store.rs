@@ -243,9 +243,17 @@ impl Cpu {
             if ins & (1 << 15) != 0 {
                 memory.fence(Ordering::Release);
             }
-            let bytes = memory.atomic_op(address, size * count, trames_memory::AtomicOp::CompareExchange {
-                expected: u128::from_le_bytes(expected), replacement: u128::from_le_bytes(replacement),
-            }).map_err(fault)?.to_le_bytes();
+            let bytes = memory
+                .atomic_op(
+                    address,
+                    size * count,
+                    trames_memory::AtomicOp::CompareExchange {
+                        expected: u128::from_le_bytes(expected),
+                        replacement: u128::from_le_bytes(replacement),
+                    },
+                )
+                .map_err(fault)?
+                .to_le_bytes();
             if ins & (1 << 22) != 0 {
                 memory.fence(Ordering::Acquire);
             }
@@ -273,9 +281,15 @@ impl Cpu {
             let operand = self.x(((ins >> 16) & 31) as usize) as u128;
             use trames_memory::AtomicOp;
             let operation = match operation {
-                0 => AtomicOp::Add(operand), 1 => AtomicOp::Clear(operand), 2 => AtomicOp::Xor(operand),
-                3 => AtomicOp::Set(operand), 4 => AtomicOp::SignedMax(operand), 5 => AtomicOp::SignedMin(operand),
-                6 => AtomicOp::Max(operand), 7 => AtomicOp::Min(operand), _ => AtomicOp::Swap(operand),
+                0 => AtomicOp::Add(operand),
+                1 => AtomicOp::Clear(operand),
+                2 => AtomicOp::Xor(operand),
+                3 => AtomicOp::Set(operand),
+                4 => AtomicOp::SignedMax(operand),
+                5 => AtomicOp::SignedMin(operand),
+                6 => AtomicOp::Max(operand),
+                7 => AtomicOp::Min(operand),
+                _ => AtomicOp::Swap(operand),
             };
             let old = memory.atomic_op(address, size, operation).map_err(fault)? as u64;
             if ins & (1 << 23) != 0 && rt != 31 {

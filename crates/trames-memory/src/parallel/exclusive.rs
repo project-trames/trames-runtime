@@ -662,22 +662,38 @@ fn executable_data_exports_keep_read_and_code_write_authority_separate() {
 
 #[test]
 fn lazy_anonymous_raw_runs_coalesce_without_a_native_code_requirement() {
-    if !crate::acceleration::fast_paths() { return; }
+    if !crate::acceleration::fast_paths() {
+        return;
+    }
     use crate::NativeMemory;
     thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-    unsafe fn copy(dst:*mut u8,src:*const u8,len:usize) {
-        CALLS.with(|v|v.set(v.get()+1));
+    unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
+        CALLS.with(|v| v.set(v.get() + 1));
         // SAFETY: validated disjoint private source/destination callback ranges.
-        unsafe{std::ptr::copy_nonoverlapping(src,dst,len);}
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
     }
-    let mut m=Memory::default();m.map(0x100000,128*1024,Permissions::RW).unwrap();
-    let mut v=m.parallel_view(&mut Registry::default()).unwrap();
+    let mut m = Memory::default();
+    m.map(0x100000, 128 * 1024, Permissions::RW).unwrap();
+    let mut v = m.parallel_view(&mut Registry::default()).unwrap();
     // SAFETY: single View, source idle and no physical aliases to other actors.
-    assert!(unsafe{v.try_exclusive_private()});
-    for page in 0..32u64 {v.write_array(0x100000+page*PAGE_SIZE,page.to_le_bytes()).unwrap();}
-    CALLS.with(|v|v.set(0));
-    unsafe{v.copy_raw_with(0x110000,0x100000,65536,copy)}.unwrap().unwrap();
-    assert_eq!(CALLS.with(std::cell::Cell::get),1);
-    for page in 0..16u64 {assert_eq!(v.read_array::<8>(0x110000+page*PAGE_SIZE).unwrap(),page.to_le_bytes());}
-    drop(v);m.commit_parallel().unwrap();
+    assert!(unsafe { v.try_exclusive_private() });
+    for page in 0..32u64 {
+        v.write_array(0x100000 + page * PAGE_SIZE, page.to_le_bytes())
+            .unwrap();
+    }
+    CALLS.with(|v| v.set(0));
+    unsafe { v.copy_raw_with(0x110000, 0x100000, 65536, copy) }
+        .unwrap()
+        .unwrap();
+    assert_eq!(CALLS.with(std::cell::Cell::get), 1);
+    for page in 0..16u64 {
+        assert_eq!(
+            v.read_array::<8>(0x110000 + page * PAGE_SIZE).unwrap(),
+            page.to_le_bytes()
+        );
+    }
+    drop(v);
+    m.commit_parallel().unwrap();
 }

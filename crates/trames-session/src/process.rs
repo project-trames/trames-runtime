@@ -1019,23 +1019,21 @@ impl<C: Cpu> Kernel<C> {
             return Ok(None);
         };
         // The fd is the second word in both compact and legacy records.
-        let authenticated = if matches!(a[0], 110 | 111)
-            && (16..=128).contains(&a[2])
-            && a[2].is_multiple_of(8)
-        {
-            let address = a[1]
-                .checked_add(8)
-                .ok_or(trames_accel::native::Error::InvalidEntry)?;
-            let fd = p
-                .memory
-                .read_u64(address)
-                .map_err(trames_accel::native::Error::Memory)?;
-            u32::try_from(fd)
-                .ok()
-                .and_then(|fd| p.linux.vfs.wayland_connection(fd).ok())
-        } else {
-            None
-        };
+        let authenticated =
+            if matches!(a[0], 110 | 111) && (16..=128).contains(&a[2]) && a[2].is_multiple_of(8) {
+                let address = a[1]
+                    .checked_add(8)
+                    .ok_or(trames_accel::native::Error::InvalidEntry)?;
+                let fd = p
+                    .memory
+                    .read_u64(address)
+                    .map_err(trames_accel::native::Error::Memory)?;
+                u32::try_from(fd)
+                    .ok()
+                    .and_then(|fd| p.linux.vfs.wayland_connection(fd).ok())
+            } else {
+                None
+            };
         let images = matches!(a[0], 14 | 240..=242 | 272..=275).then(|| p.linux.vfs.image_fds());
         let (value, transfers) = lease.invoke_with_images(
             &mut p.memory,
@@ -3989,7 +3987,13 @@ impl<C: Cpu> Kernel<C> {
             // snapshots and no external View in any generation. Raw-capable CPUs use the admitted initialized anonymous RAM cohort;
             // custom, backed, monitored and retained fork storage keep their
             // original access protocol. CPU rollback selects legacy admission.
-            if unsafe { if raw { trames_memory::parallel::View::try_shared_raw_epoch(&mut group) } else { trames_memory::parallel::View::try_private_epoch(&mut group) } } {
+            if unsafe {
+                if raw {
+                    trames_memory::parallel::View::try_shared_raw_epoch(&mut group)
+                } else {
+                    trames_memory::parallel::View::try_private_epoch(&mut group)
+                }
+            } {
                 if group.len() == 1 {
                     self.parallel_memory.metrics.exclusive_private_views += 1;
                 } else {

@@ -330,45 +330,45 @@ fn promoted_serial_pages_and_warm_cache_budget_cuts_reenter_hardware_windows() {
 #[test]
 fn shared_exclusive_retry_loops_preserve_updates_without_a_new_algorithm_lock() {
     for raw in [false, true] {
-    let words = [0xc85ffc20, 0x91000400, 0xc803fc20, 0xb5ffffa3, 0xd4000001];
-    let mut m = memory(&words);
-    let mut registry = trames_memory::parallel::Registry::default();
-    let mut views: Vec<_> = (0..4)
-        .map(|_| m.parallel_view(&mut registry).unwrap())
-        .collect();
-    if raw {
-        // SAFETY: all idle views and the original root are owned here until join.
-        let mut cohort: Vec<_> = views.iter_mut().collect();
-        assert!(unsafe { trames_memory::parallel::View::try_shared_raw_epoch(&mut cohort) });
-    }
-    let workers: Vec<_> = views
-        .into_iter()
-        .map(|mut view| {
-            std::thread::spawn(move || {
-                let mut e = crate::instrumented_engine();
-                let mut c = Cpu::new(0x1000, 0);
-                c.set_x(1, 0x2000);
-                for _ in 0..200 {
-                    c.set_pc(0x1000);
-                    loop {
-                        match c.run_parallel(&mut e, &mut view, 4096) {
-                            SliceOutcome::Syscall { .. } => break,
-                            SliceOutcome::Yield { .. } => {}
-                            other => panic!("{other:?}"),
+        let words = [0xc85ffc20, 0x91000400, 0xc803fc20, 0xb5ffffa3, 0xd4000001];
+        let mut m = memory(&words);
+        let mut registry = trames_memory::parallel::Registry::default();
+        let mut views: Vec<_> = (0..4)
+            .map(|_| m.parallel_view(&mut registry).unwrap())
+            .collect();
+        if raw {
+            // SAFETY: all idle views and the original root are owned here until join.
+            let mut cohort: Vec<_> = views.iter_mut().collect();
+            assert!(unsafe { trames_memory::parallel::View::try_shared_raw_epoch(&mut cohort) });
+        }
+        let workers: Vec<_> = views
+            .into_iter()
+            .map(|mut view| {
+                std::thread::spawn(move || {
+                    let mut e = crate::instrumented_engine();
+                    let mut c = Cpu::new(0x1000, 0);
+                    c.set_x(1, 0x2000);
+                    for _ in 0..200 {
+                        c.set_pc(0x1000);
+                        loop {
+                            match c.run_parallel(&mut e, &mut view, 4096) {
+                                SliceOutcome::Syscall { .. } => break,
+                                SliceOutcome::Yield { .. } => {}
+                                other => panic!("{other:?}"),
+                            }
                         }
                     }
-                }
-                if NATIVE_COMPILED {
-                    assert_eq!(e.stats.fallback_instructions, 0);
-                }
+                    if NATIVE_COMPILED {
+                        assert_eq!(e.stats.fallback_instructions, 0);
+                    }
+                })
             })
-        })
-        .collect();
-    for w in workers {
-        w.join().unwrap();
-    }
-    m.commit_parallel().unwrap();
-    assert_eq!(m.read_u64(0x2000).unwrap(), 800);
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        m.commit_parallel().unwrap();
+        assert_eq!(m.read_u64(0x2000).unwrap(), 800);
     }
 }
 
@@ -436,7 +436,7 @@ fn closed_window_misalignment_uses_hardware_recovery_and_original_fault_boundary
 ))]
 #[test]
 fn revoked_exclusive_aliases_rejoin_checked_faults_with_exact_prefix_and_monitor() {
-    use trames_memory::{Access, InstructionEpochs, MemoryError, DirectPage};
+    use trames_memory::{Access, DirectPage, InstructionEpochs, MemoryError};
     struct Revoked {
         memory: Memory,
         alias: usize,

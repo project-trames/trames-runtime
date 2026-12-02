@@ -2,7 +2,7 @@
 //! Task-scoped software perf admission; accepted events retain the actual clock.
 use crate::signal::{IoRoutes, IoTask};
 use trames_memory::CpuMemory;
-use trames_vfs::{DescriptorFactory, Errno, FdFlags, perf::Attr};
+use trames_vfs::{perf::Attr, DescriptorFactory, Errno, FdFlags};
 mod open;
 pub use open::OpenCall;
 

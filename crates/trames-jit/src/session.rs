@@ -27,7 +27,9 @@ impl Default for Session {
             shared: Default::default(),
             shared_filled: RefCell::new(Vec::new()),
             filled: RefCell::new(Vec::with_capacity(OPERAND_PAGES * 2)),
-            writers: (0..OPERAND_PAGES).map(|_| Cell::new(trames_memory::PageWriter::NONE)).collect(),
+            writers: (0..OPERAND_PAGES)
+                .map(|_| Cell::new(trames_memory::PageWriter::NONE))
+                .collect(),
             spans: RefCell::new(Vec::new()),
             depth: Cell::new(0),
             frame: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
@@ -59,7 +61,11 @@ impl Session {
             // SAFETY: indices come only from the bounded mask in admit; the
             // worker is outside native execution, or paused in its own helper.
             unsafe {
-                if slot as usize >= OPERAND_PAGES { self.writers[slot as usize - OPERAND_PAGES].replace(trames_memory::PageWriter::NONE).end(); }
+                if slot as usize >= OPERAND_PAGES {
+                    self.writers[slot as usize - OPERAND_PAGES]
+                        .replace(trames_memory::PageWriter::NONE)
+                        .end();
+                }
                 self.pages().add(slot as usize).write(OperandPage::EMPTY);
             }
         }
@@ -91,7 +97,9 @@ impl Session {
                 } else {
                     row.read().finish();
                 }
-                if write { page.writer.begin(); }
+                if write {
+                    page.writer.begin();
+                }
                 row.write(super::SharedOperandPage {
                     tag: page.base,
                     bias: (pointer as u64).wrapping_sub(page.base),
@@ -103,7 +111,14 @@ impl Session {
                         std::ptr::null()
                     },
                     stripes: page.stripes,
-                    padding: [if write { page.writer.active as usize as u64 } else { 0 }, 0],
+                    padding: [
+                        if write {
+                            page.writer.active as usize as u64
+                        } else {
+                            0
+                        },
+                        0,
+                    ],
                 });
             }
         }
@@ -149,7 +164,10 @@ impl Session {
                     self.filled.borrow_mut().push(index as u16);
                 }
                 if index >= OPERAND_PAGES {
-                    self.writers[index - OPERAND_PAGES].replace(page.writer).end(); page.writer.begin();
+                    self.writers[index - OPERAND_PAGES]
+                        .replace(page.writer)
+                        .end();
+                    page.writer.begin();
                 }
                 row.write(OperandPage {
                     tag: page.base,

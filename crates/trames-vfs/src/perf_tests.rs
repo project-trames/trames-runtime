@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use std::time::Duration;
-use trames_memory::{CpuMemory, Memory, MemoryError, PAGE_SIZE, Permissions};
+use trames_memory::{CpuMemory, Memory, MemoryError, Permissions, PAGE_SIZE};
 
 const BASE: u64 = 0x10000;
 fn memory() -> Memory {
@@ -591,10 +591,9 @@ fn pinned_ring_admission_uses_the_environment_uid_and_original_mm_and_retries_li
     // Failed admission and a temporary successful map both return their quota.
     m.unmap(MAP, 129 * PAGE_SIZE).unwrap();
     v.memory_resource_limits().set(8, 64 * 1024);
-    assert!(
-        file.pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
-            .is_ok()
-    );
+    assert!(file
+        .pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
+        .is_ok());
 }
 
 #[test]

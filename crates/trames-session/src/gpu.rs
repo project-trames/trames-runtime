@@ -144,24 +144,23 @@ impl Pending {
         if self.compile.is_none() {
             // Compact records still carry the fd in their second word; only
             // resolve it when that word belongs to the declared wire extent.
-            let authenticated =
-                if matches!(self.call.operation, 110 | 111)
-                    && (16..=128).contains(&self.call.args[2])
-                    && self.call.args[2].is_multiple_of(8)
-                {
-                    let Some(address) = self.call.args[1].checked_add(8) else {
-                        return Attempt::Complete(Err(Error::InvalidEntry));
-                    };
-                    let fd = match memory.read_u64(address) {
-                        Ok(fd) => fd,
-                        Err(e) => return Attempt::Complete(Err(Error::Memory(e))),
-                    };
-                    u32::try_from(fd)
-                        .ok()
-                        .and_then(|fd| authority.auth.resolve(fd).ok())
-                } else {
-                    None
+            let authenticated = if matches!(self.call.operation, 110 | 111)
+                && (16..=128).contains(&self.call.args[2])
+                && self.call.args[2].is_multiple_of(8)
+            {
+                let Some(address) = self.call.args[1].checked_add(8) else {
+                    return Attempt::Complete(Err(Error::InvalidEntry));
                 };
+                let fd = match memory.read_u64(address) {
+                    Ok(fd) => fd,
+                    Err(e) => return Attempt::Complete(Err(Error::Memory(e))),
+                };
+                u32::try_from(fd)
+                    .ok()
+                    .and_then(|fd| authority.auth.resolve(fd).ok())
+            } else {
+                None
+            };
             let (value, transfers) = lease.invoke_with_images(
                 memory,
                 self.call.operation,

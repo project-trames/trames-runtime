@@ -7,9 +7,9 @@ mod attachments;
 mod backing;
 pub use attachments::SegmentAttachment;
 pub use backing::SharedAnonymousPages;
+mod atomic;
 #[cfg(feature = "bench-internals")]
 pub mod benchmark;
-mod atomic;
 pub use atomic::AtomicOp;
 mod cpu_memory;
 mod fault_accounting;
@@ -59,7 +59,7 @@ pub mod userfault;
 pub use mm_control::{ControlError, MmControl};
 mod process_transfer;
 mod raw;
-pub use process_transfer::{TRANSFER_WINDOW, TransferError, TransferRequest, TransferTarget};
+pub use process_transfer::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
 mod read_export;
 pub use read_export::MemoryRead;
 mod proc_maps;
@@ -85,8 +85,8 @@ mod user_copy;
 mod vma_policy;
 use backing::Backed;
 pub use backing::{
-    MappingRemap, PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
-    backing_changed, backing_invalidated, external_memory_changed,
+    backing_changed, backing_invalidated, external_memory_changed, MappingRemap, PageBacking,
+    PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
 };
 pub use cpu_memory::{CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, PageWriter};
 pub use native_access::{NativeAccessError, NativeMemory, Transfer};
@@ -100,8 +100,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 pub use user_copy::{CopiedInput, CopiedOutput};
@@ -1718,11 +1718,9 @@ mod tests {
         memory.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
         assert!(memory.write_array(0x1ffc, [10; 8]).is_err());
         assert_eq!(memory.instruction_page_identity(0x1000).unwrap(), updated);
-        assert!(
-            memory
-                .protect(0x1000, PAGE_SIZE * 3, Permissions::R)
-                .is_err()
-        );
+        assert!(memory
+            .protect(0x1000, PAGE_SIZE * 3, Permissions::R)
+            .is_err());
         assert_eq!(memory.instruction_page_identity(0x1000).unwrap(), updated);
         // Wrap invalidates the space key, including otherwise unchanged pages.
         memory.code_revision = u64::MAX;
@@ -2058,11 +2056,9 @@ mod fork_tests {
         thread.write(0x1000, &0xd503201fu32.to_le_bytes()).unwrap();
         assert!(memory.instruction_revision() > code);
         let code = memory.instruction_revision();
-        assert!(
-            thread
-                .protect(0x2000, PAGE_SIZE * 2, Permissions::RX)
-                .is_err()
-        );
+        assert!(thread
+            .protect(0x2000, PAGE_SIZE * 2, Permissions::RX)
+            .is_err());
         assert_eq!(memory.instruction_revision(), code);
         thread.unmap(0x1000, PAGE_SIZE).unwrap();
         assert!(memory.instruction_revision() > code);
@@ -2115,8 +2111,12 @@ mod fork_tests {
 /// Current CPU page/extent loan covers N initialized bytes; no Rust guest byte
 /// reference exists. Other architectures require the original exclusive guard.
 #[inline(always)]
-pub unsafe fn read_guest_array<const N: usize>(pointer: *const u8) -> [u8; N] { unsafe { raw::read_array(pointer) } }
+pub unsafe fn read_guest_array<const N: usize>(pointer: *const u8) -> [u8; N] {
+    unsafe { raw::read_array(pointer) }
+}
 /// # Safety
 /// Same retained loan and exact bounds, with original writable permission.
 #[inline(always)]
-pub unsafe fn write_guest_array<const N: usize>(pointer: *mut u8, bytes: [u8; N]) { unsafe { raw::write_array(pointer, bytes) } }
+pub unsafe fn write_guest_array<const N: usize>(pointer: *mut u8, bytes: [u8; N]) {
+    unsafe { raw::write_array(pointer, bytes) }
+}

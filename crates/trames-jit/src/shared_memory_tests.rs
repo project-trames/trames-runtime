@@ -642,18 +642,37 @@ fn raw_shared_semaphore_cleanup_preserves_exclusive_progress() {
 
 #[test]
 fn raw_shared_scalars_use_direct_rows_and_interoperate_with_typed_atomics() {
-    let mut root = memory(&[0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001]);
-    let mut a=root.parallel_view(&mut Default::default()).unwrap(); let mut b=a.clone();
+    let mut root = memory(&[
+        0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
+    ]);
+    let mut a = root.parallel_view(&mut Default::default()).unwrap();
+    let mut b = a.clone();
     // SAFETY: all roots and the complete idle cohort remain under this test;
     // native CPU/typed atomics create no opaque atomic byte callbacks.
-    assert!(unsafe { trames_memory::parallel::View::try_shared_raw_epoch(&mut [&mut a,&mut b]) });
+    assert!(unsafe { trames_memory::parallel::View::try_shared_raw_epoch(&mut [&mut a, &mut b]) });
     assert!(a.raw_concurrent(0x40000));
-    let mut cpu=crate::Cpu::new(0x1000,0);cpu.set_x(1,0x40000);cpu.set_x(2,10000);
-    cpu.set_execution_options(trames_engine::ExecutionOptions { statistics:true, shared_batches:false, index_spans:false, ..Default::default() });
-    let mut engine=crate::Engine::default();
-    assert!(matches!(cpu.run_slice(&mut engine,&mut a,60000),trames_engine::SliceOutcome::Syscall {instructions:50001}));
-    assert_eq!(engine.stats.fallback_instructions,0);
-    assert_eq!(u64::from_le_bytes(b.read_array(0x40000).unwrap()),0x5a5a5a5a5a5a5a5a+10000);
-    b.atomic_op(0x40000,8,trames_memory::AtomicOp::Swap(73)).unwrap();
-    assert_eq!(a.read_array::<8>(0x40000).unwrap(),73u64.to_le_bytes());
+    let mut cpu = crate::Cpu::new(0x1000, 0);
+    cpu.set_x(1, 0x40000);
+    cpu.set_x(2, 10000);
+    cpu.set_execution_options(trames_engine::ExecutionOptions {
+        statistics: true,
+        shared_batches: false,
+        index_spans: false,
+        ..Default::default()
+    });
+    let mut engine = crate::Engine::default();
+    assert!(matches!(
+        cpu.run_slice(&mut engine, &mut a, 60000),
+        trames_engine::SliceOutcome::Syscall {
+            instructions: 50001
+        }
+    ));
+    assert_eq!(engine.stats.fallback_instructions, 0);
+    assert_eq!(
+        u64::from_le_bytes(b.read_array(0x40000).unwrap()),
+        0x5a5a5a5a5a5a5a5a + 10000
+    );
+    b.atomic_op(0x40000, 8, trames_memory::AtomicOp::Swap(73))
+        .unwrap();
+    assert_eq!(a.read_array::<8>(0x40000).unwrap(), 73u64.to_le_bytes());
 }

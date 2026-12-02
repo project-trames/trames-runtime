@@ -418,15 +418,32 @@ impl Futexes {
         let result = loop {
             let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
             let owner = word & 0x3fff_ffff;
-            let (next, result) = if owner == tid { (word, Err(Errno(35))) }
-                else if owner == 0 { (tid | (word & 0x4000_0000), Ok(true)) }
-                else if try_only { (word, Err(Errno(11))) }
-                else { (word | 0x8000_0000, Ok(false)) };
-            if next == word { break result; }
-            let old = memory.atomic_op(address, 4, trames_memory::AtomicOp::CompareExchange {
-                expected: word as u128, replacement: next as u128,
-            }).map_err(|_| Errno(14))? as u32;
-            if old == word { memory.fence(Ordering::Acquire); break result; }
+            let (next, result) = if owner == tid {
+                (word, Err(Errno(35)))
+            } else if owner == 0 {
+                (tid | (word & 0x4000_0000), Ok(true))
+            } else if try_only {
+                (word, Err(Errno(11)))
+            } else {
+                (word | 0x8000_0000, Ok(false))
+            };
+            if next == word {
+                break result;
+            }
+            let old = memory
+                .atomic_op(
+                    address,
+                    4,
+                    trames_memory::AtomicOp::CompareExchange {
+                        expected: word as u128,
+                        replacement: next as u128,
+                    },
+                )
+                .map_err(|_| Errno(14))? as u32;
+            if old == word {
+                memory.fence(Ordering::Acquire);
+                break result;
+            }
         };
         match result {
             Ok(false) => {}
@@ -473,16 +490,34 @@ impl Futexes {
             loop {
                 queue.retain(|ticket| ticket.state() == WAITING);
                 let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
-                if word & 0x3fff_ffff != owner { return Err(Errno(1)); }
+                if word & 0x3fff_ffff != owner {
+                    return Err(Errno(1));
+                }
                 let candidate = queue.front().cloned();
-                let next = candidate.as_ref().map_or(0, |ticket| ticket.pi_tid | 0x8000_0000);
-                let old = memory.atomic_op(address, 4, trames_memory::AtomicOp::CompareExchange {
-                    expected: word as u128, replacement: next as u128,
-                }).map_err(|_| Errno(14))? as u32;
-                if old != word { continue; }
-                let Some(ticket) = candidate else { break; };
+                let next = candidate
+                    .as_ref()
+                    .map_or(0, |ticket| ticket.pi_tid | 0x8000_0000);
+                let old = memory
+                    .atomic_op(
+                        address,
+                        4,
+                        trames_memory::AtomicOp::CompareExchange {
+                            expected: word as u128,
+                            replacement: next as u128,
+                        },
+                    )
+                    .map_err(|_| Errno(14))? as u32;
+                if old != word {
+                    continue;
+                }
+                let Some(ticket) = candidate else {
+                    break;
+                };
                 queue.pop_front();
-                if ticket.claim(WOKEN) { selected.push(ticket); break; }
+                if ticket.claim(WOKEN) {
+                    selected.push(ticket);
+                    break;
+                }
                 // Cancellation won after selecting the candidate. Transfer the
                 // still kernel-owned word onward before releasing this existing
                 // bucket lock. No callback/state change is replayed by CAS retry.
@@ -913,12 +948,21 @@ impl Authority {
             let old = (|| -> Result<(u32, bool), trames_memory::MemoryError> {
                 loop {
                     let word = u32::from_le_bytes(memory.read_array(address)?);
-                    if word & 0x3fff_ffff != tid { return Ok((word, false)); }
+                    if word & 0x3fff_ffff != tid {
+                        return Ok((word, false));
+                    }
                     let next = (word & 0x8000_0000) | 0x4000_0000;
-                    let observed = memory.atomic_op(address, 4, trames_memory::AtomicOp::CompareExchange {
-                        expected: word as u128, replacement: next as u128,
-                    })? as u32;
-                    if observed == word { return Ok((word, true)); }
+                    let observed = memory.atomic_op(
+                        address,
+                        4,
+                        trames_memory::AtomicOp::CompareExchange {
+                            expected: word as u128,
+                            replacement: next as u128,
+                        },
+                    )? as u32;
+                    if observed == word {
+                        return Ok((word, true));
+                    }
                 }
             })();
             if let Ok((word, true)) = old {

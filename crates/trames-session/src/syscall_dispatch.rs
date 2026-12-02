@@ -918,26 +918,36 @@ pub(crate) fn execute<C: Cpu>(
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                 }
                 if number == 167 && work.cpu.x(0) as u32 == 0x4155_5856 {
-                    let args: [u64;6] = std::array::from_fn(|i| work.cpu.x(i));
+                    let args: [u64; 6] = std::array::from_fn(|i| work.cpu.x(i));
                     if args[3] != 0 || args[4] != 0 {
                         work.trace.finish(&mut work.cpu, 0u64.wrapping_sub(22));
                     } else {
-                        let mut call = trames_linux::TaskCopyCall::auxiliary(args[1],args[2],&snapshot.auxiliary);
+                        let mut call = trames_linux::TaskCopyCall::auxiliary(
+                            args[1],
+                            args[2],
+                            &snapshot.auxiliary,
+                        );
                         if let Some(value) = call.check(&mut *memory) {
-                            work.trace.finish(&mut work.cpu,value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
+                            work.trace.finish(
+                                &mut work.cpu,
+                                value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
+                            );
                         } else {
                             let wait = crate::run_queue::SignalWait::task_copy(call);
-                            if let Some(signal) = &snapshot.io_wake { wait.bind(&snapshot.io_signals, signal); }
+                            if let Some(signal) = &snapshot.io_wake {
+                                wait.bind(&snapshot.io_signals, signal);
+                            }
                             parked = Some(crate::run_queue::WaitState::Signal(wait));
                             syscalls += 1;
-                            break 'entry Some(SliceOutcome::Yield {instructions:0});
+                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
                     }
                     syscalls += 1;
                     break 'entry None;
                 }
                 if memory.async_faults_possible()
-                    && (number == 219 || number == 167 && matches!(work.cpu.x(0) as u32, 2 | 15 | 16 | 37 | 40))
+                    && (number == 219
+                        || number == 167 && matches!(work.cpu.x(0) as u32, 2 | 15 | 16 | 37 | 40))
                 {
                     let args = std::array::from_fn(|i| work.cpu.x(i));
                     let mut call = if number == 219 {
@@ -962,7 +972,14 @@ pub(crate) fn execute<C: Cpu>(
                                     .expect("original parent")
                                     .death_signal(),
                             ),
-                            40 => trames_linux::TaskCopyCall::pointer(args[1], snapshot.io_signals.thread_addresses().expect("original thread addresses").clear_tid()),
+                            40 => trames_linux::TaskCopyCall::pointer(
+                                args[1],
+                                snapshot
+                                    .io_signals
+                                    .thread_addresses()
+                                    .expect("original thread addresses")
+                                    .clear_tid(),
+                            ),
                             37 => trames_linux::TaskCopyCall::scalar(
                                 args[1],
                                 u32::from(

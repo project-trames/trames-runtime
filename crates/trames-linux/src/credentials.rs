@@ -7,11 +7,16 @@ type Result<T> = std::result::Result<T, Errno>;
 
 pub fn credential_entry(number: u32, a: [u64; 6]) -> bool {
     matches!(number, 90 | 91 | 143..=152 | 158 | 159 | 174..=177)
-        || number == 167 && matches!(a[0] as u32, 3 | 4 | 7 | 8 | 23 | 24 | 27 | 28 | 35 | 38 | 39 | 47)
+        || number == 167
+            && matches!(
+                a[0] as u32,
+                3 | 4 | 7 | 8 | 23 | 24 | 27 | 28 | 35 | 38 | 39 | 47
+            )
 }
 pub fn credential_mutation(number: u32, a: [u64; 6]) -> bool {
     matches!(number, 91 | 143..=147 | 149 | 151 | 152 | 159)
-        || number == 167 && (matches!(a[0] as u32, 8 | 24 | 28 | 38) || a[0] as u32 == 47 && a[1] != 1)
+        || number == 167
+            && (matches!(a[0] as u32, 8 | 24 | 28 | 38) || a[0] as u32 == 47 && a[1] != 1)
 }
 pub struct CredentialResult {
     pub value: u64,
@@ -28,7 +33,9 @@ pub fn credential_call(
     remote: impl FnOnce(u32) -> Result<capabilities::Capabilities>,
 ) -> Result<CredentialResult> {
     let mut a = a;
-    if number == 167 { a[0] = a[0] as u32 as u64; }
+    if number == 167 {
+        a[0] = a[0] as u32 as u64;
+    }
     if number == 167 && matches!(a[0] as u32, 3 | 4) {
         if a[0] == 4 {
             if a[1] > 1 {

@@ -409,16 +409,14 @@ fn exclusives_detect_aba_but_allow_an_unrelated_granule() {
     let token = a.exclusive_read(0x1000, &mut old).unwrap();
     b.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
     b.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
-    assert!(
-        !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap()
-    );
+    assert!(!a
+        .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+        .unwrap());
     let token = a.exclusive_read(0x1000, &mut old).unwrap();
     b.write_array(0x1020, 3u64.to_le_bytes()).unwrap();
-    assert!(
-        a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap()
-    );
+    assert!(a
+        .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+        .unwrap());
     memory.commit_parallel().unwrap();
     assert_eq!(memory.read_u64(0x1000).unwrap(), 2);
     assert_eq!(memory.read_u64(0x1020).unwrap(), 3);
@@ -435,18 +433,16 @@ fn coordinator_aba_and_native_stores_invalidate_a_worker_reservation() {
     memory.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
     memory.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
     let mut a = memory.parallel_view(&mut registry).unwrap();
-    assert!(
-        !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap()
-    );
+    assert!(!a
+        .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+        .unwrap());
     let token = a.exclusive_read(0x1000, &mut old).unwrap();
     drop(a);
     memory.fill_with(0x1000, 8, |bytes| bytes.fill(0)).unwrap();
     let mut a = memory.parallel_view(&mut registry).unwrap();
-    assert!(
-        !a.exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
-            .unwrap()
-    );
+    assert!(!a
+        .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
+        .unwrap());
 }
 #[test]
 fn remapping_changes_reservation_identity_and_cross_page_faults_have_no_effect() {
@@ -466,10 +462,9 @@ fn remapping_changes_reservation_identity_and_cross_page_faults_have_no_effect()
     memory.unmap(0x1000, PAGE_SIZE).unwrap();
     memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
     let mut a = memory.parallel_view(&mut registry).unwrap();
-    assert!(
-        !a.exclusive_write(0x1000, &1u64.to_le_bytes(), Some(token))
-            .unwrap()
-    );
+    assert!(!a
+        .exclusive_write(0x1000, &1u64.to_le_bytes(), Some(token))
+        .unwrap());
 }
 #[test]
 fn shared_backing_aliases_are_one_transaction_domain_and_fork_cow_stays_private() {

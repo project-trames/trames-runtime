@@ -17,12 +17,17 @@ pub struct PageWriter {
 unsafe impl Send for PageWriter {}
 unsafe impl Sync for PageWriter {}
 impl PageWriter {
-    pub const NONE: Self = Self { active: std::ptr::null(), version: std::ptr::null() };
+    pub const NONE: Self = Self {
+        active: std::ptr::null(),
+        version: std::ptr::null(),
+    };
     /// # Safety
     /// Both metadata words belong to the live page owner until matching end().
     pub unsafe fn begin(self) {
         if !self.active.is_null() {
-            unsafe { (*self.active).fetch_add(1, Ordering::Acquire); }
+            unsafe {
+                (*self.active).fetch_add(1, Ordering::Acquire);
+            }
         }
     }
     /// # Safety
@@ -530,7 +535,9 @@ pub trait CpuMemory {
         // Never inherit another task's host reservation on this worker. A
         // scheduling boundary may cause architectural spurious SC failure.
         #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("clrex", options(nostack, preserves_flags)); }
+        unsafe {
+            core::arch::asm!("clrex", options(nostack, preserves_flags));
+        }
     }
     fn cpu_slice(&mut self) -> CpuSlice<'_, Self>
     where
@@ -631,18 +638,32 @@ pub trait CpuMemory {
     }
     /// Pure typed operations may retry a hardware LL/SC transaction. Opaque
     /// callbacks remain once-only and are never speculatively replayed.
-    fn atomic_op(&mut self, address: u64, len: usize, operation: crate::AtomicOp) -> Result<u128, MemoryError> {
-        if !matches!(len, 1 | 2 | 4 | 8 | 16) { return Err(MemoryError::InvalidRange); }
-        if !address.is_multiple_of(len as u64) { return Err(MemoryError::Alignment(address)); }
+    fn atomic_op(
+        &mut self,
+        address: u64,
+        len: usize,
+        operation: crate::AtomicOp,
+    ) -> Result<u128, MemoryError> {
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) {
+            return Err(MemoryError::InvalidRange);
+        }
+        if !address.is_multiple_of(len as u64) {
+            return Err(MemoryError::Alignment(address));
+        }
         self.atomic_update(address, len, |bytes| {
-            let mut value = [0; 16]; value[..len].copy_from_slice(bytes);
+            let mut value = [0; 16];
+            value[..len].copy_from_slice(bytes);
             let old = u128::from_le_bytes(value);
             let (new, written) = operation.apply(old, len);
-            if written { bytes.copy_from_slice(&new.to_le_bytes()[..len]); }
+            if written {
+                bytes.copy_from_slice(&new.to_le_bytes()[..len]);
+            }
             (old, written)
         })
     }
-    fn raw_concurrent(&self, _address: u64) -> bool { false }
+    fn raw_concurrent(&self, _address: u64) -> bool {
+        false
+    }
     /// A single-copy read/modify/write, including 128-bit paired atomics.
     /// The callback reports whether a write actually happened (CAS may fail).
     fn atomic_update<T>(
@@ -762,7 +783,14 @@ impl Memory {
             self.note_parallel_write(entry.frame);
         }
         Some(crate::NativePage {
-            writer: if writable { self.translated_page(entry).bytes.shared().map_or(PageWriter::NONE, |b| b.writer()) } else { PageWriter::NONE },
+            writer: if writable {
+                self.translated_page(entry)
+                    .bytes
+                    .shared()
+                    .map_or(PageWriter::NONE, |b| b.writer())
+            } else {
+                PageWriter::NONE
+            },
             base,
             read,
             write: if writable { entry.cpu } else { 0 },
@@ -1235,20 +1263,32 @@ impl CpuMemory for Memory {
         Memory::instruction_page_identity(self, a)
     }
     fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
-        if let Some(shared) = &self.shared { return shared.borrow_mut().data_page_identity(address); }
-        if self.userfaults_active() { return None; }
+        if let Some(shared) = &self.shared {
+            return shared.borrow_mut().data_page_identity(address);
+        }
+        if self.userfaults_active() {
+            return None;
+        }
         let entry = self.translation(address & 0x00ff_ffff_ffff_f000)?;
         let page = self.translated_page(entry);
-        if !page.permissions.read || page.backing.is_some() { return None; }
+        if !page.permissions.read || page.backing.is_some() {
+            return None;
+        }
         if page.bytes.shared().is_none() {
             // Promote one uniquely owned allocation, preserving its bytes and
             // charge. Fork-shared serial allocations decline until normal COW.
-            if std::sync::Arc::strong_count(&page.bytes) != 1 { return None; }
+            if std::sync::Arc::strong_count(&page.bytes) != 1 {
+                return None;
+            }
             let page = self.translated_page_mut(entry);
-            let old = std::mem::replace(&mut page.bytes, std::sync::Arc::new(crate::mmu::PageBytes::Zero));
+            let old = std::mem::replace(
+                &mut page.bytes,
+                std::sync::Arc::new(crate::mmu::PageBytes::Zero),
+            );
             let owned = std::sync::Arc::try_unwrap(old).ok()?;
-            page.bytes = std::sync::Arc::new(crate::mmu::PageBytes::Concurrent(std::sync::Arc::new(
-                crate::SharedPage::from_owned(owned, None))));
+            page.bytes = std::sync::Arc::new(crate::mmu::PageBytes::Concurrent(
+                std::sync::Arc::new(crate::SharedPage::from_owned(owned, None)),
+            ));
         }
         self.translated_page(entry).bytes.shared()?.data_token()
     }
@@ -1260,14 +1300,30 @@ impl CpuMemory for Memory {
     fn write_array<const N: usize>(&mut self, a: u64, b: [u8; N]) -> Result<(), MemoryError> {
         Memory::write_array(self, a, b)
     }
-    fn atomic_op(&mut self, address: u64, len: usize, operation: crate::AtomicOp) -> Result<u128, MemoryError> {
-        if let Some(shared) = &self.shared { return shared.borrow_mut().atomic_op(address, len, operation); }
-        if !matches!(len, 1 | 2 | 4 | 8 | 16) { return Err(MemoryError::InvalidRange); }
-        if !address.is_multiple_of(len as u64) { return Err(MemoryError::Alignment(address)); }
+    fn atomic_op(
+        &mut self,
+        address: u64,
+        len: usize,
+        operation: crate::AtomicOp,
+    ) -> Result<u128, MemoryError> {
+        if let Some(shared) = &self.shared {
+            return shared.borrow_mut().atomic_op(address, len, operation);
+        }
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) {
+            return Err(MemoryError::InvalidRange);
+        }
+        if !address.is_multiple_of(len as u64) {
+            return Err(MemoryError::Alignment(address));
+        }
         self.atomic_update(address, len, |bytes| {
-            let mut value = [0; 16]; value[..len].copy_from_slice(bytes);
-            let old = u128::from_le_bytes(value); let (new, written) = operation.apply(old, len);
-            if written { bytes.copy_from_slice(&new.to_le_bytes()[..len]); } (old, written)
+            let mut value = [0; 16];
+            value[..len].copy_from_slice(bytes);
+            let old = u128::from_le_bytes(value);
+            let (new, written) = operation.apply(old, len);
+            if written {
+                bytes.copy_from_slice(&new.to_le_bytes()[..len]);
+            }
+            (old, written)
         })
     }
     fn atomic_update<T>(
@@ -1371,7 +1427,7 @@ pub(crate) fn c_string(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PAGE_SIZE, PageBacking, Permissions};
+    use crate::{PageBacking, Permissions, PAGE_SIZE};
     use std::sync::{Arc, Weak};
     #[test]
     fn data_observation_separates_page_writes_replacement_and_shared_execution() {
@@ -1421,9 +1477,14 @@ mod tests {
         assert_ne!(old, next);
         assert_eq!(Some(next), first.data_page_identity(0x1000));
         let export = unsafe { second.cpu_native_shared_page(0x1000, true) }.unwrap();
-        unsafe { export.writer.begin(); }
+        unsafe {
+            export.writer.begin();
+        }
         assert!(first.data_page_identity(0x1000).is_none());
-        unsafe { crate::raw::write_array(export.write as *mut u8, [7u8; 8]); export.writer.end(); }
+        unsafe {
+            crate::raw::write_array(export.write as *mut u8, [7u8; 8]);
+            export.writer.end();
+        }
         assert_ne!(Some(next), first.data_page_identity(0x1000));
         drop((first, second));
         m.commit_parallel().unwrap();
@@ -1449,14 +1510,12 @@ mod tests {
             view.cpu_read_chunk(0x1000, 8, |b| b.to_vec()).unwrap(),
             (9u64.to_le_bytes().to_vec(), true)
         );
-        assert!(
-            view.cpu_write_chunk(0x2000, 1, |_| panic!("read-only callback"))
-                .is_err()
-        );
-        assert!(
-            view.cpu_read_chunk(0x1fff, 2, |_| panic!("cross-page callback"))
-                .is_err()
-        );
+        assert!(view
+            .cpu_write_chunk(0x2000, 1, |_| panic!("read-only callback"))
+            .is_err());
+        assert!(view
+            .cpu_read_chunk(0x1fff, 2, |_| panic!("cross-page callback"))
+            .is_err());
         drop(view);
         memory.commit_parallel().unwrap();
         assert_eq!(memory.read_array::<8>(0x1000).unwrap(), 9u64.to_le_bytes());
@@ -1471,11 +1530,9 @@ mod tests {
         let mut old = [0; 8];
         let token = memory.exclusive_read(base, &mut old).unwrap();
         memory.write_array(base + 16, [7; 8]).unwrap();
-        assert!(
-            memory
-                .exclusive_write(base, &2u64.to_le_bytes(), Some(token))
-                .unwrap()
-        );
+        assert!(memory
+            .exclusive_write(base, &2u64.to_le_bytes(), Some(token))
+            .unwrap());
         let token = memory.exclusive_read(base, &mut old).unwrap();
         memory.write_array(base + 8, [8; 8]).unwrap();
         memory.write_array(base + 8, [0; 8]).unwrap();
@@ -1645,7 +1702,7 @@ mod interpreter_page_tests {
 #[cfg(all(test, feature = "native-code"))]
 mod direct_page_tests {
     use super::*;
-    use crate::{Permissions, parallel::Registry};
+    use crate::{parallel::Registry, Permissions};
     #[test]
     fn serial_direct_writes_publish_revision_and_preserve_readonly_cow() {
         if !crate::acceleration::fast_paths() {

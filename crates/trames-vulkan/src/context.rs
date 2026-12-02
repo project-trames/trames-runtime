@@ -236,7 +236,7 @@ impl Context {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
-    use trames_memory::{Memory, PAGE_SIZE, Permissions};
+    use trames_memory::{Memory, Permissions, PAGE_SIZE};
     struct Unlocked(Context, mpsc::Sender<()>);
     impl trames_shared::IoWake for Unlocked {
         fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {

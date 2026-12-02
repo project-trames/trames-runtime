@@ -28,8 +28,8 @@ mod sharing;
 mod snapshot;
 mod translation;
 use translation::Entry as Translation;
-mod read_pointer;
 mod raw_access;
+mod read_pointer;
 use super::*;
 use std::sync::{Arc, Weak};
 
@@ -171,15 +171,18 @@ impl ConcurrentPage {
         self.mutable().map_or(&self.version, |bytes| &bytes.version)
     }
     fn instruction_revision(&self) -> u64 {
-        self.mutable().map_or_else(
-            || self.version.load(Ordering::Acquire),
-            |bytes| bytes.revision(),
-        )
-        .wrapping_add(if self.private_source {
-            0
-        } else {
-            self.source.as_ref().map_or(0, |source| source.instruction_revision())
-        })
+        self.mutable()
+            .map_or_else(
+                || self.version.load(Ordering::Acquire),
+                |bytes| bytes.revision(),
+            )
+            .wrapping_add(if self.private_source {
+                0
+            } else {
+                self.source
+                    .as_ref()
+                    .map_or(0, |source| source.instruction_revision())
+            })
     }
     fn new(
         bytes: [u8; PAGE_SIZE as usize],
@@ -240,7 +243,9 @@ impl ConcurrentPage {
         if len == 0 {
             return;
         }
-        if let Some(storage) = self.mutable() { storage.observed_write(); }
+        if let Some(storage) = self.mutable() {
+            storage.observed_write();
+        }
         // One bit per 64-byte fragment. No unrelated clean bytes are written
         // back over an alias; full-page snapshots would lose concurrent edits.
         let first = offset / 64;
@@ -350,11 +355,18 @@ impl Frame {
         false
     }
     unsafe fn prepare_raw(&self) -> bool {
-        if cfg!(target_arch = "aarch64") && self.permissions.write && !self.permissions.execute
-            && !self.has_backing && self.direct && self.charge.write_ready()
-            && self.private_access & PrivateMode::Exclusive as u8 != 0 {
+        if cfg!(target_arch = "aarch64")
+            && self.permissions.write
+            && !self.permissions.execute
+            && !self.has_backing
+            && self.direct
+            && self.charge.write_ready()
+            && self.private_access & PrivateMode::Exclusive as u8 != 0
+        {
             if let Some(page) = self.bytes.mutable() {
-                if page.raw_compatible() && page.has_reservations() { return true; }
+                if page.raw_compatible() && page.has_reservations() {
+                    return true;
+                }
                 return unsafe { page.prepare_raw() };
             }
         }
@@ -670,12 +682,20 @@ impl View {
                     changed = true;
                     // Only affected cells, not whole 64KiB tables. All these
                     // worker-local Cells belong to this complete idle cohort.
-                    for view in views.iter() { view.clear_cached_page(base); }
+                    for view in views.iter() {
+                        view.clear_cached_page(base);
+                    }
                 };
                 // SAFETY: original complete idle/physical-private admission.
                 unsafe {
                     for frame in snapshot.frames.iter() {
-                        if if RAW { frame.prepare_raw() } else { frame.prepare_stripes() } { invalidate(frame.base); }
+                        if if RAW {
+                            frame.prepare_raw()
+                        } else {
+                            frame.prepare_stripes()
+                        } {
+                            invalidate(frame.base);
+                        }
                     }
                     snapshot.anonymous.prepare_backend::<RAW>(&mut invalidate);
                 }
@@ -685,13 +705,19 @@ impl View {
                     let epoch = unsafe { snapshot.invalidate_admitted_tlb_epoch() };
                     reset_epoch = Some(epoch);
                     epoch
-                } else { epoch };
+                } else {
+                    epoch
+                };
                 snapshot.striped_tlb_epoch.store(epoch, Ordering::Relaxed);
-                snapshot.striped_anonymous_epoch.store(anonymous_epoch, Ordering::Relaxed);
+                snapshot
+                    .striped_anonymous_epoch
+                    .store(anonymous_epoch, Ordering::Relaxed);
             }
         }
         if let Some(epoch) = reset_epoch {
-            for view in views.iter_mut() { view.cached_tlb_epoch = epoch; }
+            for view in views.iter_mut() {
+                view.cached_tlb_epoch = epoch;
+            }
         }
         let mode = if views.len() == 1 {
             PrivateMode::Exclusive
@@ -700,7 +726,10 @@ impl View {
         };
         for view in views {
             view.private_mode = mode;
-            view.raw_enabled = RAW && view.snapshot.fast_reads && cfg!(target_arch = "aarch64") && !view.userfaults_active();
+            view.raw_enabled = RAW
+                && view.snapshot.fast_reads
+                && cfg!(target_arch = "aarch64")
+                && !view.userfaults_active();
         }
         true
     }

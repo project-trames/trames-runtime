@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Owner-local generational handles. The ordinary bank is a single array probe;
 //! additional banks avoid imposing a million-object ceiling on host-managed use.
-use super::{BTreeMap, DOMAIN, Ordering, Rc};
+use super::{BTreeMap, Ordering, Rc, DOMAIN};
 const INDEX_BITS: u32 = 20;
 const CAPACITY: usize = 1 << INDEX_BITS;
 const GENERATIONS: u32 = (1 << (32 - INDEX_BITS)) - 1;

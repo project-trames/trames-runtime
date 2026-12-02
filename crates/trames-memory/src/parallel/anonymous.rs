@@ -77,7 +77,13 @@ impl Anonymous {
             for shard in range.pages.iter() {
                 for frame in shard.read().values() {
                     // SAFETY: only original uniquely owned private frames qualify.
-                    if unsafe { if RAW { frame.prepare_raw() } else { frame.prepare_stripes() } } {
+                    if unsafe {
+                        if RAW {
+                            frame.prepare_raw()
+                        } else {
+                            frame.prepare_stripes()
+                        }
+                    } {
                         invalidate(frame.base);
                     }
                 }

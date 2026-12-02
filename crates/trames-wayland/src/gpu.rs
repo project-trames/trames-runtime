@@ -186,7 +186,7 @@ impl GpuBudget {
 impl Drop for GpuPermit {
     fn drop(&mut self) {
         self.0
-            .0
+             .0
             .count
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.0.notify();
@@ -196,7 +196,7 @@ impl Drop for GpuPermit {
 #[cfg(test)]
 mod acquisition_tests {
     use super::*;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{mpsc, Arc};
     struct Wake(mpsc::Sender<()>);
     impl trames_shared::IoWake for Wake {
         fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {

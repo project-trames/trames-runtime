@@ -953,7 +953,8 @@ mod tests {
                                 true
                             )
                             .unwrap());
-                        if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(19) == expected) {
+                        if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(19) == expected)
+                        {
                             break;
                         }
                     }
@@ -1090,7 +1091,10 @@ mod tests {
                 let log = p.linux.vfs.kernel_log_capability();
                 p.linux.command_name.set(b"unknown-entry-long-name");
                 p.linux.vfs.credentials = trames_vfs::Credentials::user(1234, 1234);
-                for (index, word) in [0xd4000001u32, 0xaa0003f3, 0x91000694, 0x17fffffd].iter().enumerate() {
+                for (index, word) in [0xd4000001u32, 0xaa0003f3, 0x91000694, 0x17fffffd]
+                    .iter()
+                    .enumerate()
+                {
                     p.memory
                         .write_array(0x4000 + index as u64 * 4, word.to_le_bytes())
                         .unwrap();
@@ -1120,12 +1124,27 @@ mod tests {
                 k.processes.insert(2, peer);
                 for _ in 0..128 {
                     let limit = k.instructions + 1_000_000;
-                    assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
-                    if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(20) >= 1) { break; }
+                    assert!(k
+                        .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                        .unwrap());
+                    if k.syscalls > 100 && k.processes.values().all(|p| p.cpu.x(20) >= 1) {
+                        break;
+                    }
                 }
-                assert!(k.processes.values().all(|p| p.cpu.x(20) >= 1), "number={number} policy={policy:?} tasks={:?}",k.processes.iter().map(|(id,p)|(id,p.cpu.pc,p.cpu.x(19),p.cpu.x(20))).collect::<Vec<_>>());
+                assert!(
+                    k.processes.values().all(|p| p.cpu.x(20) >= 1),
+                    "number={number} policy={policy:?} tasks={:?}",
+                    k.processes
+                        .iter()
+                        .map(|(id, p)| (id, p.cpu.pc, p.cpu.x(19), p.cpu.x(20)))
+                        .collect::<Vec<_>>()
+                );
                 assert!(k.syscalls > 100);
-                let expected = if policy == Some(0x5002a) { (-42i64) as u64 } else { (-38i64) as u64 };
+                let expected = if policy == Some(0x5002a) {
+                    (-42i64) as u64
+                } else {
+                    (-38i64) as u64
+                };
                 for task in k.processes.values() {
                     assert_eq!(task.cpu.x(19), expected);
                 }
@@ -1412,7 +1431,10 @@ mod tests {
         use super::super::tests::{kernel, process};
         let mut p = process();
         program(&mut p.memory, 0x5002a);
-        for (n, w) in [0xd4000001u32, 0xaa0003f9, 0xd280003a, 0x14000000].iter().enumerate() {
+        for (n, w) in [0xd4000001u32, 0xaa0003f9, 0xd280003a, 0x14000000]
+            .iter()
+            .enumerate()
+        {
             p.memory
                 .write_array(0x4000 + n as u64 * 4, w.to_le_bytes())
                 .unwrap();
@@ -1467,11 +1489,19 @@ mod tests {
         release_tx.send(()).unwrap();
         locker.join().unwrap();
         for _ in 0..128 {
-            let limit=k.instructions+1_000_000;
-            assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
-            if k.processes.read(&1).cpu.x(26)==1 {break;}
+            let limit = k.instructions + 1_000_000;
+            assert!(k
+                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                .unwrap());
+            if k.processes.read(&1).cpu.x(26) == 1 {
+                break;
+            }
         }
-        assert_eq!(k.processes.read(&1).cpu.x(26),1,"accepted TSYNC call must complete before observing its policy");
+        assert_eq!(
+            k.processes.read(&1).cpu.x(26),
+            1,
+            "accepted TSYNC call must complete before observing its policy"
+        );
         let p = k.processes.read(&1);
         assert_eq!(p.cpu.x(25), 0);
         assert_eq!(p.seccomp.decision(172, 0, [0; 6]), 0x5002a);
@@ -1760,9 +1790,15 @@ mod tests {
             // owner/service handoffs remain forbidden by the assertions below.
             for _ in 0..16 {
                 assert!(k
-                    .parallel_epoch(&mut trames_linux::CapturedOutput::default(), k.instructions + 100_000, true)
+                    .parallel_epoch(
+                        &mut trames_linux::CapturedOutput::default(),
+                        k.instructions + 100_000,
+                        true
+                    )
                     .unwrap());
-                if k.processes.read(&1).cpu.x(28) == 77 { break; }
+                if k.processes.read(&1).cpu.x(28) == 77 {
+                    break;
+                }
             }
             let p = k.processes.read(&1);
             assert_eq!(p.cpu.x(28), 77);
@@ -2262,7 +2298,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -2505,7 +2541,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -2618,7 +2654,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
-            auxiliary: Default::default(),
+                    auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -2758,7 +2794,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
-            auxiliary: Default::default(),
+                    auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -2885,7 +2921,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
-            auxiliary: Default::default(),
+                    auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -3019,7 +3055,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -3988,15 +4024,15 @@ mod tests {
         }
         kernel.processes.insert(1, p);
         for _ in 0..128 {
-            let limit=kernel.instructions+1_000_000;
+            let limit = kernel.instructions + 1_000_000;
             assert!(kernel
                 .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
                 .unwrap());
-            if kernel.worker_syscalls > 100 && kernel.processes.values().all(|p| p.cpu.x(20)>=1) {
+            if kernel.worker_syscalls > 100 && kernel.processes.values().all(|p| p.cpu.x(20) >= 1) {
                 break;
             }
         }
-        assert!(kernel.processes.values().all(|p|p.cpu.x(20)>=1));
+        assert!(kernel.processes.values().all(|p| p.cpu.x(20) >= 1));
         assert!(kernel.worker_syscalls > 100);
         assert_eq!(
             kernel.syscalls, kernel.worker_syscalls,
@@ -4089,7 +4125,12 @@ mod tests {
                     0x17fffffb,
                 ]
             } else {
-                vec![0xd2800008u32 | (number << 5), 0xd4000001, 0x91000694, 0x17fffffe]
+                vec![
+                    0xd2800008u32 | (number << 5),
+                    0xd4000001,
+                    0x91000694,
+                    0x17fffffe,
+                ]
             };
             for (index, word) in code.into_iter().enumerate() {
                 p.memory
@@ -4121,7 +4162,7 @@ mod tests {
             // Host scheduling and instrumentation can end a round after just one
             // syscall per task. Assert guest progress, not a host-time throughput.
             for _ in 0..128 {
-                let limit=kernel.instructions+1_000_000;
+                let limit = kernel.instructions + 1_000_000;
                 assert!(kernel
                     .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
                     .unwrap());
@@ -4129,11 +4170,16 @@ mod tests {
                     kernel.syscalls, kernel.worker_syscalls,
                     "identity queries must not checkpoint"
                 );
-                if kernel.worker_syscalls > 100 && kernel.processes.values().all(|p| p.cpu.x(20) >= 1) {
+                if kernel.worker_syscalls > 100
+                    && kernel.processes.values().all(|p| p.cpu.x(20) >= 1)
+                {
                     break;
                 }
             }
-            assert!(kernel.processes.values().all(|p| p.cpu.x(20) >= 1), "every task must execute the fixture");
+            assert!(
+                kernel.processes.values().all(|p| p.cpu.x(20) >= 1),
+                "every task must execute the fixture"
+            );
             assert!(
             kernel.worker_syscalls > 100,
             "allowed calls must stay on their workers: worker={} owner={} instructions={} tasks={:?}",
@@ -4626,7 +4672,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
-            auxiliary: Default::default(),
+                    auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),
@@ -4699,7 +4745,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4764,7 +4810,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4822,7 +4868,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4890,7 +4936,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -4958,7 +5004,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -5028,7 +5074,7 @@ mod tests {
             let snapshot = crate::worker_syscalls::Snapshot {
                 diagnostics: None,
                 name: Default::default(),
-            auxiliary: Default::default(),
+                auxiliary: Default::default(),
                 session_keys: Default::default(),
                 personality: Default::default(),
                 memory_policy: Default::default(),
@@ -5093,7 +5139,7 @@ mod tests {
                 let snapshot = crate::worker_syscalls::Snapshot {
                     diagnostics: None,
                     name: Default::default(),
-            auxiliary: Default::default(),
+                    auxiliary: Default::default(),
                     session_keys: Default::default(),
                     personality: Default::default(),
                     memory_policy: Default::default(),

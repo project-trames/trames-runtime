@@ -248,7 +248,13 @@ impl Backend {
         let ids = words(m, a[2], a[3], 1)?;
         let count = ids.len();
         self.room(count)?;
-        output(m, a[4], count.checked_mul(8).ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?)?;
+        output(
+            m,
+            a[4],
+            count
+                .checked_mul(8)
+                .ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?,
+        )?;
         let pool = self.object(a[1], Kind::DescriptorPool)?;
         let counts = if a[5] != 0 {
             words32(m, a[5], count as u64)?

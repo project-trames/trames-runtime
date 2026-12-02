@@ -405,7 +405,11 @@ impl CompactInst {
     pub fn expand<const TAG: usize>(&self, word: u32) -> Instruction {
         let wide = self.op & 128 != 0;
         let op = self.op;
-        let value = if self.tag == 61 { self.imm & 0xffff } else { self.imm };
+        let value = if self.tag == 61 {
+            self.imm & 0xffff
+        } else {
+            self.imm
+        };
         let tag = if TAG == 255 { self.tag as usize } else { TAG };
         let operation = match tag {
             0 => Op::Nop,

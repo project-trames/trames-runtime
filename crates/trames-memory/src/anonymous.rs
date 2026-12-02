@@ -747,7 +747,7 @@ pub(crate) fn note_index_visit() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CpuMemory, parallel::Registry};
+    use crate::{parallel::Registry, CpuMemory};
 
     #[test]
     fn huge_accessible_vmas_keep_sparse_metadata_and_precise_faults() {
@@ -1097,7 +1097,7 @@ mod tests {
 #[cfg(test)]
 mod native_tests {
     use super::*;
-    use crate::{CpuMemory, HardwareRange, HardwareStorage, parallel::Registry};
+    use crate::{parallel::Registry, CpuMemory, HardwareRange, HardwareStorage};
     use std::sync::atomic::AtomicUsize;
     struct Native {
         pointer: usize,
@@ -1217,11 +1217,11 @@ mod native_tests {
         view.enable_hardware();
         assert_ne!(view.hardware_view_version().0, old_version);
         assert!(!view.hardware_ranges_enabled());
-        assert!(
-            unsafe { view.export_hardware_range(0x200000, || panic!("controlled coarse export")) }
-                .unwrap()
-                .is_none()
-        );
+        assert!(unsafe {
+            view.export_hardware_range(0x200000, || panic!("controlled coarse export"))
+        }
+        .unwrap()
+        .is_none());
         assert_eq!(
             view.read_array::<8>(0x203000).unwrap(),
             713u64.to_le_bytes()
@@ -1266,15 +1266,14 @@ mod native_tests {
             CpuMemory::resident(&v, 0x202000, 3 * PAGE_SIZE),
             Some(Ok(vec![0, 1, 0]))
         );
-        assert!(
-            m.anonymous
-                .containing(0x203000)
-                .unwrap()
-                .1
-                .store
-                .lookup(0x203000)
-                .is_none()
-        );
+        assert!(m
+            .anonymous
+            .containing(0x203000)
+            .unwrap()
+            .1
+            .store
+            .lookup(0x203000)
+            .is_none());
         assert_eq!(v.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
         assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
         drop(v);
@@ -1306,29 +1305,23 @@ mod native_tests {
         let (mut m, mut r) = setup(64 << 20);
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
-        assert!(
-            unsafe {
-                v.export_hardware_range(0x200000, || {
-                    panic!("bounded quota cannot admit untracked hardware stores")
-                })
-            }
-            .unwrap()
-            .is_none()
-        );
+        assert!(unsafe {
+            v.export_hardware_range(0x200000, || {
+                panic!("bounded quota cannot admit untracked hardware stores")
+            })
+        }
+        .unwrap()
+        .is_none());
         drop(v);
         let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
         m.write_array(0x203000, 713u64.to_le_bytes()).unwrap();
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
-        assert!(
-            unsafe {
-                v.export_hardware_range(0x200000, || {
-                    panic!("never replace reached canonical bytes")
-                })
-            }
-            .unwrap()
-            .is_none()
-        );
+        assert!(unsafe {
+            v.export_hardware_range(0x200000, || panic!("never replace reached canonical bytes"))
+        }
+        .unwrap()
+        .is_none());
         assert_eq!(v.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
     }
     #[test]
@@ -1386,7 +1379,7 @@ mod native_tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::{CpuMemory, parallel::Registry};
+    use crate::{parallel::Registry, CpuMemory};
     #[test]
     fn live_anonymous_additions_reach_running_views_without_rebuilding_old_frames() {
         let mut m = Memory::new(2 * PAGE_SIZE as usize);

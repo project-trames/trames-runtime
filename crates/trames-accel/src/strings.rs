@@ -42,12 +42,18 @@ pub(crate) fn execute(
     while offset < limit {
         let at = (source & 0x00ff_ffff_ffff_ffff) + offset as u64;
         let count = (limit - offset).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-        let ((nul, found), direct) = unsafe { memory.with_read_pointer(at, count, |pointer| {
-            let nul = crate::native::raw_reads::first_zero(pointer, count);
-            let reached = nul.map_or(count, |i| i + 1);
-            let found = if copy { None } else { crate::native::raw_reads::byte(pointer, reached, src as u8, function == 12) };
-            (nul, found)
-        }) }?;
+        let ((nul, found), direct) = unsafe {
+            memory.with_read_pointer(at, count, |pointer| {
+                let nul = crate::native::raw_reads::first_zero(pointer, count);
+                let reached = nul.map_or(count, |i| i + 1);
+                let found = if copy {
+                    None
+                } else {
+                    crate::native::raw_reads::byte(pointer, reached, src as u8, function == 12)
+                };
+                (nul, found)
+            })
+        }?;
         registry.record_read(count, direct);
         if let Some(index) = found {
             last = Some(offset + index);

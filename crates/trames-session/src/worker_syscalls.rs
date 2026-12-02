@@ -535,11 +535,16 @@ pub(super) fn futex_queue(
             table.wake_op_regular(key, second, counts, || {
                 use trames_memory::AtomicOp;
                 let operation = match op {
-                    0 => AtomicOp::Swap(arg as u128), 1 => AtomicOp::Add(arg as u128),
-                    2 => AtomicOp::Set(arg as u128), 3 => AtomicOp::Clear(arg as u128),
-                    4 => AtomicOp::Xor(arg as u128), _ => unreachable!(),
+                    0 => AtomicOp::Swap(arg as u128),
+                    1 => AtomicOp::Add(arg as u128),
+                    2 => AtomicOp::Set(arg as u128),
+                    3 => AtomicOp::Clear(arg as u128),
+                    4 => AtomicOp::Xor(arg as u128),
+                    _ => unreachable!(),
                 };
-                let old = memory.atomic_op(a[4], 4, operation).map_err(|_| Errno(14))? as i32;
+                let old = memory
+                    .atomic_op(a[4], 4, operation)
+                    .map_err(|_| Errno(14))? as i32;
                 // Invalid comparison still follows the atomic operation, as
                 // Linux does; it suppresses both wakes and returns ENOSYS.
                 Ok(match (encoded >> 24) & 15 {

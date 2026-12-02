@@ -2,7 +2,7 @@
 //! Optional manual diagnostics, excluded from production feature defaults.
 #[cfg(target_arch = "aarch64")]
 mod signals {
-    use crate::{NativeCodeFixups, mmu::benchmark::Windows};
+    use crate::{mmu::benchmark::Windows, NativeCodeFixups};
     use std::{hint::black_box, time::Instant};
     macro_rules! sites {
         ($name:literal) => {

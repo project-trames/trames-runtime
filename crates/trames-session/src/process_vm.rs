@@ -948,11 +948,13 @@ mod tests {
         peer.vm_id = 3;
         // Establish running peers before asking whether a commit pauses them.
         // This private host/guest start latch adds no alias between the VMs.
-        let start=Arc::new(SharedPage::new([0; PAGE_SIZE as usize]));
-        map(&mut a,0x7000,start.clone(),None);
-        a.memory.protect(0x4000,PAGE_SIZE,Permissions::RW).unwrap();
-        code(&mut a,&[0xf9400083,0xb4ffffe3,0xd4000001,0x14000000]);
-        a.cpu.set_x(4,0x7000);
+        let start = Arc::new(SharedPage::new([0; PAGE_SIZE as usize]));
+        map(&mut a, 0x7000, start.clone(), None);
+        a.memory
+            .protect(0x4000, PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        code(&mut a, &[0xf9400083, 0xb4ffffe3, 0xd4000001, 0x14000000]);
+        a.cpu.set_x(4, 0x7000);
         k.processes.insert(1, a);
         if let Some(b) = related {
             k.processes.insert(2, b);
@@ -962,14 +964,20 @@ mod tests {
         let done = stopped.clone();
         let observer = std::thread::spawn(move || {
             struct Cancel(Arc<AtomicBool>);
-            impl Drop for Cancel { fn drop(&mut self) {self.0.store(true,Ordering::Relaxed);} }
-            let _cancel=Cancel(done.clone());
-            let until=Instant::now()+Duration::from_secs(5);
-            while (count(&progressing)==0 || relation!=0 && count(&paused)==0) && Instant::now()<until {
+            impl Drop for Cancel {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _cancel = Cancel(done.clone());
+            let until = Instant::now() + Duration::from_secs(5);
+            while (count(&progressing) == 0 || relation != 0 && count(&paused) == 0)
+                && Instant::now() < until
+            {
                 std::thread::yield_now();
             }
-            let warmed=count(&progressing)!=0 && (relation==0 || count(&paused)!=0);
-            start.copy_write(0,&1u64.to_le_bytes());
+            let warmed = count(&progressing) != 0 && (relation == 0 || count(&paused) != 0);
+            start.copy_write(0, &1u64.to_le_bytes());
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
             let before = count(&progressing);
             let other_before = count(&paused);
@@ -991,7 +999,10 @@ mod tests {
             Err(RuntimeError::Cancelled)
         ));
         let (warmed, advanced, quiescent) = observer.join().unwrap();
-        assert!(warmed,"every observed peer must have executed before the commit");
+        assert!(
+            warmed,
+            "every observed peer must have executed before the commit"
+        );
         assert!(
             advanced,
             "an unrelated VM stopped during the mapping commit"

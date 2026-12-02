@@ -46,7 +46,9 @@ impl View {
         }
         let base = address & 0x00ff_ffff_ffff_f000;
         let frame = self.shared_native_frame(base, !write, write)?;
-        if self.raw_frame(frame) { return None; }
+        if self.raw_frame(frame) {
+            return None;
+        }
         let page = frame.bytes.mutable()?;
         let mut guard = page.raw_lock(0, PAGE_SIZE as usize);
         let mut export = guard.native_ram(write)?;
@@ -296,11 +298,9 @@ mod tests {
         assert!(!unsafe { &*export.unmonitored }.load(Ordering::Relaxed));
         held.fetch_and(!1, Ordering::Release);
         v.write_array(0x40000, 7u64.to_le_bytes()).unwrap();
-        assert!(
-            !peer
-                .exclusive_write(0x40000, &9u64.to_le_bytes(), Some(token))
-                .unwrap()
-        );
+        assert!(!peer
+            .exclusive_write(0x40000, &9u64.to_le_bytes(), Some(token))
+            .unwrap());
         assert!(unsafe { v.cpu_native_shared_page(0x40000, true) }.is_none());
     }
     #[test]
@@ -322,14 +322,12 @@ mod tests {
         let mut first = [0; 8];
         let overlapping = peer.exclusive_read(0x40000, &mut first).unwrap();
         assert_eq!(u64::from_le_bytes(first), 1);
-        assert!(
-            peer.exclusive_write(0x40000, &2u64.to_le_bytes(), Some(overlapping))
-                .unwrap()
-        );
-        assert!(
-            peer.exclusive_write(0x40040, &3u64.to_le_bytes(), Some(disjoint))
-                .unwrap()
-        );
+        assert!(peer
+            .exclusive_write(0x40000, &2u64.to_le_bytes(), Some(overlapping))
+            .unwrap());
+        assert!(peer
+            .exclusive_write(0x40040, &3u64.to_le_bytes(), Some(disjoint))
+            .unwrap());
         // Every later ordinary writer sees revocation and uses the canonical
         // row invalidation protocol instead of retaining the earlier permit.
         assert!(unsafe { v.cpu_native_shared_page(0x40000, true) }.is_none());
@@ -407,18 +405,16 @@ mod tests {
         }
         let mut too_wide = range(0x40000);
         too_wide.length = 5 * PAGE_SIZE as usize;
-        assert!(
-            unsafe { v.cpu_native_shared_batch::<()>(&[too_wide], |_| panic!("oversized batch")) }
-                .is_none()
-        );
+        assert!(unsafe {
+            v.cpu_native_shared_batch::<()>(&[too_wide], |_| panic!("oversized batch"))
+        }
+        .is_none());
         let mut bytes = [0; 8];
         v.exclusive_read(0x40000, &mut bytes).unwrap();
-        assert!(
-            unsafe {
-                v.cpu_native_shared_batch::<()>(&[range(0x40000)], |_| panic!("monitored batch"))
-            }
-            .is_none()
-        );
+        assert!(unsafe {
+            v.cpu_native_shared_batch::<()>(&[range(0x40000)], |_| panic!("monitored batch"))
+        }
+        .is_none());
     }
 }
 
@@ -455,34 +451,29 @@ mod region_monitor_tests {
         ];
         // SAFETY: exact certified intervals under their original unioned region
         // ownership. No Rust byte references or access outside these 8B ranges.
-        assert!(
-            unsafe {
-                v.cpu_native_shared_batch(&ranges, |p| {
-                    let mut local = [0; 8];
-                    crate::raw::copy(p[0] as *const u8, local.as_mut_ptr(), 8);
-                    crate::raw::copy(local.as_ptr(), p[1] as *mut u8, 8);
-                })
-            }
-            .is_some()
-        );
+        assert!(unsafe {
+            v.cpu_native_shared_batch(&ranges, |p| {
+                let mut local = [0; 8];
+                crate::raw::copy(p[0] as *const u8, local.as_mut_ptr(), 8);
+                crate::raw::copy(local.as_ptr(), p[1] as *mut u8, 8);
+            })
+        }
+        .is_some());
         assert_eq!(v.read_array::<8>(base + 64), Ok(7u64.to_le_bytes()));
-        assert!(
-            v.exclusive_write(base, &8u64.to_le_bytes(), Some(token))
-                .unwrap()
-        );
+        assert!(v
+            .exclusive_write(base, &8u64.to_le_bytes(), Some(token))
+            .unwrap());
         let denied = [NativeBatchRange {
             address: base,
             length: 8,
             read: false,
             write: true,
         }];
-        assert!(
-            unsafe {
-                v.cpu_native_shared_batch::<()>(&denied, |_| {
-                    panic!("monitored bytes must not reach raw callback")
-                })
-            }
-            .is_none()
-        );
+        assert!(unsafe {
+            v.cpu_native_shared_batch::<()>(&denied, |_| {
+                panic!("monitored bytes must not reach raw callback")
+            })
+        }
+        .is_none());
     }
 }

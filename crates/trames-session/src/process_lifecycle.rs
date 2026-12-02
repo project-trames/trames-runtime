@@ -661,14 +661,17 @@ impl<C: Cpu> Lifecycle<C> {
         views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
         registry: &mut trames_memory::parallel::Registry,
     ) {
-        let mut groups = BTreeMap::<u64, (usize, Vec<&mut trames_memory::parallel::View>, bool)>::new();
+        let mut groups =
+            BTreeMap::<u64, (usize, Vec<&mut trames_memory::parallel::View>, bool)>::new();
         for (id, _, view) in views {
             let task = self.tasks.handle(id).expect("admitted task");
             let state = task.read();
             let (identity, owners) = state.memory.coordinator_ownership();
             let raw = state.cpu.shared_raw_memory();
             drop(state);
-            let group = groups.entry(identity).or_insert_with(|| (owners, Vec::new(), true));
+            let group = groups
+                .entry(identity)
+                .or_insert_with(|| (owners, Vec::new(), true));
             group.2 &= raw;
             group.0 = owners;
             group.1.push(view.as_mut());
@@ -681,7 +684,13 @@ impl<C: Cpu> Lifecycle<C> {
             // its CPU/service actors are paused and original task/mm permits
             // exclude metadata access. The View API rejects external borrows,
             // mismatched snapshots and unsafe mutable/shared frame admission.
-            if unsafe { if raw { trames_memory::parallel::View::try_shared_raw_epoch(&mut views) } else { trames_memory::parallel::View::try_private_epoch(&mut views) } } {
+            if unsafe {
+                if raw {
+                    trames_memory::parallel::View::try_shared_raw_epoch(&mut views)
+                } else {
+                    trames_memory::parallel::View::try_private_epoch(&mut views)
+                }
+            } {
                 if views.len() == 1 {
                     registry.metrics.exclusive_private_views += 1;
                 } else {

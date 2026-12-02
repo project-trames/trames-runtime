@@ -2,8 +2,8 @@
 //! Recover only our exact scalar memory instructions inside a live arena.
 use super::host::WINDOW;
 use std::sync::{
-    OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
+    OnceLock,
 };
 
 const MAX_WINDOWS: usize = 32768;

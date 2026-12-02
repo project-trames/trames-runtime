@@ -3,12 +3,12 @@
 use crate::PAGE_SIZE;
 use std::{
     cell::UnsafeCell,
-    sync::OnceLock,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::OnceLock,
 };
 
-mod stripes;
 mod staged;
+mod stripes;
 
 const REGION: usize = 64;
 const PAGE: usize = PAGE_SIZE as usize;
@@ -373,7 +373,9 @@ impl MutablePage {
         } else {
             if matches!(self.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_none()) {
                 allocate(None)?
-            } else { guard.with_read(0, PAGE, |bytes| allocate(Some(bytes)))? }
+            } else {
+                guard.with_read(0, PAGE, |bytes| allocate(Some(bytes)))?
+            }
         };
         assert!(!storage.pointer().is_null());
         // SAFETY: the full byte lock excludes all readers/writers; the caller
@@ -424,12 +426,10 @@ impl MutablePage {
     pub unsafe fn from_resource_mapping(mapping: crate::SharedMapping) -> Self {
         let revision = mapping.external_revision.clone();
         let resource = std::sync::Arc::new(mapping);
-        assert!(
-            resource
-                .allocation_offset()
-                .checked_add(PAGE)
-                .is_some_and(|end| end <= resource.allocation_len())
-        );
+        assert!(resource
+            .allocation_offset()
+            .checked_add(PAGE)
+            .is_some_and(|end| end <= resource.allocation_len()));
         let mut page = Self::with_storage(Bytes::External {
             pointer: resource.pointer() as usize,
             _owner: resource.clone(),
@@ -544,18 +544,33 @@ impl MutablePage {
             }
         }
     }
-    pub(super) fn raw_compatible(&self) -> bool { self.raw.load(Ordering::Relaxed) }
+    pub(super) fn raw_compatible(&self) -> bool {
+        self.raw.load(Ordering::Relaxed)
+    }
     pub(super) fn supports_raw(&self) -> bool {
-        self.raw_compatible() && !self.has_reservations()
-            && matches!(self.storage(), Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_))
+        self.raw_compatible()
+            && !self.has_reservations()
+            && matches!(
+                self.storage(),
+                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
+            )
     }
     /// All byte actors are idle and no legacy atomic callback can execute in
     /// this admitted epoch. Permanent staging prevents future guest references.
     pub(super) unsafe fn prepare_raw(&self) -> bool {
-        if self.raw_compatible() || self.unmaterialized_zero() || self.has_reservations()
+        if self.raw_compatible()
+            || self.unmaterialized_zero()
+            || self.has_reservations()
             || !(self.storage().as_ptr() as usize).is_multiple_of(16)
-            || !matches!(self.storage(), Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)) { return false; }
-        self.raw.store(true, Ordering::Relaxed); true
+            || !matches!(
+                self.storage(),
+                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
+            )
+        {
+            return false;
+        }
+        self.raw.store(true, Ordering::Relaxed);
+        true
     }
     pub(super) unsafe fn raw_read_borrow(&self, offset: usize, len: usize) -> Guard<'_> {
         Guard::new(self, mask(offset, len), 6)
@@ -563,26 +578,40 @@ impl MutablePage {
     pub(super) unsafe fn raw_borrow(&self, offset: usize, len: usize) -> Guard<'_> {
         // The frozen epoch pins this allocation; this is a cold capability,
         // not a region lock or an ordinary access counter.
-        unsafe { self.writer().begin(); }
+        unsafe {
+            self.writer().begin();
+        }
         Guard::new(self, mask(offset, len), 5)
     }
     pub(crate) fn writer(&self) -> crate::PageWriter {
-        crate::PageWriter { active: &self.writers, version: &self.version }
+        crate::PageWriter {
+            active: &self.writers,
+            version: &self.version,
+        }
     }
     pub(crate) fn data_token(&self) -> Option<(u64, u64, u64)> {
         // The full original guard serializes rearming with checked writers.
         // Live cached raw writers are represented by their slice-scoped grant.
         // Observation is optional: do not spin behind a live byte callback.
         let regions = if let Some(stripes) = self.stripes() {
-            if !stripes.try_lock(u64::MAX) { return None; }
+            if !stripes.try_lock(u64::MAX) {
+                return None;
+            }
             Regions::new(self, u64::MAX, true)
         } else {
-            self.held.compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed).ok()?;
+            self.held
+                .compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
+                .ok()?;
             Regions::new(self, u64::MAX, false)
         };
         let _guard = regions.into_bytes();
-        if self.writers.load(Ordering::Acquire) != 0 || self.has_external_revision()
-            || !matches!(self.storage(), Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)) {
+        if self.writers.load(Ordering::Acquire) != 0
+            || self.has_external_revision()
+            || !matches!(
+                self.storage(),
+                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
+            )
+        {
             return None;
         }
         let observation = &self.observation;
@@ -634,14 +663,21 @@ impl MutablePage {
     /// Backend is the checked row's immutable epoch-qualified selection. No
     /// backend publication may occur until the whole cohort retires/invalidates.
     #[inline(always)]
-    pub(super) unsafe fn raw_lock_cached(&self, offset: usize, len: usize, striped: bool) -> RawGuard<'_> {
+    pub(super) unsafe fn raw_lock_cached(
+        &self,
+        offset: usize,
+        len: usize,
+        striped: bool,
+    ) -> RawGuard<'_> {
         let mask = mask(offset, len);
         let regions = if striped {
             // SAFETY: selected stripe capability was filled while this same
             // immutable physical backend was present and remains pinned.
             let stripes = unsafe { self.stripes().unwrap_unchecked() };
             self.lock_stripes(stripes, mask)
-        } else { self.lock_regions_word(mask) };
+        } else {
+            self.lock_regions_word(mask)
+        };
         Self::raw_regions(regions)
     }
     #[inline(always)]
@@ -682,7 +718,11 @@ impl MutablePage {
             raw: AtomicBool::new(false),
             writers: AtomicU32::new(0),
             identity: crate::new_backing_identity(),
-            observation: Observation { enabled: AtomicBool::new(false), dirty: AtomicBool::new(false), epoch: AtomicU64::new(0) },
+            observation: Observation {
+                enabled: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+                epoch: AtomicU64::new(0),
+            },
             version: AtomicU64::new(0),
             held: AtomicU64::new(0),
             stripes: UnsafeCell::new(None),
@@ -778,7 +818,10 @@ impl MutablePage {
     /// native loan, retained pin or other VM may access this physical page.
     /// No old lock-domain operation can resume after publishing this backend.
     pub(super) unsafe fn prepare_stripes(&self) -> bool {
-        if !matches!(self.storage(), Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }) {
+        if !matches!(
+            self.storage(),
+            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }
+        ) {
             // Existing external/hardware actors have a separate lifetime gate;
             // never switch their currently published lock backend here.
             return false;
@@ -809,7 +852,9 @@ impl MutablePage {
             self.held.fetch_and(!mask, Ordering::Release);
         }
     }
-    pub(super) fn is_striped(&self) -> bool { self.stripes().is_some() }
+    pub(super) fn is_striped(&self) -> bool {
+        self.stripes().is_some()
+    }
     #[inline(always)]
     fn lock_stripes<'a>(&'a self, stripes: &stripes::Stripes, mask: u64) -> Regions<'a> {
         stripes.lock(mask);
@@ -819,8 +864,11 @@ impl MutablePage {
     }
     #[inline(always)]
     fn lock_regions(&self, mask: u64) -> Regions<'_> {
-        if let Some(stripes) = self.stripes() { self.lock_stripes(stripes, mask) }
-        else { self.lock_regions_word(mask) }
+        if let Some(stripes) = self.stripes() {
+            self.lock_stripes(stripes, mask)
+        } else {
+            self.lock_regions_word(mask)
+        }
     }
     #[inline(always)]
     fn lock_regions_word(&self, mask: u64) -> Regions<'_> {
@@ -896,7 +944,8 @@ impl<'a> Regions<'a> {
 impl Drop for Regions<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.page().unlock_regions(self.mask, self.page.addr() & 4 != 0);
+        self.page()
+            .unlock_regions(self.mask, self.page.addr() & 4 != 0);
     }
 }
 
@@ -952,7 +1001,9 @@ impl RawGuard<'_> {
             read: pointer,
             write: if write { pointer } else { 0 },
             held: &page.held,
-            stripes: page.stripes().map_or(std::ptr::null(), stripes::Stripes::pointer),
+            stripes: page
+                .stripes()
+                .map_or(std::ptr::null(), stripes::Stripes::pointer),
             unmonitored: &page.unmonitored,
             version: &page.version,
             writer: page.writer(),
@@ -1009,7 +1060,11 @@ impl<'a> Guard<'a> {
             storage.begin_host_access();
             pointer = pointer.map_addr(|at| at | 3);
         }
-        Self { page: pointer, mask: regions.mask, _owner: std::marker::PhantomData }
+        Self {
+            page: pointer,
+            mask: regions.mask,
+            _owner: std::marker::PhantomData,
+        }
     }
     fn new(page: &'a MutablePage, mask: u64, mut mode: usize) -> Self {
         if mode == 0 {
@@ -1100,14 +1155,22 @@ impl<'a> Guard<'a> {
             Bytes::Mapped { owner, offset, .. } => {
                 SoftwarePointer::Ready(owner.kernel.as_ptr().wrapping_add(*offset).cast_const())
             }
-            Bytes::Zero(zero) => zero.storage.get().map_or(SoftwarePointer::PendingZero,
-                |bytes| SoftwarePointer::Ready(bytes.pointer().cast::<u8>())),
+            Bytes::Zero(zero) => zero
+                .storage
+                .get()
+                .map_or(SoftwarePointer::PendingZero, |bytes| {
+                    SoftwarePointer::Ready(bytes.pointer().cast::<u8>())
+                }),
             _ => SoftwarePointer::Unsupported,
         }
     }
     pub(super) fn read_pointer(&self, offset: usize, len: usize) -> *const u8 {
         self.covers(offset, len);
-        self.page().storage().as_ptr().cast::<u8>().wrapping_add(offset)
+        self.page()
+            .storage()
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(offset)
     }
     /// Checked ordinary transfer without constructing a reference into RAM.
     #[inline]
@@ -1115,8 +1178,13 @@ impl<'a> Guard<'a> {
         self.covers(offset, out.len());
         // SAFETY: original complete region/hardware ownership and exact bounds;
         // output retains its caller's existing exclusive ownership.
-        unsafe { crate::raw::copy(self.page().storage().as_ptr().cast::<u8>().add(offset),
-            out.as_mut_ptr(), out.len()) };
+        unsafe {
+            crate::raw::copy(
+                self.page().storage().as_ptr().cast::<u8>().add(offset),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
     }
     #[inline]
     pub(super) fn copy_write_from(&mut self, offset: usize, input: &[u8]) {
@@ -1124,12 +1192,23 @@ impl<'a> Guard<'a> {
         self.covers(offset, input.len());
         // SAFETY: original writable ownership and nonoverlapping caller input; first-zero
         // materialization keeps its existing OnceLock and charge admission.
-        unsafe { crate::raw::copy(input.as_ptr(),
-            self.page().storage().write_ptr(&self.page().unmaterialized).add(offset), input.len()) };
+        unsafe {
+            crate::raw::copy(
+                input.as_ptr(),
+                self.page()
+                    .storage()
+                    .write_ptr(&self.page().unmaterialized)
+                    .add(offset),
+                input.len(),
+            )
+        };
     }
     #[inline]
     pub fn read(&self, offset: usize, len: usize) -> &[u8] {
-        debug_assert!(!matches!(self.page.addr() & 7, 5 | 6), "raw epoch RAM requires staged callbacks");
+        debug_assert!(
+            !matches!(self.page.addr() & 7, 5 | 6),
+            "raw epoch RAM requires staged callbacks"
+        );
         self.covers(offset, len);
         // SAFETY: UnsafeCell is transparent over u8; bounds and ownership of
         // every touched region were checked. The reference ends before unlock.
@@ -1140,10 +1219,16 @@ impl<'a> Guard<'a> {
     fn write_pointer(&mut self, offset: usize, len: usize) -> *mut u8 {
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, len);
-        self.page().storage().write_ptr(&self.page().unmaterialized).wrapping_add(offset)
+        self.page()
+            .storage()
+            .write_ptr(&self.page().unmaterialized)
+            .wrapping_add(offset)
     }
     pub fn write(&mut self, offset: usize, len: usize) -> &mut [u8] {
-        debug_assert!(!matches!(self.page.addr() & 7, 5 | 6), "raw epoch RAM requires staged callbacks");
+        debug_assert!(
+            !matches!(self.page.addr() & 7, 5 | 6),
+            "raw epoch RAM requires staged callbacks"
+        );
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, len);
         // SAFETY: the live exclusive region mask excludes every overlapping
@@ -1168,7 +1253,9 @@ impl<'a> Guard<'a> {
             let ptr = self.page().storage().write_ptr(&self.page().unmaterialized);
             if self.page().raw_compatible() {
                 crate::raw::move_bytes(ptr.add(source), ptr.add(destination), len);
-            } else { std::ptr::copy(ptr.add(source), ptr.add(destination), len); }
+            } else {
+                std::ptr::copy(ptr.add(source), ptr.add(destination), len);
+            }
         }
     }
     pub fn reservation(&self, slot: usize) -> u64 {
@@ -1301,7 +1388,11 @@ impl<'a> Guard<'a> {
 }
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        if self.page.addr() & 7 == 5 { unsafe { self.page().writer().end(); } }
+        if self.page.addr() & 7 == 5 {
+            unsafe {
+                self.page().writer().end();
+            }
+        }
         if self.page.addr() & 3 == 3 {
             if let Bytes::Hardware(storage) = self.page().storage() {
                 // Scoped callbacks can write or unwind; conservatively publish
@@ -1311,7 +1402,8 @@ impl Drop for Guard<'_> {
             }
         }
         if self.is_locked() {
-            self.page().unlock_regions(self.mask, self.page.addr() & 4 != 0);
+            self.page()
+                .unlock_regions(self.mask, self.page.addr() & 4 != 0);
         }
     }
 }
@@ -1440,7 +1532,7 @@ mod tests {
         assert_ne!(page.lock(0, 16).reservation(0), token);
     }
     use std::{
-        sync::{Arc, mpsc},
+        sync::{mpsc, Arc},
         time::Duration,
     };
 
@@ -1515,7 +1607,10 @@ mod scalar_layout_tests {
         let gate = std::mem::offset_of!(MutablePage, unmonitored);
         let storage_end = std::mem::offset_of!(MutablePage, bytes) + std::mem::size_of::<Bytes>();
         let stripes = std::mem::offset_of!(MutablePage, stripes);
-        assert!(held - stripes >= 128, "backend lookup must not read the contended held line");
+        assert!(
+            held - stripes >= 128,
+            "backend lookup must not read the contended held line"
+        );
         assert!(held - monitors >= 128);
         assert!(held - gate >= 128);
         assert!(held - storage_end >= 63);

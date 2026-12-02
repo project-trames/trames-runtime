@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::tests::{kernel, process};
 use super::*;
-use trames_memory::{PAGE_SIZE, Permissions};
+use trames_memory::{Permissions, PAGE_SIZE};
 
 fn words<C: Cpu>(p: &mut Process<C>, at: u64, code: &[u32]) {
     p.memory
@@ -205,14 +205,13 @@ fn faulting_source_setname_keeps_the_original_comm_and_completes_once() {
     }
     k.processes.insert(1, root);
     k.processes.insert(2, peer);
-    assert!(
-        k.parallel_epoch(
+    assert!(k
+        .parallel_epoch(
             &mut trames_linux::CapturedOutput::default(),
             1_000_000,
             true
         )
-        .unwrap()
-    );
+        .unwrap());
     let root = k.processes.read(&1);
     assert_eq!(root.cpu.x(19), 0u64.wrapping_sub(14));
     assert_eq!(root.cpu.x(20), 0);
@@ -348,10 +347,9 @@ fn common_prctl_controls_use_the_original_worker_task_and_saved_auxv() {
         k.processes.insert(1, root);
         for _ in 0..128 {
             let limit = k.instructions + 100_000;
-            assert!(
-                k.parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
-                    .unwrap()
-            );
+            assert!(k
+                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                .unwrap());
             if k.processes.read(&1).memory.read_array::<4>(0x2800).unwrap() == 1u32.to_le_bytes() {
                 break;
             }

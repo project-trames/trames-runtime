@@ -600,12 +600,10 @@ impl Memory {
         if snapshot.dirty_pages.len() < self.frames.len().div_ceil(64) {
             // All worker writes have been committed. A new bitmap changes no
             // page identity or exclusive-monitor generation.
-            debug_assert!(
-                snapshot
-                    .dirty_pages
-                    .iter()
-                    .all(|word| word.load(Ordering::Relaxed) == 0)
-            );
+            debug_assert!(snapshot
+                .dirty_pages
+                .iter()
+                .all(|word| word.load(Ordering::Relaxed) == 0));
             snapshot.dirty_pages = (0..self.frames.len().div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect();

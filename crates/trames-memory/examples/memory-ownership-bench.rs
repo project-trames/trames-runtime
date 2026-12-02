@@ -7,8 +7,8 @@ use std::{
     time::Instant,
 };
 use trames_memory::{
-    CpuMemory, Memory, NativeMemory, PAGE_SIZE, Permissions,
     parallel::{Registry, View},
+    CpuMemory, Memory, NativeMemory, Permissions, PAGE_SIZE,
 };
 const BASE: u64 = 0x100000;
 fn mapped(bytes: usize) -> Memory {
@@ -166,8 +166,11 @@ fn parallel_case(workers: usize, n: usize, shared: bool, raw: bool) {
     // SAFETY: the complete execution set is idle here; source remains idle
     // until every worker joins. Same original ownership API as the scheduler.
     assert!(unsafe {
-        if raw { View::try_shared_raw_epoch(&mut views.iter_mut().collect::<Vec<_>>()) }
-        else { View::try_private_epoch(&mut views.iter_mut().collect::<Vec<_>>()) }
+        if raw {
+            View::try_shared_raw_epoch(&mut views.iter_mut().collect::<Vec<_>>())
+        } else {
+            View::try_private_epoch(&mut views.iter_mut().collect::<Vec<_>>())
+        }
     });
     let gate = Arc::new(Barrier::new(workers + 1));
     let joins: Vec<_> = views

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::direct::file::copyout_tests::{Deferred, install};
-use trames_memory::{Memory, PAGE_SIZE, Permissions};
+use crate::direct::file::copyout_tests::{install, Deferred};
+use trames_memory::{Memory, Permissions, PAGE_SIZE};
 use trames_vfs::{KeyOperation, KeyResult};
 fn memory() -> (Memory, Arc<Deferred>) {
     let mut memory = Memory::default();
@@ -143,11 +143,9 @@ fn key_description_holds_original_key_until_copy_success_error_or_cancel() {
         keys.join(&registry, &credentials, Some(b"later".to_vec()))
             .unwrap();
         let observer = SessionKeys::default();
-        assert!(
-            observer
-                .access(&registry, &credentials, id as i32, KeyOperation::Describe)
-                .is_ok()
-        );
+        assert!(observer
+            .access(&registry, &credentials, id as i32, KeyOperation::Describe)
+            .is_ok());
         memory.write(0x2ff8, &[0x77; 8]).unwrap();
         if mode == 1 {
             memory.unmap(0x3000, PAGE_SIZE).unwrap();
@@ -331,11 +329,9 @@ fn bare_exit_releases_original_key_copy_and_group_exit_cancels_other_metadata_ca
         keys.join(&registry, &credentials, Some(b"later".to_vec()))
             .unwrap();
         let observer = SessionKeys::default();
-        assert!(
-            observer
-                .access(&registry, &credentials, id as i32, KeyOperation::Describe)
-                .is_ok()
-        );
+        assert!(observer
+            .access(&registry, &credentials, id as i32, KeyOperation::Describe)
+            .is_ok());
         cpu.registers[..6].copy_from_slice(&[16, 0x3000, 0, 0, 0, 0]);
         cpu.registers[8] = 167;
         assert_eq!(

@@ -6,8 +6,8 @@ use std::{
     time::Instant,
 };
 use trames_memory::{
-    CpuMemory, Memory, NativeMemory, PAGE_SIZE, Permissions,
     parallel::{Registry, View},
+    CpuMemory, Memory, NativeMemory, Permissions, PAGE_SIZE,
 };
 const BASE: u64 = 0x100000;
 fn mapped(bytes: usize) -> Memory {

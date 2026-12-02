@@ -603,8 +603,11 @@ impl Registry {
                     let count = (limit - offset)
                         .min((PAGE_SIZE - la % PAGE_SIZE) as usize)
                         .min((PAGE_SIZE - ra % PAGE_SIZE) as usize);
-                    let (value, ld, rd) = unsafe { memory.with_read_pair_pointer(la, ra, count,
-                        |left, right| raw_reads::compare(left, right, count, function != 4)) }?;
+                    let (value, ld, rd) = unsafe {
+                        memory.with_read_pair_pointer(la, ra, count, |left, right| {
+                            raw_reads::compare(left, right, count, function != 4)
+                        })
+                    }?;
                     self.record_read(count, ld);
                     self.record_read(count, rd);
                     if let Some(value) = value {
@@ -626,8 +629,11 @@ impl Registry {
                 while offset < limit {
                     let address = (dst & 0x00ffffffffffffff) + offset as u64;
                     let count = (limit - offset).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
-                    let (index, direct) =
-                        unsafe { memory.with_read_pointer(address, count, |pointer| raw_reads::first_zero(pointer, count)) }?;
+                    let (index, direct) = unsafe {
+                        memory.with_read_pointer(address, count, |pointer| {
+                            raw_reads::first_zero(pointer, count)
+                        })
+                    }?;
                     self.record_read(count, direct);
                     if let Some(index) = index {
                         return done((offset + index) as u64);
@@ -650,9 +656,13 @@ impl Registry {
                         let at = (dst & 0x00ffffffffffffff) + offset as u64;
                         (offset, remaining.min((PAGE_SIZE - at % PAGE_SIZE) as usize))
                     };
-                    let (index, direct) = unsafe { memory.with_read_pointer(
-                        (dst & 0x00ffffffffffffff) + offset as u64, count,
-                        |pointer| raw_reads::byte(pointer, count, src as u8, function == 7)) }?;
+                    let (index, direct) = unsafe {
+                        memory.with_read_pointer(
+                            (dst & 0x00ffffffffffffff) + offset as u64,
+                            count,
+                            |pointer| raw_reads::byte(pointer, count, src as u8, function == 7),
+                        )
+                    }?;
                     self.record_read(count, direct);
                     if let Some(index) = index {
                         return done(dst.wrapping_add((offset + index) as u64));
@@ -708,7 +718,10 @@ mod tests {
         let mut memory = memory(3);
         let mut registry = Registry::default();
         assert_eq!(
-            registry.invoke(&mut memory, 0x100c, PROFILE, 3, [1, 255, 0]).unwrap().value,
+            registry
+                .invoke(&mut memory, 0x100c, PROFILE, 3, [1, 255, 0])
+                .unwrap()
+                .value,
             1
         );
         assert_eq!(registry.metrics.faults, 0);

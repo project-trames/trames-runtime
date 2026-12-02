@@ -276,7 +276,10 @@ impl Instruction {
             // Pending virtual HLT has no memory effects. The engine handler
             // classifies/retire loans before invocation; final exits still drop
             // the owning slice loan, including unsupported-call faults.
-            Op::FallbackPure { memory: false, code_sync: false }
+            Op::FallbackPure {
+                memory: false,
+                code_sync: false,
+            }
         } else if word == 0xd503201f {
             Op::Nop
         } else if word & 0xffe0001f == 0xd4000001 {
@@ -754,12 +757,18 @@ impl CodePage {
         // The reached HLT proves the three MOVs are in this executable page.
         // Fusing those MOVs is valid even if the following RET is later changed;
         // Registry still authorizes the complete five-word stub before effects.
-        if word == 0xd44a8a40 && slot >= 3 &&
-            self.instructions[slot-3..=slot].iter().all(|row| row.generation == self.generation) {
-            let words = &self.words[slot-3..=slot];
-            if words[0] & !0x1fffe0 == 0xd2800010 && words[1] == 0xf2a00030 &&
-                words[2] & !0x1fffe0 == 0xd2800011 {
-                self.instructions[slot-3].native_stub(((words[2] >> 5) & 0xffff) as u16);
+        if word == 0xd44a8a40
+            && slot >= 3
+            && self.instructions[slot - 3..=slot]
+                .iter()
+                .all(|row| row.generation == self.generation)
+        {
+            let words = &self.words[slot - 3..=slot];
+            if words[0] & !0x1fffe0 == 0xd2800010
+                && words[1] == 0xf2a00030
+                && words[2] & !0x1fffe0 == 0xd2800011
+            {
+                self.instructions[slot - 3].native_stub(((words[2] >> 5) & 0xffff) as u16);
             }
         }
         // Form pairs only from words that have actually executed.
@@ -983,23 +992,41 @@ impl Cpu {
         cache: &mut Cache,
         cooperative: bool,
     ) -> SliceOutcome {
-        self.execute_cached_native(memory, budget, cache, cooperative, &mut trames_engine::DeferredNative)
+        self.execute_cached_native(
+            memory,
+            budget,
+            cache,
+            cooperative,
+            &mut trames_engine::DeferredNative,
+        )
     }
-    pub(super) fn run_worker_native<H: trames_engine::NativeHandler<trames_memory::parallel::View>>(
-        &mut self, engine: &mut super::Engine, memory: &mut trames_memory::parallel::View,
-        budget: u64, cooperative: bool, handler: &mut H,
+    pub(super) fn run_worker_native<
+        H: trames_engine::NativeHandler<trames_memory::parallel::View>,
+    >(
+        &mut self,
+        engine: &mut super::Engine,
+        memory: &mut trames_memory::parallel::View,
+        budget: u64,
+        cooperative: bool,
+        handler: &mut H,
     ) -> SliceOutcome {
         if !self.decoded.slots.is_empty() {
-            self.decoded.slots = Vec::new(); self.decoded.data = None;
+            self.decoded.slots = Vec::new();
+            self.decoded.data = None;
         }
         engine.decoded.stats = self.decoded.stats;
-        let result = self.execute_cached_native(memory, budget, &mut engine.decoded, cooperative, handler);
+        let result =
+            self.execute_cached_native(memory, budget, &mut engine.decoded, cooperative, handler);
         self.decoded.stats = engine.decoded.stats;
         result
     }
     fn execute_cached_native<M: CpuMemory, H: trames_engine::NativeHandler<M>>(
-        &mut self, memory: &mut M, budget: u64, cache: &mut Cache,
-        cooperative: bool, handler: &mut H,
+        &mut self,
+        memory: &mut M,
+        budget: u64,
+        cache: &mut Cache,
+        cooperative: bool,
+        handler: &mut H,
     ) -> SliceOutcome {
         // Initialize once per execution slice, outside hot code-page lookups.
         if cache.slots.is_empty() && budget != 0 {
@@ -1071,19 +1098,48 @@ impl Cpu {
             ) {
                 TailExit::Page(count) => executed = count,
                 TailExit::Stop(outcome) => {
-                    let SliceOutcome::NativeCall { instructions, pc, module, function } = outcome else { return outcome; };
-                    if !self.execution.native_stub_fusion || !handler.enabled() { return outcome; }
-                    let call = trames_engine::NativeCall { pc, module, function,
-                        args: [self.x(0), self.x(1), self.x(2)] };
-                    if !handler.read_only(call) { if let Some(data) = data { data.clear(); } }
+                    let SliceOutcome::NativeCall {
+                        instructions,
+                        pc,
+                        module,
+                        function,
+                    } = outcome
+                    else {
+                        return outcome;
+                    };
+                    if !self.execution.native_stub_fusion || !handler.enabled() {
+                        return outcome;
+                    }
+                    let call = trames_engine::NativeCall {
+                        pc,
+                        module,
+                        function,
+                        args: [self.x(0), self.x(1), self.x(2)],
+                    };
+                    if !handler.read_only(call) {
+                        if let Some(data) = data {
+                            data.clear();
+                        }
+                    }
                     self.clear_exclusive();
-                    let Some(value) = handler.invoke(memory, call) else { return outcome; };
-                    self.set_x(0, value.value); self.set_x(1, u64::from(value.fallback));
+                    let Some(value) = handler.invoke(memory, call) else {
+                        return outcome;
+                    };
+                    self.set_x(0, value.value);
+                    self.set_x(1, u64::from(value.fallback));
                     self.pc = pc.wrapping_add(4);
                     executed = instructions + 1;
-                    if !value.fallback && self.native_return(memory, budget.saturating_sub(executed)) { executed += 1; }
+                    if !value.fallback
+                        && self.native_return(memory, budget.saturating_sub(executed))
+                    {
+                        executed += 1;
+                    }
                     native_calls += 1;
-                    if native_calls == 32 { return SliceOutcome::Yield { instructions: executed }; }
+                    if native_calls == 32 {
+                        return SliceOutcome::Yield {
+                            instructions: executed,
+                        };
+                    }
                 }
             }
         }

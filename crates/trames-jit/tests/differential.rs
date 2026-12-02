@@ -1389,9 +1389,14 @@ fn backing_callbacks_see_host_fp_environment_and_cannot_pollute_guest_status() {
         let _host = trames_host_compute::Scope::new(1 << 22, 0x10);
         let mut bytes = vec![0; PAGE_SIZE as usize];
         bytes[..8].copy_from_slice(&123u64.to_le_bytes());
-        let backing = Arc::new(Backing { bytes: Mutex::new(bytes), version: AtomicU64::new(0), fail });
+        let backing = Arc::new(Backing {
+            bytes: Mutex::new(bytes),
+            version: AtomicU64::new(0),
+            fail,
+        });
         let mut m = memory(&[0xf9400020, 0xf9000420, 0xd4000001]); // LDR; STR +8; SVC
-        m.map_backed(0x10000, vec![backing.clone()], true, Permissions::RW, false).unwrap();
+        m.map_backed(0x10000, vec![backing.clone()], true, Permissions::RW, false)
+            .unwrap();
         let mut c = Cpu::new(0x1000, 0);
         let mut state = initial();
         state.registers[1] = 0x10000;

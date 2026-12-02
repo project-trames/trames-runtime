@@ -1197,12 +1197,22 @@ fn all_blocked_related_accepts_are_adopted_without_an_interactive_service() {
     let _b = std::net::TcpStream::connect(address).unwrap();
     // Both retained accepts must finish their guest copyout; a fixed pair of
     // cohort budgets does not guarantee either pinned actor has run its store.
-    let until=Instant::now()+Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(10);
     loop {
-        let limit=k.instructions+1_000_000;
-        assert!(k.parallel_epoch(&mut trames_linux::CapturedOutput::default(),limit,true).unwrap());
-        if k.processes.values().all(|p|p.memory.read_u64(0x1800).unwrap()!=u64::MAX) {break;}
-        assert!(Instant::now()<until,"both accepted operations must complete");
+        let limit = k.instructions + 1_000_000;
+        assert!(k
+            .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+            .unwrap());
+        if k.processes
+            .values()
+            .all(|p| p.memory.read_u64(0x1800).unwrap() != u64::MAX)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "both accepted operations must complete"
+        );
     }
     for p in k.processes.values() {
         assert!(p.memory.read_u64(0x1800).unwrap() < MAX_FDS as u64);

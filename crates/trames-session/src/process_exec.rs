@@ -1380,7 +1380,10 @@ impl<C: Cpu> Image<C> {
         let c = &self.linux.vfs.credentials;
         let base = self.cpu.sp()
             + 8 * (3 + self.linux.arguments.len() + self.linux.environment.len()) as u64;
-        for (index, pair) in Arc::make_mut(&mut self.linux.auxiliary).chunks_exact_mut(16).enumerate() {
+        for (index, pair) in Arc::make_mut(&mut self.linux.auxiliary)
+            .chunks_exact_mut(16)
+            .enumerate()
+        {
             let value = match u64::from_le_bytes(pair[..8].try_into().unwrap()) {
                 11 => c.uid as u64,
                 12 => c.euid as u64,

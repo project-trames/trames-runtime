@@ -56,35 +56,69 @@ impl View {
         let end = Memory::end(address, len as u64)?;
         for base in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
             let frame = self.frame(base.max(address), access)?;
-            if !self.raw_frame(frame) { return Ok(false); }
-            if access == Access::Write { self.ensure_resident(frame, base.max(address))?; }
+            if !self.raw_frame(frame) {
+                return Ok(false);
+            }
+            if access == Access::Write {
+                self.ensure_resident(frame, base.max(address))?;
+            }
         }
         Ok(true)
     }
-    unsafe fn copy_raw_cohort(&self, destination: u64, source: u64, len: usize, copy: unsafe fn(*mut u8,*const u8,usize)) -> Result<Transfer, NativeAccessError> {
+    unsafe fn copy_raw_cohort(
+        &self,
+        destination: u64,
+        source: u64,
+        len: usize,
+        copy: unsafe fn(*mut u8, *const u8, usize),
+    ) -> Result<Transfer, NativeAccessError> {
         let backwards = destination > source && destination - source < len as u64;
         let mut left = len;
         while left != 0 {
-            let (d,s,n) = if backwards {
-                let de = destination + left as u64; let se = source + left as u64;
-                let n = left.min(((de-1)%PAGE_SIZE+1) as usize).min(((se-1)%PAGE_SIZE+1) as usize);
-                (de-n as u64,se-n as u64,n)
+            let (d, s, n) = if backwards {
+                let de = destination + left as u64;
+                let se = source + left as u64;
+                let n = left
+                    .min(((de - 1) % PAGE_SIZE + 1) as usize)
+                    .min(((se - 1) % PAGE_SIZE + 1) as usize);
+                (de - n as u64, se - n as u64, n)
             } else {
-                let d=destination+(len-left) as u64;let s=source+(len-left) as u64;
-                (d,s,left.min((PAGE_SIZE-d%PAGE_SIZE) as usize).min((PAGE_SIZE-s%PAGE_SIZE) as usize))
+                let d = destination + (len - left) as u64;
+                let s = source + (len - left) as u64;
+                (
+                    d,
+                    s,
+                    left.min((PAGE_SIZE - d % PAGE_SIZE) as usize)
+                        .min((PAGE_SIZE - s % PAGE_SIZE) as usize),
+                )
             };
             // Resolve the source first: installing a colliding destination row
             // can retire only an old grant, never the grant for these stores.
-            let (sf,si)=self.reached(s,n,Access::Read)?;
-            let input=unsafe {sf.bytes.mutable().unwrap().private_raw_base(false)}.unwrap().wrapping_add(si);
-            let (df,di)=self.reached(d,n,Access::Write)?;
-            self.grant_raw_write(df,self.translations.entry(df.base).get());
-            let output=unsafe {df.bytes.mutable().unwrap().private_raw_base(true)}.unwrap().wrapping_add(di);
-            if Arc::ptr_eq(&sf.bytes,&df.bytes) { unsafe {crate::raw::move_bytes(input,output,n);} }
-            else { unsafe {copy(output,input,n);} }
-            left-=n;
+            let (sf, si) = self.reached(s, n, Access::Read)?;
+            let input = unsafe { sf.bytes.mutable().unwrap().private_raw_base(false) }
+                .unwrap()
+                .wrapping_add(si);
+            let (df, di) = self.reached(d, n, Access::Write)?;
+            self.grant_raw_write(df, self.translations.entry(df.base).get());
+            let output = unsafe { df.bytes.mutable().unwrap().private_raw_base(true) }
+                .unwrap()
+                .wrapping_add(di);
+            if Arc::ptr_eq(&sf.bytes, &df.bytes) {
+                unsafe {
+                    crate::raw::move_bytes(input, output, n);
+                }
+            } else {
+                unsafe {
+                    copy(output, input, n);
+                }
+            }
+            left -= n;
         }
-        Ok(Transfer {direct_read:len as u64,direct_write:len as u64,..Default::default()})
+        Ok(Transfer {
+            direct_read: len as u64,
+            direct_write: len as u64,
+            ..Default::default()
+        })
     }
     // Maximal compatible run in one retained host allocation. No fixed byte
     // limit, new lock, or slice spanning distinct guest pages/allocations.
@@ -110,7 +144,11 @@ impl View {
             if frame.bytes.mutable().is_none() {
                 break;
             }
-            let mut guard = if access == Access::Read { self.frame_read_guard(frame, offset, count) } else { self.frame_guard(frame, offset, count) };
+            let mut guard = if access == Access::Read {
+                self.frame_read_guard(frame, offset, count)
+            } else {
+                self.frame_guard(frame, offset, count)
+            };
             let Some((base, size, position)) = guard.private_mapping(offset) else {
                 break;
             };
@@ -280,7 +318,9 @@ impl View {
                     (dg, sg)
                 };
                 self.changed(df, &mut dg, di, count);
-                sg.with_read(si, count, |input| dg.with_write(di, count, |output| copy(output, input)));
+                sg.with_read(si, count, |input| {
+                    dg.with_write(di, count, |output| copy(output, input))
+                });
             }
             remaining -= count;
         }
@@ -344,7 +384,10 @@ impl NativeMemory for View {
         operation: impl FnOnce(*const u8) -> T,
     ) -> Result<(T, bool), NativeAccessError> {
         if len == 0 {
-            return Ok((operation(std::ptr::NonNull::<u8>::dangling().as_ptr()), true));
+            return Ok((
+                operation(std::ptr::NonNull::<u8>::dangling().as_ptr()),
+                true,
+            ));
         }
         let address = address & 0x00ffffffffffffff;
         let (frame, offset) = self.reached(address, len, Access::Read)?;
@@ -367,7 +410,14 @@ impl NativeMemory for View {
         operation: impl FnOnce(*const u8, *const u8) -> T,
     ) -> Result<(T, bool, bool), NativeAccessError> {
         if len == 0 {
-            return Ok((operation(std::ptr::NonNull::<u8>::dangling().as_ptr(), std::ptr::NonNull::<u8>::dangling().as_ptr()), true, true));
+            return Ok((
+                operation(
+                    std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                    std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                ),
+                true,
+                true,
+            ));
         }
         let (a, ai) = self.reached(left & 0x00ffffffffffffff, len, Access::Read)?;
         let (b, bi) = self.reached(right & 0x00ffffffffffffff, len, Access::Read)?;
@@ -381,7 +431,9 @@ impl NativeMemory for View {
         let a = &a.bytes;
         let b = &b.bytes;
         let result = match (&a.constant, &b.constant) {
-            (Some(a), Some(b)) => operation(a.as_ptr().wrapping_add(ai), b.as_ptr().wrapping_add(bi)),
+            (Some(a), Some(b)) => {
+                operation(a.as_ptr().wrapping_add(ai), b.as_ptr().wrapping_add(bi))
+            }
             (Some(a), None) => {
                 let bg = self.page_read_guard(b, bp, bi, len);
                 operation(a.as_ptr().wrapping_add(ai), bg.read_pointer(bi, len))
@@ -391,9 +443,18 @@ impl NativeMemory for View {
                 operation(ag.read_pointer(ai, len), b.as_ptr().wrapping_add(bi))
             }
             (None, None) if Arc::ptr_eq(a, b) => {
-                let guard = if self.raw_enabled && ap & PrivateMode::Exclusive as u8 != 0 && a.mutable().is_some_and(|p| p.supports_raw()) {
-                    unsafe { a.mutable().unwrap().raw_read_borrow(ai.min(bi), ai.abs_diff(bi) + len) }
-                } else { self.page_guard_pair(a, ap, ai, bi, len) };
+                let guard = if self.raw_enabled
+                    && ap & PrivateMode::Exclusive as u8 != 0
+                    && a.mutable().is_some_and(|p| p.supports_raw())
+                {
+                    unsafe {
+                        a.mutable()
+                            .unwrap()
+                            .raw_read_borrow(ai.min(bi), ai.abs_diff(bi) + len)
+                    }
+                } else {
+                    self.page_guard_pair(a, ap, ai, bi, len)
+                };
                 operation(guard.read_pointer(ai, len), guard.read_pointer(bi, len))
             }
             (None, None) => {
@@ -467,9 +528,18 @@ impl NativeMemory for View {
                 ag.with_read(ai, len, |bytes| operation(bytes, &b[bi..bi + len]))
             }
             (None, None) if Arc::ptr_eq(a, b) => {
-                let guard = if self.raw_enabled && ap & PrivateMode::Exclusive as u8 != 0 && a.mutable().is_some_and(|p| p.supports_raw()) {
-                    unsafe { a.mutable().unwrap().raw_read_borrow(ai.min(bi), ai.abs_diff(bi) + len) }
-                } else { self.page_guard_pair(a, ap, ai, bi, len) };
+                let guard = if self.raw_enabled
+                    && ap & PrivateMode::Exclusive as u8 != 0
+                    && a.mutable().is_some_and(|p| p.supports_raw())
+                {
+                    unsafe {
+                        a.mutable()
+                            .unwrap()
+                            .raw_read_borrow(ai.min(bi), ai.abs_diff(bi) + len)
+                    }
+                } else {
+                    self.page_guard_pair(a, ap, ai, bi, len)
+                };
                 guard.with_read(ai, len, |a| guard.with_read(bi, len, |b| operation(a, b)))
             }
             (None, None) => {
@@ -501,8 +571,11 @@ impl NativeMemory for View {
         }
         let destination = destination & 0x00ff_ffff_ffff_ffff;
         let source = source & 0x00ff_ffff_ffff_ffff;
-        if self.raw_enabled && self.all_raw(source,len,Access::Read)? && self.all_raw(destination,len,Access::Write)? {
-            return unsafe {self.copy_raw_cohort(destination,source,len,copy)}.map(Some);
+        if self.raw_enabled
+            && self.all_raw(source, len, Access::Read)?
+            && self.all_raw(destination, len, Access::Write)?
+        {
+            return unsafe { self.copy_raw_cohort(destination, source, len, copy) }.map(Some);
         }
         // Overlap already has a fast union-guard memmove in the CPU page
         // transport. Keep that path inside this one complete native entry;
@@ -599,16 +672,25 @@ impl NativeMemory for View {
         fill: unsafe fn(*mut u8, u8, usize),
     ) -> Result<Transfer, NativeAccessError> {
         let address = address & 0x00ff_ffff_ffff_ffff;
-        if self.raw_enabled && self.all_raw(address,len,Access::Write)? {
-            let mut done=0;
-            while done<len {
-                let at=address+done as u64;let n=(len-done).min((PAGE_SIZE-at%PAGE_SIZE) as usize);
-                let (frame,offset)=self.reached(at,n,Access::Write)?;
-                self.grant_raw_write(frame,self.translations.entry(frame.base).get());
-                let output=unsafe {frame.bytes.mutable().unwrap().private_raw_base(true)}.unwrap().wrapping_add(offset);
-                unsafe {fill(output,value,n);} done+=n;
+        if self.raw_enabled && self.all_raw(address, len, Access::Write)? {
+            let mut done = 0;
+            while done < len {
+                let at = address + done as u64;
+                let n = (len - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+                let (frame, offset) = self.reached(at, n, Access::Write)?;
+                self.grant_raw_write(frame, self.translations.entry(frame.base).get());
+                let output = unsafe { frame.bytes.mutable().unwrap().private_raw_base(true) }
+                    .unwrap()
+                    .wrapping_add(offset);
+                unsafe {
+                    fill(output, value, n);
+                }
+                done += n;
             }
-            return Ok(Transfer {direct_write:len as u64,..Default::default()});
+            return Ok(Transfer {
+                direct_write: len as u64,
+                ..Default::default()
+            });
         }
         if self.private_mode != PrivateMode::Exclusive {
             return self.fill_with(address, len, |d| unsafe {
@@ -670,19 +752,26 @@ impl NativeMemory for View {
     }
 }
 
-
-
 #[cfg(feature = "bench-internals")]
 impl View {
     /// Untimed qualification of the exact production private_run path.
     /// Read-only discovery avoids changing dirty/version state.
-    pub fn benchmark_private_runs(&self, address: u64, len: usize) -> Result<(usize, usize, usize), NativeAccessError> {
-        if self.private_mode != PrivateMode::Exclusive { return Ok((0, 0, 0)); }
+    pub fn benchmark_private_runs(
+        &self,
+        address: u64,
+        len: usize,
+    ) -> Result<(usize, usize, usize), NativeAccessError> {
+        if self.private_mode != PrivateMode::Exclusive {
+            return Ok((0, 0, 0));
+        }
         let (mut done, mut bytes, mut runs, mut longest) = (0, 0, 0, 0);
         while done < len {
             let at = address + done as u64;
             if let Some((_, count)) = self.private_run(at, len - done, Access::Read, false)? {
-                bytes += count; runs += 1; longest = longest.max(count); done += count;
+                bytes += count;
+                runs += 1;
+                longest = longest.max(count);
+                done += count;
             } else {
                 done += (len - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
             }

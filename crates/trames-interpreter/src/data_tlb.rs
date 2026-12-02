@@ -46,7 +46,9 @@ impl Default for DataTlb {
         Self {
             rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
             filled: RefCell::new(Vec::with_capacity(SLOTS * 2)),
-            writers: Box::new(std::array::from_fn(|_| Cell::new(trames_memory::PageWriter::NONE))),
+            writers: Box::new(std::array::from_fn(|_| {
+                Cell::new(trames_memory::PageWriter::NONE)
+            })),
             stable: Cell::new(false),
             declined: [Cell::new(EMPTY), Cell::new(EMPTY)],
             #[cfg(test)]
@@ -84,7 +86,13 @@ impl DataTlb {
     }
     pub fn clear(&self) {
         for slot in self.filled.borrow_mut().drain(..) {
-            if slot as usize >= SLOTS { unsafe { self.writers[slot as usize - SLOTS].replace(trames_memory::PageWriter::NONE).end(); } }
+            if slot as usize >= SLOTS {
+                unsafe {
+                    self.writers[slot as usize - SLOTS]
+                        .replace(trames_memory::PageWriter::NONE)
+                        .end();
+                }
+            }
             self.rows[slot as usize].set(Entry::EMPTY);
         }
         self.stable.set(false);
@@ -120,7 +128,10 @@ impl DataTlb {
                 self.filled.borrow_mut().push(index as u16);
             }
             if index >= SLOTS {
-                unsafe { self.writers[index - SLOTS].replace(page.writer).end(); page.writer.begin(); }
+                unsafe {
+                    self.writers[index - SLOTS].replace(page.writer).end();
+                    page.writer.begin();
+                }
             }
             self.rows[index].set(Entry {
                 tag: page.base,

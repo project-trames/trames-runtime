@@ -120,16 +120,14 @@ fn logical_subtree_exchange_attributes_reference_pruning_and_undo() {
     transaction(&mut image, vec![Op::Path(b"/link".to_vec(), None)]);
     assert!(!image.nodes.contains_key(&3));
     let stable = image.encode().unwrap();
-    assert!(
-        image
-            .apply(
-                [Op::Path(b"/invalid".to_vec(), Some(999))],
-                9,
-                100,
-                image.limits
-            )
-            .is_err()
-    );
+    assert!(image
+        .apply(
+            [Op::Path(b"/invalid".to_vec(), Some(999))],
+            9,
+            100,
+            image.limits
+        )
+        .is_err());
     assert_eq!(image.encode().unwrap(), stable);
     assert_ne!(before, stable);
 }

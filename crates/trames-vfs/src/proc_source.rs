@@ -923,9 +923,17 @@ impl ProcessView {
     pub fn task_perf_events(&self, enabled: bool) {
         // Linux selects events opened by this thread, including remote/CPU
         // targets and inherited branches, not all events observing this task.
-        let Some(owned) = self.perf_owned.get() else { return; };
-        let events: Vec<_> = owned.lock().iter().filter_map(std::sync::Weak::upgrade).collect();
-        for event in events { event.task_control(enabled); }
+        let Some(owned) = self.perf_owned.get() else {
+            return;
+        };
+        let events: Vec<_> = owned
+            .lock()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        for event in events {
+            event.task_control(enabled);
+        }
     }
     pub fn exec_perf(&self) {
         self.perf_exec.fetch_add(1, Ordering::Relaxed);

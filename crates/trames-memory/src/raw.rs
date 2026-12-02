@@ -175,14 +175,16 @@ pub(crate) unsafe fn write_array<const N: usize>(destination: *mut u8, bytes: [u
                 }
             };
         }
-        scalar!(1,u8,"strb {value:w}, [{destination}]",u32);
-        scalar!(2,u16,"strh {value:w}, [{destination}]",u32);
-        scalar!(4,u32,"str {value:w}, [{destination}]");
-        scalar!(8,u64,"str {value:x}, [{destination}]");
+        scalar!(1, u8, "strb {value:w}, [{destination}]", u32);
+        scalar!(2, u16, "strh {value:w}, [{destination}]", u32);
+        scalar!(4, u32, "str {value:w}, [{destination}]");
+        scalar!(8, u64, "str {value:x}, [{destination}]");
         if N == 16 {
-            unsafe { asm!("ldr q0, [{source}]", "str q0, [{destination}]",
+            unsafe {
+                asm!("ldr q0, [{source}]", "str q0, [{destination}]",
                 source=in(reg) bytes.as_ptr(), destination=in(reg) destination,
-                out("v0") _, options(nostack, preserves_flags)); }
+                out("v0") _, options(nostack, preserves_flags));
+            }
             return;
         }
     }
@@ -327,18 +329,23 @@ mod scalar_write_tests {
     fn exact_width_writes_preserve_unaligned_values_and_adjacent_host_bytes() {
         macro_rules! check {
             ($n:literal) => {
-                for at in [1,65-$n] {
-                    let mut bytes=[0xa5;65];
-                    let value=std::array::from_fn::<_, $n, _>(|i|(i*19) as u8);
+                for at in [1, 65 - $n] {
+                    let mut bytes = [0xa5; 65];
+                    let value = std::array::from_fn::<_, $n, _>(|i| (i * 19) as u8);
                     // SAFETY: initialized private host buffers, exact live range.
-                    unsafe {super::write_array(bytes.as_mut_ptr().add(at),value)};
-                    assert_eq!(bytes[at..at+$n],value);
-                    assert!(bytes[..at].iter().all(|&x|x==0xa5));
-                    assert!(bytes[at+$n..].iter().all(|&x|x==0xa5));
+                    unsafe { super::write_array(bytes.as_mut_ptr().add(at), value) };
+                    assert_eq!(bytes[at..at + $n], value);
+                    assert!(bytes[..at].iter().all(|&x| x == 0xa5));
+                    assert!(bytes[at + $n..].iter().all(|&x| x == 0xa5));
                 }
             };
         }
-        check!(1);check!(2);check!(4);check!(8);check!(16);check!(32);
+        check!(1);
+        check!(2);
+        check!(4);
+        check!(8);
+        check!(16);
+        check!(32);
     }
 }
 
@@ -351,20 +358,37 @@ pub(crate) unsafe fn move_bytes(source: *const u8, destination: *mut u8, len: us
     #[cfg(target_arch = "aarch64")]
     {
         if destination.addr() <= source.addr() {
-            unsafe { copy(source, destination, len); } return;
+            unsafe {
+                copy(source, destination, len);
+            }
+            return;
         }
         let mut left = len;
         while left >= 64 {
             left -= 64;
-            unsafe { core::arch::asm!(
+            unsafe {
+                core::arch::asm!(
                 "ldp q0, q1, [{src}]", "ldp q2, q3, [{src}, #32]",
                 "stp q0, q1, [{dst}]", "stp q2, q3, [{dst}, #32]",
                 src=in(reg) source.add(left), dst=in(reg) destination.add(left),
-                out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(nostack, preserves_flags)); }
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(nostack, preserves_flags));
+            }
         }
-        while left >= 8 { left -= 8; unsafe { write_array(destination.add(left), read_array::<8>(source.add(left))); } }
-        while left != 0 { left -= 1; unsafe { write_array(destination.add(left), read_array::<1>(source.add(left))); } }
+        while left >= 8 {
+            left -= 8;
+            unsafe {
+                write_array(destination.add(left), read_array::<8>(source.add(left)));
+            }
+        }
+        while left != 0 {
+            left -= 1;
+            unsafe {
+                write_array(destination.add(left), read_array::<1>(source.add(left)));
+            }
+        }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    unsafe { std::ptr::copy(source, destination, len); }
+    unsafe {
+        std::ptr::copy(source, destination, len);
+    }
 }

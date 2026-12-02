@@ -19,11 +19,17 @@ struct NativeContinuation<F>(F);
 // SAFETY: the read-only catalog contains only immutable guest byte reads; the
 // worker closure below preserves the frozen View and never executes guest code.
 unsafe impl<F> trames_engine::NativeHandler<View> for NativeContinuation<F>
-where F: FnMut(&mut View, trames_engine::NativeCall) -> Option<trames_engine::NativeReturn> {
+where
+    F: FnMut(&mut View, trames_engine::NativeCall) -> Option<trames_engine::NativeReturn>,
+{
     fn read_only(&self, call: trames_engine::NativeCall) -> bool {
         trames_accel::native::Registry::read_only(call.module, call.function)
     }
-    fn invoke(&mut self, memory: &mut View, call: trames_engine::NativeCall) -> Option<trames_engine::NativeReturn> {
+    fn invoke(
+        &mut self,
+        memory: &mut View,
+        call: trames_engine::NativeCall,
+    ) -> Option<trames_engine::NativeReturn> {
         (self.0)(memory, call)
     }
 }

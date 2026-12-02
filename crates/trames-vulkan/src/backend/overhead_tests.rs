@@ -296,10 +296,15 @@ fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() 
     let mut view = m.parallel_view(&mut Default::default()).unwrap();
     assert!(trames_memory::CpuMemory::data_page_identity(&mut view, 0x10000).is_some());
     view.write_array(AT, 0x2345u64.to_le_bytes()).unwrap();
-    unsafe { native.add(128).write_volatile(0xe3); }
+    unsafe {
+        native.add(128).write_volatile(0xe3);
+    }
     let before = b.transfers.coherent_upload_scanned_bytes;
     b.coherent_sync_scope(&mut view, &scope, true).unwrap();
-    assert_eq!(b.transfers.coherent_upload_scanned_bytes, before + if page_skip { 0 } else { 4093 });
+    assert_eq!(
+        b.transfers.coherent_upload_scanned_bytes,
+        before + if page_skip { 0 } else { 4093 }
+    );
     assert_eq!(unsafe { native.add(128).read_volatile() }, 0xe3);
     view.write_array(0x10081, [0xa7]).unwrap();
     b.coherent_sync_scope(&mut view, &scope, true).unwrap();
@@ -1025,7 +1030,9 @@ fn hardware_descriptor_snapshot_keys_do_not_pin_stale_resources_and_reuse_unchan
 #[ignore = "requires a native Vulkan driver"]
 fn hardware_rebegin_replaces_deferred_scope_but_keeps_captured_resources_alive() {
     let (mut b, mut m, _) = setup();
-    if !b.summaries { return; }
+    if !b.summaries {
+        return;
+    }
     let dev = b.device_id;
     let family = b.family as u64;
     let (first, first_memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);

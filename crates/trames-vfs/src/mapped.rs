@@ -311,7 +311,9 @@ impl FilePage {
 }
 impl trames_memory::PageSource for FilePage {
     fn instruction_revision(&self) -> u64 {
-        self.version.load(Ordering::Relaxed).wrapping_add(self.external_version())
+        self.version
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.external_version())
     }
     fn requires_io(&self) -> bool {
         let bytes = self.bytes.read().unwrap();
@@ -1131,7 +1133,11 @@ impl PageBacking for FileMapping {
         let observer = Arc::downgrade(epoch);
         let mut history = self.state.changes.borrow_mut();
         history.code.retain(|observer| observer.strong_count() != 0);
-        if !history.code.iter().any(|existing| existing.ptr_eq(&observer)) {
+        if !history
+            .code
+            .iter()
+            .any(|existing| existing.ptr_eq(&observer))
+        {
             history.code.push(observer);
         }
     }
@@ -2405,19 +2411,31 @@ mod tests {
         v.truncate_fd(fd, PAGE_SIZE).unwrap();
         v.write(fd, &0xd2800020u32.to_le_bytes()).unwrap();
         let mut memory = Memory::default();
-        mapped(&v, &mut memory, fd, 0x10000, PAGE_SIZE, true, Permissions::RX);
+        mapped(
+            &v,
+            &mut memory,
+            fd,
+            0x10000,
+            PAGE_SIZE,
+            true,
+            Permissions::RX,
+        );
         let mut registry = Registry::default();
         let view = memory.parallel_view(&mut registry).unwrap();
         let before = view.instruction_identity();
         assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd2800020);
         let page_before = view.instruction_page_identity(0x10000).unwrap();
-        v.write(data, b"data-only IO must not discard unrelated code").unwrap();
+        v.write(data, b"data-only IO must not discard unrelated code")
+            .unwrap();
         assert_eq!(view.instruction_identity(), before);
         v.seek(fd, 0, 0).unwrap();
         v.write(fd, &0xd2800060u32.to_le_bytes()).unwrap();
         assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd2800060);
         assert_ne!(view.instruction_identity(), before);
-        assert_ne!(view.instruction_page_identity(0x10000).unwrap(), page_before);
+        assert_ne!(
+            view.instruction_page_identity(0x10000).unwrap(),
+            page_before
+        );
     }
     #[test]
     fn backing_epochs_rebuild_only_changed_file_pages_and_still_check_eof_and_cow() {
