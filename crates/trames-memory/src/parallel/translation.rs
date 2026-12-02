@@ -185,6 +185,7 @@ impl View {
         }
     }
     pub(super) fn clear_tlb(&mut self) {
+        self.interpreter_scope = None;
         self.retire_raw_writes();
         self.translations.clear();
     }

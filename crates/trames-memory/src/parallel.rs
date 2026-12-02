@@ -537,6 +537,7 @@ pub struct View {
     hardware_mode: bool,
     raw_enabled: bool,
     raw_writes: std::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
+    interpreter_scope: Option<crate::InterpreterScope>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
@@ -590,6 +591,7 @@ impl View {
             hardware_mode: false,
             raw_enabled: false,
             raw_writes: Default::default(),
+            interpreter_scope: None,
             translations,
         }
     }
@@ -617,6 +619,7 @@ impl View {
     /// this very View to a service thread and back, after ending its borrows.
     /// Shared/custom backings and physically shared fork pages never qualify.
     pub unsafe fn try_exclusive_private(&mut self) -> bool {
+        self.interpreter_scope = None;
         self.private_mode = PrivateMode::Guarded;
         if self.hardware_mode {
             return false;
@@ -625,6 +628,7 @@ impl View {
             return false;
         }
         self.private_mode = PrivateMode::Exclusive;
+        self.interpreter_scope = Some(crate::InterpreterScope::new());
         true
     }
     pub fn exclusive_private_enabled(&self) -> bool {
@@ -654,6 +658,7 @@ impl View {
     }
     unsafe fn admit_epoch<const RAW: bool>(views: &mut [&mut Self]) -> bool {
         for view in views.iter_mut() {
+            view.interpreter_scope = None;
             view.retire_raw_writes();
             view.raw_enabled = false;
             view.private_mode = PrivateMode::Guarded;
@@ -726,6 +731,7 @@ impl View {
         };
         for view in views {
             view.private_mode = mode;
+            view.interpreter_scope = Some(crate::InterpreterScope::new());
             view.raw_enabled = RAW
                 && view.snapshot.fast_reads
                 && cfg!(target_arch = "aarch64")

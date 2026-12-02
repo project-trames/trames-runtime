@@ -43,7 +43,8 @@ impl PageWriter {
 }
 
 /// A software-checked page loan; no executable memory or MMU alias is needed.
-/// Pointers belong to the current CPU slice and retain their allocation provenance.
+/// Pointers retain allocation provenance and are usable only in a CPU slice.
+/// Stable read values may stay dormant for interpreter_scope revalidation.
 #[derive(Clone, Copy, Debug)]
 pub struct InterpreterPage {
     pub base: u64,
@@ -51,6 +52,23 @@ pub struct InterpreterPage {
     pub write: *mut u8,
     pub stable: bool,
     pub writer: PageWriter,
+}
+
+/// Opaque identity of one View's admitted software execution lifetime.
+/// Equality permits reusing stable read addresses on re-entry, never a write
+/// grant or a dereference while the provider is not borrowed. It owns no bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterpreterScope(u64);
+impl InterpreterScope {
+    pub(crate) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .expect("interpreter execution identities exhausted"),
+        )
+    }
 }
 static INTERPRETER_ZERO: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
 
@@ -180,10 +198,21 @@ pub trait CpuMemory {
     fn interpreter_stable(&self) -> bool {
         false
     }
+    /// Revalidate dormant stable read addresses once at CPU entry. Returning the
+    /// same scope guarantees unchanged storage, read permission and admitted
+    /// ownership since that scope exported them. A different View, storage
+    /// backend admission or ownership transition must use a different scope.
+    /// Unknown providers retain strictly slice-local loans.
+    fn interpreter_scope(&self) -> Option<InterpreterScope> {
+        None
+    }
     /// Export only after a checked read or completed checked store. Software checks must prove
     /// the complete operand lies in this 4KiB page before using either pointer.
     /// # Safety
-    /// End all loans before leaving this slice, invoking an arbitrary callback,
+    /// End all write grants before leaving this slice. Read pointers may remain
+    /// dormant only when interpreter_scope can revalidate them at next entry;
+    /// never dereference them outside a live CPU borrow. Discard all loans before
+    /// invoking an arbitrary callback,
     /// or executing an exclusive operation. Before any checked access discard
     /// unstable loans; stable loans survive only ordinary scalar accesses and
     /// immutable instruction fetch. Never lend executable pages for writing.
@@ -1805,6 +1834,28 @@ mod tests {
 mod interpreter_page_tests {
     use super::*;
     use crate::Permissions;
+    #[test]
+    fn read_retention_scopes_belong_to_each_admitted_view_lifetime() {
+        let mut memory = Memory::default();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert!(memory.interpreter_scope().is_none());
+        let mut first = memory.parallel_view(&mut Default::default()).unwrap();
+        let mut second = first.clone();
+        assert!(first.interpreter_scope().is_none());
+        assert!(unsafe {
+            crate::parallel::View::try_private_epoch(&mut [&mut first, &mut second])
+        });
+        let before = first.interpreter_scope();
+        assert!(before.is_some());
+        assert_ne!(before, second.interpreter_scope());
+        assert_eq!(before, first.interpreter_scope());
+        drop(second);
+        assert!(unsafe { first.try_exclusive_private() });
+        assert_ne!(before, first.interpreter_scope());
+        assert!(first.clone().interpreter_scope().is_none());
+        first.enable_hardware();
+        assert!(first.interpreter_scope().is_none());
+    }
     #[test]
     fn software_loans_keep_zero_cow_and_execute_rights_separate() {
         let mut memory = Memory::default();

@@ -845,7 +845,9 @@ pub(super) struct Cache {
 // SAFETY: Cache is exclusively borrowed during execution. Its only additional
 // DataTlb owner is the non-Send local cleanup loan, dropped before returning or
 // unwinding. Cache::clone starts empty; an inactive moved cache owns the sole Rc
-// and no live guest pointers. No safe API exposes or shares that Rc.
+// and no live write grants. Dormant read pointer values are used only after a
+// new borrow proves the same opaque provider scope; moving/dropping them never
+// accesses guest storage or writer metadata. No safe API exposes/shares the Rc.
 unsafe impl Send for Cache {}
 impl Clone for Cache {
     fn clone(&self) -> Self {
@@ -1077,9 +1079,13 @@ impl Cpu {
             } else {
                 None
             };
-        let _loan = data
-            .as_ref()
-            .map(|data| DataTlb::borrow(data, memory.interpreter_stable()));
+        let _loan = data.as_ref().map(|data| {
+            DataTlb::borrow(
+                data,
+                memory.interpreter_stable(),
+                memory.interpreter_scope(),
+            )
+        });
         self.cached_slice(memory, budget, cache, data.as_deref(), cooperative, handler)
     }
     fn cached_slice<M: CpuMemory, H: trames_engine::NativeHandler<M>>(
@@ -2075,6 +2081,57 @@ mod tests {
                 .count(),
             2
         );
+    }
+    #[test]
+    fn read_rows_survive_short_slices_but_not_a_new_view_or_admission() {
+        let mut root = memory(&[0xf9400020, 0xd4000001]);
+        root.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        root.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+        let mut view = root.parallel_view(&mut Default::default()).unwrap();
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+        let mut engine = super::super::Engine::default();
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0x2000);
+        for n in 0..8 {
+            view.write_array(0x2000, (7 + n as u64).to_le_bytes())
+                .unwrap();
+            cpu.pc = 0x1000;
+            assert!(matches!(
+                cpu.run_with_engine(&mut engine, &mut view, 2048),
+                SliceOutcome::Syscall { instructions: 2 }
+            ));
+            assert_eq!(cpu.x(0), 7 + n as u64);
+            assert_eq!(engine.decoded.data.as_ref().unwrap().admissions.get(), 1);
+        }
+        // Re-admission revokes cached ownership even for the same View object.
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+        cpu.pc = 0x1000;
+        cpu.run_with_engine(&mut engine, &mut view, 2048);
+        assert_eq!(engine.decoded.data.as_ref().unwrap().admissions.get(), 2);
+        drop(view);
+        drop(root);
+        // The Engine still holds inert addresses after their old owner dies.
+        // Equal guest addresses in another allocation must re-enter admission.
+        let mut backing = memory(&[0xf9400020, 0xd4000001]);
+        backing.write_array(0x2000, 99u64.to_le_bytes()).unwrap();
+        let mut other = backing.parallel_view(&mut Default::default()).unwrap();
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut other]) });
+        cpu.pc = 0x1000;
+        cpu.run_with_engine(&mut engine, &mut other, 2048);
+        assert_eq!(cpu.x(0), 99);
+        assert_eq!(engine.decoded.data.as_ref().unwrap().admissions.get(), 3);
+        drop(other);
+        drop(backing);
+        std::thread::spawn(move || {
+            // Moving an inactive Engine must not access its expired read rows.
+            let mut replacement = memory(&[0xf9400020, 0xd4000001]);
+            replacement.write_array(0x2000, 123u64.to_le_bytes()).unwrap();
+            cpu.pc = 0x1000;
+            cpu.run_with_engine(&mut engine, &mut replacement, 2048);
+            assert_eq!(cpu.x(0), 123);
+        })
+        .join()
+        .unwrap();
     }
     #[test]
     fn warmed_task_cache_moves_only_after_its_page_loans_end() {

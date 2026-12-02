@@ -4,7 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use trames_memory::InterpreterPage;
+use trames_memory::{InterpreterPage, InterpreterScope};
 const SLOTS: usize = 512;
 const DECLINED_SLOTS: usize = 32;
 const EMPTY: u64 = 1 << 57;
@@ -26,12 +26,16 @@ pub(super) struct DataTlb {
     stats: [Cell<u64>; 4],
     rows: Box<[Cell<Entry>; SLOTS * 2]>,
     filled: RefCell<Vec<u16>>,
+    written: RefCell<Vec<u16>>,
     writers: Box<[Cell<trames_memory::PageWriter>; SLOTS]>,
     stable: Cell<bool>,
     frozen: Cell<bool>,
+    scope: Cell<Option<InterpreterScope>>,
     declined: [Cell<u64>; DECLINED_SLOTS * 2],
     #[cfg(test)]
     pub declines: Cell<usize>,
+    #[cfg(test)]
+    pub admissions: Cell<usize>,
     #[cfg(test)]
     pub structure_hits: Cell<usize>,
     #[cfg(test)]
@@ -51,15 +55,19 @@ impl Default for DataTlb {
             #[cfg(feature = "cache-stats")]
             stats: std::array::from_fn(|_| Cell::new(0)),
             rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
-            filled: RefCell::new(Vec::with_capacity(SLOTS * 2)),
+            filled: RefCell::new(Vec::with_capacity(SLOTS)),
+            written: RefCell::new(Vec::with_capacity(SLOTS)),
             writers: Box::new(std::array::from_fn(|_| {
                 Cell::new(trames_memory::PageWriter::NONE)
             })),
             stable: Cell::new(false),
             frozen: Cell::new(false),
+            scope: Cell::new(None),
             declined: std::array::from_fn(|_| Cell::new(EMPTY)),
             #[cfg(test)]
             declines: Cell::new(0),
+            #[cfg(test)]
+            admissions: Cell::new(0),
             #[cfg(test)]
             structure_hits: Cell::new(0),
             #[cfg(test)]
@@ -72,6 +80,9 @@ impl Default for DataTlb {
     }
 }
 impl DataTlb {
+    // Returned pointers may be used only inside the current Loan, whose entry
+    // revalidates dormant read rows before dispatch. Outside a slice those rows
+    // can contain dangling pointer values; clear/Drop never dereference them.
     #[inline(always)]
     pub fn lookup<const N: usize, const WRITE: bool>(&self, address: u64) -> Option<*mut u8> {
         self.lookup_span::<WRITE>(address, N)
@@ -97,19 +108,28 @@ impl DataTlb {
             self.stats[0].set(self.stats[0].get() + 1);
             self.stats[1].set(self.stats[1].get() + self.filled.borrow().len() as u64);
         }
+        self.end_writes();
         for slot in self.filled.borrow_mut().drain(..) {
-            if slot as usize >= SLOTS {
-                unsafe {
-                    self.writers[slot as usize - SLOTS]
-                        .replace(trames_memory::PageWriter::NONE)
-                        .end();
-                }
-            }
             self.rows[slot as usize].set(Entry::EMPTY);
         }
         self.stable.set(self.frozen.get());
+        self.clear_declined();
+    }
+    fn clear_declined(&self) {
         for page in &self.declined {
             page.set(EMPTY);
+        }
+    }
+    fn end_writes(&self) {
+        #[cfg(feature = "cache-stats")]
+        self.stats[1].set(self.stats[1].get() + self.written.borrow().len() as u64);
+        for slot in self.written.borrow_mut().drain(..) {
+            unsafe {
+                self.writers[slot as usize - SLOTS]
+                    .replace(trames_memory::PageWriter::NONE)
+                    .end();
+            }
+            self.rows[slot as usize].set(Entry::EMPTY);
         }
     }
     #[inline(always)]
@@ -137,6 +157,8 @@ impl DataTlb {
         }
     }
     pub fn admit(&self, page: InterpreterPage) {
+        #[cfg(test)]
+        self.admissions.set(self.admissions.get() + 1);
         #[cfg(feature = "cache-stats")]
         {
             self.stats[2].set(self.stats[2].get() + 1);
@@ -155,7 +177,12 @@ impl DataTlb {
                 continue;
             }
             if self.rows[index].get().tag == EMPTY {
-                self.filled.borrow_mut().push(index as u16);
+                let filled = if index < SLOTS {
+                    &self.filled
+                } else {
+                    &self.written
+                };
+                filled.borrow_mut().push(index as u16);
             }
             if index >= SLOTS {
                 unsafe {
@@ -170,8 +197,12 @@ impl DataTlb {
         }
         self.stable.set(page.stable);
     }
-    pub fn borrow(owner: &Rc<Self>, stable: bool) -> Loan {
-        owner.clear();
+    pub fn borrow(owner: &Rc<Self>, stable: bool, scope: Option<InterpreterScope>) -> Loan {
+        let scope = scope.filter(|_| stable);
+        if scope.is_none() || owner.scope.get() != scope {
+            owner.clear();
+        }
+        owner.scope.set(scope);
         owner.frozen.set(stable);
         owner.stable.set(stable);
         Loan {
@@ -184,8 +215,18 @@ pub(super) struct Loan {
 }
 impl Drop for Loan {
     fn drop(&mut self) {
+        // Write observation must end while the View is live, on every exit.
+        // Read rows own no callbacks or metadata and remain inert until entry
+        // proves that the same admitted provider lifetime is still borrowed.
+        if self.owner.scope.get().is_some() && !std::thread::panicking() {
+            self.owner.end_writes();
+            self.owner.clear_declined();
+        } else {
+            self.owner.clear();
+            self.owner.scope.set(None);
+        }
         self.owner.frozen.set(false);
-        self.owner.clear();
+        self.owner.stable.set(false);
     }
 }
 
@@ -205,6 +246,53 @@ impl Drop for DataTlb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_reads_end_write_observation_and_clear_on_unwind() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use trames_memory::{CpuMemory, Memory, Permissions};
+        let mut memory = Memory::default();
+        memory.map(0x2000, 4096, Permissions::RW).unwrap();
+        let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+        let scope = view.interpreter_scope();
+        assert!(scope.is_some());
+        let data = Rc::new(DataTlb::default());
+        let active = AtomicU32::new(0);
+        let version = AtomicU64::new(0);
+        let mut bytes = [7u8; 4096];
+        {
+            let _loan = DataTlb::borrow(&data, true, scope);
+            data.admit(InterpreterPage {
+                base: 0x2000,
+                read: bytes.as_ptr(),
+                write: bytes.as_mut_ptr(),
+                stable: true,
+                writer: trames_memory::PageWriter {
+                    active: &active,
+                    version: &version,
+                },
+            });
+            data.decline(0x3000, false);
+            assert_eq!(active.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        assert_eq!(version.load(Ordering::Relaxed), 1);
+        assert!(data.written.borrow().is_empty());
+        assert!(!data.declined(0x3000, false));
+        let result = std::panic::catch_unwind({
+            let data = data.clone();
+            move || {
+                let _loan = DataTlb::borrow(&data, true, scope);
+                assert!(data.lookup::<8, false>(0x2000).is_some());
+                assert!(data.lookup::<8, true>(0x2000).is_none());
+                assert_eq!(data.admissions.get(), 1);
+                panic!("retained read unwind");
+            }
+        });
+        assert!(result.is_err());
+        assert!(data.filled.borrow().is_empty());
+        assert!(data.scope.get().is_none());
+    }
     #[test]
     fn colliding_adjacent_tags_and_empty_rows_never_admit_wrapped_ranges() {
         let data = DataTlb::default();
@@ -239,7 +327,7 @@ mod tests {
         data.decline(0x2000, false);
         assert!(!data.declined(0x2000, false));
         {
-            let _loan = DataTlb::borrow(&data, true);
+            let _loan = DataTlb::borrow(&data, true, None);
             data.decline(0x2000, false);
             data.before_checked();
             assert!(data.declined(0xab00_0000_0000_2000, false));
@@ -252,7 +340,7 @@ mod tests {
     #[test]
     fn unstable_zero_does_not_revoke_other_frozen_loans() {
         let data = Rc::new(DataTlb::default());
-        let _loan = DataTlb::borrow(&data, true);
+        let _loan = DataTlb::borrow(&data, true, None);
         let bytes = [42u8; 4096];
         let zero = [0u8; 4096];
         data.admit(InterpreterPage {
@@ -302,7 +390,7 @@ mod tests {
         let result = std::panic::catch_unwind({
             let data = data.clone();
             move || {
-                let _loan = DataTlb::borrow(&data, true);
+                let _loan = DataTlb::borrow(&data, true, None);
                 data.admit(InterpreterPage {
                     stable: true,
                     ..page

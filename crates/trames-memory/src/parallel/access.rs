@@ -533,6 +533,15 @@ impl CpuMemory for View {
             && !self.userfaults_active()
     }
 
+    fn interpreter_scope(&self) -> Option<crate::InterpreterScope> {
+        // Stable private/raw RAM cannot move within this admitted View lifetime.
+        // Read-charged backings and unstable writable zero storage are excluded.
+        // Clones and all new cohort admissions revoke this scope.
+        self.interpreter_available()
+            .then_some(self.interpreter_scope)
+            .flatten()
+    }
+
     unsafe fn interpreter_page(
         &mut self,
         address: u64,

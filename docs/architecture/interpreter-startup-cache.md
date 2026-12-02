@@ -66,11 +66,36 @@ counters or logging in normal production builds. For the iPad CLI diagnostic:
 `cargo build --release -p trames-cli -p trames-cpu --bin trames-run --features trames-cpu/cache-stats`.
 Normal CLI `--metrics` already reports decode lookups, misses and instructions.
 
-Cross-syscall data loans are deliberately unchanged: the Memory/View owner can
-retire storage at slice boundaries, even if guest mapping/permission versions
-look unchanged. Retaining them requires ownership guarantees as well as mapping
-versions. Backed-file loans remain checked because residency/EOF/accounting also
-matter for read-only pages. These remaining costs are not claimed as solved, and
-a benchmark's lack of gain is not a reason to leave structurally unnecessary
-invalidation in place. See the [bulk decode validation](../validation/interpreter-decode-20261203.md)
-for the incremental application and fixed-work measurements.
+Stable read addresses can now survive a short syscall/slice when execution
+returns to the same admitted View. `InterpreterScope` is an opaque, non-reused
+identity minted separately for each View at successful private/raw cohort
+admission. Unknown providers and serial Memory return no scope. New Views,
+clones, failed/new ownership admissions and hardware transitions cannot reuse
+the old identity; canonical translation clearing also revokes it. Counter
+exhaustion fails before wraparound instead of permitting identity ABA.
+
+DataTlb checks that scope once at slice entry, before any cached address is used.
+Matching scopes prove the same live admitted View's immutable mappings and
+stable software storage, not just matching guest mapping versions. Between
+slices the addresses are inert raw pointer values, may dangle after their View
+dies, and are never dereferenced by cleanup/destruction. No Snapshot, page or
+guest RSS is kept alive by the scope. CPU/Engine migration moves only these inert
+values; a new worker borrow must prove the same scope before using them. Reusing
+a View after another admission or changing providers clears the old read bank.
+The ordinary per-load fast path gains no version check or barrier.
+
+Read and write occupancy lists are separate. Every slice exit still retires all
+write grants while their View and PageWriter metadata are alive, publishes their
+write versions, and empties the write bank. Declined export tags also expire,
+since cold eligibility can change during a syscall. Checked stores re-establish
+the original residency/COW/dirty tracking before any new write grant. Unwind
+clears both banks. Arbitrary callbacks/exclusives inside execution retain their
+existing complete-loan revocation. Unstable writable zero pages remain excluded
+from stable read retention, independently of measured benchmark benefit.
+
+This does not reuse addresses across unrelated worker Views or snapshots and
+does not retain write grants across syscalls. Backed-file loans remain checked
+because residency/EOF/accounting also matter for read-only pages. Those costs
+are not claimed as solved. See the [bulk decode validation](../validation/interpreter-decode-20261203.md)
+and [read-retention validation](../validation/interpreter-loans-20261203.md)
+for incremental application and fixed-work measurements.
