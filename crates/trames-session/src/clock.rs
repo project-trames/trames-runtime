@@ -1,61 +1,71 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bind optional Linux vDSO data to the existing session clock, while stopped.
-use std::time::{Duration, Instant};
+//! Bind the read-only vDSO clock page to the original session clock authority.
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trames_engine::Cpu;
 use trames_memory::{Memory, MemoryError};
-pub(super) fn initialize<C: Cpu>(
-    memory: &mut Memory,
-    aux: &[u8],
-    origin: Instant,
-) -> Result<(), MemoryError> {
-    let base = aux
-        .chunks_exact(16)
-        .find(|p| u64::from_le_bytes(p[..8].try_into().unwrap()) == trames_linux::vdso::AUXV)
-        .map(|p| u64::from_le_bytes(p[8..].try_into().unwrap()));
-    let Some(base) = base else {
-        return Ok(());
-    };
+fn sample<C: Cpu>(origin: Instant, boot: trames_linux::Boottime) -> trames_linux::vdso::TimeBase {
     let mut best = None;
-    // Select the narrowest bounded calibration bracket. No recurring monitor,
-    // shared fast-path lock or guest polling protocol is introduced.
     for _ in 0..8 {
         let before = Instant::now();
-        let Some(sample) = C::clock_sample() else {
-            // An image starts with zero frequency, selecting the syscall branch
-            // before any counter instruction on a software executor.
-            if best.is_none() {
-                return Ok(());
-            }
+        let Some(counter) = C::clock_sample() else {
             break;
         };
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let continuous = boot.elapsed();
         let after = Instant::now();
-        let bracket = after.duration_since(before);
+        let width = after.duration_since(before);
         let elapsed = after
             .saturating_duration_since(origin)
-            .saturating_sub(bracket / 2);
-        if best
-            .as_ref()
-            .is_none_or(|(previous, _)| bracket < *previous)
-        {
+            .saturating_sub(width / 2);
+        if best.as_ref().is_none_or(|(previous, _)| width < *previous) {
             best = Some((
-                bracket,
+                width,
                 trames_linux::vdso::TimeBase {
-                    counter: sample.ticks,
-                    frequency: sample.frequency,
+                    counter_includes_suspend: counter.includes_suspend,
+                    counter: counter.ticks,
+                    frequency: counter.frequency,
                     seconds: elapsed.as_secs(),
                     nanos: elapsed.subsec_nanos() as u64,
+                    realtime_seconds: wall.as_secs(),
+                    realtime_nanos: wall.subsec_nanos() as u64,
+                    boot_seconds: continuous.as_secs(),
+                    boot_nanos: continuous.subsec_nanos() as u64,
                 },
             ));
         }
     }
-    let time = best
-        .filter(|(width, _)| *width <= Duration::from_micros(1))
+    best.filter(|(width, _)| *width <= Duration::from_micros(1))
         .map(|(_, time)| time)
-        .unwrap_or(trames_linux::vdso::TimeBase {
-            counter: 0,
-            frequency: 0,
-            seconds: 0,
-            nanos: 0,
-        });
-    trames_linux::vdso::initialize(memory, base, time)
+        .unwrap_or_default()
+}
+pub(super) fn initialize<C: Cpu>(
+    memory: &mut Memory,
+    linux: &mut trames_linux::Linux,
+    origin: Instant,
+) -> Result<(), MemoryError> {
+    if let Some(clock) = &linux.vdso_clock {
+        // Resume the same publication/sequence even when the saved guest PC is
+        // inside a vDSO read. Replacing it could reuse a prior sequence number.
+        clock.invalidate_random();
+        clock.refresh();
+        return Ok(());
+    }
+    let base = linux
+        .auxiliary
+        .chunks_exact(16)
+        .find(|p| u64::from_le_bytes(p[..8].try_into().unwrap()) == trames_linux::vdso::AUXV)
+        .map(|p| u64::from_le_bytes(p[8..].try_into().unwrap()));
+    let Some(base) = base else {
+        linux.vdso_clock = None;
+        return Ok(());
+    };
+    let boot = linux.boot_clock();
+    linux.vdso_clock = trames_linux::vdso::bind(
+        memory,
+        base,
+        std::sync::Arc::new(move || sample::<C>(origin, boot)),
+    )?;
+    Ok(())
 }

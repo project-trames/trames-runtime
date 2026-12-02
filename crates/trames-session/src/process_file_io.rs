@@ -16,7 +16,8 @@ impl<C: Cpu> Kernel<C> {
             .with_resources(p.linux.vfs.descriptor_factory())
             .with_paths(p.linux.vfs.path_queries())
             .with_clock(self.started)
-            .with_boot_clock(p.linux.boot_clock());
+            .with_boot_clock(p.linux.boot_clock())
+            .with_vdso_clock(p.linux.vdso_clock.clone());
         let target = Arc::downgrade(&self.byte_target);
         let attempt = if let Some(wait) = p.byte_wait.take() {
             source.resume(wait, &mut p.memory)

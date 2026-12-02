@@ -978,6 +978,7 @@ dependencies = [
  "trames-execution",
  "trames-host-compute",
  "trames-memory",
+ "trames-shared",
 ]
 
 [[package]]

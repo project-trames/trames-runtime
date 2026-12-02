@@ -4725,3 +4725,13 @@ resource service thread or polling bus.
 The [validation record](../validation/gvisor-core-apis-20261119.md) distinguishes
 the native-equivalent ACL fixture, the complete original sweep, final affected
 group reruns, remaining unsupported APIs and product integration gates.
+
+
+## Shared vDSO publication follow-up — 2026-12-02
+
+The immutable monotonic-only calibration described in the 2026-11-09 record
+is superseded by [shared vDSO](vdso.md). Original time syscalls refresh one
+read-only shared publication on their existing worker. Counter capability and
+calibration expiry gate common time fast paths; getrandom caches original host
+CSPRNG bytes in a fork-invalidated per-thread opaque state. No recurring actor,
+new coordinator or algorithm-level global lock is introduced.

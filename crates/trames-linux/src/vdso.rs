@@ -4,6 +4,8 @@
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[path = "vdso/code.rs"]
 mod code;
+mod live;
+pub use live::{bind, Clock};
 pub const AUXV: u64 = 33; // AT_SYSINFO_EHDR
 pub const DATA: u64 = PAGE_SIZE;
 const MAGIC: [u8; 8] = *b"TRMCLK01";
@@ -13,12 +15,17 @@ const STRTAB: usize = 0x340;
 const HASH: usize = 0x480;
 const VERSYM: usize = 0x4e0;
 const VERDEF: usize = 0x500;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct TimeBase {
+    pub counter_includes_suspend: bool,
     pub counter: u64,
     pub frequency: u64,
     pub seconds: u64,
     pub nanos: u64,
+    pub realtime_seconds: u64,
+    pub realtime_nanos: u64,
+    pub boot_seconds: u64,
+    pub boot_nanos: u64,
 }
 fn word(b: &mut [u8], at: usize, v: u64, n: usize) {
     b[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
@@ -136,7 +143,7 @@ pub fn image() -> Vec<u8> {
     for (i, &op) in code::CODE.iter().enumerate() {
         word(&mut bytes, 0x600 + i * 4, op as u64, 4);
     }
-    bytes[PAGE_SIZE as usize + 32..PAGE_SIZE as usize + 40].copy_from_slice(&MAGIC);
+    bytes[PAGE_SIZE as usize + 96..PAGE_SIZE as usize + 104].copy_from_slice(&MAGIC);
     bytes
 }
 pub fn install(memory: &mut Memory) -> Result<u64, MemoryError> {
@@ -218,22 +225,10 @@ impl Install {
     }
 }
 pub fn initialize(memory: &mut Memory, base: u64, time: TimeBase) -> Result<(), MemoryError> {
-    let address = base.checked_add(DATA).ok_or(MemoryError::InvalidRange)?;
-    // A guest may have removed/replaced its optional mapping before resuming.
-    if memory.read_array::<8>(address + 32).ok() != Some(MAGIC) {
-        return Ok(());
-    }
     if time.frequency > u64::MAX / 1_000_000_000 || time.nanos >= 1_000_000_000 {
         return Err(MemoryError::InvalidRange);
     }
-    let mut bytes = [0; 32];
-    for (i, v) in [time.counter, time.frequency, time.seconds, time.nanos]
-        .into_iter()
-        .enumerate()
-    {
-        word(&mut bytes, i * 8, v, 8);
-    }
-    memory.update_vvar(address, &bytes)
+    bind(memory, base, std::sync::Arc::new(move || time)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -291,6 +286,7 @@ mod tests {
             frequency: 24_000_000,
             seconds: 123,
             nanos: 999_999_999,
+            ..TimeBase::default()
         }
     }
     #[test]
@@ -303,10 +299,13 @@ mod tests {
         assert!(m.check(base + DATA, 1, Access::Execute).is_err());
         assert!(m.check(base + DATA, 1, Access::Write).is_err());
         initialize(&mut m, base, time()).unwrap();
-        assert_eq!(m.read_array::<8>(base + DATA).unwrap(), 71u64.to_le_bytes());
-        assert!(m.check(base + DATA, 1, Access::Write).is_err());
         assert_eq!(
             m.read_array::<8>(base + DATA + 24).unwrap(),
+            71u64.to_le_bytes()
+        );
+        assert!(m.check(base + DATA, 1, Access::Write).is_err());
+        assert_eq!(
+            m.read_array::<8>(base + DATA + 40).unwrap(),
             999_999_999u64.to_le_bytes()
         );
     }
@@ -332,7 +331,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(m.read_array::<8>(base + DATA + 8).unwrap(), [0; 8]);
+        assert_eq!(m.read_array::<8>(base + DATA + 16).unwrap(), [0; 8]);
         assert!(initialize(
             &mut m,
             base,

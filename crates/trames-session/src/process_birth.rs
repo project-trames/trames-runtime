@@ -422,6 +422,11 @@ impl Birth {
         } else {
             p.memory.try_fork_for(id).map_err(|_| Errno(11))?
         };
+        if !shared_vm {
+            if let Some(clock) = &p.linux.vdso_clock {
+                clock.invalidate_random();
+            }
+        }
         let mut child = p.fork_state(
             memory,
             a[0] & 0x400 != 0,

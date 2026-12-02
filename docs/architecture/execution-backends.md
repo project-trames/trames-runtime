@@ -2418,3 +2418,12 @@ This removes dispatch-time full parked-map scans, not the queue mutex itself.
 Affinity selection and explicit whole-domain pause/drain operations still inspect
 the jobs relevant to those operations. It introduces no owner RPC, timer thread,
 resource service or polling bus.
+
+
+## Shared vDSO publication update (2026-12-02)
+
+The older immutable calibration and iPad capability description above is
+superseded by [shared vDSO](vdso.md): Apple software counters are calibrated,
+the original syscall worker refreshes a retained read-only shared page, and
+counter suspend capability gates wall/boottime extrapolation. Time and random
+exports preserve original syscall fallbacks; no recurring update thread exists.

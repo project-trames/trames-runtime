@@ -149,6 +149,7 @@ enum State {
     Zombie(i32),
 }
 pub(super) struct Continuation {
+    started: Instant,
     outcome: Option<SliceOutcome>,
     futex2: Option<Box<crate::futex2::Call>>,
     policy: seccomp::Seccomp,
@@ -5226,13 +5227,18 @@ pub(super) fn run<C: Cpu>(
     let pressure = runtime.memory.memory_pressure(pressure_host);
     runtime.linux.vfs.bind_memory_pressure(pressure.clone());
     io.bind_memory_pressure(pressure);
-    let started = runtime
-        .linux
-        .vfs
-        .wayland_server()
-        .map_or_else(Instant::now, |server| server.guest_clock_origin());
+    let started = runtime.continuation.as_ref().map_or_else(
+        || {
+            runtime
+                .linux
+                .vfs
+                .wayland_server()
+                .map_or_else(Instant::now, |server| server.guest_clock_origin())
+        },
+        |continuation| continuation.started,
+    );
     runtime.linux.set_uring_clock(started);
-    super::clock::initialize::<C>(&mut runtime.memory, &runtime.linux.auxiliary, started)?;
+    super::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, started)?;
     let mut linux = std::mem::replace(&mut runtime.linux, Linux::new(0));
     linux.vfs.reset_terminal_task();
     let limits = trames_kernel::limits::Limits::new(&linux.vfs);
@@ -5508,6 +5514,7 @@ pub(super) fn run<C: Cpu>(
         let p = p.into_inner();
         runtime.cpu = p.cpu;
         runtime.continuation = Some(Continuation {
+            started: kernel.started,
             outcome: p.pending_cpu,
             futex2: p.futex2,
             policy: p.seccomp,

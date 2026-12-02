@@ -60,6 +60,7 @@ impl MmapPlan {
 }
 
 pub struct Linux {
+    pub vdso_clock: Option<std::sync::Arc<crate::vdso::Clock>>,
     pub aio: crate::Aio,
     pub(crate) batch_pipe_signal: bool,
     pub(crate) file_executor: Option<std::sync::Arc<dyn crate::FileExecutor>>,
@@ -116,6 +117,7 @@ impl Linux {
             batch_pipe_signal: false,
             uring_clock: self.uring_clock,
             boot_clock: self.boot_clock,
+            vdso_clock: self.vdso_clock.clone(),
             file_executor: self.file_executor.clone(),
             file_layouts: self.file_layouts.clone(),
             mmap_pending: None,
@@ -183,6 +185,7 @@ impl Linux {
             batch_pipe_signal: false,
             uring_clock: std::time::Instant::now(),
             boot_clock: Default::default(),
+            vdso_clock: None,
             file_executor: None,
             file_layouts: None,
             mmap_pending: None,

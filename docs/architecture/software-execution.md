@@ -644,8 +644,9 @@ guest ISB retains its hardware instruction. The ordered backend clock sampler
 uses ISB + CNTVCT and enables the existing optional Linux vDSO calibration.
 No per-read conversion, helper dispatch or task-local clock is introduced.
 This intentionally replaces the previous artificial 1-GHz Linux software timer;
-Apple/iPad retain their portable 1-GHz counter and disabled software vDSO
-sampler. Linux handles trapped user CNTFRQ/CNTVCT accesses in its existing ABI;
+Apple/iPad use the existing continuous portable 1-GHz counter and now expose
+a matching software vDSO sample; see [shared vDSO](vdso.md) for publication
+and expiry rules. Linux handles trapped user CNTFRQ/CNTVCT accesses in its existing ABI;
 no new userspace signal probe or handler is installed.
 
 The guest cache geometry remains 64 bytes. DC ZVA aligns Xt (XZR, not SP) down

@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One read-only guest clock page, refreshed by the original syscall worker.
+use super::*;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use trames_memory::{PageBacking, SharedMapping, SharedPage};
+
+pub struct Clock {
+    mapping: trames_shared::Mapping,
+    page: Arc<SharedPage>,
+    sample: Arc<dyn Fn() -> TimeBase + Send + Sync>,
+    writer: Mutex<()>,
+    identity: u64,
+}
+impl Clock {
+    /// Fork invalidates in-flight and cached entropy in the original shared
+    /// clock domain, including a state reused by a signal handler in the child.
+    pub fn invalidate_random(&self) {
+        // Same fixed, aligned atomic allocation as the clock publication.
+        unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(10) }
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn refresh(&self) {
+        let Ok(_writer) = self.writer.try_lock() else {
+            return;
+        };
+        let time = (self.sample)();
+        // The initialized shared file is page aligned and permanently retained.
+        // Host writes are aligned atomic words; guest AArch64 uses the matching
+        // seqlock loads. No Rust references to concurrently mutable bytes exist.
+        let cell = |index| unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(index) };
+        let sequence = cell(0).load(Ordering::Relaxed);
+        cell(0).store(sequence.wrapping_add(1), Ordering::Relaxed);
+        // Publish the odd sequence before any following data stores.
+        std::sync::atomic::fence(Ordering::Release);
+        cell(1).store(time.counter_includes_suspend as u64, Ordering::Relaxed);
+        for (index, value) in [
+            time.frequency,
+            time.counter,
+            time.seconds,
+            time.nanos,
+            time.realtime_seconds,
+            time.realtime_nanos,
+            time.boot_seconds,
+            time.boot_nanos,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cell(index + 2).store(value, Ordering::Relaxed);
+        }
+        cell(0).store(sequence.wrapping_add(2), Ordering::Release);
+    }
+}
+impl PageBacking for Clock {
+    fn check(&self, _: u64) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+        if offset > PAGE_SIZE as usize || out.len() > PAGE_SIZE as usize - offset {
+            return Err(MemoryError::InvalidRange);
+        }
+        // Metadata snapshots may race refresh, exactly as guest seqlock reads.
+        // The regular shared-page raw byte protocol bounds this to guest bytes.
+        let mut copied = 0;
+        while copied < out.len() {
+            let at = offset + copied;
+            let value = unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(at / 8) }
+                .load(Ordering::Relaxed)
+                .to_le_bytes();
+            let count = (8 - at % 8).min(out.len() - copied);
+            out[copied..copied + count].copy_from_slice(&value[at % 8..at % 8 + count]);
+            copied += count;
+        }
+        Ok(())
+    }
+    fn write(&self, _: usize, _: &[u8]) -> Result<(), MemoryError> {
+        Err(MemoryError::BackingIo(13))
+    }
+    fn sync(&self) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn sync_required(&self) -> bool {
+        false
+    }
+    fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        Err(MemoryError::InvalidRange)
+    }
+    fn version(&self) -> u64 {
+        0
+    }
+    fn writable(&self) -> bool {
+        false
+    }
+    fn private_writable(&self) -> bool {
+        false
+    }
+    fn executable(&self) -> bool {
+        false
+    }
+    fn expandable(&self) -> bool {
+        false
+    }
+    fn cpu_borrow_safe(&self) -> bool {
+        true
+    }
+    fn parallel_key(&self) -> Option<(u64, u64)> {
+        Some((self.identity, 0))
+    }
+    fn shared_page(&self) -> Option<Arc<SharedPage>> {
+        Some(self.page.clone())
+    }
+    fn parallel_versioned(&self) -> bool {
+        true
+    }
+}
+
+pub fn bind(
+    memory: &mut Memory,
+    base: u64,
+    sample: Arc<dyn Fn() -> TimeBase + Send + Sync>,
+) -> Result<Option<Arc<Clock>>, MemoryError> {
+    let address = base.checked_add(DATA).ok_or(MemoryError::InvalidRange)?;
+    if memory.read_array::<8>(address + 96).ok() != Some(MAGIC) {
+        return Ok(None);
+    }
+    let file = trames_shared::SharedFile::anonymous().map_err(|_| MemoryError::BackingIo(5))?;
+    file.set_len(PAGE_SIZE as usize)
+        .map_err(|_| MemoryError::BackingIo(5))?;
+    let mapping = file
+        .map(0, PAGE_SIZE as usize)
+        .map_err(|_| MemoryError::BackingIo(5))?;
+    // SAFETY: only this retained SharedFile owns its fixed physical geometry;
+    // the host writer uses atomic metadata and the guest mapping is read-only.
+    let resource = unsafe { SharedMapping::from_shared_file(mapping.clone()) };
+    let page = resource.shared_page();
+    // A nonzero entropy generation is published before any guest can run.
+    unsafe { &*mapping.pointer().cast::<AtomicU64>().add(10) }.store(1, Ordering::Relaxed);
+    unsafe { std::ptr::copy_nonoverlapping(MAGIC.as_ptr(), mapping.pointer().add(96), 8) };
+    let clock = Arc::new(Clock {
+        mapping,
+        page,
+        sample,
+        writer: Mutex::new(()),
+        identity: trames_memory::new_backing_identity(),
+    });
+    clock.refresh();
+    memory.map_backed(address, vec![clock.clone()], true, Permissions::R, true)?;
+    memory.identify_vdso(base);
+    Ok(Some(clock))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fork_aliases_observe_refresh_without_writable_guest_pages_or_rebinding() {
+        let mut memory = Memory::default();
+        let base = install(&mut memory).unwrap();
+        let wall = Arc::new(AtomicU64::new(17));
+        let source = wall.clone();
+        let clock = bind(
+            &mut memory,
+            base,
+            Arc::new(move || TimeBase {
+                counter_includes_suspend: true,
+                frequency: 24_000_000,
+                realtime_seconds: source.load(Ordering::Relaxed),
+                ..TimeBase::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        let fork = memory.clone();
+        clock.invalidate_random();
+        for mm in [&memory, &fork] {
+            assert_eq!(
+                mm.read_array::<8>(base + DATA + 80).unwrap(),
+                2u64.to_le_bytes()
+            );
+        }
+        wall.store(29, Ordering::Relaxed);
+        clock.refresh();
+        for mm in [&memory, &fork] {
+            assert_eq!(
+                mm.read_array::<8>(base + DATA + 48).unwrap(),
+                29u64.to_le_bytes()
+            );
+            assert!(mm
+                .check(base + DATA, 1, trames_memory::Access::Write)
+                .is_err());
+        }
+        memory.unmap(base, 2 * PAGE_SIZE).unwrap();
+        memory.map(base, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(base + DATA, &[0xa7; 64]).unwrap();
+        wall.store(31, Ordering::Relaxed);
+        clock.refresh();
+        assert_eq!(memory.read_array::<64>(base + DATA).unwrap(), [0xa7; 64]);
+        assert_eq!(
+            fork.read_array::<8>(base + DATA + 48).unwrap(),
+            31u64.to_le_bytes()
+        );
+    }
+}

@@ -54,8 +54,10 @@ wake invalidates static scene revisions, refreshes density/size and schedules
 the existing UI run loop so a non-animating window redraws.
 
 `CLOCK_BOOTTIME` uses the host continuous clock, includes sleep, and keeps its
-session origin through fork and exec. It takes the syscall path rather than the
-awake-only counter vDSO path. `CLOCK_MONOTONIC` retains its existing fast path.
+session origin through fork and exec. Mac HVF explicitly declares its awake-only
+counter and retains the boottime/realtime syscall path. Continuous counter
+backends can use the bounded [shared vDSO](vdso.md) calibration.
+`CLOCK_MONOTONIC` retains its existing fast path.
 Boottime timerfds use an Apple continuous-time kqueue timer or Linux boottime
 timerfd, consumed by the existing event hub. Periodic expiration counts and
 phase use continuous deadlines; no clock polling or new timer thread is needed.

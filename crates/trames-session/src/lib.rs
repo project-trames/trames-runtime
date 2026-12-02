@@ -1089,6 +1089,72 @@ mod tests {
     }
 
     #[test]
+    fn resumed_vdso_keeps_the_original_clock_epoch_and_publication() {
+        use std::time::Duration;
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        // Repeat clock_gettime through the actual guest vDSO; a budget may stop
+        // in its reader, so resuming must retain both the epoch and sequence.
+        for (i, word) in [0xd2800020u32, 0xd2840001, 0xd63f0260, 0x17fffffd]
+            .into_iter()
+            .enumerate()
+        {
+            memory
+                .write(0x1000 + 4 * i as u64, &word.to_le_bytes())
+                .unwrap();
+        }
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let base = trames_linux::vdso::install(&mut memory).unwrap();
+        let mut linux = Linux::new(0x3000);
+        linux.auxiliary = std::sync::Arc::new(
+            [trames_linux::vdso::AUXV, base, 0, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+        );
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(19, base + 0x600);
+        let mut runtime = Runtime {
+            continuation: None,
+            memory_limits: MemoryLimits::default(),
+            vulkan_display: VulkanDisplay::default(),
+            cpu,
+            engine: Default::default(),
+            memory,
+            linux,
+            terminal: None,
+            metrics: RuntimeMetrics::default(),
+            profile_syscalls: false,
+            cpu_count: 1,
+        };
+        let mut out = trames_linux::CapturedOutput::default();
+        let value = |runtime: &Runtime| {
+            let bytes = runtime.memory.read_array::<16>(0x2000).unwrap();
+            Duration::new(
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()) as u32,
+            )
+        };
+        assert!(matches!(
+            runtime.run(&mut out, 20000),
+            Err(RuntimeError::BudgetExceeded(20000))
+        ));
+        let before = value(&runtime);
+        let clock = runtime.linux.vdso_clock.clone().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(
+            runtime.run(&mut out, 20000),
+            Err(RuntimeError::BudgetExceeded(20000))
+        ));
+        assert!(value(&runtime) >= before + Duration::from_millis(20));
+        assert!(std::sync::Arc::ptr_eq(
+            &clock,
+            runtime.linux.vdso_clock.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
     fn host_bootstrap_precedes_cpu_admission_and_errors_do_not_execute_guest() {
         struct Host {
             setups: usize,

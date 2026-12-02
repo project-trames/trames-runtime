@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One architectural counter domain shared by software CPU backends.
 //! Linux/Android AArch64 uses its user counter ABI directly; other platforms
-//! retain the portable one-GHz counter. No task-local timer state is added.
-
-#[cfg(not(all(
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "android")
-)))]
-use std::{sync::OnceLock, time::Instant};
-#[cfg(not(all(
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "android")
-)))]
-static ORIGIN: OnceLock<Instant> = OnceLock::new();
+//! retain the continuous portable one-GHz counter. No task-local timer state is added.
 
 #[inline]
 pub fn frequency() -> u64 {
@@ -57,26 +46,27 @@ pub fn read() -> u64 {
         any(target_os = "linux", target_os = "android")
     )))]
     {
-        ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        trames_shared::boottime::continuous().as_nanos() as u64
     }
 }
 
 pub fn sample() -> Option<trames_engine::ClockSample> {
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "android")
-    ))]
-    {
-        Some(trames_engine::ClockSample {
-            ticks: read(),
-            frequency: frequency(),
-        })
-    }
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "android")
-    )))]
-    {
-        None
+    Some(trames_engine::ClockSample {
+        ticks: read(),
+        frequency: frequency(),
+        includes_suspend: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn calibration_and_guest_reads_share_one_counter_domain() {
+        let before = super::read();
+        let sample = super::sample().unwrap();
+        let after = super::read();
+        assert!(before <= sample.ticks && sample.ticks <= after);
+        assert_eq!(sample.frequency, super::frequency());
+        assert!(sample.frequency > 0);
     }
 }

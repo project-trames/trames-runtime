@@ -91,6 +91,8 @@ pub enum SliceOutcome {
 pub struct ClockSample {
     pub ticks: u64,
     pub frequency: u64,
+    /// Whether the counter advances while the host is suspended.
+    pub includes_suspend: bool,
 }
 
 pub use trames_execution::ExecutionInterrupt;

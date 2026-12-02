@@ -118,6 +118,9 @@ impl DirectSyscalls {
         if self.file_prepared(number, args) {
             return None;
         }
+        if let Some(clock) = &self.vdso_clock {
+            clock.refresh();
+        }
         if number == 169 {
             if !memory.async_faults_possible() {
                 return Some(crate::gettimeofday(memory, args[0], args[1]));

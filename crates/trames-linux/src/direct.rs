@@ -483,6 +483,7 @@ pub struct DirectSyscalls {
     fd_control_completed: Cell<u64>,
     started: Option<Instant>,
     boot_clock: Option<trames_shared::boottime::Boottime>,
+    vdso_clock: Option<std::sync::Arc<crate::vdso::Clock>>,
     scratch: RefCell<Vec<u8>>,
     completed: Cell<u64>,
 }
@@ -615,6 +616,7 @@ impl DirectSyscalls {
             fd_control_completed: Cell::new(0),
             started: None,
             boot_clock: None,
+            vdso_clock: None,
             scratch: RefCell::new(Vec::new()),
             completed: Cell::new(0),
         }
@@ -1273,6 +1275,10 @@ impl DirectSyscalls {
         let value = crate::fcntl::short(self.resources.as_ref()?, args)?;
         self.record_fd_control();
         Some(value)
+    }
+    pub fn with_vdso_clock(mut self, clock: Option<std::sync::Arc<crate::vdso::Clock>>) -> Self {
+        self.vdso_clock = clock;
+        self
     }
     pub fn with_boot_clock(mut self, clock: trames_shared::boottime::Boottime) -> Self {
         self.boot_clock = Some(clock);

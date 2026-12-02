@@ -269,6 +269,7 @@ impl Dispatch {
                     .with_network(network_epoch.capture(&p.linux.vfs))
                     .with_clock(self.started)
                     .with_boot_clock(p.linux.boot_clock())
+                    .with_vdso_clock(p.linux.vdso_clock.clone())
                     .with_terminal_task(p.linux.vfs.terminal_task())
                     .with_files(direct_files)
                     .with_lock_context(p.linux.vfs.record_lock_context(p.tgid))

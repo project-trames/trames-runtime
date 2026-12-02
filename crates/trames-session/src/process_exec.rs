@@ -1411,6 +1411,7 @@ pub(crate) struct Request {
     flags: u32,
     options: crate::RuntimeOptions,
     clock_origin: Instant,
+    boot_clock: trames_linux::Boottime,
     search: bool,
     actor: trames_vfs::FileActorSnapshot,
     input: Option<Box<Inputs>>,
@@ -1470,6 +1471,7 @@ impl Request {
             envp,
             flags,
             clock_origin,
+            boot_clock: p.linux.boot_clock(),
             options: crate::RuntimeOptions {
                 memory_limits: crate::MemoryLimits {
                     per_process: budget,
@@ -1793,6 +1795,7 @@ impl Request {
             envp,
             options,
             clock_origin,
+            boot_clock,
             ..
         } = self;
         let credentials = input.credentials.take().unwrap();
@@ -1811,7 +1814,9 @@ impl Request {
             input.stack,
         )
         .map_err(image_error)?;
-        crate::clock::initialize::<C>(&mut runtime.memory, &runtime.linux.auxiliary, clock_origin)
+        runtime.linux.set_uring_clock(clock_origin);
+        runtime.linux.set_boot_clock(boot_clock);
+        crate::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, clock_origin)
             .map_err(|_| Errno(12))?;
         if runtime.memory.resident_bytes() > options.memory_limits.per_process {
             return Err(Errno(12).into());
