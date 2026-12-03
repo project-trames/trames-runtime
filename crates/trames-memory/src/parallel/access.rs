@@ -36,18 +36,37 @@ impl InterpreterRead {
     /// intervene without ending/revalidating the accessor, as for raw CPU loans.
     #[inline]
     pub unsafe fn copy(self, offset: usize, out: &mut [u8]) -> bool {
-        debug_assert!(offset <= PAGE_SIZE as usize && out.len() <= PAGE_SIZE as usize - offset);
+        unsafe {
+            self.with_read(offset, out.len(), |pointer| {
+                crate::raw::copy(pointer, out.as_mut_ptr(), out.len());
+            })
+        }
+        .is_some()
+    }
+    /// Read a reached operand directly under its original ownership guard.
+    /// None never invokes the operation and requires a canonical checked read.
+    /// # Safety
+    /// The same View/scope and in-page bounds as `copy` must remain live. The
+    /// operation may only read the supplied extent with raw guest-memory loads;
+    /// it must not re-enter guest memory, mutate it, or use the pointer after
+    /// returning. No Rust reference to concurrently modified bytes may be made.
+    #[inline]
+    pub unsafe fn with_read<T>(
+        self,
+        offset: usize,
+        len: usize,
+        operation: impl FnOnce(*const u8) -> T,
+    ) -> Option<T> {
+        debug_assert!(offset <= PAGE_SIZE as usize && len <= PAGE_SIZE as usize - offset);
         let frame = unsafe { self.frame.as_ref() };
-        // Identical relaxed admission as Charge::ensure, not a new quota policy.
-        // Invalidation may revoke RSS while keeping the old byte owner alive.
         if frame.backed && !frame.charge.read_ready() {
-            return false;
+            return None;
         }
         if !frame.backed {
             frame.charge.note_zero_read();
         }
         if let Some(bytes) = &frame.bytes.constant {
-            out.copy_from_slice(&bytes[offset..offset + out.len()]);
+            Some(operation(bytes.as_ptr().wrapping_add(offset)))
         } else {
             let guard = page_access_guard(
                 self.mode,
@@ -56,11 +75,10 @@ impl InterpreterRead {
                 &frame.bytes,
                 frame.private_access,
                 offset,
-                out.len(),
+                len,
             );
-            guard.copy_read_into(offset, out);
+            Some(operation(guard.read_pointer(offset, len)))
         }
-        true
     }
 }
 

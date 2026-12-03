@@ -546,3 +546,49 @@ fn acquire_release_publication_and_page_code_tokens_reach_peers() {
     memory.commit_parallel().unwrap();
     assert_eq!(memory.fetch_u32(0x1000).unwrap(), 0xd503201f);
 }
+
+#[test]
+fn direct_interpreter_reader_keeps_guard_and_observes_zero_materialization() {
+    let base = 0x1000000;
+    let mut memory = Memory::default();
+    memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+    let mut writer = view.clone();
+    assert_eq!(view.read_array::<8>(base).unwrap(), [0; 8]);
+    let reader = unsafe { view.interpreter_read(base) }.unwrap();
+    let page = view
+        .frame(base, Access::Read)
+        .unwrap()
+        .bytes
+        .mutable()
+        .unwrap()
+        .clone();
+    for value in [0, 0x0123456789abcdefu64] {
+        if value != 0 {
+            writer
+                .write_array(base + 4088, value.to_le_bytes())
+                .unwrap();
+        }
+        let locks = page.acquisitions();
+        let result = unsafe {
+            reader.with_read(4088, 8, |pointer| {
+                assert!(
+                    page.data_token().is_none(),
+                    "read guard must still own its region"
+                );
+                u64::from_le_bytes(crate::raw::read_array::<8>(pointer))
+            })
+        };
+        assert_eq!(result, Some(value));
+        assert_eq!(page.acquisitions(), locks + 1);
+        assert!(
+            page.data_token().is_some(),
+            "callback return must release the guard"
+        );
+    }
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        reader.with_read::<()>(4088, 8, |_| panic!("operand load unwind"))
+    }));
+    assert!(unwind.is_err());
+    assert!(page.data_token().is_some(), "unwind must release the guard");
+}

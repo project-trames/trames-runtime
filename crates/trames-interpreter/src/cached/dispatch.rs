@@ -904,13 +904,25 @@ extern "rust-preserve-none" fn tail_memory<
     let (address, writeback) = memory_address(cpu, ins);
     // This handler is selected only by the enabled, loan-owning table.
     let data = unsafe { state.data.unwrap_unchecked() };
-    let mut buffered;
-    let pointer = if READER {
-        buffered = [0u8; N];
-        if !data.read_cached(address, &mut buffered) {
-            become tail_checked::<22, true>(c, i, start, s, rem, generation, kind, left, right)
+    let cached = if READER {
+        match data.with_read(address, N, |pointer| unsafe {
+            if N == 16 || vector {
+                load_vector::<N>(pointer, cpu.vectors.as_mut_ptr().add(ins.rd.index()));
+                0
+            } else {
+                load_value::<N>(pointer.cast_mut())
+            }
+        }) {
+            Some(value) => value,
+            None => {
+                become tail_checked::<22, true>(c, i, start, s, rem, generation, kind, left, right)
+            }
         }
-        buffered.as_mut_ptr()
+    } else {
+        0
+    };
+    let pointer = if READER {
+        std::ptr::null_mut()
     } else if let Some(pointer) = data.lookup::<N, WRITE>(address) {
         pointer
     } else {
@@ -931,10 +943,16 @@ extern "rust-preserve-none" fn tail_memory<
         };
         unsafe { store_value::<N>(pointer, value) };
     } else {
-        let raw = unsafe { load_value::<N>(pointer) };
+        let raw = if READER {
+            cached
+        } else {
+            unsafe { load_value::<N>(pointer) }
+        };
         if N == 16 || vector {
             unsafe {
-                *cpu.vectors.get_unchecked_mut(rd) = raw;
+                if !READER {
+                    *cpu.vectors.get_unchecked_mut(rd) = raw;
+                }
             }
         } else {
             let value = if opc >= 2 {
@@ -978,13 +996,58 @@ extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool, cons
     };
     let (address, writeback) = memory_address(cpu, ins);
     let data = unsafe { state.data.unwrap_unchecked() };
-    let mut buffered;
-    let pointer = if READER {
-        buffered = [0u8; N];
-        if !data.read_cached(address, &mut buffered) {
-            become tail_checked::<23, true>(c, i, start, s, rem, generation, kind, left, right)
+    let read = |pointer: *const u8| unsafe {
+        match N {
+            8 => (
+                load_value::<4>(pointer.cast_mut()),
+                load_value::<4>(pointer.add(4).cast_mut()),
+            ),
+            16 => (
+                load_value::<8>(pointer.cast_mut()),
+                load_value::<8>(pointer.add(8).cast_mut()),
+            ),
+            32 => (
+                load_value::<16>(pointer.cast_mut()),
+                load_value::<16>(pointer.add(16).cast_mut()),
+            ),
+            _ => std::hint::unreachable_unchecked(),
         }
-        buffered.as_mut_ptr()
+    };
+    let cached = if READER {
+        match data.with_read(address, N, |pointer| unsafe {
+            if N == 32 || vector {
+                let first = cpu.vectors.as_mut_ptr().add(ins.rd.index());
+                let other = cpu.vectors.as_mut_ptr().add(second.index());
+                match N {
+                    8 => {
+                        load_vector::<4>(pointer, first);
+                        load_vector::<4>(pointer.add(4), other);
+                    }
+                    16 => {
+                        load_vector::<8>(pointer, first);
+                        load_vector::<8>(pointer.add(8), other);
+                    }
+                    32 => {
+                        load_vector::<16>(pointer, first);
+                        load_vector::<16>(pointer.add(16), other);
+                    }
+                    _ => std::hint::unreachable_unchecked(),
+                }
+                (0, 0)
+            } else {
+                read(pointer)
+            }
+        }) {
+            Some(values) => values,
+            None => {
+                become tail_checked::<23, true>(c, i, start, s, rem, generation, kind, left, right)
+            }
+        }
+    } else {
+        (0, 0)
+    };
+    let pointer = if READER {
+        std::ptr::null_mut()
     } else if let Some(pointer) = data.lookup::<N, WRITE>(address) {
         pointer
     } else {
@@ -1029,22 +1092,17 @@ extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool, cons
             }
         }
     } else {
-        let (first, other) = unsafe {
-            match N {
-                8 => (load_value::<4>(pointer), load_value::<4>(pointer.add(4))),
-                16 => (load_value::<8>(pointer), load_value::<8>(pointer.add(8))),
-                32 => (load_value::<16>(pointer), load_value::<16>(pointer.add(16))),
-                // SAFETY: the static handler tables are selected only for the
-                // matching validated private decoded operation/constant width.
-                _ => std::hint::unreachable_unchecked(),
-            }
-        };
+        let (first, other) = if READER { cached } else { read(pointer) };
         if N == 32 || vector {
             unsafe {
-                *cpu.vectors.get_unchecked_mut(rd) = first;
+                if !READER {
+                    *cpu.vectors.get_unchecked_mut(rd) = first;
+                }
             }
             unsafe {
-                *cpu.vectors.get_unchecked_mut(second) = other;
+                if !READER {
+                    *cpu.vectors.get_unchecked_mut(second) = other;
+                }
             }
         } else {
             cpu.slot_write(
@@ -1096,6 +1154,10 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
             0
         })
     };
+    #[cfg(feature = "cache-stats")]
+    if TAG == 52 {
+        *state.cache.fallback_words.entry(ins.word).or_default() += 1;
+    }
     if let Some(data) = state.data {
         if matches!(TAG, 24 | 25) {
             data.clear();
@@ -1213,7 +1275,11 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
         }
     }
     let after = i.wrapping_add(count as usize);
-    if matches!(TAG, 24 | 25 | 52) || (TAG == 54 && target != current_pc.wrapping_add(count * 4)) {
+    // Pure fallbacks include compatibility branches. Only sequential results
+    // may stay in the trace; code-sync exits were handled above.
+    if matches!(TAG, 24 | 25)
+        || (matches!(TAG, 52 | 54) && target != current_pc.wrapping_add(count * 4))
+    {
         let (kind, left, right) = flags.parts();
         cpu.pc = target;
         become tail_boundary(c, after, start, s, rem, generation, kind, left, right);

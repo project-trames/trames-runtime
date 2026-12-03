@@ -34,7 +34,7 @@ impl Entry {
 #[derive(Debug)]
 pub(super) struct DataTlb {
     #[cfg(feature = "cache-stats")]
-    stats: [Cell<u64>; 6],
+    stats: [Cell<u64>; 12],
     rows: Box<[Cell<Entry>; SLOTS * 2]>,
     filled: RefCell<Vec<u16>>,
     written: RefCell<Vec<u16>>,
@@ -113,6 +113,11 @@ impl DataTlb {
             + if WRITE { SLOTS } else { 0 };
         // SAFETY: the bounded mask and bank offset cover exactly these rows.
         let row = unsafe { self.rows.get_unchecked(index) }.get();
+        #[cfg(feature = "cache-stats")]
+        if row.tag != clean & !4095 {
+            let bucket = if WRITE { 8 } else { 6 } + usize::from(row.tag != EMPTY);
+            self.stats[bucket].set(self.stats[bucket].get() + 1);
+        }
         let delta = clean.wrapping_sub(row.tag);
         let check = if bytes == 1 {
             delta
@@ -149,6 +154,11 @@ impl DataTlb {
     fn end_writes(&self) {
         #[cfg(feature = "cache-stats")]
         self.stats[1].set(self.stats[1].get() + self.written.borrow().len() as u64);
+        #[cfg(feature = "cache-stats")]
+        {
+            self.stats[10].set(self.stats[10].get() + 1);
+            self.stats[11].set(self.stats[11].get() + self.written.borrow().len() as u64);
+        }
         for slot in self.written.borrow_mut().drain(..) {
             unsafe {
                 self.writers[slot as usize - SLOTS]
@@ -203,25 +213,35 @@ impl DataTlb {
         });
     }
     #[inline]
-    pub fn read_cached(&self, address: u64, out: &mut [u8]) -> bool {
+    pub fn with_read<T>(
+        &self,
+        address: u64,
+        bytes: usize,
+        operation: impl FnOnce(*const u8) -> T,
+    ) -> Option<T> {
         let row = self.reads[Self::read_slot(address)].get();
         let offset = (address & 0x00ff_ffff_ffff_ffff).wrapping_sub(row.base);
-        if offset >= 4096 || out.len() > 4096 - offset as usize {
-            return false;
+        if offset >= 4096 || bytes > 4096 - offset as usize {
+            return None;
         }
-        // SAFETY: this row is used only in a live, scope-validated CPU Loan.
-        // The reader's Frame is owned by that View, and this operand is in-page.
-        let read = unsafe { row.reader.unwrap_unchecked().copy(offset as usize, out) };
+        // SAFETY: scope-validated CPU Loan retains the Frame; the in-page
+        // operation reads only this operand and never lets guest pointers escape.
+        let read = unsafe {
+            row.reader
+                .unwrap_unchecked()
+                .with_read(offset as usize, bytes, operation)
+        };
         #[cfg(feature = "cache-stats")]
-        if read {
+        if read.is_some() {
             self.stats[5].set(self.stats[5].get() + 1);
         }
         #[cfg(test)]
-        if read {
+        if read.is_some() {
             self.cached_read_hits.set(self.cached_read_hits.get() + 1);
         }
         read
     }
+
     pub fn admit(&self, page: InterpreterPage) -> bool {
         #[cfg(test)]
         self.admissions.set(self.admissions.get() + 1);
@@ -301,13 +321,19 @@ impl Drop for Loan {
 impl Drop for DataTlb {
     fn drop(&mut self) {
         eprintln!(
-            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={} read_admits={} cached_read_hits={}",
+            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={} read_admits={} cached_read_hits={} read_empty={} read_conflict={} write_empty={} write_conflict={} write_ends={} write_ended_rows={}",
             self.stats[0].get(),
             self.stats[1].get(),
             self.stats[2].get(),
             self.stats[3].get(),
             self.stats[4].get(),
-            self.stats[5].get()
+            self.stats[5].get(),
+            self.stats[6].get(),
+            self.stats[7].get(),
+            self.stats[8].get(),
+            self.stats[9].get(),
+            self.stats[10].get(),
+            self.stats[11].get()
         );
     }
 }

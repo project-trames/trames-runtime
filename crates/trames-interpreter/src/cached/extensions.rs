@@ -197,6 +197,46 @@ mod tests {
         }
     }
     #[test]
+    fn pure_fallback_sequential_branches_faults_and_credit_match_reference() {
+        // RBIT, DMB, BRAAZ x1, RETAA, ISB, and an invalid opcode.
+        for word in [
+            0xdac00083, 0xd5033bbf, 0xd61f083f, 0xd65f0bff, 0xd5033fdf, 0,
+        ] {
+            for slot in [0, 1022, 1023] {
+                for budget in [1, 1023, 1024, 1025, 4096] {
+                    let mut words = vec![0xd503201f; 1024];
+                    words[slot] = word;
+                    let mut m = memory(&words);
+                    let pc = 0x1000 + slot as u64 * 4;
+                    let mut cpu = Cpu::new(pc, 0);
+                    cpu.set_x(1, 0x1000);
+                    cpu.set_x(4, 0x123456789abcdef0);
+                    cpu.set_x(30, 0x1ffc);
+                    cpu.set_nzcv(11);
+                    let mut engine = crate::Engine::default();
+                    for _ in 0..2 {
+                        cpu.pc = pc;
+                        let mut reference = cpu.clone();
+                        let mut counter = cpu.clone();
+                        let a = cpu.run_with_engine(&mut engine, &mut m, budget);
+                        let b = reference.run_reference(&mut m, budget);
+                        assert_eq!(
+                            format!("{a:?}"),
+                            format!("{b:?}"),
+                            "{word:08x}/{slot}/{budget}"
+                        );
+                        assert_eq!(cpu.architectural_state(), reference.architectural_state());
+                        if matches!(a, SliceOutcome::Fault(_)) {
+                            let retired =
+                                (0..budget).find(|_| counter.step(&mut m).is_err()).unwrap();
+                            assert_eq!(cpu.fault_retired(), retired);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn pure_cpu_fallback_retains_data_loans_and_provider_barriers_end_unstable_ones() {
         for (middle, expected_hit) in [(0xdac00083, true), (0xd5033bbf, false)] {
             // RBIT / DMB ISH.

@@ -78,8 +78,16 @@ fn interpreter_reader_rechecks_live_residency_without_losing_shared_bytes() {
     cache.bytes.copy_write(0, &[13; 8]);
     assert!(unsafe { reader.copy(0, &mut bytes) });
     assert_eq!(bytes, [13; 8]);
+    assert_eq!(
+        unsafe { reader.with_read(4088, 8, |pointer| crate::raw::read_array::<8>(pointer)) },
+        Some([9; 8])
+    );
     cache.owners.invalidate_cache();
     assert_eq!(memory.resident_bytes(), 0);
+    assert!(
+        unsafe { reader.with_read::<()>(0, 8, |_| panic!("revoked reader invoked payload")) }
+            .is_none()
+    );
     bytes = [77; 8];
     assert!(!unsafe { reader.copy(0, &mut bytes) });
     assert_eq!(bytes, [77; 8], "revocation must not copy uncharged bytes");

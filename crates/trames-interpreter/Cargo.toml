@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Cold-path diagnostics only; production builds have no counter or logging cost.
+# Opt-in cache/dispatch diagnostics; production has no counter or logging cost.
 cache-stats = []
 
 [dependencies]

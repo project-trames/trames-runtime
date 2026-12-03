@@ -838,6 +838,8 @@ impl CodePage {
 }
 #[derive(Debug, Default)]
 pub(super) struct Cache {
+    #[cfg(feature = "cache-stats")]
+    pub(super) fallback_words: std::collections::BTreeMap<u32, u64>,
     slots: Vec<Option<Box<CodePage>>>,
     recent: Vec<u8>,
     last_slot: u16,
@@ -1786,6 +1788,30 @@ unsafe fn load_value<const N: usize>(p: *mut u8) -> u128 {
         }
     }
 }
+// Direct guest-to-architectural-vector transfer; no temporary byte array or
+// u128 stack transport. The caller retains the original page guard/CPU loan.
+#[inline(always)]
+unsafe fn load_vector<const N: usize>(pointer: *const u8, destination: *mut u128) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        macro_rules! load { ($instruction:literal) => {{
+            std::arch::asm!($instruction, "str q0, [{destination}]", pointer=in(reg) pointer,
+                destination=in(reg) destination, out("v0") _, options(nostack, preserves_flags));
+        }}; }
+        match N {
+            1 => load!("ldr b0, [{pointer}]"),
+            2 => load!("ldr h0, [{pointer}]"),
+            4 => load!("ldr s0, [{pointer}]"),
+            8 => load!("ldr d0, [{pointer}]"),
+            16 => load!("ldr q0, [{pointer}]"),
+            _ => std::hint::unreachable_unchecked(),
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        destination.write(load_value::<N>(pointer.cast_mut()));
+    }
+}
 #[inline(always)]
 unsafe fn store_value<const N: usize>(p: *mut u8, value: u128) {
     unsafe {
@@ -1896,6 +1922,48 @@ mod tests {
                         assert!(data.lookup::<8, true>(0x2000).is_none());
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn guarded_scalar_vector_and_pair_loads_match_reference_without_operand_buffers() {
+        for word in [
+            0x39400020, 0x79400020, 0xb9400020, 0xf9400020, 0xb9800020, 0x3d400020, 0x7d400020,
+            0xbd400020, 0xfd400020, 0x3dc00020, 0x29400820, 0xa9400820, 0x2d400820, 0x6d400820,
+            0xad400820,
+        ] {
+            for offset in [0, 1, 4064] {
+                let mut root = memory(&[word, word, 0xd4000001]);
+                root.write(
+                    0x2000,
+                    &(0..4096).map(|x| (x * 19) as u8).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let mut a = root.parallel_view(&mut Default::default()).unwrap();
+                let mut b = a.clone();
+                assert!(unsafe {
+                    trames_memory::parallel::View::try_private_epoch(&mut [&mut a, &mut b])
+                });
+                let mut cpu = Cpu::new(0x1000, 0);
+                cpu.set_x(1, 0x2000 + offset);
+                for reg in 0..32 {
+                    cpu.set_vector(reg, u128::MAX);
+                }
+                let mut oracle = cpu.clone();
+                let mut engine = crate::Engine::default();
+                let actual = cpu.run_with_engine(&mut engine, &mut a, 4096);
+                let expected = oracle.run_reference(&mut b, 4096);
+                assert_eq!(
+                    format!("{actual:?}"),
+                    format!("{expected:?}"),
+                    "{word:08x}/{offset}"
+                );
+                assert_eq!(
+                    cpu.architectural_state(),
+                    oracle.architectural_state(),
+                    "{word:08x}/{offset}"
+                );
+                assert!(engine.decoded.data.as_ref().unwrap().cached_read_hits.get() > 0);
             }
         }
     }
@@ -2849,5 +2917,21 @@ fn decoded_control_layout_receipt() {
             ),
         )
         .unwrap();
+    }
+}
+
+#[cfg(feature = "cache-stats")]
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if self.fallback_words.is_empty() {
+            return;
+        }
+        let mut words: Vec<_> = self.fallback_words.iter().collect();
+        words.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(**count));
+        let total: u64 = self.fallback_words.values().sum();
+        eprintln!("interpreter-fallback total={total} unique={}", words.len());
+        for (word, count) in words.into_iter().take(16) {
+            eprintln!("interpreter-fallback word={word:08x} count={count}");
+        }
     }
 }

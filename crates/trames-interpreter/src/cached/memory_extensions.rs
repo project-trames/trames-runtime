@@ -87,27 +87,25 @@ pub(super) fn structure_fast<const LOAD: bool, const READER: bool>(
 ) -> Option<()> {
     let (address, next) = structure_address(cpu, ins, form);
     let size = form.bytes as usize * form.vectors as usize;
-    let mut buffered;
-    let pointer = if READER {
-        buffered = [0u8; 64];
-        if !data.read_cached(address, &mut buffered[..size]) {
-            return None;
+    let mut transfer = |pointer: *const u8| {
+        for index in 0..form.vectors as usize {
+            let register = (ins.rd.index() + index) & 31;
+            let p = pointer.wrapping_add(index * form.bytes as usize);
+            let vector = cpu.vectors.as_mut_ptr().wrapping_add(register);
+            unsafe {
+                transfer_vector::<LOAD>(p.cast_mut(), vector, form.bytes);
+            }
         }
-        buffered.as_mut_ptr()
-    } else if LOAD {
-        data.lookup_span::<false>(address, size)?
-    } else {
-        data.lookup_span::<true>(address, size)?
     };
-    for index in 0..form.vectors as usize {
-        let register = (ins.rd.index() + index) & 31;
-        let p = pointer.wrapping_add(index * form.bytes as usize);
-        // The CPU vector bank and resident private RAM do not alias. A direct
-        // vector transfer keeps the payload out of scarce tail-ABI GPRs.
-        let vector = cpu.vectors.as_mut_ptr().wrapping_add(register);
-        unsafe {
-            transfer_vector::<LOAD>(p, vector, form.bytes);
-        }
+    if READER {
+        data.with_read(address, size, transfer)?;
+    } else {
+        let pointer = if LOAD {
+            data.lookup_span::<false>(address, size)?
+        } else {
+            data.lookup_span::<true>(address, size)?
+        };
+        transfer(pointer);
     }
     if let Some(next) = next {
         cpu.slot_write(ins.rn.index(), next);

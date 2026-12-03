@@ -146,3 +146,17 @@ Arc address, rather than preparing every cached Frame once per range. All caches
 and their original frames still participate; the existing raw/striped admission
 and invalidation conditions are unchanged. The temporary set exists only during
 admission and adds no shared state, locks or per-instruction checks.
+
+Guarded interpreter reads use a scoped operand callback under the same Frame
+ownership and RSS gate. Scalar operands are loaded into values and AArch64 vector
+operands directly into the architectural bank, without staging byte arrays.
+The callback cannot re-enter guest memory or retain usable byte pointers. The
+original guard remains live through the load and is released on return/unwind.
+Fused two-pair reads keep their separate observations before publishing register
+updates. This changes payload transfer only; single-actor exclusive admission,
+shared/monitored page guards, first-zero materialization and residency revocation
+retain the common memory model. See [direct reads](../validation/interpreter-zero-read-20261203.md).
+
+A sequential pure fallback continues the current trace. Compatibility branches
+still enter the boundary handler when their returned target differs from the
+sequential PC, and instruction-cache synchronization keeps its canonical exit.

@@ -232,23 +232,18 @@ pub(super) fn load_fast<const READER: bool>(
     data: &DataTlb,
 ) -> Option<u64> {
     let address = cpu.slot_read(ins.rn.index()).wrapping_add(form.offset);
-    let mut buffered;
-    let pointer = if READER {
-        buffered = [0u8; 8];
-        if !data.read_cached(address, &mut buffered[..form.size as usize]) {
-            return None;
-        }
-        buffered.as_mut_ptr()
-    } else {
-        data.lookup_span::<false>(address, form.size as usize)?
-    };
-    let value = unsafe {
+    let read = |pointer: *const u8| unsafe {
         match form.size {
-            1 => load_value::<1>(pointer),
-            4 => load_value::<4>(pointer),
-            8 => load_value::<8>(pointer),
+            1 => load_value::<1>(pointer.cast_mut()),
+            4 => load_value::<4>(pointer.cast_mut()),
+            8 => load_value::<8>(pointer.cast_mut()),
             _ => std::hint::unreachable_unchecked(),
         }
+    };
+    let value = if READER {
+        data.with_read(address, form.size as usize, read)?
+    } else {
+        read(data.lookup_span::<false>(address, form.size as usize)?)
     } as u64;
     cpu.slot_write(ins.rd.index(), value);
     #[cfg(test)]
@@ -324,22 +319,28 @@ pub(super) fn pair_fast<const READER: bool>(
     let delta = form.delta as isize;
     let lowest = first_address.wrapping_add(if delta < 0 { delta as u64 } else { 0 });
     let span = 16 + delta.unsigned_abs();
-    let mut first_bytes;
-    let mut second_bytes;
-    let (first, second) = if READER {
+    let cached = if READER {
         if (lowest & 4095) as usize + span > 4096 {
             return None;
         }
-        first_bytes = [0u8; 16];
-        second_bytes = [0u8; 16];
-        // Separate original operands/guards, without touching their gap.
-        // Keep earlier read values even when the pairs overlap.
-        if !data.read_cached(first_address, &mut first_bytes)
-            || !data.read_cached(first_address.wrapping_add(delta as u64), &mut second_bytes)
-        {
-            return None;
-        }
-        (first_bytes.as_mut_ptr(), second_bytes.as_mut_ptr())
+        let read = |pointer: *const u8| unsafe {
+            (
+                load_value::<8>(pointer.cast_mut()) as u64,
+                load_value::<8>(pointer.add(8).cast_mut()) as u64,
+            )
+        };
+        // Preserve the two original guarded observations before publishing
+        // registers. Overlap and a second-operand residency miss keep their
+        // original retry/fault behavior without temporary byte buffers.
+        (
+            data.with_read(first_address, 16, read)?,
+            data.with_read(first_address.wrapping_add(delta as u64), 16, read)?,
+        )
+    } else {
+        ((0, 0), (0, 0))
+    };
+    let (first, second) = if READER {
+        (std::ptr::null_mut(), std::ptr::null_mut())
     } else {
         let pointer = if form.load() {
             data.lookup_span::<false>(lowest, span)?
@@ -353,7 +354,10 @@ pub(super) fn pair_fast<const READER: bool>(
     // source reads in original order, including a second store of the new base.
     unsafe {
         let registers = cpu.registers.0.as_mut_ptr();
-        if form.load() {
+        if READER {
+            cpu.slot_write(ins.rd.index(), cached.0 .0);
+            cpu.slot_write(ins.rm.index(), cached.0 .1);
+        } else if form.load() {
             transfer_pair::<true>(
                 first,
                 registers.add(ins.rd.index()),
@@ -374,7 +378,10 @@ pub(super) fn pair_fast<const READER: bool>(
         // Reborrow the bank after writeback; no derived raw register pointer is
         // reused across a mutable CPU access.
         let registers = cpu.registers.0.as_mut_ptr();
-        if form.load() {
+        if READER {
+            cpu.slot_write(form.third.index(), cached.1 .0);
+            cpu.slot_write(form.fourth.index(), cached.1 .1);
+        } else if form.load() {
             transfer_pair::<true>(
                 second,
                 registers.add(form.third.index()),
