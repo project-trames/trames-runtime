@@ -45,6 +45,10 @@ RAX 返回值与 RDI 输入独立，不能用内部操作编号覆盖 `orig_rax`
 零大小类型。amd64 vDSO 为原生 SYSCALL stub。exec 使用所选 ELF 校验器并重置 TLS。
 见 [Session 接入验收](../validation/amd64-session-20261204.md)。
 
+retained I/O 的 worker resume、挂起 wait 与原任务冷资源绑定同样使用所选用户视图，
+不会因返回原 Memory 而恢复 ARM 指针规则。CPU 硬件访存仍使用原 provider；只有
+结构操作显式取得 owner。见 [retained I/O 验收](../validation/amd64-retained-io-20261204.md)。
+
 接入方必须在 syscall frontend、执行器和整个 task graph 使用同一个 ABI；类型不匹配
 由编译器拒绝。amd64 accelerator trampoline 当前显式拒绝，Linux 产品常规入口、
 动态 libc/rootfs、完整 syscall wire 布局和 debugger 验收仍需继续接入。

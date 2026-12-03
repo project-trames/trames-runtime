@@ -693,7 +693,7 @@ impl<C: Cpu> Starter<C> {
                                         }
                                         let (number,args)=call.entry();
                                         let target=&epoch.as_ref().expect("source AIO wake authority").io_target;
-                                        match snapshot.direct.drain_aio_exit(call,work.memory.as_deref_mut().expect("original exit View"),work.pid,target) {
+                                        match crate::profile::user(work.memory.as_deref_mut().expect("original exit View"), |memory| snapshot.direct.drain_aio_exit(call,memory,work.pid,target)) {
                                             trames_linux::IoAttempt::Complete(result) => {
                                                 job.io=None;job.retry=None;
                                                 snapshot.io_signals.io.complete(number,args[3],result);
@@ -728,7 +728,7 @@ impl<C: Cpu> Starter<C> {
                                         if let Some(file) = &io.file { file.cancel_import(); }
                                         if let Some(call) = &io.file_checkpoint { call.cancel(); }
                                     }
-                                    thread_exit = snapshot.exit_thread(work.pid, status, work.memory.as_deref_mut().expect("exit View"));
+                                    thread_exit = crate::profile::user(work.memory.as_deref_mut().expect("exit View"), |memory| snapshot.exit_thread(work.pid, status, memory));
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 let copying_control = snapshot.io_signals.has_pending_frame()
@@ -765,7 +765,7 @@ impl<C: Cpu> Starter<C> {
                                 }
                                 if let Some(crate::run_queue::WaitState::Signal(wait)) = &job.waiting {
                                     if !snapshot.quiesced() {
-                                    if let Some(value) = wait.check(&snapshot.io_signals, work.memory.as_deref_mut().expect("signal wait View"), &snapshot.io_routes.namespace, snapshot.io_wake.as_ref()) {
+                                    if let Some(value) = crate::profile::user(work.memory.as_deref_mut().expect("signal wait View"), |memory| wait.check(&snapshot.io_signals, memory, &snapshot.io_routes.namespace, snapshot.io_wake.as_ref())) {
                                         work.trace.finish(&mut work.cpu, value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
                                         job.waiting = None;
                                         continue;
@@ -781,7 +781,7 @@ impl<C: Cpu> Starter<C> {
                                 }
                                 if let Some(crate::run_queue::WaitState::Child(wait)) = &job.waiting {
                                     if !snapshot.quiesced() {
-                                    if let Some(value) = wait.check(&snapshot.children, &snapshot.io_signals, &snapshot.io_routes.namespace, snapshot.io_signals.group(), work.memory.as_deref_mut().expect("child wait View"), snapshot.io_wake.as_ref()) {
+                                    if let Some(value) = crate::profile::user(work.memory.as_deref_mut().expect("child wait View"), |memory| wait.check(&snapshot.children, &snapshot.io_signals, &snapshot.io_routes.namespace, snapshot.io_signals.group(), memory, snapshot.io_wake.as_ref())) {
                                         work.trace.finish(&mut work.cpu, value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
                                         job.waiting = None;
                                         continue;
@@ -824,13 +824,13 @@ impl<C: Cpu> Starter<C> {
                                         if let Some((action, info)) = snapshot.actions.take_handler(&snapshot.io_signals, sig, shared) {
                                             let io = job.io.take().as_ref().map(crate::run_queue::IoCall::from).or(job.retry.take());
                                             let delivery = crate::run_queue::Delivery::new(sig, info, action, job.waiting.take(), io);
-                                            let Some(delivered) = delivery.progress(work.memory.as_deref_mut().expect("signal completion View")) else {
+                                            let Some(delivered) = crate::profile::user(work.memory.as_deref_mut().expect("signal completion View"), |memory| delivery.progress(memory)) else {
                                                 if let Some(signal) = &snapshot.io_wake { delivery.bind(signal); }
                                                 parked = Some(crate::run_queue::WaitState::Delivery(delivery));
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             };
                                             if delivered.completion.as_ref().is_some_and(|completion|completion.account_io) { syscalls += 1; }
-                                            match snapshot.finish_delivery(&mut work.cpu, work.memory.as_deref_mut().expect("signal View"), &mut work.trace, delivered) {
+                                            match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
                                                 Ok(Some(fault)) => {
                                                     parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
                                                     break SliceOutcome::Yield { instructions:0 };
@@ -848,11 +848,11 @@ impl<C: Cpu> Starter<C> {
                                         parked = job.waiting.take();
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
-                                    let delivered = delivery.progress(work.memory.as_deref_mut().expect("signal completion View"));
+                                    let delivered = crate::profile::user(work.memory.as_deref_mut().expect("signal completion View"), |memory| delivery.progress(memory));
                                     if let Some(delivered) = delivered {
                                         job.waiting = None;
                                         if delivered.completion.as_ref().is_some_and(|completion|completion.account_io) { syscalls += 1; }
-                                        match snapshot.finish_delivery(&mut work.cpu, work.memory.as_deref_mut().expect("signal View"), &mut work.trace, delivered) {
+                                        match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
                                             Ok(Some(fault)) => {
                                                 parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
                                                 break SliceOutcome::Yield { instructions:0 };
@@ -935,7 +935,7 @@ impl<C: Cpu> Starter<C> {
                                 if job.uring.is_none() { job.uring = work.syscalls.as_ref().and_then(|snapshot| snapshot.direct.uring_background(work.pid, &epoch.io_target)); }
                                 if let Some(ring) = &mut job.uring {
                                     if let Some(perf)=&perf_execution {perf.kernel(true);}
-                                    match ring.progress(work.memory.as_deref_mut().expect("source task View")) {
+                                    match crate::profile::user(work.memory.as_deref_mut().expect("source task View"), |memory| ring.progress(memory)) {
                                         Ok(true) => {},
                                         Ok(false) => {
                                             job.maintenance_scope = true;
@@ -995,42 +995,42 @@ impl<C: Cpu> Starter<C> {
                                 let began = snapshot.profile.then(Instant::now);
                                 let saved_call = job.io.as_ref().map(crate::run_queue::IoCall::from)
                                     .or_else(|| job.retry.clone());
-                                let result = if let Some(pending) = job.io.take() {
-                                    snapshot.direct.resume(pending, work.memory.as_deref_mut().expect("worker view"))
+                                let result = crate::profile::user(work.memory.as_deref_mut().expect("retained I/O View"), |memory| { if let Some(pending) = job.io.take() {
+                                    snapshot.direct.resume(pending, memory)
                                 } else {
                                     let call = job.retry.take().unwrap();
                                     let tcp_handoff=call.tcp_liveness.is_some();
                                     let _tcp_liveness=call.tcp_liveness;
                                     if let Some(message) = call.message {
-                                        snapshot.direct.start_retained_message(message, work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_retained_message(message, memory, work.pid, &epoch.as_ref().unwrap().io_target)
                                     } else if let Some(binder) = call.binder {
-                                        snapshot.direct.start_retained_binder(binder, work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_retained_binder(binder, memory, work.pid, &epoch.as_ref().unwrap().io_target)
                                     } else if let Some(aio) = call.aio {
-                                        snapshot.direct.start_retained_aio(aio, work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_retained_aio(aio, memory, work.pid, &epoch.as_ref().unwrap().io_target)
                                     } else if let Some(file) = call.file {
-                                        snapshot.direct.start_retained_file(file,call.number,call.args,work.memory.as_deref_mut().expect("worker view"),work.pid,&epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_retained_file(file,call.number,call.args,memory,work.pid,&epoch.as_ref().unwrap().io_target)
                                     } else if let Some(uring) = call.uring {
-                                        snapshot.direct.start_retained_uring(uring, call.args, work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_retained_uring(uring, call.args, memory, work.pid, &epoch.as_ref().unwrap().io_target)
                                     } else if let Some(socket) = call.retained_socket {
-                                        snapshot.direct.start_retained_socket(socket,work.memory.as_deref_mut().expect("worker view"),work.pid,&epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_retained_socket(socket,memory,work.pid,&epoch.as_ref().unwrap().io_target)
                                     } else if let Some(request) = call.flock {
-                                        snapshot.direct.start_flock(request, call.args, work.memory.as_deref_mut().expect("worker view"),
+                                        snapshot.direct.start_flock(request, call.args, memory,
                                             work.pid, &epoch.as_ref().unwrap().io_target)
                                     } else if let Some(request) = call.record {
-                                        snapshot.direct.start_record_wait(request,call.args,work.memory.as_deref_mut().expect("worker view"),work.pid,&epoch.as_ref().unwrap().io_target)
+                                        snapshot.direct.start_record_wait(request,call.args,memory,work.pid,&epoch.as_ref().unwrap().io_target)
                                     } else if let Some(file) = call.retained_byte {
                                         snapshot.direct.start_retained_byte(file, call.number, call.args,
-                                            work.memory.as_deref_mut().expect("worker view"), work.pid,
+                                            memory, work.pid,
                                             &epoch.as_ref().unwrap().io_target)
                                     } else if let Some(poll) = call.retained_poll {
                                         snapshot.direct.start_retained_poll(poll, call.args,
-                                            work.memory.as_deref_mut().expect("worker view"), work.pid,
+                                            memory, work.pid,
                                             &epoch.as_ref().unwrap().io_target, call.deadline)
                                     } else {
-                                        snapshot.direct.start(call.number, call.args, work.memory.as_deref_mut().expect("worker view"),
+                                        snapshot.direct.start(call.number, call.args, memory,
                                             work.pid, &epoch.as_ref().unwrap().io_target, call.deadline).unwrap_or_else(||if tcp_handoff {trames_linux::IoAttempt::Checkpoint} else {panic!("admitted I/O retry")})
                                     }
-                                };
+                                } });
                                 if let Some(began) = began { syscall_time += began.elapsed(); }
                                 match result {
                                     trames_linux::IoAttempt::HostError(error) => { epoch.as_ref().expect("native I/O execution epoch").fail_host_io(error); maintenance=true; break SliceOutcome::Yield {instructions:0}; },
@@ -1433,7 +1433,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                     if let Some(epoch) = epoch.as_ref().filter(|_|thread_exit.is_none() && !memory_policy_checkpoint) {
                         if job.uring.is_none() { job.uring = work.syscalls.as_ref().and_then(|snapshot| snapshot.direct.uring_background(work.pid, &epoch.io_target)); }
                         if let Some(ring) = &mut job.uring {
-                            match ring.progress(work.memory.as_deref_mut().expect("source task View")) {
+                            match crate::profile::user(work.memory.as_deref_mut().expect("source task View"), |memory| ring.progress(memory)) {
                                 Ok(true) => {},
                                 Ok(false) => { job.maintenance_scope = true; vm_checkpoint = true; },
                                 Err(error) => epoch.fail_host_io(error),

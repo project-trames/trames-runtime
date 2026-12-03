@@ -135,6 +135,62 @@ fn pselect_copies_argument_pack_before_timeout_and_preserves_its_successful_word
 }
 
 #[test]
+fn native_pointer_rules_survive_input_wait_and_joined_resource_binding() {
+    use trames_execution::{Aarch64Abi, X86_64Abi};
+    use trames_memory::UserAbi;
+
+    fn run<A: UserAbi>(joined: bool) -> IoAttempt {
+        let mut linux = Linux::new(0);
+        let source =
+            DirectSyscalls::new(linux.vfs.direct_descriptors()).with_task_signal(Arc::new(Mask {
+                current: AtomicU64::new(4),
+                enters: AtomicUsize::new(0),
+                finishes: AtomicUsize::new(0),
+            }));
+        let target = target();
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.map(0x12000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x10ff8, 0x12020u64.to_le_bytes())
+            .unwrap();
+        let page = file::copyout_tests::install(&mut memory, 0x11000);
+        let args = [0, 0, 0, 0, 0xab00_0000_0001_2000, 0x10ff8];
+        let mut call = Box::new(WaitInput::new(72, args, None));
+        A::with_user(&mut memory, |memory| {
+            let (_, fault) = call.import(&source, memory, None);
+            assert!(
+                fault.is_some(),
+                "argument pack faults before reading timeout"
+            );
+        });
+        // The cached first word must survive the original provider/ABI reborrow.
+        memory.write_array(0x10ff8, u64::MAX.to_le_bytes()).unwrap();
+        page.finish();
+        memory.write_array(0x11000, 8u64.to_le_bytes()).unwrap();
+        if joined {
+            A::with_owner(&mut memory, |memory| {
+                call.resume_joined(&source, &mut linux, memory, 1, &Arc::downgrade(&target))
+            })
+        } else {
+            A::with_user(&mut memory, |memory| {
+                call.resume(&source, memory, 1, &Arc::downgrade(&target))
+            })
+        }
+    }
+    for joined in [false, true] {
+        assert!(matches!(
+            run::<X86_64Abi>(joined),
+            IoAttempt::Complete(Err(Errno(14)))
+        ));
+        assert!(matches!(
+            run::<Aarch64Abi>(joined),
+            IoAttempt::Complete(Ok(0))
+        ));
+    }
+}
+
+#[test]
 fn mask_and_timeout_origin_survive_input_wait_and_restore_before_faultable_timeout_output() {
     let source_mask = Arc::new(Mask {
         current: AtomicU64::new(4),

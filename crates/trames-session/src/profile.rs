@@ -13,6 +13,17 @@ pub(crate) type InitialStack = trames_linux::image::InitialStackFor<GuestAbi>;
 pub(crate) type VdsoInstall = trames_linux::vdso::InstallFor<GuestAbi>;
 pub(crate) type ControlCall = trames_kernel::signal::ControlCallFor<GuestAbi>;
 pub(crate) const ADDRESS_LIMIT: u64 = <GuestAbi as trames_execution::GuestAbi>::ADDRESS_LIMIT;
+
+/// User copies use the selected ABI even after parking. CPU execution still
+/// receives the original provider and its hardware export/loan interfaces.
+#[inline(always)]
+pub(crate) fn user<'a, M: trames_memory::CpuMemory + 'a, R>(
+    memory: &'a mut M,
+    operation: impl FnOnce(&mut <GuestAbi as trames_memory::UserAbi>::User<'a, M>) -> R,
+) -> R {
+    use trames_memory::UserAbi;
+    GuestAbi::with_user(memory, operation)
+}
 #[cfg(not(feature = "guest-amd64"))]
 pub(crate) type ContextCalls = ();
 #[cfg(feature = "guest-amd64")]

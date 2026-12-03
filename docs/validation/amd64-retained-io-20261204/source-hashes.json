@@ -1,0 +1,8 @@
+{
+  "crates/trames-linux/src/direct.rs": "d58c51c04161ee4b515d47c74b1f6b0b5c45e10a5f7fe751f69104aecaf210c7",
+  "crates/trames-linux/src/direct/event_input.rs": "9c54159914a52fc7c00f0a5b62dd55a9c3af59064643905cf0420c4b147bd1e4",
+  "crates/trames-linux/src/direct/event_input_tests.rs": "fcd7f2bd22602ef2175f11dbf20ecaa8e9be038445935f5064daebb7476d9fc5",
+  "crates/trames-session/src/process_lifecycle_dispatch.rs": "b149482b3164c41f16024fab5d91926cde8d92b57c072257c81528a77dd23613",
+  "crates/trames-session/src/profile.rs": "e791d0bed0d4f59f527d0fec7020e35bc16c2e6f826867f6441fd133c87bc71a",
+  "crates/trames-session/src/workers.rs": "a854463ee0e70028bd90fa083ce6a5597dc913a99eda93dfe594bc39c1211ad6"
+}
