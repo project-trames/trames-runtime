@@ -7,3 +7,7 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "amd64-kvm-smoke"
+path = "../../tests/abi/amd64-kvm-smoke.rs"
