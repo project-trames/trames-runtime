@@ -33,3 +33,12 @@ pub fn load_aarch64(
 pub fn vdso_aarch64() -> Vec<u8> {
     trames_linux::vdso::image_for::<Aarch64Abi>()
 }
+
+#[no_mangle]
+pub fn mapping_address_aarch64(address: u64) -> u64 {
+    <Aarch64Abi as trames_linux::LinuxMemoryAbi>::mapping_address(address)
+}
+#[no_mangle]
+pub fn mapping_permissions_aarch64(prot: u64) -> trames_memory::Permissions {
+    <Aarch64Abi as trames_linux::LinuxMemoryAbi>::permissions(prot)
+}

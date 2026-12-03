@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
-use trames_execution::Registers;
+use crate::LinuxMemoryAbi;
+use trames_execution::{Aarch64Abi, Registers};
 use trames_memory::{
     Access, CpuMemory, Memory, MemoryError, Permissions, ADDRESS_LIMIT, PAGE_SIZE,
 };
@@ -1072,9 +1073,13 @@ impl Linux {
             .map(|n| n & !(PAGE_SIZE - 1))
             .ok_or(Errno(22))
     }
+    #[cfg(test)]
     fn brk(&mut self, address: u64, memory: &mut Memory) -> u64 {
+        self.brk_for::<Aarch64Abi>(address, memory)
+    }
+    pub(crate) fn brk_for<A: LinuxMemoryAbi>(&mut self, address: u64, memory: &mut Memory) -> u64 {
         let current = self.heap.current();
-        if address == 0 || address < self.heap.base() || address >= ADDRESS_LIMIT {
+        if address == 0 || address < self.heap.base() || address >= A::ADDRESS_LIMIT {
             return current;
         }
         let Some(new_end) = address
@@ -1132,6 +1137,7 @@ impl Linux {
         (Self::mmap_is_additive(a) && memory.future_lock().is_none())
             .then(|| self.mmap_impl(a, memory, true))
     }
+    #[cfg(test)]
     fn mmap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
         self.mmap_impl(a, memory, false)
     }
@@ -1197,7 +1203,16 @@ impl Linux {
         }
         Ok(address)
     }
+    #[inline(always)]
     fn mmap_impl(&mut self, a: [u64; 6], memory: &mut Memory, live: bool) -> Result<u64> {
+        self.mmap_impl_for::<Aarch64Abi>(a, memory, live)
+    }
+    pub(crate) fn mmap_impl_for<A: LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut Memory,
+        live: bool,
+    ) -> Result<u64> {
         let plan = if let Some(pending) = self.mmap_pending.take() {
             assert_eq!(pending.args, a, "original accepted mmap");
             let mut plan = pending.plan?;
@@ -1205,18 +1220,26 @@ impl Linux {
             // the original call resumes. Keep its file capability but select
             // an available address again, with ordinary MAP_FIXED semantics.
             if pending.waited {
-                self.revalidate_mmap(a, &mut plan, memory)?;
+                self.revalidate_mmap_for::<A>(a, &mut plan, memory)?;
             }
             plan
         } else {
-            self.prepare_mmap(a, memory)?
+            self.prepare_mmap_for::<A>(a, memory)?
         };
         self.apply_mmap_inner(plan, memory, live)
     }
     /// Retain the accepted file and validation result before yielding a source
     /// slot. The eventual dispatch consumes them exactly once, also after an
     /// epoch cancellation returns this task to the joined driver.
+    #[inline(always)]
     pub fn admit_mmap(
+        &mut self,
+        a: [u64; 6],
+        memory: &Memory,
+    ) -> std::result::Result<(), std::sync::Arc<trames_memory::layout::Layout>> {
+        self.admit_mmap_for::<Aarch64Abi>(a, memory)
+    }
+    pub fn admit_mmap_for<A: LinuxMemoryAbi>(
         &mut self,
         a: [u64; 6],
         memory: &Memory,
@@ -1224,7 +1247,7 @@ impl Linux {
         if self.mmap_pending.is_none() {
             self.mmap_pending = Some(PendingMmap {
                 args: a,
-                plan: self.prepare_mmap(a, memory),
+                plan: self.prepare_mmap_for::<A>(a, memory),
                 waited: false,
                 wake: None,
             });
@@ -1255,19 +1278,25 @@ impl Linux {
     pub fn cancel_pending_mmap(&mut self) {
         self.mmap_pending = None;
     }
-    fn revalidate_mmap(&self, a: [u64; 6], plan: &mut MmapPlan, memory: &Memory) -> Result<()> {
+    fn revalidate_mmap_for<A: LinuxMemoryAbi>(
+        &self,
+        a: [u64; 6],
+        plan: &mut MmapPlan,
+        memory: &Memory,
+    ) -> Result<()> {
         let fixed = plan.flags & (0x10 | 0x100000) != 0;
         if !fixed && !memory.is_free(plan.address, plan.length) {
-            plan.address = memory
-                .find_free(
-                    if plan.reservation {
-                        RESERVATION_BASE
-                    } else {
-                        self.heap.cursor()
-                    },
-                    plan.length,
-                )
-                .ok_or(Errno(12))?;
+            plan.address = A::find_mapping(
+                memory,
+                if plan.reservation {
+                    RESERVATION_BASE
+                } else {
+                    self.heap.cursor()
+                },
+                plan.length,
+                a[3],
+            )
+            .ok_or(Errno(12))?;
             plan.advance_cursor = !plan.reservation;
         }
         if plan.flags & 0x100000 != 0 && !memory.is_free(plan.address, plan.length) {
@@ -1280,7 +1309,15 @@ impl Linux {
         }
         Ok(())
     }
+    #[inline(always)]
     pub fn prepare_mmap(&self, a: [u64; 6], memory: &Memory) -> Result<MmapPlan> {
+        self.prepare_mmap_for::<Aarch64Abi>(a, memory)
+    }
+    pub fn prepare_mmap_for<A: LinuxMemoryAbi>(
+        &self,
+        a: [u64; 6],
+        memory: &Memory,
+    ) -> Result<MmapPlan> {
         let len = Self::page_length(a[1]).map_err(|e| if a[1] != 0 { Errno(12) } else { e })?;
         let reservation = a[2] == 0 && a[3] & 0x23 == 0x22;
         if a[3] & 0x23 != 0x22 && len > trames_memory::MAX_DESCRIBED_BYTES as u64 {
@@ -1302,7 +1339,7 @@ impl Linux {
             | 0x20000
             | 0x100000;
         if a[2] & !7 != 0
-            || flags & !ALLOWED != 0
+            || flags & !(ALLOWED | A::MMAP_FLAGS_EXTRA) != 0
             || flags & 3 == 0
             || !a[5].is_multiple_of(PAGE_SIZE)
         {
@@ -1339,27 +1376,29 @@ impl Linux {
         if fixed && !a[0].is_multiple_of(PAGE_SIZE) {
             return Err(Errno(22));
         }
-        let hinted = !fixed && a[0] != 0 && memory.is_free(a[0] & !(PAGE_SIZE - 1), len);
+        if fixed && !A::mapping_fits(a[0], len) {
+            return Err(Errno(12));
+        }
+        let hint = A::hint_address(a[0], flags);
+        let hinted = !fixed
+            && a[0] != 0
+            && hint.is_some_and(|hint| A::hint_available(memory, hint, len, flags));
         let address = if fixed {
             a[0]
         } else if hinted {
-            a[0] & !(PAGE_SIZE - 1)
+            hint.expect("validated mmap hint")
         } else {
             let start = if reservation {
                 RESERVATION_BASE
             } else {
                 self.heap.cursor()
             };
-            memory.find_free(start, len).ok_or(Errno(12))?
+            A::find_mapping(memory, start, len, flags).ok_or(Errno(12))?
         };
         if flags & 0x100000 != 0 && !memory.is_free(address, len) {
             return Err(Errno(17));
         }
-        let permissions = Permissions {
-            read: a[2] & 3 != 0,
-            write: a[2] & 2 != 0,
-            execute: a[2] & 4 != 0,
-        };
+        let permissions = A::permissions(a[2]);
         if flags & 0x20 == 0 || shared {
             memory
                 .check_backed_mapping(address, len, flags & 0x10 != 0)
@@ -1382,7 +1421,7 @@ impl Linux {
             address,
             length: len,
             offset: a[5],
-            write_only: a[2] & 3 == 2,
+            write_only: A::report_no_read(a[2]),
             flags,
             permissions,
             reservation,
@@ -1506,8 +1545,17 @@ impl Linux {
         }
         Ok(0)
     }
+    #[cfg(test)]
+    #[inline(always)]
     fn mremap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
-        let old = crate::memory_queries::untag_mapping(a[0]);
+        self.mremap_for::<Aarch64Abi>(a, memory)
+    }
+    pub(crate) fn mremap_for<A: LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Result<u64> {
+        let old = A::mapping_address(a[0]);
         let mut old_len = if a[1] == 0 {
             0
         } else {
@@ -1520,17 +1568,19 @@ impl Linux {
         if a[3] & !3 != 0
             || fixed && !may_move
             || !old.is_multiple_of(PAGE_SIZE)
-            || old_end > ADDRESS_LIMIT
+            || old_end > A::ADDRESS_LIMIT
         {
             return Err(Errno(22));
         }
-        if old >= ADDRESS_LIMIT || memory.is_free(old, PAGE_SIZE) {
+        if old >= A::ADDRESS_LIMIT || memory.is_free(old, PAGE_SIZE) {
             return Err(Errno(14));
         }
         if fixed {
             let dest = a[4];
             let end = dest.checked_add(new_len).ok_or(Errno(22))?;
-            if !dest.is_multiple_of(PAGE_SIZE) || end > ADDRESS_LIMIT || dest < old_end && old < end
+            if !dest.is_multiple_of(PAGE_SIZE)
+                || end > A::ADDRESS_LIMIT
+                || dest < old_end && old < end
             {
                 return Err(Errno(22));
             }
@@ -1554,7 +1604,10 @@ impl Linux {
         let reservation = memory.is_reserved(old, old_len);
         let address = if fixed {
             a[4]
-        } else if old_len != 0 && memory.is_free(old_end, new_len - old_len) {
+        } else if old_len != 0
+            && A::mapping_fits(old, new_len)
+            && memory.is_free(old_end, new_len - old_len)
+        {
             old
         } else if may_move {
             let start = if reservation {
@@ -1562,7 +1615,7 @@ impl Linux {
             } else {
                 self.heap.cursor()
             };
-            memory.find_free(start, new_len).ok_or(Errno(12))?
+            A::find_mapping(memory, start, new_len, 0).ok_or(Errno(12))?
         } else if old_len == 0 {
             // Let the source distinguish private (EFAULT) from shared (ENOMEM).
             old
@@ -1744,7 +1797,7 @@ impl Linux {
                     }
                 })
         } else {
-            self.syscall(number, a, memory, io)
+            self.syscall_for::<A>(number, a, memory, io)
         };
         if number == 426 && result == Err(Errno(11)) && self.uring_submitted(task).is_some() {
             return SyscallReturn::Deferred;
@@ -1793,9 +1846,20 @@ impl Linux {
             memory.read_u64(a[3] + 8).map_err(|_| Errno(14))?,
         ))
     }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn syscall(
+        &mut self,
+        number: u64,
+        a: [u64; 6],
+        memory: &mut Memory,
+        io: &mut impl crate::execution_io::Output,
+    ) -> Result<u64> {
+        self.syscall_for::<Aarch64Abi>(number, a, memory, io)
+    }
     trames_shared::syscall_dispatch! {
         number number, args a;
-        pub(crate) fn syscall(
+        pub(crate) fn syscall_for<A: crate::LinuxMemoryAbi>(
         &mut self,
         number: u64,
         a: [u64; 6],
@@ -2057,7 +2121,7 @@ impl Linux {
                 let previous = self.vfs.set_umask(a[0] as u32);
                 Ok(previous as u64)
             },
-            216 => self.mremap(a, memory),
+            216 => self.mremap_for::<A>(a, memory),
             227 => {
                 crate::memory_sync::prepare(memory, a)
                     .expect("original writeback capability")?
@@ -2084,47 +2148,16 @@ impl Linux {
                 memory.discard(start, len).map_err(Self::memory_errno)?;
                 Ok(0)
             },
-            214 => Ok(self.brk(a[0], memory)),
+            214 => Ok(self.brk_for::<A>(a[0], memory)),
             282 => {
                 let flags = a[0] as u32;
                 if flags & 1 == 0 && !self.vfs.credentials.has_cap(trames_vfs::capabilities::SYS_PTRACE) { return Err(Errno(1)); }
                 if flags & !(1 | trames_vfs::O_NONBLOCK | trames_vfs::O_CLOEXEC) != 0 { return Err(Errno(22)); }
                 self.vfs.descriptor_factory().userfaultfd(memory.userfaultfd(flags & 1 != 0), flags).map(u64::from)
             },
-            222 => self.mmap(a, memory),
-            215 => {
-                let len = Self::page_length(a[1])?;
-                memory.unmap(crate::memory_queries::untag_mapping(a[0]), len).map_err(Self::memory_errno)?;
-                Ok(0)
-            },
+            222 => self.mmap_impl_for::<A>(a, memory, false),
+            215 | 226 => self.mapping_control::<A>(number as u32, a, memory),
             228..=231 | 284 => self.memory_lock(number, a, memory),
-            226 => {
-                let start = crate::memory_queries::untag_mapping(a[0]);
-                if a[2] & !7 != 0 {
-                    return Err(Errno(22));
-                }
-                if a[1] == 0 {
-                    return if start.is_multiple_of(PAGE_SIZE) {
-                        Ok(0)
-                    } else {
-                        Err(Errno(22))
-                    };
-                }
-                let len = Self::page_length(a[1]).map_err(|_| Errno(12))?;
-                memory
-                    .protect(
-                        start,
-                        len,
-                        Permissions {
-                            read: a[2] & 3 != 0,
-                            write: a[2] & 2 != 0,
-                            execute: a[2] & 4 != 0,
-                        },
-                    )
-                    .map_err(Self::memory_errno)?;
-                memory.report_write_only(start,len,a[2] & 3 == 2);
-                Ok(0)
-            },
             @fallback => Err(Errno(38)),
 
         }

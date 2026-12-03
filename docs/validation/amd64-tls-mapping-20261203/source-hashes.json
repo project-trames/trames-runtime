@@ -1,0 +1,23 @@
+{
+  "crates/trames-elf/src/lib.rs": "a4b23267ae8ab665008a909caacbd1cfcc8b50e988817385e96e13d9b7eb7516",
+  "crates/trames-elf/src/load.rs": "61e40ddfbc2e201424a544224e8e3d500a4efa61c4e8ef8f32cd65320a027a6b",
+  "crates/trames-elf/src/load_tests.rs": "ec67294d1d0222d8e78069b57bdb614c4214453b807d19644c6c8fd1245f5e3b",
+  "crates/trames-execution/src/syscall.rs": "07455bdd3cae9434368595ef12f23af9dbe95ed4c6653041b4224a70828e634c",
+  "crates/trames-execution/src/x86_64.rs": "7ee71e5f1be746b20389399d3875f71ec9a02c3853d187f573897289b54fc383",
+  "crates/trames-kernel/src/lib.rs": "18f93cc29741eac3e3e74af1c660397136131c81939097d1c33eda96f35e0310",
+  "crates/trames-kernel/src/x86_64.rs": "a906f683191b33c02a167e967058f373a452a0a6ebd89ea896e5639ec4eafedc",
+  "crates/trames-kernel/src/x86_64/tests.rs": "0d9a30254fa188e0c874c29fd8f3f075ed8794105493838e3136bd01fbf9d4e6",
+  "crates/trames-linux/src/abi.rs": "fc3bad529369833cfc10a5cd313ac908b68fc694202dc551a508d9d9742192a2",
+  "crates/trames-linux/src/abi/memory_tests.rs": "657d78dc0073b100332cabb6870afe784fb4c754bfc94f8b1965356e066c9a66",
+  "crates/trames-linux/src/abi/tests.rs": "40ec2b4f055545874a2cdcbd3f9866c3dea04139eabdb1be4e0f3bdd4d1b0553",
+  "crates/trames-linux/src/lib.rs": "55d7bffeda70b291053064a070433bdaab67db3337f8582baf70d591f601cf6e",
+  "crates/trames-linux/src/memory_abi.rs": "754208f5f25df97b9fb1eba56d19219fb5703863d7f70c1dd7c934da088c5159",
+  "crates/trames-linux/src/memory_queries.rs": "4f60498c3917958712515a0d8766890e4dfdc44204cff99ae8858f21395da8a0",
+  "crates/trames-linux/src/state.rs": "ae7de9b5fbf088e9c17a934b64dd732347c39933757e35b127aecd213e976dea",
+  "crates/trames-shared/src/syscall_dispatch.rs": "ccba7bcbb5723793bbcb83e7a86eef96c8e5bccbd5b08904fa1c4b66a2f50100",
+  "tests/abi/aarch64-codegen.rs": "d58e6eb81b53bce3eb430ee85d5777eb803ab254d99490af416c58014f262a64",
+  "tests/abi/amd64-codegen.rs": "e1bf536f756d023c66d4e47914840e1004eda0805a049bbd2a9c8edf8d06d8b4",
+  "tests/abi/check-amd64-base.py": "db4b20cde7683c5f2f73f2baf548a4d12b09235f00eef8eb95cbd4bed4ff7cee",
+  "tests/abi/check-static-codegen.py": "13d95ffcd6efef64f1b5e04c3b8fbf8a2845fb59d4e501fb9a888ef58373ad8f",
+  "tests/abi/x86_64-memory.c": "062677e5edeff664835d9f58e69d4141b636219cbbd16f1e8ab1b3eab0ab8cb0"
+}

@@ -139,3 +139,19 @@ fn amd64_rejects_noncanonical_loads_elf32_and_x32() {
         assert!(load_for::<X86_64Abi>(&bytes, 65536).is_err());
     }
 }
+
+#[test]
+fn amd64_elf_execute_and_write_pages_have_implicit_data_read_permission() {
+    for flags in [1u32, 3] {
+        let mut bytes = image(1, false, false);
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[68..72].copy_from_slice(&flags.to_le_bytes());
+        let elf = load_for::<X86_64Abi>(&bytes, 65536).unwrap();
+        assert_eq!(elf.memory.read_array::<1>(0x112c).unwrap(), [41]);
+        let maps = String::from_utf8(elf.memory.memory_report().maps().to_vec()).unwrap();
+        assert!(
+            maps.contains(if flags == 1 { "--xp" } else { "-wxp" }),
+            "{maps}"
+        );
+    }
+}

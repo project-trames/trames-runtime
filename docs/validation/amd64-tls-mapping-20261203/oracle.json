@@ -1,0 +1,29 @@
+{
+  "uapi": "passed",
+  "ELF_EXEC_and_DYN_loading": "passed",
+  "vdso_assembler_bytes": "passed",
+  "version": "LINUX_2.6",
+  "symbols": {
+    "__vdso_clock_gettime": {
+      "address": 1536,
+      "size": 8,
+      "bytes": "b8e40000000f05c3"
+    },
+    "__vdso_clock_getres": {
+      "address": 1544,
+      "size": 8,
+      "bytes": "b8e50000000f05c3"
+    },
+    "__vdso_gettimeofday": {
+      "address": 1552,
+      "size": 8,
+      "bytes": "b8600000000f05c3"
+    },
+    "__vdso_time": {
+      "address": 1560,
+      "size": 8,
+      "bytes": "b8c90000000f05c3"
+    }
+  },
+  "guest_execution": false
+}

@@ -23,3 +23,12 @@ pub fn load_amd64(
 pub fn vdso_amd64() -> Vec<u8> {
     trames_linux::vdso::image_for::<X86_64Abi>()
 }
+
+#[no_mangle]
+pub fn mapping_address_amd64(address: u64) -> u64 {
+    <X86_64Abi as trames_linux::LinuxMemoryAbi>::mapping_address(address)
+}
+#[no_mangle]
+pub fn mapping_permissions_amd64(prot: u64) -> trames_memory::Permissions {
+    <X86_64Abi as trames_linux::LinuxMemoryAbi>::permissions(prot)
+}

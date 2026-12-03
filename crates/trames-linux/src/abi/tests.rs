@@ -5,7 +5,7 @@ use crate::{CapturedOutput, SyscallReturn};
 use trames_execution::{Aarch64State, Registers, X86_64Registers};
 use trames_memory::{Permissions, PAGE_SIZE};
 
-fn memory() -> Memory {
+pub(super) fn memory() -> Memory {
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
     memory
@@ -14,7 +14,7 @@ fn entry(number: u64, args: [u64; 6]) -> SyscallEntry<X86_64Abi> {
     SyscallEntry::new(number, args, 0x8000, 0x8002)
 }
 
-fn call(linux: &mut Linux, memory: &mut Memory, number: u64, args: [u64; 6]) -> u64 {
+pub(super) fn call(linux: &mut Linux, memory: &mut Memory, number: u64, args: [u64; 6]) -> u64 {
     match linux.dispatch_entry(
         7,
         entry(number, args),
@@ -25,7 +25,7 @@ fn call(linux: &mut Linux, memory: &mut Memory, number: u64, args: [u64; 6]) -> 
         other => panic!("unexpected completion: {other:?}"),
     }
 }
-fn error(errno: u64) -> u64 {
+pub(super) fn error(errno: u64) -> u64 {
     0u64.wrapping_sub(errno)
 }
 
@@ -365,7 +365,7 @@ fn legacy_pipe_ignores_unused_registers_and_pipe2_preserves_supported_flags() {
 fn unsupported_calls_never_alias_arm_numbers_or_x32_and_log_original_identity() {
     let mut linux = Linux::new(0);
     let mut memory = memory();
-    for number in [9, 13, 16, 59, 64, 93, 94, 158, 0x4000_0001, u64::MAX] {
+    for number in [13, 16, 28, 59, 64, 93, 94, 158, 0x4000_0001, u64::MAX] {
         assert_eq!(
             call(&mut linux, &mut memory, number, [1, 0x1000, 0, 0, 0, 0]),
             error(38)

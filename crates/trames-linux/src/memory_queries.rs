@@ -7,6 +7,7 @@ use trames_vfs::Errno;
 /// AArch64 accepts a top-byte tag when a syscall operates on an existing
 /// user mapping. Keep placement addresses (brk, mmap, MREMAP_FIXED target)
 /// intact so a tagged request cannot select an existing lower mapping.
+#[inline(always)]
 pub(crate) const fn untag_mapping(address: u64) -> u64 {
     address & 0x00ff_ffff_ffff_ffff
 }

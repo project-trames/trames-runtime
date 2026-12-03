@@ -40,6 +40,8 @@ pub struct X86_64UserState {
     /// Signal delivery and sigreturn preserve TLS bases, as Linux does.
     pub fs_base: u64,
     pub gs_base: u64,
+    pub fs_selector: u16,
+    pub gs_selector: u16,
     pub cs: u16,
     pub ss: u16,
     /// Last architectural exception, supplied by the future execution backend.
@@ -57,11 +59,29 @@ impl Default for X86_64UserState {
             fp: Default::default(),
             fs_base: 0,
             gs_base: 0,
+            fs_selector: 0,
+            gs_selector: 0,
             cs: 0x33,
             ss: 0x2b,
             trap: 0,
             error_code: 0,
             fault_address: 0,
+        }
+    }
+}
+
+impl X86_64UserState {
+    /// Fresh exec context: TLS and all optional user state return to baseline.
+    /// The caller supplies the selected ELF entry (interpreter entry when used).
+    pub fn for_exec(entry: u64, stack: u64) -> Self {
+        Self {
+            regs: X86_64Registers {
+                rip: entry,
+                rsp: stack,
+                rflags: 0x202,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 }

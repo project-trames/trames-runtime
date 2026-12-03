@@ -9,7 +9,7 @@ pub struct LoaderFor<A: GuestAbi> {
     file: Option<MappingFileInfo>,
     interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
     memory: Option<Memory>,
-    work: Option<ImageWork>,
+    work: Option<ImageWork<A>>,
     main: Option<Image>,
     wait: Option<Arc<trames_memory::PageWait>>,
     resources: trames_memory::CgroupMemoryContext,
@@ -30,7 +30,7 @@ impl<A: GuestAbi> LoaderFor<A> {
             loader_header::<A>(bytes)?;
         }
         let memory = Memory::new(memory_limit);
-        let work = Some(ImageWork::new::<A>(&bytes, &memory, header)?);
+        let work = Some(ImageWork::<A>::new(&bytes, &memory, header)?);
         Ok(Self {
             abi: PhantomData,
             bytes,
@@ -71,7 +71,7 @@ impl<A: GuestAbi> LoaderFor<A> {
         let (start_entry, interpreter_base) = if let Some((bytes, file)) = &self.interpreter {
             let memory = self.memory.as_mut().unwrap();
             if self.work.is_none() {
-                self.work = Some(ImageWork::new::<A>(
+                self.work = Some(ImageWork::<A>::new(
                     bytes,
                     memory,
                     loader_header::<A>(bytes)?,

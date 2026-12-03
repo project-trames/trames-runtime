@@ -42,6 +42,8 @@ mod host_files;
 pub use host_files::{HostFileAdmission, HostFileLayout, HostFileTask, HostFileWait};
 mod heap;
 mod keyctl;
+mod memory_abi;
+pub use memory_abi::LinuxMemoryAbi;
 mod memory_lock;
 mod memory_queries;
 pub use keyctl::keyctl;

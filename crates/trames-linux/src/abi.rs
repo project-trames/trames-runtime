@@ -7,7 +7,7 @@ use trames_vfs::{Errno, AT_FDCWD};
 
 /// Compile-time syscall frontend. Implementations are restricted to the sealed
 /// architecture types; the shared dispatcher is monomorphized for its caller.
-pub trait LinuxSyscallAbi: SyscallAbi {
+pub trait LinuxSyscallAbi: SyscallAbi + crate::LinuxMemoryAbi {
     #[doc(hidden)]
     fn dispatch(
         linux: &mut Linux,
@@ -99,6 +99,7 @@ enum Decoded {
     Fcntl([u64; 6]),
     Dup2([u64; 6]),
     Clock(u32, [u64; 6]),
+    Mapping(u32, [u64; 6]),
     Time(u64),
     Unsupported,
 }
@@ -155,7 +156,7 @@ impl Decoded {
                 if a[1] == 4 {
                     a[2] = open_flags(a[2] as u32) as u64;
                 }
-                let result = linux.syscall(25, a, memory, io)?;
+                let result = linux.syscall_for::<X86_64Abi>(25, a, memory, io)?;
                 Ok(if a[1] == 3 {
                     open_flags(result as u32) as u64
                 } else {
@@ -181,6 +182,7 @@ impl Decoded {
                 Some(linux.boot_clock),
                 None,
             ),
+            Self::Mapping(number, a) => linux.mapping_syscall::<X86_64Abi>(number, a, memory),
             Self::Time(address) => {
                 let seconds = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -194,7 +196,9 @@ impl Decoded {
                 Ok(seconds)
             }
             Self::Unsupported => Err(Errno(38)),
-            Self::Shared(call) => linux.syscall(call.number, call.args, memory, io),
+            Self::Shared(call) => {
+                linux.syscall_for::<X86_64Abi>(call.number, call.args, memory, io)
+            }
         }
     }
 }
@@ -237,6 +241,11 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         }
         5 => return Decoded::Fstat(a),
         8 => 62,
+        9 => return Decoded::Mapping(222, a),
+        10 => return Decoded::Mapping(226, a),
+        11 => return Decoded::Mapping(215, a),
+        12 => return Decoded::Mapping(214, a),
+        25 => return Decoded::Mapping(216, a),
         17 => 67,
         18 => 68,
         19 => 65,
@@ -324,3 +333,6 @@ fn x86_stat(source: &[u8; 128]) -> [u8; 144] {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod memory_tests;

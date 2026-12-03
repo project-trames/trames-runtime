@@ -33,7 +33,7 @@ def cstring(data, at):
 includes = []
 if args.uapi:
     includes = ['-isystem', args.uapi / 'x86_64-linux-android', '-isystem', args.uapi]
-for name in ['x86_64-signal', 'x86_64-syscall']:
+for name in ['x86_64-signal', 'x86_64-syscall', 'x86_64-memory']:
     run('clang', '--target=x86_64-linux-gnu', '-ffreestanding', *includes,
         '-std=c11', '-Werror', '-c', root / f'tests/abi/{name}.c', '-o', out / f'{name}.o')
 run('clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-entry.S', '-o', out / 'entry.o')

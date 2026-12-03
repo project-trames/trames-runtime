@@ -19,3 +19,4 @@ pub mod timers;
 pub mod usage;
 mod user_copy;
 pub mod vfork;
+pub mod x86_64;

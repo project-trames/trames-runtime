@@ -270,7 +270,8 @@ impl<'a> Header<'a> {
         })
     }
 }
-struct ImageWork {
+struct ImageWork<A: GuestAbi> {
+    abi: PhantomData<A>,
     image: Option<Image>,
     segments: Vec<Segment>,
     index: usize,
@@ -281,12 +282,8 @@ struct ImageWork {
     phoff: usize,
     phend: usize,
 }
-impl ImageWork {
-    fn new<A: GuestAbi>(
-        bytes: &[u8],
-        memory: &Memory,
-        header: Header<'_>,
-    ) -> Result<Self, ElfError> {
+impl<A: GuestAbi> ImageWork<A> {
+    fn new(bytes: &[u8], memory: &Memory, header: Header<'_>) -> Result<Self, ElfError> {
         use ElfError::{Invalid, SegmentMapping};
         let Header {
             bias,
@@ -389,6 +386,7 @@ impl ImageWork {
             return Err(SegmentMapping("dynamic image address collision"));
         }
         Ok(Self {
+            abi: PhantomData,
             image: Some(Image {
                 entry,
                 phdr: None,
@@ -472,18 +470,23 @@ impl ImageWork {
             }
             // Linux allocates complete anonymous BSS pages with brk semantics.
             // The partial BSS tail inside a file page keeps the segment protection.
+            let permissions = Permissions {
+                read: s.permissions.read
+                    || A::ELF_IMPLICIT_READ && (s.permissions.write || s.permissions.execute),
+                ..s.permissions
+            };
             let anonymous = Permissions {
                 execute: s.permissions.execute,
                 ..Permissions::RW
             };
-            if file_pages == s.size || anonymous == s.permissions {
+            if file_pages == s.size || anonymous == permissions {
                 if self.protected == 0 {
-                    memory.protect(s.base, s.size, s.permissions)?;
+                    memory.protect(s.base, s.size, permissions)?;
                     self.protected = 2;
                 }
             } else {
                 if self.protected == 0 && file_pages != 0 {
-                    memory.protect(s.base, file_pages, s.permissions)?;
+                    memory.protect(s.base, file_pages, permissions)?;
                 }
                 if self.protected == 0 {
                     self.protected = 1;
@@ -492,6 +495,13 @@ impl ImageWork {
                     memory.protect(s.base + file_pages, s.size - file_pages, anonymous)?;
                     self.protected = 2;
                 }
+            }
+            if A::ELF_IMPLICIT_READ && file_pages != 0 {
+                memory.report_write_only(
+                    s.base,
+                    file_pages.min(s.size),
+                    !s.permissions.read && (s.permissions.write || s.permissions.execute),
+                );
             }
             self.index += 1;
             self.mapped = false;
