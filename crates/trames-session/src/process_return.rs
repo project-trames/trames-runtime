@@ -16,6 +16,7 @@ pub(super) fn publish<C: Cpu>(
     p.cpu = std::mem::take(&mut done.cpu);
     p.trace = std::mem::take(&mut done.trace);
     p.futex2 = done.futex2.take();
+    p.context_calls = std::mem::take(&mut done.context_calls);
     p.signals.finish_io();
     if let Some(entry) = done.seccomp_entry.take() {
         p.seccomp_entry = Some(entry);
@@ -40,7 +41,7 @@ pub(super) fn publish<C: Cpu>(
         .io
         .as_ref()
         .filter(|call| call.file.is_some() || call.file_checkpoint.is_some())
-        .map(|call| (p.cpu.pc(), call.number, call.args));
+        .map(|call| (p.cpu.program_counter(), call.number, call.args));
     p.state = if let Some(compile) = done.gpu_pending.take() {
         State::Gpu {
             retired: true,

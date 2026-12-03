@@ -138,10 +138,10 @@ impl<C: Cpu> Kernel<C> {
                 let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
                 p.state = State::Ready;
                 if p.seccomp.mode() != 0 {
-                    let entry = job.seccomp_entry.take().unwrap_or_else(|| {
-                        p.seccomp
-                            .entry_decision(p.cpu.x(8) as u32, p.cpu.pc(), args(&p.cpu))
-                    });
+                    let entry = job
+                        .seccomp_entry
+                        .take()
+                        .unwrap_or_else(|| p.seccomp.entry_cpu(&p.cpu));
                     let allowed = entry.allowed();
                     p.seccomp_entry = Some(entry);
                     if !allowed {
@@ -164,11 +164,11 @@ impl<C: Cpu> Kernel<C> {
                     let a = args(&p.cpu);
                     let call_began = Instant::now();
                     p.trace = std::mem::take(&mut job.work.trace);
-                    let number = p.cpu.x(8) as u32;
+                    let number = crate::profile::number(&p.cpu);
                     self.call(pid, &mut p, number, a, io);
                     job.work.trace = std::mem::take(&mut p.trace);
                     self.vm_checkpoint_time[3] += call_began.elapsed();
-                    let value = p.cpu.x(0);
+                    let value = p.cpu.syscall_result();
                     if value != 0 && value <= i32::MAX as u64 {
                         // Translate the actual successful syscall result in its
                         // original namespace, never guess the allocator's ID.
@@ -200,7 +200,7 @@ impl<C: Cpu> Kernel<C> {
                     .and_then(|call| call.memory())
                     .expect("original memory operation");
                 let number = call.number();
-                let args = std::array::from_fn(|i| p.cpu.x(i));
+                let args = std::array::from_fn(|i| crate::profile::argument(&p.cpu, i));
                 self.vm_checkpoint_calls[call.index()] += 1;
                 let call_began = Instant::now();
                 p.trace = std::mem::take(&mut job.work.trace);

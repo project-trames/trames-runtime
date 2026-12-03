@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bind the read-only vDSO clock page to the original session clock authority.
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use trames_engine::Aarch64Cpu as Cpu;
+use crate::profile::Cpu;
+use std::time::Instant;
+#[cfg(not(feature = "guest-amd64"))]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use trames_memory::{Memory, MemoryError};
+#[cfg(not(feature = "guest-amd64"))]
 fn sample<C: Cpu>(
     origin: Instant,
     boot: trames_linux::Boottime,
@@ -48,6 +51,7 @@ fn sample<C: Cpu>(
         .map(|(_, time)| time)
         .unwrap_or_default()
 }
+#[cfg(not(feature = "guest-amd64"))]
 pub(super) fn initialize<C: Cpu>(
     memory: &mut Memory,
     linux: &mut trames_linux::Linux,
@@ -80,5 +84,17 @@ pub(super) fn initialize<C: Cpu>(
     if let Some(clock) = &linux.vdso_clock {
         linux.vfs.monotonic.observe(clock.clone());
     }
+    Ok(())
+}
+
+#[cfg(feature = "guest-amd64")]
+#[allow(clippy::extra_unused_type_parameters)] // Same compile-time CPU entry as ARM.
+pub(super) fn initialize<C: Cpu>(
+    _: &mut Memory,
+    linux: &mut trames_linux::Linux,
+    _: Instant,
+) -> Result<(), MemoryError> {
+    // Baseline amd64 vDSO contains native SYSCALL stubs, without an ARM counter page.
+    linux.vdso_clock = None;
     Ok(())
 }

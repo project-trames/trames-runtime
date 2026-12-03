@@ -140,7 +140,7 @@ impl<C: Cpu> Kernel<C> {
             {
                 let value = ticket.value();
                 p.state = State::Ready;
-                p.cpu.set_x(0, value);
+                p.cpu.set_syscall_result(value);
                 p.trace.record(value);
                 progress = true;
             }
@@ -335,7 +335,7 @@ impl<C: Cpu> Kernel<C> {
     ) -> Result<Option<u64>, Errno> {
         p.signals.begin_io();
         let wait = if matches!(number, 132 | 134..=136 | 293) {
-            let mut call = trames_kernel::signal::ControlCall::new(
+            let mut call = crate::profile::ControlCall::new(
                 number,
                 args,
                 p.cpu.sp(),
@@ -392,8 +392,8 @@ impl<C: Cpu> Kernel<C> {
                 self.reap_waited();
             }
             if let Some(result) = result {
-                p.cpu.set_x(0, result.unwrap_or_else(error));
-                p.trace.record(p.cpu.x(0));
+                p.cpu.set_syscall_result(result.unwrap_or_else(error));
+                p.trace.record(p.cpu.syscall_result());
                 p.state = State::Ready;
                 return true;
             }
@@ -411,8 +411,8 @@ impl<C: Cpu> Kernel<C> {
             );
             p.signals.finish_io();
             if let Some(result) = result {
-                p.cpu.set_x(0, result.unwrap_or_else(error));
-                p.trace.record(p.cpu.x(0));
+                p.cpu.set_syscall_result(result.unwrap_or_else(error));
+                p.trace.record(p.cpu.syscall_result());
                 p.state = State::Ready;
                 return true;
             }
@@ -427,8 +427,8 @@ impl<C: Cpu> Kernel<C> {
         }
         if let State::Barrier(wait) = &p.state {
             if let Some(value) = wait.finish() {
-                p.cpu.set_x(0, value);
-                p.trace.record(p.cpu.x(0));
+                p.cpu.set_syscall_result(value);
+                p.trace.record(p.cpu.syscall_result());
                 p.state = State::Ready;
                 return true;
             }
@@ -437,8 +437,8 @@ impl<C: Cpu> Kernel<C> {
         if let State::Policy(wait) = &p.state {
             if wait.ready() {
                 if let Some(result) = wait.run() {
-                    p.cpu.set_x(0, result.unwrap_or_else(error));
-                    p.trace.record(p.cpu.x(0));
+                    p.cpu.set_syscall_result(result.unwrap_or_else(error));
+                    p.trace.record(p.cpu.syscall_result());
                     p.state = State::Ready;
                     return true;
                 }
@@ -459,8 +459,8 @@ impl<C: Cpu> Kernel<C> {
                         .io
                         .proc_view
                         .replace_resources(p.linux.vfs.proc_resources());
-                    p.cpu.set_x(0, result.unwrap_or_else(error));
-                    p.trace.record(p.cpu.x(0));
+                    p.cpu.set_syscall_result(result.unwrap_or_else(error));
+                    p.trace.record(p.cpu.syscall_result());
                     p.state = State::Ready;
                     return true;
                 }
@@ -477,7 +477,7 @@ impl<C: Cpu> Kernel<C> {
                     p.trace.observe_entry();
                 }
                 p.state = State::Ready;
-                p.trace.record(p.cpu.x(0));
+                p.trace.record(p.cpu.syscall_result());
                 return true;
             }
         }
@@ -488,8 +488,8 @@ impl<C: Cpu> Kernel<C> {
             State::Futex { ref wait, .. } if wait.woken() => {
                 let value = wait.value();
                 p.state = State::Ready;
-                p.cpu.set_x(0, value);
-                p.trace.record(p.cpu.x(0));
+                p.cpu.set_syscall_result(value);
+                p.trace.record(p.cpu.syscall_result());
                 true
             }
             State::Futex {
@@ -497,8 +497,8 @@ impl<C: Cpu> Kernel<C> {
                 deadline: Some(ref d),
             } if d.host().is_some_and(|d| Instant::now() >= d) && wait.timeout() => {
                 p.state = State::Ready;
-                p.cpu.set_x(0, error(Errno(110)));
-                p.trace.record(p.cpu.x(0));
+                p.cpu.set_syscall_result(error(Errno(110)));
+                p.trace.record(p.cpu.syscall_result());
                 true
             }
             State::Sigwait {
@@ -521,8 +521,8 @@ impl<C: Cpu> Kernel<C> {
                 );
                 p.signals.finish_io();
                 if let Some(value) = result {
-                    p.cpu.set_x(0, value.unwrap_or_else(error));
-                    p.trace.record(p.cpu.x(0));
+                    p.cpu.set_syscall_result(value.unwrap_or_else(error));
+                    p.trace.record(p.cpu.syscall_result());
                     p.state = State::Ready;
                     true
                 } else {

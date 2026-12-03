@@ -30,9 +30,21 @@ amd64 提供 216 字节 PRSTATUS 和 512 字节 baseline FXSAVE PRFPREG。GPR �
 compat-mode、非零 descriptor selector、NT、XSAVE/AVX regset 和旧 GETREGS 等请求
 尚未扩展；这里不声称已完成任意 amd64 debugger 兼容。
 ARM 专有的 syscall-completion step 和 pending-step API 不编入 amd64 profile；
-后续 Session 必须接 amd64 原有的硬件单步语义。
+Session 的 amd64 syscall stop 使用通用 trace stop 接口；硬件单步与 debugger
+端到端验收仍待补齐。
 
-当前 `trames-session` 仍有 ARM 依赖，不能直接给 ARM Session 打开 `guest-amd64`。
+`trames-session/guest-amd64` 现在同时选择 CPU 约束、ELF/stack/vDSO、异常、信号
+控制与整个 task graph。内部资源操作继续复用原处理器编号；amd64 frontend 在入口
+之后转换编号和必要的参数顺序，seccomp、ptrace、trace 和 CPU 保存原始身份。
+RAX 返回值与 RDI 输入独立，不能用内部操作编号覆盖 `orig_rax`。等待对象保存已接受
+的资源参数；普通 retry 不改写 amd64 输入寄存器。job-control 的 restart_syscall
+确实改变原始编号，单独由所选 profile 写入。
+
+共享 worker 和 exec 冷路径使用所选 UserAbi；ARM 为原 provider 本身。arch_prctl
+的部分 copy/page wait 随原 Process/Job/Done/Continuation 移动，ARM 的该字段为
+零大小类型。amd64 vDSO 为原生 SYSCALL stub。exec 使用所选 ELF 校验器并重置 TLS。
+见 [Session 接入验收](../validation/amd64-session-20261204.md)。
+
 接入方必须在 syscall frontend、执行器和整个 task graph 使用同一个 ABI；类型不匹配
-应由编译器拒绝。下一步把共享 Session 的 dispatch/retained syscall/exec 与这些边界
-连接起来，再做真实多任务、阻塞 syscall、clone/exec 和 debugger 验收。
+由编译器拒绝。amd64 accelerator trampoline 当前显式拒绝，Linux 产品常规入口、
+动态 libc/rootfs、完整 syscall wire 布局和 debugger 验收仍需继续接入。

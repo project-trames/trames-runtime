@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+guest-amd64 = []
+
 [dependencies]
 trames-shared = { path = "../trames-shared" }
 trames-execution = { path = "../trames-execution" }

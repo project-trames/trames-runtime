@@ -2,9 +2,10 @@
 //! ELF, initial Linux stack, CPU slices, and syscall dispatch composition.
 // Retained OFDs expand the worker graph checked by Rust's auto-trait solver.
 #![recursion_limit = "512"]
+use crate::profile::LoadedElf;
+use crate::profile::{Cpu, CpuFault};
 use std::fmt;
-use trames_elf::{ElfError, LoadedElf};
-use trames_engine::{Aarch64Cpu as Cpu, CpuFault};
+use trames_elf::ElfError;
 use trames_linux::{GuestOutput, Linux};
 mod barrier;
 mod clock;
@@ -17,6 +18,7 @@ mod futex2;
 mod gpu;
 mod proc_views;
 mod process;
+mod profile;
 mod retired_memory;
 mod run_queue;
 mod signal_actions;
@@ -55,8 +57,8 @@ impl MemoryLimits {
     /// not raise independent descriptor limits, and changes no iPad defaults.
     pub const fn host_managed() -> Self {
         Self {
-            per_process: trames_memory::ADDRESS_LIMIT as usize,
-            total: trames_memory::ADDRESS_LIMIT as usize,
+            per_process: crate::profile::ADDRESS_LIMIT as usize,
+            total: crate::profile::ADDRESS_LIMIT as usize,
         }
     }
     pub fn is_host_managed(self) -> bool {
@@ -97,7 +99,7 @@ impl MemoryLimits {
     pub fn validate(self) -> Result<(), RuntimeError> {
         if self.per_process == 0
             || self.total < self.per_process
-            || self.total as u64 > trames_memory::ADDRESS_LIMIT
+            || self.total as u64 > crate::profile::ADDRESS_LIMIT
             || !self.per_process.is_multiple_of(PAGE_SIZE as usize)
             || !self.total.is_multiple_of(PAGE_SIZE as usize)
         {
@@ -338,13 +340,13 @@ fn initial_stack_bytes<C: Cpu>(
     }
 }
 struct InitialEntry {
-    vdso: trames_linux::vdso::Install,
-    stack: Option<trames_linux::image::InitialStack>,
+    vdso: crate::profile::VdsoInstall,
+    stack: Option<crate::profile::InitialStack>,
 }
 impl InitialEntry {
     fn new(memory: &trames_memory::Memory) -> Result<Self, RuntimeError> {
         Ok(Self {
-            vdso: trames_linux::vdso::Install::new(memory)?,
+            vdso: crate::profile::VdsoInstall::new(memory)?,
             stack: None,
         })
     }
@@ -363,7 +365,7 @@ impl InitialEntry {
             let mut extra = stack_auxv(options);
             extra.push((trames_linux::vdso::AUXV, base));
             self.stack = Some(
-                trames_linux::image::InitialStack::new(
+                crate::profile::InitialStack::new(
                     elf,
                     argv,
                     envp,
@@ -382,12 +384,17 @@ impl InitialEntry {
             .map_err(stack_error)
     }
 }
+#[cfg(feature = "guest-amd64")]
+fn stack_auxv(_: RuntimeOptions) -> Vec<(u64, u64)> {
+    Vec::new()
+}
 fn stack_error(error: trames_linux::image::ImageError) -> RuntimeError {
     match error {
         trames_linux::image::ImageError::Arguments(reason) => RuntimeError::Arguments(reason),
         trames_linux::image::ImageError::Memory(error) => RuntimeError::Memory(error),
     }
 }
+#[cfg(not(feature = "guest-amd64"))]
 fn prepare_compute(vfs: &mut trames_vfs::Vfs, enabled: bool) -> Result<(), RuntimeError> {
     for directory in [
         "/lib",
@@ -412,6 +419,7 @@ fn prepare_compute(vfs: &mut trames_vfs::Vfs, enabled: bool) -> Result<(), Runti
     }
     Ok(())
 }
+#[cfg(not(feature = "guest-amd64"))]
 fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
     vec![
         (
@@ -586,13 +594,14 @@ impl<C: Cpu> Runtime<C> {
         )
             -> Result<(Vec<u8>, Option<trames_memory::MappingFileInfo>), ElfError>,
     ) -> Result<LoadedElf, RuntimeError> {
+        crate::profile::validate_options(options)?;
         options.memory_limits.validate()?;
         options.memory_limits.configure_shared_memory(vfs);
         if options.video_accelerator {
             vfs.enable_video_device();
         }
         let main_file = executable.map(|f| vfs.executable_mapping(f));
-        Ok(trames_elf::load_with_files(
+        Ok(trames_elf::load_with_files_for::<crate::profile::GuestAbi>(
             bytes,
             options.memory_limits.per_process,
             main_file.as_ref(),
@@ -711,6 +720,7 @@ impl<C: Cpu> Runtime<C> {
     ) -> Result<Self, RuntimeError> {
         Self::load_with_options(bytes, argv, envp, vfs, RuntimeOptions::default())
     }
+    #[allow(unused_mut)] // ARM's compute preparation mutates this input.
     pub fn load_with_options(
         bytes: &[u8],
         argv: &[String],
@@ -718,6 +728,8 @@ impl<C: Cpu> Runtime<C> {
         mut vfs: trames_vfs::Vfs,
         options: RuntimeOptions,
     ) -> Result<Self, RuntimeError> {
+        crate::profile::validate_options(options)?;
+        #[cfg(not(feature = "guest-amd64"))]
         prepare_compute(&mut vfs, options.pure_accelerator)?;
         let mut argv: Vec<_> = argv.iter().map(|s| s.as_bytes().to_vec()).collect();
         let envp: Vec<_> = envp.iter().map(|s| s.as_bytes().to_vec()).collect();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A frozen VM cohort owns every execution View until its workers have stopped.
 //! Ready/parked tasks move between existing workers; no coordinator RPC or spin.
+use crate::profile::{Cpu, SliceOutcome};
 use crate::{
     futex::{Ticket, Wait},
     workers::{Control, Done, Work},
@@ -13,7 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use trames_engine::{Aarch64Cpu as Cpu, DecodeStats, SliceOutcome};
+use trames_engine::DecodeStats;
 mod delivery;
 mod domains;
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -279,7 +280,7 @@ pub(super) struct SignalWait {
 }
 enum SignalCall {
     Wait(trames_kernel::signal::WaitCall),
-    Control(trames_kernel::signal::ControlCall),
+    Control(crate::profile::ControlCall),
     Limit(Box<trames_kernel::limits::Call>),
     Timer(Box<trames_kernel::timers::Call>),
     Query(Box<trames_kernel::query::Call>),
@@ -379,7 +380,7 @@ impl SignalWait {
     pub fn accepted(call: trames_kernel::signal::WaitCall) -> Arc<Self> {
         Self::from_call(SignalCall::Wait(call))
     }
-    pub fn control(call: trames_kernel::signal::ControlCall) -> Arc<Self> {
+    pub fn control(call: crate::profile::ControlCall) -> Arc<Self> {
         Self::from_call(SignalCall::Control(call))
     }
     pub fn limit(call: trames_kernel::limits::Call) -> Arc<Self> {
@@ -840,6 +841,7 @@ pub(super) struct Job<C: Cpu> {
     /// Its syscall/native/fault handling still belongs to normal dispatch.
     pub pending_cpu: Option<SliceOutcome>,
     pub futex2: Option<Box<crate::futex2::Call>>,
+    pub context_calls: crate::profile::ContextCalls,
     pub pending_accounted: bool,
     /// A filtered syscall entry may defer before effects. Carry its
     /// decision to the owner instead of evaluating the same BPF entry twice.
@@ -852,7 +854,7 @@ impl<C: Cpu> Job<C> {
     }
     pub fn checkpoint_syscall(&self) -> Option<u32> {
         matches!(self.checkpoint, Some(SliceOutcome::Syscall { .. }))
-            .then(|| self.work.cpu.x(8) as u32)
+            .then(|| crate::profile::number(&self.work.cpu))
     }
     pub fn new(
         work: Work<C>,
@@ -880,6 +882,7 @@ impl<C: Cpu> Job<C> {
             maintenance_scope: false,
             pending_cpu: None,
             futex2: None,
+            context_calls: Default::default(),
             pending_accounted: false,
             seccomp_entry: None,
             stats: Stats {
@@ -907,8 +910,9 @@ impl<C: Cpu> Job<C> {
         self.sleep_stop_generation = generation;
         self.restart_wait = self.waiting.take();
         self.seccomp_entry = None;
-        let absolute = self.work.cpu.x(8) == 115 && self.work.cpu.x(1) & 1 != 0;
-        self.work.cpu.set_x(8, if absolute { 115 } else { 128 });
+        let absolute = crate::profile::number(&self.work.cpu) == 115
+            && crate::profile::argument(&self.work.cpu, 1) & 1 != 0;
+        crate::profile::restart_sleep_entry(&mut self.work.cpu, absolute);
         self.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
         true
     }
@@ -1179,6 +1183,7 @@ impl<C: Cpu> Job<C> {
         done.trace = work.trace;
         done.seccomp_entry = self.seccomp_entry;
         done.futex2 = self.futex2;
+        done.context_calls = self.context_calls;
         done
     }
     pub fn finish_retired(
@@ -1224,6 +1229,7 @@ impl Stats {
             task: None,
             thread_exit: None,
             futex2: None,
+            context_calls: Default::default(),
             trace: Default::default(),
             fatal_fault: None,
             exit_groups: Vec::new(),

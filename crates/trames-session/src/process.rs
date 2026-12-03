@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Virtual processes and continuous parallel CPU execution. Guest fork/exec stay virtual.
 use super::{Exit, Runtime, RuntimeError};
+use crate::profile::{Cpu, SliceOutcome};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
-use trames_engine::{Aarch64Cpu as Cpu, SliceOutcome};
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_engine::Cpu as CpuBackend;
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -15,7 +15,7 @@ use trames_linux::{OutputFd, TerminalEvent};
 #[path = "process_host.rs"]
 mod host;
 /// The same guest fault classification is used by source and owner delivery.
-pub(super) fn fault_info(fault: &trames_engine::CpuFault) -> Option<trames_kernel::signal::Fault> {
+pub(super) fn fault_info(fault: &crate::profile::CpuFault) -> Option<trames_kernel::signal::Fault> {
     fault_info_for(fault)
 }
 fn fault_info_for<A: trames_execution::ExecutionArchitecture>(
@@ -31,7 +31,11 @@ fn fault_info_for<A: trames_execution::ExecutionArchitecture>(
         F::Host(_) => return None,
         F::Exception(exception) => {
             let (signal, code, address) = exception.signal_info();
-            Fault { signal, code, address }
+            Fault {
+                signal,
+                code,
+                address,
+            }
         }
         F::Trap {
             pc, signal, code, ..
@@ -164,6 +168,7 @@ pub(super) struct Continuation {
     started: Instant,
     outcome: Option<SliceOutcome>,
     futex2: Option<Box<crate::futex2::Call>>,
+    context_calls: crate::profile::ContextCalls,
     policy: seccomp::Seccomp,
     entry: Option<seccomp::EntryDecision>,
 }
@@ -171,6 +176,7 @@ pub(crate) struct Process<C: Cpu> {
     cpu: C,
     pending_cpu: Option<SliceOutcome>,
     futex2: Option<Box<crate::futex2::Call>>,
+    context_calls: crate::profile::ContextCalls,
     last_cpu: usize,
     memory: Memory,
     linux: Linux,
@@ -644,6 +650,7 @@ impl<C: Cpu> Process<C> {
             trace: Default::default(),
             pending_cpu: None,
             futex2: None,
+            context_calls: Default::default(),
             cpu: self.cpu.fork_cpu(shared_vm),
             last_cpu: self.last_cpu,
             memory,
@@ -877,11 +884,11 @@ fn accelerated<C: Cpu>(p: &Process<C>, key: u64, profile: u64) -> bool {
         .any(|pair| pair[..8] == key.to_le_bytes() && pair[8..] == profile.to_le_bytes())
 }
 fn args<C: Cpu>(cpu: &C) -> [u64; 6] {
-    cpu.syscall_arguments()
+    crate::profile::arguments(cpu)
 }
 fn put_args<C: Cpu>(cpu: &mut C, a: [u64; 6]) {
     for (i, value) in a.into_iter().enumerate() {
-        cpu.set_syscall_argument(i, value);
+        crate::profile::restore_argument(cpu, i, value);
     }
 }
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -890,6 +897,7 @@ fn read_u32(m: &Memory, a: u64) -> Result<u32, Errno> {
     m.read(a, &mut b).map_err(|_| Errno(14))?;
     Ok(u32::from_le_bytes(b))
 }
+#[cfg(all(test, trames_interpreter_conformance))]
 fn read_u64(m: &Memory, a: u64) -> Result<u64, Errno> {
     m.read_u64(a).map_err(|_| Errno(14))
 }
@@ -902,14 +910,18 @@ fn write_u64(m: &mut Memory, a: u64, v: u64) -> Result<(), Errno> {
     m.write(a, &v.to_le_bytes()).map_err(|_| Errno(14))
 }
 
-fn strings(m: &Memory, address: u64, remaining: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
+fn strings(
+    m: &impl trames_memory::CpuMemory,
+    address: u64,
+    remaining: &mut usize,
+) -> Result<Vec<Vec<u8>>, Errno> {
     if address == 0 {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     let mut slot = address;
     loop {
-        let a = read_u64(m, slot)?;
+        let a = m.read_u64(slot).map_err(|_| Errno(14))?;
         if a == 0 {
             return Ok(out);
         }
@@ -1122,7 +1134,12 @@ impl<C: Cpu> Kernel<C> {
         };
         if job == 0 {
             let context = self.gpu_context(p);
-            if let Ok(call) = context.prepare(&p.memory, p.cpu.x(0), p.cpu.x(1), p.cpu.x(2)) {
+            if let Ok(call) = context.prepare(
+                &p.memory,
+                crate::profile::argument(&p.cpu, 0),
+                crate::profile::argument(&p.cpu, 1),
+                crate::profile::argument(&p.cpu, 2),
+            ) {
                 if call.try_lock().is_none() {
                     return false;
                 }
@@ -1153,8 +1170,8 @@ impl<C: Cpu> Kernel<C> {
                         ),
                     );
                 }
-                p.cpu.set_x(0, value);
-                p.cpu.set_x(1, 0);
+                p.cpu.set_syscall_result(value);
+                crate::profile::restore_argument(&mut p.cpu, 1, 0);
                 p.cpu.set_pc(pc + 4);
                 if !retired {
                     self.instructions += 1;
@@ -1466,6 +1483,7 @@ impl<C: Cpu> Kernel<C> {
     }
     fn clear_exit_resources(p: &mut Process<C>) {
         p.futex2 = None;
+        p.context_calls = Default::default();
         Self::cancel_task_waits(p);
         p.linux.cancel_pending_mmap();
         p.layout_wait = None;
@@ -1848,7 +1866,12 @@ impl<C: Cpu> Kernel<C> {
         Ok(0)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
-    fn synchronous_fault(&mut self, pid: u32, p: &mut Process<C>, fault: &trames_engine::CpuFault) {
+    fn synchronous_fault(
+        &mut self,
+        pid: u32,
+        p: &mut Process<C>,
+        fault: &crate::profile::CpuFault,
+    ) {
         if let Some(pending) = fault.pending_page() {
             let wait = crate::run_queue::PageWait::new(pending.wait.clone());
             wait.bind(&trames_shared::IoSignal::new(
@@ -2193,7 +2216,7 @@ impl<C: Cpu> Kernel<C> {
             if completion.restart {
                 p.trace.restart();
                 put_args(&mut p.cpu, completion.args);
-                p.cpu.set_pc(p.cpu.pc().wrapping_sub(4));
+                p.cpu.set_pc(p.cpu.program_counter().wrapping_sub(4));
             } else {
                 if completion.account_io {
                     p.signals.io.io.complete(
@@ -2202,8 +2225,9 @@ impl<C: Cpu> Kernel<C> {
                         completion.result,
                     );
                 }
-                p.cpu.set_x(0, completion.result.unwrap_or_else(error));
-                p.trace.record(p.cpu.x(0));
+                p.cpu
+                    .set_syscall_result(completion.result.unwrap_or_else(error));
+                p.trace.record(p.cpu.syscall_result());
             }
         }
         let (sig, info, action) = (delivered.sig, delivered.info, delivered.action);
@@ -2269,7 +2293,7 @@ impl<C: Cpu> Kernel<C> {
                 self.park_signal_frame(pid, p, fault)
             }
             trames_kernel::signal::FrameProgress::EntryPage { fault, pc } => {
-                if pc != p.cpu.pc() {
+                if pc != p.cpu.program_counter() {
                     p.cpu.clear_exclusive();
                     p.cpu.set_pc(pc);
                 }
@@ -2283,7 +2307,7 @@ impl<C: Cpu> Kernel<C> {
                     }
                     trames_kernel::rseq::ResumeProgress::Error { pc, .. } => (pc, None, true),
                 };
-                if pc != p.cpu.pc() {
+                if pc != p.cpu.program_counter() {
                     p.cpu.clear_exclusive();
                     p.cpu.set_pc(pc);
                 }
@@ -2315,7 +2339,7 @@ impl<C: Cpu> Kernel<C> {
             }
             trames_kernel::signal::FrameProgress::Error { signal, pc, .. } => {
                 if let Some(pc) = pc {
-                    if pc != p.cpu.pc() {
+                    if pc != p.cpu.program_counter() {
                         p.cpu.clear_exclusive();
                         p.cpu.set_pc(pc);
                     }
@@ -2334,8 +2358,8 @@ impl<C: Cpu> Kernel<C> {
                     .actions
                     .force_frame_signal(&p.signals.io, None, fault);
                 p.signals.finish_io();
-                p.cpu.set_x(0, 0);
-                p.trace.record(p.cpu.x(0));
+                p.cpu.set_syscall_result(0);
+                p.trace.record(p.cpu.syscall_result());
                 p.state = State::Ready;
             }
             trames_kernel::signal::FrameProgress::Complete(completed) => {
@@ -2347,7 +2371,7 @@ impl<C: Cpu> Kernel<C> {
                 }
                 p.signals.commit_pending_frame(completed.frame);
                 if completed.returned {
-                    p.trace.record(p.cpu.x(0));
+                    p.trace.record(p.cpu.syscall_result());
                 }
                 p.state = State::Ready;
             }
@@ -2393,7 +2417,7 @@ impl<C: Cpu> Kernel<C> {
                     .actions
                     .force_frame_signal(&p.signals.io, None, fault);
                 p.signals.finish_io();
-                p.cpu.set_x(0, 0);
+                p.cpu.set_syscall_result(0);
                 return Err(error);
             }
             trames_kernel::signal::FrameProgress::ReturnPage { fault, partial } => {
@@ -2814,7 +2838,7 @@ impl<C: Cpu> Kernel<C> {
                     p.file_checkpoint = p.linux.take_ioctl_checkpoint(pid).or_else(||p.linux.take_uring_checkpoint(pid));
                     return Ok(None);
                 }
-                let raw = p.cpu.x(0);
+                let raw = crate::profile::argument(&p.cpu, 0);
                 // A blocking FIFO open reserves a hidden descriptor. Resolve its
                 // rendezvous before descriptor-based PTY inspection, which must
                 // reject that descriptor while the open is still pending.
@@ -2953,7 +2977,7 @@ impl<C: Cpu> Kernel<C> {
             {
                 p.trace.replaced();
             } else {
-                p.trace.record(p.cpu.x(0));
+                p.trace.record(p.cpu.syscall_result());
             }
             p.trace.flush();
             return;
@@ -3072,7 +3096,7 @@ impl<C: Cpu> Kernel<C> {
                 );
             }
         }
-        p.cpu.set_x(8, number as u64);
+        crate::profile::restore_number(&mut p.cpu, number as u64);
         put_args(&mut p.cpu, a);
         let ids = |c: &trames_vfs::Credentials| {
             [
@@ -3109,7 +3133,7 @@ impl<C: Cpu> Kernel<C> {
         } else {
             false
         };
-        let accepted_file = p.file_entry == Some((p.cpu.pc(), number, a));
+        let accepted_file = p.file_entry == Some((p.cpu.program_counter(), number, a));
         let file_boundary = accepted_file && p.file_checkpoint.is_some();
         let retained_file = if accepted_file {
             p.retained_file.take().or_else(|| {
@@ -3136,7 +3160,7 @@ impl<C: Cpu> Kernel<C> {
             None
         };
         if owned_file.is_some() {
-            p.file_entry = Some((p.cpu.pc(), number, a));
+            p.file_entry = Some((p.cpu.program_counter(), number, a));
         }
         let byte = if file_boundary {
             Some(trames_linux::IoAttempt::FileCheckpoint(
@@ -3417,7 +3441,7 @@ impl<C: Cpu> Kernel<C> {
             }
             Some(trames_linux::IoAttempt::FileCheckpoint(checkpoint)) => {
                 p.file_checkpoint = Some(checkpoint);
-                p.file_entry = Some((p.cpu.pc(), number, a));
+                p.file_entry = Some((p.cpu.program_counter(), number, a));
                 self.start_file_checkpoint(pid, p, number, a)
             }
             Some(trames_linux::IoAttempt::ByteCheckpoint(file)) => {
@@ -3458,7 +3482,7 @@ impl<C: Cpu> Kernel<C> {
                         p.signals.set_mask(mask);
                     }
                 }
-                p.cpu.set_x(0, raw);
+                p.cpu.set_syscall_result(raw);
                 p.state = State::Ready;
                 p.socket_deadline = None;
                 Some(raw)
@@ -3487,14 +3511,14 @@ impl<C: Cpu> Kernel<C> {
                 if matches!(e.0, 38 | 95) {
                     p.linux.vfs.log_syscall(
                         number as u64,
-                        p.cpu.pc().saturating_sub(4),
+                        p.cpu.program_counter().saturating_sub(4),
                         a,
                         e.0,
                         &p.linux.command_name.get(),
                     );
                 }
                 let raw = error(e);
-                p.cpu.set_x(0, raw);
+                p.cpu.set_syscall_result(raw);
                 p.state = State::Ready;
                 Some(raw)
             }
@@ -3602,7 +3626,7 @@ impl<C: Cpu> Kernel<C> {
                 trames_linux::IoAttempt::Complete(result) => return result.map(Some),
                 trames_linux::IoAttempt::Blocked(wait) => {
                     p.retained_file = wait.file_pending();
-                    p.file_entry = Some((p.cpu.pc(), number, a));
+                    p.file_entry = Some((p.cpu.program_counter(), number, a));
                     p.byte_wait = Some(wait);
                     return Ok(None);
                 }
@@ -3611,7 +3635,7 @@ impl<C: Cpu> Kernel<C> {
                 }
                 trames_linux::IoAttempt::FileCheckpoint(file) => {
                     p.file_checkpoint = Some(file);
-                    p.file_entry = Some((p.cpu.pc(), number, a));
+                    p.file_entry = Some((p.cpu.program_counter(), number, a));
                     return Ok(None);
                 }
                 trames_linux::IoAttempt::HostError(error) => {
@@ -3710,7 +3734,7 @@ impl<C: Cpu> Kernel<C> {
         p.poll_deadline = None;
         p.retained_poll = Some(call.clone());
         p.retained_file = wait.file_pending();
-        p.file_entry = Some((p.cpu.pc(), call.number, call.args));
+        p.file_entry = Some((p.cpu.program_counter(), call.number, call.args));
         p.byte_wait = Some(wait);
         true
     }
@@ -3878,7 +3902,11 @@ impl<C: Cpu> Kernel<C> {
                 };
                 let began = Instant::now();
                 p.signals.io.proc_view.begin_accounting(began, p.last_cpu);
-                let a = [p.cpu.x(0), p.cpu.x(1), p.cpu.x(2)];
+                let a = [
+                    crate::profile::argument(&p.cpu, 0),
+                    crate::profile::argument(&p.cpu, 1),
+                    crate::profile::argument(&p.cpu, 2),
+                ];
                 // Views can defer before effects when code changes during
                 // validation or backing writes need coordinator authority. A
                 // joined coordinator revalidates with a bounded retry.
@@ -3891,8 +3919,8 @@ impl<C: Cpu> Kernel<C> {
                 }
                 match result {
                     Ok(Some(value)) => {
-                        p.cpu.set_x(0, value.value);
-                        p.cpu.set_x(1, u64::from(value.fallback));
+                        p.cpu.set_syscall_result(value.value);
+                        crate::profile::restore_argument(&mut p.cpu, 1, u64::from(value.fallback));
                         p.cpu.set_pc(pc + 4);
                         self.instructions += 1;
                         immediate_return = true;
@@ -3926,9 +3954,9 @@ impl<C: Cpu> Kernel<C> {
                 if account {
                     self.instructions += instructions
                 };
-                let number = p.cpu.x(8) as u32;
+                let number = crate::profile::number(&p.cpu);
                 let a = args(&p.cpu);
-                let return_pc = p.cpu.pc();
+                let return_pc = p.cpu.program_counter();
                 self.call(id, p, number, a, io);
                 // Queries and shared timer controls have no task/FD/mapping
                 // publication effects. Keep the serial quantum just as workers keep theirs, rather than scan
@@ -3938,7 +3966,7 @@ impl<C: Cpu> Kernel<C> {
                 immediate_return = (matches!(number, 113 | 114 | 168 | 172..=178)
                     || trames_kernel::timers::timer_call(number))
                     && matches!(p.state, State::Ready)
-                    && p.cpu.pc() == return_pc
+                    && p.cpu.program_counter() == return_pc
                     && p.pending_bits() & (!p.signals.mask | UNBLOCKABLE) == 0;
             }
         }
@@ -4264,12 +4292,12 @@ impl<C: Cpu> Kernel<C> {
                         State::Blocked(number, a) => self.call(id, &mut p, number, a, io),
                         State::ClockSleep(ref wait) if wait.ready() => {
                             p.state = State::Ready;
-                            p.cpu.set_x(0, 0);
+                            p.cpu.set_syscall_result(0);
                             p.trace.record(0);
                         }
                         State::Sleep(deadline, _) if Instant::now() >= deadline => {
                             p.state = State::Ready;
-                            p.cpu.set_x(0, 0);
+                            p.cpu.set_syscall_result(0);
                             p.trace.record(0);
                         }
                         _ => {}
@@ -4966,7 +4994,7 @@ impl<C: Cpu> Kernel<C> {
                 Some(SliceOutcome::Syscall { .. }) => {
                     *self
                         .cohort_return_syscalls
-                        .entry(done.cpu.x(8) as u32)
+                        .entry(crate::profile::number(&done.cpu))
                         .or_default() += 1;
                 }
                 Some(SliceOutcome::NativeCall {
@@ -5272,16 +5300,29 @@ pub(super) fn run<C: Cpu>(
             .expect("initial task slot")
             .into_presence(),
     );
-    let (pending_cpu, futex2, policy, entry) =
+    let (pending_cpu, futex2, context_calls, policy, entry) =
         if let Some(continuation) = runtime.continuation.take() {
             let (policy, entry) = continuation.policy.resume_binding(continuation.entry);
-            (continuation.outcome, continuation.futex2, policy, entry)
+            (
+                continuation.outcome,
+                continuation.futex2,
+                continuation.context_calls,
+                policy,
+                entry,
+            )
         } else {
-            (None, None, seccomp::Seccomp::default(), None)
+            (
+                None,
+                None,
+                Default::default(),
+                seccomp::Seccomp::default(),
+                None,
+            )
         };
     let mut root = Process::<C> {
         pending_cpu,
         futex2,
+        context_calls,
         trace: Default::default(),
         cpu: std::mem::take(&mut runtime.cpu),
         last_cpu: 0,
@@ -5540,6 +5581,7 @@ pub(super) fn run<C: Cpu>(
             started: kernel.started,
             outcome: p.pending_cpu,
             futex2: p.futex2,
+            context_calls: p.context_calls,
             policy: p.seccomp,
             entry: p.seccomp_entry,
         });

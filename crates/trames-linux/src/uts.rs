@@ -54,6 +54,10 @@ fn uts_call_with_release(
     Ok(0)
 }
 pub(crate) fn fields(uts: &UtsAccess, uname26: bool) -> [u8; 390] {
+    #[cfg(not(feature = "guest-amd64"))]
+    let machine = b"aarch64".as_slice();
+    #[cfg(feature = "guest-amd64")]
+    let machine = b"x86_64".as_slice();
     let [hostname, domainname] = uts.names();
     let mut fields = [0; 390];
     for (i, text) in [
@@ -65,7 +69,7 @@ pub(crate) fn fields(uts: &UtsAccess, uname26: bool) -> [u8; 390] {
             b"6.0.0-trames"
         },
         b"#1 Trames compatibility runtime",
-        b"aarch64",
+        machine,
         domainname.as_slice(),
     ]
     .into_iter()

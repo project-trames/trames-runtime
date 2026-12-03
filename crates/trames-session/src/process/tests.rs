@@ -1486,6 +1486,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
         trace: Default::default(),
         pending_cpu: None,
         futex2: None,
+        context_calls: Default::default(),
         cpu: Cpu::new(0x4000, 0x9000),
         last_cpu: 0,
         memory,

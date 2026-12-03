@@ -266,7 +266,8 @@ impl<C: Cpu> Kernel<C> {
             {
                 trames_linux::IoAttempt::Complete(result) => {
                     p.signals.io.io.complete(number, args[3], result);
-                    p.cpu.set_x(0, result.unwrap_or_else(super::error));
+                    p.cpu
+                        .set_syscall_result(result.unwrap_or_else(super::error));
                     p.retained_aio = None;
                     p.byte_wait = None;
                 }

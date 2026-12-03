@@ -69,8 +69,8 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let number = job.work.cpu.x(8) as u32;
-            let args = std::array::from_fn(|i| job.work.cpu.x(i));
+            let number = crate::profile::number(&job.work.cpu);
+            let args = std::array::from_fn(|i| crate::profile::argument(&job.work.cpu, i));
             let result = self.dispatch_call(epoch, job, p, number, args)?;
             let elapsed = began.elapsed();
             job.stats.elapsed += elapsed;
@@ -455,9 +455,13 @@ impl<C: Cpu> Lifecycle<C> {
                     let mut output = Console(std::array::from_fn(|fd| {
                         p.linux.vfs.bound_console(fd as u32)
                     }));
-                    p.linux
-                        .dispatch_untraced(&mut job.work.cpu, &mut p.memory, &mut output);
-                    Ok(job.work.cpu.x(0))
+                    crate::profile::dispatch_untraced(
+                        &mut p.linux,
+                        &mut job.work.cpu,
+                        &mut p.memory,
+                        &mut output,
+                    );
+                    Ok(job.work.cpu.syscall_result())
                 }
             }
         };

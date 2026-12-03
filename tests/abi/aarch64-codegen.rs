@@ -62,3 +62,16 @@ pub fn baseline_user_read_aarch64(
 ) -> Result<(), trames_memory::MemoryError> {
     trames_memory::CpuMemory::read(memory, address, out)
 }
+
+#[no_mangle]
+pub fn session_call_aarch64(entry: SyscallEntry<Aarch64Abi>) -> trames_linux::SessionCall {
+    <Aarch64Abi as trames_linux::SessionSyscallAbi>::session_call(entry)
+}
+
+#[no_mangle]
+pub fn baseline_session_call_aarch64(entry: SyscallEntry<Aarch64Abi>) -> trames_linux::SessionCall {
+    trames_linux::SessionCall {
+        number: entry.dispatch_number(),
+        args: entry.args,
+    }
+}

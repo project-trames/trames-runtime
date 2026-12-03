@@ -15,7 +15,10 @@ pub(crate) fn additive<C: Cpu>(
     p.linux.vfs.sync_task_namespaces();
     p.linux.vfs.set_process_context(pid);
     p.linux.vfs.set_lock_owner(p.tgid);
-    let Some(result) = p.linux.mmap_additive(args, &mut p.memory) else {
+    let Some(result) = p
+        .linux
+        .mmap_additive_for::<crate::profile::GuestAbi>(args, &mut p.memory)
+    else {
         return Ok(None);
     };
     p.memory.memory_report();
@@ -172,9 +175,9 @@ impl<C: Cpu> Lifecycle<C> {
                             .expect("accepted original memory operation")
                     };
                     match attempt {
-                        trames_linux::IoAttempt::Complete(result) => {
-                            p.cpu.set_x(0, result.unwrap_or_else(super::super::error))
-                        }
+                        trames_linux::IoAttempt::Complete(result) => p
+                            .cpu
+                            .set_syscall_result(result.unwrap_or_else(super::super::error)),
                         trames_linux::IoAttempt::Blocked(mut wait) => {
                             // Only this task waits for the accepted import or
                             // detached context; peers resume to finish its I/O.
@@ -191,7 +194,8 @@ impl<C: Cpu> Lifecycle<C> {
                         _ => unreachable!("original AIO mapping authority"),
                     }
                 } else {
-                    p.linux.dispatch_untraced(
+                    crate::profile::dispatch_untraced(
+                        &mut p.linux,
                         &mut p.cpu,
                         &mut p.memory,
                         &mut trames_linux::CapturedOutput::default(),
@@ -207,7 +211,7 @@ impl<C: Cpu> Lifecycle<C> {
                         .direct;
                     match direct.start_mapping_close(
                         closed,
-                        p.cpu.x(0),
+                        p.cpu.syscall_result(),
                         number,
                         args(&p.cpu),
                         &mut p.memory,
@@ -215,7 +219,8 @@ impl<C: Cpu> Lifecycle<C> {
                         &epoch.io_target,
                     ) {
                         trames_linux::IoAttempt::Complete(value) => {
-                            p.cpu.set_x(0, value.unwrap_or_else(super::super::error));
+                            p.cpu
+                                .set_syscall_result(value.unwrap_or_else(super::super::error));
                         }
                         trames_linux::IoAttempt::Blocked(wait) => {
                             job.io = Some(wait);
@@ -228,7 +233,7 @@ impl<C: Cpu> Lifecycle<C> {
                 if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
                     job.stats.syscall_time += elapsed;
                 }
-                job.work.trace.record(p.cpu.x(0));
+                job.work.trace.record(p.cpu.syscall_result());
                 job.work.trace.flush();
                 job.stats.syscalls += 1;
                 report.mapping_calls[kind] += 1;

@@ -4,6 +4,8 @@
 use crate::{Aarch64Abi, Linux, SyscallAbi, SyscallEntry, SyscallReturn, X86_64Abi};
 use trames_memory::{Access, CpuMemory, Memory, UserAbi, UserMemoryAccess};
 use trames_vfs::{Errno, AT_FDCWD};
+mod session;
+pub use session::{SessionCall, SessionSyscallAbi};
 
 /// Compile-time syscall frontend. Implementations are restricted to the sealed
 /// architecture types; the shared dispatcher is monomorphized for its caller.

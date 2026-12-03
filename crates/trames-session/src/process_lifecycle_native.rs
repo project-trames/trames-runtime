@@ -53,7 +53,11 @@ impl<C: Cpu> Lifecycle<C> {
             p.signals.io.proc_view.begin_accounting(began, slot);
             let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let a = [job.work.cpu.x(0), job.work.cpu.x(1), job.work.cpu.x(2)];
+            let a = [
+                crate::profile::argument(&job.work.cpu, 0),
+                crate::profile::argument(&job.work.cpu, 1),
+                crate::profile::argument(&job.work.cpu, 2),
+            ];
             // A changed backing may invalidate a stub observation. Retry before
             // effects with the same bounded rule as solo execution; an unstable
             // entry becomes its original guest fault, never an owner handoff.
@@ -86,8 +90,12 @@ impl<C: Cpu> Lifecycle<C> {
             }
             match attempt {
                 crate::gpu::Attempt::Complete(Ok(value)) => {
-                    job.work.cpu.set_x(0, value.value);
-                    job.work.cpu.set_x(1, u64::from(value.fallback));
+                    job.work.cpu.set_syscall_result(value.value);
+                    crate::profile::restore_argument(
+                        &mut job.work.cpu,
+                        1,
+                        u64::from(value.fallback),
+                    );
                     job.work.cpu.set_pc(pc + 4);
                     job.stats.instructions += 1;
                 }

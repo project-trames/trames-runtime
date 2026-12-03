@@ -157,8 +157,8 @@ impl<C: Cpu> Lifecycle<C> {
                 Ok(None) | Err(_) => {
                     job.seccomp_entry.take();
                     if let Err(error) = image {
-                        p.cpu.set_x(0, super::super::error(error));
-                        job.work.trace.record(p.cpu.x(0));
+                        p.cpu.set_syscall_result(super::super::error(error));
+                        job.work.trace.record(p.cpu.syscall_result());
                     } else {
                         debug_assert!(
                             group.termination().is_some(),

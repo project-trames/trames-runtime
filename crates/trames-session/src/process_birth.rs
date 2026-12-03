@@ -4,13 +4,16 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use trames_execution::{Aarch64Abi, CloneRegisters, SyscallEntry};
+use crate::profile::GuestAbi;
+use trames_execution::CloneRegisters;
+#[cfg(not(feature = "guest-amd64"))]
+use trames_execution::SyscallEntry;
 use trames_kernel::clone::{ChildStartFor, CloneFor, CLONE_PIDFD, CLONE_SETTLS};
 
 /// Borrow the original CPU: no architectural snapshot/copy on ARM's birth path.
 struct ChildRegisters<'a, C>(&'a mut C);
 impl<C: Cpu> CloneRegisters for ChildRegisters<'_, C> {
-    type Abi = Aarch64Abi;
+    type Abi = GuestAbi;
     #[inline]
     fn child_return_zero(&mut self) {
         self.0.set_syscall_result(0);
@@ -312,7 +315,12 @@ impl Birth {
     ) -> Result<Child<C>, Errno> {
         // Entry policy/tracing already ran on the original task. The importer
         // consumes arguments only; these unused PCs never escape to policy.
-        let entry = SyscallEntry::<Aarch64Abi>::new(number as u64, a, 0, 0);
+        #[cfg(not(feature = "guest-amd64"))]
+        let entry = SyscallEntry::<GuestAbi>::new(number as u64, a, 0, 0);
+        #[cfg(feature = "guest-amd64")]
+        let _ = (number, a);
+        #[cfg(feature = "guest-amd64")]
+        let entry = p.cpu.captured_syscall(0);
         let request = CloneFor::import(entry, &mut p.memory)
             .expect("task birth entry must be clone/clone3")?;
         let target = request
@@ -383,7 +391,7 @@ impl Birth {
             return Err(Errno(22));
         }
         let child_start =
-            ChildStartFor::<Aarch64Abi>::new(a[1], (a[0] & CLONE_SETTLS != 0).then_some(a[3]))?;
+            ChildStartFor::<GuestAbi>::new(a[1], (a[0] & CLONE_SETTLS != 0).then_some(a[3]))?;
         let slot = self.reserve_task(&p.linux.vfs)?;
         let id = self.ids.allocate().ok_or(Errno(11))?;
         let memory = if shared_vm {
@@ -569,7 +577,10 @@ impl Birth {
                 .io
                 .trace_birth(&child.signals.io, vfork, (a[0] & 0xff) as u32, || {
                     let mut state = p.cpu.architectural_state();
-                    state.registers[0] = u64::from(parent_tid);
+                    trames_execution::ArchitecturalState::set_syscall_result(
+                        &mut state,
+                        u64::from(parent_tid),
+                    );
                     state
                 });
         }

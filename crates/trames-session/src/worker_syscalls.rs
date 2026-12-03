@@ -3,11 +3,11 @@
 //! No VFS/Process Rc crosses the boundary. Only seccomp-allowed calls execute;
 //! policy installation uses original task/group resources; credential commits refresh
 //! future calls while accepted operations retain their original authority.
+use crate::profile::Cpu;
 use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use trames_engine::Aarch64Cpu as Cpu;
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::Errno;
 
@@ -326,6 +326,7 @@ fn sleep_request(
     Ok((Duration::new(sec, ns as u32), remaining))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sleep_wait(
     memory: &impl CpuMemory,
     number: u32,
@@ -633,7 +634,10 @@ impl Snapshot {
 
     fn unknown_entry<C: Cpu>(&self, cpu: &C) -> bool {
         self.diagnostics.is_some()
-            && unknown_syscall::<C>(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)))
+            && unknown_syscall::<C>(
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            )
     }
     pub fn begin_child_wait(
         &self,
@@ -721,7 +725,7 @@ impl Snapshot {
                 .map(|(sig, shared)| (sig, shared, self.actions.get(sig as usize)))
         }
     }
-    pub fn synchronous_fault(&self, fault: &trames_engine::CpuFault) -> Option<bool> {
+    pub fn synchronous_fault(&self, fault: &crate::profile::CpuFault) -> Option<bool> {
         let info = crate::process::fault_info(fault)?;
         if matches!(
             fault,
@@ -808,6 +812,7 @@ impl Snapshot {
         }
         let (frame, restore_mask) = self.io_frame_context();
         let state = cpu.architectural_state();
+        #[cfg(not(feature = "guest-amd64"))]
         let sme = cpu
             .sme_config()
             .map(|c| (c, cpu.sme_state(), C::features().hwcap2 & (1 << 37) != 0));
@@ -817,6 +822,7 @@ impl Snapshot {
             sig,
             info,
             action,
+            #[cfg(not(feature = "guest-amd64"))]
             sme,
             restore_mask,
             memory,
@@ -839,18 +845,18 @@ impl Snapshot {
             let futex2_restart = completion.number.is_none()
                 && completion.result == Err(Errno(4))
                 && delivered.action.flags & 0x1000_0000 != 0
-                && matches!(cpu.x(8) as u32, 449 | 455);
+                && matches!(crate::profile::number(cpu), 449 | 455);
             if completion.restart || futex2_restart {
                 trace.restart();
                 let args = if futex2_restart {
-                    std::array::from_fn(|i| cpu.x(i))
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i))
                 } else {
                     completion.args
                 };
                 for (index, value) in args.into_iter().enumerate() {
-                    cpu.set_x(index, value);
+                    crate::profile::restore_argument(cpu, index, value);
                 }
-                cpu.set_pc(cpu.pc().wrapping_sub(4));
+                crate::profile::restart(cpu);
             } else {
                 if completion.account_io {
                     self.io_signals.io.complete(
@@ -935,12 +941,13 @@ impl Snapshot {
                 self.apply_partial_frame(cpu, partial);
                 self.actions
                     .force_frame_signal(&self.io_signals, None, fault);
-                cpu.set_x(0, 0);
+                cpu.set_syscall_result(0);
                 return Ok((None, true));
             }
         };
         self.saved_wait_mask.take();
         cpu.restore_architectural_state(&completed.state);
+        #[cfg(not(feature = "guest-amd64"))]
         if let Some(registers) = completed.restored_sme {
             cpu.set_sme_state(registers);
         } else if completed.clear_sme {
@@ -955,6 +962,7 @@ impl Snapshot {
         partial: trames_kernel::signal::FrameCommit,
     ) {
         cpu.restore_architectural_state(&partial.state);
+        #[cfg(not(feature = "guest-amd64"))]
         if let Some(registers) = partial.restored_sme {
             cpu.set_sme_state(registers);
         }
@@ -975,9 +983,9 @@ impl Snapshot {
         if self.finish_wait_mask() {
             return Ok(false);
         }
-        let Some(progress) = self
-            .io_signals
-            .start_rseq_resume(cpu.pc(), index as u32, memory)
+        let Some(progress) =
+            self.io_signals
+                .start_rseq_resume(cpu.program_counter(), index as u32, memory)
         else {
             return Ok(true);
         };
@@ -997,18 +1005,28 @@ impl Snapshot {
         }
     }
     fn set_rseq_pc<C: Cpu>(cpu: &mut C, pc: u64) {
-        if cpu.pc() != pc {
+        if cpu.program_counter() != pc {
             cpu.clear_exclusive();
             cpu.set_pc(pc);
         }
     }
     pub fn bad_sigreturn<C: Cpu>(&self, cpu: &mut C, memory: &impl CpuMemory) {
-        self.actions.force_frame_signal(
-            &self.io_signals,
-            None,
-            trames_kernel::signal::Fault::bad_frame(cpu.sp(), memory),
-        );
-        cpu.set_x(0, 0);
+        self.actions.force_frame_signal(&self.io_signals, None, {
+            #[cfg(not(feature = "guest-amd64"))]
+            {
+                trames_kernel::signal::Fault::bad_frame(cpu.sp(), memory)
+            }
+            #[cfg(feature = "guest-amd64")]
+            {
+                let _ = memory;
+                trames_kernel::signal::Fault {
+                    signal: 11,
+                    code: 128,
+                    address: 0,
+                }
+            }
+        });
+        cpu.set_syscall_result(0);
     }
     pub fn return_io_signal<C: Cpu>(
         &self,
@@ -1018,8 +1036,13 @@ impl Snapshot {
         let progress = self.io_signals.start_frame_return(
             self.io_frame(),
             cpu.architectural_state(),
+            #[cfg(not(feature = "guest-amd64"))]
             cpu.sme_config(),
-            C::features().hwcap2 & (1 << 37) != 0,
+            #[cfg(not(feature = "guest-amd64"))]
+            {
+                C::features().hwcap2 & (1 << 37) != 0
+            },
+            #[cfg(not(feature = "guest-amd64"))]
             cpu.sme_state(),
             memory,
         );
@@ -1028,8 +1051,9 @@ impl Snapshot {
             .map_err(|(error, _)| error)
     }
     fn futex_wait<C: Cpu>(&self, cpu: &C) -> bool {
-        matches!(cpu.x(8) as u32, 449 | 455)
-            || cpu.x(8) as u32 == 98 && matches!(cpu.x(1) & 127, 0 | 9 | 6)
+        matches!(crate::profile::number(cpu), 449 | 455)
+            || crate::profile::number(cpu) == 98
+                && matches!(crate::profile::argument(cpu, 1) & 127, 0 | 9 | 6)
     }
     pub fn wait<C: Cpu>(
         &self,
@@ -1038,11 +1062,11 @@ impl Snapshot {
         pid: u32,
         epoch: &crate::run_queue::Epoch<C>,
     ) -> Option<Result<crate::run_queue::WaitState, Errno>> {
-        if matches!(cpu.x(8) as u32, 101 | 115) {
+        if matches!(crate::profile::number(cpu), 101 | 115) {
             return Some(sleep_wait(
                 memory,
-                cpu.x(8) as u32,
-                std::array::from_fn(|i| cpu.x(i)),
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 self.started,
                 self.direct.monotonic(),
                 self.direct.boot_clock(),
@@ -1053,25 +1077,29 @@ impl Snapshot {
         if !self.futex_wait(cpu) {
             return None;
         }
-        if matches!(cpu.x(8) as u32, 449 | 455) {
+        if matches!(crate::profile::number(cpu), 449 | 455) {
             return Some(futex2_wait(
                 &self.futex.table,
                 memory,
                 (self.futex.vm, pid),
-                cpu.x(8) as u32,
-                std::array::from_fn(|i| cpu.x(i)),
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 self.started,
                 Some(epoch.futex_target()),
             ));
         }
         Some((|| {
-            let key = futex_parameters(memory, self.futex.vm, std::array::from_fn(|i| cpu.x(i)))?;
-            if cpu.x(1) & 127 == 6 {
-                let deadline = pi_deadline(memory, cpu.x(3))?;
+            let key = futex_parameters(
+                memory,
+                self.futex.vm,
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            )?;
+            if crate::profile::argument(cpu, 1) & 127 == 6 {
+                let deadline = pi_deadline(memory, crate::profile::argument(cpu, 3))?;
                 let wait = self.futex.table.pi_lock(
                     key,
                     memory,
-                    cpu.x(0),
+                    crate::profile::argument(cpu, 0),
                     pid,
                     self.identities[6] as u32,
                     Some(epoch.futex_target()),
@@ -1089,14 +1117,14 @@ impl Snapshot {
                 };
             }
             let host = Default::default();
-            let clock = if cpu.x(1) & 256 != 0 {
+            let clock = if crate::profile::argument(cpu, 1) & 256 != 0 {
                 &host
             } else {
                 self.direct.monotonic()
             };
             let (bits, deadline) = futex_wait_time(
                 memory,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 self.started,
                 clock,
             )?;
@@ -1106,9 +1134,11 @@ impl Snapshot {
                     .table
                     .wait_target(key, pid, bits, Some(epoch.futex_target()), || {
                         let value = u32::from_le_bytes(
-                            memory.read_array::<4>(cpu.x(0)).map_err(|_| Errno(14))?,
+                            memory
+                                .read_array::<4>(crate::profile::argument(cpu, 0))
+                                .map_err(|_| Errno(14))?,
                         );
-                        if value != cpu.x(2) as u32 {
+                        if value != crate::profile::argument(cpu, 2) as u32 {
                             return Err(Errno(11));
                         }
                         Ok(())
@@ -1117,52 +1147,48 @@ impl Snapshot {
         })())
     }
     fn futex_queue<C: Cpu>(&self, cpu: &C) -> bool {
-        matches!(cpu.x(8) as u32, 454 | 456)
-            || cpu.x(8) as u32 == 98 && matches!(cpu.x(1) & 127, 1 | 10 | 3 | 4 | 5 | 7 | 8)
+        matches!(crate::profile::number(cpu), 454 | 456)
+            || crate::profile::number(cpu) == 98
+                && matches!(
+                    crate::profile::argument(cpu, 1) & 127,
+                    1 | 10 | 3 | 4 | 5 | 7 | 8
+                )
     }
     pub fn event_entry<C: Cpu>(&self, cpu: &C) -> Option<crate::process::seccomp::EntryDecision> {
-        (self.seccomp.mode() != 0 && trames_linux::event_wait(cpu.x(8) as u32)).then(|| {
-            self.seccomp.entry_decision(
-                cpu.x(8) as u32,
-                cpu.pc(),
-                std::array::from_fn(|i| cpu.x(i)),
-            )
-        })
+        (self.seccomp.mode() != 0 && trames_linux::event_wait(crate::profile::number(cpu)))
+            .then(|| self.seccomp.entry_cpu(cpu))
     }
     pub fn task_entry<C: Cpu>(&self, cpu: &C) -> Option<crate::process::seccomp::EntryDecision> {
         (self.seccomp.mode() != 0
-            && (matches!(cpu.x(8) as u32, 95 | 260 | 132..=137 | 293)
+            && (matches!(crate::profile::number(cpu), 95 | 260 | 132..=137 | 293)
                 || self.signal_send(cpu)
                 || self.thread_call(cpu)
-                || self.limit_call(cpu.x(8) as u32)
-                || self.timers.is_some() && trames_kernel::timers::timer_call(cpu.x(8) as u32)))
-        .then(|| {
-            self.seccomp.entry_decision(
-                cpu.x(8) as u32,
-                cpu.pc(),
-                std::array::from_fn(|i| cpu.x(i)),
-            )
-        })
+                || self.limit_call(crate::profile::number(cpu))
+                || self.timers.is_some()
+                    && trames_kernel::timers::timer_call(crate::profile::number(cpu))))
+        .then(|| self.seccomp.entry_cpu(cpu))
     }
     pub fn limit_call(&self, number: u32) -> bool {
         self.limits.is_some() && matches!(number, 163 | 164 | 261)
     }
     pub fn thread_call<C: Cpu>(&self, cpu: &C) -> bool {
-        match cpu.x(8) as u32 {
+        match crate::profile::number(cpu) {
             number @ (25 | 29) => trames_kernel::signal::FdControlCall::entry(
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             ),
             219 => self.namespaces.is_some(),
             number if trames_kernel::scheduling::call(number) => true,
             93 | 94 => self.exit_files.is_some(),
             100 | 142 | 153 | 165 | 241 | 434 | 438 => true,
             96 => self.io_signals.thread_addresses().is_some(),
-            167 => match cpu.x(0) as u32 {
+            167 => match crate::profile::argument(cpu, 0) as u32 {
                 1 | 2 => self.io_signals.parentage().is_some(),
                 36 | 37 => self.io_signals.family().is_some(),
                 40 => self.io_signals.thread_addresses().is_some(),
-                _ => crate::process::prctl::entry(std::array::from_fn(|i| cpu.x(i))),
+                _ => crate::process::prctl::entry(std::array::from_fn(|i| {
+                    crate::profile::argument(cpu, i)
+                })),
             },
             _ => false,
         }
@@ -1210,7 +1236,7 @@ impl Snapshot {
         )
     }
     pub fn signal_send<C: Cpu>(&self, cpu: &C) -> bool {
-        matches!(cpu.x(8) as u32, 129..=131 | 138 | 240 | 424)
+        matches!(crate::profile::number(cpu), 129..=131 | 138 | 240 | 424)
     }
     pub fn start_process_vm(
         &self,
@@ -1248,26 +1274,32 @@ impl Snapshot {
         if self.seccomp.mode() == 0 {
             return true;
         }
-        if trames_kernel::timers::timer_call(cpu.x(8) as u32)
-            || matches!(cpu.x(8) as u32, 95 | 260 | 132..=137 | 293)
+        if trames_kernel::timers::timer_call(crate::profile::number(cpu))
+            || matches!(crate::profile::number(cpu), 95 | 260 | 132..=137 | 293)
             || self.signal_send(cpu)
             || self.thread_call(cpu)
-            || self.limit_call(cpu.x(8) as u32)
+            || self.limit_call(crate::profile::number(cpu))
         {
             return false;
         }
         // Filtered membership/sleep entries use the dedicated worker path, which
         // carries their exact decision through an owner-resource fallback.
-        if trames_linux::event_wait(cpu.x(8) as u32)
-            || self.direct.supports_creation(cpu.x(8) as u32)
-            || self.direct.supports_socket_control(cpu.x(8) as u32)
-            || self.direct.supports_path_query(cpu.x(8) as u32)
-            || self.direct.supports_epoll_control(cpu.x(8) as u32)
+        if trames_linux::event_wait(crate::profile::number(cpu))
+            || self.direct.supports_creation(crate::profile::number(cpu))
             || self
                 .direct
-                .supports_ioctl(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)))
-            || matches!(cpu.x(8) as u32, 23 | 24 | 57 | 101 | 115 | 436)
-            || cpu.x(8) as u32 == 25 && matches!(cpu.x(1), 0 | 1030)
+                .supports_socket_control(crate::profile::number(cpu))
+            || self.direct.supports_path_query(crate::profile::number(cpu))
+            || self
+                .direct
+                .supports_epoll_control(crate::profile::number(cpu))
+            || self.direct.supports_ioctl(
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            )
+            || matches!(crate::profile::number(cpu), 23 | 24 | 57 | 101 | 115 | 436)
+            || crate::profile::number(cpu) == 25
+                && matches!(crate::profile::argument(cpu, 1), 0 | 1030)
         {
             return false;
         }
@@ -1275,95 +1307,113 @@ impl Snapshot {
         // their filter once. In particular, do not run BPF twice for each
         // futex/epoll checkpoint. Ordinary unfiltered calls keep the old path.
         if !matches!(
-            cpu.x(8) as u32,
+            crate::profile::number(cpu),
             25 | 92 | 219 | 98..=101 | 113..=115 | 117 | 124 | 139 | 154..=157 | 163 | 164 | 261 | 166 | 168 | 169 | 172..=179 | 270 | 271 | 278 | 293
-        ) && !(cpu.x(8) as u32 == 29
-            && trames_vfs::DescriptorControl::status_ioctl_request(cpu.x(1) as u32))
-            && !(matches!(cpu.x(8) as u32, 160..=162) && self.uts.is_some())
-            && !(cpu.x(8) as u32 == 32 && (cpu.x(1) as u32 & 4 != 0 || cpu.x(1) as u32 == 8))
-            && !(cpu.x(8) as u32 == 214 && cpu.x(0) == 0)
-            && !(cpu.x(8) as u32 == 436 && cpu.x(2) as u32 & 2 == 0)
-            && !self
-                .direct
-                .supports_call(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)))
-            && !self.direct.supports_path_query(cpu.x(8) as u32)
+        ) && !(crate::profile::number(cpu) == 29
+            && trames_vfs::DescriptorControl::status_ioctl_request(
+                crate::profile::argument(cpu, 1) as u32,
+            ))
+            && !(matches!(crate::profile::number(cpu), 160..=162) && self.uts.is_some())
+            && !(crate::profile::number(cpu) == 32
+                && (crate::profile::argument(cpu, 1) as u32 & 4 != 0
+                    || crate::profile::argument(cpu, 1) as u32 == 8))
+            && !(crate::profile::number(cpu) == 214 && crate::profile::argument(cpu, 0) == 0)
+            && !(crate::profile::number(cpu) == 436
+                && crate::profile::argument(cpu, 2) as u32 & 2 == 0)
+            && !self.direct.supports_call(
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            )
+            && !self.direct.supports_path_query(crate::profile::number(cpu))
             && !self.futex_queue(cpu)
             && !self.futex_wait(cpu)
             && !self.unknown_entry(cpu)
         {
             return false;
         }
-        self.seccomp
-            .allows(cpu.x(8) as u32, cpu.pc(), std::array::from_fn(|i| cpu.x(i)))
+        self.seccomp.allows(
+            crate::profile::number(cpu),
+            cpu.program_counter(),
+            std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+        )
     }
     pub fn invoke<C: Cpu>(&self, cpu: &C, memory: &mut impl CpuMemory) -> Option<u64> {
-        if let Some(result) =
-            self.direct
-                .invoke_system(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)), memory)
-        {
+        if let Some(result) = self.direct.invoke_system(
+            crate::profile::number(cpu),
+            std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            memory,
+        ) {
             return Some(result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
         }
-        if let Some(result) = self
-            .direct
-            .invoke_membership(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)))
-        {
+        if let Some(result) = self.direct.invoke_membership(
+            crate::profile::number(cpu),
+            std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+        ) {
             return Some(result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
         }
-        if let Some(result) =
-            self.direct
-                .invoke_file(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)), memory)
-        {
+        if let Some(result) = self.direct.invoke_file(
+            crate::profile::number(cpu),
+            std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            memory,
+        ) {
             return Some(result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
         }
         if self.seccomp.mode() == 0 {
             if let Some(result) = self.direct.invoke_epoll_control(
-                cpu.x(8) as u32,
-                std::array::from_fn(|i| cpu.x(i)),
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             ) {
                 return Some(result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
             }
             if let Some(result) = self.direct.invoke_socket_control(
-                cpu.x(8) as u32,
-                std::array::from_fn(|i| cpu.x(i)),
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             ) {
                 return Some(result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
             }
         }
-        let result = match cpu.x(8) as u32 {
-            number @ (270 | 271) if cpu.x(0) as u32 == self.io_signals.local_tid() => {
-                trames_linux::process_vm_local(number, std::array::from_fn(|i| cpu.x(i)), memory)
+        let result = match crate::profile::number(cpu) {
+            number @ (270 | 271)
+                if crate::profile::argument(cpu, 0) as u32 == self.io_signals.local_tid() =>
+            {
+                trames_linux::process_vm_local(
+                    number,
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                    memory,
+                )
             }
-            117 if matches!(cpu.x(0), 1 | 2) => return None,
-            117 => {
-                self.io_routes
-                    .ptrace(&self.io_signals, std::array::from_fn(|i| cpu.x(i)), memory)
-            }
+            117 if matches!(crate::profile::argument(cpu, 0), 1 | 2) => return None,
+            117 => self.io_routes.ptrace(
+                &self.io_signals,
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            ),
             number @ 154..=157 => self.io_routes.job_call(
                 &self.io_signals,
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             )?,
             number if trames_kernel::scheduling::call(number) => self.io_routes.scheduling(
                 &self.io_signals,
                 self.cpus,
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             ),
             153 => trames_kernel::usage::times_since(
                 &self.io_signals,
                 &self.children,
                 self.started,
-                cpu.x(0),
+                crate::profile::argument(cpu, 0),
                 memory,
             ),
             165 => trames_kernel::usage::getrusage(
                 &self.io_signals,
                 &self.children,
-                cpu.x(0) as i32,
-                cpu.x(1),
+                crate::profile::argument(cpu, 0) as i32,
+                crate::profile::argument(cpu, 1),
                 memory,
             ),
             219 => self
@@ -1374,96 +1424,113 @@ impl Snapshot {
                         &self.session_keys,
                         registry,
                         credentials,
-                        std::array::from_fn(|i| cpu.x(i)),
+                        std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                         memory,
                     )
                 }),
-            92 => self.personality.call(cpu.x(0)),
+            92 => self.personality.call(crate::profile::argument(cpu, 0)),
             96 => {
-                self.io_signals.thread_addresses()?.set_clear_tid(cpu.x(0));
+                self.io_signals
+                    .thread_addresses()?
+                    .set_clear_tid(crate::profile::argument(cpu, 0));
                 Ok(self.identities[6])
             }
             438 => self.io_routes.pidfd_getfd(
                 &self.io_signals,
                 &self.fd_flags,
                 self.direct.descriptor_factory()?,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             ),
             241 => self.io_routes.perf_event_open(
                 &self.io_signals,
                 &self.fd_flags,
                 self.direct.descriptor_factory()?,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 self.cpus,
                 memory,
             ),
             434 => self.io_routes.pidfd_open(
                 self.direct.descriptor_factory()?,
-                cpu.x(0) as i32,
-                cpu.x(1) as u32,
+                crate::profile::argument(cpu, 0) as i32,
+                crate::profile::argument(cpu, 1) as u32,
             ),
             424 => self.io_routes.pidfd_send(
                 &self.io_signals,
                 &self.fd_flags,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             ),
             number @ (138 | 240) => self.io_routes.send_queued(
                 &self.io_signals,
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             )?,
-            number @ 129..=131 => {
-                self.io_routes
-                    .send(&self.io_signals, number, std::array::from_fn(|i| cpu.x(i)))?
-            }
-            25 if matches!(cpu.x(1) as u32, 8..=11 | 15 | 16) => {
+            number @ 129..=131 => self.io_routes.send(
+                &self.io_signals,
+                number,
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            )?,
+            25 if matches!(crate::profile::argument(cpu, 1) as u32, 8..=11 | 15 | 16) => {
                 self.direct.record_fd_control();
                 let domain = self.io_signals.credentials().read().landlock.clone();
                 let owners = self.io_routes.async_owners(&domain);
                 self.fd_flags.async_control(
-                    cpu.x(0) as u32,
-                    cpu.x(1) as u32,
-                    cpu.x(2),
+                    crate::profile::argument(cpu, 0) as u32,
+                    crate::profile::argument(cpu, 1) as u32,
+                    crate::profile::argument(cpu, 2),
                     memory,
                     &owners,
                 )
             }
-            29 if trames_vfs::DescriptorControl::status_ioctl_request(cpu.x(1) as u32) => {
+            29 if trames_vfs::DescriptorControl::status_ioctl_request(
+                crate::profile::argument(cpu, 1) as u32,
+            ) =>
+            {
                 self.direct.record_fd_control();
-                let fd = cpu.x(0) as u32;
+                let fd = crate::profile::argument(cpu, 0) as u32;
                 let domain = self.io_signals.credentials().read().landlock.clone();
                 let owners = self.io_routes.async_owners(&domain);
                 self.fd_flags.descriptor_control(fd).and_then(|control| {
-                    control.status_ioctl(fd, cpu.x(1) as u32, cpu.x(2), memory, &owners)
+                    control.status_ioctl(
+                        fd,
+                        crate::profile::argument(cpu, 1) as u32,
+                        crate::profile::argument(cpu, 2),
+                        memory,
+                        &owners,
+                    )
                 })
             }
             number @ (19 | 20 | 26 | 59 | 74 | 85 | 198 | 199 | 280 | 425) => {
                 self.direct.invoke_creation_for(
                     number,
-                    std::array::from_fn(|i| cpu.x(i)),
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                     memory,
                     self.io_signals.tid(),
                 )?
             }
-            number if self.direct.supports_path_query(number) => {
-                self.direct
-                    .invoke_path(number, std::array::from_fn(|i| cpu.x(i)), memory)?
+            number if self.direct.supports_path_query(number) => self.direct.invoke_path(
+                number,
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            )?,
+            number @ (29 | 62..=66 | 73 | 86 | 87 | 116 | 206 | 207 | 210..=212) => {
+                self.direct.invoke(
+                    number,
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                    memory,
+                )?
             }
-            number @ (29 | 62..=66 | 73 | 86 | 87 | 116 | 206 | 207 | 210..=212) => self
-                .direct
-                .invoke(number, std::array::from_fn(|i| cpu.x(i)), memory)?,
-            293 => self
-                .io_signals
-                .rseq
-                .call(memory, std::array::from_fn(|i| cpu.x(i))),
+            293 => self.io_signals.rseq.call(
+                memory,
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            ),
             number @ (454 | 456) => futex2_queue(
                 &self.futex.table,
                 memory,
                 self.futex.vm,
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             )
             .map(|effect| {
                 self.futex.record(&effect, number == 456);
@@ -1471,14 +1538,17 @@ impl Snapshot {
             }),
             // Every non-wait futex command shares the canonical validation and
             // terminal unsupported result; unknown operations are not owner work.
-            98 if matches!(cpu.x(1) & 127, 7 | 8) => (|| {
-                let key =
-                    futex_parameters(memory, self.futex.vm, std::array::from_fn(|i| cpu.x(i)))?;
-                if cpu.x(1) & 127 == 8 {
+            98 if matches!(crate::profile::argument(cpu, 1) & 127, 7 | 8) => (|| {
+                let key = futex_parameters(
+                    memory,
+                    self.futex.vm,
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                )?;
+                if crate::profile::argument(cpu, 1) & 127 == 8 {
                     self.futex.table.pi_lock(
                         key,
                         memory,
-                        cpu.x(0),
+                        crate::profile::argument(cpu, 0),
                         self.io_signals.tid(),
                         self.identities[6] as u32,
                         None,
@@ -1488,7 +1558,12 @@ impl Snapshot {
                 } else {
                     self.futex
                         .table
-                        .pi_unlock(key, memory, cpu.x(0), self.identities[6] as u32)
+                        .pi_unlock(
+                            key,
+                            memory,
+                            crate::profile::argument(cpu, 0),
+                            self.identities[6] as u32,
+                        )
                         .map(|effect| {
                             self.futex.record(&effect, false);
                             0
@@ -1499,30 +1574,39 @@ impl Snapshot {
                 &self.futex.table,
                 memory,
                 self.futex.vm,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             )
             .map(|effect| {
-                self.futex.record(&effect, matches!(cpu.x(1) & 127, 3 | 4));
+                self.futex.record(
+                    &effect,
+                    matches!(crate::profile::argument(cpu, 1) & 127, 3 | 4),
+                );
                 effect.total()
             }),
-            25 if matches!(cpu.x(1), 1..=4) => {
-                let result = if cpu.x(1) == 4 {
-                    if let Some(value) = self.direct.invoke_fcntl(std::array::from_fn(|i| cpu.x(i)))
+            25 if matches!(crate::profile::argument(cpu, 1), 1..=4) => {
+                let result = if crate::profile::argument(cpu, 1) == 4 {
+                    if let Some(value) = self
+                        .direct
+                        .invoke_fcntl(std::array::from_fn(|i| crate::profile::argument(cpu, i)))
                     {
                         return Some(value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
                     }
                     // Existing flag-only embeddings need no inode authority
                     // when the requested status does not add NOATIME.
-                    if cpu.x(2) as u32 & trames_vfs::O_NOATIME != 0 {
+                    if crate::profile::argument(cpu, 2) as u32 & trames_vfs::O_NOATIME != 0 {
                         return None;
                     }
                     self.fd_flags.set_status(
                         &self.direct.descriptors(),
-                        cpu.x(0) as u32,
-                        cpu.x(2) as u32,
+                        crate::profile::argument(cpu, 0) as u32,
+                        crate::profile::argument(cpu, 2) as u32,
                     )
                 } else {
-                    self.fd_flags.fcntl(cpu.x(0) as u32, cpu.x(1), cpu.x(2))
+                    self.fd_flags.fcntl(
+                        crate::profile::argument(cpu, 0) as u32,
+                        crate::profile::argument(cpu, 1),
+                        crate::profile::argument(cpu, 2),
+                    )
                 };
                 self.direct.record_fd_control();
                 result
@@ -1530,63 +1614,72 @@ impl Snapshot {
             25 => {
                 return self
                     .direct
-                    .invoke_fcntl(std::array::from_fn(|i| cpu.x(i)))
+                    .invoke_fcntl(std::array::from_fn(|i| crate::profile::argument(cpu, i)))
                     .map(|r| r.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
             }
-            436 if cpu.x(2) as u32 == 4 => {
-                let result = self
-                    .fd_flags
-                    .cloexec_range(cpu.x(0) as u32, cpu.x(1) as u32);
+            436 if crate::profile::argument(cpu, 2) as u32 == 4 => {
+                let result = self.fd_flags.cloexec_range(
+                    crate::profile::argument(cpu, 0) as u32,
+                    crate::profile::argument(cpu, 1) as u32,
+                );
                 self.direct.record_fd_control();
                 result
             }
             number @ (102 | 103 | 107..=111) => self.timers.as_ref()?.call(
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
                 self.started,
                 &self.io_signals,
                 &self.io_routes.directory,
                 &self.io_routes.namespace,
             ),
-            132 => {
-                self.io_signals
-                    .alt_stack_call(cpu.sp(), std::array::from_fn(|i| cpu.x(i)), memory)
-            }
+            132 => self.io_signals.alt_stack_call(
+                cpu.sp(),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            ),
             134 => self
                 .actions
-                .call_with(std::array::from_fn(|i| cpu.x(i)), memory, |action| {
-                    let sig = cpu.x(0) as u32;
-                    if trames_kernel::signal::ignored(sig, action) {
-                        self.io_routes
-                            .directory
-                            .discard_process(self.io_signals.tgid(), sig);
-                    }
-                })
+                .call_with(
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                    memory,
+                    |action| {
+                        let sig = crate::profile::argument(cpu, 0) as u32;
+                        if trames_kernel::signal::ignored(sig, action) {
+                            self.io_routes
+                                .directory
+                                .discard_process(self.io_signals.tgid(), sig);
+                        }
+                    },
+                )
                 .map(|_| 0),
-            135 => self
-                .io_signals
-                .mask_call(std::array::from_fn(|i| cpu.x(i)), memory),
-            136 => self
-                .io_signals
-                .pending_call(std::array::from_fn(|i| cpu.x(i)), memory),
+            135 => self.io_signals.mask_call(
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            ),
+            136 => self.io_signals.pending_call(
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            ),
             number @ 160..=162 => self.direct.invoke_uts(
                 self.uts.as_ref()?,
                 &self.personality,
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             )?,
-            number @ (163 | 164 | 261) => {
-                self.limits
-                    .as_ref()?
-                    .call(number, std::array::from_fn(|i| cpu.x(i)), memory)
-            }
-            278 => self
-                .direct
-                .invoke_entropy(std::array::from_fn(|i| cpu.x(i)), memory)?,
-            166 => Ok(self.umask.swap(cpu.x(0) as u32) as u64),
-            214 if cpu.x(0) == 0 => Ok(self.program_break.get()),
+            number @ (163 | 164 | 261) => self.limits.as_ref()?.call(
+                number,
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            ),
+            278 => self.direct.invoke_entropy(
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                memory,
+            )?,
+            166 => Ok(self.umask.swap(crate::profile::argument(cpu, 0) as u32) as u64),
+            214 if crate::profile::argument(cpu, 0) == 0 => Ok(self.program_break.get()),
             173 => Ok(self
                 .io_signals
                 .family()
@@ -1600,7 +1693,7 @@ impl Snapshot {
             number @ 172..=178 => Ok(self.identities[(number - 172) as usize]),
             169 => self.direct.invoke_time(
                 169,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
                 self.started,
                 None,
@@ -1608,27 +1701,28 @@ impl Snapshot {
             )?,
             99 | 100 => self.io_routes.robust_list(
                 &self.io_signals,
-                cpu.x(8) as u32,
-                std::array::from_fn(|i| cpu.x(i)),
+                crate::profile::number(cpu),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
             ),
             number @ (113 | 114) => self.direct.invoke_time(
                 number,
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,
                 self.started,
-                self.io_routes.cpu_clock(&self.io_signals, cpu.x(0)),
+                self.io_routes
+                    .cpu_clock(&self.io_signals, crate::profile::argument(cpu, 0)),
                 Some(&self.io_signals.proc_view),
             )?,
             168 => self.direct.invoke_getcpu(
-                std::array::from_fn(|i| cpu.x(i)),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 self.processor,
                 memory,
             )?,
             _ if self.unknown_entry(cpu) => Ok(self.diagnostics.as_ref()?.unsupported(
-                cpu.x(8) as u32,
-                cpu.pc(),
-                std::array::from_fn(|i| cpu.x(i)),
+                crate::profile::number(cpu),
+                cpu.program_counter(),
+                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             )),
             _ => return None,
         };

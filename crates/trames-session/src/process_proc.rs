@@ -125,7 +125,7 @@ impl<C: Cpu> Kernel<C> {
         {
             p.memory.memory_report();
         }
-        if p.cpu.x(0) > u64::MAX - 4095 {
+        if crate::profile::argument(&p.cpu, 0) > u64::MAX - 4095 {
             return;
         }
         if matches!(number, 97 | 268 | 277)

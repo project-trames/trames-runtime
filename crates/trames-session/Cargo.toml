@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+guest-amd64 = ["trames-kernel/guest-amd64", "trames-linux/guest-amd64"]
+
 
 [dependencies]
 parking_lot = { version = "=0.12.5", features = ["arc_lock"] }

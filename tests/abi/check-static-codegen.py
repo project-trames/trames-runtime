@@ -37,6 +37,10 @@ for arch, opposite in [('aarch64', 'X86_64Abi'), ('amd64', 'Aarch64Abi')]:
                    and '@user_read_aarch64' in line and '@baseline_user_read_aarch64' in line]
         assert len(aliases) == 1, 'ARM user-copy factory must optimize to its direct Memory baseline'
         user_copy = {'same_as_direct_memory_read': True, 'alias_ir': aliases[0]}
+        aliases = [line for line in ir.splitlines() if ' alias ' in line
+                   and '@session_call_aarch64' in line and '@baseline_session_call_aarch64' in line]
+        assert len(aliases) == 1, 'ARM Session entry must optimize to direct nr/argument capture'
+        user_copy['session_call_same_as_direct_capture'] = True
     else:
         match = re.search(r'define[^\n]*@user_read_amd64\([^\n]*\).*?\n}', ir, re.S)
         assert match, 'missing qualified amd64 user read'

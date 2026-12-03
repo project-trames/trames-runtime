@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One Session and its task graph have one compile-time guest architecture.
+#[cfg(not(feature = "guest-amd64"))]
+pub(crate) use trames_engine::Aarch64Cpu as Cpu;
+#[cfg(feature = "guest-amd64")]
+pub(crate) use trames_engine::X86_64Cpu as Cpu;
+pub(crate) use trames_kernel::GuestAbi;
+pub(crate) type CpuFault = trames_engine::CpuFault<GuestAbi>;
+pub(crate) type SliceOutcome = trames_engine::SliceOutcome<GuestAbi>;
+pub(crate) type LoadedElf = trames_elf::LoadedElfFor<GuestAbi>;
+pub(crate) type ElfLoader = trames_elf::LoaderFor<GuestAbi>;
+pub(crate) type InitialStack = trames_linux::image::InitialStackFor<GuestAbi>;
+pub(crate) type VdsoInstall = trames_linux::vdso::InstallFor<GuestAbi>;
+pub(crate) type ControlCall = trames_kernel::signal::ControlCallFor<GuestAbi>;
+pub(crate) const ADDRESS_LIMIT: u64 = <GuestAbi as trames_execution::GuestAbi>::ADDRESS_LIMIT;
+#[cfg(not(feature = "guest-amd64"))]
+pub(crate) type ContextCalls = ();
+#[cfg(feature = "guest-amd64")]
+#[derive(Default)]
+pub(crate) struct ContextCalls {
+    pub arch_prctl: Option<Box<trames_kernel::x86_64::ArchPrctl>>,
+}
+#[cfg(not(feature = "guest-amd64"))]
+pub(crate) const SYSCALL_BYTES: u64 = 4;
+#[cfg(feature = "guest-amd64")]
+pub(crate) const SYSCALL_BYTES: u64 = 2;
+#[inline(always)]
+pub(crate) fn validate_options(options: crate::RuntimeOptions) -> Result<(), crate::RuntimeError> {
+    #[cfg(feature = "guest-amd64")]
+    if options.pure_accelerator
+        || options.native_bsearch
+        || options.native_allocator
+        || options.vulkan_accelerator
+        || options.video_accelerator
+        || options.audio_output
+        || options.audio_input
+    {
+        return Err(crate::RuntimeError::Configuration(
+            "amd64 native accelerator trampolines are not connected",
+        ));
+    }
+    let _ = options;
+    Ok(())
+}
+#[inline(always)]
+pub(crate) fn strict_allows(number: u32) -> bool {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        matches!(number, 63 | 64 | 93 | 139)
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        matches!(number, 0 | 1 | 60 | 15)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn number<C: Cpu>(cpu: &C) -> u32 {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        cpu.syscall_number() as u32
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        use trames_linux::SessionSyscallAbi;
+        GuestAbi::session_call(cpu.captured_syscall(0)).number
+    }
+}
+#[inline(always)]
+pub(crate) fn arguments<C: Cpu>(cpu: &C) -> [u64; 6] {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        cpu.syscall_arguments()
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        use trames_linux::SessionSyscallAbi;
+        GuestAbi::session_call(cpu.captured_syscall(0)).args
+    }
+}
+#[inline(always)]
+pub(crate) fn argument<C: Cpu>(cpu: &C, index: usize) -> u64 {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        cpu.syscall_argument(index)
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        arguments(cpu)[index]
+    }
+}
+// Shared retry objects own normalized resource arguments. ARM's original bank
+// aliases its return register and retains its old restore operation. On x86 the
+// stopped raw entry stays intact in RDI..R9/orig_rax throughout the shared call.
+#[inline(always)]
+pub(crate) fn restore_argument<C: Cpu>(cpu: &mut C, index: usize, value: u64) {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        cpu.set_syscall_argument(index, value);
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        let _ = (cpu, index, value);
+    }
+}
+#[inline(always)]
+pub(crate) fn restore_number<C: Cpu>(cpu: &mut C, number: u64) {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        cpu.set_syscall_number(number);
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        let _ = (cpu, number);
+    }
+}
+#[inline(always)]
+pub(crate) fn restart<C: Cpu>(cpu: &mut C) {
+    #[cfg(feature = "guest-amd64")]
+    cpu.set_syscall_result(cpu.syscall_number());
+    cpu.set_pc(cpu.program_counter().wrapping_sub(SYSCALL_BYTES));
+}
+
+/// Job-control restart changes the accepted syscall identity. Unlike restoring
+/// internal retry arguments, this must update the native original-number slot.
+#[inline(always)]
+pub(crate) fn restart_sleep_entry<C: Cpu>(cpu: &mut C, absolute: bool) {
+    #[cfg(not(feature = "guest-amd64"))]
+    cpu.set_syscall_number(if absolute { 115 } else { 128 });
+    #[cfg(feature = "guest-amd64")]
+    if !absolute {
+        cpu.set_syscall_number(219);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn dispatch_untraced<C: Cpu>(
+    linux: &mut trames_linux::Linux,
+    cpu: &mut C,
+    memory: &mut trames_memory::Memory,
+    output: &mut impl trames_linux::execution_io::Output,
+) -> trames_linux::SyscallOutcome {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        linux.dispatch_untraced(cpu, memory, output)
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        let entry = cpu.captured_syscall(cpu.program_counter().wrapping_sub(2));
+        match linux.dispatch_session_entry_untraced(0, entry, memory, output) {
+            trames_linux::SyscallReturn::Return(value) => {
+                cpu.set_syscall_result(value);
+                trames_linux::SyscallOutcome::Continue
+            }
+            trames_linux::SyscallReturn::Exit(value) => trames_linux::SyscallOutcome::Exit(value),
+            trames_linux::SyscallReturn::Deferred => trames_linux::SyscallOutcome::Deferred,
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn syscall_step<C: Cpu>(task: &trames_kernel::signal::IoTask, cpu: &C) -> bool {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        task.trace_syscall_step_stop(|| cpu.architectural_state())
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        task.trace_step_stop(|| cpu.architectural_state())
+    }
+}
+#[inline(always)]
+pub(crate) fn pending_step<C: Cpu>(task: &trames_kernel::signal::IoTask, cpu: &C) -> bool {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        task.trace_pending_step_stop(|| cpu.architectural_state())
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        let _ = (task, cpu);
+        false
+    }
+}

@@ -1146,8 +1146,16 @@ impl Linux {
     /// Pure new private-anonymous ownership; reuse the ordinary mmap ABI
     /// validation/address allocator, publishing only after the full preflight.
     pub fn mmap_additive(&mut self, a: [u64; 6], memory: &mut Memory) -> Option<Result<u64>> {
+        self.mmap_additive_for::<Aarch64Abi>(a, memory)
+    }
+    #[inline]
+    pub fn mmap_additive_for<A: LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Option<Result<u64>> {
         (Self::mmap_is_additive(a) && memory.future_lock().is_none())
-            .then(|| self.mmap_impl(a, memory, true))
+            .then(|| self.mmap_impl_for::<A>(a, memory, true))
     }
     #[cfg(test)]
     fn mmap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
@@ -1215,6 +1223,7 @@ impl Linux {
         }
         Ok(address)
     }
+    #[cfg(test)]
     #[inline(always)]
     fn mmap_impl(&mut self, a: [u64; 6], memory: &mut Memory, live: bool) -> Result<u64> {
         self.mmap_impl_for::<Aarch64Abi>(a, memory, live)
@@ -1729,6 +1738,16 @@ impl Linux {
         io: &mut impl crate::execution_io::Output,
     ) -> crate::SyscallReturn {
         A::dispatch(self, task, entry, memory, io, self.trace)
+    }
+    #[inline]
+    pub fn dispatch_session_entry_untraced<A: crate::SessionSyscallAbi>(
+        &mut self,
+        task: u32,
+        entry: crate::SyscallEntry<A>,
+        memory: &mut Memory,
+        io: &mut impl crate::execution_io::Output,
+    ) -> crate::SyscallReturn {
+        A::dispatch_session(self, task, entry, memory, io)
     }
     // Scalarize the typed entry/handler adapter into each caller. In particular
     // the old ARM register entry need not copy a packet or shuttle a return enum.
