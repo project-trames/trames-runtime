@@ -1,0 +1,19 @@
+Running as unit: trames-amd64-cpu-20261204-002.service
+amd64-kvm-runtime: OK
+amd64-kvm-smoke: OK
+run-tests.sh: OK
+runtime-user.elf: OK
+smoke.bin: OK
+{"hardware_executed":true,"vcpu_count":1,"ram_bytes":2097152,"syscall_round_trips":2,"iretq_return":true,"registers_preserved":true,"supervisor_page_fault":true,"pending_io_completed":true,"production_backend":false}
+{"hardware_executed":true,"canonical_memory":true,"real_linux_syscalls":12,"elf_loaded":true,"file_round_trip":true,"stdout":"hello","dirty_publication":true,"conservative_read_only_dirty":1,"read_only_bytes_unchanged":true,"mprotect_fault":true,"cow_isolated":true,"memory_survives_worker":true,"production_session":false}
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 193ms
+CPU time consumed: 155ms
+Memory peak: 2.7M (swap: 0B)
+               total        used        free      shared  buff/cache   available
+Mem:            7774        6549         247          85        1329        1225
+Swap:           7771         692        7079
+some avg10=0.00 avg60=0.00 avg300=0.00 total=4599812
+full avg10=0.00 avg60=0.00 avg300=0.00 total=4032622
+running

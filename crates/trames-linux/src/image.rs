@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 use trames_elf::{LoadedElf, LoadedElfFor};
 use trames_execution::Features;
-use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
+use trames_execution::{Aarch64Abi, ExecutionArchitecture, X86_64Abi};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[cfg(test)]
 #[path = "image_resource_tests.rs"]
@@ -49,13 +49,11 @@ fn push_string(
     Ok(*cursor)
 }
 /// Architecture-specific auxv and signal trampoline. No architecture field is stored.
-pub trait ProcessAbi: GuestAbi {
-    type Features: Copy;
+pub trait ProcessAbi: ExecutionArchitecture {
     fn capabilities(features: Self::Features) -> (u64, u64, Option<u64>);
     const SIGRETURN: &'static [u8];
 }
 impl ProcessAbi for Aarch64Abi {
-    type Features = Features;
     fn capabilities(f: Features) -> (u64, u64, Option<u64>) {
         (
             f.hwcap,
@@ -66,10 +64,8 @@ impl ProcessAbi for Aarch64Abi {
     const SIGRETURN: &'static [u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 }
 /// Baseline x87/SSE2 only; do not advertise XSAVE/AVX/CET until their signal state exists.
-#[derive(Clone, Copy, Default)]
-pub struct X86_64Features;
+pub use trames_execution::X86_64Features;
 impl ProcessAbi for X86_64Abi {
-    type Features = X86_64Features;
     fn capabilities(_: X86_64Features) -> (u64, u64, Option<u64>) {
         (0, 0, Some(2048))
     }

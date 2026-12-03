@@ -233,7 +233,6 @@ mod tests {
     use crate::workers::{Control, Event};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use trames_cpu::Cpu;
-    use trames_engine::Cpu as _;
     use trames_memory::CpuMemory;
     use trames_memory::{MemoryError, PageBacking, Permissions, PAGE_SIZE};
 

@@ -12,7 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use trames_engine::{Cpu, DecodeStats, SliceOutcome};
+use trames_engine::{Aarch64Cpu as Cpu, DecodeStats, SliceOutcome};
 use trames_memory::parallel::View;
 
 struct NativeContinuation<F>(F);
@@ -1239,7 +1239,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 if let Some(epoch) = &epoch { epoch.progress.fetch_add(retired, Ordering::Relaxed); }
                             }
                             if stepping && (matches!(&result, SliceOutcome::Yield { instructions: 1 }) && C::EXACT_INSTRUCTIONS
-                                || matches!(&result, SliceOutcome::Fault(trames_engine::CpuFault::Trap { signal: 5, code: 2, .. })))
+                                || matches!(&result, SliceOutcome::Fault(fault) if fault.is_single_step()))
                                 && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(|| work.cpu.architectural_state())) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }

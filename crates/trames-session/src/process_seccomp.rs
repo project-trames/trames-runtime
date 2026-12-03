@@ -127,7 +127,7 @@ impl Seccomp {
         }
         (policy, entry)
     }
-    pub(super) fn restore_entry<C: trames_engine::Cpu>(&mut self, entry: &EntryDecision, cpu: &C) {
+    pub(super) fn restore_entry<C: trames_engine::Aarch64Cpu>(&mut self, entry: &EntryDecision, cpu: &C) {
         assert!(Arc::ptr_eq(&entry.policy, &self.original));
         assert_eq!(
             (entry.number, entry.pc, entry.args),

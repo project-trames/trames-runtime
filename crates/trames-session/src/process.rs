@@ -7,20 +7,32 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use trames_engine::{Cpu, SliceOutcome};
+use trames_engine::{Aarch64Cpu as Cpu, SliceOutcome};
+#[cfg(all(test, trames_interpreter_conformance))]
+use trames_engine::Cpu as CpuBackend;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_linux::{OutputFd, TerminalEvent};
 #[path = "process_host.rs"]
 mod host;
 /// The same guest fault classification is used by source and owner delivery.
 pub(super) fn fault_info(fault: &trames_engine::CpuFault) -> Option<trames_kernel::signal::Fault> {
+    fault_info_for(fault)
+}
+fn fault_info_for<A: trames_execution::ExecutionArchitecture>(
+    fault: &trames_engine::CpuFault<A>,
+) -> Option<trames_kernel::signal::Fault> {
+    use trames_engine::CpuFault as F;
+    use trames_execution::ArchitecturalException;
+    use trames_kernel::signal::Fault;
     if fault.pending_page().is_some() {
         return None;
     }
-    use trames_engine::CpuFault as F;
-    use trames_kernel::signal::Fault;
     Some(match fault {
         F::Host(_) => return None,
+        F::Exception(exception) => {
+            let (signal, code, address) = exception.signal_info();
+            Fault { signal, code, address }
+        }
         F::Trap {
             pc, signal, code, ..
         } => Fault {
@@ -6112,6 +6124,22 @@ mod cpu_fault_tests {
     use super::*;
     use trames_cpu::CpuFault;
     use trames_memory::{MemoryError, Permissions};
+    #[test]
+    fn architectural_exception_keeps_fault_address_and_does_not_require_an_opcode() {
+        use trames_execution::{X86_64Abi, X86_64Exception};
+        let fault = CpuFault::<X86_64Abi>::Exception(X86_64Exception {
+            pc: 0x400003, vector: 14, error_code: 7,
+            address: Some(0x700000), signal: 11, code: 2,
+        });
+        let info = fault_info_for(&fault).unwrap();
+        assert_eq!((info.signal, info.code, info.address), (11, 2, 0x700000));
+        let trap = CpuFault::<X86_64Abi>::Exception(X86_64Exception {
+            pc: 0x400003, vector: 6, error_code: 0,
+            address: None, signal: 4, code: 1,
+        });
+        assert_eq!(fault_info_for(&trap).unwrap().address, 0x400003);
+        assert!(fault_info(&CpuFault::Host("transport".into())).is_none());
+    }
     #[test]
     fn synchronous_signal_contains_fault_address_and_resumes_from_edited_context() {
         let mut k = kernel();

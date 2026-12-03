@@ -13,7 +13,7 @@ use std::{
 pub(super) trait Wake: Send + Sync {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool;
 }
-impl<C: trames_engine::Cpu> Wake for crate::run_queue::Epoch<C> {
+impl<C: trames_engine::Aarch64Cpu> Wake for crate::run_queue::Epoch<C> {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool {
         self.wake(ticket)
     }
@@ -70,7 +70,7 @@ impl std::ops::Deref for Decision {
     }
 }
 impl Ticket {
-    pub fn bind<C: trames_engine::Cpu>(&self, epoch: &Arc<crate::run_queue::Epoch<C>>) {
+    pub fn bind<C: trames_engine::Aarch64Cpu>(&self, epoch: &Arc<crate::run_queue::Epoch<C>>) {
         let target = Arc::downgrade(epoch);
         let target: Weak<dyn Wake> = target;
         *self.decision.target.lock().unwrap() = Some(target);

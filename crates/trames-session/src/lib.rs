@@ -4,7 +4,7 @@
 #![recursion_limit = "512"]
 use std::fmt;
 use trames_elf::{ElfError, LoadedElf};
-use trames_engine::{Cpu, CpuFault};
+use trames_engine::{Aarch64Cpu as Cpu, CpuFault};
 use trames_linux::{GuestOutput, Linux};
 mod barrier;
 mod clock;

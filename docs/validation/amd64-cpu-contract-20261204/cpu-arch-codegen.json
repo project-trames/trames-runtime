@@ -1,0 +1,10 @@
+{
+  "file": "cpu_architecture_codegen-f394d348cc40c20d.ll",
+  "sha256": "d0b92c536bfdd51ee8521728a9a23e0249659e911a4f467fdcce7002a6f9dbe3",
+  "opposite_architecture_absent": true,
+  "same_as_direct_baseline": {
+    "cpu_checkpoint_aarch64": "@cpu_checkpoint_aarch64 = unnamed_addr alias void (ptr, ptr), ptr @baseline_cpu_checkpoint_aarch64",
+    "context_result_aarch64": "@context_result_aarch64 = unnamed_addr alias void (ptr, i64), ptr @baseline_context_result_aarch64",
+    "cpu_single_step_aarch64": "@cpu_single_step_aarch64 = unnamed_addr alias i1 (ptr), ptr @baseline_cpu_single_step_aarch64"
+  }
+}

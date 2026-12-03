@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional diagnostics travel with the original accepted syscall. Recording a
 //! completion never writes host output; queue/resource locks can only record.
-use trames_engine::Cpu;
+use trames_engine::Aarch64Cpu as Cpu;
 
 #[derive(Default)]
 pub(crate) struct Trace(Option<Box<State>>);

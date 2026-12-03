@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use trames_engine::Cpu;
+use trames_engine::Aarch64Cpu as Cpu;
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::Errno;
 

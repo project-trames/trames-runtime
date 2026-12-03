@@ -69,7 +69,6 @@ mod tests {
     use super::*;
     use crate::workers::{Control, Event};
     use trames_cpu::Cpu;
-    use trames_engine::Cpu as _;
     use trames_memory::{Permissions, PAGE_SIZE};
     fn mov(r: u32, value: u32) -> u32 {
         0xd2800000 | (value << 5) | r

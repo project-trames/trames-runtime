@@ -20,3 +20,8 @@ trames-compute = { package = "trames-host-compute", path = "../trames-host-compu
 
 [lints]
 workspace = true
+
+[[example]]
+name = "cpu-architecture-codegen"
+path = "../../tests/abi/cpu-architecture-codegen.rs"
+crate-type = ["lib"]

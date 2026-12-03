@@ -1300,9 +1300,11 @@ impl trames_engine::Cpu for Cpu {
     fn set_tls(&mut self, value: u64) {
         self.tpidr_el0 = value;
     }
+    #[inline]
     fn architectural_state(&self) -> Aarch64State {
         self.architectural_state()
     }
+    #[inline]
     fn restore_architectural_state(&mut self, state: &Aarch64State) {
         self.restore_architectural_state(state);
     }

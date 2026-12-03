@@ -13,7 +13,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use trames_engine::{Cpu, DecodeStats, SliceOutcome};
+use trames_engine::{Aarch64Cpu as Cpu, DecodeStats, SliceOutcome};
 mod delivery;
 mod domains;
 #[cfg(all(test, trames_interpreter_conformance))]

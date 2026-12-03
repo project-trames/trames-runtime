@@ -2,7 +2,6 @@
 use super::tests::{kernel, process};
 use super::*;
 use trames_cpu::Cpu;
-use trames_engine::Cpu as _;
 use trames_memory::{Permissions, PAGE_SIZE};
 
 fn code(p: &mut Process<Cpu>, address: u64, words: &[u32]) {

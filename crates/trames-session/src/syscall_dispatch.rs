@@ -4,7 +4,7 @@
 use crate::run_queue::{Epoch, Job, WaitState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use trames_engine::{Cpu, SliceOutcome};
+use trames_engine::{Aarch64Cpu as Cpu, SliceOutcome};
 use trames_memory::CpuMemory;
 
 pub(crate) struct Step {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bind the read-only vDSO clock page to the original session clock authority.
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use trames_engine::Cpu;
+use trames_engine::Aarch64Cpu as Cpu;
 use trames_memory::{Memory, MemoryError};
 fn sample<C: Cpu>(
     origin: Instant,

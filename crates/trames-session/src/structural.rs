@@ -2,7 +2,7 @@
 //! One Linux ABI classification for original task/mm execution. Admission,
 //! source custody, image replacement and bounded batching share these variants.
 //! Guest registers are preserved; only ABI-defined integer selectors truncate.
-use trames_engine::Cpu;
+use trames_engine::Aarch64Cpu as Cpu;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
