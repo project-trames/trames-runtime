@@ -73,27 +73,38 @@ impl Anonymous {
     /// # Safety
     /// Complete idle execution set, inherited from View::try_private_epoch.
     pub(super) unsafe fn prepare_backend<const RAW: bool>(&self, invalidate: &mut impl FnMut(u64)) {
-        let mut visit = |range: &Range| {
+        self.for_each_cached_frame(|frame| {
+            // SAFETY: only original uniquely owned private frames qualify.
+            if unsafe {
+                if RAW {
+                    frame.prepare_raw()
+                } else {
+                    frame.prepare_stripes()
+                }
+            } {
+                invalidate(frame.base);
+            }
+        });
+    }
+    fn for_each_cached_frame(&self, mut visit: impl FnMut(&Frame)) {
+        // Splitting a mapping retains its shared cache in each surviving range.
+        // Prepare each cache once, including caches shared with live additions.
+        let mut visited = BTreeSet::new();
+        let mut range = |range: &Range| {
+            if !visited.insert(Arc::as_ptr(&range.pages)) {
+                return;
+            }
             for shard in range.pages.iter() {
                 for frame in shard.read().values() {
-                    // SAFETY: only original uniquely owned private frames qualify.
-                    if unsafe {
-                        if RAW {
-                            frame.prepare_raw()
-                        } else {
-                            frame.prepare_stripes()
-                        }
-                    } {
-                        invalidate(frame.base);
-                    }
+                    visit(frame);
                 }
             }
         };
-        for range in self.ranges.values() {
-            visit(range);
+        for item in self.ranges.values() {
+            range(item);
         }
-        for range in self.live.ranges.lock().unwrap().values() {
-            visit(range);
+        for item in self.live.ranges.lock().unwrap().values() {
+            range(item);
         }
     }
     #[cfg(feature = "native-code")]
@@ -542,5 +553,41 @@ impl Memory {
         for base in pages {
             self.materialize_descriptors(base, PAGE_SIZE as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_ranges_prepare_each_shared_frame_cache_once() {
+        let mut memory = Memory::default();
+        let base = 0x1000000;
+        memory.map(base, 256 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        for offset in [0, 128, 255] {
+            view.write_array(base + offset * PAGE_SIZE, [7]).unwrap();
+        }
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.unmap(base + 64 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let anonymous = &view.snapshot.anonymous;
+        let ranges: Vec<_> = anonymous.ranges.values().collect();
+        assert_eq!(ranges.len(), 2);
+        assert!(Arc::ptr_eq(&ranges[0].pages, &ranges[1].pages));
+        let mut visited = Vec::new();
+        anonymous.for_each_cached_frame(|frame| visited.push(frame.base));
+        visited.sort_unstable();
+        assert_eq!(
+            visited,
+            [base, base + 128 * PAGE_SIZE, base + 255 * PAGE_SIZE]
+        );
+        assert!(matches!(
+            view.read_array::<1>(base + 64 * PAGE_SIZE),
+            Err(MemoryError::Unmapped(_))
+        ));
     }
 }

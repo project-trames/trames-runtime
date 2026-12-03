@@ -5,6 +5,68 @@ use std::sync::{
     Arc,
 };
 use trames_memory::{MappedResidents, Memory, MemoryError, PageBacking, Permissions, SharedPage};
+
+#[test]
+fn guarded_anonymous_readers_observe_zero_materialization_and_peer_writes() {
+    for peers in [false, true] {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        for (index, word) in [0xf9400020u32, 0xf9400062, 0xd4000001].iter().enumerate() {
+            memory
+                .write_array(0x1000 + index as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0x3000, 99u64.to_le_bytes()).unwrap();
+        memory.protect(0x3000, PAGE_SIZE, Permissions::R).unwrap();
+        let mut registry = Default::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        let mut peer = peers.then(|| memory.parallel_view(&mut registry).unwrap());
+        let mut cohort = vec![&mut view];
+        if let Some(peer) = &mut peer {
+            cohort.push(peer);
+        }
+        assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut cohort) });
+        drop(cohort);
+        let mut engine = super::super::Engine::default();
+        let mut cpu = Cpu::new(0x1000, 0);
+        cpu.set_x(1, 0xab00_0000_0000_2000);
+        cpu.set_x(3, 0x3000);
+        for expected in [0u64, 0, 7, 23] {
+            if expected != 0 {
+                if let Some(peer) = &mut peer {
+                    peer.write_array(0x2000, expected.to_le_bytes()).unwrap();
+                } else {
+                    view.write_array(0x2000, expected.to_le_bytes()).unwrap();
+                }
+            }
+            cpu.pc = 0x1000;
+            assert!(matches!(
+                cpu.run_with_engine(&mut engine, &mut view, 2048),
+                SliceOutcome::Syscall { instructions: 3 }
+            ));
+            assert_eq!(cpu.x(0), expected);
+            assert_eq!(cpu.x(2), 99);
+            assert!(engine
+                .decoded
+                .data
+                .as_ref()
+                .unwrap()
+                .lookup::<8, false>(0x3000)
+                .is_some());
+        }
+        let data = engine.decoded.data.as_ref().unwrap();
+        assert_eq!(data.cached_read_hits.get(), 3);
+        assert_eq!(
+            data.admissions.get(),
+            if peers { 1 } else { 2 },
+            "zero changes must not flush unrelated reads"
+        );
+    }
+}
+
 struct FilePage {
     bytes: Arc<SharedPage>,
     owners: MappedResidents,
@@ -123,7 +185,7 @@ fn backed_scalar_vector_and_pair_reads_keep_exact_faults_budgets_and_tagged_addr
                     }
                 );
                 if budget == 2048 && offset == 0 {
-                    assert!(engine.decoded.data.as_ref().unwrap().backed_hits.get() >= 2);
+                    assert!(engine.decoded.data.as_ref().unwrap().cached_read_hits.get() >= 2);
                 }
             }
         }
@@ -148,7 +210,10 @@ fn retained_file_reader_observes_writes_quota_revocation_permissions_and_eof() {
         ));
         assert_eq!(cpu.x(0), value);
     }
-    assert_eq!(engine.decoded.data.as_ref().unwrap().backed_hits.get(), 2);
+    assert_eq!(
+        engine.decoded.data.as_ref().unwrap().cached_read_hits.get(),
+        2
+    );
     file.owners.invalidate_cache();
     m.set_limit(PAGE_SIZE as usize).unwrap();
     cpu.pc = 0x1000;
@@ -231,7 +296,7 @@ fn cached_file_load_branch_keeps_both_conditions_and_exact_short_budgets() {
             assert_eq!(cpu.architectural_state(), oracle.architectural_state());
         }
         let data = engine.decoded.data.as_ref().unwrap();
-        assert!(data.backed_hits.get() > 0);
+        assert!(data.cached_read_hits.get() > 0);
         assert!(data.load_branch_hits.get() > 0);
     }
 }
@@ -282,7 +347,7 @@ fn cached_file_pair_fusion_keeps_overlap_gaps_and_writeback_order() {
             }
             let data = engine.decoded.data.as_ref().unwrap();
             if fast {
-                assert!(data.backed_hits.get() >= 4);
+                assert!(data.cached_read_hits.get() >= 4);
                 assert!(data.pair2_hits.get() > 0);
             }
         }

@@ -61,8 +61,8 @@ providers and live Memory backing callbacks keep their exact one-word behavior,
 including callback counts and reached-PC failures.
 
 The `cache-stats` compile feature prints per-DataTlb clear calls, cleared rows,
-raw admission attempts, unstable exported-page counts, and backed-reader
-admissions/hits on destruction. Cleared rows include both raw and metadata banks.
+raw admission attempts, unstable exported-page counts, and guarded-reader
+admissions/hits (`read_admits`, `cached_read_hits`) on destruction. Cleared rows include both raw and metadata banks.
 It adds no
 counters or logging in normal production builds. For the iPad CLI diagnostic:
 `cargo build --release -p trames-cli -p trames-cpu --bin trames-run --features trames-cpu/cache-stats`.
@@ -92,13 +92,14 @@ write versions, and empties the write bank. Declined export tags also expire,
 since cold eligibility can change during a syscall. Checked stores re-establish
 the original residency/COW/dirty tracking before any new write grant. Unwind
 clears both banks. Arbitrary callbacks/exclusives inside execution retain their
-existing complete-loan revocation. Unstable writable zero pages remain excluded
+existing complete-loan revocation. Unstable writable zero-byte pointers remain excluded
 from stable read retention, independently of measured benchmark benefit.
 
 This does not reuse addresses across unrelated worker Views or snapshots and
 does not retain write grants across syscalls.
 
-Read-charged backing pages use a separate 512-entry metadata bank, probed only
+Read-charged backing pages, guarded anonymous RAM and writable zero pages use
+a separate 512-entry metadata bank, probed only
 after the original raw-address lookup misses and the declined-export cache does
 not already rule out admission. Known declined pages go directly to their
 original checked handler. `InterpreterRead` caches the
@@ -107,7 +108,7 @@ address. Admission follows a successful canonical read: source loading, EOF,
 permission and first-touch accounting have already succeeded. Serial Memory and
 unknown providers do not opt in; live backing callbacks keep their old behavior.
 
-Each metadata hit reads the same relaxed residency state as `Charge::ensure`.
+Each file-backed metadata hit reads the same relaxed residency state as `Charge::ensure`.
 If reclamation revoked it, no output is copied and the exact original instruction
 returns to the checked path, including quota/pressure failure and fault retirement.
 Once the canonical read recharges it, the same Frame accessor can hit again.
@@ -124,7 +125,7 @@ load fusion can use these readers. Two fused pairs retain separate read guards
 and separate temporary results even when their operands overlap; gaps are not
 read or locked. Writes and ordered/acquire operations keep their original paths:
 copying to a temporary is not a substitute for an acquire on canonical storage.
-File readers use separate explicit-tail-call entries, keeping temporary buffers and
+Metadata readers use separate explicit-tail-call entries, keeping temporary buffers and
 ordinary calls out of the anonymous handlers' register allocation and stack
 frames. No residency test is added to the successful anonymous raw-address path.
 
@@ -132,3 +133,16 @@ See [bulk decode](../validation/interpreter-decode-20261203.md),
 [read retention](../validation/interpreter-loans-20261203.md) and
 [backed readers](../validation/interpreter-backed-20261203.md) for incremental
 application and fixed-work measurements.
+
+Guarded anonymous readers resolve current storage under the same access guard
+on every hit. A writable zero can therefore materialize without invalidating
+other entries or retaining its old zero-byte pointer. Anonymous reads preserve
+`note_zero_read` fault accounting; file reads retain their original charged
+residency gate. Neither changes ordinary writes or ordered reads.
+
+When an anonymous mapping is split, its surviving ranges can share a FrameCache.
+Idle cohort admission visits each distinct cache once, identified by its retained
+Arc address, rather than preparing every cached Frame once per range. All caches
+and their original frames still participate; the existing raw/striped admission
+and invalidation conditions are unchanged. The temporary set exists only during
+admission and adds no shared state, locks or per-instruction checks.

@@ -434,7 +434,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
         if data.declined(address, false) {
             become tail_checked::<54, false>(c, i, start, s, rem, generation, kind, left, right);
         }
-        become tail_backed_op::<54>(c, i, start, s, rem, generation, kind, left, right);
+        become tail_read_op::<54>(c, i, start, s, rem, generation, kind, left, right);
     }
     if TAG == 55 {
         let ins = unsafe { (*i).expand::<55>(0) };
@@ -452,7 +452,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
             become tail_checked::<55, false>(c, i, start, s, rem, generation, kind, left, right);
         }
         if form.load() {
-            become tail_backed_op::<55>(c, i, start, s, rem, generation, kind, left, right);
+            become tail_read_op::<55>(c, i, start, s, rem, generation, kind, left, right);
         }
         become tail_checked::<55, true>(c, i, start, s, rem, generation, kind, left, right);
     }
@@ -494,7 +494,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
                         c, i, start, s, rem, generation, kind, left, right,
                     );
                 }
-                become tail_backed_op::<60>(c, i, start, s, rem, generation, kind, left, right);
+                become tail_read_op::<60>(c, i, start, s, rem, generation, kind, left, right);
             }
             if data.declined(address, write) {
                 become tail_checked::<TAG, false>(
@@ -816,10 +816,10 @@ extern "rust-preserve-none" fn tail_decode(
     let flags = ConditionFlags::from_parts(kind, left, right);
     trace_next!(c, next, start, s, rem, generation, flags)
 }
-// Separate tail entries keep file-reader buffers and ordinary Rust calls out
+// Separate tail entries keep guarded-reader buffers and ordinary Rust calls out
 // of the anonymous/raw hot handlers' register allocation and stack frames.
 #[inline(never)]
-extern "rust-preserve-none" fn tail_backed_op<const TAG: usize>(
+extern "rust-preserve-none" fn tail_read_op<const TAG: usize>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
@@ -881,7 +881,7 @@ extern "rust-preserve-none" fn tail_backed_op<const TAG: usize>(
 extern "rust-preserve-none" fn tail_memory<
     const N: usize,
     const WRITE: bool,
-    const BACKED: bool,
+    const READER: bool,
 >(
     c: *mut Cpu,
     i: *const CompactInst,
@@ -905,9 +905,9 @@ extern "rust-preserve-none" fn tail_memory<
     // This handler is selected only by the enabled, loan-owning table.
     let data = unsafe { state.data.unwrap_unchecked() };
     let mut buffered;
-    let pointer = if BACKED {
+    let pointer = if READER {
         buffered = [0u8; N];
-        if !data.read_backed(address, &mut buffered) {
+        if !data.read_cached(address, &mut buffered) {
             become tail_checked::<22, true>(c, i, start, s, rem, generation, kind, left, right)
         }
         buffered.as_mut_ptr()
@@ -951,7 +951,7 @@ extern "rust-preserve-none" fn tail_memory<
     trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
 }
 #[inline(never)]
-extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool, const BACKED: bool>(
+extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool, const READER: bool>(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
@@ -979,9 +979,9 @@ extern "rust-preserve-none" fn tail_pair<const N: usize, const WRITE: bool, cons
     let (address, writeback) = memory_address(cpu, ins);
     let data = unsafe { state.data.unwrap_unchecked() };
     let mut buffered;
-    let pointer = if BACKED {
+    let pointer = if READER {
         buffered = [0u8; N];
-        if !data.read_backed(address, &mut buffered) {
+        if !data.read_cached(address, &mut buffered) {
             become tail_checked::<23, true>(c, i, start, s, rem, generation, kind, left, right)
         }
         buffered.as_mut_ptr()
@@ -1196,16 +1196,18 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
         // allow a later cached store to bypass this active monitor.
         if size <= (4096 - (address & 4095)) as usize && (!write || cpu.exclusive.size == 0) {
             let data = unsafe { state.data.unwrap_unchecked() };
-            if write || !data.has_backed(address) {
-                if let Some(page) = unsafe { (state.ops.admit)(state.memory, address, write) } {
-                    data.admit(page);
-                } else if let Some(reader) = (!write)
-                    .then(|| unsafe { (state.ops.read)(state.memory, address) })
-                    .flatten()
-                {
-                    data.admit_backed(address, reader);
-                } else {
-                    data.decline(address, write);
+            if write || !data.has_read(address) {
+                let admitted = unsafe { (state.ops.admit)(state.memory, address, write) }
+                    .is_some_and(|page| data.admit(page));
+                if !admitted {
+                    if let Some(reader) = (!write)
+                        .then(|| unsafe { (state.ops.read)(state.memory, address) })
+                        .flatten()
+                    {
+                        data.admit_read(address, reader);
+                    } else {
+                        data.decline(address, write);
+                    }
                 }
             }
         }

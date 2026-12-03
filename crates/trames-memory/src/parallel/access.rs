@@ -40,8 +40,11 @@ impl InterpreterRead {
         let frame = unsafe { self.frame.as_ref() };
         // Identical relaxed admission as Charge::ensure, not a new quota policy.
         // Invalidation may revoke RSS while keeping the old byte owner alive.
-        if !frame.charge.read_ready() {
+        if frame.backed && !frame.charge.read_ready() {
             return false;
+        }
+        if !frame.backed {
+            frame.charge.note_zero_read();
         }
         if let Some(bytes) = &frame.bytes.constant {
             out.copy_from_slice(&bytes[offset..offset + out.len()]);
@@ -604,15 +607,16 @@ impl CpuMemory for View {
         let frame = self
             .frame(address & 0x00ff_ffff_ffff_ffff, Access::Read)
             .ok()?;
-        if !frame.backed
-            || frame.error.is_some()
-            || !frame.charge.read_ready()
+        if frame.error.is_some()
+            || (frame.backed && !frame.charge.read_ready())
             || (frame.bytes.constant.is_none() && frame.bytes.mutable().is_none())
         {
             return None;
         }
         // A prior canonical read resolved source/EOF errors and loaded this
         // immutable snapshot's page. Keep its frame, not a relocatable byte loan.
+        // This also covers shared guarded RAM and writable zero pages: each
+        // copy acquires the original guard and resolves current storage again.
         Some(InterpreterRead {
             frame: std::ptr::NonNull::from(frame),
             mode: self.private_mode,

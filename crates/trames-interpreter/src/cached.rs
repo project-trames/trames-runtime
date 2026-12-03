@@ -1900,7 +1900,7 @@ mod tests {
         }
     }
     #[test]
-    fn frozen_readonly_rw_pages_decline_each_direction_once_without_caching_bytes() {
+    fn frozen_readonly_rw_pages_cache_guarded_reads_and_decline_writes_once() {
         let mut root = memory(&[
             0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
         ]);
@@ -1917,7 +1917,11 @@ mod tests {
             SliceOutcome::Syscall { instructions: 501 }
         ));
         assert_eq!(a.read_array::<8>(0x2000).unwrap(), 100u64.to_le_bytes());
-        assert_eq!(engine.decoded.data.as_ref().unwrap().declines.get(), 2);
+        assert_eq!(engine.decoded.data.as_ref().unwrap().declines.get(), 1);
+        assert_eq!(
+            engine.decoded.data.as_ref().unwrap().cached_read_hits.get(),
+            99
+        );
         b.write_array(0x2000, 200u64.to_le_bytes()).unwrap();
         assert_eq!(a.read_array::<8>(0x2000).unwrap(), 200u64.to_le_bytes());
     }

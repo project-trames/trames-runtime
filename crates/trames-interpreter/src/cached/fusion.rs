@@ -225,7 +225,7 @@ pub(super) fn load_taken(value: u64, form: LoadBranch) -> bool {
         == form.nonzero
 }
 #[inline(always)]
-pub(super) fn load_fast<const BACKED: bool>(
+pub(super) fn load_fast<const READER: bool>(
     cpu: &mut Cpu,
     ins: &Instruction,
     form: LoadBranch,
@@ -233,9 +233,9 @@ pub(super) fn load_fast<const BACKED: bool>(
 ) -> Option<u64> {
     let address = cpu.slot_read(ins.rn.index()).wrapping_add(form.offset);
     let mut buffered;
-    let pointer = if BACKED {
+    let pointer = if READER {
         buffered = [0u8; 8];
-        if !data.read_backed(address, &mut buffered[..form.size as usize]) {
+        if !data.read_cached(address, &mut buffered[..form.size as usize]) {
             return None;
         }
         buffered.as_mut_ptr()
@@ -313,7 +313,7 @@ pub(super) fn first_pair(ins: &Instruction, form: Pair2) -> Instruction {
     }
 }
 #[inline(always)]
-pub(super) fn pair_fast<const BACKED: bool>(
+pub(super) fn pair_fast<const READER: bool>(
     cpu: &mut Cpu,
     ins: &Instruction,
     form: Pair2,
@@ -326,7 +326,7 @@ pub(super) fn pair_fast<const BACKED: bool>(
     let span = 16 + delta.unsigned_abs();
     let mut first_bytes;
     let mut second_bytes;
-    let (first, second) = if BACKED {
+    let (first, second) = if READER {
         if (lowest & 4095) as usize + span > 4096 {
             return None;
         }
@@ -334,8 +334,8 @@ pub(super) fn pair_fast<const BACKED: bool>(
         second_bytes = [0u8; 16];
         // Separate original operands/guards, without touching their gap.
         // Keep earlier read values even when the pairs overlap.
-        if !data.read_backed(first_address, &mut first_bytes)
-            || !data.read_backed(first_address.wrapping_add(delta as u64), &mut second_bytes)
+        if !data.read_cached(first_address, &mut first_bytes)
+            || !data.read_cached(first_address.wrapping_add(delta as u64), &mut second_bytes)
         {
             return None;
         }
