@@ -129,7 +129,6 @@ fn legacy_native_paths_share_real_namespace_and_metadata_effects() {
         SyscallReturn::Return(0)
     );
     assert_eq!(call(5, [3, 0x1200, 0, 0, 0, 0]), SyscallReturn::Return(0));
-    drop(call);
     assert_eq!(memory.read_array::<1>(0x1100).unwrap(), *b"a");
     assert_eq!(memory.read_u64(0x1210).unwrap(), 2);
     assert_eq!(
@@ -149,4 +148,78 @@ fn legacy_native_paths_share_real_namespace_and_metadata_effects() {
         SyscallReturn::Return(0)
     );
     assert!(linux.vfs.stat_at(-100, b"/d").is_err());
+}
+
+#[test]
+fn native_file_transfers_preserve_explicit_offsets_and_reject_tagged_pointers() {
+    let mut linux = Linux::new(0);
+    linux.vfs.import_file(b"/src", b"abcdef".to_vec()).unwrap();
+    let input = linux.vfs.open_at(-100, b"/src", 0, 0).unwrap();
+    let output_fd = linux.vfs.open_at(-100, b"/dst", 0x42, 0o600).unwrap();
+    let mut memory = trames_memory::Memory::default();
+    memory
+        .map(0x1000, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    memory
+        .map(1 << 47, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    memory.write_array(0x1000, 2u64.to_le_bytes()).unwrap();
+    let mut output = trames_linux::CapturedOutput::default();
+    let mut call = |number, args| {
+        linux.dispatch_session_entry_untraced(
+            1,
+            SyscallEntry::<X86_64Abi>::new(number, args, 0, 2),
+            &mut memory,
+            &mut output,
+        )
+    };
+    assert_eq!(
+        call(40, [output_fd as u64, input as u64, 0x1000, 3, 0, 0]),
+        SyscallReturn::Return(3)
+    );
+    assert_eq!(
+        call(
+            40,
+            [
+                output_fd as u64,
+                input as u64,
+                0xab00_0000_0000_1000,
+                1,
+                0,
+                0
+            ]
+        ),
+        SyscallReturn::Return(0u64.wrapping_sub(14))
+    );
+    assert_eq!(
+        call(40, [output_fd as u64, input as u64, 1 << 47, 1, 0, 0]),
+        SyscallReturn::Return(0u64.wrapping_sub(14))
+    );
+    assert_eq!(
+        call(326, [input as u64, 0x1000, output_fd as u64, 0x1010, 1, 0]),
+        SyscallReturn::Return(1)
+    );
+    assert_eq!(
+        call(
+            326,
+            [
+                input as u64,
+                0x1000,
+                output_fd as u64,
+                0xab00_0000_0000_1010,
+                1,
+                0
+            ]
+        ),
+        SyscallReturn::Return(0u64.wrapping_sub(14))
+    );
+    assert_eq!(
+        call(326, [input as u64, 0x1000, output_fd as u64, 1 << 47, 1, 0]),
+        SyscallReturn::Return(0u64.wrapping_sub(14))
+    );
+    assert_eq!(memory.read_u64(0x1000).unwrap(), 6);
+    assert_eq!(memory.read_u64(0x1010).unwrap(), 1);
+    assert_eq!(linux.vfs.seek(input, 0, 1).unwrap(), 0);
+    assert_eq!(linux.vfs.seek(output_fd, 0, 1).unwrap(), 3);
+    assert_eq!(linux.vfs.pread(output_fd, 8, 0).unwrap(), b"fde");
 }

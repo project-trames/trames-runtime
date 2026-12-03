@@ -173,6 +173,7 @@ impl SessionSyscallAbi for X86_64Abi {
             36 => 102,  // getitimer
             38 => 103,  // setitimer
             39 => 172,  // getpid
+            40 => 71,   // sendfile (LP64 off_t)
             41 => 198,  // socket
             42 => 203,  // connect
             43 => 202,  // accept
@@ -272,6 +273,7 @@ impl SessionSyscallAbi for X86_64Abi {
             319 => 279, // memfd_create
             322 => 281, // execveat
             324 => 283, // membarrier
+            326 => 285, // copy_file_range (LP64 offsets)
             332 => 291, // statx
             334 => 293, // rseq
             424 => 424, // pidfd_send_signal

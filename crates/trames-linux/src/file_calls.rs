@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::state::Linux;
 use crate::MAX_WRITE;
-use trames_memory::{Access, CpuMemory, Memory};
+#[cfg(test)]
+use trames_memory::Memory;
+use trames_memory::{Access, CpuMemory};
 use trames_vfs::{Errno, Vfs};
 type Result<T> = std::result::Result<T, Errno>;
 /// Shared transfer prelude. It accepts the caller's actual VFS bindings and
@@ -189,7 +191,7 @@ impl Linux {
         &mut self,
         number: u64,
         a: [u64; 6],
-        memory: &mut Memory,
+        memory: &mut impl CpuMemory,
         io: &mut impl crate::execution_io::Output,
     ) -> Result<u64> {
         match number {

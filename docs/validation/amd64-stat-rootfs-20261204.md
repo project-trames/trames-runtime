@@ -31,3 +31,13 @@ Session/Distro 检查、Apple Session 双 profile 和 Distro 严格 clippy 通�
 [记录目录](amd64-stat-rootfs-20261204/) 保存以上输出与源摘要。后续真实动态 musl、
 BusyBox 与 rootfs 的硬件验收由 Linux 研究分支固定本提交后另记；以上数据测试不
 替代硬件执行。完整 CLI、其他 wire 布局、图形和 debugger 等仍需后续接入。
+
+
+首轮官方动态 musl/BusyBox rootfs 在该基础上执行 399 次 syscall 并通过文件、
+进程和管道脚本，但跟踪显示 cp 的 raw sendfile(40) 先返回 ENOSYS，再退回读写。
+后续补齐 sendfile/copy_file_range 的 LP64 入口，复用原文件传输资源处理器；其
+solo fallback 的 file_syscall 也保留所选 CpuMemory，不再取得原始 owner 后导入
+用户 offset。新增集成用例验证显式 64 位 offset 更新、fd position 不被错误推进，
+以及带 tag 或虽映射但超出 amd64 用户上限的地址返回 EFAULT 且不产生传输副作用。
+最终 ABI 集成 6 项、ARM 文件传输 4 项、双 profile clippy 和 Linux ARM 检查通过。
+硬件的扩展目录枚举及无 ENOSYS 传输复验由 Linux 研究分支记录。

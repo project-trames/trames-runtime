@@ -1956,7 +1956,7 @@ impl Linux {
                 crate::uts_call_for_task(&self.vfs.uts_capability(), &self.personality, number as u32, a, memory)
             },
             71 | 76..=77 | 84 | 213 | 223 | 267 | 285 | 286 | 287 | 437 => {
-                self.file_syscall(number, a, memory.owner_mut(), io)
+                self.file_syscall(number, a, memory, io)
             },
             69 | 70 => self.positioned_vector(a, memory, number == 70),
             291 => self.statx(a, memory),
