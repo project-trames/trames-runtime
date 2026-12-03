@@ -12,7 +12,7 @@ use std::{
 use trames_vfs::{AsyncOwner, AsyncOwners, IoSignal, PidNamespace};
 #[path = "io_guest.rs"]
 mod guest;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "guest-amd64")))]
 #[path = "mask_tests.rs"]
 mod mask_tests;
 pub use guest::SendCall;

@@ -9,15 +9,23 @@ mod control_call;
 mod control_copy_tests;
 pub use control_call::{ControlCall, ControlCallFor};
 mod fault;
+#[cfg(not(feature = "guest-amd64"))]
 mod frame;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "guest-amd64")))]
 mod frame_failure_tests;
+mod frame_state;
 pub mod x86_64;
-pub use frame::{FrameState, PreparedFrame};
+#[cfg(not(feature = "guest-amd64"))]
+pub use frame::PreparedFrame;
+pub use frame_state::FrameState;
+#[cfg(feature = "guest-amd64")]
+pub use x86_64::PreparedFrame;
 mod frame_entry;
+#[cfg(not(feature = "guest-amd64"))]
 mod return_fp;
+#[cfg(not(feature = "guest-amd64"))]
 mod return_gprs;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "guest-amd64")))]
 mod return_tests;
 pub use frame_entry::{FrameCommit, FrameProgress};
 #[cfg(test)]

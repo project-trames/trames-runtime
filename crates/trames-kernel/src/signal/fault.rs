@@ -13,7 +13,7 @@ impl Fault {
     /// Keep the same forced-fault policy for solo and source executors.
     #[inline]
     pub fn queue(self, actions: &Actions, mask: u64, inbox: &Inbox) -> bool {
-        self.queue_for::<trames_execution::Aarch64Abi>(actions, mask, inbox)
+        self.queue_for::<crate::GuestAbi>(actions, mask, inbox)
     }
     pub fn queue_for<A: trames_execution::GuestAbi>(
         self,
@@ -140,7 +140,11 @@ mod tests {
         .queue(&actions, 0, &task.inbox));
         assert_eq!(task.next_delivery(u64::MAX), Some((11, false)));
         let info = task.inbox.peek(11).unwrap();
-        assert_eq!((info.code, info.fault), (2, Some(0x3456)));
+        #[cfg(not(feature = "guest-amd64"))]
+        let expected_address = 0x3456;
+        #[cfg(feature = "guest-amd64")]
+        let expected_address = 0xab00000000003456;
+        assert_eq!((info.code, info.fault), (2, Some(expected_address)));
         assert_eq!(task.process().peek(11).unwrap().code, 77);
         task.process().enqueue(9, Info::default()).unwrap();
         assert_eq!(task.next_delivery(u64::MAX), Some((9, true)));

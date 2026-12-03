@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use std::sync::Arc;
+#[cfg(not(feature = "guest-amd64"))]
 use trames_execution::Aarch64State;
 use trames_memory::{Access, Memory, MemoryError, PageWait, Permissions, PAGE_SIZE};
 
@@ -77,6 +78,7 @@ impl CpuMemory for Faults {
     }
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn accepted_frame_keeps_original_registers_mask_and_copied_prefix_until_the_last_page() {
     let mut signals = Signals {
@@ -143,6 +145,7 @@ fn accepted_frame_keeps_original_registers_mask_and_copied_prefix_until_the_last
     assert_eq!(signals.io.context.lock().unwrap().frames, 1);
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn accepted_rseq_fixup_keeps_read_fragments_and_original_signal_state_across_a_page_wait() {
     let mut signals = Signals::default();
@@ -206,6 +209,7 @@ fn accepted_rseq_fixup_keeps_read_fragments_and_original_signal_state_across_a_p
     assert_eq!(memory.memory.read_u64(0x1008).unwrap(), 0);
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn abandoning_a_frame_releases_its_original_continuation_without_committing_a_handler() {
     let mut signals = Signals::default();
@@ -238,6 +242,7 @@ fn abandoning_a_frame_releases_its_original_continuation_without_committing_a_ha
     assert_eq!(state, original);
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn sigreturn_publishes_the_original_scalar_prefix_before_waiting_for_later_frame_pages() {
     let mut signals = Signals {
@@ -307,6 +312,7 @@ fn sigreturn_publishes_the_original_scalar_prefix_before_waiting_for_later_frame
     assert!(task.resume_frame(&mut memory).is_none());
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn sigreturn_permanent_tail_failure_preserves_restored_scalars_and_finishes_the_original_continuation(
 ) {

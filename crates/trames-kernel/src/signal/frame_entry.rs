@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted handler entry on the original task, including rseq's user copies.
 use super::*;
-use trames_execution::{Aarch64State, SmeConfig, SmeState};
+use crate::GuestState;
+#[cfg(feature = "guest-amd64")]
+use trames_execution::ArchitecturalState;
+#[cfg(not(feature = "guest-amd64"))]
+use trames_execution::{SmeConfig, SmeState};
+use trames_memory::UserAbi;
 use trames_memory::{MemoryError, PageFault};
 
 pub struct FrameCommit {
     pub frame: FrameState,
-    pub state: Aarch64State,
+    pub state: GuestState,
+    #[cfg(not(feature = "guest-amd64"))]
     pub clear_sme: bool,
+    #[cfg(not(feature = "guest-amd64"))]
     pub restored_sme: Option<Option<Box<SmeState>>>,
     pub returned: bool,
 }
@@ -101,81 +108,14 @@ impl Entering {
         }
     }
 }
-pub(super) struct Returning {
-    frame: FrameState,
-    state: Aarch64State,
-    address: u64,
-    gprs: super::return_gprs::Gprs,
-    phase: u8,
-    floating: super::return_fp::Floating,
-    copies: crate::user_copy::Copies,
-}
-impl Returning {
-    fn snapshot(&self) -> FrameCommit {
-        FrameCommit {
-            frame: FrameState {
-                actions: self.frame.actions.shared(),
-                mask: self.frame.mask,
-                frames: self.frame.frames,
-                alt_stack: self.frame.alt_stack,
-            },
-            state: self.state.clone(),
-            clear_sme: false,
-            restored_sme: self.floating.result(),
-            returned: true,
-        }
-    }
-    fn progress(&mut self, task: &IoTask, memory: &mut impl CpuMemory) -> FrameProgress {
-        use crate::user_copy::CopyError;
-        loop {
-            let result = match self.phase {
-                0 => self
-                    .gprs
-                    .progress(&mut self.frame, &mut self.state, Some(task), memory),
-                1 => self.floating.progress(&mut self.state, memory),
-                2 => self.copies.run(memory, |view| {
-                    self.frame.restore_stack(&self.state, view, self.address)
-                }),
-                _ => {
-                    return FrameProgress::Complete(FrameCommit {
-                        frame: FrameState {
-                            actions: self.frame.actions.shared(),
-                            mask: self.frame.mask,
-                            frames: self.frame.frames,
-                            alt_stack: self.frame.alt_stack,
-                        },
-                        state: std::mem::take(&mut self.state),
-                        restored_sme: self.floating.take_result(),
-                        clear_sme: false,
-                        returned: true,
-                    })
-                }
-            };
-            match result {
-                Ok(()) => {
-                    self.phase += 1;
-                    self.copies = Default::default();
-                }
-                Err(CopyError::Page(fault)) => {
-                    return FrameProgress::ReturnPage {
-                        fault,
-                        partial: self.snapshot(),
-                    }
-                }
-                Err(CopyError::Error(error)) => {
-                    return FrameProgress::ReturnError {
-                        error,
-                        // arm64 rt_sigreturn reports regs->sp after attempting
-                        // all scalar restores, including a failed get_user's
-                        // zeroed SP. The frame pointer only locates copy input.
-                        fault: Fault::bad_frame(self.state.sp, memory),
-                        partial: self.snapshot(),
-                    };
-                }
-            }
-        }
-    }
-}
+#[cfg(not(feature = "guest-amd64"))]
+mod aarch64;
+#[cfg(feature = "guest-amd64")]
+mod x86_64;
+#[cfg(not(feature = "guest-amd64"))]
+use aarch64::Returning;
+#[cfg(feature = "guest-amd64")]
+use x86_64::Returning;
 impl Entry {
     fn progress(&mut self, task: &IoTask, memory: &mut impl CpuMemory) -> FrameProgress {
         match self {
@@ -216,11 +156,12 @@ impl IoTask {
         let resume = self.rseq.begin_resume(pc, cpu)?;
         Some(self.begin_frame_entry(Entry::Rseq(resume), memory))
     }
+    #[cfg(not(feature = "guest-amd64"))]
     #[allow(clippy::too_many_arguments)]
     pub fn start_frame(
         &self,
         frame: FrameState,
-        state: &Aarch64State,
+        state: &GuestState,
         sig: u32,
         info: Info,
         action: Action,
@@ -241,26 +182,18 @@ impl IoTask {
             memory,
         )
     }
+    #[cfg(not(feature = "guest-amd64"))]
     pub fn start_frame_return(
         &self,
         frame: FrameState,
-        state: Aarch64State,
+        state: GuestState,
         config: Option<SmeConfig>,
         sme2: bool,
         registers: Option<&SmeState>,
         memory: &mut impl CpuMemory,
     ) -> FrameProgress {
-        let address = state.sp;
         self.begin_frame_entry(
-            Entry::Return(Returning {
-                frame,
-                state,
-                address,
-                gprs: super::return_gprs::Gprs::new(address),
-                phase: 0,
-                floating: super::return_fp::Floating::new(address, config, sme2, registers),
-                copies: Default::default(),
-            }),
+            Entry::Return(Returning::new(frame, state, config, sme2, registers)),
             memory,
         )
     }
@@ -269,7 +202,7 @@ impl IoTask {
             !self.has_pending_frame(),
             "one original signal boundary per task"
         );
-        let result = entry.progress(self, memory);
+        let result = crate::GuestAbi::with_user(memory, |memory| entry.progress(self, memory));
         if result.pending() {
             let mut slot = self.frame.lock().unwrap();
             assert!(slot.is_none(), "one original handler entry per task");
@@ -288,7 +221,8 @@ impl IoTask {
             return None;
         }
         let mut slot = self.frame.lock().unwrap();
-        let result = slot.as_mut()?.progress(self, memory);
+        let entry = slot.as_mut()?;
+        let result = crate::GuestAbi::with_user(memory, |memory| entry.progress(self, memory));
         if !result.pending() {
             slot.take();
             self.frame_pending

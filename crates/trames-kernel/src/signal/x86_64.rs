@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux x86-64 LP64 signal wire ABI. The backend must disable syscall restart
-//! before Return and force SIGSEGV on a permanent frame fault. Queue ownership,
-//! disposition changes and pending I/O still belong to the shared Signals task.
+//! Linux x86-64 LP64 signal wire ABI. Return disables the original syscall after
+//! importing sigcontext. The selected IoTask continuation retains page waits and
+//! forces SIGSEGV on permanent failure; queue/disposition ownership stays shared.
 use super::*;
 use crate::user_copy::Copies;
 use trames_execution::{GuestAbi, SyscallEntry, X86_64Abi, X86_64FpState, X86_64UserState};
@@ -108,6 +108,24 @@ pub struct PreparedFrame {
     copied: usize,
 }
 impl PreparedFrame {
+    #[cfg(feature = "guest-amd64")]
+    pub(super) fn interrupted_pc(&mut self, pc: u64) {
+        debug_assert_eq!(self.copied, 0);
+        self.bytes[MCONTEXT + 128..MCONTEXT + 136].copy_from_slice(&pc.to_le_bytes());
+    }
+    #[cfg(feature = "guest-amd64")]
+    pub(super) fn finish(self) -> super::FrameCommit {
+        assert_eq!(
+            self.copied,
+            self.bytes.len(),
+            "complete original signal frame"
+        );
+        super::FrameCommit {
+            frame: self.frame,
+            state: self.state,
+            returned: false,
+        }
+    }
     pub fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<(), MemoryError> {
         while self.copied < self.bytes.len() {
             let at = self.address + self.copied as u64;
@@ -269,6 +287,15 @@ impl Return {
         state: &mut X86_64UserState,
         memory: &impl CpuMemory,
     ) -> Result<u64, MemoryError> {
+        self.progress_with_mask(frame, state, memory, |_| {})
+    }
+    pub(super) fn progress_with_mask(
+        &mut self,
+        frame: &mut FrameState,
+        state: &mut X86_64UserState,
+        memory: &impl CpuMemory,
+        publish_mask: impl FnOnce(u64),
+    ) -> Result<u64, MemoryError> {
         if let Some(result) = self.result {
             return Ok(result);
         }
@@ -281,6 +308,7 @@ impl Return {
                     .read_array(memory, self.address + UCONTEXT as u64)?,
             );
             frame.mask = u64::from_le_bytes(mask) & !UNBLOCKABLE;
+            publish_mask(frame.mask);
             self.stage = 1;
         }
         if self.stage == 1 {

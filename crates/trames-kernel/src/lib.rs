@@ -2,6 +2,11 @@
 //! Execution-independent Linux task state and scheduling policy.
 //! Backend transports, decoders and product integration belong to their callers.
 #![recursion_limit = "512"]
+#[cfg(not(feature = "guest-amd64"))]
+pub type GuestAbi = trames_execution::Aarch64Abi;
+#[cfg(feature = "guest-amd64")]
+pub type GuestAbi = trames_execution::X86_64Abi;
+pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::State;
 pub mod children;
 pub mod clone;
 pub mod completion;
