@@ -320,7 +320,7 @@ fn open_flags(flags: u32) -> u32 {
 
 /// VFS currently exports the 128-byte ARM stat record. Serialize fields into
 /// Linux x86-64's 144-byte layout; never reinterpret a host libc structure.
-fn x86_stat(source: &[u8; 128]) -> [u8; 144] {
+pub(crate) fn x86_stat(source: &[u8; 128]) -> [u8; 144] {
     let mut bytes = [0; 144];
     bytes[..16].copy_from_slice(&source[..16]);
     let links = u32::from_le_bytes(source[20..24].try_into().unwrap());

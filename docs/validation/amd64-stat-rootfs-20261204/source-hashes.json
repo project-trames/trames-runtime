@@ -1,0 +1,14 @@
+{
+  "crates/trames-distro/src/rootfs.rs": "52b3ba8b9d0fd911ca3fe55a54b1f94de714567da12560424579062ae83db135",
+  "crates/trames-linux/src/abi.rs": "e36df1b7ba299305952bbf0518acada5fdc43b5095e79d776c0898a4cee3b974",
+  "crates/trames-linux/src/abi/session.rs": "fe21d2b0e9919cf021cf028194ef1dcc9162a4e90d4c0a2ca0c74522593d4b86",
+  "crates/trames-linux/src/direct/file_copyout.rs": "734f8758b2aa3d68e93035525f9d35882d4fac9e5524e69eff066c84144a0006",
+  "crates/trames-linux/src/direct/file_copyout_tests.rs": "ed57982a36b8ba068c45be453a671d15428a9e803812b1ddae58bbd5388fc21a",
+  "crates/trames-linux/src/lib.rs": "3246641d031f457478ae453255c18a114d2ce773fc811977ae3d4883bcd83d17",
+  "crates/trames-linux/src/path_queries.rs": "bcc6528fe062edaed9693c2061f6079c1046c659e57faf9d86e6dd20dbe85770",
+  "crates/trames-linux/src/state.rs": "5b9543b66dfcad2e729ef7e364106de2569b2ae50a0c06661e288a5d4c588500",
+  "crates/trames-linux/tests/session_abi.rs": "c01772ebbaca3679746eaceec4d4bf4285edc8a56c9a9de0808dac1d518ecef6",
+  "tests/abi/aarch64-codegen.rs": "281fdb46f610170798ca5b366b593341e04c3a24549ab077f615e2e61b3b0993",
+  "tests/abi/check-static-codegen.py": "d0dc4cd81708b8af7874b9d91333547dc86188499ed127c35401e1c93c5c2b3d",
+  "crates/trames-linux/src/stat_abi.rs": "07a4f9939e830d0cb4b310abe1e4681ecc017847b4ee3244304f8aead5eeb710"
+}

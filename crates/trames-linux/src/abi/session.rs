@@ -48,6 +48,100 @@ impl SessionSyscallAbi for X86_64Abi {
     fn session_call(entry: SyscallEntry<Self>) -> SessionCall {
         let mut args = entry.args;
         let number = match entry.dispatch_number() {
+            21 | 83 | 84 | 87 | 89 | 90 => {
+                let raw = entry.dispatch_number();
+                args = [
+                    trames_vfs::AT_FDCWD as i64 as u64,
+                    args[0],
+                    if raw == 84 {
+                        0x200
+                    } else if raw == 87 {
+                        0
+                    } else {
+                        args[1]
+                    },
+                    if raw == 89 { args[2] } else { 0 },
+                    0,
+                    0,
+                ];
+                match raw {
+                    21 => 48,
+                    83 => 34,
+                    84 | 87 => 35,
+                    89 => 78,
+                    _ => 53,
+                }
+            }
+            82 | 86 => {
+                args = [
+                    trames_vfs::AT_FDCWD as i64 as u64,
+                    args[0],
+                    trames_vfs::AT_FDCWD as i64 as u64,
+                    args[1],
+                    0,
+                    0,
+                ];
+                if entry.dispatch_number() == 82 {
+                    38
+                } else {
+                    37
+                }
+            }
+            88 => {
+                args = [
+                    args[0],
+                    trames_vfs::AT_FDCWD as i64 as u64,
+                    args[1],
+                    0,
+                    0,
+                    0,
+                ];
+                36
+            }
+            92 | 94 => {
+                args = [
+                    trames_vfs::AT_FDCWD as i64 as u64,
+                    args[0],
+                    args[1],
+                    args[2],
+                    if entry.dispatch_number() == 94 {
+                        0x100
+                    } else {
+                        0
+                    },
+                    0,
+                ];
+                54
+            }
+            109 => 154, // setpgid
+            111 => {
+                args = [0; 6];
+                155
+            } // getpgrp -> getpgid(0)
+            112 => 157, // setsid
+            121 => 155, // getpgid
+            124 => 156, // getsid
+            267 => 78,  // readlinkat
+            4 | 6 => {
+                args = [
+                    trames_vfs::AT_FDCWD as i64 as u64,
+                    args[0],
+                    args[1],
+                    if entry.dispatch_number() == 6 {
+                        0x100
+                    } else {
+                        0
+                    },
+                    0,
+                    0,
+                ];
+                79
+            }
+            5 => 80, // fstat; the retained graph selects its native stat copyout
+            262 => {
+                args[3] = u64::from(args[3] as u32);
+                79
+            } // newfstatat
             56 => {
                 args = [args[0], args[1], args[2], args[4], args[3], 0];
                 220
@@ -219,7 +313,10 @@ impl SessionSyscallAbi for X86_64Abi {
         }
         // Mapping permissions/windows and the x86-only MAP_32BIT flag still
         // belong to the native mapping ABI, after Session's original-mm admission.
-        if matches!(decode(entry), Decoded::Mapping(..)) {
+        if matches!(
+            decode(entry),
+            Decoded::Mapping(..) | Decoded::StatAt(..) | Decoded::Fstat(..)
+        ) {
             return Self::dispatch(linux, task, entry, memory, io, false);
         }
         linux.dispatch_shared_entry(

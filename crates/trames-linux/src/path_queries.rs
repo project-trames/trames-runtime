@@ -50,7 +50,11 @@ pub(super) fn prepare_output(
                 Err(error) => return Some(Err(error)),
             };
             let stat = if path.is_empty() && a[3] & 0x1000 != 0 {
-                q.stat_fd(a[0] as u32)
+                if a[0] as i32 == AT_FDCWD {
+                    q.stat_at(AT_FDCWD, b".", false)
+                } else {
+                    q.stat_fd(a[0] as u32)
+                }
             } else {
                 q.stat_at(a[0] as i32, &path, a[3] & 0x100 != 0)
             };

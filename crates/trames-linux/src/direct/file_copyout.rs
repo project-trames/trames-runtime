@@ -37,7 +37,7 @@ enum Parts {
     },
     Stat {
         address: u64,
-        bytes: [u8; 128],
+        bytes: crate::stat_abi::Bytes,
         copied: usize,
     },
 }
@@ -274,7 +274,7 @@ impl FileCopyout {
     fn push_stat(&mut self, address: u64, bytes: [u8; 128]) {
         self.parts = Parts::Stat {
             address,
-            bytes,
+            bytes: crate::stat_abi::encode(bytes),
             copied: 0,
         };
     }

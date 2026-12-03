@@ -2,6 +2,9 @@
 //! Optimized ARM consumer: must not reference the amd64 frontend.
 use trames_linux::{Aarch64Abi, CapturedOutput, Linux, SyscallEntry, SyscallReturn};
 use trames_memory::Memory;
+#[cfg(not(feature = "guest-amd64"))]
+#[path = "../../crates/trames-linux/src/stat_abi.rs"]
+mod stat_abi;
 
 #[no_mangle]
 pub fn dispatch_arm(
@@ -74,4 +77,15 @@ pub fn baseline_session_call_aarch64(entry: SyscallEntry<Aarch64Abi>) -> trames_
         number: entry.dispatch_number(),
         args: entry.args,
     }
+}
+
+#[cfg(not(feature = "guest-amd64"))]
+#[no_mangle]
+pub fn retained_stat_aarch64(source: [u8; 128]) -> [u8; 128] {
+    stat_abi::encode(source)
+}
+#[cfg(not(feature = "guest-amd64"))]
+#[no_mangle]
+pub fn baseline_retained_stat_aarch64(source: [u8; 128]) -> [u8; 128] {
+    source
 }

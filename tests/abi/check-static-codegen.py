@@ -41,6 +41,10 @@ for arch, opposite in [('aarch64', 'X86_64Abi'), ('amd64', 'Aarch64Abi')]:
                    and '@session_call_aarch64' in line and '@baseline_session_call_aarch64' in line]
         assert len(aliases) == 1, 'ARM Session entry must optimize to direct nr/argument capture'
         user_copy['session_call_same_as_direct_capture'] = True
+        aliases = [line for line in ir.splitlines() if ' alias ' in line
+                   and '@retained_stat_aarch64' in line and '@baseline_retained_stat_aarch64' in line]
+        assert len(aliases) == 1, 'ARM retained stat must remain the original 128-byte record'
+        user_copy['retained_stat_same_as_canonical_record'] = True
     else:
         match = re.search(r'define[^\n]*@user_read_amd64\([^\n]*\).*?\n}', ir, re.S)
         assert match, 'missing qualified amd64 user read'

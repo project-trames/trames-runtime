@@ -7,6 +7,7 @@ use std::io;
 use trames_execution::Registers;
 pub use trames_execution::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi};
 mod abi;
+mod stat_abi;
 pub use abi::{LinuxSyscallAbi, SessionCall, SessionSyscallAbi};
 pub const PR_SET_VMA: u64 = 0x5356_4d41;
 pub use trames_shared::{HostWait, HostWake};

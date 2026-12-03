@@ -720,7 +720,11 @@ impl Linux {
         };
         self.vfs.observe_proc(|vfs| {
             if path.is_empty() && a[3] & 0x1000 != 0 {
-                vfs.stat_fd(a[0] as u32)
+                if a[0] as i32 == trames_vfs::AT_FDCWD {
+                    vfs.stat_at(trames_vfs::AT_FDCWD, b".")
+                } else {
+                    vfs.stat_fd(a[0] as u32)
+                }
             } else {
                 vfs.stat_at_flags(a[0] as i32, &path, a[3] & 0x100 != 0)
             }
@@ -730,7 +734,11 @@ impl Linux {
         if a[3] & !0x1900 != 0 {
             return Err(Errno(22));
         }
-        let path = Self::path(memory, a[1])?;
+        let path = if a[1] == 0 && a[3] & 0x1000 != 0 {
+            Vec::new()
+        } else {
+            Self::path(memory, a[1])?
+        };
         Ok(path)
     }
     pub fn finish_stat(
