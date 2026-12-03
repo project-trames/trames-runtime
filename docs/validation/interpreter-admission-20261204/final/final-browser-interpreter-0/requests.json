@@ -1,0 +1,380 @@
+[
+  {
+    "url": "http://127.0.0.1:51639/?folder=/root/project",
+    "timing": {
+      "startTime": 1796320669288.264,
+      "domainLookupStart": 1.369,
+      "domainLookupEnd": 1.373,
+      "connectStart": 1.373,
+      "secureConnectionStart": -1,
+      "connectEnd": 1.588,
+      "requestStart": 2.213,
+      "responseStart": 7072.066,
+      "responseEnd": 7077.66
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.css",
+    "timing": {
+      "startTime": 1796320676365.365,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.546,
+      "responseStart": 2548.996,
+      "responseEnd": 2590.533
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/nls.messages.js",
+    "timing": {
+      "startTime": 1796320676365.504,
+      "domainLookupStart": 0.032,
+      "domainLookupEnd": 0.034,
+      "connectStart": 0.034,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.385,
+      "requestStart": 0.415,
+      "responseStart": 2617.902,
+      "responseEnd": 2661.476
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js",
+    "timing": {
+      "startTime": 1796320676365.73,
+      "domainLookupStart": 0.03,
+      "domainLookupEnd": 0.031,
+      "connectStart": 0.031,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.159,
+      "requestStart": 0.308,
+      "responseStart": 5345.237,
+      "responseEnd": 11067.626
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/node_modules/vsda/rust/web/vsda_bg.wasm",
+    "timing": {
+      "startTime": 1796320687978.411,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.368,
+      "responseStart": 81.843,
+      "responseEnd": 83.728
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/media/letterpress-light.svg",
+    "timing": {
+      "startTime": 1796320688822.443,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.109,
+      "responseStart": 110.329,
+      "responseEnd": 112.674
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/workbench/services/keybinding/browser/keyboardLayouts/layout.contribution.linux.js",
+    "timing": {
+      "startTime": 1796320688731.5972,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.413,
+      "responseStart": 50.281,
+      "responseEnd": 53.076
+    }
+  },
+  {
+    "url": "blob:http://127.0.0.1:51639/46c0f75b-5ec6-4f6b-8e2b-07f749481cf9",
+    "timing": {
+      "startTime": 1796320689039.696,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 22.685,
+      "responseStart": 22.685,
+      "responseEnd": 22.685
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html?&vscodeWebWorkerExtHostId=667d5bd5-ae34-4dad-becf-4baa65f594b9",
+    "timing": {
+      "startTime": 1796320688967.9412,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.082,
+      "responseStart": 625.918,
+      "responseEnd": 627.336
+    }
+  },
+  {
+    "url": "blob:http://127.0.0.1:51639/862a5893-9e61-41b4-8787-49016da7ab0b",
+    "timing": {
+      "startTime": 1796320689606.224,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 14.018,
+      "responseStart": 14.018,
+      "responseEnd": 14.018
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/_static/src/browser/media/templates.png",
+    "timing": {
+      "startTime": 1796320689207.3447,
+      "domainLookupStart": 0.089,
+      "domainLookupEnd": 0.092,
+      "connectStart": 0.092,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.281,
+      "requestStart": 0.324,
+      "responseStart": 1407.455,
+      "responseEnd": 1409.502
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/media/codicon.ttf",
+    "timing": {
+      "startTime": 1796320689020.033,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.155,
+      "responseStart": 2208.558,
+      "responseEnd": 3875.058
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/editor/common/services/editorWebWorkerMain.js",
+    "timing": {
+      "startTime": 1796320689080.055,
+      "domainLookupStart": 0.062,
+      "domainLookupEnd": 0.064,
+      "connectStart": 0.064,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.209,
+      "requestStart": 0.24,
+      "responseStart": 4955.397,
+      "responseEnd": 7109.679
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/workbench/api/worker/extensionHostWorkerMain.js",
+    "timing": {
+      "startTime": 1796320689638.532,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.272,
+      "responseStart": 16696.912,
+      "responseEnd": 27343.666
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/vscode-remote-resource?path=%2Fopt%2Fcode-server%2Flib%2Fvscode%2Fextensions%2Ftheme-defaults%2Fthemes%2F2026-light.json&tkn=",
+    "timing": {
+      "startTime": 1796320732377.6692,
+      "domainLookupStart": 0.914,
+      "domainLookupEnd": 0.921,
+      "connectStart": 0.921,
+      "secureConnectionStart": -1,
+      "connectEnd": 1.689,
+      "requestStart": 1.799,
+      "responseStart": 164.067,
+      "responseEnd": 166.596
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/vscode-remote-resource?path=%2Fopt%2Fcode-server%2Flib%2Fvscode%2Fextensions%2Ftheme-seti%2Ficons%2Fvs-seti-icon-theme.json&tkn=",
+    "timing": {
+      "startTime": 1796320732379.191,
+      "domainLookupStart": 0.07,
+      "domainLookupEnd": 0.071,
+      "connectStart": 0.071,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.151,
+      "requestStart": 0.642,
+      "responseStart": 217.425,
+      "responseEnd": 220.585
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/vscode-remote-resource?path=%2Fopt%2Fcode-server%2Flib%2Fvscode%2Fextensions%2Ftheme-defaults%2Fthemes%2Flight_modern.json&tkn=",
+    "timing": {
+      "startTime": 1796320732556.248,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.92,
+      "responseStart": 467.423,
+      "responseEnd": 472.724
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/vscode-remote-resource?path=%2Fopt%2Fcode-server%2Flib%2Fvscode%2Fextensions%2Ftheme-seti%2Ficons%2Fseti.woff&tkn=",
+    "timing": {
+      "startTime": 1796320732608.7449,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.318,
+      "responseStart": 413.888,
+      "responseEnd": 434.701
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/vscode-remote-resource?path=%2Fopt%2Fcode-server%2Flib%2Fvscode%2Fextensions%2Ftheme-defaults%2Fthemes%2Flight_plus.json&tkn=",
+    "timing": {
+      "startTime": 1796320733026.3171,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.131,
+      "responseStart": 117.217,
+      "responseEnd": 118.588
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/vscode-remote-resource?path=%2Fopt%2Fcode-server%2Flib%2Fvscode%2Fextensions%2Ftheme-defaults%2Fthemes%2Flight_vs.json&tkn=",
+    "timing": {
+      "startTime": 1796320733145.408,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.13,
+      "responseStart": 62.433,
+      "responseEnd": 63.749
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/node_modules/@xterm/xterm/lib/xterm.js",
+    "timing": {
+      "startTime": 1796320735957.1208,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.302,
+      "responseStart": 1696.246,
+      "responseEnd": 1759.612
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/node_modules/@xterm/addon-clipboard/lib/addon-clipboard.js",
+    "timing": {
+      "startTime": 1796320737730.4048,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.493,
+      "responseStart": 617.332,
+      "responseEnd": 621.852
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/node_modules/@xterm/addon-unicode11/lib/addon-unicode11.js",
+    "timing": {
+      "startTime": 1796320737729.518,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.174,
+      "responseStart": 656.131,
+      "responseEnd": 658.213
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/node_modules/@xterm/addon-progress/lib/addon-progress.js",
+    "timing": {
+      "startTime": 1796320737730.667,
+      "domainLookupStart": 0.056,
+      "domainLookupEnd": 0.059,
+      "connectStart": 0.059,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.194,
+      "requestStart": 0.275,
+      "responseStart": 680.613,
+      "responseEnd": 683.981
+    }
+  },
+  {
+    "url": "http://127.0.0.1:51639/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/node_modules/@xterm/addon-webgl/lib/addon-webgl.js",
+    "timing": {
+      "startTime": 1796320737738.374,
+      "domainLookupStart": 0.069,
+      "domainLookupEnd": 0.072,
+      "connectStart": 0.072,
+      "secureConnectionStart": -1,
+      "connectEnd": 0.251,
+      "requestStart": 0.308,
+      "responseStart": 1019.939,
+      "responseEnd": 1049.558
+    }
+  },
+  {
+    "url": "https://open-vsx.org/vscode/gallery/extensionquery",
+    "timing": {
+      "startTime": 1796320740431.0752,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 0.117,
+      "responseStart": 55.963,
+      "responseEnd": 212.137
+    }
+  },
+  {
+    "url": "blob:http://127.0.0.1:51639/d7d6e47a-6f92-41c4-be62-0d05ab91de06",
+    "timing": {
+      "startTime": 1796320741295.0771,
+      "domainLookupStart": -1,
+      "domainLookupEnd": -1,
+      "connectStart": -1,
+      "secureConnectionStart": -1,
+      "connectEnd": -1,
+      "requestStart": 3.347,
+      "responseStart": 3.347,
+      "responseEnd": 3.347
+    }
+  }
+]

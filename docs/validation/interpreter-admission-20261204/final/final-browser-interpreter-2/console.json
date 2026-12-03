@@ -1,0 +1,418 @@
+[
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Resolving connection token (127.0.0.1:48871)..."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Resolved connection token (127.0.0.1:48871) after 14 ms"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Creating a socket (renderer-Management-1a366891-3afc-4d52-a55e-0566d431caf9)..."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Creating a socket (renderer-Management-1a366891-3afc-4d52-a55e-0566d431caf9) was successful after 47 ms."
+  },
+  {
+    "type": "error",
+    "text": "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  },
+  {
+    "type": "error",
+    "text": "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [reconnection-grace-time] Client received grace time from server: 10800000ms (10800s)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Running builtin chat extension enablement migration"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Disabling builtin chat extension as chat set up is not completed"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Waiting for default account authentication provider to be available."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [RemoteAgentHost] Reconciling: desired=[], current=[]"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [AgentHost:remote] Initializing (remoteAuthority=127.0.0.1:48871)"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [AgentHost:remote] Connecting to remote agent host..."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=initialize surface=\"workbench\" sessionKey=undefined conversationKey=undefined modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined rememberedModel=undefined availableModels=\"\" selection=\"none\" resultModel=undefined resultReason=undefined pendingReference=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=undefined conversationKey=undefined modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=undefined conversationKey=undefined modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,_syncInputStateToModel boundInputModelSession=undefined widgetSession=undefined mismatch=false, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee._syncInputStateToModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:49261)\n    at Vn (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2675:43638)\n    at Kee.render (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2675:43734)\n    at MS.createInput (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:95257)\n    at MS.render (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:65290)\n    at jD.createChatControl (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:58696)\n    at jD.createControls (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:45343)\n    at jD.renderBody (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:44719)\n    at jD.render (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:788:51973)\n    at jD.render (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:789:3947)\n    at Td.onDidAddViewDescriptors (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:850:19214)\n    at Td.create (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:850:14933)\n    at n.create (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1009:107271)\n    at KH.showComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1134:188615)\n    at KH.showComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1141:10809)\n    at KH.doOpenComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1134:187374)\n    at KH.openComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1134:186947)\n    at KH.doOpenPaneComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1141:17295)\n    at KH.openPaneComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1141:16862)\n    at xyt.openPaneComposite (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:1656:7027)\n    at bDi.openViewContainer (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5428:55817)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5428:54932\n    at async Promise.all (index 4)\n    at async Object.s [as settled] (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:31:86368)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,ChatWidget.setModel new vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj, old undefined, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:100856)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,setInputModel for vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj (chatSessionIsEmpty=true, outgoing._inputModel=undefined), model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee.setInputModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:43448)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101284)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,setting empty model state for undefined in undefined, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee._setEmptyModelState (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:46847)\n    at Kee.setInputModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:44752)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101284)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,setPermissionLevel -> _syncInputStateToModel (level=default, currentLanguageModel=undefined) in undefined, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee.setPermissionLevel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:41643)\n    at Kee._setEmptyModelState (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:47100)\n    at Kee.setInputModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:44752)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101284)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,_syncInputStateToModel boundInputModelSession=vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj widgetSession=undefined mismatch=true, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee._syncInputStateToModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:49261)\n    at Kee.setPermissionLevel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:41859)\n    at Kee._setEmptyModelState (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:47100)\n    at Kee.setInputModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:44752)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101284)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,[AUTORUN-REG] registering model->view autorun for vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj, widgetSession=undefined, widgetViewModelSession=undefined, isStaleAtRegistration=false, model.state.selectedModel=undefined, _currentLanguageModel=undefined, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee.setInputModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:45183)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101284)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,syncing from model for vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj in undefined, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at oK._runFn (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:46279)\n    at oK._run (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:32:6694)\n    at new oK (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:32:5832)\n    at de (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:32:8934)\n    at Kee.setInputModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:45586)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101284)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=conversation-state-without-model surface=\"workbench\" sessionKey=undefined conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" conversation=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 ChatWidget#setViewModel: have viewModel session=vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj requests=0"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,[CVVM].2 onDidChangeViewModel -> session change: local -> local in vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj, vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee.reconcileSessionTypeForViewModelChange (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2675:16768)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2675:14528\n    at xi (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:31:111839)\n    at Kee.handleViewModelChange (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2675:14260)\n    at iAe.value (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2675:17992)\n    at R._deliver (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3642)\n    at R._deliverQueue (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3731)\n    at R.fire (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:4066)\n    at set viewModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:57582)\n    at MS.setModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3028:101371)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64858\n    at z8t (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:644:21962)\n    at jD.showModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:64822)\n    at async jD._applyModel (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3667:61970)"
+  },
+  {
+    "type": "warning",
+    "text": "The web worker extension host is started in a same-origin iframe!"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Updating additional builtin extensions cache"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Creating a socket (renderer-ExtensionHost-ea44bd13-85ff-40c0-b244-f6a37995bdaa)..."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [Service Worker] registered"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Creating a socket (renderer-ExtensionHost-ea44bd13-85ff-40c0-b244-f6a37995bdaa) was successful after 34 ms."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [GitHubService] Reusable GitHub service initialized"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [AccountPolicyGate] apply: state=inactive, reason=undefined, isRestricted=false"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelChanged] Chat Model Changed,setting empty model state for vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj in vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj, model.selectedModel: undefined, new state: undefined, old state: undefined, Error\n    at sw (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:757:16364)\n    at Kee._setEmptyModelState (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:46847)\n    at iAe.value (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:2674:44946)\n    at R._deliver (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3642)\n    at R._deliverQueue (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3731)\n    at R.fire (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:4066)\n    at jOt.triggerConfigurationChange (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5430:61909)\n    at jOt.onDefaultConfigurationChanged (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5430:52702)\n    at iAe.value (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5430:39358)\n    at R._deliver (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3642)\n    at R._deliverQueue (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3731)\n    at R.fire (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:4066)\n    at s.onDidUpdateConfiguration (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5429:2717)\n    at s.onDidUpdateConfiguration (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5430:14378)\n    at iAe.value (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:5429:2450)\n    at R._deliver (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3642)\n    at R._deliverQueue (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:3731)\n    at R.fire (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:30:4066)\n    at uAi.updateConfigurations (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:59:16488)\n    at http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:3726:58940"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [RemoteAgentHost] Reconciling: desired=[], current=[]"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [McpGateway][ToolBroker] Initialized"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "warning",
+    "text": "An iframe which has both allow-scripts and allow-same-origin for its sandbox attribute can escape its sandboxing."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: No editing session state found at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c/state.json"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ClaudePluginSettings] Could not read vscode-remote://127.0.0.1:48871/root/project/.claude/settings.json"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [CopilotPluginSettings] Could not read vscode-remote://127.0.0.1:48871/root/project/.github/copilot/settings.json"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "error",
+    "text": "%c  ERR color: #f33 Error: Timed out waiting for authentication provider 'github' to register.\n    at bbt.tryActivateProvider (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:851:73672)\n    at async bbt.getSessions (http://127.0.0.1:48871/stable-8b41915d25547e2edd553bab03ea4cbd621f98c5/static/out/vs/code/browser/workbench/workbench.js:851:69650)"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [AccountPolicyGate] apply: state=inactive, reason=undefined, isRestricted=false"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ClaudePluginSettings] Could not read vscode-remote://127.0.0.1:48871/root/project/.claude/settings.local.json"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [CopilotPluginSettings] Could not read vscode-remote://127.0.0.1:48871/root/project/.github/copilot/settings.local.json"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Found authentication providers. added: 2, removed: 0"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Default account authentication provider is now available."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Declared authentication provider: github"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Default account authentication provider is now available."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Declared authentication provider: github-enterprise"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Default account authentication provider is now available."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Declared authentication provider: microsoft"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Default account authentication provider is now available."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Declared authentication provider: microsoft-sovereign-cloud"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Starting initialization"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Default account provider ID: github"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Installed extensions registered."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [DefaultAccount] Getting Default Account from authenticated sessions for provider: github"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f [ChatModelSelection] event=no-model-at-toolbar-build surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\""
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 [ChatModelSelection] event=select-default surface=\"workbench\" sessionKey=\"local\" conversationKey=\"vscode-chat-session://local/YzIzNGM3NTMtMDc0Yy00NzI2LWFjNTctNDQ3YTA1MmI4MDZj\" modelTarget=undefined storageKey=\"chat.currentLanguageModel.panel\" widgetViewKind=\"view\" configuredModel=undefined defaultModel=undefined currentModel=undefined"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "warning",
+    "text": "[GroupMarkerNotSet(crbug.com/242999)!:A0F02C002C000000]Automatic fallback to software WebGL has been deprecated. Please use the --enable-unsafe-swiftshader (about:flags#enable-unsafe-swiftshader) flag to opt in to lower security guarantees for trusted content."
+  },
+  {
+    "type": "warning",
+    "text": "[.WebGL-0x240d4fb400]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels"
+  },
+  {
+    "type": "warning",
+    "text": "[.WebGL-0x240d4fb400]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Extension host (Remote) is unresponsive."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 Comments: URIs of continue on comments to add to storage ."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 chatEditingSession: Storing editing session at vscode-remote:/root/perf-data-final-browser-interpreter-2/User/workspaceStorage/2c31d8c4/chatEditingSessions/c234c753-074c-4726-ac57-447a052b806c: 0 files"
+  },
+  {
+    "type": "log",
+    "text": "%c INFO color: #33f Extension host (Remote) is responsive."
+  },
+  {
+    "type": "log",
+    "text": "%cDEBUG background: #eee; color: #888 ForwardedPorts: (ProcForwarding) Initial candidates set to 48871"
+  },
+  {
+    "type": "warning",
+    "text": "[.WebGL-0x240d4fb400]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels"
+  },
+  {
+    "type": "warning",
+    "text": "[.WebGL-0x240d4fb400]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels (this message will no longer repeat)"
+  }
+]

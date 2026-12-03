@@ -2,7 +2,9 @@
 //! Concurrent guest bytes, never LLVM/Rust references. These copies use ordinary
 //! host instructions without speculative overread or added ordering. Explicit
 //! protocol-word helpers retain only their required acquire/release order.
-//! The caller retains both allocations and excludes overlapping Rust borrows.
+//! The caller retains allocations and the original byte-ownership protocol.
+//! Read-only pinned observations have the narrow guarded-writer exception in
+//! docs/architecture/ordinary-reads.md; destinations retain their original guard.
 
 /// Copy exactly `len` nonoverlapping bytes. Either endpoint may be guest RAM.
 ///
@@ -11,6 +13,8 @@
 /// Rust reference to concurrently modified guest bytes may exist. Host buffers
 /// retain their usual Rust ownership. On other architectures the caller must
 /// exclude concurrent byte actors (the page guard keeps its hardware gate).
+/// An AArch64 guest source may instead use the documented pinned read protocol;
+/// this never relaxes destination ownership or permits raw guest writes.
 #[inline]
 pub(crate) unsafe fn copy(mut source: *const u8, mut destination: *mut u8, len: usize) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -106,8 +110,9 @@ pub(crate) unsafe fn copy(mut source: *const u8, mut destination: *mut u8, len: 
 /// No acquire/release or memory fence is added.
 ///
 /// # Safety
-/// The full source range is live/initialized and no overlapping Rust mutable
-/// borrow exists. Retain the allocation and its original range/hardware guard.
+/// The full source range is live/initialized. Retain its range/hardware guard,
+/// admitted epoch, or AArch64 pinned ordinary-read observation. Outside that
+/// documented observation protocol no overlapping Rust mutable borrow may exist.
 #[inline(always)]
 pub(crate) unsafe fn read_array<const N: usize>(source: *const u8) -> [u8; N] {
     let mut output = std::mem::MaybeUninit::<[u8; N]>::uninit();
@@ -134,6 +139,27 @@ pub(crate) unsafe fn read_array<const N: usize>(source: *const u8) -> [u8; N] {
         scalar!(4, u32, u32, "ldr {value:w}, [{source}]");
         scalar!(8, u64, u64, "ldr {value:x}, [{source}]");
         if N == 16 {
+            #[cfg(target_endian = "little")]
+            {
+                let low: u64;
+                let high: u64;
+                // Keep the original exact-width LDR Q and its atomicity. Return
+                // register values so scalar consumers can eliminate the private
+                // array; no pointer to that temporary escapes into opaque asm.
+                unsafe {
+                    asm!("ldr q0, [{source}]", "fmov {low:x}, d0", "umov {high:x}, v0.d[1]",
+                        source=in(reg) source, low=lateout(reg) low, high=lateout(reg) high,
+                        out("v0") _, options(nostack, readonly, preserves_flags));
+                    output.as_mut_ptr().cast::<u64>().write_unaligned(low);
+                    output
+                        .as_mut_ptr()
+                        .cast::<u64>()
+                        .add(1)
+                        .write_unaligned(high);
+                    return output.assume_init();
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             // SAFETY: one exact-width source load and a full stack output; the
             // temporary vector exists only inside asm, as in the bulk copier.
             unsafe {

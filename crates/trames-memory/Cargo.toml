@@ -7,6 +7,8 @@ license.workspace = true
 
 [features]
 default = []
+# Per-worker read-route diagnostics, absent from production.
+interpreter-stats = []
 # Only native code producers need dynamic signal fixups and entry-scoped aliases.
 native-code = []
 # Manual diagnostics only; no counters or benchmarks in production defaults.

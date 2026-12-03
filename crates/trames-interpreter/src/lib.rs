@@ -2,6 +2,8 @@
 // Pinned in rust-toolchain.toml: compiler-enforced, bounded-stack dispatch.
 #![feature(explicit_tail_calls, rust_preserve_none_cc)]
 #![allow(incomplete_features)]
+// Match memory/session for cross-worker View auto-trait validation.
+#![recursion_limit = "512"]
 //! AArch64 virtual CPU with a single bounded cached interpreter.
 use trames_execution::{Aarch64State, Registers};
 use trames_memory::CpuMemory;

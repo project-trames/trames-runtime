@@ -1,0 +1,57 @@
+{
+  "interpreter-checked": {
+    "literal": 931833,
+    "fallback_write": 1129677
+  },
+  "interpreter-data-tlb": {
+    "clears": 1155486,
+    "cleared_rows": 9234291,
+    "admits": 6908927,
+    "unstable_admits": 1,
+    "read_admits": 2728728,
+    "cached_read_hits": 57705014,
+    "read_empty": 62764853,
+    "read_conflict": 2536318,
+    "write_empty": 20064155,
+    "write_conflict": 179147,
+    "write_ends": 1180344,
+    "write_ended_rows": 1623267,
+    "reader_empty": 7401517,
+    "reader_conflict": 100918,
+    "reader_denied": 0,
+    "read_double_saved": 338771,
+    "write_double_saved": 66744,
+    "reader_double_saved": 43371,
+    "write_after_end": 74591,
+    "raw_read_hits": 146319386,
+    "raw_write_hits": 65357344
+  },
+  "interpreter-read-routes": {
+    "constant": 0,
+    "raw": 0,
+    "private": 759454,
+    "locked_file": 15273,
+    "locked_zero": 0,
+    "locked_ram": 0,
+    "other": 0
+  },
+  "interpreter-read-declines": {
+    "no_epoch": 0,
+    "ownership": 0,
+    "backing": 0,
+    "zero": 0,
+    "monitored": 0,
+    "unprepared": 0,
+    "geometry": 0
+  },
+  "interpreter-read-pinned": {
+    "hits": 56930287,
+    "zero_hits": 0
+  },
+  "interpreter-shared-code": {
+    "registrations": 54064,
+    "foreign": 25694,
+    "publications": 4329,
+    "adoptions": 37900
+  }
+}

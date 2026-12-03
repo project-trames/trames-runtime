@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 # Opt-in cache/dispatch diagnostics; production has no counter or logging cost.
-cache-stats = []
+cache-stats = ["trames-memory/interpreter-stats"]
 
 [dependencies]
 trames-shared = { path = "../trames-shared" }

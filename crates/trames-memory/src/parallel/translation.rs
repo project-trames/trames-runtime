@@ -217,8 +217,14 @@ mod tests {
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
         let allocation = view.translations.entries.as_ptr();
         let tag = view.translations.entry(base).get().tag;
+        let snapshot = view.snapshot.clone();
+        let publication = view.publication.clone();
+        let nodes = view.nodes.clone();
         drop(view);
-        let view = memory.parallel_view(&mut registry).unwrap();
+        // Test the unchanged Snapshot's pool directly. An unrelated parallel
+        // test can legitimately advance the process-wide backing revision,
+        // making Memory::parallel_view refresh even this anonymous mapping.
+        let view = View::new(snapshot, publication, nodes);
         assert_eq!(view.translations.entries.as_ptr(), allocation);
         assert_eq!(view.translations.entry(base).get().tag, tag);
         let clone = view.clone();

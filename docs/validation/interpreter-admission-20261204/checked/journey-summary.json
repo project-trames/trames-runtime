@@ -1,0 +1,98 @@
+{
+  "native": {
+    "terminal_start_since_process_seconds": {
+      "median": 2.7723784000845626,
+      "samples": [
+        2.959200690034777,
+        2.762907242984511,
+        2.7723784000845626
+      ]
+    },
+    "terminal_ack_since_process_seconds": {
+      "median": 3.0666754920966923,
+      "samples": [
+        3.2683994530234486,
+        3.0381065120454878,
+        3.0666754920966923
+      ]
+    },
+    "wall_seconds": {
+      "median": 3.642979650059715,
+      "samples": [
+        3.8480343490373343,
+        3.62483116495423,
+        3.642979650059715
+      ]
+    },
+    "version_maxrss_mib": {
+      "median": 69.52734375
+    },
+    "server_hwm_mib": {
+      "median": 70.64453125
+    }
+  },
+  "interpreter": {
+    "terminal_start_since_process_seconds": {
+      "median": 56.29177053598687,
+      "samples": [
+        55.53210242802743,
+        56.29177053598687,
+        61.06303214596119
+      ]
+    },
+    "terminal_ack_since_process_seconds": {
+      "median": 67.92183849296998,
+      "samples": [
+        66.27771479496732,
+        67.92183849296998,
+        69.66554446995724
+      ]
+    },
+    "wall_seconds": {
+      "median": 68.48345831688493,
+      "samples": [
+        66.84818482794799,
+        68.48345831688493,
+        70.2187974199187
+      ]
+    },
+    "version_maxrss_mib": {
+      "median": 350.88671875
+    },
+    "server_hwm_mib": {
+      "median": 1201.03515625
+    }
+  },
+  "candidate": {
+    "terminal_start_since_process_seconds": {
+      "median": 50.82007294194773,
+      "samples": [
+        50.57550668600015,
+        50.82007294194773,
+        51.54794562992174
+      ]
+    },
+    "terminal_ack_since_process_seconds": {
+      "median": 60.7385238740826,
+      "samples": [
+        60.7385238740826,
+        59.1596664970275,
+        62.33107256400399
+      ]
+    },
+    "wall_seconds": {
+      "median": 61.2950835369993,
+      "samples": [
+        61.2950835369993,
+        59.72054201795254,
+        62.903217635001056
+      ]
+    },
+    "version_maxrss_mib": {
+      "median": 334.515625
+    },
+    "server_hwm_mib": {
+      "median": 1200.546875
+    }
+  }
+}

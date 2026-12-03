@@ -572,15 +572,32 @@ fn direct_interpreter_reader_keeps_guard_and_observes_zero_materialization() {
         let locks = page.acquisitions();
         let result = unsafe {
             reader.with_read(4088, 8, |pointer| {
-                assert!(
-                    page.data_token().is_none(),
-                    "read guard must still own its region"
+                assert_eq!(
+                    page.data_token().is_some(),
+                    cfg!(target_arch = "aarch64"),
+                    "ordinary observations avoid region ownership on AArch64"
                 );
                 u64::from_le_bytes(crate::raw::read_array::<8>(pointer))
             })
         };
         assert_eq!(result, Some(value));
-        assert_eq!(page.acquisitions(), locks + 1);
+        assert!(
+            page.acquisitions() <= locks + 1,
+            "only cold registration may acquire"
+        );
+        let warm = page.acquisitions();
+        assert_eq!(
+            unsafe {
+                reader.with_read(4088, 8, |p| {
+                    u64::from_le_bytes(crate::raw::read_array::<8>(p))
+                })
+            },
+            Some(value)
+        );
+        assert_eq!(
+            page.acquisitions(),
+            warm + u64::from(!cfg!(target_arch = "aarch64"))
+        );
         assert!(
             page.data_token().is_some(),
             "callback return must release the guard"
@@ -591,4 +608,138 @@ fn direct_interpreter_reader_keeps_guard_and_observes_zero_materialization() {
     }));
     assert!(unwind.is_err());
     assert!(page.data_token().is_some(), "unwind must release the guard");
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn pinned_ordinary_reads_do_not_acquire_regions_or_change_exclusive_tokens() {
+    let base = 0x10000;
+    let mut memory = Memory::default();
+    memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write_array(base, 7u64.to_le_bytes()).unwrap();
+    let mut a = memory.parallel_view(&mut Default::default()).unwrap();
+    let mut b = a.clone();
+    assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+    let reader = unsafe { a.interpreter_read(base) }.unwrap();
+    let page = a
+        .frame(base, Access::Read)
+        .unwrap()
+        .bytes
+        .mutable()
+        .unwrap()
+        .clone();
+    let token = b.exclusive_read(base, &mut [0; 8]).unwrap();
+    assert!(unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) }.is_some());
+    let acquisitions = page.acquisitions();
+    for _ in 0..1000 {
+        assert_eq!(
+            unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
+            Some(7u64.to_le_bytes())
+        );
+    }
+    assert_eq!(page.acquisitions(), acquisitions);
+    assert!(b
+        .exclusive_write(base, &11u64.to_le_bytes(), Some(token))
+        .unwrap());
+    assert_eq!(
+        unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
+        Some(11u64.to_le_bytes())
+    );
+    let token = b.exclusive_read(base, &mut [0; 8]).unwrap();
+    a.write_array(base, 13u64.to_le_bytes()).unwrap();
+    assert!(!b
+        .exclusive_write(base, &17u64.to_le_bytes(), Some(token))
+        .unwrap());
+    assert_eq!(
+        unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
+        Some(13u64.to_le_bytes())
+    );
+    assert!(!a.read_leases.borrow().is_empty());
+    assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+    assert!(
+        !a.read_leases.borrow().is_empty(),
+        "read-only leases survive unchanged View admissions"
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn pinned_reads_racing_canonical_writes_remain_in_the_guest_allocation() {
+    let base = 0x10000;
+    let mut memory = Memory::default();
+    memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write_array(base + 8, 0u64.to_le_bytes()).unwrap();
+    let mut a = memory.parallel_view(&mut Default::default()).unwrap();
+    let mut b = a.clone();
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let reader = unsafe { a.interpreter_read(base) }.unwrap();
+            barrier.wait();
+            for _ in 0..10000 {
+                let value = unsafe {
+                    reader.with_read(8, 8, |p| u64::from_le_bytes(crate::raw::read_array::<8>(p)))
+                }
+                .unwrap();
+                assert!(value <= 10000);
+            }
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            for value in 1u64..=10000 {
+                b.write_array(base + 8, value.to_le_bytes()).unwrap();
+            }
+        });
+    });
+    assert_eq!(a.read_array::<8>(base + 8).unwrap(), 10000u64.to_le_bytes());
+    assert_eq!(a.read_array::<8>(base).unwrap(), [0; 8]);
+    assert_eq!(a.read_array::<8>(base + 16).unwrap(), [0; 8]);
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn raw_epoch_promotes_logical_zeros_without_charging_or_retaining_zero_byte_loans() {
+    let base = 0x1000000;
+    let mut memory = Memory::default();
+    memory.map(base, 256 * PAGE_SIZE, Permissions::RW).unwrap();
+    // Exercise an actual unmaterialized zero even when the default-feature
+    // build would otherwise select an eagerly initialized software MMU slot.
+    memory.anonymous.containing(base).unwrap().1.store.get(base);
+    let mut a = memory.parallel_view(&mut Default::default()).unwrap();
+    let mut b = a.clone();
+    a.read_array::<8>(base).unwrap();
+    assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
+    let page = a
+        .frame(base, Access::Read)
+        .unwrap()
+        .bytes
+        .mutable()
+        .unwrap()
+        .clone();
+    assert!(!page.raw_compatible());
+    assert!(page.unmaterialized_zero());
+    assert!(unsafe { View::try_shared_raw_epoch(&mut [&mut a, &mut b]) });
+    assert!(page.raw_compatible());
+    assert!(
+        !page.supports_raw(),
+        "zero storage cannot supply a stable byte loan"
+    );
+    assert!(page.supports_raw_read());
+    assert_eq!(memory.resident_bytes(), 0);
+    let reader = unsafe { a.interpreter_read(base) }.unwrap();
+    let locks = page.acquisitions();
+    assert_eq!(
+        unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
+        Some([0; 8])
+    );
+    assert_eq!(page.acquisitions(), locks);
+    b.write_array(base, 91u64.to_le_bytes()).unwrap();
+    assert!(
+        a.raw_concurrent(base),
+        "first materialization needs no full readmission scan"
+    );
+    assert_eq!(
+        unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
+        Some(91u64.to_le_bytes())
+    );
 }

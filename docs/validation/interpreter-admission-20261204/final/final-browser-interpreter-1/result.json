@@ -1,0 +1,155 @@
+{
+  "extended_timeouts": true,
+  "lane": "interpreter",
+  "mode": "server",
+  "label": "final-browser-interpreter-1",
+  "prefix": [
+    "taskset",
+    "-c",
+    "0-3",
+    "/home/main.guest/interpreter-native-20261203/zero-read-runner",
+    "--storage",
+    "/home/main.guest/interpreter-native-20261203/interpreter-store",
+    "--cpus",
+    "4",
+    "--memory-budget",
+    "3GiB",
+    "--process-memory-budget",
+    "1GiB",
+    "--max-instructions",
+    "18446744073709551615",
+    "--musl-libc",
+    "/mnt/trames-source/target/musl-hybrid/libc.so",
+    "--accelerator",
+    "pure",
+    "--env",
+    "LD_LIBRARY_PATH=/opt/code-server/runtime/lib",
+    "--env",
+    "SHELL=/bin/sh",
+    "--env",
+    "CODE_SERVER_HANDSHAKE_TIMEOUT_MS=300000",
+    "--guest"
+  ],
+  "samples": [
+    {
+      "operation": "healthz",
+      "seconds": 0.11036412790417671,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.013234379002824426,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.014208539971150458,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.014057832071557641,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.03366034000646323,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.010020731016993523,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.013765249983407557,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.012099218904040754,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.017688059946522117,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.010405061999335885,
+      "status": 200
+    },
+    {
+      "operation": "reopen",
+      "seconds": 3.6533580709947273
+    },
+    {
+      "operation": "reopen",
+      "seconds": 2.0962637250777334
+    },
+    {
+      "operation": "reopen",
+      "seconds": 0.4408629590179771
+    }
+  ],
+  "url": "http://127.0.0.1:37773",
+  "command": [
+    "taskset",
+    "-c",
+    "0-3",
+    "/home/main.guest/interpreter-native-20261203/zero-read-runner",
+    "--storage",
+    "/home/main.guest/interpreter-native-20261203/interpreter-store",
+    "--cpus",
+    "4",
+    "--memory-budget",
+    "3GiB",
+    "--process-memory-budget",
+    "1GiB",
+    "--max-instructions",
+    "18446744073709551615",
+    "--musl-libc",
+    "/mnt/trames-source/target/musl-hybrid/libc.so",
+    "--accelerator",
+    "pure",
+    "--env",
+    "LD_LIBRARY_PATH=/opt/code-server/runtime/lib",
+    "--env",
+    "SHELL=/bin/sh",
+    "--env",
+    "CODE_SERVER_HANDSHAKE_TIMEOUT_MS=300000",
+    "--guest",
+    "/opt/code-server/runtime/bin/node",
+    "/opt/code-server/out/node/entry.js",
+    "--auth",
+    "none",
+    "--bind-addr",
+    "127.0.0.1:37773",
+    "--user-data-dir",
+    "/root/perf-data-final-browser-interpreter-1",
+    "--extensions-dir",
+    "/root/perf-ext",
+    "--disable-telemetry",
+    "--disable-update-check",
+    "--disable-workspace-trust",
+    "--log",
+    "debug",
+    "/root/project"
+  ],
+  "pid": 2077204,
+  "http_seconds": 9.429094435065053,
+  "exit_before_ready": null,
+  "dom_seconds": 15.808000858989544,
+  "workbench_shell_seconds": 16.6442863419652,
+  "file_ready_seconds": 38.658817243995145,
+  "terminal_ack": true,
+  "terminal_first_command_seconds": 8.901126223034225,
+  "wall_seconds": 64.46390927396715,
+  "exit_before_cleanup": null,
+  "memory_status": {
+    "VmHWM": "1290568 kB",
+    "VmRSS": "1283920 kB"
+  }
+}

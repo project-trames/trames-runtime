@@ -1,0 +1,98 @@
+[
+  {
+    "label": "version-native-0",
+    "seconds": 0.16815903398673981
+  },
+  {
+    "label": "version-interpreter-0",
+    "seconds": 5.144097455078736
+  },
+  {
+    "label": "version-candidate-0",
+    "seconds": 4.7423778609372675
+  },
+  {
+    "label": "version-candidate-1",
+    "seconds": 4.94296119408682
+  },
+  {
+    "label": "version-interpreter-1",
+    "seconds": 5.194198042969219
+  },
+  {
+    "label": "version-native-1",
+    "seconds": 0.16812819801270962
+  },
+  {
+    "label": "version-native-2",
+    "seconds": 0.16670989897102118
+  },
+  {
+    "label": "version-interpreter-2",
+    "seconds": 4.99311357003171
+  },
+  {
+    "label": "version-candidate-2",
+    "seconds": 4.691375739057548
+  },
+  {
+    "label": "version-candidate-3",
+    "seconds": 4.791929377010092
+  },
+  {
+    "label": "version-interpreter-3",
+    "seconds": 5.043520112056285
+  },
+  {
+    "label": "version-native-3",
+    "seconds": 0.1692469110712409
+  },
+  {
+    "label": "version-native-4",
+    "seconds": 0.17491877195425332
+  },
+  {
+    "label": "version-interpreter-4",
+    "seconds": 5.193136080983095
+  },
+  {
+    "label": "version-candidate-4",
+    "seconds": 4.741747890948318
+  },
+  {
+    "label": "checked-browser-native-0",
+    "seconds": 3.943490431061946
+  },
+  {
+    "label": "checked-browser-interpreter-0",
+    "seconds": 66.99781984894071
+  },
+  {
+    "label": "checked-browser-candidate-0",
+    "seconds": 61.40559389104601
+  },
+  {
+    "label": "checked-browser-candidate-1",
+    "seconds": 59.85541158495471
+  },
+  {
+    "label": "checked-browser-interpreter-1",
+    "seconds": 68.64277486607898
+  },
+  {
+    "label": "checked-browser-native-1",
+    "seconds": 3.750435504014604
+  },
+  {
+    "label": "checked-browser-native-2",
+    "seconds": 3.745490148081444
+  },
+  {
+    "label": "checked-browser-interpreter-2",
+    "seconds": 70.34361754194833
+  },
+  {
+    "label": "checked-browser-candidate-2",
+    "seconds": 63.02069370402023
+  }
+]

@@ -616,6 +616,14 @@ pub trait CpuMemory {
         Ok(1)
     }
 
+    /// Optional physical full-page code identity for immutable decoded metadata.
+    /// Equal keys name identical 4KiB instruction bytes, independent of virtual
+    /// address/mm. Opt in only for read-only executable normalized pages where
+    /// fetch_instruction_words can return the whole page without extra faults or
+    /// provider effects. All original code-write epochs/revisions still apply.
+    fn instruction_sharing_identity(&self, _address: u64) -> Option<(u64, u64)> {
+        None
+    }
     fn instruction_identity(&self) -> (u64, u64, u64);
     fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError>;
     /// Optional unchanged-page observation at a native checkpoint, after CPU

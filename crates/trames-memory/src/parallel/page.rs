@@ -43,8 +43,8 @@ impl HeapPage {
     }
 }
 
-/// Byte cells are never exposed without a matching, live range guard. The Box
-/// stays at one allocation for the lifetime of every guard and borrowed slice.
+/// Byte cells use a range guard, admitted epoch or pinned ordinary read. The Box
+/// stays at one allocation for every guard, byte loan and read descriptor.
 struct ZeroPage {
     storage: OnceLock<ZeroBytes>,
     #[cfg(feature = "native-code")]
@@ -134,6 +134,9 @@ pub struct MutablePage {
     // Published once while every byte/metadata actor is quiescent; never moved
     // or changed afterward. Ordinary accesses need no pointer acquire/barrier.
     stripes: UnsafeCell<Option<Box<stripes::Stripes>>>,
+    // Created only by the first ordinary reader of this physical allocation.
+    // Cold registration/export take the original regions before this mutex.
+    readers: parking_lot::Mutex<Option<std::sync::Arc<ReadDescriptor>>>,
     resource: Option<std::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<std::sync::Arc<AtomicU64>>,
     bytes: UnsafeCell<Bytes>,
@@ -162,7 +165,7 @@ struct ReservationRows {
 // SAFETY: rows are published once, then every row/override uses the same byte
 // ownership as MutablePage. Allocating a table never grants byte access.
 unsafe impl Sync for ReservationRows {}
-// SAFETY: all non-atomic byte accesses are inside a guard for their complete
+// SAFETY: mutating byte accesses are inside a guard for their complete
 // region mask, or unsafe admission proves exclusive/immutable private ownership.
 // Overlapping locked masks are mutually exclusive; disjoint slices cannot alias.
 // Immutable epochs have shared byte references and no byte/row invalidators;
@@ -170,7 +173,11 @@ unsafe impl Sync for ReservationRows {}
 // row/override byte otherwise uses the same exclusive byte ownership;
 // page-wide epochs/masks are atomic and resets hold every region. No whole-page
 // mutable reference escapes a guard. Private allocation geometry is exposed
-// only under the existing exclusive/immutable epoch proof.
+// only under the existing exclusive/immutable epoch proof. Ordinary raw read
+// observations also use ReadDescriptor's pinned allocation protocol; they touch
+// only guest bytes through exact-width AArch64 asm, never host ownership or
+// reservation metadata. See docs/architecture/ordinary-reads.md for the scoped
+// compiler/architecture conditions of observing guarded Rust writers.
 unsafe impl Sync for MutablePage {}
 
 // Keep fixed-width interpreter/native accesses visible to the optimizer. The
@@ -233,9 +240,42 @@ macro_rules! page_publication_word {
     };
 }
 
+/// A read-only observation of a stable allocation. The exporting View retains
+/// this node and the Frame/SharedPage, not a guest byte reference. Replacement
+/// links a successor and transfers the old allocation into the old node before
+/// releasing its region lock. No reader counter/RMW is needed on an operand.
+pub(crate) struct ReadDescriptor {
+    pointer: Option<std::ptr::NonNull<u8>>,
+    redirected: std::sync::atomic::AtomicPtr<ReadDescriptor>,
+    next: OnceLock<std::sync::Arc<ReadDescriptor>>,
+    retired: OnceLock<Box<Bytes>>,
+}
+impl std::fmt::Debug for ReadDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadDescriptor")
+            .field("pointer", &self.pointer)
+            .finish_non_exhaustive()
+    }
+}
+// SAFETY: immutable geometry, release-published successor ownership, exact reads
+// only. Ordinary observers never mutate bytes or monitor/host metadata. Old
+// allocations are retained by retired until every exporting View drops its node.
+unsafe impl Send for ReadDescriptor {}
+unsafe impl Sync for ReadDescriptor {}
+impl ReadDescriptor {
+    pub(crate) fn pointer(&self) -> Option<*const u8> {
+        let mut node = self;
+        while !node.redirected.load(Ordering::Relaxed).is_null() {
+            // Only an actual storage replacement needs publication ordering.
+            // The exporting lease retains this node and its successor Arc.
+            node = unsafe { &*node.redirected.load(Ordering::Acquire) };
+        }
+        node.pointer.map(|p| p.as_ptr().cast_const())
+    }
+}
 impl MutablePage {
-    // Storage changes only under all region bits, before hardware publication;
-    // ordinary access holds its regions, and hardware storage never moves again.
+    // Storage changes under all region bits. Metadata access holds its regions;
+    // pinned ordinary observers do not borrow this Bytes enum or its ownership.
     fn storage(&self) -> &Bytes {
         // SAFETY: callers hold region ownership (metadata or bytes), or the
         // cold physical-export contract. Hardware actors never modify Bytes.
@@ -291,7 +331,8 @@ impl MutablePage {
     ///
     /// # Safety
     /// No physical/native MMU alias or unpublished accessor may survive this
-    /// operation. Every other byte actor uses this page's region guards.
+    /// operation. Other byte actors use region guards or registered pinned
+    /// ordinary-read descriptors; the latter retain the replaced allocation.
     pub unsafe fn export_hardware(
         &self,
         allocate: impl FnOnce(
@@ -378,11 +419,31 @@ impl MutablePage {
             }
         };
         assert!(!storage.pointer().is_null());
-        // SAFETY: the full byte lock excludes all readers/writers; the caller
-        // has retired cached aliases. No reference to the old Bytes survives.
+        // SAFETY: the full byte lock excludes guarded byte actors; the caller
+        // has retired MMU aliases. Pinned raw observers retain the old Bytes.
         self.unmaterialized.store(false, Ordering::Relaxed);
-        unsafe {
-            *self.bytes.get() = Bytes::Hardware(storage.clone());
+        // Readers can already be observing the former allocation without a
+        // region lock. Keep it alive and redirect future observations to the
+        // gated hardware path. Publication precedes releasing the full mask.
+        let mut readers = self.readers.lock();
+        let previous =
+            unsafe { std::mem::replace(&mut *self.bytes.get(), Bytes::Hardware(storage.clone())) };
+        if let Some(old) = readers
+            .as_ref()
+            .filter(|old| old.pointer.is_some())
+            .cloned()
+        {
+            let next = std::sync::Arc::new(ReadDescriptor {
+                pointer: None,
+                redirected: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                next: OnceLock::new(),
+                retired: OnceLock::new(),
+            });
+            assert!(old.retired.set(Box::new(previous)).is_ok());
+            assert!(old.next.set(next.clone()).is_ok());
+            old.redirected
+                .store(std::sync::Arc::as_ptr(&next).cast_mut(), Ordering::Release);
+            *readers = Some(next);
         }
         Ok(storage)
     }
@@ -468,6 +529,32 @@ impl MutablePage {
             crate::mmu::PageBytes::Concurrent(_) => unreachable!("already shared"),
         }
     }
+    /// Register after canonical permission/residency checks. Only ordinary raw
+    /// observers use this capability; ordered and reference-borrowing operations
+    /// retain their original guards. Registration never reads guest payload.
+    pub(crate) fn read_descriptor(&self) -> Option<std::sync::Arc<ReadDescriptor>> {
+        if !cfg!(target_arch = "aarch64") {
+            return None;
+        }
+        let _regions = self.lock_regions(u64::MAX);
+        let pointer = match self.storage() {
+            Bytes::Heap(_) | Bytes::Mapped { .. } => self.storage().as_ptr().cast::<u8>(),
+            Bytes::Zero(zero) => zero.storage.get()?.pointer().cast::<u8>(),
+            _ => return None, // hardware gates and opaque external owners
+        };
+        let mut readers = self.readers.lock();
+        if let Some(current) = readers.as_ref() {
+            return Some(current.clone());
+        }
+        let reader = std::sync::Arc::new(ReadDescriptor {
+            pointer: std::ptr::NonNull::new(pointer.cast_mut()),
+            redirected: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            next: OnceLock::new(),
+            retired: OnceLock::new(),
+        });
+        *readers = Some(reader.clone());
+        Some(reader)
+    }
     /// Scoped access, using the very same region guard as CPU/native workers.
     pub fn with_read<T>(&self, offset: usize, len: usize, f: impl FnOnce(&[u8]) -> T) -> T {
         let guard = self.lock(offset, len);
@@ -547,7 +634,13 @@ impl MutablePage {
     pub(super) fn raw_compatible(&self) -> bool {
         self.raw.load(Ordering::Relaxed)
     }
-    pub(super) fn supports_raw(&self) -> bool {
+    // A logical zero is immutable static storage. A first writer may publish a
+    // real allocation concurrently; observing the old zero is an ordinary read
+    // race, while the static allocation itself can never be relocated/freed.
+    pub(crate) fn zero_read_pointer(&self) -> Option<*const u8> {
+        self.unmaterialized_zero().then_some(ZERO.as_ptr())
+    }
+    pub(super) fn supports_raw_read(&self) -> bool {
         self.raw_compatible()
             && !self.has_reservations()
             && matches!(
@@ -555,13 +648,28 @@ impl MutablePage {
                 Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
             )
     }
+    pub(super) fn supports_raw(&self) -> bool {
+        // Raw byte loans/typed atomics require the actual initialized allocation.
+        // A read-only observer can resolve a logical zero dynamically instead.
+        self.supports_raw_read()
+            && match self.storage() {
+                // The zero hint can change inside the initializer, before its
+                // OnceLock publishes storage. Never qualify the static ZERO
+                // fallback as writable raw bytes in that interval.
+                Bytes::Zero(zero) => zero
+                    .storage
+                    .get()
+                    .is_some_and(|bytes| (bytes.pointer() as usize).is_multiple_of(16)),
+                storage => (storage.as_ptr() as usize).is_multiple_of(16),
+            }
+    }
     /// All byte actors are idle and no legacy atomic callback can execute in
     /// this admitted epoch. Permanent staging prevents future guest references.
     pub(super) unsafe fn prepare_raw(&self) -> bool {
         if self.raw_compatible()
-            || self.unmaterialized_zero()
             || self.has_reservations()
-            || !(self.storage().as_ptr() as usize).is_multiple_of(16)
+            || (!self.unmaterialized_zero()
+                && !(self.storage().as_ptr() as usize).is_multiple_of(16))
             || !matches!(
                 self.storage(),
                 Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
@@ -715,6 +823,7 @@ impl MutablePage {
             unmaterialized: AtomicBool::new(unmaterialized),
             unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
+            readers: Default::default(),
             raw: AtomicBool::new(false),
             writers: AtomicU32::new(0),
             identity: crate::new_backing_identity(),
@@ -1411,6 +1520,67 @@ impl Drop for Guard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn raw_zero_eligibility_waits_for_actual_storage_publication() {
+        let page = std::sync::Arc::new(MutablePage::zero());
+        assert!(unsafe { page.prepare_raw() });
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let initializing = page.clone();
+            let worker = scope.spawn(move || {
+                let Bytes::Zero(zero) = initializing.storage() else {
+                    panic!("zero fixture")
+                };
+                zero.storage.get_or_init(|| {
+                    initializing.unmaterialized.store(false, Ordering::Relaxed);
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    ZeroBytes::Heap(HeapPage::new(Box::new(std::array::from_fn(|_| {
+                        UnsafeCell::new(9)
+                    }))))
+                });
+            });
+            ready_rx.recv().unwrap();
+            let premature = page.supports_raw();
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(
+                !premature,
+                "an in-flight initializer exports no writable ZERO fallback"
+            );
+        });
+        assert!(page.supports_raw());
+        let pointer = unsafe { page.private_raw_base(true) }.unwrap();
+        assert_ne!(pointer.cast_const(), ZERO.as_ptr());
+        assert_eq!(unsafe { crate::raw::read_array::<8>(pointer) }, [9; 8]);
+    }
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn pinned_observers_of_guarded_slice_writers_are_bounded_to_guest_bytes() {
+        let page = std::sync::Arc::new(MutablePage::new([0x11; PAGE]));
+        let reader = page.read_descriptor().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..10000 {
+                    let value = unsafe { crate::raw::read_array::<8>(reader.pointer().unwrap()) };
+                    assert!(value.iter().all(|v| matches!(v, 0x11 | 0x22)));
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for i in 0..10000 {
+                    page.with_write(0, 8, |b| b.fill(if i & 1 == 0 { 0x22 } else { 0x11 }));
+                }
+            });
+        });
+        let mut tail = [0; 8];
+        page.copy_read(8, &mut tail);
+        assert_eq!(tail, [0x11; 8]);
+    }
     #[test]
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn native_queue_publication_orders_payload_and_acknowledgement() {

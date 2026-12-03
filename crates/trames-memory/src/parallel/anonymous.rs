@@ -23,6 +23,8 @@ pub(crate) struct Anonymous {
     pub(super) native_allowed: bool,
     // Performance-only cold Frame publication generation, not a store counter.
     frame_generation: AtomicU64,
+    pending_enabled: std::sync::atomic::AtomicBool,
+    pending_frames: Mutex<Vec<Weak<Frame>>>,
     chunks: Mutex<BTreeMap<u64, u64>>,
     executable_ranges: usize,
     mmu: mmu::Pool,
@@ -72,9 +74,14 @@ impl Anonymous {
     }
     /// # Safety
     /// Complete idle execution set, inherited from View::try_private_epoch.
-    pub(super) unsafe fn prepare_backend<const RAW: bool>(&self, invalidate: &mut impl FnMut(u64)) {
-        self.for_each_cached_frame(|frame| {
-            // SAFETY: only original uniquely owned private frames qualify.
+    pub(super) unsafe fn prepare_backend<const RAW: bool>(
+        &self,
+        full: bool,
+        invalidate: &mut impl FnMut(u64),
+    ) -> usize {
+        let mut visited = 0;
+        let mut prepare = |frame: &Frame| {
+            visited += 1;
             if unsafe {
                 if RAW {
                     frame.prepare_raw()
@@ -84,7 +91,21 @@ impl Anonymous {
             } {
                 invalidate(frame.base);
             }
-        });
+        };
+        if full {
+            // First actual shared cohort, backend switch or mapping generation.
+            // The complete set is idle; future publications join this queue.
+            self.pending_enabled.store(true, Ordering::Relaxed);
+            self.pending_frames.lock().unwrap().clear();
+            self.for_each_cached_frame(&mut prepare);
+        } else {
+            for frame in self.pending_frames.lock().unwrap().drain(..) {
+                if let Some(frame) = frame.upgrade() {
+                    prepare(&frame);
+                }
+            }
+        }
+        visited
     }
     fn for_each_cached_frame(&self, mut visit: impl FnMut(&Frame)) {
         // Splitting a mapping retains its shared cache in each surviving range.
@@ -175,6 +196,8 @@ impl Anonymous {
             hardware,
             native_allowed: memory.account.native_allowed(),
             frame_generation: AtomicU64::new(0),
+            pending_enabled: std::sync::atomic::AtomicBool::new(false),
+            pending_frames: Default::default(),
             chunks: Mutex::new(BTreeMap::new()),
         }
     }
@@ -491,7 +514,7 @@ impl Anonymous {
             bytes
                 .executable
                 .store(r.permissions.execute, Ordering::Relaxed);
-            Arc::new(Frame {
+            let frame = Arc::new(Frame {
                 #[cfg(feature = "native-code")]
                 lazy_cpu: std::sync::OnceLock::new(),
                 write_error: None,
@@ -526,7 +549,14 @@ impl Anonymous {
                 } else {
                     0
                 },
-            })
+            });
+            if self.pending_enabled.load(Ordering::Relaxed) {
+                self.pending_frames
+                    .lock()
+                    .unwrap()
+                    .push(Arc::downgrade(&frame));
+            }
+            frame
         });
         let pointer = Arc::as_ptr(frame);
         drop(pages);
@@ -560,6 +590,42 @@ impl Memory {
 mod tests {
     use super::*;
 
+    #[test]
+    fn admission_visits_only_new_frames_after_the_first_shared_scan() {
+        let base = 0x1000000;
+        let mut memory = Memory::default();
+        memory.map(base, 256 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut a = memory.parallel_view(&mut Default::default()).unwrap();
+        let _b = a.clone();
+        for page in [0, 10, 20] {
+            a.write_array(base + page * PAGE_SIZE, [7]).unwrap();
+        }
+        let snapshot = a.snapshot.clone();
+        let anonymous = &snapshot.anonymous;
+        assert!(!anonymous.pending_enabled.load(Ordering::Relaxed));
+        assert!(anonymous.pending_frames.lock().unwrap().is_empty());
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<true>(true, &mut |_| {}) },
+            3
+        );
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            0
+        );
+        a.write_array(base + 30 * PAGE_SIZE, [9]).unwrap();
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            1
+        );
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            0
+        );
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<false>(true, &mut |_| {}) },
+            4
+        );
+    }
     #[test]
     fn split_ranges_prepare_each_shared_frame_cache_once() {
         let mut memory = Memory::default();

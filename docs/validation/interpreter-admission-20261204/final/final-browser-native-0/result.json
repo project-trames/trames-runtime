@@ -1,0 +1,135 @@
+{
+  "extended_timeouts": true,
+  "lane": "native",
+  "mode": "server",
+  "label": "final-browser-native-0",
+  "prefix": [
+    "taskset",
+    "-c",
+    "0-3",
+    "chroot",
+    "/home/main.guest/interpreter-native-20261203/native-root",
+    "/usr/bin/env",
+    "-i",
+    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG=C",
+    "HOME=/root",
+    "USER=root",
+    "LOGNAME=root",
+    "SHELL=/bin/sh",
+    "LD_LIBRARY_PATH=/opt/code-server/runtime/lib",
+    "CODE_SERVER_HANDSHAKE_TIMEOUT_MS=300000"
+  ],
+  "samples": [
+    {
+      "operation": "healthz",
+      "seconds": 0.0007319140713661909,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.0005743310321122408,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.00036704004742205143,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.00033683201763778925,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.00035883195232599974,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.00029570795595645905,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.00032837397884577513,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.000888245995156467,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.0004054569872096181,
+      "status": 200
+    },
+    {
+      "operation": "healthz",
+      "seconds": 0.0003342480631545186,
+      "status": 200
+    },
+    {
+      "operation": "reopen",
+      "seconds": 0.40904464304912835
+    },
+    {
+      "operation": "reopen",
+      "seconds": 0.08411383500788361
+    },
+    {
+      "operation": "reopen",
+      "seconds": 0.12073038110975176
+    }
+  ],
+  "url": "http://127.0.0.1:54445",
+  "command": [
+    "taskset",
+    "-c",
+    "0-3",
+    "chroot",
+    "/home/main.guest/interpreter-native-20261203/native-root",
+    "/usr/bin/env",
+    "-i",
+    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG=C",
+    "HOME=/root",
+    "USER=root",
+    "LOGNAME=root",
+    "SHELL=/bin/sh",
+    "LD_LIBRARY_PATH=/opt/code-server/runtime/lib",
+    "CODE_SERVER_HANDSHAKE_TIMEOUT_MS=300000",
+    "/opt/code-server/runtime/bin/node",
+    "/opt/code-server/out/node/entry.js",
+    "--auth",
+    "none",
+    "--bind-addr",
+    "127.0.0.1:54445",
+    "--user-data-dir",
+    "/root/perf-data-final-browser-native-0",
+    "--extensions-dir",
+    "/root/perf-ext",
+    "--disable-telemetry",
+    "--disable-update-check",
+    "--disable-workspace-trust",
+    "--log",
+    "debug",
+    "/root/project"
+  ],
+  "pid": 2076399,
+  "http_seconds": 0.18736146506853402,
+  "exit_before_ready": null,
+  "dom_seconds": 0.7040772179607302,
+  "workbench_shell_seconds": 1.0175748280016705,
+  "file_ready_seconds": 1.4359833489870653,
+  "terminal_ack": true,
+  "terminal_first_command_seconds": 0.301268705050461,
+  "wall_seconds": 3.6737473850371316,
+  "exit_before_cleanup": null,
+  "memory_status": {
+    "VmHWM": "72352 kB",
+    "VmRSS": "72352 kB"
+  }
+}

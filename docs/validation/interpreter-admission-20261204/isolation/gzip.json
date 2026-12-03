@@ -1,0 +1,44 @@
+[
+  {
+    "lane": "interpreter",
+    "round": 0,
+    "seconds": 5.02192328509409,
+    "cpu_seconds": 4.684848999999996,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "candidate",
+    "round": 0,
+    "seconds": 5.077734065009281,
+    "cpu_seconds": 4.699807,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "candidate",
+    "round": 1,
+    "seconds": 5.052291225059889,
+    "cpu_seconds": 4.715968000000002,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "interpreter",
+    "round": 1,
+    "seconds": 4.957226536003873,
+    "cpu_seconds": 4.619211000000002,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "interpreter",
+    "round": 2,
+    "seconds": 5.165722270961851,
+    "cpu_seconds": 4.816074,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "candidate",
+    "round": 2,
+    "seconds": 5.12671748700086,
+    "cpu_seconds": 4.781267999999997,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  }
+]

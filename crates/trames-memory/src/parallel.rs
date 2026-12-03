@@ -360,7 +360,6 @@ impl Frame {
             && !self.permissions.execute
             && !self.has_backing
             && self.direct
-            && self.charge.write_ready()
             && self.private_access & PrivateMode::Exclusive as u8 != 0
         {
             if let Some(page) = self.bytes.mutable() {
@@ -482,6 +481,7 @@ pub(super) struct Snapshot {
     fast_reads: bool,
     striped_tlb_epoch: AtomicU64,
     striped_anonymous_epoch: AtomicU64,
+    prepared_raw: std::sync::atomic::AtomicBool,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -525,6 +525,21 @@ pub struct InterpreterRead {
     frame: std::ptr::NonNull<Frame>,
     mode: PrivateMode,
     raw: bool,
+    direct_read: Option<std::ptr::NonNull<ReadLease>>,
+}
+#[derive(Default)]
+struct ReadLease {
+    // Worker-local, initialized only after the zero has materialized. None is a
+    // permanent opaque/hardware decline, not an empty logical zero pointer.
+    reader: std::cell::OnceCell<Option<Arc<page::ReadDescriptor>>>,
+}
+impl ReadLease {
+    fn pointer(&self, storage: &page::MutablePage) -> Option<*const u8> {
+        self.reader
+            .get_or_init(|| storage.read_descriptor())
+            .as_ref()?
+            .pointer()
+    }
 }
 /// The original mm's all-generation View lifetime and optional idle waiters.
 /// The readiness object is allocated only when a real retirement must wait.
@@ -533,7 +548,7 @@ pub(super) struct Users {
     count: std::sync::atomic::AtomicUsize,
     idle: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
 }
-/// Send, with worker-local translations; never Sync and never retains Arc data.
+/// Send, with worker-local translations and read leases; never Sync.
 pub struct View {
     nodes: vma_policy::NodePolicies,
     snapshot: Arc<Snapshot>,
@@ -546,6 +561,7 @@ pub struct View {
     hardware_mode: bool,
     raw_enabled: bool,
     raw_writes: std::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
+    read_leases: std::cell::RefCell<BTreeMap<usize, Box<ReadLease>>>,
     interpreter_scope: Option<crate::InterpreterScope>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
@@ -600,6 +616,7 @@ impl View {
             hardware_mode: false,
             raw_enabled: false,
             raw_writes: Default::default(),
+            read_leases: Default::default(),
             interpreter_scope: None,
             translations,
         }
@@ -688,9 +705,9 @@ impl View {
             let snapshot = &first.snapshot;
             let anonymous_epoch = snapshot.anonymous.frame_generation();
             let epoch = snapshot.tlb_epoch.load(Ordering::Relaxed);
-            if snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
-                || snapshot.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch
-            {
+            let full = snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
+                || snapshot.prepared_raw.load(Ordering::Relaxed) != RAW;
+            if full || snapshot.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch {
                 let mut changed = false;
                 let mut invalidate = |base| {
                     changed = true;
@@ -702,16 +719,20 @@ impl View {
                 };
                 // SAFETY: original complete idle/physical-private admission.
                 unsafe {
-                    for frame in snapshot.frames.iter() {
-                        if if RAW {
-                            frame.prepare_raw()
-                        } else {
-                            frame.prepare_stripes()
-                        } {
-                            invalidate(frame.base);
+                    if full {
+                        for frame in snapshot.frames.iter() {
+                            if if RAW {
+                                frame.prepare_raw()
+                            } else {
+                                frame.prepare_stripes()
+                            } {
+                                invalidate(frame.base);
+                            }
                         }
                     }
-                    snapshot.anonymous.prepare_backend::<RAW>(&mut invalidate);
+                    snapshot
+                        .anonymous
+                        .prepare_backend::<RAW>(full, &mut invalidate);
                 }
                 let epoch = if changed {
                     // SAFETY: every affected active cell was cleared; cached
@@ -722,6 +743,7 @@ impl View {
                 } else {
                     epoch
                 };
+                snapshot.prepared_raw.store(RAW, Ordering::Relaxed);
                 snapshot.striped_tlb_epoch.store(epoch, Ordering::Relaxed);
                 snapshot
                     .striped_anonymous_epoch

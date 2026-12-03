@@ -1,0 +1,98 @@
+[
+  {
+    "label": "version-native-0",
+    "seconds": 0.1660201830090955
+  },
+  {
+    "label": "version-interpreter-0",
+    "seconds": 5.090557813062333
+  },
+  {
+    "label": "version-candidate-0",
+    "seconds": 4.635073025012389
+  },
+  {
+    "label": "version-candidate-1",
+    "seconds": 4.6846716300351545
+  },
+  {
+    "label": "version-interpreter-1",
+    "seconds": 5.539668245008215
+  },
+  {
+    "label": "version-native-1",
+    "seconds": 0.16899501392617822
+  },
+  {
+    "label": "version-native-2",
+    "seconds": 0.16896455606911331
+  },
+  {
+    "label": "version-interpreter-2",
+    "seconds": 5.237107370980084
+  },
+  {
+    "label": "version-candidate-2",
+    "seconds": 4.735039897030219
+  },
+  {
+    "label": "version-candidate-3",
+    "seconds": 4.785817108931951
+  },
+  {
+    "label": "version-interpreter-3",
+    "seconds": 5.08617555804085
+  },
+  {
+    "label": "version-native-3",
+    "seconds": 0.16970631305593997
+  },
+  {
+    "label": "version-native-4",
+    "seconds": 0.1699626020854339
+  },
+  {
+    "label": "version-interpreter-4",
+    "seconds": 5.137199806049466
+  },
+  {
+    "label": "version-candidate-4",
+    "seconds": 4.935706904041581
+  },
+  {
+    "label": "final-browser-native-0",
+    "seconds": 3.7809359510429204
+  },
+  {
+    "label": "final-browser-interpreter-0",
+    "seconds": 86.26042873505503
+  },
+  {
+    "label": "final-browser-candidate-0",
+    "seconds": 75.43638314702548
+  },
+  {
+    "label": "final-browser-candidate-1",
+    "seconds": 62.78057641198393
+  },
+  {
+    "label": "final-browser-interpreter-1",
+    "seconds": 64.57820910599548
+  },
+  {
+    "label": "final-browser-native-1",
+    "seconds": 3.7368082699831575
+  },
+  {
+    "label": "final-browser-native-2",
+    "seconds": 3.685495862038806
+  },
+  {
+    "label": "final-browser-interpreter-2",
+    "seconds": 68.50153058802243
+  },
+  {
+    "label": "final-browser-candidate-2",
+    "seconds": 67.63510334398597
+  }
+]

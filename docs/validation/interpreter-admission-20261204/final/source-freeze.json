@@ -1,0 +1,35 @@
+{
+  "heads": {
+    "product": "486372b1e1eff8349a72936f837f3b3a52c4ac6b",
+    "runtime": "f986498071f7a30be754903286a6824d4cca9d9d",
+    "cli": "be4f9a7de05904092ee4284905e57a92b7816307"
+  },
+  "sources": {
+    "crates/trames-interpreter/Cargo.toml": "bb9a55580ba9901564af29f22066e90c7e2773e2e5f4e7c8d6730f6f99464608",
+    "crates/trames-interpreter/src/cached.rs": "b6fa8d59d25fd0b09492f47fd266e8d4679ce745d4df816a4ab2f91b24f16b1a",
+    "crates/trames-interpreter/src/cached/backed_tests.rs": "127a0675edec942390322d6f047307669ac90759af5e8af0d1dcdf73a7718ff6",
+    "crates/trames-interpreter/src/cached/dispatch.rs": "bc0ea826bfdda030bc250ba8ab3d9b83559e7316e62a906ce7058d289000cc28",
+    "crates/trames-interpreter/src/data_tlb.rs": "51e5ab91d6bc552570fc17c5788ea72e89940eaf0c89e031a8ae43a0fd963268",
+    "crates/trames-interpreter/src/lib.rs": "0f8b1f1d88f4f95cd53239c454ca50943ec1b3acfd57432c7ac3d73eadca60ae",
+    "crates/trames-memory/Cargo.toml": "0de91184c264e3913c3b469cd005537c1dcf8deb1cd741073eefc566a2056ee2",
+    "crates/trames-memory/src/cpu_memory.rs": "df29eb54adfa303304a6f7804f10cf6db83cfd1717310ac3131128ca62a9f42b",
+    "crates/trames-memory/src/hardware_shared.rs": "0a4e2e9a2c8aac7648567d5ad6ac585290d3a5eac9432f01d89bdeb777622120",
+    "crates/trames-memory/src/parallel.rs": "212244d784b4028963bfc1e33749a5bad9d44aaa07b09af323866a71c931467e",
+    "crates/trames-memory/src/parallel/access.rs": "cc96a4f7594810dc1941cce7875590366cc35fc1dc666a1410c350c801392c95",
+    "crates/trames-memory/src/parallel/anonymous.rs": "cdec151c6950efa0b397a148d313528d97e75fcd3013efae28f460498b476be5",
+    "crates/trames-memory/src/parallel/commit.rs": "2ba841c315c9fb250f351e939529242c344ecbe7872bd9facda27590d74b2ca4",
+    "crates/trames-memory/src/parallel/page.rs": "601577e72c0eb8533a21ba89408441a3b45c2661eb2f9d9f9ac154432f23af27",
+    "crates/trames-memory/src/parallel/tests.rs": "65ebab103fbb09ee1748a0be0a60a01c074884985cb0515ea7b8e2d6b65e57a9",
+    "crates/trames-memory/src/parallel/translation.rs": "a562eb80b1c8c90a415ff3f0fd22e44807efdb2d5f2f0662531301fd3eec4201",
+    "crates/trames-interpreter/src/cached/shared.rs": "ee51bf598105e09ffad3e78cd8b6a131188766cf120272fa7b7e7cf336c8a0e0",
+    "docs/architecture/ordinary-reads.md": "af219c9d8e59af86310929b01e645409c66722484b7ed25b720149ffde5181d6",
+    "docs/architecture/shared-decoding.md": "6f5103cb3518aebc4991e86e388f988571fa505d65dc6ed9a0f7c798269d6552",
+    "docs/validation/interpreter-admission-20261204.md": "8aeeb793c3375d92a0a84467334ab542895540ba3f4e98c99decbfac1abcd663"
+  },
+  "baseline_frozen_runner": "zero-read-runner",
+  "baseline_interpreter_memory_runtime": "f986498071f7a30be754903286a6824d4cca9d9d",
+  "candidate": "admission-final-runner",
+  "production_features": "default; no cache-stats/interpreter-stats",
+  "execution": "ordinary cooperative interpreter, 4 CPUs, no JIT",
+  "diagnostic": "admission-final-diagnostics-runner"
+}

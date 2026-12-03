@@ -14,6 +14,8 @@ struct State<'a> {
     // page lookup; that lookup may reuse the current box. No old row/trace
     // pointer is accessed after switching, and nothing escapes run().
     page: *mut CodePage,
+    // Current row allocation; PC calculation need not select CodeRows storage.
+    origin: *const CompactInst,
     cache: &'a mut Cache,
     hot: [u16; 32],
     data: Option<&'a DataTlb>,
@@ -177,7 +179,7 @@ static ALL: [Handler; 64] = [
     tail_op::<4>,                    // 4
     tail_op::<5>,                    // 5
     tail_op::<6>,                    // 6
-    tail_op::<7>,                    // 7
+    tail_flags_branch::<7>,          // 7
     tail_op::<8>,                    // 8
     tail_op::<9>,                    // 9
     tail_op::<10>,                   // 10
@@ -223,7 +225,7 @@ static ALL: [Handler; 64] = [
     tail_op::<50>,                   // 50
     tail_op::<51>,                   // 51
     tail_checked::<52, false>,       // 52
-    tail_op::<53>,                   // 53
+    tail_flags_branch::<53>,         // 53
     tail_op::<54>,                   // 54
     tail_op::<55>,                   // 55
     tail_checked::<51, false>,       // 56
@@ -248,7 +250,7 @@ pub(super) fn run<M: CpuMemory>(
 ) -> TailExit {
     let (credit, retired) = quota;
     let slot = (cpu.pc as usize & 4095) / 4;
-    let inst = unsafe { (*page).instructions.as_mut_ptr() }.wrapping_add(slot);
+    let inst = unsafe { (&*page).instructions.as_ptr().cast_mut() }.wrapping_add(slot);
     let generation = unsafe { (*page).generation };
     let (kind, left, right) = cpu.condition_flags.parts();
     let mut hot = [u16::MAX; 32];
@@ -257,6 +259,7 @@ pub(super) fn run<M: CpuMemory>(
         memory: std::ptr::from_mut(memory).cast(),
         ops: &Provider::<M>::OPS,
         page,
+        origin: unsafe { (&*page).instructions.as_ptr() },
         cache,
         hot,
         data,
@@ -284,8 +287,7 @@ fn trace_len(inst: *const CompactInst, start: *const CompactInst) -> u64 {
 }
 #[inline(always)]
 fn pc(state: &State<'_>, inst: *const CompactInst) -> u64 {
-    unsafe { (*state.page).base }
-        .wrapping_add(trace_len(inst, unsafe { &mut *state.page }.instructions.as_ptr()) * 4)
+    unsafe { (*state.page).base }.wrapping_add(trace_len(inst, state.origin) * 4)
 }
 macro_rules! trace_next {
     ($c:ident, $i:expr, $start:ident, $s:ident, $rem:ident, $gen:ident, $flags:ident) => {{
@@ -301,6 +303,28 @@ macro_rules! trace_next {
         // reach dispatch. Guest words never contain or edit these host pointers.
         let handler = unsafe { *(&ALL).get_unchecked(row.tag as usize) };
         become handler($c, next, $start, $s, $rem, $gen, kind, left, right);
+    }};
+}
+// Private boundary-only argument convention: target bits, after-row pointer,
+// and a u16 trace length. Target bits are never dereferenced as a host pointer.
+// This keeps the compiler-required identical tail signature without a PC store.
+macro_rules! boundary {
+    ($c:ident, $after:expr, $start:ident, $s:ident, $rem:ident, $kind:ident, $left:ident, $right:ident, $target:expr) => {{
+        let after = $after;
+        let count = trace_len(after, $start);
+        debug_assert!(count <= 1024);
+        let target = std::ptr::without_provenance::<CompactInst>($target as usize);
+        become tail_boundary(
+            $c,
+            target,
+            after,
+            $s,
+            $rem,
+            count as u16,
+            $kind,
+            $left,
+            $right,
+        );
     }};
 }
 macro_rules! result {
@@ -415,17 +439,16 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
         let data = unsafe { state.data.unwrap_unchecked() };
         if let Some(value) = fusion::load_fast::<false>(cpu, &ins, form, data) {
             if fusion::load_taken(value, form) {
-                cpu.pc = pc(state, i).wrapping_add(4).wrapping_add(form.branch);
-                become tail_boundary(
+                boundary!(
                     c,
                     i.wrapping_add(2),
                     start,
                     s,
                     rem,
-                    generation,
                     kind,
                     left,
                     right,
+                    pc(state, i).wrapping_add(4).wrapping_add(form.branch)
                 );
             }
             trace_next!(c, i.wrapping_add(2), start, s, rem, generation, flags)
@@ -530,15 +553,6 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
         cpu.slot_write(ins.rd.index(), value);
         trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
     }
-    if matches!(TAG, 7 | 53) {
-        let ins = unsafe { (*i).expand::<TAG>(0) };
-        // A fast trace begins with >=1024 exact credit (or cooperative credit).
-        // A fused row cannot occupy the last page slot, so both words fit.
-        // Produce flags first; the separate tail consumes the branch condition.
-        let _ = cpu.execute_decoded::<PureMemory, TAG>(&ins, &mut PureMemory, 0, &mut flags, 0);
-        let (kind, left, right) = flags.parts();
-        become tail_flags_branch::<TAG>(c, i, start, s, rem, generation, kind, left, right);
-    }
     if TAG == 11 {
         let ins = unsafe { (*i).expand::<11>(0) };
         let Op::Select { condition, .. } = ins.op else {
@@ -571,8 +585,7 @@ extern "rust-preserve-none" fn tail_op<const TAG: usize>(
     let after = i.wrapping_add(count as usize);
     if matches!(TAG, 7 | 17..=21 | 26) && target != current_pc.wrapping_add(count * 4) {
         let (kind, left, right) = flags.parts();
-        cpu.pc = target;
-        become tail_boundary(c, after, start, s, rem, generation, kind, left, right);
+        boundary!(c, after, start, s, rem, kind, left, right, target);
     }
     trace_next!(c, after, start, s, rem, generation, flags)
 }
@@ -588,8 +601,13 @@ extern "rust-preserve-none" fn tail_flags_branch<const TAG: usize>(
     left: u64,
     right: u64,
 ) -> TailExit {
-    let flags = ConditionFlags::from_parts(kind, left, right);
+    let mut flags = ConditionFlags::from_parts(kind, left, right);
     let ins = unsafe { (*i).expand::<TAG>(0) };
+    let cpu = unsafe { &mut *c };
+    // This fast entry has ample credit; both fused words fit before the page
+    // sentinel. Exact final credit still uses execute_pure_cold.
+    let _ = cpu.execute_decoded::<PureMemory, TAG>(&ins, &mut PureMemory, 0, &mut flags, 0);
+    let (kind, left, right) = flags.parts();
     let (condition, offset) = match ins.op {
         Op::FlagsBranch {
             condition, offset, ..
@@ -599,19 +617,16 @@ extern "rust-preserve-none" fn tail_flags_branch<const TAG: usize>(
     };
     if flags.condition(condition as u32) {
         let state = unsafe { &*s };
-        unsafe {
-            (*c).pc = pc(state, i).wrapping_add(4).wrapping_add(offset);
-        }
-        become tail_boundary(
+        boundary!(
             c,
             i.wrapping_add(2),
             start,
             s,
             rem,
-            generation,
             kind,
             left,
             right,
+            pc(state, i).wrapping_add(4).wrapping_add(offset)
         );
     }
     trace_next!(c, i.wrapping_add(2), start, s, rem, generation, flags)
@@ -647,7 +662,6 @@ extern "rust-preserve-none" fn tail_select<const CHOOSE_LEFT: bool>(
     let flags = ConditionFlags::from_parts(kind, left, right);
     trace_next!(c, i.wrapping_add(1), start, s, rem, generation, flags)
 }
-#[cold]
 #[inline(never)]
 extern "rust-preserve-none" fn tail_boundary(
     c: *mut Cpu,
@@ -660,15 +674,15 @@ extern "rust-preserve-none" fn tail_boundary(
     left: u64,
     right: u64,
 ) -> TailExit {
-    let target = unsafe { (*c).pc };
+    let target = i.addr() as u64;
     let state = unsafe { &mut *s };
     let cpu = unsafe { &mut *c };
-    let count = trace_len(i, start);
+    let count = generation as u64;
     state.retired = state.retired.wrapping_add(count);
     let next_rem = rem.saturating_sub(count);
     let flags = ConditionFlags::from_parts(kind, left, right);
     let external = target & !4095 != unsafe { (*state.page).base };
-    let backward = target <= pc(state, i).wrapping_sub(4);
+    let backward = target <= pc(state, start).wrapping_sub(4);
     if (!state.cooperative || backward || external) && count >= rem {
         cpu.pc = target;
         cpu.condition_flags = flags;
@@ -681,65 +695,11 @@ extern "rust-preserve-none" fn tail_boundary(
         cpu.condition_flags = flags;
         return TailExit::Page(state.retired);
     }
-    let generation = if external {
-        if let Some(data) = state.data {
-            data.before_checked();
-        }
-        // Keep indices, not persistent raw pointers: a normal cache lookup can
-        // reborrow/reuse any CodePage. Derive a fresh pointer only after its tag
-        // and the canonical instruction identity have matched. All entries in
-        // this per-run table were selected with the same execution options.
-        let hot = hot_slot(target);
-        let slot = state.hot[hot];
-        let hit = if slot != u16::MAX {
-            let checked = unsafe { (state.ops.identity)(state.memory) };
-            state.cache.slots[slot as usize]
-                .as_deref_mut()
-                .and_then(|page| {
-                    (page.base == target & !4095 && page.checked == checked)
-                        .then(|| std::ptr::from_mut(page))
-                })
-        } else {
-            None
-        };
-        if let Some(page) = hit {
-            state.cache.recent[slot as usize / WAYS] = (slot as usize % WAYS) as u8;
-            state.cache.stats.lookups += 1;
-            state.page = page;
-        } else {
-            // Settle the old trace before the cache can evict its page. Misses
-            // retain the original execute-permission/page-identity checks.
-            match unsafe {
-                (state.ops.page)(
-                    state.memory,
-                    state.cache,
-                    target,
-                    state.data.is_some(),
-                    cpu.execution.interpreter_cached_extensions,
-                    cpu.execution.interpreter_fusion,
-                )
-            } {
-                Ok(page) => {
-                    state.page = page;
-                    state.hot[hot] = state.cache.last_slot;
-                }
-                Err(error) => {
-                    cpu.pc = target;
-                    cpu.condition_flags = flags;
-                    return TailExit::Stop(
-                        cpu.slice_fault(CpuFault::Memory { pc: target, error }, state.retired),
-                    );
-                }
-            }
-        }
-        unsafe { (*state.page).generation }
-    } else {
-        generation
-    };
-    let next = unsafe { &mut *state.page }
-        .instructions
-        .as_mut_ptr()
-        .wrapping_add((target as usize & 4095) / 4);
+    if external {
+        become tail_external(c, i, start, s, next_rem, 0, kind, left, right);
+    }
+    let generation = unsafe { (*state.page).generation };
+    let next = state.origin.wrapping_add((target as usize & 4095) / 4);
     if !state.cooperative && next_rem < 1024 {
         become tail_exact_drain(c, next, next, s, next_rem, generation, kind, left, right);
     }
@@ -751,23 +711,99 @@ extern "rust-preserve-none" fn tail_boundary(
 }
 #[cold]
 #[inline(never)]
+extern "rust-preserve-none" fn tail_external(
+    c: *mut Cpu,
+    i: *const CompactInst,
+    _start: *const CompactInst,
+    s: *mut State<'_>,
+    rem: u64,
+    _generation: u16,
+    kind: u32,
+    left: u64,
+    right: u64,
+) -> TailExit {
+    let target = i.addr() as u64;
+    let state = unsafe { &mut *s };
+    let cpu = unsafe { &mut *c };
+    let flags = ConditionFlags::from_parts(kind, left, right);
+    if let Some(data) = state.data {
+        data.before_checked();
+    }
+    // Keep indices, not persistent raw pointers: a normal cache lookup can
+    // reborrow/reuse any CodePage. Derive a fresh pointer only after its tag
+    // and the canonical instruction identity have matched. All entries in
+    // this per-run table were selected with the same execution options.
+    let hot = hot_slot(target);
+    let slot = state.hot[hot];
+    let hit = if slot != u16::MAX {
+        let checked = unsafe { (state.ops.identity)(state.memory) };
+        state.cache.slots[slot as usize]
+            .as_deref_mut()
+            .and_then(|page| {
+                if page.base == target & !4095 && page.checked == checked {
+                    page.adopt_shared();
+                    Some(std::ptr::from_mut(page))
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+    if let Some(page) = hit {
+        state.cache.recent[slot as usize / WAYS] = (slot as usize % WAYS) as u8;
+        state.cache.stats.lookups += 1;
+        state.page = page;
+    } else {
+        // Settle the old trace before the cache can evict its page. Misses
+        // retain the original execute-permission/page-identity checks.
+        match unsafe {
+            (state.ops.page)(
+                state.memory,
+                state.cache,
+                target,
+                state.data.is_some(),
+                cpu.execution.interpreter_cached_extensions,
+                cpu.execution.interpreter_fusion,
+            )
+        } {
+            Ok(page) => {
+                state.page = page;
+                state.hot[hot] = state.cache.last_slot;
+            }
+            Err(error) => {
+                cpu.pc = target;
+                cpu.condition_flags = flags;
+                return TailExit::Stop(
+                    cpu.slice_fault(CpuFault::Memory { pc: target, error }, state.retired),
+                );
+            }
+        }
+    }
+    state.origin = unsafe { (&*state.page).instructions.as_ptr() };
+    let generation = unsafe { (*state.page).generation };
+    let next = state.origin.wrapping_add((target as usize & 4095) / 4);
+    if !state.cooperative && rem < 1024 {
+        become tail_exact_drain(c, next, next, s, rem, generation, kind, left, right);
+    }
+    trace_next!(c, next, next, s, rem, generation, flags)
+}
+#[cold]
+#[inline(never)]
 extern "rust-preserve-none" fn tail_end(
     c: *mut Cpu,
     i: *const CompactInst,
     start: *const CompactInst,
     s: *mut State<'_>,
     rem: u64,
-    generation: u16,
+    _generation: u16,
     kind: u32,
     left: u64,
     right: u64,
 ) -> TailExit {
     let state = unsafe { &*s };
     let target = unsafe { (*state.page).base }.wrapping_add(4096);
-    unsafe {
-        (*c).pc = target;
-    }
-    become tail_boundary(c, i, start, s, rem, generation, kind, left, right);
+    boundary!(c, i, start, s, rem, kind, left, right, target);
 }
 #[cold]
 #[inline(never)]
@@ -808,11 +844,26 @@ extern "rust-preserve-none" fn tail_decode(
             state.retired + trace_len(i, start),
         ));
     }
+    // A shared immutable publication may replace this worker's local rows.
+    // Settle old pointers before dropping that allocation and starting anew.
+    if unsafe { (*state.page).sharing.as_ref() }.is_some_and(|ticket| ticket.rows.get().is_some()) {
+        let count = trace_len(i, start);
+        state.retired = state.retired.wrapping_add(count);
+        let rem = rem.saturating_sub(count);
+        unsafe {
+            (*state.page).adopt_shared();
+        }
+        state.origin = unsafe { (&*state.page).instructions.as_ptr() };
+        let generation = unsafe { (*state.page).generation };
+        let next = state.origin.wrapping_add(slot);
+        if !state.cooperative && rem < 1024 {
+            become tail_exact_drain(c, next, next, s, rem, generation, kind, left, right);
+        }
+        let flags = ConditionFlags::from_parts(kind, left, right);
+        trace_next!(c, next, next, s, rem, generation, flags)
+    }
     // Refresh the byte-access grant after the cold mutable code-page borrow.
-    let next = unsafe { &mut *state.page }
-        .instructions
-        .as_mut_ptr()
-        .wrapping_add(slot);
+    let next = state.origin.wrapping_add(slot);
     let flags = ConditionFlags::from_parts(kind, left, right);
     trace_next!(c, next, start, s, rem, generation, flags)
 }
@@ -862,17 +913,16 @@ extern "rust-preserve-none" fn tail_read_op<const TAG: usize>(
         become tail_checked::<TAG, true>(c, i, start, s, rem, generation, kind, left, right);
     }
     if let Some(target) = target {
-        cpu.pc = target;
-        become tail_boundary(
+        boundary!(
             c,
             i.wrapping_add(count),
             start,
             s,
             rem,
-            generation,
             kind,
             left,
             right,
+            target
         );
     }
     trace_next!(c, i.wrapping_add(count), start, s, rem, generation, flags)
@@ -1158,10 +1208,14 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
     if TAG == 52 {
         *state.cache.fallback_words.entry(ins.word).or_default() += 1;
     }
+    #[cfg(feature = "cache-stats")]
+    if matches!(TAG, 24 | 25) {
+        state.cache.checked_kinds[TAG - 24] += 1;
+    }
     if let Some(data) = state.data {
-        if matches!(TAG, 24 | 25) {
+        if TAG == 25 {
             data.clear();
-        } else if matches!(TAG, 22 | 23 | 50 | 51 | 54 | 55)
+        } else if matches!(TAG, 22 | 23 | 24 | 50 | 51 | 54 | 55)
             || matches!(ins.op, Op::FallbackPure { memory: true, .. })
         {
             data.before_checked();
@@ -1277,12 +1331,11 @@ extern "rust-preserve-none" fn tail_checked<const TAG: usize, const FILL: bool>(
     let after = i.wrapping_add(count as usize);
     // Pure fallbacks include compatibility branches. Only sequential results
     // may stay in the trace; code-sync exits were handled above.
-    if matches!(TAG, 24 | 25)
-        || (matches!(TAG, 52 | 54) && target != current_pc.wrapping_add(count * 4))
-    {
+    // TAG 24 is only a PC-relative literal load/prefetch. Like other ordinary
+    // loads it preserves stable loans and always continues sequentially.
+    if TAG == 25 || (matches!(TAG, 52 | 54) && target != current_pc.wrapping_add(count * 4)) {
         let (kind, left, right) = flags.parts();
-        cpu.pc = target;
-        become tail_boundary(c, after, start, s, rem, generation, kind, left, right);
+        boundary!(c, after, start, s, rem, kind, left, right, target);
     }
     trace_next!(c, after, start, s, rem, generation, flags)
 }

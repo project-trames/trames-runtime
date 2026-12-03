@@ -137,6 +137,94 @@ fn source(words: &[u32], file: &Arc<FilePage>) -> Memory {
     m
 }
 #[test]
+fn literal_reads_preserve_stable_raw_and_metadata_read_rows() {
+    for backed in [false, true] {
+        for literal in [
+            0x18000002u32,
+            0x58000002,
+            0x98000002,
+            0x1c000002,
+            0x5c000002,
+            0x9c000002,
+            0xd8000002,
+        ] {
+            let words = [0xf9400020, literal | (63 << 5), 0xf9400023, 0xd4000001];
+            let file = FilePage::new();
+            let fixture = || {
+                let mut memory = source(&words, &file);
+                if !backed {
+                    memory.unmap(0x2000, PAGE_SIZE).unwrap();
+                    memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+                    memory.write_array(0x2000, 77u64.to_le_bytes()).unwrap();
+                }
+                memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+                memory.write_array(0x1100, u128::MAX.to_le_bytes()).unwrap();
+                memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+                memory
+            };
+            let mut memory = fixture();
+            let mut oracle_memory = fixture();
+            let mut oracle = Cpu::new(0x1000, 0);
+            oracle.set_x(1, 0x2000);
+            for _ in 0..4 {
+                oracle.step(&mut oracle_memory).unwrap();
+            }
+            let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+            assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+            let mut engine = crate::Engine::default();
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(1, 0x2000);
+            assert!(matches!(
+                cpu.run_with_engine(&mut engine, &mut view, 4096),
+                SliceOutcome::Syscall { instructions: 4 }
+            ));
+            assert_eq!(cpu.architectural_state(), oracle.architectural_state());
+            let data = engine.decoded.data.as_ref().unwrap();
+            assert_eq!(
+                data.admissions.get(),
+                usize::from(!backed),
+                "literal={literal:x} backed={backed}"
+            );
+            if backed {
+                assert_eq!(data.cached_read_hits.get(), 1);
+            } else {
+                assert!(data.lookup::<8, false>(0x2000).is_some());
+            }
+        }
+    }
+}
+#[test]
+fn literal_faults_and_final_credit_match_the_single_step_oracle() {
+    for instruction in [0x58010002u32, 0xdc010002, 0xd8010002] {
+        for budget in [1, 2, 3, 4096] {
+            let file = FilePage::new();
+            let mut memory = source(&[0xf9400020, instruction, 0xd4000001], &file);
+            memory.unmap(0x2000, PAGE_SIZE).unwrap();
+            memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            // The literal at 0x1004 reaches unmapped 0x3004. Reserved vector
+            // encodings must fault before reading; prefetch must not fault.
+            memory.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
+            let mut oracle_memory = memory.clone();
+            let mut oracle = Cpu::new(0x1000, 0);
+            oracle.set_x(1, 0x2000);
+            let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+            assert!(unsafe { trames_memory::parallel::View::try_private_epoch(&mut [&mut view]) });
+            let mut cpu = Cpu::new(0x1000, 0);
+            cpu.set_x(1, 0x2000);
+            let mut engine = crate::Engine::default();
+            loop {
+                let actual = cpu.run_with_engine(&mut engine, &mut view, budget);
+                let expected = oracle.run_reference(&mut oracle_memory, budget);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                assert_eq!(cpu.architectural_state(), oracle.architectural_state());
+                if !matches!(actual, SliceOutcome::Yield { .. }) {
+                    break;
+                }
+            }
+        }
+    }
+}
+#[test]
 fn backed_scalar_vector_and_pair_reads_keep_exact_faults_budgets_and_tagged_addresses() {
     for (word, _size) in [
         (0x39400020, 1),

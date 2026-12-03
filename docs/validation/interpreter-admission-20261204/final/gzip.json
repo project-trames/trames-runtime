@@ -1,0 +1,65 @@
+[
+  {
+    "lane": "native",
+    "round": 0,
+    "seconds": 0.33668860397301614,
+    "cpu_seconds": 0.3353620000000035,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "interpreter",
+    "round": 0,
+    "seconds": 5.086494871065952,
+    "cpu_seconds": 4.725906999999998,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "candidate",
+    "round": 0,
+    "seconds": 4.974384573055431,
+    "cpu_seconds": 4.624872000000003,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "candidate",
+    "round": 1,
+    "seconds": 4.9344761919928715,
+    "cpu_seconds": 4.58765899999999,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "interpreter",
+    "round": 1,
+    "seconds": 5.045417918008752,
+    "cpu_seconds": 4.697236999999994,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "native",
+    "round": 1,
+    "seconds": 0.33201764593832195,
+    "cpu_seconds": 0.3316430000000068,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "native",
+    "round": 2,
+    "seconds": 0.33337888994719833,
+    "cpu_seconds": 0.3324379999999998,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "interpreter",
+    "round": 2,
+    "seconds": 5.0520249280380085,
+    "cpu_seconds": 4.702235000000009,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  },
+  {
+    "lane": "candidate",
+    "round": 2,
+    "seconds": 4.939471790916286,
+    "cpu_seconds": 4.609394000000002,
+    "output_sha256": "c3d69c99b58b9520331eaefa269dba5dda7a96bdbe105ec8af4c6171335f3de1"
+  }
+]

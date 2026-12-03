@@ -15,7 +15,11 @@ fn page_access_guard(
 ) -> page::Guard<'_> {
     let storage = bytes.mutable().expect("mutable page");
     let mode = private as u8 & private_access;
-    if read && raw && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
+    if read
+        && raw
+        && private_access & PrivateMode::Exclusive as u8 != 0
+        && storage.supports_raw_read()
+    {
         unsafe { storage.raw_read_borrow(offset, len) }
     } else if mode != 0 {
         // SAFETY: original admitted exclusive/immutable ownership and frame bits.
@@ -27,6 +31,27 @@ fn page_access_guard(
     }
 }
 
+#[cfg(feature = "interpreter-stats")]
+mod read_stats {
+    use std::cell::Cell;
+    struct Counters([Cell<u64>; 16]);
+    impl Drop for Counters {
+        fn drop(&mut self) {
+            eprintln!("interpreter-read-routes constant={} raw={} private={} locked_file={} locked_zero={} locked_ram={} other={}",
+                self.0[0].get(), self.0[1].get(), self.0[2].get(), self.0[3].get(), self.0[4].get(), self.0[5].get(), self.0[6].get());
+            eprintln!("interpreter-read-declines no_epoch={} ownership={} backing={} zero={} monitored={} unprepared={} geometry={}", self.0[7].get(),self.0[8].get(),self.0[9].get(),self.0[10].get(),self.0[11].get(),self.0[12].get(),self.0[13].get());
+            eprintln!(
+                "interpreter-read-pinned hits={} zero_hits={}",
+                self.0[14].get(),
+                self.0[15].get()
+            );
+        }
+    }
+    thread_local! { static COUNTERS: Counters = Counters(std::array::from_fn(|_| Cell::new(0))); }
+    pub(super) fn note(slot: usize) {
+        COUNTERS.with(|c| c.0[slot].set(c.0[slot].get() + 1));
+    }
+}
 impl InterpreterRead {
     /// Copy a reached operand without repeating translation or immutable checks.
     /// False leaves the output untouched and requires a canonical checked read.
@@ -43,7 +68,7 @@ impl InterpreterRead {
         }
         .is_some()
     }
-    /// Read a reached operand directly under its original ownership guard.
+    /// Read a reached operand directly within its original checked access boundary.
     /// None never invokes the operation and requires a canonical checked read.
     /// # Safety
     /// The same View/scope and in-page bounds as `copy` must remain live. The
@@ -64,6 +89,61 @@ impl InterpreterRead {
         }
         if !frame.backed {
             frame.charge.note_zero_read();
+        }
+        if let Some(reader) = self.direct_read {
+            // SAFETY: this exporting View owns the descriptor chain and Frame.
+            // Exact raw observations can race guarded guest writers; they cannot
+            // alter a host borrow or its bounds/metadata. See ordinary-reads.md.
+            let storage = frame.bytes.mutable().expect("leased mutable storage");
+            let zero = storage.zero_read_pointer();
+            if let Some(pointer) = zero.or_else(|| unsafe { reader.as_ref() }.pointer(storage)) {
+                #[cfg(feature = "interpreter-stats")]
+                read_stats::note(if zero.is_some() { 15 } else { 14 });
+                return Some(operation(pointer.wrapping_add(offset)));
+            }
+        }
+        #[cfg(feature = "interpreter-stats")]
+        {
+            let slot = if frame.bytes.constant.is_some() {
+                0
+            } else if let Some(storage) = frame.bytes.mutable() {
+                if self.raw
+                    && frame.private_access & PrivateMode::Exclusive as u8 != 0
+                    && storage.supports_raw()
+                {
+                    1
+                } else if self.mode as u8 & frame.private_access != 0 {
+                    2
+                } else if frame.backed {
+                    3
+                } else if storage.unmaterialized_zero() {
+                    4
+                } else {
+                    5
+                }
+            } else {
+                6
+            };
+            if slot == 5 || slot == 4 {
+                let page = frame.bytes.mutable().unwrap();
+                let reason = if !self.raw {
+                    7
+                } else if frame.private_access & PrivateMode::Exclusive as u8 == 0 {
+                    8
+                } else if frame.has_backing {
+                    9
+                } else if page.unmaterialized_zero() {
+                    10
+                } else if page.has_reservations() {
+                    11
+                } else if !page.raw_compatible() {
+                    12
+                } else {
+                    13
+                };
+                read_stats::note(reason);
+            }
+            read_stats::note(slot);
         }
         if let Some(bytes) = &frame.bytes.constant {
             Some(operation(bytes.as_ptr().wrapping_add(offset)))
@@ -631,6 +711,23 @@ impl CpuMemory for View {
         {
             return None;
         }
+        let already_unlocked = self.private_mode as u8 & frame.private_access != 0
+            || (self.raw_enabled
+                && frame.private_access & PrivateMode::Exclusive as u8 != 0
+                && frame
+                    .bytes
+                    .mutable()
+                    .is_some_and(|storage| storage.supports_raw()));
+        let direct_read = if !self.hardware_mode && !already_unlocked {
+            frame.bytes.mutable().map(|storage| {
+                let key = Arc::as_ptr(storage) as usize;
+                let mut leases = self.read_leases.borrow_mut();
+                let reader = leases.entry(key).or_default();
+                std::ptr::NonNull::from(reader.as_ref())
+            })
+        } else {
+            None
+        };
         // A prior canonical read resolved source/EOF errors and loaded this
         // immutable snapshot's page. Keep its frame, not a relocatable byte loan.
         // This also covers shared guarded RAM and writable zero pages: each
@@ -639,6 +736,7 @@ impl CpuMemory for View {
             frame: std::ptr::NonNull::from(frame),
             mode: self.private_mode,
             raw: self.raw_enabled,
+            direct_read,
         })
     }
 
@@ -1287,6 +1385,25 @@ impl CpuMemory for View {
             None, // backing_revision is immutable in this borrowed snapshot
             self.snapshot.external_code.then(backing::external_epoch),
         ]))
+    }
+    fn instruction_sharing_identity(&self, address: u64) -> Option<(u64, u64)> {
+        if self.hardware_mode || self.userfaults_active() {
+            return None;
+        }
+        let frame = self.frame(address, Access::Execute).ok()?;
+        if frame.permissions.write {
+            return None;
+        }
+        let id = if frame.bytes.constant.is_some() {
+            frame.bytes.identity
+        } else {
+            let page = frame.bytes.mutable()?;
+            if !page.owns_private_storage() {
+                return None;
+            }
+            page.identity
+        };
+        Some((id, frame.bytes.instruction_revision()))
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
         (

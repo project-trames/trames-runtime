@@ -2145,6 +2145,8 @@ mod fork_tests {
 /// # Safety
 /// Current CPU page/extent loan covers N initialized bytes; no Rust guest byte
 /// reference exists. Other architectures require the original exclusive guard.
+/// AArch64 read-only pinned observations may use the guarded-writer exception
+/// documented in docs/architecture/ordinary-reads.md; no guest reference is made.
 #[inline(always)]
 pub unsafe fn read_guest_array<const N: usize>(pointer: *const u8) -> [u8; N] {
     unsafe { raw::read_array(pointer) }

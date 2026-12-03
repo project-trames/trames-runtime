@@ -759,6 +759,42 @@ mod tests {
         assert!(Arc::ptr_eq(&storage, &again));
     }
     #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn ordinary_reader_pins_old_storage_and_redirects_on_hardware_export() {
+        let page = SharedPage::new([73; PAGE_SIZE as usize]);
+        let reader = page.read_descriptor().unwrap();
+        let old = reader.pointer().unwrap();
+        let storage = Arc::new(Storage {
+            bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+            borrows: AtomicUsize::new(0),
+        });
+        unsafe {
+            page.export_hardware(|bytes| {
+                std::ptr::copy_nonoverlapping(
+                    bytes.unwrap().as_ptr(),
+                    storage.pointer(),
+                    PAGE_SIZE as usize,
+                );
+                Ok(storage.clone())
+            })
+        }
+        .unwrap();
+        assert!(reader.pointer().is_none());
+        assert_eq!(
+            unsafe { crate::raw::read_array::<8>(old) },
+            [73; 8],
+            "in-flight old reads retain their exact allocation"
+        );
+        assert!(
+            page.read_descriptor().is_none(),
+            "hardware reads retain their gate"
+        );
+        assert_eq!(storage.borrows.load(Ordering::Relaxed), 0);
+        drop(reader);
+        page.with_read(0, 8, |b| assert_eq!(b, [73; 8]));
+        assert_eq!(storage.borrows.load(Ordering::Relaxed), 0);
+    }
+    #[test]
     fn canonical_export_gates_reads_writes_and_releases_region_ownership() {
         let page = SharedPage::new([73; PAGE_SIZE as usize]);
         let storage = Arc::new(Storage {

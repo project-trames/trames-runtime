@@ -34,7 +34,11 @@ impl Entry {
 #[derive(Debug)]
 pub(super) struct DataTlb {
     #[cfg(feature = "cache-stats")]
-    stats: [Cell<u64>; 12],
+    stats: [Cell<u64>; 21],
+    #[cfg(feature = "cache-stats")]
+    shadow: Box<[Cell<u64>; SLOTS * 6]>,
+    #[cfg(feature = "cache-stats")]
+    ended: Box<[Cell<u64>; SLOTS * 2]>,
     rows: Box<[Cell<Entry>; SLOTS * 2]>,
     filled: RefCell<Vec<u16>>,
     written: RefCell<Vec<u16>>,
@@ -69,6 +73,10 @@ impl Default for DataTlb {
         Self {
             #[cfg(feature = "cache-stats")]
             stats: std::array::from_fn(|_| Cell::new(0)),
+            #[cfg(feature = "cache-stats")]
+            shadow: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
+            #[cfg(feature = "cache-stats")]
+            ended: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
             rows: Box::new(std::array::from_fn(|_| Cell::new(Entry::EMPTY))),
             filled: RefCell::new(Vec::with_capacity(SLOTS)),
             written: RefCell::new(Vec::with_capacity(SLOTS)),
@@ -117,6 +125,14 @@ impl DataTlb {
         if row.tag != clean & !4095 {
             let bucket = if WRITE { 8 } else { 6 } + usize::from(row.tag != EMPTY);
             self.stats[bucket].set(self.stats[bucket].get() + 1);
+            let shadow = Self::shadow_slot(clean, usize::from(WRITE));
+            if self.shadow[shadow].get() == clean & !4095 {
+                let bucket = 15 + usize::from(WRITE);
+                self.stats[bucket].set(self.stats[bucket].get() + 1);
+            }
+            if WRITE && row.tag == EMPTY && self.ended[shadow - SLOTS * 2].get() == clean & !4095 {
+                self.stats[18].set(self.stats[18].get() + 1);
+            }
         }
         let delta = clean.wrapping_sub(row.tag);
         let check = if bytes == 1 {
@@ -124,6 +140,11 @@ impl DataTlb {
         } else {
             (delta & 0x7fff_ffff_ffff_ffff).wrapping_add((bytes as u64).wrapping_sub(1))
         };
+        #[cfg(feature = "cache-stats")]
+        if check < 4096 {
+            let bucket = 19 + usize::from(WRITE);
+            self.stats[bucket].set(self.stats[bucket].get() + 1);
+        }
         (check < 4096).then(|| row.pointer.wrapping_byte_add(clean as usize))
     }
     pub fn clear(&self) {
@@ -137,6 +158,10 @@ impl DataTlb {
             );
         }
         self.end_writes();
+        #[cfg(feature = "cache-stats")]
+        for cell in self.shadow.iter().chain(self.ended.iter()) {
+            cell.set(EMPTY);
+        }
         for slot in self.filled.borrow_mut().drain(..) {
             self.rows[slot as usize].set(Entry::EMPTY);
         }
@@ -159,7 +184,16 @@ impl DataTlb {
             self.stats[10].set(self.stats[10].get() + 1);
             self.stats[11].set(self.stats[11].get() + self.written.borrow().len() as u64);
         }
+        #[cfg(feature = "cache-stats")]
+        for row in &self.shadow[SLOTS * 2..SLOTS * 4] {
+            row.set(EMPTY);
+        }
         for slot in self.written.borrow_mut().drain(..) {
+            #[cfg(feature = "cache-stats")]
+            {
+                let base = self.rows[slot as usize].get().tag;
+                self.ended[Self::shadow_slot(base, 0)].set(base);
+            }
             unsafe {
                 self.writers[slot as usize - SLOTS]
                     .replace(trames_memory::PageWriter::NONE)
@@ -197,12 +231,20 @@ impl DataTlb {
         let clean = address & 0x00ff_ffff_ffff_ffff;
         (((clean >> 12) ^ (clean >> 21)) as usize) & (SLOTS - 1)
     }
+    #[cfg(feature = "cache-stats")]
+    fn shadow_slot(address: u64, bank: usize) -> usize {
+        let clean = address & 0x00ff_ffff_ffff_ffff;
+        (((clean >> 12) ^ (clean >> 21)) as usize & (SLOTS * 2 - 1)) + bank * SLOTS * 2
+    }
     pub fn has_read(&self, address: u64) -> bool {
         self.reads[Self::read_slot(address)].get().base == address & 0x00ff_ffff_ffff_f000
     }
     pub fn admit_read(&self, address: u64, reader: trames_memory::InterpreterRead) {
         #[cfg(feature = "cache-stats")]
-        self.stats[4].set(self.stats[4].get() + 1);
+        {
+            self.stats[4].set(self.stats[4].get() + 1);
+            self.shadow[Self::shadow_slot(address, 2)].set(address & 0x00ff_ffff_ffff_f000);
+        }
         let slot = Self::read_slot(address);
         if self.reads[slot].get().base == EMPTY {
             self.read_filled.borrow_mut().push(slot as u16);
@@ -222,6 +264,16 @@ impl DataTlb {
         let row = self.reads[Self::read_slot(address)].get();
         let offset = (address & 0x00ff_ffff_ffff_ffff).wrapping_sub(row.base);
         if offset >= 4096 || bytes > 4096 - offset as usize {
+            #[cfg(feature = "cache-stats")]
+            {
+                let bucket = 12 + usize::from(row.base != EMPTY);
+                self.stats[bucket].set(self.stats[bucket].get() + 1);
+                if self.shadow[Self::shadow_slot(address, 2)].get()
+                    == address & 0x00ff_ffff_ffff_f000
+                {
+                    self.stats[17].set(self.stats[17].get() + 1);
+                }
+            }
             return None;
         }
         // SAFETY: scope-validated CPU Loan retains the Frame; the in-page
@@ -232,8 +284,9 @@ impl DataTlb {
                 .with_read(offset as usize, bytes, operation)
         };
         #[cfg(feature = "cache-stats")]
-        if read.is_some() {
-            self.stats[5].set(self.stats[5].get() + 1);
+        {
+            let bucket = if read.is_some() { 5 } else { 14 };
+            self.stats[bucket].set(self.stats[bucket].get() + 1);
         }
         #[cfg(test)]
         if read.is_some() {
@@ -262,6 +315,8 @@ impl DataTlb {
             if pointer.is_null() {
                 continue;
             }
+            #[cfg(feature = "cache-stats")]
+            self.shadow[Self::shadow_slot(page.base, usize::from(index >= SLOTS))].set(page.base);
             if self.rows[index].get().tag == EMPTY {
                 let filled = if index < SLOTS {
                     &self.filled
@@ -321,7 +376,7 @@ impl Drop for Loan {
 impl Drop for DataTlb {
     fn drop(&mut self) {
         eprintln!(
-            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={} read_admits={} cached_read_hits={} read_empty={} read_conflict={} write_empty={} write_conflict={} write_ends={} write_ended_rows={}",
+            "interpreter-data-tlb clears={} cleared_rows={} admits={} unstable_admits={} read_admits={} cached_read_hits={} read_empty={} read_conflict={} write_empty={} write_conflict={} write_ends={} write_ended_rows={} reader_empty={} reader_conflict={} reader_denied={} read_double_saved={} write_double_saved={} reader_double_saved={} write_after_end={} raw_read_hits={} raw_write_hits={}",
             self.stats[0].get(),
             self.stats[1].get(),
             self.stats[2].get(),
@@ -333,7 +388,16 @@ impl Drop for DataTlb {
             self.stats[8].get(),
             self.stats[9].get(),
             self.stats[10].get(),
-            self.stats[11].get()
+            self.stats[11].get(),
+            self.stats[12].get(),
+            self.stats[13].get(),
+            self.stats[14].get(),
+            self.stats[15].get(),
+            self.stats[16].get(),
+            self.stats[17].get(),
+            self.stats[18].get(),
+            self.stats[19].get(),
+            self.stats[20].get()
         );
     }
 }

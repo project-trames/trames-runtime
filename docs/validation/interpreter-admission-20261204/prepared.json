@@ -1,0 +1,8 @@
+{
+  "platform": "Linux-7.0.0-44-generic-aarch64-with-glibc2.39",
+  "logical_cpus": 6,
+  "backend_affinity": "0-3",
+  "browser_affinity": "4-5",
+  "native_root": "/home/main.guest/interpreter-native-20261203/native-root",
+  "store": "/home/main.guest/interpreter-native-20261203/interpreter-store"
+}

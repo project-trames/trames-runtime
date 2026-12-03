@@ -1,0 +1,15 @@
+{
+  "remaining_workload_processes": [],
+  "platform": "Linux-7.0.0-44-generic-aarch64-with-glibc2.39",
+  "logical_cpus": 6,
+  "node_version": "v24.22.1",
+  "post_measurement_meminfo": "MemTotal:        8104404 kB\nMemFree:         2058844 kB\nMemAvailable:    7581944 kB\nBuffers:          103836 kB\nCached:          5159516 kB\nSwapCached:            0 kB\nActive:          1544656 kB\nInactive:        3808980 kB\nActive(anon):      71712 kB\nInactive(anon):    19412 kB\nActive(file):    1472944 kB\nInactive(file):  3789568 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:               156 kB\nWriteback:             0 kB\nAnonPages:         90380 kB\nMapped:            34972 kB\nShmem:               840 kB\nKReclaimable:     463736 kB\nSlab:             609316 kB\nSReclaimable:     463736 kB\nSUnreclaim:       145580 kB\nKernelStack:        2320 kB\nShadowCallStack:     604 kB\nPageTables:         2876 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:     4052200 kB\nCommitted_AS:     280996 kB\nVmallocTotal:   135288315904 kB\nVmallocUsed:       12184 kB\nVmallocChunk:          0 kB\nPercpu:             3624 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:         0 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:     53248 kB\nFilePmdMapped:         0 kB\nCmaTotal:          32768 kB\nCmaFree:            5096 kB\nBalloon:               0 kB\nGPUActive:             0 kB\nGPUReclaim:            0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\n",
+  "unmount_dev/pts": {
+    "exit": 0,
+    "stderr": ""
+  },
+  "unmount_proc": {
+    "exit": 0,
+    "stderr": ""
+  }
+}

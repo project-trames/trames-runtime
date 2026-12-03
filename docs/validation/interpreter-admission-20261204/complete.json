@@ -1,0 +1,98 @@
+[
+  {
+    "label": "version-native-0",
+    "seconds": 0.16618907102383673
+  },
+  {
+    "label": "version-interpreter-0",
+    "seconds": 4.985529785975814
+  },
+  {
+    "label": "version-candidate-0",
+    "seconds": 4.835190281039104
+  },
+  {
+    "label": "version-candidate-1",
+    "seconds": 4.835108553990722
+  },
+  {
+    "label": "version-interpreter-1",
+    "seconds": 4.98550896497909
+  },
+  {
+    "label": "version-native-1",
+    "seconds": 0.1670109210535884
+  },
+  {
+    "label": "version-native-2",
+    "seconds": 0.17115435597952455
+  },
+  {
+    "label": "version-interpreter-2",
+    "seconds": 5.036861979984678
+  },
+  {
+    "label": "version-candidate-2",
+    "seconds": 4.835385962971486
+  },
+  {
+    "label": "version-candidate-3",
+    "seconds": 4.936323666013777
+  },
+  {
+    "label": "version-interpreter-3",
+    "seconds": 4.986249026027508
+  },
+  {
+    "label": "version-native-3",
+    "seconds": 0.16712745605036616
+  },
+  {
+    "label": "version-native-4",
+    "seconds": 0.1701420460594818
+  },
+  {
+    "label": "version-interpreter-4",
+    "seconds": 5.1867213430814445
+  },
+  {
+    "label": "version-candidate-4",
+    "seconds": 4.885398841928691
+  },
+  {
+    "label": "admission-browser-native-0",
+    "seconds": 4.234747259062715
+  },
+  {
+    "label": "admission-browser-interpreter-0",
+    "seconds": 67.45307277201209
+  },
+  {
+    "label": "admission-browser-candidate-0",
+    "seconds": 74.58533187804278
+  },
+  {
+    "label": "admission-browser-candidate-1",
+    "seconds": 66.4908562990604
+  },
+  {
+    "label": "admission-browser-interpreter-1",
+    "seconds": 67.85953273996711
+  },
+  {
+    "label": "admission-browser-native-1",
+    "seconds": 3.683833030052483
+  },
+  {
+    "label": "admission-browser-native-2",
+    "seconds": 3.6883699619211257
+  },
+  {
+    "label": "admission-browser-interpreter-2",
+    "seconds": 67.67650414502714
+  },
+  {
+    "label": "admission-browser-candidate-2",
+    "seconds": 68.46442734694574
+  }
+]

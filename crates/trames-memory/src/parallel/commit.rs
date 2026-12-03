@@ -596,6 +596,7 @@ impl Memory {
             fast_reads: crate::acceleration::fast_paths(),
             striped_tlb_epoch: AtomicU64::new(u64::MAX),
             striped_anonymous_epoch: AtomicU64::new(u64::MAX),
+            prepared_raw: std::sync::atomic::AtomicBool::new(false),
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,

@@ -10,6 +10,7 @@ mod extensions;
 mod floating;
 mod fusion;
 mod memory_extensions;
+mod shared;
 mod simd;
 use super::{
     extended::{logical_mask, ones, rotate},
@@ -725,11 +726,57 @@ struct CodePage {
     identity: (u64, u64, u64),
     checked: (u64, u64, u64),
     generation: u16,
+    decoded_words: u16,
     fast_memory: bool,
     extensions: bool,
     fusion: bool,
+    rows: CodeRows,
+    sharing: Option<std::sync::Arc<shared::Ticket>>,
+    sharing_disabled: bool,
+}
+#[derive(Debug, Clone)]
+struct DecodedRows {
     instructions: Box<[CompactInst; PAGE_WORDS + 1]>,
     words: Box<[u32; PAGE_WORDS]>,
+}
+impl DecodedRows {
+    fn empty(generation: u16) -> Self {
+        let mut instructions: Box<[CompactInst; PAGE_WORDS + 1]> =
+            vec![CompactInst::default(); PAGE_WORDS + 1]
+                .into_boxed_slice()
+                .try_into()
+                .expect("fixed code page");
+        instructions[PAGE_WORDS] = CompactInst::sentinel(generation);
+        Self {
+            instructions,
+            words: vec![0; PAGE_WORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("fixed words"),
+        }
+    }
+}
+#[derive(Debug)]
+enum CodeRows {
+    Local(DecodedRows),
+    Shared(std::sync::Arc<DecodedRows>),
+}
+impl std::ops::Deref for CodePage {
+    type Target = DecodedRows;
+    fn deref(&self) -> &DecodedRows {
+        match &self.rows {
+            CodeRows::Local(rows) => rows,
+            CodeRows::Shared(rows) => rows,
+        }
+    }
+}
+impl std::ops::DerefMut for CodePage {
+    fn deref_mut(&mut self) -> &mut DecodedRows {
+        match &mut self.rows {
+            CodeRows::Local(rows) => rows,
+            CodeRows::Shared(rows) => std::sync::Arc::make_mut(rows),
+        }
+    }
 }
 impl CodePage {
     #[cold]
@@ -784,6 +831,7 @@ impl CodePage {
             }
             previous = Some(instruction);
         }
+        self.request_sharing(memory, stats, true);
         Ok(())
     }
     fn install_word(
@@ -793,6 +841,7 @@ impl CodePage {
         instruction: Instruction,
         previous: Option<Instruction>,
     ) {
+        self.decoded_words += u16::from(self.instructions[slot].generation != self.generation);
         self.words[slot] = word;
         self.instructions[slot] = CompactInst::pack(instruction, self.generation);
         // The fetched HLT proves the three MOVs are in this executable page.
@@ -809,7 +858,8 @@ impl CodePage {
                 && words[1] == 0xf2a00030
                 && words[2] & !0x1fffe0 == 0xd2800011
             {
-                self.instructions[slot - 3].native_stub(((words[2] >> 5) & 0xffff) as u16);
+                let function = ((words[2] >> 5) & 0xffff) as u16;
+                self.instructions[slot - 3].native_stub(function);
             }
         }
         // All words were reached individually or supplied by the provider's
@@ -838,6 +888,8 @@ impl CodePage {
 }
 #[derive(Debug, Default)]
 pub(super) struct Cache {
+    #[cfg(feature = "cache-stats")]
+    pub(super) checked_kinds: [u64; 2],
     #[cfg(feature = "cache-stats")]
     pub(super) fallback_words: std::collections::BTreeMap<u32, u64>,
     slots: Vec<Option<Box<CodePage>>>,
@@ -904,6 +956,9 @@ impl Cache {
                 && p.extensions == extensions
                 && p.fusion == fusion
         }) {
+            let page = self.slots[slot].as_deref_mut().expect("decoded code page");
+            page.request_sharing(memory, &mut self.stats, false);
+            page.adopt_shared();
             return Ok((
                 self.slots[slot].as_deref_mut().expect("decoded code page"),
                 &mut self.stats,
@@ -919,6 +974,12 @@ impl Cache {
         }) {
             self.stats.misses += 1;
             if let Some(page) = &mut self.slots[slot] {
+                if matches!(page.rows, CodeRows::Shared(_)) {
+                    page.rows = CodeRows::Local(DecodedRows::empty(0));
+                }
+                page.sharing = None;
+                page.decoded_words = 0;
+                page.sharing_disabled = false;
                 page.base = base;
                 page.fast_memory = fast_memory;
                 page.extensions = extensions;
@@ -939,27 +1000,19 @@ impl Cache {
                     identity,
                     checked,
                     generation: 1,
+                    decoded_words: 0,
                     fast_memory,
                     extensions,
                     fusion,
-                    instructions: {
-                        let mut rows: Box<[CompactInst; PAGE_WORDS + 1]> =
-                            vec![CompactInst::default(); PAGE_WORDS + 1]
-                                .into_boxed_slice()
-                                .try_into()
-                                .expect("fixed code page");
-                        rows[PAGE_WORDS] = CompactInst::sentinel(1);
-                        rows
-                    },
-                    words: vec![0; PAGE_WORDS]
-                        .into_boxed_slice()
-                        .try_into()
-                        .expect("fixed cold words"),
+                    rows: CodeRows::Local(DecodedRows::empty(1)),
+                    sharing: None,
+                    sharing_disabled: false,
                 }));
             }
         }
         let page = self.slots[slot].as_deref_mut().expect("decoded code page");
         page.checked = checked;
+        page.adopt_shared();
         Ok((page, &mut self.stats))
     }
 }
@@ -2923,6 +2976,10 @@ fn decoded_control_layout_receipt() {
 #[cfg(feature = "cache-stats")]
 impl Drop for Cache {
     fn drop(&mut self) {
+        eprintln!(
+            "interpreter-checked literal={} fallback_write={}",
+            self.checked_kinds[0], self.checked_kinds[1]
+        );
         if self.fallback_words.is_empty() {
             return;
         }
