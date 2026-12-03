@@ -42,6 +42,6 @@ Validation:
 
 Full scripts, source/binary hashes, raw samples, logs, failed initial test output,
 and SHA-256-verified evidence archive are in the product repository's
-[validation report](https://github.com/project-trames/trames/blob/main/docs/validation/vulkan-context-20261203.md).
+[validation report](https://github.com/project-trames/trames-ipad/blob/main/docs/validation/vulkan-context-20261203.md).
 Apple uses the existing static MoltenVK archive; Linux is AArch64 Lima/VZ nested
 KVM with Lavapipe, so its absolute costs are not bare-metal KVM measurements.
