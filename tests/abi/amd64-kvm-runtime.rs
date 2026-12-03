@@ -31,7 +31,7 @@ mod runtime {
             Arc,
         },
     };
-    use trames_execution::X86_64Abi;
+    use trames_execution::{ArchitecturalState, X86_64Abi, X86_64UserState};
     use trames_linux::{CapturedOutput, Linux, SyscallReturn};
     use trames_memory::{
         parallel::{Registry, View},
@@ -262,6 +262,9 @@ mod runtime {
         let original_code = memory.read_array::<4096>(0x11000)?;
         let mut protected_data = None;
         vm.restart(marker)?;
+        let mut initial = X86_64UserState::for_exec(0x11000, 0x13000);
+        initial.regs.r15 = marker;
+        vm.restore_user(&initial)?;
         loop {
             memory.prepare_hardware()?;
             let ranges = memory.regions();
@@ -301,7 +304,11 @@ mod runtime {
                 // No stale physical owner/PTE may survive joined COW/mprotect.
                 vm.user_page(binding.address, None);
             }
-            let user = vm.user_state();
+            let user = if kind == 1 {
+                Some(vm.checkpoint_user()?)
+            } else {
+                None
+            };
             drop(bindings);
             drop(view);
             memory.commit_parallel()?;
@@ -333,6 +340,7 @@ mod runtime {
             }
             assert_eq!(kind, 1);
             assert!(calls < CALLS.len());
+            let mut user = user.ok_or("missing accepted syscall checkpoint")?;
             let entry = user.syscall_entry(SITES[calls]);
             assert_eq!(entry.resume_pc, SITES[calls] + 2);
             assert_eq!(entry.dispatch_number(), CALLS[calls]);
@@ -349,7 +357,8 @@ mod runtime {
                 protected_data = Some(memory.read_array::<4096>(0x20000)?);
             }
             calls += 1;
-            vm.return_value(value);
+            user.set_syscall_result(value);
+            vm.restore_user(&user)?;
         }
         assert_eq!(memory.read_array::<5>(0x20200)?, *b"hello");
         assert_eq!(output.stdout.read(5), b"hello");
@@ -392,7 +401,7 @@ mod runtime {
         assert_eq!(parent.read_array::<5>(0x20200)?, *b"hello");
         assert_eq!(child.read_array::<5>(0x20200)?, *b"hello");
         transport::watchdog(0);
-        println!("{{\"hardware_executed\":true,\"canonical_memory\":true,\"real_linux_syscalls\":{},\"elf_loaded\":true,\"file_round_trip\":true,\"stdout\":\"hello\",\"dirty_publication\":true,\"conservative_read_only_dirty\":{},\"read_only_bytes_unchanged\":true,\"mprotect_fault\":true,\"cow_isolated\":true,\"memory_survives_worker\":true,\"production_session\":false}}", parent_calls + child_calls, parent_read_only + child_read_only);
+        println!("{{\"hardware_executed\":true,\"canonical_memory\":true,\"real_linux_syscalls\":{},\"full_user_checkpoints\":true,\"elf_loaded\":true,\"file_round_trip\":true,\"stdout\":\"hello\",\"dirty_publication\":true,\"conservative_read_only_dirty\":{},\"read_only_bytes_unchanged\":true,\"mprotect_fault\":true,\"cow_isolated\":true,\"memory_survives_worker\":true,\"production_session\":false}}", parent_calls + child_calls, parent_read_only + child_read_only);
         Ok(())
     }
 }

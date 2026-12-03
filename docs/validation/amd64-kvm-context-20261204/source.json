@@ -1,0 +1,13 @@
+{
+  "base": "cb8442f702a0b3d9fd532f3723b4cd1d4122003e",
+  "sha256": {
+    "crates/trames-execution/Cargo.toml": "e53284a3a2f2f79f8823e28d81ea41b48a638669f8784f73fa17327a53ee771a",
+    "tests/abi/amd64-kvm-context.S": "2ecdd5db4b6831635725d845cfeed4d40fa04c627a591f1dd79ec531f51f56ef",
+    "tests/abi/amd64-kvm-context.rs": "708c219760b14f467ff98dd0f2f7cd8fb9e0cadbcdee19a805db24dbc21d457b",
+    "tests/abi/amd64-kvm-runtime.rs": "65f25e06178907e7ef4290237053c8f7bffd525e02d9445c3c196af1b2b25a05",
+    "tests/abi/amd64_kvm/transport.rs": "db92983a31c501fb5ff0d50c6633eb1702a3a0858515ec92f2260c4dc7c448d9",
+    "tests/abi/amd64_kvm/transport/context.rs": "a6bbbda29d3b96cf3555f8adfd85b0699c38e1502120680a7e87e1327455ae5a",
+    "tests/abi/build-amd64-probes.py": "dad59f41eec4ea9939000d36c2c42f4e574026a4fb0609f49164d703aaa0a256",
+    "tests/abi/x86_64-kvm.c": "b42bfe634f0bfc3af989c02630cb4d6b8c6775ec30336be66d8233cf4c8aa862"
+  }
+}

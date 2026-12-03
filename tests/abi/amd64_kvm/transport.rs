@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared bounded KVM transport for the hardware experiments, not a product backend.
 use std::{
+    cell::Cell,
     fs::{File, OpenOptions},
     io,
     mem::{offset_of, size_of},
@@ -8,6 +9,8 @@ use std::{
     ptr::NonNull,
 };
 use trames_execution::X86_64Registers;
+#[path = "transport/context.rs"]
+mod context;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RAM: usize = 2 * 1024 * 1024;
@@ -226,6 +229,9 @@ pub struct Vm {
     _kvm: File,
     run: Mapping,
     ram: Mapping,
+    pending_io: Cell<bool>,
+    xsave_bytes: usize,
+    xsave2: bool,
 }
 /// Retains the VM descriptor and unregisters a slot before its backing drops.
 pub struct UserSlot {
@@ -324,6 +330,7 @@ impl Vm {
         )
     }
     pub fn restart(&self, marker: u64) -> Result<()> {
+        assert!(!self.pending_io.get(), "complete the old task's OUT first");
         let mut regs = Regs {
             rip: 0x10000,
             rsp: 0xa000,
@@ -335,20 +342,29 @@ impl Vm {
         Ok(())
     }
     pub fn new(image: &[u8]) -> Result<Self> {
+        context::verify_profile()?;
         assert!((0x1382..=0x2000).contains(&image.len()));
         // Allocate first so every constructor failure drops VM handles first.
         let ram = Mapping::new(RAM, -1, 0x22)?;
         ram.put(0x10000, image);
         let kvm = OpenOptions::new().read(true).write(true).open("/dev/kvm")?;
         assert_eq!(call(&kvm, IO, 0)?, 12, "KVM API");
-        for capability in [3, 4, 136] {
-            // user memory, TSS address, immediate exit
+        for capability in [3, 4, 55, 136] {
+            // user memory, TSS address, XSAVE ioctl, immediate exit
             assert!(
                 call(&kvm, IO + 3, capability)? > 0,
                 "KVM capability {capability}"
             );
         }
         let vm = descriptor(&kvm, IO + 1, 0)?;
+        // SET_XSAVE copies the VM-reported length even though its ioctl number
+        // encodes 4096. Do not hand it a fixed short allocation on newer hosts.
+        let xsave_size = call(&vm, IO + 3, 208)? as usize;
+        let xsave2 = xsave_size != 0;
+        let xsave_bytes = if xsave2 { xsave_size } else { 4096 };
+        if !(4096..=65536).contains(&xsave_bytes) || !xsave_bytes.is_multiple_of(4) {
+            return Err("unsupported KVM XSAVE buffer length".into());
+        }
         call(&vm, IO + 0x47, 0xfffb_d000)?;
         let mut region = Region {
             slot: 0,
@@ -442,8 +458,9 @@ impl Vm {
         special.ds = segment(16, false);
         special.es = special.ds;
         special.ss = special.ds;
-        special.fs = special.ds;
-        special.gs = special.ds;
+        special.fs = segment(0, false);
+        special.fs.dpl = 3;
+        special.gs = special.fs;
         special.tr = Segment {
             base: 0x6000,
             limit: 103,
@@ -518,6 +535,9 @@ impl Vm {
             _kvm: kvm,
             run,
             ram,
+            pending_io: Cell::new(false),
+            xsave_bytes,
+            xsave2,
         })
     }
     pub fn regs(&self) -> Result<Regs> {
@@ -526,10 +546,17 @@ impl Vm {
         Ok(regs)
     }
     pub fn step(&self) -> Result<u32> {
+        assert!(
+            !self.pending_io.get(),
+            "complete pending OUT before guest entry"
+        );
         call(&self.cpu, IO + 0x80, 0)?;
-        Ok(self.run.u32(8))
+        let reason = self.run.u32(8);
+        self.pending_io.set(reason == 2);
+        Ok(reason)
     }
     pub fn complete_io(&self) -> Result<()> {
+        assert!(self.pending_io.get(), "no pending OUT to complete");
         // SAFETY: owning thread, stopped vCPU, UAPI's immediate_exit byte.
         unsafe {
             std::ptr::write_volatile(self.run.pointer.as_ptr().add(1), 1);
@@ -543,6 +570,7 @@ impl Vm {
             Some(4),
             "I/O completion must return EINTR"
         );
+        self.pending_io.set(false);
         Ok(())
     }
     pub fn doorbell(&self) -> Result<u8> {

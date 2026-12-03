@@ -11,3 +11,7 @@ workspace = true
 [[example]]
 name = "amd64-kvm-smoke"
 path = "../../tests/abi/amd64-kvm-smoke.rs"
+
+[[example]]
+name = "amd64-kvm-context"
+path = "../../tests/abi/amd64-kvm-context.rs"

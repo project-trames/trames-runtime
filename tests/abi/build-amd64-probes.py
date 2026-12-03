@@ -67,8 +67,14 @@ run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-kvm-smo
      '-o', out / 'smoke.o'])
 run([lld, '-flavor', 'gnu', '-m', 'elf_x86_64', '--image-base=0', '-Ttext=0x10000',
      '--oformat=binary', '-e', '_start', '-o', bundle / 'smoke.bin', out / 'smoke.o'])
-artifacts = cargo(['build', '-p', 'trames-execution', '--example', 'amd64-kvm-smoke'])
+run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-kvm-context.S',
+     '-o', out / 'context.o'])
+run([lld, '-flavor', 'gnu', '-m', 'elf_x86_64', '--image-base=0', '-Ttext=0x10000',
+     '--oformat=binary', '-e', '_start', '-o', bundle / 'context.bin', out / 'context.o'])
+artifacts = cargo(['build', '-p', 'trames-execution', '--example', 'amd64-kvm-smoke',
+                   '--example', 'amd64-kvm-context'])
 shutil.copy2(artifacts['amd64-kvm-smoke'], bundle / 'amd64-kvm-smoke')
+shutil.copy2(artifacts['amd64-kvm-context'], bundle / 'amd64-kvm-context')
 commands = []
 if args.abi_tests:
     artifacts = cargo(['test', '--no-run', '--lib', '-p', 'trames-execution', '-p', 'trames-kernel',
@@ -79,7 +85,7 @@ if args.abi_tests:
                  'run_case ./kernel-tests', 'run_case ./linux-tests abi::',
                  'run_case ./linux-tests image::resource_tests::amd64_stack',
                  'run_case ./linux-tests vdso::']
-commands += ['./amd64-kvm-smoke smoke.bin']
+commands += ['./amd64-kvm-smoke smoke.bin', './amd64-kvm-context context.bin']
 if args.runtime:
     run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-runtime-entry.S',
          '-o', out / 'runtime-user.o'])
@@ -95,7 +101,7 @@ if args.runtime:
                                     '  "$@" --test-threads=1\n'
                                     '}\n' + '\n'.join(commands) + '\n')
 (bundle / 'run-tests.sh').chmod(0o700)
-names = ['amd64-kvm-smoke', 'smoke.bin', 'run-tests.sh']
+names = ['amd64-kvm-smoke', 'smoke.bin', 'amd64-kvm-context', 'context.bin', 'run-tests.sh']
 if args.abi_tests:
     names += [name + '-tests' for name in ['execution', 'kernel', 'elf', 'linux']]
 if args.runtime:
