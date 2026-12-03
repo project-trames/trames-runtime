@@ -218,6 +218,9 @@ impl Anonymous {
         current: &crate::anonymous::Anonymous,
         changes: &[std::ops::Range<u64>],
     ) {
+        // Joined mapping refresh invalidates backend admission. Its next full
+        // scan supersedes old candidates, including dead Weak control blocks.
+        self.pending_frames.get_mut().unwrap().clear();
         self.prune_against(current, changes);
         #[cfg(feature = "native-code")]
         self.cpu.prune();
@@ -625,6 +628,36 @@ mod tests {
             unsafe { anonymous.prepare_backend::<false>(true, &mut |_| {}) },
             4
         );
+    }
+    #[test]
+    fn mapping_refresh_retires_old_admission_candidates() {
+        let base = 0x2000000;
+        let mut memory = Memory::default();
+        memory.map(base, 256 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut a = memory.parallel_view(&mut Default::default()).unwrap();
+        let b = a.clone();
+        a.write_array(base, [1]).unwrap();
+        unsafe {
+            a.snapshot
+                .anonymous
+                .prepare_backend::<true>(true, &mut |_| {});
+        }
+        a.write_array(base + PAGE_SIZE, [2]).unwrap();
+        assert_eq!(a.snapshot.anonymous.pending_frames.lock().unwrap().len(), 1);
+        drop(a);
+        drop(b);
+        memory.commit_parallel().unwrap();
+        memory.unmap(base, 256 * PAGE_SIZE).unwrap();
+        memory.reclaim_unused();
+        if let Some(cache) = &memory.parallel_cache {
+            assert!(cache
+                .snapshot
+                .anonymous
+                .pending_frames
+                .lock()
+                .unwrap()
+                .is_empty());
+        }
     }
     #[test]
     fn split_ranges_prepare_each_shared_frame_cache_once() {

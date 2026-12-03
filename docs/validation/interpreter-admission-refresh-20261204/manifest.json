@@ -1,0 +1,52 @@
+[
+  {
+    "file": "apple-all-features-tests.log.gz",
+    "sha256": "42188279f05a972c855fb4cef78ebda110eb994ffdf0e6d08866dd56e4feda26",
+    "bytes": 40894
+  },
+  {
+    "file": "apple-clippy.log.gz",
+    "sha256": "3904750a9a569d39eea93be9166e6af862c7aa17f822571c503ab0ae6ea5eb72",
+    "bytes": 150
+  },
+  {
+    "file": "apple-default-tests.log.gz",
+    "sha256": "9b9934c3e8af12997cb5afaaa50c2c7f8c80ef3f6f9c98287cc34a9e1696283c",
+    "bytes": 37214
+  },
+  {
+    "file": "apple-final-regression.log.gz",
+    "sha256": "183e6adeabdd7cd28b5678a947201297f7a29049c6d92c819ad5f6be9cfa6be1",
+    "bytes": 1209
+  },
+  {
+    "file": "ios-check.log.gz",
+    "sha256": "7ee4c4bb579946b2601048d208354c4cf0ae2a4245eb26a349837d1709ac6800",
+    "bytes": 160
+  },
+  {
+    "file": "linux-all-features-tests.log.gz",
+    "sha256": "c8eb58cd97747c524e51d13fd2f8cd4885e8fd3f68d7ad54ff62b028d2d627e2",
+    "bytes": 41206
+  },
+  {
+    "file": "linux-clippy.log.gz",
+    "sha256": "2a4f47f07bb3fdc82b647b77aa7c246642ec3a02c3731ed9aa7be0b516207a8a",
+    "bytes": 146
+  },
+  {
+    "file": "linux-default-tests.log.gz",
+    "sha256": "4e893da4cc895bf47baf4c2c131dd47ae5403d386a1f4e062dbdf19c41948438",
+    "bytes": 37432
+  },
+  {
+    "file": "linux-final-regression.log.gz",
+    "sha256": "3fde32591ed9858241caea7fd5faf0dc5ad0949926755a602ca6c91d74ea5b70",
+    "bytes": 1385
+  },
+  {
+    "file": "regression-before.log.gz",
+    "sha256": "2356203bf9acfb1322f3aff1070106146705c39d577d763d47866dba13ef2c1a",
+    "bytes": 1071
+  }
+]
