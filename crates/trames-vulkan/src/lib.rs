@@ -6,7 +6,7 @@ mod acceleration;
 mod backend;
 pub use backend::{Backend, Invocation, TransferMetrics};
 mod context;
-pub use context::{Context, WeakContext};
+pub use context::{Context, PreparedCall, WeakContext};
 mod budget;
 mod display;
 mod task;

@@ -12,7 +12,7 @@ use trames_wayland::{GpuImage, Server, SurfaceInfo};
 pub(super) struct Wayland {
     pub server: Option<Server>,
     pub authenticated: Option<(Server, u64)>,
-    pub surfaces: BTreeMap<u64, Rc<Surface>>,
+    pub surfaces: BTreeMap<u64, Arc<Surface>>,
     chains: BTreeMap<u64, Chain>,
     pending: Vec<Pending>,
 }
@@ -135,7 +135,7 @@ struct Pending {
 }
 pub(super) struct Pool {
     device: Arc<Device>,
-    surface: Rc<Surface>,
+    surface: Arc<Surface>,
     claim: Claim,
     images: Vec<Arc<NativeImage>>,
 }
@@ -239,7 +239,7 @@ impl Backend {
             let info = server
                 .surface_info(connection, a[2] as u32)
                 .ok_or(Failure::Vk(vk::Result::NOT_READY))?;
-            let surface = Rc::new(Surface {
+            let surface = Arc::new(Surface {
                 server,
                 connection,
                 protocol: a[2] as u32,
@@ -539,7 +539,7 @@ impl Backend {
                         .chains
                         .get(&a[8])
                         .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR))?;
-                    if !Rc::ptr_eq(&old.pool.surface, &surface) {
+                    if !Arc::ptr_eq(&old.pool.surface, &surface) {
                         return invalid();
                     }
                     old.pool.claim.token

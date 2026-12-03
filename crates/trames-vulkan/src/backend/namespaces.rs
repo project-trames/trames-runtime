@@ -1,9 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original instance/device ownership within the existing exclusive Context.
-//! No resource thread or new lock: all Rc graphs move in the same envelope.
+//! Original instance/device ownership. Direct Backend callers keep local graphs;
+//! Context extracts complete graphs into independent device execution leases.
 use super::*;
 
+pub(crate) struct SurfaceLease {
+    native: Option<Arc<wsi::Surface>>,
+    wayland: Option<Arc<wayland::Surface>>,
+}
 impl Backend {
+    pub(crate) fn graph_domain(&self) -> u64 {
+        self.domain
+    }
+    pub(crate) fn take_graphs(&mut self) -> Vec<Backend> {
+        std::mem::take(&mut self.graphs)
+            .into_values()
+            .map(|mut graph| {
+                if graph.device_graph {
+                    // Swapchains retain their own Arc. Routing leases obtain live
+                    // surface capabilities from the original instance, not a cache.
+                    graph.wsi.surfaces.clear();
+                    graph.wayland.surfaces.clear();
+                }
+                *graph
+            })
+            .collect()
+    }
+    pub(crate) fn surface_lease(&self, id: u64) -> SurfaceLease {
+        SurfaceLease {
+            native: self.wsi.surfaces.get(&id).cloned(),
+            wayland: self.wayland.surfaces.get(&id).cloned(),
+        }
+    }
+    pub(crate) fn install_surface(&mut self, id: u64, surface: SurfaceLease) {
+        if let Some(surface) = surface.native {
+            self.wsi.surfaces.insert(id, surface);
+        }
+        if let Some(surface) = surface.wayland {
+            self.wayland.surfaces.insert(id, surface);
+        }
+    }
+    pub(crate) fn release_surface(&mut self, id: u64) {
+        self.wsi.surfaces.remove(&id);
+        self.wayland.surfaces.remove(&id);
+    }
+    pub(crate) fn graph_finished(&self) -> bool {
+        self.finished_graph()
+    }
+
     fn configured_graph(&self) -> Self {
         let mut graph = Self::with_budget(self.budget.clone());
         graph.display = self.display.clone();
@@ -42,14 +85,14 @@ impl Backend {
     ) {
         if operation == 82 && matches!(result, Ok(Invocation::Complete(0))) {
             // Device graphs cache only the original instance's capability at
-            // swapchain creation. The swapchain's Rc keeps in-flight use alive.
+            // swapchain creation. The swapchain's Arc keeps in-flight use alive.
             for graph in self.graphs.values_mut() {
                 graph.wsi.surfaces.remove(&a[1]);
                 graph.wayland.surfaces.remove(&a[1]);
             }
         }
     }
-    pub(super) fn invoke_graph(
+    pub(crate) fn invoke_graph(
         &mut self,
         memory: &mut impl CpuMemory,
         operation: u64,
@@ -86,7 +129,7 @@ impl Backend {
             && self.graphs.contains_key(&domain)
         {
             // Surface ownership belongs to its original instance. A second
-            // device captures that same Rc only at cold swapchain creation.
+            // device captures that same Arc only at cold swapchain creation.
             let surface = if operation == 87 {
                 let instance = self.graphs[&domain].instance_id;
                 let parent = if instance >> 32 == self.domain {
@@ -332,5 +375,20 @@ mod tests {
         }
         ok(&mut b, &mut m, 9, &[d]);
         ok(&mut b, &mut m, 2, &[i]);
+    }
+}
+
+#[cfg(test)]
+mod shared_boundaries {
+    use super::*;
+    #[test]
+    fn every_cross_graph_capability_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<Instance>();
+        check::<Device>();
+        check::<properties::Physical>();
+        check::<wsi::Surface>();
+        check::<wayland::Surface>();
+        check::<crate::Budget>();
     }
 }

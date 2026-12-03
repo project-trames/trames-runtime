@@ -24,7 +24,7 @@ impl Drop for Surface {
 }
 pub(super) struct Swapchain {
     device: Arc<Device>,
-    surface: Rc<Surface>,
+    surface: Arc<Surface>,
     raw: vk::SwapchainKHR,
     // Current acquisition/present objects survive native swapchain teardown.
     // Previous presentation objects move into an acquisition-fence submission:
@@ -53,7 +53,7 @@ struct Chain {
 }
 #[derive(Default)]
 pub(super) struct Wsi {
-    pub surfaces: BTreeMap<u64, Rc<Surface>>,
+    pub surfaces: BTreeMap<u64, Arc<Surface>>,
     swapchains: BTreeMap<u64, Chain>,
     pub device_enabled: bool,
 }
@@ -64,7 +64,7 @@ impl Wsi {
     }
 }
 impl Backend {
-    fn live_surface(&self, id: u64) -> Result<Rc<Surface>> {
+    fn live_surface(&self, id: u64) -> Result<Arc<Surface>> {
         let surface = self
             .wsi
             .surfaces
@@ -128,7 +128,7 @@ impl Backend {
             };
             self.wsi.surfaces.insert(
                 owner,
-                Rc::new(Surface {
+                Arc::new(Surface {
                     instance,
                     target,
                     raw,
@@ -310,7 +310,7 @@ impl Backend {
                         .swapchains
                         .get(&a[8])
                         .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR))?;
-                    if !Rc::ptr_eq(&old.native.surface, &surface) {
+                    if !Arc::ptr_eq(&old.native.surface, &surface) {
                         return invalid();
                     }
                     old.native.raw

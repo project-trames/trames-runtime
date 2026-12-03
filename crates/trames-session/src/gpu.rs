@@ -45,7 +45,7 @@ pub(super) struct Pending {
     pub call: Call,
     pub compile: Option<Compile>,
     signal: Option<Arc<IoSignal>>,
-    context_subscription: Option<IoSubscription>,
+    context_subscription: Option<Vec<IoSubscription>>,
     task_subscription: Option<trames_vulkan::JobSubscription>,
     peer_started: u64,
     deadline: Option<Instant>,
@@ -128,12 +128,25 @@ impl Pending {
         if let Some(signal) = &self.signal {
             signal.reset();
         }
-        let mut lease = if let Some(lease) = authority.context.try_lock() {
+        let call = if let Some(compile) = self.compile {
+            authority.context.prepare_job(compile.job)
+        } else {
+            match authority.context.prepare(
+                memory,
+                self.call.operation,
+                self.call.args[1],
+                self.call.args[2],
+            ) {
+                Ok(call) => call,
+                Err(error) => return Attempt::Complete(Err(Error::Memory(error))),
+            }
+        };
+        let mut lease = if let Some(lease) = call.try_lock() {
             lease
         } else {
             self.arm(pid, target);
-            self.context_subscription = Some(authority.context.subscribe(self.signal()));
-            let Some(lease) = authority.context.try_lock() else {
+            self.context_subscription = Some(call.subscribe(self.signal()));
+            let Some(lease) = call.try_lock() else {
                 return Attempt::Blocked(self);
             };
             lease
@@ -148,24 +161,16 @@ impl Pending {
                 && (16..=128).contains(&self.call.args[2])
                 && self.call.args[2].is_multiple_of(8)
             {
-                let Some(address) = self.call.args[1].checked_add(8) else {
-                    return Attempt::Complete(Err(Error::InvalidEntry));
-                };
-                let fd = match memory.read_u64(address) {
-                    Ok(fd) => fd,
-                    Err(e) => return Attempt::Complete(Err(Error::Memory(e))),
-                };
+                let fd = call.argument(1).expect("validated argument extent");
                 u32::try_from(fd)
                     .ok()
                     .and_then(|fd| authority.auth.resolve(fd).ok())
             } else {
                 None
             };
-            let (value, transfers) = lease.invoke_with_images(
+            let (value, transfers) = call.invoke(
+                &mut lease,
                 memory,
-                self.call.operation,
-                self.call.args[1],
-                self.call.args[2],
                 authenticated.as_ref().map(|grant| grant.connection()),
                 authority.images.as_ref(),
             );

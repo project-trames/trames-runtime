@@ -143,9 +143,13 @@ impl Retirement {
             }
             backend.0.reap_abandoned();
             let done = !backend.0.has_abandoned() && (!closing || backend.0.retirement_ready());
+            let finished = backend.0.graph_finished();
             let released = if done { current.take() } else { None };
             drop(current);
             drop(backend);
+            if finished {
+                self.context.prune();
+            }
             // This lease also displaced normal native callers. Publish its
             // unlock; the running state coalesces reentrant resource callbacks.
             self.context

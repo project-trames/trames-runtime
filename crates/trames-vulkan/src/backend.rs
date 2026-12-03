@@ -26,6 +26,7 @@ mod external;
 mod feedback;
 mod graphics;
 mod namespaces;
+pub(crate) use namespaces::SurfaceLease;
 mod object_table;
 #[cfg(test)]
 mod overhead_tests;
@@ -1299,6 +1300,22 @@ impl Backend {
             }
         }
     }
+    pub(crate) fn arguments(
+        memory: &impl CpuMemory,
+        address: u64,
+        size: u64,
+    ) -> std::result::Result<[u64; 16], MemoryError> {
+        let mut args = [0; 16];
+        if size != 0 {
+            descriptors::stack64(memory, address, &mut args[..size as usize / 8]).map_err(
+                |error| match error {
+                    Failure::Memory(error) => error,
+                    _ => unreachable!(),
+                },
+            )?;
+        }
+        Ok(args)
+    }
     pub fn invoke(
         &mut self,
         memory: &mut impl CpuMemory,
@@ -1311,15 +1328,7 @@ impl Backend {
                 vk::Result::ERROR_UNKNOWN.as_raw() as i64 as u64,
             ));
         }
-        let mut a = [0u64; 16];
-        if size != 0 {
-            descriptors::stack64(memory, address, &mut a[..size as usize / 8]).map_err(
-                |error| match error {
-                    Failure::Memory(error) => error,
-                    _ => unreachable!(),
-                },
-            )?;
-        }
+        let a = Self::arguments(memory, address, size)?;
         self.invoke_graph(memory, operation, a)
     }
     fn execute(

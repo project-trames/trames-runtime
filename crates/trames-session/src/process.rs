@@ -1005,7 +1005,10 @@ impl<C: Cpu> Kernel<C> {
         self.native
             .authorize_stateful(&p.memory, pc, module, function)?;
         let backend = self.gpu_context(p);
-        let Some(mut lease) = backend.try_lock() else {
+        let call = backend
+            .prepare(&p.memory, a[0], a[1], a[2])
+            .map_err(trames_accel::native::Error::Memory)?;
+        let Some(mut lease) = call.try_lock() else {
             // Zero is not a backend job (IDs start at one). No native body has
             // run; retain the original HLT/registers and retry after availability.
             p.state = State::Gpu {
@@ -1022,13 +1025,7 @@ impl<C: Cpu> Kernel<C> {
         // The fd is the second word in both compact and legacy records.
         let authenticated =
             if matches!(a[0], 110 | 111) && (16..=128).contains(&a[2]) && a[2].is_multiple_of(8) {
-                let address = a[1]
-                    .checked_add(8)
-                    .ok_or(trames_accel::native::Error::InvalidEntry)?;
-                let fd = p
-                    .memory
-                    .read_u64(address)
-                    .map_err(trames_accel::native::Error::Memory)?;
+                let fd = call.argument(1).expect("validated argument extent");
                 u32::try_from(fd)
                     .ok()
                     .and_then(|fd| p.linux.vfs.wayland_connection(fd).ok())
@@ -1036,11 +1033,9 @@ impl<C: Cpu> Kernel<C> {
                 None
             };
         let images = matches!(a[0], 14 | 240..=242 | 272..=275).then(|| p.linux.vfs.image_fds());
-        let (value, transfers) = lease.invoke_with_images(
+        let (value, transfers) = call.invoke(
+            &mut lease,
             &mut p.memory,
-            a[0],
-            a[1],
-            a[2],
             authenticated.as_ref().map(|grant| grant.connection()),
             images.as_ref(),
         );
@@ -1114,8 +1109,11 @@ impl<C: Cpu> Kernel<C> {
             return false;
         };
         if job == 0 {
-            if self.gpu_context(p).try_lock().is_none() {
-                return false;
+            let context = self.gpu_context(p);
+            if let Ok(call) = context.prepare(&p.memory, p.cpu.x(0), p.cpu.x(1), p.cpu.x(2)) {
+                if call.try_lock().is_none() {
+                    return false;
+                }
             }
             p.state = State::Ready;
             return true;

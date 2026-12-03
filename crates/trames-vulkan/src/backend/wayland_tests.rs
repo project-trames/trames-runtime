@@ -52,7 +52,7 @@ fn setup() -> (Backend, Memory, u64) {
         &[physical, u64::from(family), OUT, 1, 0, 10],
     );
     let device = b.device.as_ref().unwrap().clone();
-    let surface = Rc::new(Surface {
+    let surface = Arc::new(Surface {
         server,
         connection: 1,
         protocol: 1,
@@ -370,11 +370,59 @@ fn hardware_host_fence_completion_wakes_only_after_context_unlock() {
     }
     m.write(AT, &packet).unwrap();
     assert_eq!(
-        lease.invoke(&mut m, 251, AT, 128, None).0.unwrap(),
+        context
+            .prepare(&m, 251, AT, 128)
+            .unwrap()
+            .invoke(&mut lease, &mut m, None, None)
+            .0
+            .unwrap(),
         Invocation::Complete(0)
     );
     assert!(recv.try_recv().is_err());
     drop(lease);
     recv.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(context.poll(&mut m, wait).unwrap(), Some(0));
+}
+
+#[test]
+#[ignore = "requires original native Vulkan driver"]
+fn hardware_cross_device_surface_lease_survives_original_id_removal() {
+    let (mut b, mut m, chain) = setup();
+    let surface = b.wayland.chains[&chain].pool.surface.clone();
+    let id = b.id();
+    let instance = b.instance_id;
+    let physical = b.physical_id;
+    let family = b.family;
+    b.wayland.surfaces.insert(id, surface.clone());
+    ok(
+        &mut b,
+        &mut m,
+        8,
+        &[physical, u64::from(family), OUT, 1, 0, 10],
+    );
+    let child = word(&m);
+    let context = crate::Context::new(b);
+    let mut packet = [0; 128];
+    for (i, value) in [child, id].into_iter().enumerate() {
+        packet[i * 8..i * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    m.write(AT, &packet).unwrap();
+    let call = context.prepare(&m, 87, AT, 128).unwrap();
+    let before = Arc::strong_count(&surface);
+    let lease = call.try_lock().unwrap();
+    assert_eq!(Arc::strong_count(&surface), before + 1);
+    m.write_array(AT, instance.to_le_bytes()).unwrap();
+    m.write_array(AT + 8, id.to_le_bytes()).unwrap();
+    // This is the instance graph, independent of the leased device. The
+    // accepted capability and original swapchain retain the same surface.
+    assert_eq!(
+        context.invoke(&mut m, 82, AT, 16, None).0.unwrap(),
+        Invocation::Complete(0)
+    );
+    assert_eq!(Arc::strong_count(&surface), before);
+    drop(lease);
+    assert_eq!(Arc::strong_count(&surface), before - 1);
+    drop(call);
+    drop(context);
+    assert_eq!(Arc::strong_count(&surface), 1);
 }
