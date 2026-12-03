@@ -14,6 +14,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--out', type=Path, required=True)
 parser.add_argument('--uapi', type=Path, help='NDK kernel UAPI root; needed for the C oracle on macOS')
 parser.add_argument('--abi-tests', action='store_true', help='also package scoped Runtime test binaries')
+parser.add_argument('--runtime', action='store_true', help='also build the canonical Memory/Linux/ELF hardware integration')
 parser.add_argument('--llvm-ar', type=Path, help='GNU-compatible archiver for cross-built C dependencies')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
@@ -36,8 +37,8 @@ env.setdefault('CC_x86_64_unknown_linux_musl', 'clang')
 env.setdefault('CFLAGS_x86_64_unknown_linux_musl', '--target=x86_64-unknown-linux-musl')
 if args.llvm_ar:
     env['AR_x86_64_unknown_linux_musl'] = str(args.llvm_ar.resolve())
-elif args.abi_tests and sys.platform == 'darwin' and 'AR_x86_64_unknown_linux_musl' not in env:
-    parser.error('--abi-tests on macOS needs --llvm-ar (BSD ar does not index ELF objects)')
+elif (args.abi_tests or args.runtime) and sys.platform == 'darwin' and 'AR_x86_64_unknown_linux_musl' not in env:
+    parser.error('--abi-tests/--runtime on macOS needs --llvm-ar (BSD ar does not index ELF objects)')
 
 
 def run(command):
@@ -79,6 +80,14 @@ if args.abi_tests:
                  'run_case ./linux-tests image::resource_tests::amd64_stack',
                  'run_case ./linux-tests vdso::']
 commands += ['./amd64-kvm-smoke smoke.bin']
+if args.runtime:
+    run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-runtime-entry.S',
+         '-o', out / 'runtime-user.o'])
+    run([lld, '-flavor', 'gnu', '-m', 'elf_x86_64', '-T', root / 'tests/abi/amd64-runtime-entry.ld',
+         '-o', bundle / 'runtime-user.elf', out / 'runtime-user.o'])
+    artifacts = cargo(['build', '-p', 'trames-linux', '--example', 'amd64-kvm-runtime'])
+    shutil.copy2(artifacts['amd64-kvm-runtime'], bundle / 'amd64-kvm-runtime')
+    commands += ['./amd64-kvm-runtime smoke.bin runtime-user.elf']
 (bundle / 'run-tests.sh').write_text('#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
                                     'sha256sum -c SHA256SUMS\n'
                                     'run_case() {\n'
@@ -89,6 +98,8 @@ commands += ['./amd64-kvm-smoke smoke.bin']
 names = ['amd64-kvm-smoke', 'smoke.bin', 'run-tests.sh']
 if args.abi_tests:
     names += [name + '-tests' for name in ['execution', 'kernel', 'elf', 'linux']]
+if args.runtime:
+    names += ['amd64-kvm-runtime', 'runtime-user.elf']
 checksums = {name: hashlib.sha256((bundle / name).read_bytes()).hexdigest() for name in sorted(names)}
 (bundle / 'SHA256SUMS').write_text(''.join(digest + '  ' + name + '\n' for name, digest in checksums.items()))
 (out / 'build.json').write_text(json.dumps({'target': 'x86_64-unknown-linux-musl',

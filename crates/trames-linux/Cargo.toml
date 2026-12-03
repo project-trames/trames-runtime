@@ -32,3 +32,10 @@ crate-type = ["lib"]
 [[example]]
 name = "amd64-base-oracle"
 path = "../../tests/abi/amd64-base-oracle.rs"
+
+[dev-dependencies]
+parking_lot = "=0.12.5"
+
+[[example]]
+name = "amd64-kvm-runtime"
+path = "../../tests/abi/amd64-kvm-runtime.rs"

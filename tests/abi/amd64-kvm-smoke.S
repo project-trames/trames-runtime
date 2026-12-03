@@ -4,6 +4,8 @@
 .code64
 .global _start
 _start:
+    movq %cr3, %rax
+    movq %rax, %cr3
     pushq $0x2b
     pushq $0x13000
     pushq $0x202
@@ -42,6 +44,9 @@ syscall_entry:
     pushq 0x8088
     pushq $0x33
     pushq 0x8080
+    /* No PCID/PGE: joined mapping edits take effect before returning to user mode. */
+    movq %cr3, %rax
+    movq %rax, %cr3
     movq 0x8000, %rax
     movq 0x8008, %rbx
     movq 0x8010, %rcx

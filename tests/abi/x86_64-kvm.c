@@ -10,6 +10,7 @@ EQ(KVM_GET_API_VERSION, 0xae00); EQ(KVM_CREATE_VM, 0xae01);
 EQ(KVM_CHECK_EXTENSION, 0xae03); EQ(KVM_GET_VCPU_MMAP_SIZE, 0xae04);
 EQ(KVM_GET_SUPPORTED_CPUID, 0xc008ae05); EQ(KVM_CREATE_VCPU, 0xae41);
 EQ(KVM_SET_USER_MEMORY_REGION, 0x4020ae46); EQ(KVM_SET_TSS_ADDR, 0xae47);
+EQ(KVM_GET_DIRTY_LOG, 0x4010ae42); EQ(KVM_MEM_LOG_DIRTY_PAGES, 1);
 EQ(KVM_RUN, 0xae80); EQ(KVM_GET_REGS, 0x8090ae81); EQ(KVM_SET_REGS, 0x4090ae82);
 EQ(KVM_GET_SREGS, 0x8138ae83); EQ(KVM_SET_SREGS, 0x4138ae84);
 EQ(KVM_SET_MSRS, 0x4008ae89); EQ(KVM_SET_CPUID2, 0x4008ae90);
@@ -24,3 +25,4 @@ EQ(offsetof(struct kvm_run, immediate_exit), 1); EQ(offsetof(struct kvm_run, exi
 EQ(offsetof(struct kvm_run, io.direction), 32); EQ(offsetof(struct kvm_run, io.size), 33);
 EQ(offsetof(struct kvm_run, io.port), 34); EQ(offsetof(struct kvm_run, io.count), 36);
 EQ(offsetof(struct kvm_run, io.data_offset), 40);
+EQ(sizeof(struct kvm_dirty_log), 16); EQ(offsetof(struct kvm_dirty_log, dirty_bitmap), 8);
