@@ -1,0 +1,23 @@
+{
+  "base_commit": "fc0de5e61f1b95b9622d8e2584d911dd2fe19f23",
+  "guest_execution": false,
+  "host": "rustc 1.101.0-nightly (4ebd25825 2026-10-15)\nbinary: rustc\ncommit-hash: 4ebd258257737d5b7635c116fa7d281627a7e937\ncommit-date: 2026-10-15\nhost: aarch64-apple-darwin\nrelease: 1.101.0-nightly\nLLVM version: 23.1.4\n",
+  "sha256": {
+    "crates/trames-execution/src/lib.rs": "15943f923a7d30175616e4cde32271aa8d19959bc23ecb97649b1fac5d127cc8",
+    "crates/trames-execution/src/task.rs": "34ef1454c72fa7f37c547214318b682dafd3a5279b565ae1404473471e3a1207",
+    "crates/trames-kernel/Cargo.toml": "00e1446afb99e5d2e39291fe3525c23fe3c0aea6a7d351ef5106470db627913c",
+    "crates/trames-kernel/src/lib.rs": "a73e6aef7d35efc1566b680a0c74da107b4846ecac079aedd2f9e18bb10d6b33",
+    "crates/trames-kernel/src/clone.rs": "e2f0cf29c996b0a78f76a6a0dec9d878a983bbe12fee622aef44552ff99e8ba6",
+    "crates/trames-kernel/src/clone/tests.rs": "99495d7d478ac46ff5be0242b4d533ae2f5e7f3b3b405734b70360a863d767af",
+    "crates/trames-session/src/process_birth.rs": "eceb71286ce572ef45c5cbfc69da7e59f52f779ea48e57f9f7644a7d3685e398",
+    "tests/abi/check-task-codegen.py": "ec1a26170d6550acea8587d4da98069aff867f5922e7154fcd8f164b37f0f08d",
+    "tests/abi/check-task-conformance.py": "0ef2e12cbb4fc150b246696d1deeda0297176bba0d45e8c229113d22f721f0a7",
+    "tests/abi/task-aarch64-codegen.rs": "bbab24934431b396d8466621294520c0acb487b25c5c6c1fe2f03870a69d5159",
+    "tests/abi/task-amd64-codegen.rs": "65cddda63d94e6ba46655f15c47a9631c20117ffecad4f09d0963123fa6e47d2",
+    "tests/abi/x86_64-task.c": "4d553c8444cb8e34e346d4b20b3855a52d8b0d77f5e816223a32050b55e68f1a",
+    "Cargo.lock": "952071c0c6a33934d8946b4fbc876aefae438c423360dc28c4ddb2fef29643d7",
+    "rust-toolchain.toml": "afa3f4f9d68bb775d4e994e98c21b73f14fa67464833cfe7c07c42ffb07c5640"
+  },
+  "uapi_object_sha256": "36324075cd5f9dbc36d3d3186489f8d552fa0ca9c71643d09742ed888380e712",
+  "full_linux_session_cross_check": "blocked: existing libz/OpenSSL require Linux C sysroot; ABI kernel checks passed separately"
+}

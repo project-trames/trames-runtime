@@ -4,8 +4,26 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CLONE_INTO_CGROUP: u64 = 1 << 33;
-const CLONE_PIDFD: u64 = 0x1000;
+use trames_execution::{Aarch64Abi, CloneRegisters, SyscallEntry};
+use trames_kernel::clone::{ChildStartFor, CloneFor, CLONE_PIDFD, CLONE_SETTLS};
+
+/// Borrow the original CPU: no architectural snapshot/copy on ARM's birth path.
+struct ChildRegisters<'a, C>(&'a mut C);
+impl<C: Cpu> CloneRegisters for ChildRegisters<'_, C> {
+    type Abi = Aarch64Abi;
+    #[inline]
+    fn child_return_zero(&mut self) {
+        self.0.set_x(0, 0);
+    }
+    #[inline]
+    fn set_child_stack(&mut self, stack: u64) {
+        self.0.set_sp(stack);
+    }
+    #[inline]
+    fn set_child_tls(&mut self, tls: u64) {
+        self.0.set_tls(tls);
+    }
+}
 
 pub(super) struct Child<C: Cpu> {
     pub id: u32,
@@ -292,76 +310,25 @@ impl Birth {
         number: u32,
         a: [u64; 6],
     ) -> Result<Child<C>, Errno> {
-        if number == 220 {
-            return self.clone_task(pid, p, a);
-        }
-        assert_eq!(number, 435);
-        if a[1] < 64 {
-            return Err(Errno(22));
-        }
-        if a[1] > trames_memory::PAGE_SIZE {
-            return Err(Errno(7));
-        }
-        let mut bytes = vec![0; a[1] as usize];
-        p.memory.read(a[0], &mut bytes).map_err(|_| Errno(14))?;
-        if bytes
-            .get(88..)
-            .is_some_and(|tail| tail.iter().any(|b| *b != 0))
-        {
-            return Err(Errno(7));
-        }
-        let word = |offset: usize| {
-            let mut value = [0; 8];
-            let count = bytes.len().saturating_sub(offset).min(8);
-            value[..count]
-                .copy_from_slice(&bytes[offset.min(bytes.len())..offset.min(bytes.len()) + count]);
-            u64::from_le_bytes(value)
-        };
-        let flags = word(0);
-        let signal = word(32);
-        const CLEAR_SIGHAND: u64 = 1 << 32;
-        if flags & (0xff | 0x0040_0000) != 0
-            || flags & CLEAR_SIGHAND != 0 && flags & 0x800 != 0
-            || flags & (0x8000 | 0x10000) != 0 && signal != 0
-            || signal > 64
-            || word(64) != 0
-            || word(72) != 0
-            || flags & CLONE_INTO_CGROUP != 0 && (bytes.len() < 88 || word(80) > i32::MAX as u64)
-        {
-            return Err(Errno(22));
-        }
-        let stack = word(40);
-        let size = word(48);
-        if (stack == 0) != (size == 0) {
-            return Err(Errno(22));
-        }
-        let top = stack
-            .checked_add(size)
-            .filter(|top| *top < trames_memory::ADDRESS_LIMIT)
-            .ok_or(Errno(22))?;
-        if flags & CLONE_PIDFD != 0 && flags & 0x100000 != 0 && word(8) == word(24) {
-            return Err(Errno(22));
-        }
-        let target = if flags & CLONE_INTO_CGROUP != 0 {
-            Some(p.linux.vfs.clone_cgroup_destination(word(80) as u32)?)
-        } else {
-            None
-        };
+        // Entry policy/tracing already ran on the original task. The importer
+        // consumes arguments only; these unused PCs never escape to policy.
+        let entry = SyscallEntry::<Aarch64Abi>::new(number as u64, a, 0, 0);
+        let request = CloneFor::import(entry, &mut p.memory)
+            .expect("task birth entry must be clone/clone3")?;
+        let target = request
+            .cgroup
+            .map(|fd| p.linux.vfs.clone_cgroup_destination(fd))
+            .transpose()?;
         self.birth_with_pidfd(
             pid,
             p,
-            [
-                (flags & !CLONE_INTO_CGROUP) | signal,
-                top,
-                word(24),
-                word(56),
-                word(16),
-                0,
-            ],
-            word(8),
+            request.arguments.birth_arguments(),
+            request.pidfd_address,
             target.as_ref(),
         )
     }
+
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn clone_task<C: Cpu>(
         &self,
         pid: u32,
@@ -415,6 +382,8 @@ impl Birth {
         {
             return Err(Errno(22));
         }
+        let child_start =
+            ChildStartFor::<Aarch64Abi>::new(a[1], (a[0] & CLONE_SETTLS != 0).then_some(a[3]))?;
         let slot = self.reserve_task(&p.linux.vfs)?;
         let id = self.ids.allocate().ok_or(Errno(11))?;
         let memory = if shared_vm {
@@ -499,13 +468,7 @@ impl Birth {
             child.family.set_parent(p.tgid);
             child.parentage.set_parent_thread(pid);
         }
-        child.cpu.set_x(0, 0);
-        if a[1] != 0 {
-            child.cpu.set_sp(a[1]);
-        }
-        if a[0] & 0x80000 != 0 {
-            child.cpu.set_tls(a[3]);
-        }
+        child_start.apply(&mut ChildRegisters(&mut child.cpu));
         // CLONE_THREAD shares the process wait event. Its reap target must
         // remain the leader; a departing worker owns only its thread presence.
         if !inherit_parent {

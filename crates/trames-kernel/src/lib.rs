@@ -3,6 +3,7 @@
 //! Backend transports, decoders and product integration belong to their callers.
 #![recursion_limit = "512"]
 pub mod children;
+pub mod clone;
 pub mod completion;
 pub mod family;
 pub mod limits;

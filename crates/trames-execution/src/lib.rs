@@ -4,6 +4,8 @@
 
 mod syscall;
 pub use syscall::{Aarch64Abi, GuestAbi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
+mod task;
+pub use task::CloneRegisters;
 
 /// Original per-thread user addresses at the kernel/executor boundary. A
 /// snapshot retains this object; it never copies mutable exit registration.

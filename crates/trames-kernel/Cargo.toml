@@ -13,3 +13,13 @@ trames-vfs = { path = "../trames-vfs" }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "task-aarch64-codegen"
+path = "../../tests/abi/task-aarch64-codegen.rs"
+crate-type = ["lib"]
+
+[[example]]
+name = "task-amd64-codegen"
+path = "../../tests/abi/task-amd64-codegen.rs"
+crate-type = ["lib"]
