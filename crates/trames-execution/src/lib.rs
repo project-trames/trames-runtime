@@ -3,7 +3,7 @@
 #![no_std]
 
 mod syscall;
-pub use syscall::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
+pub use syscall::{Aarch64Abi, GuestAbi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
 
 /// Original per-thread user addresses at the kernel/executor boundary. A
 /// snapshot retains this object; it never copies mutable exit registration.
@@ -255,3 +255,6 @@ mod sme_tests {
         assert_eq!(c.on_exec, None);
     }
 }
+
+mod x86_64;
+pub use x86_64::{X86_64FpState, X86_64UserState};

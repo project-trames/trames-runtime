@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Checked ELF64/AArch64 loading; the guest interpreter performs dynamic relocation.
+//! Statically selected ELF64 loading; the guest interpreter performs dynamic relocation.
 use std::fmt;
 mod load;
-pub use load::Loader;
+pub use load::LoaderFor;
+use std::marker::PhantomData;
+pub use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
+pub type Loader = LoaderFor<Aarch64Abi>;
+pub type LoadedElf = LoadedElfFor<Aarch64Abi>;
 
 // Keep the low 4 GiB available for runtimes with compressed heap/image pointers
 // (notably ART). This is a guest virtual address, not reserved resident memory.
 pub const INTERPRETER_BASE: u64 = 0x7000_0000_0000;
-use trames_memory::{MappingFileInfo, Memory, MemoryError, Permissions, ADDRESS_LIMIT, PAGE_SIZE};
+use trames_memory::{MappingFileInfo, Memory, MemoryError, Permissions, PAGE_SIZE};
 
 const EH_SIZE: usize = 64;
 const PH_SIZE: usize = 56;
@@ -40,7 +44,13 @@ impl From<MemoryError> for ElfError {
     }
 }
 
-pub struct LoadedElf {
+/// Loaded image identity remains a type through initial stack construction.
+/// ```compile_fail
+/// use trames_elf::{LoadedElf, LoadedElfFor, X86_64Abi};
+/// fn arm_image(image: LoadedElfFor<X86_64Abi>) -> LoadedElf { image }
+/// ```
+pub struct LoadedElfFor<A: GuestAbi> {
+    pub abi: PhantomData<A>,
     pub memory: Memory,
     pub entry: u64,
     pub phdr: Option<u64>,
@@ -87,34 +97,59 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 pub fn load(bytes: &[u8], memory_limit: usize) -> Result<LoadedElf, ElfError> {
-    load_with_interpreter(bytes, memory_limit, |_| {
+    load_for::<Aarch64Abi>(bytes, memory_limit)
+}
+pub fn load_with_interpreter(
+    bytes: &[u8],
+    memory_limit: usize,
+    resolve: impl FnMut(&[u8]) -> Result<Vec<u8>, ElfError>,
+) -> Result<LoadedElf, ElfError> {
+    load_with_interpreter_for::<Aarch64Abi>(bytes, memory_limit, resolve)
+}
+pub fn load_with_files(
+    bytes: &[u8],
+    memory_limit: usize,
+    main_file: Option<&MappingFileInfo>,
+    resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
+) -> Result<LoadedElf, ElfError> {
+    load_with_files_for::<Aarch64Abi>(bytes, memory_limit, main_file, resolve)
+}
+pub fn interpreter(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {
+    interpreter_for::<Aarch64Abi>(bytes)
+}
+
+pub fn load_for<A: GuestAbi>(
+    bytes: &[u8],
+    memory_limit: usize,
+) -> Result<LoadedElfFor<A>, ElfError> {
+    load_with_interpreter_for::<A>(bytes, memory_limit, |_| {
         Err(ElfError::Unsupported(
             "interpreter requires a guest filesystem",
         ))
     })
 }
 
-pub fn load_with_interpreter(
+pub fn load_with_interpreter_for<A: GuestAbi>(
     bytes: &[u8],
     memory_limit: usize,
     mut resolve: impl FnMut(&[u8]) -> Result<Vec<u8>, ElfError>,
-) -> Result<LoadedElf, ElfError> {
-    load_with_files(bytes, memory_limit, None, |path| {
+) -> Result<LoadedElfFor<A>, ElfError> {
+    load_with_files_for::<A>(bytes, memory_limit, None, |path| {
         resolve(path).map(|b| (b, None))
     })
 }
 
-pub fn load_with_files(
+pub fn load_with_files_for<A: GuestAbi>(
     bytes: &[u8],
     memory_limit: usize,
     main_file: Option<&MappingFileInfo>,
     mut resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
-) -> Result<LoadedElf, ElfError> {
-    let header = Header::parse(bytes, 0x4000_0000)?;
+) -> Result<LoadedElfFor<A>, ElfError> {
+    let header = Header::parse::<A>(bytes, 0x4000_0000)?;
     // Linux opens and validates PT_INTERP before begin_new_exec. A missing
     // loader must still return ENOENT even if a later PT_LOAD cannot map.
     let interpreter = header.interpreter.map(&mut resolve).transpose()?;
-    let mut load = Loader::new(
+    let mut load = LoaderFor::<A>::new(
         bytes.to_vec(),
         memory_limit,
         main_file.cloned(),
@@ -144,8 +179,8 @@ pub fn load_with_files(
 }
 /// Validate the original header and identify an input which must be accepted
 /// before segment mappings start. Shared with the synchronous loader's parser.
-pub fn interpreter(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {
-    Ok(Header::parse(bytes, 0x4000_0000)?.interpreter)
+pub fn interpreter_for<A: GuestAbi>(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {
+    Ok(Header::parse::<A>(bytes, 0x4000_0000)?.interpreter)
 }
 struct Image {
     entry: u64,
@@ -162,7 +197,7 @@ struct Header<'a> {
     interpreter: Option<&'a [u8]>,
 }
 impl<'a> Header<'a> {
-    fn parse(bytes: &'a [u8], dynamic_bias: u64) -> Result<Self, ElfError> {
+    fn parse<A: GuestAbi>(bytes: &'a [u8], dynamic_bias: u64) -> Result<Self, ElfError> {
         use ElfError::{Invalid, Unsupported};
         if bytes.len() < EH_SIZE || bytes.len() > MAX_ELF_SIZE {
             return Err(Invalid("file size"));
@@ -178,14 +213,14 @@ impl<'a> Header<'a> {
             3 => dynamic_bias,
             _ => return Err(Unsupported("requires ET_EXEC or ET_DYN")),
         };
-        if u16_at(bytes, 18) != 183 {
-            return Err(Unsupported("machine must be AArch64"));
+        if u16_at(bytes, 18) != A::ELF_MACHINE {
+            return Err(Unsupported("machine does not match selected guest ABI"));
         }
         if u32_at(bytes, 20) != 1 {
             return Err(Invalid("header version"));
         }
         if u32_at(bytes, 48) != 0 {
-            return Err(Invalid("AArch64 e_flags must be zero"));
+            return Err(Invalid("e_flags must be zero"));
         }
         let phoff =
             usize::try_from(u64_at(bytes, 32)).map_err(|_| Invalid("program header offset"))?;
@@ -247,7 +282,11 @@ struct ImageWork {
     phend: usize,
 }
 impl ImageWork {
-    fn new(bytes: &[u8], memory: &Memory, header: Header<'_>) -> Result<Self, ElfError> {
+    fn new<A: GuestAbi>(
+        bytes: &[u8],
+        memory: &Memory,
+        header: Header<'_>,
+    ) -> Result<Self, ElfError> {
         use ElfError::{Invalid, SegmentMapping};
         let Header {
             bias,
@@ -297,7 +336,7 @@ impl ImageWork {
             }
             let end = address
                 .checked_add(memsz)
-                .filter(|&end| address < ADDRESS_LIMIT && end <= ADDRESS_LIMIT)
+                .filter(|&end| address < A::ADDRESS_LIMIT && end <= A::ADDRESS_LIMIT)
                 .ok_or(SegmentMapping("segment address range"))?;
             // Linux binfmt_elf records file-backed ends, excluding the BSS tail.
             let file_end = address + filesz as u64;
@@ -332,7 +371,7 @@ impl ImageWork {
         // PT_INTERP supplies the first instruction. The main entry is AT_ENTRY
         // data for that loader, including executables with no main entry point.
         if interpreter.is_none()
-            && (!entry.is_multiple_of(4)
+            && (!entry.is_multiple_of(A::INSTRUCTION_ALIGNMENT)
                 || !segments
                     .iter()
                     .any(|s| s.permissions.execute && (s.base..s.base + s.size).contains(&entry)))

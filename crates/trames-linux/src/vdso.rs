@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Optional AArch64 Linux clock vDSO, independent of the execution backend.
-//! Immutable guest RX code and R calibration data use ordinary guest memory.
+//! Statically selected Linux vDSO, independent of the execution backend.
+//! Guest RX code uses ordinary memory; ARM also has adjacent R calibration data.
+use std::marker::PhantomData;
+use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[path = "vdso/code.rs"]
 mod code;
@@ -46,12 +48,64 @@ fn string(bytes: &mut Vec<u8>, value: &str) -> u64 {
     bytes.push(0);
     at as u64
 }
+/// Each implementation owns its immutable image cache; a generic-local static
+/// would accidentally share the first image between architectures.
+pub trait VdsoAbi: GuestAbi {
+    const PAGES: u64;
+    const VERSION: &'static str;
+    const SYMBOLS: &'static [(&'static str, u64, u64)];
+    fn emit(bytes: &mut [u8]);
+    fn cached_image() -> &'static [u8];
+}
+impl VdsoAbi for Aarch64Abi {
+    const PAGES: u64 = 2;
+    const VERSION: &'static str = "LINUX_2.6.39";
+    const SYMBOLS: &'static [(&'static str, u64, u64)] = code::SYMBOLS;
+    fn emit(bytes: &mut [u8]) {
+        assert!(0x600 + code::CODE.len() * 4 <= PAGE_SIZE as usize);
+        for (i, &op) in code::CODE.iter().enumerate() {
+            word(bytes, 0x600 + i * 4, op as u64, 4);
+        }
+        bytes[PAGE_SIZE as usize + 96..PAGE_SIZE as usize + 104].copy_from_slice(&MAGIC);
+    }
+    fn cached_image() -> &'static [u8] {
+        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        IMAGE.get_or_init(image_for::<Self>)
+    }
+}
+impl VdsoAbi for X86_64Abi {
+    const PAGES: u64 = 1;
+    const VERSION: &'static str = "LINUX_2.6";
+    const SYMBOLS: &'static [(&'static str, u64, u64)] = &[
+        ("__vdso_clock_gettime", 0x600, 8),
+        ("__vdso_clock_getres", 0x608, 8),
+        ("__vdso_gettimeofday", 0x610, 8),
+        ("__vdso_time", 0x618, 8),
+    ];
+    fn emit(bytes: &mut [u8]) {
+        // Baseline syscall stubs, mirrored by vdso/x86_64.S. No host clock
+        // instruction or calibration ABI until the KVM clock contract exists.
+        for (i, nr) in [228u32, 229, 96, 201].into_iter().enumerate() {
+            let at = 0x600 + i * 8;
+            bytes[at] = 0xb8; // mov imm32, %eax
+            bytes[at + 1..at + 5].copy_from_slice(&nr.to_le_bytes());
+            bytes[at + 5..at + 8].copy_from_slice(&[0x0f, 0x05, 0xc3]); // syscall; ret
+        }
+    }
+    fn cached_image() -> &'static [u8] {
+        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        IMAGE.get_or_init(image_for::<Self>)
+    }
+}
 pub fn image() -> Vec<u8> {
-    assert!(0x600 + code::CODE.len() * 4 <= PAGE_SIZE as usize);
-    let mut bytes = vec![0; 2 * PAGE_SIZE as usize];
+    image_for::<Aarch64Abi>()
+}
+pub fn image_for<A: VdsoAbi>() -> Vec<u8> {
+    assert!(SYMTAB + (A::SYMBOLS.len() + 1) * 24 <= STRTAB);
+    let mut bytes = vec![0; (A::PAGES * PAGE_SIZE) as usize];
     bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     word(&mut bytes, 16, 3, 2);
-    word(&mut bytes, 18, 183, 2);
+    word(&mut bytes, 18, A::ELF_MACHINE as u64, 2);
     word(&mut bytes, 20, 1, 4);
     word(&mut bytes, 32, 64, 8);
     word(&mut bytes, 52, 64, 2);
@@ -78,10 +132,10 @@ pub fn image() -> Vec<u8> {
     }
     let mut strings = vec![0];
     let soname = string(&mut strings, "linux-vdso.so.1");
-    let version = string(&mut strings, "LINUX_2.6.39");
+    let version = string(&mut strings, A::VERSION);
     let mut buckets = [0u32; 3];
-    let mut chains = vec![0u32; code::SYMBOLS.len() + 1];
-    for (i, &(name, value, size)) in code::SYMBOLS.iter().enumerate() {
+    let mut chains = vec![0u32; A::SYMBOLS.len() + 1];
+    for (i, &(name, value, size)) in A::SYMBOLS.iter().enumerate() {
         let index = i + 1;
         let at = SYMTAB + index * 24;
         let name_at = string(&mut strings, name);
@@ -134,20 +188,20 @@ pub fn image() -> Vec<u8> {
         (0, 1, 2),
         (4, 2, 2),
         (6, 1, 2),
-        (8, hash("LINUX_2.6.39") as u64, 4),
+        (8, hash(A::VERSION) as u64, 4),
         (12, 20, 4),
         (20, version, 4),
     ] {
         word(&mut bytes, VERDEF + at, v, n);
     }
-    for (i, &op) in code::CODE.iter().enumerate() {
-        word(&mut bytes, 0x600 + i * 4, op as u64, 4);
-    }
-    bytes[PAGE_SIZE as usize + 96..PAGE_SIZE as usize + 104].copy_from_slice(&MAGIC);
+    A::emit(&mut bytes);
     bytes
 }
 pub fn install(memory: &mut Memory) -> Result<u64, MemoryError> {
-    let mut install = Install::new(memory)?;
+    install_for::<Aarch64Abi>(memory)
+}
+pub fn install_for<A: VdsoAbi>(memory: &mut Memory) -> Result<u64, MemoryError> {
+    let mut install = InstallFor::<A>::new(memory)?;
     let mut wait = None;
     loop {
         match install.run(memory) {
@@ -171,23 +225,26 @@ pub fn install(memory: &mut Memory) -> Result<u64, MemoryError> {
         }
     }
 }
-pub struct Install {
+pub type Install = InstallFor<Aarch64Abi>;
+pub struct InstallFor<A: VdsoAbi> {
+    abi: PhantomData<A>,
     base: u64,
     mapped: bool,
     written: usize,
     protected: u8,
     resources: trames_memory::CgroupMemoryContext,
 }
-impl Install {
+impl<A: VdsoAbi> InstallFor<A> {
     pub fn new(memory: &Memory) -> Result<Self, MemoryError> {
         // Keep the stack/signal trampoline independent and randomize the free slot.
         let mut entropy = [0; 2];
         crate::fill_entropy(&mut entropy).map_err(|e| MemoryError::BackingIo(e.0))?;
         let start = 0x0000_7fff_fe00_0000 + ((u16::from_le_bytes(entropy) as u64 & 255) * 0x10000);
         let base = memory
-            .find_free(start, 2 * PAGE_SIZE)
+            .find_free(start, A::PAGES * PAGE_SIZE)
             .ok_or(MemoryError::Limit)?;
         Ok(Self {
+            abi: PhantomData,
             base,
             mapped: false,
             written: 0,
@@ -199,11 +256,10 @@ impl Install {
         let _resources = self.resources.enter();
         let base = self.base;
         if !self.mapped {
-            memory.map(base, 2 * PAGE_SIZE, Permissions::RW)?;
+            memory.map(base, A::PAGES * PAGE_SIZE, Permissions::RW)?;
             self.mapped = true;
         }
-        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let bytes = IMAGE.get_or_init(image);
+        let bytes = A::cached_image();
         while self.written < bytes.len() {
             let count = (bytes.len() - self.written).min(PAGE_SIZE as usize);
             memory.write(
@@ -216,7 +272,7 @@ impl Install {
             memory.protect(base, PAGE_SIZE, Permissions::RX)?;
             self.protected = 1;
         }
-        if self.protected == 1 {
+        if A::PAGES == 2 && self.protected == 1 {
             memory.protect(base + DATA, PAGE_SIZE, Permissions::R)?;
             self.protected = 2;
         }
@@ -352,5 +408,49 @@ mod tests {
         m.write(base + DATA, &[0xa7; 40]).unwrap();
         initialize(&mut m, base, time()).unwrap();
         assert_eq!(m.read_array::<40>(base + DATA).unwrap(), [0xa7; 40]);
+    }
+}
+
+#[cfg(test)]
+mod amd64_tests {
+    use super::*;
+    #[test]
+    fn architecture_caches_elf_identity_versions_symbols_and_code_are_separate() {
+        let x86 = X86_64Abi::cached_image();
+        let arm = Aarch64Abi::cached_image();
+        assert_eq!(&x86[18..20], &62u16.to_le_bytes());
+        assert_eq!(&arm[18..20], &183u16.to_le_bytes());
+        assert_eq!(arm, image());
+        assert_eq!(x86, image_for::<X86_64Abi>());
+        assert!(x86.windows(10).any(|v| v == b"LINUX_2.6\0"));
+        assert!(!x86.windows(8).any(|v| v == b"__kernel"));
+        for (i, (name, address, size)) in X86_64Abi::SYMBOLS.iter().enumerate() {
+            let at = SYMTAB + (i + 1) * 24;
+            assert_eq!(
+                u64::from_le_bytes(x86[at + 8..at + 16].try_into().unwrap()),
+                *address
+            );
+            assert_eq!(*size, 8);
+            assert!(x86.windows(name.len()).any(|v| v == name.as_bytes()));
+            assert_eq!(
+                &x86[*address as usize + 5..*address as usize + 8],
+                &[0x0f, 0x05, 0xc3]
+            );
+        }
+        let mut memory = Memory::default();
+        let base = install_for::<X86_64Abi>(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_array::<2>(base + 18).unwrap(),
+            62u16.to_le_bytes()
+        );
+        assert!(memory
+            .check(base + 0x600, 1, trames_memory::Access::Execute)
+            .is_ok());
+        assert!(memory
+            .check(base + 0x600, 1, trames_memory::Access::Write)
+            .is_err());
+        assert!(memory
+            .check(base + PAGE_SIZE, 1, trames_memory::Access::Execute)
+            .is_err());
     }
 }

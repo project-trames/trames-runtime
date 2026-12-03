@@ -24,6 +24,7 @@ fn stack_entropy_pointers_and_completed_page_writes_survive_allocation_pressure(
     let held = Arc::new(Held(Arc::default()));
     ballast.register_reclaimer(&(held.clone() as Arc<dyn CgroupReclaim>));
     let mut elf = LoadedElf {
+        abi: PhantomData,
         memory: Memory::new(2 * STACK_SIZE as usize),
         entry: 0x1000,
         phdr: None,
@@ -70,4 +71,57 @@ fn stack_entropy_pointers_and_completed_page_writes_survive_allocation_pressure(
     drop(elf);
     assert_eq!(group.current(), PAGE_SIZE as usize);
     drop(ballast);
+}
+
+#[test]
+fn amd64_stack_has_native_platform_auxv_and_sigreturn_without_arm_features() {
+    let mut elf = LoadedElfFor::<X86_64Abi> {
+        abi: PhantomData,
+        memory: Memory::default(),
+        entry: 0x200001,
+        phdr: Some(0x200040),
+        phnum: 2,
+        start_entry: 0x200001,
+        interpreter_base: 0,
+        code: (0x200000, 0x201000),
+        data: (0, 0),
+        brk_base: 0x201000,
+    };
+    let sp = build_initial_stack_for(
+        &mut elf,
+        &[b"app".to_vec()],
+        &[b"A=B".to_vec()],
+        &Default::default(),
+        X86_64Features,
+        &[(33, 0x600000)],
+        None,
+    )
+    .unwrap();
+    assert_eq!(sp % 16, 0);
+    assert_eq!(elf.memory.read_u64(sp).unwrap(), 1);
+    let mut at = sp + 5 * 8;
+    let mut auxv = std::collections::BTreeMap::new();
+    loop {
+        let key = elf.memory.read_u64(at).unwrap();
+        let value = elf.memory.read_u64(at + 8).unwrap();
+        if key == 0 {
+            break;
+        }
+        auxv.insert(key, value);
+        at += 16;
+    }
+    assert_eq!(elf.memory.read_array::<7>(auxv[&15]).unwrap(), *b"x86_64\0");
+    assert_eq!(auxv[&16], 0);
+    assert_eq!(auxv[&26], 0);
+    assert_eq!(auxv[&51], 2048);
+    assert_eq!(auxv[&9], elf.entry);
+    assert_eq!(auxv[&33], 0x600000);
+    assert_eq!(
+        elf.memory.read_array::<9>(0x7fff_ffd0_0000).unwrap(),
+        X86_64Abi::SIGRETURN
+    );
+    assert!(elf
+        .memory
+        .check(0x7fff_ffd0_0000, 1, trames_memory::Access::Write)
+        .is_err());
 }

@@ -429,3 +429,30 @@ fn exit_has_no_return_register_and_clears_the_shared_tid_registration() {
         assert_eq!(accepted.args[0], 0x123);
     }
 }
+
+#[test]
+fn amd64_vdso_syscalls_use_lp64_time_and_original_clock_errors() {
+    let mut linux = Linux::new(0);
+    let mut m = memory();
+    assert_eq!(call(&mut linux, &mut m, 228, [0, 0x1100, 0, 0, 0, 0]), 0);
+    let seconds = m.read_u64(0x1100).unwrap();
+    assert!(seconds > 1_000_000_000);
+    assert!(m.read_u64(0x1108).unwrap() < 1_000_000_000);
+    assert_eq!(call(&mut linux, &mut m, 229, [1, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut linux, &mut m, 229, [99, 0, 0, 0, 0, 0]),
+        error(22)
+    );
+    assert_eq!(call(&mut linux, &mut m, 228, [0, 0, 0, 0, 0, 0]), error(14));
+    assert_eq!(
+        call(&mut linux, &mut m, 96, [0x1120, 0x1130, 0, 0, 0, 0]),
+        0
+    );
+    assert!(m.read_u64(0x1128).unwrap() < 1_000_000);
+    assert_eq!(m.read_u64(0x1130).unwrap(), 0);
+    let time = call(&mut linux, &mut m, 201, [0x1140, 0, 0, 0, 0, 0]);
+    assert_eq!(m.read_u64(0x1140).unwrap(), time);
+    assert!(time >= seconds);
+    assert_eq!(call(&mut linux, &mut m, 201, [1, 0, 0, 0, 0, 0]), error(14));
+    assert_eq!(call(&mut linux, &mut m, 0x4000_00e4, [0; 6]), error(38));
+}

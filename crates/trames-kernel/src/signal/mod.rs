@@ -7,11 +7,12 @@ mod control;
 mod control_call;
 #[cfg(test)]
 mod control_copy_tests;
-pub use control_call::ControlCall;
+pub use control_call::{ControlCall, ControlCallFor};
 mod fault;
 mod frame;
 #[cfg(test)]
 mod frame_failure_tests;
+pub mod x86_64;
 pub use frame::{FrameState, PreparedFrame};
 mod frame_entry;
 mod return_fp;

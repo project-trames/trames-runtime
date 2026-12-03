@@ -1,0 +1,14 @@
+{
+  "aarch64": {
+    "file": "syscall_aarch64_codegen-79ca2194f3f8bc9a.ll",
+    "sha256": "3e051c23fc6a7a31751c3bc789576a94084fdab0b37ce1b3eeaadbcb36b9a52a",
+    "opposite_abi_absent": true,
+    "typed_elf_and_vdso_consumers": true
+  },
+  "amd64": {
+    "file": "syscall_amd64_codegen-9d3f673b8f3e1492.ll",
+    "sha256": "fc2c0f5812db321a0d5c64ccfed812044804876d1f77cdc64f32fea7090c511d",
+    "opposite_abi_absent": true,
+    "typed_elf_and_vdso_consumers": true
+  }
+}

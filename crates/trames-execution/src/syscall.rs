@@ -27,6 +27,27 @@ impl SyscallAbi for X86_64Abi {
     const NAME: &'static str = "x86_64";
 }
 
+/// ELF/process layout selected at compile time, independently of the host ISA.
+/// x86 currently uses the conventional 47-bit userspace range (no LA57).
+pub trait GuestAbi: SyscallAbi {
+    const ELF_MACHINE: u16;
+    const SIGNAL_STACK_MIN: u64;
+    const ADDRESS_LIMIT: u64;
+    const INSTRUCTION_ALIGNMENT: u64;
+}
+impl GuestAbi for Aarch64Abi {
+    const ELF_MACHINE: u16 = 183;
+    const SIGNAL_STACK_MIN: u64 = 5120;
+    const ADDRESS_LIMIT: u64 = 1 << 48;
+    const INSTRUCTION_ALIGNMENT: u64 = 4;
+}
+impl GuestAbi for X86_64Abi {
+    const ELF_MACHINE: u16 = 62;
+    const SIGNAL_STACK_MIN: u64 = 2048;
+    const ADDRESS_LIMIT: u64 = 1 << 47;
+    const INSTRUCTION_ALIGNMENT: u64 = 1;
+}
+
 /// Capture before writing a result or translating arguments. Policy, tracing
 /// and restart must retain this entry, never an internal handler number.
 /// Architecture mismatch is a compile error, not a runtime tag check:
@@ -71,8 +92,8 @@ impl<A: SyscallAbi> SyscallEntry<A> {
     }
 }
 
-/// General registers only, not a complete x86 CPU checkpoint: segment bases,
-/// control registers and x87/XSAVE state belong to the future execution backend.
+/// General registers only. TLS/segment and baseline FP state live in
+/// `X86_64UserState`; VM control registers belong to the execution backend.
 /// This does not implement the AArch64 `Registers::x()` interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]

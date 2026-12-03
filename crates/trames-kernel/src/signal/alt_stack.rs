@@ -52,6 +52,13 @@ impl AltStack {
         Ok(stack)
     }
     pub(super) fn exchange(&mut self, sp: u64, next: Option<Self>) -> Result<Self, Errno> {
+        self.exchange_for::<trames_execution::Aarch64Abi>(sp, next)
+    }
+    pub(super) fn exchange_for<A: trames_execution::GuestAbi>(
+        &mut self,
+        sp: u64,
+        next: Option<Self>,
+    ) -> Result<Self, Errno> {
         let old = *self;
         if let Some(mut next) = next {
             if old.on_stack(sp) {
@@ -66,7 +73,7 @@ impl AltStack {
             if next.flags & SS_DISABLE != 0 {
                 next.sp = 0;
                 next.size = 0;
-            } else if next.size < 5120 {
+            } else if next.size < A::SIGNAL_STACK_MIN {
                 return Err(Errno(12));
             }
             *self = next;

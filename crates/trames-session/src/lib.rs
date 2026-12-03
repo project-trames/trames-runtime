@@ -952,6 +952,7 @@ mod tests {
     }
     fn elf() -> LoadedElf {
         LoadedElf {
+            abi: std::marker::PhantomData,
             memory: Memory::default(),
             entry: 0x4000,
             phdr: Some(0x4040),

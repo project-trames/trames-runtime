@@ -12,3 +12,14 @@ pub fn dispatch_amd64(
 ) -> SyscallReturn {
     linux.dispatch_entry(0, entry, memory, output)
 }
+
+#[no_mangle]
+pub fn load_amd64(
+    bytes: &[u8],
+) -> Result<trames_elf::LoadedElfFor<X86_64Abi>, trames_elf::ElfError> {
+    trames_elf::load_for::<X86_64Abi>(bytes, 8 * 1024 * 1024)
+}
+#[no_mangle]
+pub fn vdso_amd64() -> Vec<u8> {
+    trames_linux::vdso::image_for::<X86_64Abi>()
+}

@@ -28,3 +28,7 @@ crate-type = ["lib"]
 name = "syscall-amd64-codegen"
 path = "../../tests/abi/amd64-codegen.rs"
 crate-type = ["lib"]
+
+[[example]]
+name = "amd64-base-oracle"
+path = "../../tests/abi/amd64-base-oracle.rs"

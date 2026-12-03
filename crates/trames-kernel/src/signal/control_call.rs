@@ -6,7 +6,9 @@ use crate::user_copy::{Copies, CopyError};
 use std::sync::Arc;
 use trames_memory::{CopiedOutput, MemoryError, PageFault};
 
-pub struct ControlCall {
+pub type ControlCall = ControlCallFor<trames_execution::Aarch64Abi>;
+pub struct ControlCallFor<A: trames_execution::GuestAbi> {
+    abi: std::marker::PhantomData<A>,
     number: u32,
     args: [u64; 6],
     sp: u64,
@@ -28,7 +30,7 @@ enum Input {
     Pending,
     Rseq,
 }
-impl ControlCall {
+impl<A: trames_execution::GuestAbi> ControlCallFor<A> {
     pub fn new(
         number: u32,
         args: [u64; 6],
@@ -37,6 +39,7 @@ impl ControlCall {
         directory: Arc<IoDirectory>,
     ) -> Self {
         Self {
+            abi: std::marker::PhantomData,
             number,
             args,
             sp,
@@ -141,7 +144,7 @@ impl ControlCall {
                         .lock()
                         .unwrap()
                         .alt_stack
-                        .exchange(self.sp, next)
+                        .exchange_for::<A>(self.sp, next)
                         .map_err(CopyError::Error)?;
                     if args[1] != 0 {
                         self.output.push_slice(args[1], &old.encode(self.sp));

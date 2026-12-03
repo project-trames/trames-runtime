@@ -98,6 +98,8 @@ enum Decoded {
     Fstat([u64; 6]),
     Fcntl([u64; 6]),
     Dup2([u64; 6]),
+    Clock(u32, [u64; 6]),
+    Time(u64),
     Unsupported,
 }
 impl Decoded {
@@ -170,6 +172,27 @@ impl Decoded {
                     linux.vfs.dup3(old, new, 0).map(u64::from)
                 }
             }
+            Self::Clock(number, a) => crate::clock_read(
+                memory,
+                number,
+                a[0],
+                a[1],
+                linux.uring_clock,
+                Some(linux.boot_clock),
+                None,
+            ),
+            Self::Time(address) => {
+                let seconds = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| Errno(5))?
+                    .as_secs();
+                if address != 0 {
+                    memory
+                        .write(address, &seconds.to_le_bytes())
+                        .map_err(|_| Errno(14))?;
+                }
+                Ok(seconds)
+            }
             Self::Unsupported => Err(Errno(38)),
             Self::Shared(call) => linux.syscall(call.number, call.args, memory, io),
         }
@@ -239,6 +262,10 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
             78
         }
         95 => 166,
+        96 => 169,
+        201 => return Decoded::Time(a[0]),
+        228 => return Decoded::Clock(113, a),
+        229 => return Decoded::Clock(114, a),
         217 => 61,
         231 => 94,
         257 => {

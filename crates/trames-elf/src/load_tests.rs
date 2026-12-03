@@ -98,3 +98,44 @@ fn cancelling_partial_elf_mapping_retires_only_its_original_physical_pages() {
     drop(ballast);
     assert_eq!(group.current(), 0);
 }
+
+#[test]
+fn amd64_exec_pie_and_interpreter_require_the_selected_machine() {
+    for dynamic in [false, true] {
+        let mut bytes = image(1, dynamic, false);
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x1079u64.to_le_bytes());
+        assert!(load(&bytes, 65536).is_err());
+        let loaded = load_for::<X86_64Abi>(&bytes, 65536).unwrap();
+        assert_eq!(loaded.entry, 0x1079 + if dynamic { 0x4000_0000 } else { 0 });
+    }
+    let arm = image(1, false, false);
+    assert!(load_for::<X86_64Abi>(&arm, 65536).is_err());
+    let mut main = image(1, false, true);
+    main[18..20].copy_from_slice(&62u16.to_le_bytes());
+    assert!(matches!(
+        load_with_interpreter_for::<X86_64Abi>(&main, 65536, |_| Ok(arm.clone())),
+        Err(ElfError::Interpreter(80))
+    ));
+    let mut interp = image(1, true, false);
+    interp[18..20].copy_from_slice(&62u16.to_le_bytes());
+    let loaded =
+        load_with_interpreter_for::<X86_64Abi>(&main, 65536, |_| Ok(interp.clone())).unwrap();
+    assert_eq!(loaded.interpreter_base, INTERPRETER_BASE);
+    assert_eq!(loaded.start_entry, INTERPRETER_BASE + 0x1078);
+    assert_eq!(loaded.entry, 0x1078);
+}
+#[test]
+fn amd64_rejects_noncanonical_loads_elf32_and_x32() {
+    let mut bytes = image(1, false, false);
+    bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+    bytes[80..88].copy_from_slice(&(1u64 << 47).to_le_bytes());
+    bytes[24..32].copy_from_slice(&((1u64 << 47) + 0x78).to_le_bytes());
+    assert!(load_for::<X86_64Abi>(&bytes, 65536).is_err());
+    for machine in [3u16, 62] {
+        let mut bytes = image(1, false, false);
+        bytes[4] = 1;
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        assert!(load_for::<X86_64Abi>(&bytes, 65536).is_err());
+    }
+}

@@ -22,3 +22,14 @@ pub fn dispatch_arm_registers(
 ) -> trames_linux::SyscallOutcome {
     linux.dispatch(cpu, memory, output)
 }
+
+#[no_mangle]
+pub fn load_aarch64(
+    bytes: &[u8],
+) -> Result<trames_elf::LoadedElfFor<Aarch64Abi>, trames_elf::ElfError> {
+    trames_elf::load_for::<Aarch64Abi>(bytes, 8 * 1024 * 1024)
+}
+#[no_mangle]
+pub fn vdso_aarch64() -> Vec<u8> {
+    trames_linux::vdso::image_for::<Aarch64Abi>()
+}

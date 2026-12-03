@@ -118,7 +118,7 @@ cargo test --workspace --all-features --locked
 
 ## Documentation
 
-Research: [amd64 KVM bring-up and future Windows host boundaries](docs/roadmap/amd64-kvm-20261203.md), with a [compile-time syscall ABI frontend](docs/validation/amd64-syscall-20261203.md). amd64 guest execution is not implemented.
+Research: [amd64 KVM bring-up and future Windows host boundaries](docs/roadmap/amd64-kvm-20261203.md), with a [compile-time syscall ABI frontend](docs/validation/amd64-syscall-20261203.md) and [ELF, signal and vDSO foundations](docs/validation/amd64-base-20261203.md). amd64 guest execution is not implemented.
 
 | Domain | Architecture & Validation |
 | :--- | :--- |
