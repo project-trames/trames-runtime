@@ -634,6 +634,7 @@ impl Snapshot {
 
     fn unknown_entry<C: Cpu>(&self, cpu: &C) -> bool {
         self.diagnostics.is_some()
+            && !crate::profile::native_wire(crate::profile::number(cpu))
             && unknown_syscall::<C>(
                 crate::profile::number(cpu),
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
@@ -1332,9 +1333,9 @@ impl Snapshot {
             return false;
         }
         self.seccomp.allows(
-            crate::profile::number(cpu),
+            cpu.syscall_number() as u32,
             cpu.program_counter(),
-            std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+            cpu.syscall_arguments(),
         )
     }
     pub fn invoke<C: Cpu>(&self, cpu: &C, memory: &mut impl CpuMemory) -> Option<u64> {

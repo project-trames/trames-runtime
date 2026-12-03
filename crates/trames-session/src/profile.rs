@@ -65,6 +65,21 @@ pub(crate) fn strict_allows(number: u32) -> bool {
     }
 }
 
+/// A native wire operation still needs its ABI frontend, including ENOSYS and
+/// diagnostics for an unknown raw number. Internal handler IDs cannot decide it.
+#[inline(always)]
+pub(crate) fn native_wire(number: u32) -> bool {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        let _ = number;
+        false
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        number == trames_linux::SessionCall::WIRE
+    }
+}
+
 #[inline(always)]
 pub(crate) fn number<C: Cpu>(cpu: &C) -> u32 {
     #[cfg(not(feature = "guest-amd64"))]

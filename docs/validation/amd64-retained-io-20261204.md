@@ -27,3 +27,14 @@ CPU run、硬件 export、页借用接口继续接收原 provider。只在用户
 [验收输出与源摘要](amd64-retained-io-20261204/)。本轮代码未改的内存模型、CPU
 执行器和图形验收复用原结果；真实 musl/pthread 的 KVM 验收继续由 Linux 研究分支
 固定本提交并交叉构建，硬件结果另记，不能用以上数据测试代替。
+
+真实 musl 程序随后在已有 Session 上跑通 pthread/TLS、管道 readv/writev 与 join，
+但 fstat 返回 ENOSYS。原本已有 amd64 stat wire 编码器，问题在于 Session 对内部
+WIRE 标记过早应用了共享资源的 unknown 判定。本轮后续修复让该类入口保留原始
+身份交给原生 frontend，未知原生编号也由该 frontend 产生诊断和 ENOSYS；ARM
+判定不变。filtered worker 的 admit 同时使用原始编号/参数，避免内部操作身份进入
+seccomp。定向 ARM seccomp 58 项、最终 Linux ARM 检查、Apple 双 profile 严格
+clippy 均通过。实际私有 Session factory 的独立优化消费者
+与核对脚本位于 tests/abi/session-profile-codegen.rs 和 check-session-profile-codegen.py，
+检查通过：ARM 的实际 user-copy 与直接 Memory 读取成为同一 alias，原生 context
+存储为 0 字节；amd64 的 context 为 8 字节且保留原生地址范围，不含 ARM TBI。

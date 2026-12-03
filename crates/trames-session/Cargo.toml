@@ -36,3 +36,8 @@ trames-wayland = { path = "../trames-wayland" }
 # kernel-conformance target; this workspace never depends on an executor.
 [lib]
 test = false
+
+[[example]]
+name = "session-profile-codegen"
+path = "../../tests/abi/session-profile-codegen.rs"
+crate-type = ["lib"]
