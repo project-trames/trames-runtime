@@ -4,6 +4,8 @@
 
 mod syscall;
 pub use syscall::{Aarch64Abi, GuestAbi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
+mod syscall_registers;
+pub use syscall_registers::{SyscallRegisters, X86_64RegisterFile};
 mod task;
 pub use task::CloneRegisters;
 mod context;

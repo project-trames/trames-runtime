@@ -124,6 +124,7 @@ impl Vm {
         )?;
         Ok(X86_64UserState {
             regs,
+            orig_rax: self.ram.u64(0x80c8),
             fp: fp.guest()?,
             fs_base: special.fs.base,
             gs_base: special.gs.base,
@@ -179,6 +180,7 @@ impl Vm {
             (0x80a8, state.regs.rip),
             (0x80b0, state.fault_address),
             (0x80b8, state.trap),
+            (0x80c8, state.orig_rax),
         ] {
             self.ram.put(at, &value.to_le_bytes());
         }

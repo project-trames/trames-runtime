@@ -206,6 +206,7 @@ fn return_fp_wait_preserves_accepted_mask_and_gprs_and_later_fault_keeps_them() 
     let sp = s.regs.rsp;
     s.regs.rsp += 8;
     s.fp.0[160..176].fill(77);
+    s.orig_rax = 15;
     let handler_fp = s.fp.clone();
     let mut ret = Return::new(s.regs.rsp).unwrap();
     assert!(matches!(
@@ -216,6 +217,11 @@ fn return_fp_wait_preserves_accepted_mask_and_gprs_and_later_fault_keeps_them() 
     assert_eq!(f.mask, 1 << 12);
     assert_eq!(s.regs.rax, 42);
     assert_eq!(s.regs.rip, 0x1235);
+    assert_eq!(
+        s.orig_rax,
+        u64::MAX,
+        "sigcontext disables syscall restart before FP wait"
+    );
     m.memory
         .write(sp + 48 + 104, &999u64.to_le_bytes())
         .unwrap();

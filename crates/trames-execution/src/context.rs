@@ -140,6 +140,7 @@ impl ArchitecturalState for X86_64UserState {
     }
     #[inline]
     fn restart_syscall(&mut self, entry: SyscallEntry<X86_64Abi>) {
+        self.orig_rax = entry.number;
         self.regs.rax = entry.number;
         [
             self.regs.rdi,

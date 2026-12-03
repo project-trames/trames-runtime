@@ -206,15 +206,16 @@ impl Vm {
                 // forbidden at live-user stops until restore_user normalizes
                 // the CPU back to that flushing return path.
                 unsafe { self.tables.borrow_mut().after_flush() };
-                (
-                    CheckpointKind::Yield,
-                    self.capture_user(
-                        regs.user(),
-                        &special,
-                        special.cs.selector,
-                        special.ss.selector,
-                    )?,
-                )
+                let mut state = self.capture_user(
+                    regs.user(),
+                    &special,
+                    special.cs.selector,
+                    special.ss.selector,
+                )?;
+                // A live user stop has no accepted syscall to restart. The
+                // previous mailbox may still describe a completed syscall.
+                state.orig_rax = u64::MAX;
+                (CheckpointKind::Yield, state)
             }
             Location::Restoring => (
                 CheckpointKind::Yield,

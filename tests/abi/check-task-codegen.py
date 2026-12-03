@@ -31,6 +31,19 @@ for arch, opposite, index in [('aarch64', 'X86_64Abi', 3), ('amd64', 'Aarch64Abi
         entry['same_as_direct_register_edits'] = True
         entry['alias_ir'] = aliases[0]
     else:
+        # LLVM can schedule address-only GEPs differently; compare the emitted
+        # machine instructions, where those definitions have no cost.
+        assembly = artifact.with_suffix('.s')
+        assert assembly.exists(), 'build the amd64 consumer with --emit=llvm-ir,asm'
+        asm = assembly.read_text()
+        def instructions(name):
+            match = re.search(r'^_?' + name + r':[^\n]*\n(.*?)^\s*\.cfi_endproc', asm, re.M | re.S)
+            assert match, name
+            return match.group(1).strip()
+        native = instructions('syscall_roles_amd64')
+        assert native == instructions('baseline_syscall_roles_amd64'), 'amd64 roles add machine instructions'
+        entry['syscall_roles_identical_machine_code'] = True
+        entry['syscall_roles_assembly'] = native
         body = re.search(r'define[^\n]*@child_start_amd64\([^\n]*\).*?\n}', ir, re.S).group()
         assert '140737488351232' in body or '140737488351231' in body, body
         assert 'ChildStartFor' not in body and 'CloneRegisters' not in body, body

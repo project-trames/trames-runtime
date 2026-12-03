@@ -63,7 +63,7 @@ impl Call {
         })
     }
     pub fn from_cpu<C: Cpu>(cpu: &C) -> Option<Self> {
-        Self::decode(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)))
+        Self::decode(cpu.syscall_number() as u32, cpu.syscall_arguments())
     }
     pub fn memory(self) -> Option<Memory> {
         match self {

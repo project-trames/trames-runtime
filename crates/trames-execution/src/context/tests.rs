@@ -52,6 +52,7 @@ fn amd64_restart_keeps_raw_number_six_arguments_tls_fp_and_non_argument_register
     state.restart_syscall(entry);
     let mut expected = original;
     expected.regs.rip = 0x400000;
+    expected.orig_rax = entry.number;
     assert_eq!(state, expected);
 }
 

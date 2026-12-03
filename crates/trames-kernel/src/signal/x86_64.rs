@@ -315,6 +315,9 @@ impl Return {
             if self.flags & 4 == 0 && state.cs == 0x33 {
                 state.ss = 0x2b;
             }
+            // Linux disables syscall checks after importing the sigcontext,
+            // including when the following FPU restore fails or waits.
+            state.orig_rax = u64::MAX;
             self.fp = get(&bytes, 184);
             self.stage = 3;
         }

@@ -877,11 +877,11 @@ fn accelerated<C: Cpu>(p: &Process<C>, key: u64, profile: u64) -> bool {
         .any(|pair| pair[..8] == key.to_le_bytes() && pair[8..] == profile.to_le_bytes())
 }
 fn args<C: Cpu>(cpu: &C) -> [u64; 6] {
-    std::array::from_fn(|i| cpu.x(i))
+    cpu.syscall_arguments()
 }
 fn put_args<C: Cpu>(cpu: &mut C, a: [u64; 6]) {
     for (i, value) in a.into_iter().enumerate() {
-        cpu.set_x(i, value);
+        cpu.set_syscall_argument(i, value);
     }
 }
 #[cfg(all(test, trames_interpreter_conformance))]

@@ -114,6 +114,7 @@ fn run() -> transport::Result<()> {
             let mut state = vm.checkpoint_user()?;
             let entry = state.syscall_entry(0x11480);
             assert_eq!((entry.dispatch_number(), entry.resume_pc), (39, 0x11482));
+            assert_eq!(state.orig_rax, 39);
             assert_eq!(
                 (state.regs.rdi, state.regs.rsi),
                 (0x1111_0000 + index, 0x2222_0000 + index)
@@ -193,6 +194,10 @@ fn run() -> transport::Result<()> {
             );
             let result = 42 + index;
             state.set_syscall_result(result);
+            assert_eq!(
+                state.orig_rax, 39,
+                "result must not replace syscall identity"
+            );
             state.regs.rdx = result;
             *task = state;
         }

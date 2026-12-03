@@ -76,7 +76,7 @@ impl Trace {
     }
     pub fn begin_cpu<C: Cpu>(&mut self, pid: u32, cpu: &C) {
         if self.0.is_some() {
-            self.begin(pid, cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)));
+            self.begin(pid, cpu.syscall_number() as u32, cpu.syscall_arguments());
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -114,7 +114,7 @@ impl Trace {
         self.outcome(Outcome::Trapped);
     }
     pub fn finish<C: Cpu>(&mut self, cpu: &mut C, value: u64) {
-        cpu.set_x(0, value);
+        cpu.set_syscall_result(value);
         self.record(value);
     }
     /// Host logging is deliberately deferred until the execution thread owns

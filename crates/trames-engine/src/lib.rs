@@ -328,8 +328,23 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
 /// Existing ARM-only session/native-call paths state their dependency explicitly.
 /// This marker adds no state or forwarding call. New x86 engines implement
 /// `Cpu<X86_64Abi>` directly and never implement `Registers::x()`.
-pub trait Aarch64Cpu: Cpu<Aarch64Abi> + Registers {}
+pub trait Aarch64Cpu:
+    Cpu<Aarch64Abi> + Registers + trames_execution::SyscallRegisters<Aarch64Abi>
+{
+}
 impl<C: Cpu<Aarch64Abi> + Registers> Aarch64Cpu for C {}
+
+/// Hardware LP64 task boundary, with x86 syscall roles and no ARM register API.
+pub trait X86_64Cpu:
+    Cpu<trames_execution::X86_64Abi> + trames_execution::SyscallRegisters<trames_execution::X86_64Abi>
+{
+}
+impl<
+        C: Cpu<trames_execution::X86_64Abi>
+            + trames_execution::SyscallRegisters<trames_execution::X86_64Abi>,
+    > X86_64Cpu for C
+{
+}
 
 #[cfg(test)]
 mod architecture_tests;

@@ -13,7 +13,7 @@ impl<C: Cpu> CloneRegisters for ChildRegisters<'_, C> {
     type Abi = Aarch64Abi;
     #[inline]
     fn child_return_zero(&mut self) {
-        self.0.set_x(0, 0);
+        self.0.set_syscall_result(0);
     }
     #[inline]
     fn set_child_stack(&mut self, stack: u64) {
@@ -556,7 +556,7 @@ impl Birth {
             ));
             child.vfork = Some(release.clone());
             p.state = State::Completion(release);
-            p.cpu.set_x(0, parent_tid as u64);
+            p.cpu.set_syscall_result(parent_tid as u64);
             None
         } else {
             Some(parent_tid as u64)

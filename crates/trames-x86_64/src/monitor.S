@@ -14,6 +14,7 @@ _start:
 /* SYSCALL changes CS, RCX/R11 and flags, but does not switch RSP. */
 syscall_entry:
     movq %rax, mailbox+0x0(%rip)
+    movq %rax, mailbox+0xc8(%rip)
     movq %rbx, mailbox+0x8(%rip)
     movq %rcx, mailbox+0x10(%rip)
     movq %rdx, mailbox+0x18(%rip)
@@ -149,6 +150,7 @@ exception_entry:
     movq %rax, mailbox+0xc0(%rip)
     movq $0xffff0ff0, %rax
     movq %rax, %dr6
+    movq $-1, mailbox+0xc8(%rip)
     leaq kernel_stack(%rip), %rsp
     cld
     movb $2, %al

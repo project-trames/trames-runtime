@@ -1,0 +1,18 @@
+{
+  "target": "x86_64-unknown-linux-musl",
+  "built_on": "aarch64-apple-darwin",
+  "uapi_oracle": "passed",
+  "sha256": {
+    "amd64-kvm-context": "459d5c854612edfb4958f73735ea59d0dfc6081d318ab573e008e621bb55a30d",
+    "amd64-kvm-exceptions": "43fcb5c7b76b79929876f5e2e0580a671ccef05ff94db2481f9f8742aa657e9b",
+    "amd64-kvm-interrupt": "1b50c80d7b2831ac3ef1da1395b73064f10dbc9149456dc7dcabebf6e65059f4",
+    "amd64-kvm-runtime": "f6421e1847454b07ea50e5dc26c1456038a87ac03b48255fe65e8f4fb398794d",
+    "amd64-kvm-smoke": "c93aed969980c80b1aa59ab27fd513ad1bb5fb2b16c10ea3decfff97a3f77b0a",
+    "context.bin": "dc8ea479b61cf945d1cefcd31d56f815f5febb59026685d4cb80ed1c189f69c4",
+    "exceptions.bin": "7f6d01a402e3573572eedd63a6a8d49ee45d45497e3d43ff1c1bd86462a2af35",
+    "interrupt.bin": "308301cc9480ffdc4ea12585b9998cc35c7d8e8b8d524347562c5dfdf6f13c30",
+    "run-tests.sh": "e91869b3cf7b577c5e9b4e0c1242040fe0d72a16bf54ae09daa2096be7d3b1ea",
+    "runtime-user.elf": "cc2694884190a1b0f39db7b70984a7dd8bc442504f37950cc5e2e9290c65555e",
+    "smoke.bin": "a80b0ce1010061a0f14569bd8dba1e756c6bf6c7cbd3fd05367888917107656a"
+  }
+}

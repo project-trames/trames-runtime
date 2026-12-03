@@ -36,6 +36,9 @@ impl Default for X86_64FpState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct X86_64UserState {
     pub regs: X86_64Registers,
+    /// Linux task-entry identity, separate from RAX's eventual return value.
+    /// A non-syscall exception/user interrupt and exec use -1.
+    pub orig_rax: u64,
     pub fp: X86_64FpState,
     /// Signal delivery and sigreturn preserve TLS bases, as Linux does.
     pub fs_base: u64,
@@ -56,6 +59,7 @@ impl Default for X86_64UserState {
                 rflags: 0x202,
                 ..Default::default()
             },
+            orig_rax: u64::MAX,
             fp: Default::default(),
             fs_base: 0,
             gs_base: 0,
