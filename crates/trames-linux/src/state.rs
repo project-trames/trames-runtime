@@ -1626,6 +1626,7 @@ impl Linux {
     ) -> SyscallOutcome {
         self.dispatch_with_trace(cpu, memory, io, false, task)
     }
+    #[inline(always)]
     fn dispatch_with_trace(
         &mut self,
         cpu: &mut impl Registers,
@@ -1634,8 +1635,50 @@ impl Linux {
         trace: bool,
         task: u32,
     ) -> SyscallOutcome {
-        let number = cpu.x(8) as u32 as u64;
-        let a = std::array::from_fn(|index| cpu.x(index));
+        match <crate::Aarch64Abi as crate::LinuxSyscallAbi>::dispatch(
+            self,
+            task,
+            crate::SyscallEntry::aarch64(cpu),
+            memory,
+            io,
+            trace,
+        ) {
+            crate::SyscallReturn::Return(value) => {
+                cpu.set_x(0, value);
+                SyscallOutcome::Continue
+            }
+            crate::SyscallReturn::Exit(status) => SyscallOutcome::Exit(status),
+            crate::SyscallReturn::Deferred => SyscallOutcome::Deferred,
+        }
+    }
+    /// Dispatch an already accepted guest entry without manufacturing ARM
+    /// registers. The caller owns policy checks, task scheduling and committing
+    /// a Return to its architecture's result register. This solo entry is not
+    /// the session's worker/direct dispatch or a complete amd64 process kernel.
+    #[inline]
+    pub fn dispatch_entry<A: crate::LinuxSyscallAbi>(
+        &mut self,
+        task: u32,
+        entry: crate::SyscallEntry<A>,
+        memory: &mut Memory,
+        io: &mut impl crate::execution_io::Output,
+    ) -> crate::SyscallReturn {
+        A::dispatch(self, task, entry, memory, io, self.trace)
+    }
+    // Scalarize the typed entry/handler adapter into each caller. In particular
+    // the old ARM register entry need not copy a packet or shuttle a return enum.
+    #[inline(always)]
+    pub(crate) fn dispatch_shared_entry<A: crate::LinuxSyscallAbi>(
+        &mut self,
+        task: u32,
+        entry: crate::SyscallEntry<A>,
+        call: crate::abi::SharedCall,
+        memory: &mut Memory,
+        io: &mut impl crate::execution_io::Output,
+        trace: bool,
+    ) -> crate::SyscallReturn {
+        use crate::SyscallReturn;
+        let crate::abi::SharedCall { number, args: a } = call;
         if number == 93 || number == 94 {
             if number == 94 {
                 self.task_copies.clear();
@@ -1651,9 +1694,14 @@ impl Linux {
             }
             self.exit_tid(memory);
             if trace {
-                eprintln!("trames syscall {number}: exit {}", a[0] as u8);
+                eprintln!(
+                    "trames {} syscall {}: exit {}",
+                    A::NAME,
+                    entry.number,
+                    a[0] as u8
+                );
             }
-            return SyscallOutcome::Exit(a[0] as u8);
+            return SyscallReturn::Exit(a[0] as u8);
         }
         let old_ids = matches!(number, 143..=147 | 149 | 151 | 152).then(|| self.vfs.fs_identity());
         let result = if self.task_copies.contains_key(&task)
@@ -1676,7 +1724,7 @@ impl Linux {
                 Some(result) => result,
                 None => {
                     self.task_copies.insert(task, call);
-                    return SyscallOutcome::Deferred;
+                    return SyscallReturn::Deferred;
                 }
             }
         } else if self.ioctl_calls.contains_key(&task)
@@ -1684,7 +1732,7 @@ impl Linux {
         {
             match self.ioctl_progress(a, memory, task) {
                 Some(result) => result,
-                None => return SyscallOutcome::Deferred,
+                None => return SyscallReturn::Deferred,
             }
         } else if number == 426 {
             self.uring_enter(a, memory, self.uring_submitted(task), task)
@@ -1699,32 +1747,37 @@ impl Linux {
             self.syscall(number, a, memory, io)
         };
         if number == 426 && result == Err(Errno(11)) && self.uring_submitted(task).is_some() {
-            return SyscallOutcome::Deferred;
+            return SyscallReturn::Deferred;
         }
         if let Some(old) = old_ids {
             self.vfs.reset_dumpable_after_ids(old);
         }
+        self.finish_entry(entry, result, trace)
+    }
+    #[inline(always)]
+    pub(crate) fn finish_entry<A: crate::LinuxSyscallAbi>(
+        &self,
+        entry: crate::SyscallEntry<A>,
+        result: Result<u64>,
+        trace: bool,
+    ) -> crate::SyscallReturn {
         let raw = match result {
             Ok(value) => value,
             Err(e) => errno(e.0 as u64),
         };
         if raw == errno(38) || raw == errno(95) {
-            self.vfs.log_syscall(
-                number,
-                cpu.pc().saturating_sub(4),
-                a,
-                raw.wrapping_neg() as u32,
-                &self.command_name.get(),
-            );
+            A::unsupported(self, entry, raw.wrapping_neg() as u32);
         }
         if trace {
             eprintln!(
-                "trames syscall {number}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {}",
-                a[0], a[1], a[2], a[3], a[4], a[5], raw as i64
+                "trames {} syscall {}({:x?}) = {}",
+                A::NAME,
+                entry.number,
+                entry.args,
+                raw as i64
             );
         }
-        cpu.set_x(0, raw);
-        SyscallOutcome::Continue
+        crate::SyscallReturn::Return(raw)
     }
     pub(super) fn epoll_control_parameters(
         a: [u64; 6],

@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Exercise guest wire calls against real shared Memory/VFS, without a CPU VM.
+use super::*;
+use crate::{CapturedOutput, SyscallReturn};
+use trames_execution::{Aarch64State, Registers, X86_64Registers};
+use trames_memory::{Permissions, PAGE_SIZE};
+
+fn memory() -> Memory {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+    memory
+}
+fn entry(number: u64, args: [u64; 6]) -> SyscallEntry<X86_64Abi> {
+    SyscallEntry::new(number, args, 0x8000, 0x8002)
+}
+
+fn call(linux: &mut Linux, memory: &mut Memory, number: u64, args: [u64; 6]) -> u64 {
+    match linux.dispatch_entry(
+        7,
+        entry(number, args),
+        memory,
+        &mut CapturedOutput::default(),
+    ) {
+        SyscallReturn::Return(value) => value,
+        other => panic!("unexpected completion: {other:?}"),
+    }
+}
+fn error(errno: u64) -> u64 {
+    0u64.wrapping_sub(errno)
+}
+
+#[test]
+fn x86_register_entry_runs_shared_file_io_and_preserves_original_registers() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    memory.write(0x1000, b"/file\0").unwrap();
+    let cpu = X86_64Registers {
+        rax: 257,
+        rdi: (-100i64) as u64,
+        rsi: 0x1000,
+        rdx: 0x242,
+        r10: 0o640,
+        rcx: 0x8002,
+        r11: 0x246,
+        rip: 0x8002,
+        ..Default::default()
+    };
+    let original = cpu;
+    let accepted = cpu.syscall_entry(0x8000);
+    let SyscallReturn::Return(fd) =
+        linux.dispatch_entry(7, accepted, &mut memory, &mut CapturedOutput::default())
+    else {
+        panic!("openat must return")
+    };
+    assert!(fd < 1024);
+    assert_eq!(cpu, original);
+    assert_eq!(accepted.number, 257);
+    assert_eq!(accepted.args[3], 0o640);
+    memory.write(0x1100, b"a\0b!").unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 1, [fd, 0x1100, 4, 0, 0, 0]),
+        4
+    );
+    assert_eq!(call(&mut linux, &mut memory, 8, [fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [fd, 0x1200, 4, 0, 0, 0]),
+        4
+    );
+    assert_eq!(memory.read_array::<4>(0x1200).unwrap(), *b"a\0b!");
+    assert_eq!(
+        call(&mut linux, &mut memory, 5, [fd, 0x1300, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(memory.read_array(0x1318).unwrap()),
+        0o100640
+    );
+    assert_eq!(memory.read_u64(0x1330).unwrap(), 4);
+    assert_eq!(call(&mut linux, &mut memory, 3, [fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [fd, 0x1200, 1, 0, 0, 0]),
+        error(9)
+    );
+}
+
+#[test]
+fn positioned_and_vector_io_use_lp64_arguments_without_changing_the_file_offset() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux.vfs.import_file(b"/file", b"abcdef".to_vec()).unwrap();
+    let fd = linux.vfs.open_at(-100, b"/file", 2, 0).unwrap() as u64;
+    memory.write(0x1100, b"XY").unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 18, [fd, 0x1100, 2, 2, 0, 0]),
+        2
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 17, [fd, 0x1200, 3, 1, 0, 0]),
+        3
+    );
+    assert_eq!(memory.read_array::<3>(0x1200).unwrap(), *b"bXY");
+    assert_eq!(linux.vfs.seek(fd as u32, 0, 1).unwrap(), 0);
+    for (address, value) in [
+        (0x1000, 0x1300u64),
+        (0x1008, 2),
+        (0x1010, 0x1400),
+        (0x1018, 4),
+    ] {
+        memory.write_array(address, value.to_le_bytes()).unwrap();
+    }
+    assert_eq!(
+        call(&mut linux, &mut memory, 19, [fd, 0x1000, 2, 0, 0, 0]),
+        6
+    );
+    assert_eq!(memory.read_array::<2>(0x1300).unwrap(), *b"ab");
+    assert_eq!(memory.read_array::<4>(0x1400).unwrap(), *b"XYef");
+    assert_eq!(
+        call(&mut linux, &mut memory, 20, [fd, 0x1000, 2, 0, 0, 0]),
+        6
+    );
+    assert_eq!(linux.vfs.pread(fd as u32, 12, 0).unwrap(), b"abXYefabXYef");
+}
+
+#[test]
+fn open_flags_preserve_directory_symlink_and_fcntl_semantics() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux.vfs.import_file(b"/file", Vec::new()).unwrap();
+    linux.vfs.symlink_at(b"/file", -100, b"/link").unwrap();
+    memory.write(0x1000, b"/file\0").unwrap();
+    memory.write(0x1100, b"/link\0").unwrap();
+    memory.write(0x1200, b"/\0").unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 2, [0x1000, 0x10000, 0, 0, 0, 0]),
+        error(20)
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 2, [0x1100, 0x20000, 0, 0, 0, 0]),
+        error(40)
+    );
+    let path = call(&mut linux, &mut memory, 2, [0x1100, 0x220000, 0, 0, 0, 0]);
+    assert!(path < 1024);
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [path, 3, 0, 0, 0, 0]),
+        0x220000
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            72,
+            [path, 0x1_0000_0003, 0, 0, 0, 0]
+        ),
+        0x220000
+    );
+    let dir = call(
+        &mut linux,
+        &mut memory,
+        257,
+        [(-100i64) as u64, 0x1200, 0x90000, 0, 0, 0],
+    );
+    assert!(dir < 1024);
+    assert_eq!(call(&mut linux, &mut memory, 72, [dir, 1, 0, 0, 0, 0]), 1);
+    let flags = call(&mut linux, &mut memory, 72, [dir, 3, 0, 0, 0, 0]);
+    assert_eq!(flags & 0x3c000, 0x18000);
+    let fd = call(&mut linux, &mut memory, 2, [0x1000, 2, 0, 0, 0, 0]);
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [fd, 4, 0x400, 0, 0, 0]),
+        0
+    );
+    assert_ne!(
+        call(&mut linux, &mut memory, 72, [fd, 3, 0, 0, 0, 0]) & 0x400,
+        0
+    );
+    assert_eq!(call(&mut linux, &mut memory, 72, [fd, 2, 1, 0, 0, 0]), 0);
+    assert_eq!(call(&mut linux, &mut memory, 72, [fd, 1, 0, 0, 0, 0]), 1);
+}
+
+#[test]
+fn stat_serialization_matches_x86_uapi_offsets_and_zeroes_padding() {
+    let mut source = [0xa5; 128];
+    for (offset, value) in [
+        (0, 11u64),
+        (8, 12),
+        (32, 13),
+        (48, 14),
+        (64, 15),
+        (72, 16),
+        (80, 17),
+        (88, 18),
+        (96, 19),
+        (104, 20),
+        (112, 21),
+    ] {
+        source[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [
+        (16, 0o100640u32),
+        (20, 0xffff_fffe),
+        (24, 23),
+        (28, 24),
+        (56, 4096),
+    ] {
+        source[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let bytes = x86_stat(&source);
+    for (offset, value) in [
+        (0, 11u64),
+        (8, 12),
+        (16, 0xffff_fffe),
+        (40, 13),
+        (48, 14),
+        (56, 4096),
+        (64, 15),
+        (72, 16),
+        (80, 17),
+        (88, 18),
+        (96, 19),
+        (104, 20),
+        (112, 21),
+    ] {
+        assert_eq!(
+            u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()),
+            value
+        );
+    }
+    for (offset, value) in [(24, 0o100640u32), (28, 23), (32, 24)] {
+        assert_eq!(
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()),
+            value
+        );
+    }
+    assert_eq!(&bytes[36..40], &[0; 4]);
+    assert_eq!(&bytes[120..], &[0; 24]);
+}
+
+#[test]
+fn stat_variants_follow_links_and_require_the_full_144_byte_buffer() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux.vfs.import_file(b"/file", b"data".to_vec()).unwrap();
+    linux.vfs.symlink_at(b"/file", -100, b"/link").unwrap();
+    memory.write(0x1000, b"/link\0").unwrap();
+    for (number, kind) in [(4, 0o100000), (6, 0o120000)] {
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                number,
+                [0x1000, 0x1200, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(memory.read_array(0x1218).unwrap()) & 0o170000,
+            kind
+        );
+    }
+    let fd = linux.vfs.open_at(-100, b"/file", 0, 0).unwrap() as u64;
+    assert_eq!(
+        call(&mut linux, &mut memory, 262, [fd, 0, 0x1200, 0x1000, 0, 0]),
+        0
+    );
+    assert_eq!(memory.read_u64(0x1230).unwrap(), 4);
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            262,
+            [(-100i64) as u64, 0, 0x1200, 0x1000, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(memory.read_array(0x1218).unwrap()) & 0o170000,
+        0o040000
+    );
+    let short = 0x3000 - 128;
+    memory.write(short, &[0xa5; 128]).unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 5, [fd, short, 0, 0, 0, 0]),
+        error(14)
+    );
+    assert_eq!(memory.read_array::<128>(short).unwrap(), [0xa5; 128]);
+    assert_eq!(
+        call(&mut linux, &mut memory, 5, [9999, u64::MAX, 0, 0, 0, 0]),
+        error(9)
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            262,
+            [fd, u64::MAX, u64::MAX, 0x8000, 0, 0]
+        ),
+        error(22)
+    );
+}
+
+#[test]
+fn dup2_same_fd_keeps_cloexec_and_replacement_shares_the_original_offset() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux.vfs.import_file(b"/file", b"abc".to_vec()).unwrap();
+    let fd = linux
+        .vfs
+        .open_at(-100, b"/file", trames_vfs::O_CLOEXEC, 0)
+        .unwrap() as u64;
+    assert_eq!(call(&mut linux, &mut memory, 33, [fd, fd, 0, 0, 0, 0]), fd);
+    assert_eq!(call(&mut linux, &mut memory, 72, [fd, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(
+        call(&mut linux, &mut memory, 33, [9999, 9999, 0, 0, 0, 0]),
+        error(9)
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 292, [fd, fd, 0, 0, 0, 0]),
+        error(22)
+    );
+    assert_eq!(call(&mut linux, &mut memory, 33, [fd, 42, 0, 0, 0, 0]), 42);
+    assert_eq!(call(&mut linux, &mut memory, 72, [42, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [42, 0x1100, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [fd, 0x1200, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(memory.read_array::<1>(0x1100).unwrap(), *b"a");
+    assert_eq!(memory.read_array::<1>(0x1200).unwrap(), *b"b");
+}
+
+#[test]
+fn legacy_pipe_ignores_unused_registers_and_pipe2_preserves_supported_flags() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    for (number, flags) in [(22, u64::MAX), (293, 0x80800)] {
+        assert_eq!(
+            call(&mut linux, &mut memory, number, [0x1000, flags, 0, 0, 0, 0]),
+            0
+        );
+        let read = u32::from_le_bytes(memory.read_array(0x1000).unwrap()) as u64;
+        let write = u32::from_le_bytes(memory.read_array(0x1004).unwrap()) as u64;
+        memory.write(0x1100, b"pipe").unwrap();
+        assert_eq!(
+            call(&mut linux, &mut memory, 1, [write, 0x1100, 4, 0, 0, 0]),
+            4
+        );
+        assert_eq!(
+            call(&mut linux, &mut memory, 0, [read, 0x1200, 4, 0, 0, 0]),
+            4
+        );
+        assert_eq!(memory.read_array::<4>(0x1200).unwrap(), *b"pipe");
+        if number == 293 {
+            assert_eq!(call(&mut linux, &mut memory, 72, [write, 1, 0, 0, 0, 0]), 1);
+            assert_eq!(
+                call(&mut linux, &mut memory, 72, [write, 3, 0, 0, 0, 0]) & 0x800,
+                0x800
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_calls_never_alias_arm_numbers_or_x32_and_log_original_identity() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    for number in [9, 13, 16, 59, 64, 93, 94, 158, 0x4000_0001, u64::MAX] {
+        assert_eq!(
+            call(&mut linux, &mut memory, number, [1, 0x1000, 0, 0, 0, 0]),
+            error(38)
+        );
+    }
+    let log = linux.vfs.kernel_log_capability().syslog(3, 16384).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("abi=x86_64 arch=0xc000003e syscall=93 pc=0x8000"));
+    assert!(!log.contains("syscall=93(exit)"));
+    // Linux truncates the syscall-number register to int; retain high bits in
+    // the entry while dispatching this as a zero-length write to stderr.
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            0x1234_0000_0001,
+            [2, 0x1000, 0, 0, 0, 0]
+        ),
+        0
+    );
+}
+
+#[test]
+fn arm_register_dispatch_and_new_entry_share_completion_and_errno() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    let mut output = CapturedOutput::default();
+    let mut cpu = Aarch64State {
+        pc: 0x9004,
+        ..Default::default()
+    };
+    cpu.set_x(8, 57);
+    cpu.set_x(0, 9999);
+    let entry = SyscallEntry::aarch64(&cpu);
+    assert_eq!(
+        linux.dispatch_entry(0, entry, &mut memory, &mut output),
+        SyscallReturn::Return(error(9))
+    );
+    assert_eq!(
+        linux.dispatch(&mut cpu, &mut memory, &mut output),
+        crate::SyscallOutcome::Continue
+    );
+    assert_eq!(cpu.x(0), error(9));
+    assert_eq!(cpu.x(8), 57);
+    assert_eq!(cpu.pc, 0x9004);
+}
+
+#[test]
+fn exit_has_no_return_register_and_clears_the_shared_tid_registration() {
+    for number in [60, 231] {
+        let mut linux = Linux::new(0);
+        let mut memory = memory();
+        memory.write_array(0x1000, 42u32.to_le_bytes()).unwrap();
+        linux.fork_tid(0x1000);
+        let accepted = entry(number, [0x123, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            linux.dispatch_entry(7, accepted, &mut memory, &mut CapturedOutput::default()),
+            SyscallReturn::Exit(0x23)
+        );
+        assert_eq!(memory.read_array::<4>(0x1000).unwrap(), [0; 4]);
+        assert_eq!(accepted.args[0], 0x123);
+    }
+}

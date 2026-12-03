@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AArch64 Linux syscall ABI. No host syscall is forwarded blindly.
+//! Linux syscall semantics with explicit guest ABI frontends.
+//! No host syscall is forwarded blindly.
 // Nested io_uring/resource subscriptions retain native readiness capabilities.
 #![recursion_limit = "512"]
 use std::io;
 use trames_execution::Registers;
+pub use trames_execution::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi};
+mod abi;
+pub use abi::LinuxSyscallAbi;
 pub const PR_SET_VMA: u64 = 0x5356_4d41;
 pub use trames_shared::{HostWait, HostWake};
 pub mod image;
@@ -540,6 +544,15 @@ pub enum SyscallOutcome {
     Exit(u8),
     /// Original syscall state remains in Linux; the host must drive or take
     /// its accepted wait/checkpoint before resuming guest instructions.
+    Deferred,
+}
+
+/// Register-independent completion. Only Return writes a result register;
+/// Deferred retains the original entry until its accepted work completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyscallReturn {
+    Return(u64),
+    Exit(u8),
     Deferred,
 }
 

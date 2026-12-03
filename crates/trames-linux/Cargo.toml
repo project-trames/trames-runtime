@@ -17,3 +17,14 @@ getrandom = "=0.3.4"
 
 [lints]
 workspace = true
+
+# Separate consumers verify that each optimized entry contains only its ABI.
+[[example]]
+name = "syscall-aarch64-codegen"
+path = "../../tests/abi/aarch64-codegen.rs"
+crate-type = ["lib"]
+
+[[example]]
+name = "syscall-amd64-codegen"
+path = "../../tests/abi/amd64-codegen.rs"
+crate-type = ["lib"]

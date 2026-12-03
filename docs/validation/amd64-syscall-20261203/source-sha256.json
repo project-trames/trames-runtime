@@ -1,0 +1,12 @@
+{
+  "crates/trames-execution/src/lib.rs": "444c87eba9ffb6c30fa8dbf532aa43ca2bd5b7b86fba75aeaa7ea454ba2d5b9f",
+  "crates/trames-execution/src/syscall.rs": "b1984c2eb6070a047fa5f390cdbdfa3d21e52ed83807ca21539379422809f4c0",
+  "crates/trames-linux/Cargo.toml": "0cbcde8110a8cc90eea0c55a220397d4712d805e3c0905931bf964a8405093df",
+  "crates/trames-linux/src/lib.rs": "488c018b862bef7fc24d1db72164a1e5d27533a29ea004191cea57205e25ec74",
+  "crates/trames-linux/src/state.rs": "189ad0fbb88735dc52110144ec78e7e7d9cb92b8420fac077bf4a0c499e54852",
+  "crates/trames-linux/src/abi.rs": "c12a4d6f531882d1c922e80d5cc73c19d81c06d094d8f14a1fb6c1d9c1028253",
+  "crates/trames-linux/src/abi/tests.rs": "e8906a5abccc39fa4229cda7e6d409e8cea45a8fb00509b37db836181aee2181",
+  "tests/abi/aarch64-codegen.rs": "3f2246b06c6a371fb9854a23c99f5c702f7faf33402f409420d4ce3eabb895ed",
+  "tests/abi/amd64-codegen.rs": "9860d21ee72f1bdfeb46220ad1e326b78b9f3f5113bf3260b70ea23b9470bbd5",
+  "tests/abi/x86_64-syscall.c": "35a3f38c22ff632607d02a5f59e1fcfb9b88b392862c26562e58dab4f82b0570"
+}
