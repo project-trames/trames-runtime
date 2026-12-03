@@ -118,6 +118,8 @@ cargo test --workspace --all-features --locked
 
 ## Documentation
 
+Research: [amd64 KVM bring-up and future Windows host boundaries](docs/roadmap/amd64-kvm-20261203.md) (design only; amd64 guest execution is not implemented).
+
 | Domain | Architecture & Validation |
 | :--- | :--- |
 | **Execution & Coordination** | [Execution Backends](docs/architecture/execution-backends.md) · [Coordination Boundaries](docs/architecture/coordination-boundaries.md) |
