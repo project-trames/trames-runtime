@@ -109,7 +109,7 @@ impl Retirement {
                 }
                 continue;
             }
-            let mut backend = match self.context.backend.try_lock() {
+            let mut backend = match self.context.backend.try_write() {
                 Ok(backend) => backend,
                 Err(std::sync::TryLockError::WouldBlock) => {
                     self.pending.store(true, Ordering::Relaxed);

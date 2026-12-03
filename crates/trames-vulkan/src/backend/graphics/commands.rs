@@ -118,13 +118,17 @@ impl Backend {
         c.state.set(1);
         Ok(())
     }
+}
+
+impl Recorder<'_> {
     pub(in crate::backend) fn command_control(
         &mut self,
         m: &impl CpuMemory,
         op: u64,
         a: [u64; 16],
+        resolved: Option<&Arc<Object>>,
     ) -> Result<()> {
-        let c = self.object(a[1], Kind::CommandBuffer)?;
+        let c = self.command(a[1], resolved)?;
         if c.state.get() != 1 || c.flags != 0 {
             return invalid();
         }

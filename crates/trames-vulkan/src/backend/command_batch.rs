@@ -22,7 +22,7 @@ impl Backend {
         if count == 0 || size < 8 {
             return invalid();
         }
-        self.object(a[1], Kind::CommandBuffer)?;
+        let command = self.object(a[1], Kind::CommandBuffer)?;
         let records = words64(m, a[2], count * 17)?;
         let mut packet = Packet(vec![0; size]);
         m.read(a[4], &mut packet.0)?;
@@ -45,7 +45,7 @@ impl Backend {
             }
             let mut args = [0; 16];
             args.copy_from_slice(&row[1..]);
-            match self.device_call_with(&mut packet, row[0], args, device) {
+            match self.device_call_recording(&mut packet, row[0], args, device, Some(&command)) {
                 // These are packet-format errors, not accesses to an original
                 // guest address. Never surface an asynchronous guest fault or
                 // retry a partially recorded sequence. Original Vulkan object,
@@ -61,7 +61,7 @@ impl Backend {
 /// This is a view of an already-copied wire payload, not another guest mm or
 /// permission policy. Offset zero encodes NULL; every nonempty read is bounded
 /// to owned bytes. Recording operations have no guest-memory outputs.
-struct Packet<B: AsRef<[u8]>>(B);
+pub(super) struct Packet<B: AsRef<[u8]>>(pub(super) B);
 impl<B: AsRef<[u8]>> Packet<B> {
     fn range(
         &self,

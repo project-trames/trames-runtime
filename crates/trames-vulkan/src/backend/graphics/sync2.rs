@@ -42,7 +42,7 @@ impl Dependency {
     }
 }
 impl Backend {
-    fn dependency2(&self, m: &impl CpuMemory, c: &Rc<Object>, h: &[u64]) -> Result<Dependency> {
+    fn dependency2(&self, m: &impl CpuMemory, c: &Arc<Object>, h: &[u64]) -> Result<Dependency> {
         if h[0] & !7 != 0 {
             return unsupported();
         }
@@ -141,81 +141,7 @@ impl Backend {
         }
         Ok(dependency)
     }
-    pub(in crate::backend) fn sync2_command(
-        &mut self,
-        m: &impl CpuMemory,
-        op: u64,
-        a: [u64; 16],
-    ) -> Result<()> {
-        let c = self.object(a[1], Kind::CommandBuffer)?;
-        let d = &c.device;
-        if d.compute_features & compute::SYNCHRONIZATION2 == 0 {
-            return unsupported();
-        }
-        if c.state.get() != 1 {
-            return invalid();
-        }
-        let raw = vk::CommandBuffer::from_raw(c.raw);
-        let api = &d.commands.sync2;
-        match op {
-            266 | 267 => {
-                let at = if op == 266 { a[2] } else { a[3] };
-                let dep = self.dependency2(m, &c, &words64(m, at, 7)?)?;
-                unsafe {
-                    if op == 266 {
-                        api.cmd_pipeline_barrier2(raw, &dep.info());
-                    } else {
-                        let e = self.object(a[2], Kind::Event)?;
-                        api.cmd_set_event2(raw, vk::Event::from_raw(e.raw), &dep.info());
-                        c.retain(e);
-                    }
-                }
-            }
-            268 => {
-                let e = self.object(a[2], Kind::Event)?;
-                unsafe {
-                    api.cmd_reset_event2(raw, vk::Event::from_raw(e.raw), stage2(d, a[3])?);
-                }
-                c.retain(e);
-            }
-            269 => {
-                let ids = descriptors::words(m, a[2], a[4], 1)?;
-                let headers = descriptors::words(m, a[3], a[4], 7)?;
-                let mut events = Vec::with_capacity(ids.len());
-                let mut deps = Vec::with_capacity(ids.len());
-                for (id, h) in ids.into_iter().zip(headers.chunks_exact(7)) {
-                    let e = self.object(id, Kind::Event)?;
-                    events.push(vk::Event::from_raw(e.raw));
-                    c.retain(e);
-                    deps.push(self.dependency2(m, &c, h)?);
-                }
-                let infos: Vec<_> = deps.iter().map(Dependency::info).collect();
-                unsafe {
-                    api.cmd_wait_events2(raw, &events, &infos);
-                }
-            }
-            270 => {
-                let pool = self.object(a[2], Kind::QueryPool)?;
-                if pool.flags != vk::QueryType::TIMESTAMP.as_raw() as u32
-                    || a[3] >= pool.size
-                    || a[4].count_ones() != 1
-                {
-                    return invalid();
-                }
-                unsafe {
-                    api.cmd_write_timestamp2(
-                        raw,
-                        stage2(d, a[4])?,
-                        vk::QueryPool::from_raw(pool.raw),
-                        a[3] as u32,
-                    );
-                }
-                c.retain(pool);
-            }
-            _ => return unsupported(),
-        }
-        Ok(())
-    }
+
     pub(in crate::backend) fn submit2(
         &mut self,
         m: &mut impl CpuMemory,
@@ -294,7 +220,7 @@ impl Backend {
                 if v[1] & !1 != 0
                     || c.flags != 0
                     || !(c.state.get() == 2 || simultaneous && c.state.get() == 3)
-                    || !simultaneous && commands.iter().any(|other| Rc::ptr_eq(other, &c))
+                    || !simultaneous && commands.iter().any(|other| Arc::ptr_eq(other, &c))
                 {
                     return invalid();
                 }
@@ -327,6 +253,85 @@ impl Backend {
                 dev.commands.sync2.queue_submit2(queue, &infos, fence)
             })
         })
+    }
+}
+
+impl Recorder<'_> {
+    pub(in crate::backend) fn sync2_command(
+        &mut self,
+        m: &impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let c = self.command(a[1], resolved)?;
+        let d = &c.device;
+        if d.compute_features & compute::SYNCHRONIZATION2 == 0 {
+            return unsupported();
+        }
+        if c.state.get() != 1 {
+            return invalid();
+        }
+        let raw = vk::CommandBuffer::from_raw(c.raw);
+        let api = &d.commands.sync2;
+        match op {
+            266 | 267 => {
+                let at = if op == 266 { a[2] } else { a[3] };
+                let dep = self.dependency2(m, &c, &words64(m, at, 7)?)?;
+                unsafe {
+                    if op == 266 {
+                        api.cmd_pipeline_barrier2(raw, &dep.info());
+                    } else {
+                        let e = self.object(a[2], Kind::Event)?;
+                        api.cmd_set_event2(raw, vk::Event::from_raw(e.raw), &dep.info());
+                        c.retain(e);
+                    }
+                }
+            }
+            268 => {
+                let e = self.object(a[2], Kind::Event)?;
+                unsafe {
+                    api.cmd_reset_event2(raw, vk::Event::from_raw(e.raw), stage2(d, a[3])?);
+                }
+                c.retain(e);
+            }
+            269 => {
+                let ids = descriptors::words(m, a[2], a[4], 1)?;
+                let headers = descriptors::words(m, a[3], a[4], 7)?;
+                let mut events = Vec::with_capacity(ids.len());
+                let mut deps = Vec::with_capacity(ids.len());
+                for (id, h) in ids.into_iter().zip(headers.chunks_exact(7)) {
+                    let e = self.object(id, Kind::Event)?;
+                    events.push(vk::Event::from_raw(e.raw));
+                    c.retain(e);
+                    deps.push(self.dependency2(m, &c, h)?);
+                }
+                let infos: Vec<_> = deps.iter().map(Dependency::info).collect();
+                unsafe {
+                    api.cmd_wait_events2(raw, &events, &infos);
+                }
+            }
+            270 => {
+                let pool = self.object(a[2], Kind::QueryPool)?;
+                if pool.flags != vk::QueryType::TIMESTAMP.as_raw() as u32
+                    || a[3] >= pool.size
+                    || a[4].count_ones() != 1
+                {
+                    return invalid();
+                }
+                unsafe {
+                    api.cmd_write_timestamp2(
+                        raw,
+                        stage2(d, a[4])?,
+                        vk::QueryPool::from_raw(pool.raw),
+                        a[3] as u32,
+                    );
+                }
+                c.retain(pool);
+            }
+            _ => return unsupported(),
+        }
+        Ok(())
     }
 }
 

@@ -4,7 +4,7 @@
 use super::*;
 
 pub(in crate::backend) enum RenderScope {
-    Pass(Rc<Object>),
+    Pass(Arc<Object>),
     Rendering(Box<Rendering>),
 }
 pub(in crate::backend) struct Rendering {
@@ -113,7 +113,7 @@ impl Backend {
     fn rendering_attachment(
         &self,
         v: &[u64],
-        resources: &mut Vec<Rc<Object>>,
+        resources: &mut Vec<Arc<Object>>,
         info: &mut SubpassInfo,
     ) -> Result<(vk::RenderingAttachmentInfo<'static>, Option<vk::Format>)> {
         let mut native = vk::RenderingAttachmentInfo::default();
@@ -150,13 +150,99 @@ impl Backend {
         }
         Ok((native, Some(shape.format)))
     }
+
+    pub(in crate::backend) fn write_memory_properties(
+        &self,
+        m: &mut impl CpuMemory,
+        at: u64,
+        p: &vk::PhysicalDeviceMemoryProperties,
+    ) -> Result<()> {
+        // Serialize initialized fields only, with deterministic ABI padding.
+        let mut bytes = vec![0; std::mem::size_of::<vk::PhysicalDeviceMemoryProperties>()];
+        bytes[..4].copy_from_slice(&p.memory_type_count.to_le_bytes());
+        let start = std::mem::offset_of!(vk::PhysicalDeviceMemoryProperties, memory_types);
+        for (i, t) in p
+            .memory_types
+            .iter()
+            .take(p.memory_type_count as usize)
+            .enumerate()
+        {
+            let at = start + i * 8;
+            bytes[at..at + 4].copy_from_slice(&t.property_flags.as_raw().to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&t.heap_index.to_le_bytes());
+        }
+        let at_count = std::mem::offset_of!(vk::PhysicalDeviceMemoryProperties, memory_heap_count);
+        bytes[at_count..at_count + 4].copy_from_slice(&p.memory_heap_count.to_le_bytes());
+        let start = std::mem::offset_of!(vk::PhysicalDeviceMemoryProperties, memory_heaps);
+        for (i, h) in p
+            .memory_heaps
+            .iter()
+            .take(p.memory_heap_count as usize)
+            .enumerate()
+        {
+            let at = start + i * 16;
+            bytes[at..at + 8].copy_from_slice(&h.size.min(self.budget.limit()).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&h.flags.as_raw().to_le_bytes());
+        }
+        write(m, at, &bytes)
+    }
+    pub(in crate::backend) fn memory_budget(
+        &self,
+        m: &mut impl CpuMemory,
+        a: [u64; 16],
+    ) -> Result<()> {
+        if self.capabilities.compute.extensions & compute::EXT_MEMORY_BUDGET == 0 {
+            return unsupported();
+        }
+        output(m, a[1], 32 * 8)?;
+        if a[2] != 0 {
+            output(
+                m,
+                a[2],
+                std::mem::size_of::<vk::PhysicalDeviceMemoryProperties>(),
+            )?;
+        }
+        let instance = self.instance.as_ref().unwrap();
+        let api = &instance.query_commands;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe {
+            api.get_physical_device_memory_properties2(self.physical, &mut properties);
+        }
+        let memory_properties = properties.memory_properties;
+        // Preserve the existing explicit-session policy. Host-managed sessions
+        // add no limit, and native process/heap usage is never fabricated.
+        for (i, heap) in memory_properties
+            .memory_heaps
+            .iter()
+            .take(memory_properties.memory_heap_count as usize)
+            .enumerate()
+        {
+            budget.heap_budget[i] = budget.heap_budget[i]
+                .min(heap.size)
+                .min(self.budget.limit());
+        }
+        if a[2] != 0 {
+            self.write_memory_properties(m, a[2], &memory_properties)?;
+        }
+        let values = budget
+            .heap_budget
+            .into_iter()
+            .chain(budget.heap_usage)
+            .collect::<Vec<_>>();
+        write_words(m, a[1], &values, 32 * 8)
+    }
+}
+
+impl Recorder<'_> {
     pub(in crate::backend) fn dynamic_rendering(
         &mut self,
         m: &impl CpuMemory,
         op: u64,
         a: [u64; 16],
+        resolved: Option<&Arc<Object>>,
     ) -> Result<()> {
-        let c = self.object(a[1], Kind::CommandBuffer)?;
+        let c = self.command(a[1], resolved)?;
         let device = &c.device;
         if device.compute_features & compute::DYNAMIC_RENDERING == 0 {
             return unsupported();
@@ -277,87 +363,6 @@ impl Backend {
             c.retain(resource);
         }
         Ok(())
-    }
-    pub(in crate::backend) fn write_memory_properties(
-        &self,
-        m: &mut impl CpuMemory,
-        at: u64,
-        p: &vk::PhysicalDeviceMemoryProperties,
-    ) -> Result<()> {
-        // Serialize initialized fields only, with deterministic ABI padding.
-        let mut bytes = vec![0; std::mem::size_of::<vk::PhysicalDeviceMemoryProperties>()];
-        bytes[..4].copy_from_slice(&p.memory_type_count.to_le_bytes());
-        let start = std::mem::offset_of!(vk::PhysicalDeviceMemoryProperties, memory_types);
-        for (i, t) in p
-            .memory_types
-            .iter()
-            .take(p.memory_type_count as usize)
-            .enumerate()
-        {
-            let at = start + i * 8;
-            bytes[at..at + 4].copy_from_slice(&t.property_flags.as_raw().to_le_bytes());
-            bytes[at + 4..at + 8].copy_from_slice(&t.heap_index.to_le_bytes());
-        }
-        let at_count = std::mem::offset_of!(vk::PhysicalDeviceMemoryProperties, memory_heap_count);
-        bytes[at_count..at_count + 4].copy_from_slice(&p.memory_heap_count.to_le_bytes());
-        let start = std::mem::offset_of!(vk::PhysicalDeviceMemoryProperties, memory_heaps);
-        for (i, h) in p
-            .memory_heaps
-            .iter()
-            .take(p.memory_heap_count as usize)
-            .enumerate()
-        {
-            let at = start + i * 16;
-            bytes[at..at + 8].copy_from_slice(&h.size.min(self.budget.limit()).to_le_bytes());
-            bytes[at + 8..at + 12].copy_from_slice(&h.flags.as_raw().to_le_bytes());
-        }
-        write(m, at, &bytes)
-    }
-    pub(in crate::backend) fn memory_budget(
-        &self,
-        m: &mut impl CpuMemory,
-        a: [u64; 16],
-    ) -> Result<()> {
-        if self.capabilities.compute.extensions & compute::EXT_MEMORY_BUDGET == 0 {
-            return unsupported();
-        }
-        output(m, a[1], 32 * 8)?;
-        if a[2] != 0 {
-            output(
-                m,
-                a[2],
-                std::mem::size_of::<vk::PhysicalDeviceMemoryProperties>(),
-            )?;
-        }
-        let instance = self.instance.as_ref().unwrap();
-        let api = &instance.query_commands;
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe {
-            api.get_physical_device_memory_properties2(self.physical, &mut properties);
-        }
-        let memory_properties = properties.memory_properties;
-        // Preserve the existing explicit-session policy. Host-managed sessions
-        // add no limit, and native process/heap usage is never fabricated.
-        for (i, heap) in memory_properties
-            .memory_heaps
-            .iter()
-            .take(memory_properties.memory_heap_count as usize)
-            .enumerate()
-        {
-            budget.heap_budget[i] = budget.heap_budget[i]
-                .min(heap.size)
-                .min(self.budget.limit());
-        }
-        if a[2] != 0 {
-            self.write_memory_properties(m, a[2], &memory_properties)?;
-        }
-        let values = budget
-            .heap_budget
-            .into_iter()
-            .chain(budget.heap_usage)
-            .collect::<Vec<_>>();
-        write_words(m, a[1], &values, 32 * 8)
     }
 }
 

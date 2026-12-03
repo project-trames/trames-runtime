@@ -53,54 +53,7 @@ impl Backend {
                     unsafe { d.reset_event(raw) }?;
                 }
             }
-            225..=227 => {
-                let c = self.object(a[1], Kind::CommandBuffer)?;
-                if c.state.get() != 1 {
-                    return invalid();
-                }
-                let raw = vk::CommandBuffer::from_raw(c.raw);
-                if op != 227 {
-                    let e = self.object(a[2], Kind::Event)?;
-                    let stage = device.stage(a[3] as u32)?;
-                    unsafe {
-                        if op == 225 {
-                            d.cmd_set_event(raw, vk::Event::from_raw(e.raw), stage);
-                        } else {
-                            d.cmd_reset_event(raw, vk::Event::from_raw(e.raw), stage);
-                        }
-                    }
-                    c.retain(e);
-                } else {
-                    let h = words64(m, a[2], 10)?;
-                    let mut events = Vec::new();
-                    for id in descriptors::words(m, h[1], h[0], 1)? {
-                        let e = self.object(id, Kind::Event)?;
-                        events.push(vk::Event::from_raw(e.raw));
-                        c.retain(e);
-                    }
-                    let mut memory = Vec::new();
-                    for v in descriptors::words(m, h[5], h[4], 2)?.chunks_exact(2) {
-                        memory.push(
-                            vk::MemoryBarrier::default()
-                                .src_access_mask(vk::AccessFlags::from_raw(v[0] as u32))
-                                .dst_access_mask(vk::AccessFlags::from_raw(v[1] as u32)),
-                        );
-                    }
-                    let buffers = self.buffer_barriers(m, &c, h[7], h[6])?;
-                    let images = self.image_barriers(m, &c, h[9], h[8], 10)?;
-                    unsafe {
-                        d.cmd_wait_events(
-                            raw,
-                            &events,
-                            device.stage(h[2] as u32)?,
-                            device.stage(h[3] as u32)?,
-                            &memory,
-                            &buffers,
-                            &images,
-                        );
-                    }
-                }
-            }
+
             228 => {
                 let memory = self.object(a[1], Kind::Memory)?;
                 let committed = if memory.external.borrow().is_some() {
@@ -231,7 +184,7 @@ impl Backend {
     pub(super) fn buffer_barriers(
         &self,
         m: &impl CpuMemory,
-        c: &Rc<Object>,
+        c: &Arc<Object>,
         at: u64,
         count: u64,
     ) -> Result<Vec<vk::BufferMemoryBarrier<'static>>> {
@@ -259,5 +212,67 @@ impl Backend {
             c.retain(buffer);
         }
         Ok(values)
+    }
+}
+
+impl Recorder<'_> {
+    pub(super) fn sync_record(
+        &mut self,
+        m: &mut impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let device = self.device.as_ref().unwrap().clone();
+        let d = &device.native;
+
+        let c = self.command(a[1], resolved)?;
+        if c.state.get() != 1 {
+            return invalid();
+        }
+        let raw = vk::CommandBuffer::from_raw(c.raw);
+        if op != 227 {
+            let e = self.object(a[2], Kind::Event)?;
+            let stage = device.stage(a[3] as u32)?;
+            unsafe {
+                if op == 225 {
+                    d.cmd_set_event(raw, vk::Event::from_raw(e.raw), stage);
+                } else {
+                    d.cmd_reset_event(raw, vk::Event::from_raw(e.raw), stage);
+                }
+            }
+            c.retain(e);
+        } else {
+            let h = words64(m, a[2], 10)?;
+            let mut events = Vec::new();
+            for id in descriptors::words(m, h[1], h[0], 1)? {
+                let e = self.object(id, Kind::Event)?;
+                events.push(vk::Event::from_raw(e.raw));
+                c.retain(e);
+            }
+            let mut memory = Vec::new();
+            for v in descriptors::words(m, h[5], h[4], 2)?.chunks_exact(2) {
+                memory.push(
+                    vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::from_raw(v[0] as u32))
+                        .dst_access_mask(vk::AccessFlags::from_raw(v[1] as u32)),
+                );
+            }
+            let buffers = self.buffer_barriers(m, &c, h[7], h[6])?;
+            let images = self.image_barriers(m, &c, h[9], h[8], 10)?;
+            unsafe {
+                d.cmd_wait_events(
+                    raw,
+                    &events,
+                    device.stage(h[2] as u32)?,
+                    device.stage(h[3] as u32)?,
+                    &memory,
+                    &buffers,
+                    &images,
+                );
+            }
+        }
+
+        Ok(())
     }
 }

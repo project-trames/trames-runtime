@@ -3,7 +3,7 @@
 use super::*;
 pub(in crate::backend) const OPERATION: u64 = 277;
 pub(in crate::backend) const CAPABILITY: u64 = 1 << 18;
-const WORDS: usize = 8192;
+pub(in crate::backend) const WORDS: usize = 8192;
 const HEADER_MASK: u64 = 0xffff | (0x1f << 16) | (0xffff << 32);
 fn shape(word: u64) -> Option<(u64, usize, usize)> {
     let word = u64::from_le(word);
@@ -13,7 +13,8 @@ fn shape(word: u64) -> Option<(u64, usize, usize)> {
     (word & !HEADER_MASK == 0 && (2..=16).contains(&argc) && length > argc)
         .then_some((op, argc, length))
 }
-fn preflight(tape: &[u64], device: u64, command: u64) -> Result<()> {
+pub(in crate::backend) fn preflight(tape: &[u64], device: u64, command: u64) -> Result<bool> {
+    let mut secondary = false;
     let mut at = 0;
     while at < tape.len() {
         let (op, _, length) = shape(tape[at]).ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
@@ -28,11 +29,12 @@ fn preflight(tape: &[u64], device: u64, command: u64) -> Result<()> {
         {
             return invalid();
         }
+        secondary |= op == 219;
         at = end;
     }
-    Ok(())
+    Ok(!secondary)
 }
-fn bytes(words: &[u64]) -> &[u8] {
+pub(in crate::backend) fn bytes(words: &[u64]) -> &[u8] {
     // Initialized owned words have no invalid byte representations. This shared
     // view lasts through synchronous recording; the snapshot cannot grow/mutate.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
@@ -48,7 +50,7 @@ impl Backend {
         if length == 0 {
             return invalid();
         }
-        self.object(a[1], Kind::CommandBuffer)?;
+        let command = self.object(a[1], Kind::CommandBuffer)?;
         let mut tape = std::mem::take(&mut self.command_tape);
         let result = (|| {
             if tape.len() < length {
@@ -74,13 +76,13 @@ impl Backend {
                 for (out, word) in args.iter_mut().zip(&frame[1..1 + argc]) {
                     *out = u64::from_le(*word);
                 }
-                // Preserve both original secondary-observation and End control
-                // completion boundaries, once inside the owned publication.
-                if op == 219 || op == 39 {
+                // Secondary observation retains its completion boundary;
+                // ending this command does not reap unrelated submissions.
+                if op == 219 {
                     self.collect();
                 }
                 let mut packet = Packet(bytes(frame));
-                match self.device_call_with(&mut packet, op, args, device) {
+                match self.device_call_recording(&mut packet, op, args, device, Some(&command)) {
                     Err(Failure::Memory(_)) => return invalid(),
                     result => result?,
                 }

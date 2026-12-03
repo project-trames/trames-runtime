@@ -296,7 +296,7 @@ impl Backend {
             );
             self.objects[&id]
                 .descriptor_data
-                .set(Box::new(RefCell::new(data)))
+                .set(Box::new(ObjectCell::new(data)))
                 .ok()
                 .unwrap();
             self.objects[&id]
@@ -355,8 +355,8 @@ impl Backend {
     pub(super) fn descriptor_pending(
         &mut self,
         m: &mut impl CpuMemory,
-        set: &Rc<Object>,
-        new: Vec<Rc<Object>>,
+        set: &Arc<Object>,
+        new: Vec<Arc<Object>>,
     ) -> Result<()> {
         if set.pending_submissions.get() == 0 {
             return Ok(());
@@ -378,12 +378,12 @@ impl Backend {
                 || !submission
                     .descriptor_sets
                     .iter()
-                    .any(|s| Rc::ptr_eq(s, set))
+                    .any(|s| Arc::ptr_eq(s, set))
             {
                 continue;
             }
             for r in &resources {
-                if submission.resource_ids.insert(Rc::as_ptr(r) as usize) {
+                if submission.resource_ids.insert(Arc::as_ptr(r) as usize) {
                     submission._resources.push(r.clone());
                 }
             }

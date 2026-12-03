@@ -13,17 +13,23 @@ use trames_memory::{CpuMemory, MemoryError};
 mod retirement;
 
 struct OwnedBackend(Backend);
-// SAFETY: each exclusive lease owns an isolated Rc/RefCell device graph. No
-// Object, Rc, Weak<Object> or borrow escapes Backend. Shared instance/device,
-// physical properties, display and surface capabilities are Send + Sync Arcs;
-// pending compilers and UI frames already carry only native Arc-owned leases.
-// Graph extraction moves ownership, never clones an Rc across two leases.
-// No TLS, guest View, page borrow or native stack pointer survives an invocation.
-// This permits moving the arena, not sharing its individual Rc/RefCell objects.
+// SAFETY: control access owns the complete arena exclusively. Parallel recording
+// is restricted to the audited Recorder interface under an arena read lease and
+// the original command pool's exclusive lease. Native resource capabilities and
+// dependencies use Arc; mutable shared descriptor-pool membership has its own
+// mutex. Object borrows never escape either admission boundary. Guest View/page
+// borrows and native stack pointers never survive an invocation.
 unsafe impl Send for OwnedBackend {}
+// SAFETY: shared access enters only Backend::try_recording. The arena and native
+// resource metadata cannot be changed while this read lease exists. Each mutable
+// command graph is protected by its original pool's lease; shared dependencies
+// use atomic ownership and object-local borrowing. No Backend/Object reference
+// escapes the lease. Control, submit, reset, secondary observation and retirement
+// all require the write lease. This does not make Object independently Sync.
+unsafe impl Sync for OwnedBackend {}
 
 struct Inner {
-    backend: Mutex<OwnedBackend>,
+    backend: RwLock<OwnedBackend>,
     available: Arc<trames_shared::Readiness>,
     display: crate::Display,
     quiet_unlock: bool,
@@ -44,6 +50,11 @@ impl WeakContext {
     }
 }
 pub type Call = (Result<Invocation, MemoryError>, TransferMetrics);
+pub enum RecordingAdmission {
+    Fallback,
+    Busy,
+    Complete(Call),
+}
 
 /// A single immutable argument snapshot selects its original graph. The same
 /// words are invoked after admission; guest mutations cannot retarget a lease.
@@ -55,6 +66,32 @@ pub struct PreparedCall<'a> {
     arguments: Option<[u64; 16]>,
 }
 impl PreparedCall<'_> {
+    pub fn try_recording(&self, memory: &mut impl CpuMemory) -> RecordingAdmission {
+        let Some(args) = self.arguments else {
+            return RecordingAdmission::Fallback;
+        };
+        if !Backend::parallel_recording(self.operation) {
+            return RecordingAdmission::Fallback;
+        }
+        let backend = match self.context.0.backend.try_read() {
+            Ok(backend) if !self.context.0.display.suspended() => backend,
+            Ok(_) | Err(std::sync::TryLockError::WouldBlock) => return RecordingAdmission::Busy,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("GPU context poisoned"),
+        };
+        let result = backend.0.try_recording(memory, self.operation, args);
+        drop(backend);
+        // A failed pool try-lock did not release that pool. Waking its waiter
+        // here would turn subscribe/retry into a self-notifying busy loop.
+        // Fallback continues through the ordinary write lease and its unlock.
+        if matches!(result, RecordingAdmission::Complete(_)) {
+            if self.context.0.quiet_unlock {
+                self.context.0.available.notify_mutex_unlock();
+            } else {
+                self.context.0.available.notify_atomic();
+            }
+        }
+        result
+    }
     pub fn argument(&self, index: usize) -> Option<u64> {
         self.arguments.as_ref().and_then(|a| a.get(index)).copied()
     }
@@ -145,7 +182,7 @@ impl PreparedCall<'_> {
 }
 /// One exclusive original graph. Other devices may run on their own workers.
 pub struct Lease<'a> {
-    backend: Option<std::sync::MutexGuard<'a, OwnedBackend>>,
+    backend: Option<std::sync::RwLockWriteGuard<'a, OwnedBackend>>,
     context: &'a Context,
     surface: Option<crate::backend::SurfaceLease>,
 }
@@ -202,7 +239,7 @@ impl Lease<'_> {
 }
 impl crate::display::SuspensionFence for Inner {
     fn quiesce(&self) {
-        drop(self.backend.lock().expect("GPU context poisoned"));
+        drop(self.backend.write().expect("GPU context poisoned"));
     }
     fn resume(&self) {
         self.available.notify_atomic();
@@ -243,7 +280,7 @@ impl Context {
         let display = backend.host_display();
         let domain = backend.graph_domain();
         let inner = Arc::new(Inner {
-            backend: Mutex::new(OwnedBackend(backend)),
+            backend: RwLock::new(OwnedBackend(backend)),
             available: Arc::default(),
             display: display.clone(),
             quiet_unlock: cfg!(target_arch = "aarch64") && crate::acceleration::enabled(),
@@ -331,7 +368,7 @@ impl Context {
         }
     }
     pub fn try_lock(&self) -> Option<Lease<'_>> {
-        match self.0.backend.try_lock() {
+        match self.0.backend.try_write() {
             Ok(backend) if !self.0.display.suspended() => Some(Lease {
                 backend: Some(backend),
                 context: self,
@@ -343,7 +380,7 @@ impl Context {
     }
     fn lock(&self) -> Lease<'_> {
         Lease {
-            backend: Some(self.0.backend.lock().expect("GPU context poisoned")),
+            backend: Some(self.0.backend.write().expect("GPU context poisoned")),
             context: self,
             surface: None,
         }
@@ -377,6 +414,9 @@ impl Context {
             Ok(call) => call,
             Err(error) => return (Err(error), TransferMetrics::default()),
         };
+        if let RecordingAdmission::Complete(result) = call.try_recording(memory) {
+            return result;
+        }
         let mut lease = call.lock();
         call.invoke(&mut lease, memory, authenticated, images)
     }

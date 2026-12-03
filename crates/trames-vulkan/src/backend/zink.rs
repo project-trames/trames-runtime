@@ -415,9 +415,16 @@ impl Backend {
     }
 }
 
-impl Backend {
-    pub(super) fn dynamic_call(&mut self, m: &impl CpuMemory, a: [u64; 16]) -> Result<()> {
-        let command = self.object(a[1], Kind::CommandBuffer)?;
+impl Backend {}
+
+impl Recorder<'_> {
+    pub(super) fn dynamic_call(
+        &mut self,
+        m: &impl CpuMemory,
+        a: [u64; 16],
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let command = self.command(a[1], resolved)?;
         if command.state.get() != 1 || !(2..=8).contains(&a[2]) {
             return invalid();
         }

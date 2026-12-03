@@ -63,7 +63,7 @@ fn setup() -> (Backend, Memory, u64) {
     let images = (0..2)
         .map(|_| NativeImage::allocate(&b, device.clone(), 16, 16, 19).unwrap())
         .collect();
-    let pool = Rc::new(Pool {
+    let pool = Arc::new(Pool {
         device,
         surface: surface.clone(),
         claim: Claim {

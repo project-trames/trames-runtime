@@ -45,100 +45,114 @@ impl Backend {
                 bytes.extend(extent.height.to_le_bytes());
                 write(m, a[2], &bytes)?;
             }
-            210 | 211 | 213 => {
-                let c = self.object(a[1], Kind::CommandBuffer)?;
-                if c.state.get() != 1 {
-                    return invalid();
-                }
-                let raw = vk::CommandBuffer::from_raw(c.raw);
-                if op == 211 {
-                    if a[2] != 1 {
-                        return unsupported();
-                    }
-                    unsafe {
-                        d.cmd_set_device_mask(raw, 1);
-                    }
-                    return Ok(());
-                }
-                if c.recording.borrow().pass.is_some() {
-                    return invalid();
-                }
-                if op == 210 {
-                    let recording = c.recording.borrow();
-                    let pipeline = recording
-                        .compute_pipeline
-                        .as_ref()
-                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                    if (0..3).any(|i| {
-                        a[2 + i]
-                            .checked_add(a[5 + i])
-                            .is_none_or(|n| n > dev.compute_workgroup_count[i] as u64)
-                    }) {
-                        return invalid();
-                    }
-                    if a[2..5].iter().any(|&n| n != 0)
-                        && pipeline.pipeline_flags.get()
-                            & vk::PipelineCreateFlags::DISPATCH_BASE.as_raw()
-                            == 0
-                    {
-                        return invalid();
-                    }
-                    unsafe {
-                        d.cmd_dispatch_base(
-                            raw,
-                            a[2] as u32,
-                            a[3] as u32,
-                            a[4] as u32,
-                            a[5] as u32,
-                            a[6] as u32,
-                            a[7] as u32,
-                        );
-                    }
-                } else {
-                    let buffer = self.object(a[2], Kind::Buffer)?;
-                    if buffer.flags & vk::BufferUsageFlags::TRANSFER_DST.as_raw() == 0
-                        || a[4] == 0
-                        || a[4] > 65536
-                        || !a[3].is_multiple_of(4)
-                        || !a[4].is_multiple_of(4)
-                        || a[3].checked_add(a[4]).is_none_or(|n| n > buffer.size)
-                    {
-                        return invalid();
-                    }
-                    // Vulkan consumes pData synchronously while recording. The
-                    // original CpuMemory chunk boundary keeps guest permissions
-                    // and region ownership; Packet lends its owned frame directly.
-                    match m.cpu_read_chunk(a[5], a[4] as usize, |bytes| unsafe {
-                        d.cmd_update_buffer(raw, vk::Buffer::from_raw(buffer.raw), a[3], bytes);
-                    }) {
-                        Ok(_) => {}
-                        Err(MemoryError::InvalidRange) => {
-                            let mut bytes = std::mem::take(&mut self.command_data);
-                            let len = a[4] as usize;
-                            if bytes.len() < len {
-                                bytes.resize(len, 0);
-                            }
-                            let result = m.read(a[5], &mut bytes[..len]);
-                            if result.is_ok() {
-                                unsafe {
-                                    d.cmd_update_buffer(
-                                        raw,
-                                        vk::Buffer::from_raw(buffer.raw),
-                                        a[3],
-                                        &bytes[..len],
-                                    );
-                                }
-                            }
-                            self.command_data = bytes;
-                            result?;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                    c.retain(buffer);
-                }
-            }
+
             _ => return unsupported(),
         }
+        Ok(())
+    }
+}
+
+impl Recorder<'_> {
+    pub(super) fn core_record(
+        &mut self,
+        m: &mut impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        dev: &Arc<Device>,
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let d = &dev.native;
+
+        let c = self.command(a[1], resolved)?;
+        if c.state.get() != 1 {
+            return invalid();
+        }
+        let raw = vk::CommandBuffer::from_raw(c.raw);
+        if op == 211 {
+            if a[2] != 1 {
+                return unsupported();
+            }
+            unsafe {
+                d.cmd_set_device_mask(raw, 1);
+            }
+            return Ok(());
+        }
+        if c.recording.borrow().pass.is_some() {
+            return invalid();
+        }
+        if op == 210 {
+            let recording = c.recording.borrow();
+            let pipeline = recording
+                .compute_pipeline
+                .as_ref()
+                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+            if (0..3).any(|i| {
+                a[2 + i]
+                    .checked_add(a[5 + i])
+                    .is_none_or(|n| n > dev.compute_workgroup_count[i] as u64)
+            }) {
+                return invalid();
+            }
+            if a[2..5].iter().any(|&n| n != 0)
+                && pipeline.pipeline_flags.get() & vk::PipelineCreateFlags::DISPATCH_BASE.as_raw()
+                    == 0
+            {
+                return invalid();
+            }
+            unsafe {
+                d.cmd_dispatch_base(
+                    raw,
+                    a[2] as u32,
+                    a[3] as u32,
+                    a[4] as u32,
+                    a[5] as u32,
+                    a[6] as u32,
+                    a[7] as u32,
+                );
+            }
+        } else {
+            let buffer = self.object(a[2], Kind::Buffer)?;
+            if buffer.flags & vk::BufferUsageFlags::TRANSFER_DST.as_raw() == 0
+                || a[4] == 0
+                || a[4] > 65536
+                || !a[3].is_multiple_of(4)
+                || !a[4].is_multiple_of(4)
+                || a[3].checked_add(a[4]).is_none_or(|n| n > buffer.size)
+            {
+                return invalid();
+            }
+            // Vulkan consumes pData synchronously while recording. The
+            // original CpuMemory chunk boundary keeps guest permissions
+            // and region ownership; Packet lends its owned frame directly.
+            match m.cpu_read_chunk(a[5], a[4] as usize, |bytes| unsafe {
+                d.cmd_update_buffer(raw, vk::Buffer::from_raw(buffer.raw), a[3], bytes);
+            }) {
+                Ok(_) => {}
+                Err(MemoryError::InvalidRange) => {
+                    let mut bytes = std::mem::take(&mut self.command_data);
+                    let len = a[4] as usize;
+                    if bytes.len() < len {
+                        bytes.resize(len, 0);
+                    }
+                    let result = m.read(a[5], &mut bytes[..len]);
+                    if result.is_ok() {
+                        unsafe {
+                            d.cmd_update_buffer(
+                                raw,
+                                vk::Buffer::from_raw(buffer.raw),
+                                a[3],
+                                &bytes[..len],
+                            );
+                        }
+                    }
+                    self.command_data = bytes;
+                    result?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            c.retain(buffer);
+        }
+
         Ok(())
     }
 }

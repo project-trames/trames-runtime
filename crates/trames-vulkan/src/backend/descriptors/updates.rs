@@ -5,7 +5,7 @@ use super::*;
 use std::collections::HashMap;
 type Key = (usize, u32, u32);
 struct Update {
-    set: Rc<Object>,
+    set: Arc<Object>,
     key: (u32, u32),
     slot: slots::Slot,
     range: Option<(u64, u64)>,
@@ -21,7 +21,7 @@ pub(in crate::backend) struct Scratch {
     updates: Vec<Update>,
     latest: HashMap<Key, usize>,
     track_sources: bool,
-    pending: HashMap<usize, (Rc<Object>, Vec<Rc<Object>>)>,
+    pending: HashMap<usize, (Arc<Object>, Vec<Arc<Object>>)>,
 }
 impl Scratch {
     pub(in crate::backend) fn payload_start(&self, ty: u32) -> usize {
@@ -50,12 +50,12 @@ impl Scratch {
     }
     pub(in crate::backend) fn put(
         &mut self,
-        set: Rc<Object>,
+        set: Arc<Object>,
         key: (u32, u32),
         slot: slots::Slot,
         range: Option<(u64, u64)>,
     ) {
-        let identity = Rc::as_ptr(&set) as usize;
+        let identity = Arc::as_ptr(&set) as usize;
         if set.pending_submissions.get() != 0 {
             self.pending
                 .entry(identity)
@@ -76,10 +76,10 @@ impl Scratch {
     }
     pub(in crate::backend) fn source(
         &self,
-        set: &Rc<Object>,
+        set: &Arc<Object>,
         key: (u32, u32),
     ) -> (Option<slots::Slot>, Option<(u64, u64)>) {
-        if let Some(&i) = self.latest.get(&(Rc::as_ptr(set) as usize, key.0, key.1)) {
+        if let Some(&i) = self.latest.get(&(Arc::as_ptr(set) as usize, key.0, key.1)) {
             let update = &self.updates[i];
             (Some(update.slot.clone()), update.range)
         } else {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Recording-local membership, including A/B/A interleaving. Ordered structural
 //! dependencies keep their original positions; only retain() deduplicates.
-use super::Rc;
+use super::Arc;
 const SMALL: usize = 8;
 struct Index {
     words: Vec<usize>,
@@ -28,14 +28,14 @@ impl Index {
             self.words[at] = 0;
         }
     }
-    fn rebuild<T>(&mut self, items: &[Rc<T>]) {
+    fn rebuild<T>(&mut self, items: &[Arc<T>]) {
         self.clear();
         let capacity = (items.len() * 2).max(32).next_power_of_two();
         if self.words.len() < capacity {
             self.words.resize(capacity, 0);
         }
         for object in items {
-            let key = Rc::as_ptr(object) as usize;
+            let key = Arc::as_ptr(object) as usize;
             let at = self.find(key);
             if self.words[at] == 0 {
                 self.words[at] = key;
@@ -45,18 +45,18 @@ impl Index {
     }
 }
 pub(super) struct Dependencies<T> {
-    items: Vec<Rc<T>>,
+    items: Vec<Arc<T>>,
     index: Option<Box<Index>>,
     enabled: bool,
 }
-impl<T> From<Vec<Rc<T>>> for Dependencies<T> {
-    fn from(items: Vec<Rc<T>>) -> Self {
+impl<T> From<Vec<Arc<T>>> for Dependencies<T> {
+    fn from(items: Vec<Arc<T>>) -> Self {
         let enabled = crate::acceleration::enabled();
         Self::new(items, enabled)
     }
 }
 impl<T> Dependencies<T> {
-    fn new(items: Vec<Rc<T>>, enabled: bool) -> Self {
+    fn new(items: Vec<Arc<T>>, enabled: bool) -> Self {
         Self {
             items,
             index: None,
@@ -73,9 +73,9 @@ impl<T> Dependencies<T> {
         });
         index.rebuild(&self.items);
     }
-    pub(super) fn insert(&mut self, object: Rc<T>) -> bool {
+    pub(super) fn insert(&mut self, object: Arc<T>) -> bool {
         if !self.enabled || self.items.len() <= SMALL {
-            if self.items.iter().any(|x| Rc::ptr_eq(x, &object)) {
+            if self.items.iter().any(|x| Arc::ptr_eq(x, &object)) {
                 return false;
             }
             self.items.push(object);
@@ -87,7 +87,7 @@ impl<T> Dependencies<T> {
         if self.index.is_none() {
             self.rebuild();
         }
-        let key = Rc::as_ptr(&object) as usize;
+        let key = Arc::as_ptr(&object) as usize;
         let index = self.index.as_mut().unwrap();
         let mut at = index.find(key);
         if index.words[at] == key {
@@ -103,7 +103,7 @@ impl<T> Dependencies<T> {
         self.items.push(object);
         true
     }
-    pub(super) fn into_vec(self) -> Vec<Rc<T>> {
+    pub(super) fn into_vec(self) -> Vec<Arc<T>> {
         self.items
     }
     pub(super) fn truncate(&mut self, len: usize) {
@@ -120,7 +120,7 @@ impl<T> Dependencies<T> {
     }
 }
 impl<T> std::ops::Deref for Dependencies<T> {
-    type Target = Vec<Rc<T>>;
+    type Target = Vec<Arc<T>>;
     fn deref(&self) -> &Self::Target {
         &self.items
     }
@@ -131,8 +131,8 @@ mod tests {
     #[test]
     fn arbitrary_interleaving_reset_and_ordered_duplicates_keep_exact_owners() {
         for enabled in [false, true] {
-            let parent = Rc::new(usize::MAX);
-            let objects: Vec<_> = (0..513).map(Rc::new).collect();
+            let parent = Arc::new(usize::MAX);
+            let objects: Vec<_> = (0..513).map(Arc::new).collect();
             let mut a = Dependencies::new(vec![parent.clone()], enabled);
             let mut b = Dependencies::new(vec![parent.clone()], enabled);
             for _ in 0..4 {
@@ -144,9 +144,9 @@ mod tests {
             }
             assert_eq!(a.len(), 514);
             assert_eq!(b.len(), 514);
-            assert_eq!(Rc::strong_count(&objects[0]), 3);
+            assert_eq!(Arc::strong_count(&objects[0]), 3);
             a.truncate(1);
-            assert_eq!(Rc::strong_count(&objects[0]), 2);
+            assert_eq!(Arc::strong_count(&objects[0]), 2);
             // Reuse retained capacity after a large recording, with a small one.
             for object in objects.iter().take(12) {
                 assert!(a.insert(object.clone()));
@@ -154,7 +154,7 @@ mod tests {
             }
             a.truncate(1);
             b.truncate(1);
-            assert_eq!(Rc::strong_count(&objects[0]), 1);
+            assert_eq!(Arc::strong_count(&objects[0]), 1);
             let mut structural = Dependencies::new(vec![objects[0].clone(); 20], enabled);
             assert_eq!(structural.len(), 20);
             assert!(!structural.insert(objects[0].clone()));

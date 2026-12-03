@@ -29,7 +29,7 @@ pub(super) struct Swapchain {
     // Current acquisition/present objects survive native swapchain teardown.
     // Previous presentation objects move into an acquisition-fence submission:
     // acquire may return before that image's previous presentation completes.
-    retained: RefCell<BTreeMap<u32, Vec<Rc<Object>>>>,
+    retained: RefCell<BTreeMap<u32, Vec<Arc<Object>>>>,
     budget: crate::Budget,
     bytes: u64,
 }
@@ -46,7 +46,7 @@ impl Drop for Swapchain {
     }
 }
 struct Chain {
-    native: Rc<Swapchain>,
+    native: Arc<Swapchain>,
     images: Vec<u64>,
     acquired: Vec<bool>,
     retired: bool,
@@ -348,7 +348,7 @@ impl Backend {
                 if a[8] != 0 {
                     self.wsi.swapchains.get_mut(&a[8]).unwrap().retired = true;
                 }
-                let native = Rc::new(Swapchain {
+                let native = Arc::new(Swapchain {
                     device: device.clone(),
                     surface,
                     raw,
@@ -456,7 +456,7 @@ impl Backend {
                 if let Some(f) = &fence {
                     if f.acquisition.borrow().is_some()
                         || Self::fence_ready(f)?
-                        || self.submissions.iter().any(|s| Rc::ptr_eq(&s.fence, f))
+                        || self.submissions.iter().any(|s| Arc::ptr_eq(&s.fence, f))
                     {
                         return invalid();
                     }
@@ -554,7 +554,7 @@ impl Backend {
                         return invalid();
                     }
                     if !matches!(s.state.get(), 1 | HOST_SIGNALED)
-                        || dependencies.iter().any(|x| Rc::ptr_eq(x, &s))
+                        || dependencies.iter().any(|x| Arc::ptr_eq(x, &s))
                     {
                         return invalid();
                     }

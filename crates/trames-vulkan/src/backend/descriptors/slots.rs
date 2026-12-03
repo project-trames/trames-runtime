@@ -2,7 +2,7 @@
 //! Flat 64-slot pages: no tree or per-descriptor Vec on the default path.
 //! Only initialized slots enter resource iteration, including sparse bindless sets.
 use super::*;
-pub(in crate::backend) type Slot = [Option<Rc<Object>>; 2];
+pub(in crate::backend) type Slot = [Option<Arc<Object>>; 2];
 const PAGE: usize = 64;
 struct Page {
     slots: [Slot; PAGE],
@@ -31,13 +31,13 @@ enum Store {
     },
 }
 pub(in crate::backend) struct Slots {
-    layout: Rc<Object>,
+    layout: Arc<Object>,
     variable: u32,
     store: Store,
-    snapshot: Option<Rc<summary::DescriptorSnapshot>>,
+    snapshot: Option<Arc<summary::DescriptorSnapshot>>,
 }
 impl Slots {
-    pub(in crate::backend) fn new(layout: Rc<Object>, variable: u32) -> Self {
+    pub(in crate::backend) fn new(layout: Arc<Object>, variable: u32) -> Self {
         let enabled = crate::acceleration::enabled();
         let store = (|| {
             if !enabled {
@@ -73,13 +73,13 @@ impl Slots {
     ) -> bool {
         self.snapshot
             .as_ref()
-            .is_some_and(|current| Rc::as_ptr(current) == snapshot.as_ptr())
+            .is_some_and(|current| Arc::as_ptr(current) == snapshot.as_ptr())
     }
-    pub(in crate::backend) fn snapshot(&mut self) -> Rc<summary::DescriptorSnapshot> {
+    pub(in crate::backend) fn snapshot(&mut self) -> Arc<summary::DescriptorSnapshot> {
         if let Some(snapshot) = &self.snapshot {
             return snapshot.clone();
         }
-        let snapshot = Rc::new(summary::DescriptorSnapshot::new(
+        let snapshot = Arc::new(summary::DescriptorSnapshot::new(
             self.resources().cloned().collect(),
         ));
         self.snapshot = Some(snapshot.clone());
@@ -157,7 +157,7 @@ impl Slots {
                 || slot.iter().all(Option::is_none),
                 |previous| {
                     previous.iter().zip(&slot).all(|(a, b)| match (a, b) {
-                        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
                         _ => false,
                     })
@@ -212,7 +212,7 @@ impl Slots {
             }
         }
     }
-    pub(in crate::backend) fn resources(&self) -> impl Iterator<Item = &Rc<Object>> {
+    pub(in crate::backend) fn resources(&self) -> impl Iterator<Item = &Arc<Object>> {
         let (flat, sparse) = match &self.store {
             Store::Flat(flat) => (Some(flat), None),
             Store::Sparse { slots, .. } => (None, Some(slots)),

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Owner-local generational handles. The ordinary bank is a single array probe;
 //! additional banks avoid imposing a million-object ceiling on host-managed use.
-use super::{BTreeMap, Ordering, Rc, DOMAIN};
+use super::{Arc, BTreeMap, Ordering, DOMAIN};
 const INDEX_BITS: u32 = 20;
 const CAPACITY: usize = 1 << INDEX_BITS;
 const GENERATIONS: u32 = (1 << (32 - INDEX_BITS)) - 1;
 struct Slot<T> {
     generation: u32,
-    object: Option<Rc<T>>,
+    object: Option<Arc<T>>,
 }
 struct Bank<T> {
     domain: u64,
@@ -33,7 +33,7 @@ impl<T> Bank<T> {
     fn available(&self) -> bool {
         !self.free.is_empty() || self.slots.len() < CAPACITY
     }
-    fn insert(&mut self, object: Rc<T>) -> u64 {
+    fn insert(&mut self, object: Arc<T>) -> u64 {
         let index = if let Some(i) = self.free.pop() {
             i as usize
         } else {
@@ -51,20 +51,20 @@ impl<T> Bank<T> {
     fn index(id: u64) -> usize {
         (id as usize) & (CAPACITY - 1)
     }
-    fn get(&self, id: u64) -> Option<&Rc<T>> {
+    fn get(&self, id: u64) -> Option<&Arc<T>> {
         let slot = self.slots.get(Self::index(id))?;
         (slot.generation == ((id as u32) >> INDEX_BITS))
             .then_some(slot.object.as_ref())
             .flatten()
     }
     #[cfg(target_vendor = "apple")]
-    fn get_mut(&mut self, id: u64) -> Option<&mut Rc<T>> {
+    fn get_mut(&mut self, id: u64) -> Option<&mut Arc<T>> {
         let slot = self.slots.get_mut(Self::index(id))?;
         (slot.generation == ((id as u32) >> INDEX_BITS))
             .then_some(slot.object.as_mut())
             .flatten()
     }
-    fn remove(&mut self, id: u64) -> Option<Rc<T>> {
+    fn remove(&mut self, id: u64) -> Option<Arc<T>> {
         let index = Self::index(id);
         let slot = self.slots.get_mut(index)?;
         if slot.generation != ((id as u32) >> INDEX_BITS) {
@@ -97,7 +97,7 @@ enum Store<T> {
     Tree {
         domain: u64,
         next: u64,
-        objects: BTreeMap<u64, Rc<T>>,
+        objects: BTreeMap<u64, Arc<T>>,
     },
 }
 pub(super) struct ObjectTable<T> {
@@ -131,7 +131,7 @@ impl<T> ObjectTable<T> {
             len: 0,
         }
     }
-    pub(super) fn insert(&mut self, object: Rc<T>) -> u64 {
+    pub(super) fn insert(&mut self, object: Arc<T>) -> u64 {
         let id = match &mut self.store {
             Store::Tree {
                 domain,
@@ -173,7 +173,7 @@ impl<T> ObjectTable<T> {
         self.len += 1;
         id
     }
-    pub(super) fn get(&self, id: &u64) -> Option<&Rc<T>> {
+    pub(super) fn get(&self, id: &u64) -> Option<&Arc<T>> {
         match &self.store {
             Store::Tree { objects, .. } => objects.get(id),
             Store::Slab { first, others, .. } => {
@@ -187,7 +187,7 @@ impl<T> ObjectTable<T> {
         }
     }
     #[cfg(target_vendor = "apple")]
-    pub(super) fn get_mut(&mut self, id: &u64) -> Option<&mut Rc<T>> {
+    pub(super) fn get_mut(&mut self, id: &u64) -> Option<&mut Arc<T>> {
         match &mut self.store {
             Store::Tree { objects, .. } => objects.get_mut(id),
             Store::Slab { first, others, .. } => {
@@ -200,7 +200,7 @@ impl<T> ObjectTable<T> {
             }
         }
     }
-    pub(super) fn remove(&mut self, id: &u64) -> Option<Rc<T>> {
+    pub(super) fn remove(&mut self, id: &u64) -> Option<Arc<T>> {
         let value = match &mut self.store {
             Store::Tree { objects, .. } => objects.remove(id),
             Store::Slab { first, others, .. } => {
@@ -235,7 +235,7 @@ impl<T> ObjectTable<T> {
     }
     // Explicit rollback adapters. The default pool paths use their own children
     // and live recording interests, never these whole-table scans.
-    pub(super) fn values(&self) -> impl Iterator<Item = &Rc<T>> {
+    pub(super) fn values(&self) -> impl Iterator<Item = &Arc<T>> {
         let (tree, first, others) = match &self.store {
             Store::Tree { objects, .. } => (Some(objects), None, None),
             Store::Slab { first, others, .. } => (None, Some(first), Some(others)),
@@ -254,7 +254,7 @@ impl<T> ObjectTable<T> {
                     .flat_map(|b| b.slots.iter().filter_map(|s| s.object.as_ref())),
             )
     }
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&u64, &mut Rc<T>) -> bool) {
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&u64, &mut Arc<T>) -> bool) {
         match &mut self.store {
             Store::Tree { objects, .. } => {
                 let before = objects.len();
@@ -281,7 +281,7 @@ impl<T> ObjectTable<T> {
     }
 }
 impl<T> std::ops::Index<&u64> for ObjectTable<T> {
-    type Output = Rc<T>;
+    type Output = Arc<T>;
     fn index(&self, id: &u64) -> &Self::Output {
         self.get(id).expect("owned native object handle")
     }
@@ -294,22 +294,22 @@ mod tests {
         for slab in [false, true] {
             let mut table = ObjectTable::new(slab);
             let mut other = ObjectTable::new(slab);
-            let id = table.insert(Rc::new(7));
-            let foreign = other.insert(Rc::new(9));
+            let id = table.insert(Arc::new(7));
+            let foreign = other.insert(Arc::new(9));
             assert!(table.get(&foreign).is_none());
             assert!(table.get(&0).is_none());
             assert_eq!(**table.get(&id).unwrap(), 7);
             table.remove(&id).unwrap();
             assert!(table.get(&id).is_none());
-            let fresh = table.insert(Rc::new(11));
+            let fresh = table.insert(Arc::new(11));
             assert_ne!(fresh, id);
             table.clear();
             assert!(table.get(&fresh).is_none());
-            let after = table.insert(Rc::new(12));
+            let after = table.insert(Arc::new(12));
             assert_ne!(after, fresh);
         }
         let mut bank = Bank::new();
-        let object = Rc::new(0);
+        let object = Arc::new(0);
         let first = bank.insert(object.clone());
         bank.remove(first).unwrap();
         for _ in 1..GENERATIONS {
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn host_managed_tables_can_grow_past_one_bank_without_a_new_smoke_limit() {
         let mut table = ObjectTable::new(true);
-        let object = Rc::new(17);
+        let object = Arc::new(17);
         let mut last = 0;
         for _ in 0..=CAPACITY {
             last = table.insert(object.clone());

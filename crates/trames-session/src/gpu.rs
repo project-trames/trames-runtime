@@ -141,6 +141,31 @@ impl Pending {
                 Err(error) => return Attempt::Complete(Err(Error::Memory(error))),
             }
         };
+        if self.compile.is_none() {
+            let mut recording = call.try_recording(memory);
+            if matches!(recording, trames_vulkan::RecordingAdmission::Busy) {
+                self.arm(pid, target);
+                self.context_subscription = Some(call.subscribe(self.signal()));
+                recording = call.try_recording(memory);
+            }
+            match recording {
+                trames_vulkan::RecordingAdmission::Complete((value, transfers)) => {
+                    stats.record(self.call.pc, self.call.operation, &value, transfers);
+                    let value = value.map_err(Error::Memory).map(|value| {
+                        let Invocation::Complete(value) = value else {
+                            unreachable!("recording cannot park a GPU job")
+                        };
+                        Return {
+                            value,
+                            fallback: false,
+                        }
+                    });
+                    return Attempt::Complete(value);
+                }
+                trames_vulkan::RecordingAdmission::Busy => return Attempt::Blocked(self),
+                trames_vulkan::RecordingAdmission::Fallback => {}
+            }
+        }
         let mut lease = if let Some(lease) = call.try_lock() {
             lease
         } else {

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original pool children and live recording interests. All state belongs to
-//! the existing Context lease; no global graph registry, lock or worker exists.
+//! Original pool children, private recording scratch and live descriptor interests.
+//! The arena owns child membership; each command pool owns its recording lease.
+//! Only descriptor interest membership is mutated by multiple recording pools.
 use super::*;
-use std::rc::Weak;
+use std::sync::Weak;
 struct Recorder {
     command: Option<Weak<Object>>,
     active: usize,
@@ -42,7 +43,8 @@ impl Recorders {
 }
 pub(super) struct Pool {
     pub(super) children: RefCell<Vec<u64>>,
-    recorders: RefCell<Recorders>,
+    recorders: std::sync::Mutex<Recorders>,
+    pub(super) scratch: std::sync::Mutex<recording::Scratch>,
 }
 impl Pool {
     pub(super) fn for_kind(kind: Kind) -> Option<Box<Self>> {
@@ -55,10 +57,11 @@ impl Pool {
         Some(Box::new(Self {
             children: RefCell::new(Vec::new()),
             recorders: Default::default(),
+            scratch: Default::default(),
         }))
     }
-    pub(super) fn recordings(&self) -> Vec<Rc<Object>> {
-        let entries = self.recorders.borrow();
+    pub(super) fn recordings(&self) -> Vec<Arc<Object>> {
+        let entries = self.recorders.lock().unwrap();
         entries
             .active
             .iter()
@@ -77,21 +80,23 @@ impl Drop for RecordingLink {
                 .as_ref()
                 .unwrap()
                 .recorders
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .remove(self.slot);
         }
     }
 }
-pub(super) fn register(command: &Object, pool: &Rc<Object>) -> RecordingLink {
+pub(super) fn register(command: &Object, pool: &Arc<Object>) -> RecordingLink {
     let slot = pool
         .pool
         .as_ref()
         .unwrap()
         .recorders
-        .borrow_mut()
+        .lock()
+        .unwrap()
         .insert(command.self_weak.clone());
     RecordingLink {
-        pool: Rc::downgrade(pool),
+        pool: Arc::downgrade(pool),
         slot,
     }
 }
@@ -109,7 +114,7 @@ impl Backend {
             self.objects[&children[index]].pool_slot.set(index);
         }
     }
-    pub(super) fn pool_children(&self, pool: &Rc<Object>, kind: Kind) -> Vec<Rc<Object>> {
+    pub(super) fn pool_children(&self, pool: &Arc<Object>, kind: Kind) -> Vec<Arc<Object>> {
         if let Some(index) = pool.pool.as_ref() {
             return index
                 .children
@@ -121,12 +126,16 @@ impl Backend {
         self.objects
             .values()
             .filter(|c| {
-                c.kind == kind && c.deps.borrow().first().is_some_and(|p| Rc::ptr_eq(p, pool))
+                c.kind == kind
+                    && c.deps
+                        .borrow()
+                        .first()
+                        .is_some_and(|p| Arc::ptr_eq(p, pool))
             })
             .cloned()
             .collect()
     }
-    pub(super) fn descriptor_recordings(&self, pool: &Rc<Object>) -> Vec<Rc<Object>> {
+    pub(super) fn descriptor_recordings(&self, pool: &Arc<Object>) -> Vec<Arc<Object>> {
         if let Some(index) = pool.pool.as_ref() {
             return index.recordings();
         }
@@ -135,13 +144,13 @@ impl Backend {
             .filter(|c| {
                 c.kind == Kind::CommandBuffer
                     && c.deps.borrow().iter().any(|s| {
-                        s.kind == Kind::DescriptorSet && Rc::ptr_eq(&s.deps.borrow()[0], pool)
+                        s.kind == Kind::DescriptorSet && Arc::ptr_eq(&s.deps.borrow()[0], pool)
                     })
             })
             .cloned()
             .collect()
     }
-    pub(super) fn remove_pool_children(&mut self, pool: &Rc<Object>, kind: Kind) {
+    pub(super) fn remove_pool_children(&mut self, pool: &Arc<Object>, kind: Kind) {
         if let Some(index) = pool.pool.as_ref() {
             for id in index.children.borrow_mut().drain(..) {
                 let child = self.objects.remove(&id).expect("original pool child");
@@ -149,7 +158,12 @@ impl Backend {
             }
         } else {
             self.objects.retain(|_, c| {
-                c.kind != kind || !c.deps.borrow().first().is_some_and(|p| Rc::ptr_eq(p, pool))
+                c.kind != kind
+                    || !c
+                        .deps
+                        .borrow()
+                        .first()
+                        .is_some_and(|p| Arc::ptr_eq(p, pool))
             });
         }
     }

@@ -173,3 +173,77 @@ fn hardware_retiring_busy_child_defers_without_blocking_another_device() {
     drop(lease);
     assert!(child.context.0.retirement.lock().unwrap().is_none());
 }
+
+#[test]
+#[ignore = "requires original native Vulkan driver"]
+fn hardware_same_device_recorders_share_resources_but_not_pool_admission() {
+    let c = Context::new(Backend::new());
+    let mut m = memory();
+    let (_instance, [device, _, _]) = devices(&c, &mut m);
+    let count = u32::from_le_bytes(m.read_array(0x2100).unwrap());
+    let family = (0..count)
+        .find(|i| u32::from_le_bytes(m.read_array(0x2200 + u64::from(*i) * 24).unwrap()) & 2 != 0)
+        .unwrap();
+    let commands: [u64; 2] = std::array::from_fn(|_| {
+        let pool = ok(&c, &mut m, 34, &[device, family as u64, 2, OUT]);
+        let command = ok(&c, &mut m, 36, &[device, pool, OUT]);
+        ok(&c, &mut m, 38, &[device, command, 0]);
+        command
+    });
+    let arena = c.0.backend.read().unwrap();
+    arena.0.with_recording_pool_locked(commands[0], || {
+        let mut own = memory();
+        for (i, f) in [0f32, 0., 32., 32., 0., 1.].into_iter().enumerate() {
+            own.write_array(0x2400 + i as u64 * 4, f.to_le_bytes())
+                .unwrap();
+        }
+        words(&mut own, &[device, commands[0], 0x2400]);
+        assert!(matches!(
+            c.prepare(&own, 75, AT, 24).unwrap().try_recording(&mut own),
+            RecordingAdmission::Busy
+        ));
+        assert!(
+            c.try_lock().is_none(),
+            "resource control must exclude active recording"
+        );
+        struct Wake;
+        impl trames_shared::IoWake for Wake {
+            fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+        }
+        let wake: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+        let signal = trames_shared::IoSignal::new(23, Arc::downgrade(&wake));
+        let waiting = c.prepare(&own, 75, AT, 24).unwrap();
+        let subscription = waiting.subscribe(&signal);
+        assert!(matches!(
+            waiting.try_recording(&mut own),
+            RecordingAdmission::Busy
+        ));
+        assert!(
+            !signal.ready(),
+            "a failed pool admission must not wake itself"
+        );
+        drop(subscription);
+
+        let peer = c.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut own = memory();
+            for (i, f) in [0f32, 0., 32., 32., 0., 1.].into_iter().enumerate() {
+                own.write_array(0x2400 + i as u64 * 4, f.to_le_bytes())
+                    .unwrap();
+            }
+            ok(&peer, &mut own, 75, &[device, commands[1], 0x2400]);
+            // End also belongs to this pool, not an unrelated completion scan.
+            ok(&peer, &mut own, 39, &[device, commands[1]]);
+            send.send(()).unwrap();
+        });
+        assert!(
+            recv.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "another pool's native body was serialized"
+        );
+        worker.join().unwrap();
+    });
+    drop(arena);
+    ok(&c, &mut m, 39, &[device, commands[0]]);
+    assert!(c.try_lock().is_some());
+}

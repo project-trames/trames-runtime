@@ -36,7 +36,7 @@ impl Backend {
             || shape.height != info.height
             || shape.format.as_raw() != info.format as i32
             || !image.deps.borrow().is_empty()
-            || Rc::strong_count(&image) != 2
+            || Arc::strong_count(&image) != 2
         {
             return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.into());
         }
@@ -230,9 +230,9 @@ impl Backend {
             return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.into());
         }
         // A conforming non-sparse image is bound before views or commands may
-        // retain it. This leaves the registry's one Rc when replacing the
+        // retain it. This leaves the registry's one Arc when replacing the
         // unbound placeholder, with no interior mutation of live native handles.
-        if Rc::strong_count(&object) != 2 || Rc::weak_count(&object) != 0 {
+        if Arc::strong_count(&object) != 2 || Arc::weak_count(&object) != 0 {
             return invalid();
         }
         #[cfg(target_vendor = "apple")]
@@ -280,7 +280,7 @@ impl Backend {
             unsafe { device.native.create_image(&create, None) }?
         };
         drop(object);
-        let object = Rc::get_mut(self.objects.get_mut(&image_id).unwrap())
+        let object = Arc::get_mut(self.objects.get_mut(&image_id).unwrap())
             .expect("unbound imported image has one owner");
         unsafe {
             device

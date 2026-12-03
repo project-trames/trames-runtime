@@ -529,7 +529,7 @@ fn hardware_descriptor_batch_calls_driver_once_and_copies_staged_immutable_sampl
             raw.as_raw()
         );
     }
-    let held = Rc::downgrade(&b.object(sampler, Kind::Sampler).unwrap());
+    let held = Arc::downgrade(&b.object(sampler, Kind::Sampler).unwrap());
     ok(&mut b, &mut m, 93, &[dev, sampler]);
     ok(&mut b, &mut m, 30, &[dev, source_pool]);
     ok(&mut b, &mut m, 24, &[dev, immutable_layout]);
@@ -913,7 +913,7 @@ fn hardware_logical_completion_keeps_static_snapshot_until_physical_fence_retire
     let queue = b.queue_id;
     let family = b.family as u64;
     let (buffer, memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
-    let weak = Rc::downgrade(&b.object(buffer, Kind::Buffer).unwrap());
+    let weak = Arc::downgrade(&b.object(buffer, Kind::Buffer).unwrap());
     ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
     let pool = word(&m);
     ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
@@ -1000,7 +1000,7 @@ fn hardware_descriptor_snapshot_keys_do_not_pin_stale_resources_and_reuse_unchan
     ok(&mut b, &mut m, 39, &[dev, command]);
     let (_, _, _, holds) =
         summary::Capture::new(vec![b.object(command, Kind::CommandBuffer).unwrap()]).into_parts();
-    let snapshot = Rc::downgrade(
+    let snapshot = Arc::downgrade(
         &b.object(set, Kind::DescriptorSet)
             .unwrap()
             .descriptors()
@@ -1014,7 +1014,7 @@ fn hardware_descriptor_snapshot_keys_do_not_pin_stale_resources_and_reuse_unchan
         .descriptors()
         .borrow()
         .snapshot_matches(&snapshot));
-    let old = Rc::downgrade(&b.object(samplers[0], Kind::Sampler).unwrap());
+    let old = Arc::downgrade(&b.object(samplers[0], Kind::Sampler).unwrap());
     wire(&mut m, 0x4000, &[samplers[1], 0, 0]);
     ok(&mut b, &mut m, 33, &[dev, set, 0, 0, 1, 0, 0x4000]);
     ok(&mut b, &mut m, 93, &[dev, samplers[0]]);
@@ -1037,7 +1037,7 @@ fn hardware_rebegin_replaces_deferred_scope_but_keeps_captured_resources_alive()
     let family = b.family as u64;
     let (first, first_memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
     let (second, second_memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
-    let weak = Rc::downgrade(&b.object(first, Kind::Buffer).unwrap());
+    let weak = Arc::downgrade(&b.object(first, Kind::Buffer).unwrap());
     ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
     let pool = word(&m);
     ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
@@ -1172,3 +1172,180 @@ fn phase4_submit_costs_manual() {
     }
 }
 // PHASE4_MANUAL_BENCH_END
+
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_pool_tapes_retain_one_shared_buffer_after_id_removal() {
+    for use_tape in [true, false] {
+        pool_shared_buffer(use_tape);
+    }
+}
+#[test]
+#[ignore = "requires a native Vulkan driver"]
+fn hardware_parallel_pools_share_descriptor_interests_and_release_them_on_reset() {
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    let family = b.family as u64;
+    let (layout, pool, set) = descriptor_fixture(&mut b, &mut m, 6, 1, 0);
+    wire(&mut m, 0x3000, &[layout]);
+    ok(&mut b, &mut m, 25, &[dev, 0x3000, 1, 0, 0, OUT]);
+    let pipeline = word(&m);
+    let descriptor_pool = b.object(pool, Kind::DescriptorPool).unwrap();
+    let commands: [u64; 4] = std::array::from_fn(|_| {
+        ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+        let pool = word(&m);
+        ok(&mut b, &mut m, 36, &[dev, pool, OUT]);
+        let command = word(&m);
+        ok(&mut b, &mut m, 38, &[dev, command, 0]);
+        command
+    });
+    let context = crate::Context::new(b);
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for command in commands {
+            let context = &context;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mut m = Memory::default();
+                m.map(AT, 0x4000, Permissions::RW).unwrap();
+                wire(&mut m, 0x3200, &[set]);
+                wire(&mut m, AT, &[dev, command, pipeline, 0, 0x3200, 1, 0, 0, 0]);
+                barrier.wait();
+                for _ in 0..128 {
+                    assert_eq!(
+                        context.invoke(&mut m, 42, AT, 72, None).0.unwrap(),
+                        Invocation::Complete(0)
+                    );
+                }
+                wire(&mut m, AT, &[dev, command]);
+                assert_eq!(
+                    context.invoke(&mut m, 39, AT, 16, None).0.unwrap(),
+                    Invocation::Complete(0)
+                );
+            });
+        }
+    });
+    // No recording thread remains; inspect membership, then exercise the
+    // original exclusive reset path and its link destruction.
+    assert_eq!(descriptor_pool.pool.as_ref().unwrap().recordings().len(), 4);
+    for (index, command) in commands.into_iter().enumerate() {
+        wire(&mut m, AT, &[dev, command, 0]);
+        assert_eq!(
+            context.invoke(&mut m, 40, AT, 24, None).0.unwrap(),
+            Invocation::Complete(0)
+        );
+        assert_eq!(
+            descriptor_pool.pool.as_ref().unwrap().recordings().len(),
+            3 - index
+        );
+    }
+}
+fn pool_shared_buffer(use_tape: bool) {
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    let queue = b.queue_id;
+    let family = b.family as u64;
+    let (buffer, memory, _) = host_buffer_memory(&mut b, &mut m, 64, false);
+    let commands: [u64; 4] = std::array::from_fn(|_| {
+        ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+        let pool = word(&m);
+        ok(&mut b, &mut m, 36, &[dev, pool, OUT]);
+        let command = word(&m);
+        ok(&mut b, &mut m, 38, &[dev, command, 0]);
+        command
+    });
+    let context = crate::Context::new(b);
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for (index, command) in commands.into_iter().enumerate() {
+            let context = &context;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mut m = Memory::default();
+                m.map(AT, 0x4000, Permissions::RW).unwrap();
+                let h = |op: u64, n: u64, length: u64| op | (n << 16) | (length << 32);
+                let tape = [
+                    h(46, 6, 7),
+                    dev,
+                    command,
+                    buffer,
+                    index as u64 * 4,
+                    4,
+                    0x10203040 + index as u64,
+                    h(44, 10, 11),
+                    dev,
+                    command,
+                    vk::PipelineStageFlags::TRANSFER.as_raw() as u64,
+                    vk::PipelineStageFlags::HOST.as_raw() as u64,
+                    vk::AccessFlags::TRANSFER_WRITE.as_raw() as u64,
+                    vk::AccessFlags::HOST_READ.as_raw() as u64,
+                    0,
+                    0,
+                    12,
+                    0,
+                    h(39, 2, 3),
+                    dev,
+                    command,
+                ];
+                let (op, size) = if use_tape {
+                    wire(&mut m, 0x3000, &tape);
+                    wire(&mut m, AT, &[dev, command, 0x3000, tape.len() as u64]);
+                    (277, 32)
+                } else {
+                    let mut rows = [0u64; 34];
+                    rows[0] = 46;
+                    rows[1..7].copy_from_slice(&tape[1..7]);
+                    rows[17] = 44;
+                    rows[18..28].copy_from_slice(&tape[8..18]);
+                    wire(&mut m, 0x3000, &rows);
+                    wire(&mut m, AT, &[dev, command, 0x3000, 2, 0x3800, 8]);
+                    (276, 48)
+                };
+                barrier.wait();
+                assert_eq!(
+                    context.invoke(&mut m, op, AT, size, None).0.unwrap(),
+                    Invocation::Complete(0)
+                );
+                if !use_tape {
+                    wire(&mut m, AT, &[dev, command]);
+                    assert_eq!(
+                        context.invoke(&mut m, 39, AT, 16, None).0.unwrap(),
+                        Invocation::Complete(0)
+                    );
+                }
+            });
+        }
+    });
+    let call = |m: &mut Memory, op, args: &[u64]| {
+        wire(m, AT, args);
+        assert_eq!(
+            context
+                .invoke(m, op, AT, args.len() as u64 * 8, None)
+                .0
+                .unwrap(),
+            Invocation::Complete(0)
+        );
+    };
+    // Only recorded dependencies keep this native buffer alive from here.
+    call(&mut m, 12, &[dev, buffer]);
+    wire(&mut m, 0x4000, &commands);
+    wire(&mut m, 0x4100, &[0, 0, 0, 0x4000, 4, 0, 0]);
+    call(&mut m, 48, &[dev, 0, OUT]);
+    let fence = word(&m);
+    call(&mut m, 56, &[dev, queue, 0x4100, 1, fence]);
+    let start = std::time::Instant::now();
+    loop {
+        wire(&mut m, AT, &[dev, fence]);
+        if context.invoke(&mut m, 51, AT, 16, None).0.unwrap() == Invocation::Complete(0) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    m.map(0x6000, 4096, Permissions::RW).unwrap();
+    call(&mut m, 17, &[dev, memory, 0, 16, 0x6000]);
+    for i in 0..4 {
+        assert_eq!(read32(&m, 0x6000 + i * 4).unwrap(), 0x10203040 + i as u32);
+    }
+    call(&mut m, 18, &[dev, memory]);
+}

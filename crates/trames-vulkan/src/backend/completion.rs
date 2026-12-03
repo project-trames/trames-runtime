@@ -33,7 +33,7 @@ unsafe extern "C" fn dispose(data: *mut std::ffi::c_void) {
 
 pub(super) struct Wait {
     pub deadline: Option<Instant>,
-    objects: Vec<Rc<Object>>,
+    objects: Vec<Arc<Object>>,
     values: Option<Vec<u64>>,
     any: bool,
     #[cfg(trames_moltenvk)]

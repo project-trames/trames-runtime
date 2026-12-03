@@ -49,11 +49,11 @@ fn bindings(object: &Object, out: &mut coherent::Builder) {
     }
 }
 pub(super) struct DescriptorSnapshot {
-    pub(super) _roots: Vec<Rc<Object>>,
+    pub(super) _roots: Vec<Arc<Object>>,
     pub(super) scope: coherent::Scope,
 }
 impl DescriptorSnapshot {
-    pub(super) fn new(roots: Vec<Rc<Object>>) -> Self {
+    pub(super) fn new(roots: Vec<Arc<Object>>) -> Self {
         let mut scope = coherent::Scope::default();
         for object in &roots {
             binding_scope(object, &mut scope);
@@ -71,12 +71,12 @@ struct Combined {
 pub(super) struct Recording {
     // These roots keep their immutable transitive closure alive even after a
     // timeline-complete command buffer resets before its private fence signals.
-    roots: Vec<Rc<Object>>,
+    roots: Vec<Arc<Object>>,
     pending: Vec<usize>,
     finished: bool,
     scope: coherent::Scope,
-    sets: Vec<Rc<Object>>,
-    children: Vec<Rc<Object>>,
+    sets: Vec<Arc<Object>>,
+    children: Vec<Arc<Object>>,
     combined: RefCell<Option<Combined>>,
 }
 impl Default for Recording {
@@ -103,7 +103,7 @@ impl Recording {
         self.scope = Default::default();
     }
 
-    pub(super) fn retain(&mut self, object: &Rc<Object>, position: usize) {
+    pub(super) fn retain(&mut self, object: &Arc<Object>, position: usize) {
         self.combined.get_mut().take();
         match object.kind {
             Kind::DescriptorSet => self.sets.push(object.clone()),
@@ -114,7 +114,7 @@ impl Recording {
             }
         }
     }
-    pub(super) fn finish(&mut self, deps: &[Rc<Object>]) {
+    pub(super) fn finish(&mut self, deps: &[Arc<Object>]) {
         if self.finished {
             return;
         }
@@ -155,21 +155,21 @@ impl Recording {
         }
         let result = scope.clone();
         *cached = Some(Combined {
-            snapshots: snapshots.iter().map(Rc::downgrade).collect(),
+            snapshots: snapshots.iter().map(Arc::downgrade).collect(),
             scope,
         });
         result
     }
 }
 pub(super) struct Capture {
-    pub(super) commands: Vec<Rc<Object>>,
-    pub(super) sets: Vec<Rc<Object>>,
+    pub(super) commands: Vec<Arc<Object>>,
+    pub(super) sets: Vec<Arc<Object>>,
     pub(super) scope: coherent::Scope,
-    recordings: Vec<Rc<Recording>>,
-    snapshots: Vec<Rc<DescriptorSnapshot>>,
+    recordings: Vec<Arc<Recording>>,
+    snapshots: Vec<Arc<DescriptorSnapshot>>,
 }
 impl Capture {
-    pub(super) fn new(mut pending: Vec<Rc<Object>>) -> Self {
+    pub(super) fn new(mut pending: Vec<Arc<Object>>) -> Self {
         let mut commands: dependencies::Dependencies<Object> = Vec::new().into();
         let mut sets: dependencies::Dependencies<Object> = Vec::new().into();
         let mut recordings = Vec::new();
@@ -210,11 +210,11 @@ impl Capture {
 // snapshots outlive resets/updates until the original bookkeeping fence retires.
 
 pub(super) struct Holds {
-    _recordings: Vec<Rc<Recording>>,
-    _snapshots: Vec<Rc<DescriptorSnapshot>>,
+    _recordings: Vec<Arc<Recording>>,
+    _snapshots: Vec<Arc<DescriptorSnapshot>>,
 }
 impl Capture {
-    pub(super) fn into_parts(self) -> (Vec<Rc<Object>>, Vec<Rc<Object>>, coherent::Scope, Holds) {
+    pub(super) fn into_parts(self) -> (Vec<Arc<Object>>, Vec<Arc<Object>>, coherent::Scope, Holds) {
         (
             self.commands,
             self.sets,

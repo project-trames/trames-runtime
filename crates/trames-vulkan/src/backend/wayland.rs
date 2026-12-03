@@ -94,7 +94,7 @@ impl Drop for Frame {
 }
 // SAFETY: Arc owns image/memory/fence and the same native Device. Pending retains
 // this frame through producer completion; UI's scene lease outlives Metal reads.
-// No native handle is obtained from the guest and no coordinator Rc crosses.
+// No native handle is obtained from the guest and no coordinator Arc crosses.
 unsafe impl GpuImage for Frame {
     fn dimensions(&self) -> (u32, u32) {
         (self.image.width, self.image.height)
@@ -131,7 +131,7 @@ unsafe impl GpuImage for Frame {
 }
 struct Pending {
     frame: Arc<Frame>,
-    _resources: Vec<Rc<Object>>,
+    _resources: Vec<Arc<Object>>,
 }
 pub(super) struct Pool {
     device: Arc<Device>,
@@ -157,7 +157,7 @@ impl Drop for Pool {
 }
 
 struct Chain {
-    pool: Rc<Pool>,
+    pool: Arc<Pool>,
     images: Vec<u64>,
     acquired: Vec<bool>,
     retired: bool,
@@ -166,10 +166,10 @@ struct Chain {
 // Retain the original swapchain generation, sync objects and destination. A
 // pending acquisition contains no guest byte borrow, native submit or thread.
 pub(super) struct Acquire {
-    pool: Rc<Pool>,
+    pool: Arc<Pool>,
     chain: u64,
-    semaphore: Option<Rc<Object>>,
-    fence: Option<Rc<Object>>,
+    semaphore: Option<Arc<Object>>,
+    fence: Option<Arc<Object>>,
     output: u64,
     pub(super) deadline: Option<std::time::Instant>,
 }
@@ -569,7 +569,7 @@ impl Backend {
                         a[7] as u32,
                     )?);
                 }
-                let pool = Rc::new(Pool {
+                let pool = Arc::new(Pool {
                     device,
                     surface,
                     claim,
@@ -658,7 +658,7 @@ impl Backend {
                         return invalid();
                     }
                     if !matches!(s.state.get(), 1 | HOST_SIGNALED)
-                        || dependencies.iter().any(|x| Rc::ptr_eq(x, &s))
+                        || dependencies.iter().any(|x| Arc::ptr_eq(x, &s))
                     {
                         return invalid();
                     }
@@ -791,7 +791,7 @@ impl Backend {
         if let Some(f) = &a.fence {
             if f.acquisition.borrow().is_some()
                 || Self::fence_ready(f)?
-                || self.submissions.iter().any(|s| Rc::ptr_eq(&s.fence, f))
+                || self.submissions.iter().any(|s| Arc::ptr_eq(&s.fence, f))
             {
                 return invalid();
             }

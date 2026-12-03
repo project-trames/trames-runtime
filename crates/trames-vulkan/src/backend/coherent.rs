@@ -20,10 +20,10 @@ pub(super) struct Binding {
 /// metadata: it owns no guest pointers, native allocations or execution locks.
 type Ranges = Vec<(u64, Vec<(u64, u64)>)>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Scope(Option<Rc<Ranges>>);
+pub(super) struct Scope(Option<Arc<Ranges>>);
 static EMPTY_SCOPE: Ranges = Vec::new();
 // Recording-end construction owns the local Vec exclusively: no per-binding
-// Rc::make_mut, staging Binding vector or sorted-array copy is needed.
+// Arc::make_mut, staging Binding vector or sorted-array copy is needed.
 #[derive(Default)]
 pub(super) struct Builder(Ranges);
 impl Builder {
@@ -39,7 +39,7 @@ impl Builder {
         if self.0.is_empty() {
             Scope::default()
         } else {
-            Scope(Some(Rc::new(self.0)))
+            Scope(Some(Arc::new(self.0)))
         }
     }
 }
@@ -48,7 +48,7 @@ impl Scope {
         self.0.as_deref().unwrap_or(&EMPTY_SCOPE)
     }
     fn map_mut(&mut self) -> &mut Ranges {
-        Rc::make_mut(self.0.get_or_insert_with(|| Rc::new(Vec::new())))
+        Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())))
     }
     pub(super) fn binding(&mut self, binding: Binding) {
         self.insert(
@@ -58,7 +58,7 @@ impl Scope {
         );
     }
 
-    pub(super) fn resources(objects: &[Rc<Object>]) -> Self {
+    pub(super) fn resources(objects: &[Arc<Object>]) -> Self {
         let mut scope = Self::default();
         for object in objects {
             if let Some(binding) = object.memory_binding.get() {
@@ -128,7 +128,7 @@ impl Scope {
             .0
             .as_ref()
             .zip(other.0.as_ref())
-            .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
         {
             return;
         }
@@ -140,7 +140,7 @@ impl Scope {
     }
     pub(super) fn remove(&mut self, memory: u64) {
         if let Some(map) = &mut self.0 {
-            let map = Rc::make_mut(map);
+            let map = Arc::make_mut(map);
             if let Ok(index) = map.binary_search_by_key(&memory, |&(key, _)| key) {
                 map.remove(index);
             }
@@ -508,7 +508,7 @@ impl Backend {
     pub(super) fn coherent_host_image(
         &mut self,
         m: &mut impl CpuMemory,
-        image: &Rc<Object>,
+        image: &Arc<Object>,
         up: bool,
     ) -> Result<()> {
         if self.mappings.is_empty() || image.memory_binding.get().is_none() {
@@ -898,7 +898,7 @@ mod scope_snapshots {
         let mut original = Scope::default();
         original.insert(7, 0, 64);
         let snapshot = original.clone();
-        assert!(Rc::ptr_eq(
+        assert!(Arc::ptr_eq(
             original.0.as_ref().unwrap(),
             snapshot.0.as_ref().unwrap()
         ));

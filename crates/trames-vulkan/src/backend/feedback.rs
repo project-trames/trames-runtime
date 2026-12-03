@@ -161,7 +161,21 @@ impl Backend {
             }
             return Ok(());
         }
-        let c = self.object(a[1], Kind::CommandBuffer)?;
+        unsupported()
+    }
+}
+
+impl Recorder<'_> {
+    pub(super) fn feedback_record(
+        &mut self,
+        m: &mut impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        dev: &Arc<Device>,
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let d = &dev.native;
+        let c = self.command(a[1], resolved)?;
         if c.state.get() != 1 {
             return invalid();
         }
@@ -176,7 +190,9 @@ impl Backend {
                     let r = c.recording.borrow();
                     if r.pass.is_some()
                         || r.queries.values().any(|(p, q)| {
-                            Rc::ptr_eq(p, &pool) && (*q as u64) >= a[3] && (*q as u64) < a[3] + a[4]
+                            Arc::ptr_eq(p, &pool)
+                                && (*q as u64) >= a[3]
+                                && (*q as u64) < a[3] + a[4]
                         })
                     {
                         return invalid();
@@ -244,7 +260,7 @@ impl Backend {
                     } else if !r
                         .queries
                         .get(&key)
-                        .is_some_and(|(p, q)| Rc::ptr_eq(p, &pool) && *q == a[3] as u32)
+                        .is_some_and(|(p, q)| Arc::ptr_eq(p, &pool) && *q == a[3] as u32)
                     {
                         return invalid();
                     }

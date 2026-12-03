@@ -187,15 +187,15 @@ pub(super) struct Recording {
     render_area: Option<vk::Rect2D>,
     layers: u32,
     pub subpass: usize,
-    pub pipeline: Option<Rc<Object>>,
+    pub pipeline: Option<Arc<Object>>,
     pass2: bool,
-    pub compute_pipeline: Option<Rc<Object>>,
-    pub vertices: VertexSlots<(Rc<Object>, u64)>,
+    pub compute_pipeline: Option<Arc<Object>>,
+    pub vertices: VertexSlots<(Arc<Object>, u64)>,
     pub vertex_strides: VertexSlots<u64>,
-    index: Option<(Rc<Object>, u64, u32)>,
+    index: Option<(Arc<Object>, u64, u32)>,
     pub feedback_active: bool,
-    pub feedback_buffers: BTreeMap<u32, (Rc<Object>, u64, u64)>,
-    pub queries: BTreeMap<(i32, u32), (Rc<Object>, u32)>,
+    pub feedback_buffers: BTreeMap<u32, (Arc<Object>, u64, u64)>,
+    pub queries: BTreeMap<(i32, u32), (Arc<Object>, u32)>,
 }
 // Only admitted vertex indices enter these owner-local slots (at most 16).
 // Vec headers replace the two tree headers without enlarging every Object.
@@ -465,119 +465,6 @@ fn shape(object: &Object) -> Result<ImageShape> {
         .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))
 }
 impl Backend {
-    pub(super) fn indirect_call(&mut self, op: u64, a: [u64; 16]) -> Result<()> {
-        let command = self.object(a[1], Kind::CommandBuffer)?;
-        let buffer = self.object(a[2], Kind::Buffer)?;
-        let device = &command.device;
-        if command.state.get() != 1
-            || buffer.deps.borrow().is_empty()
-            || buffer.flags & vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw() == 0
-        {
-            return invalid();
-        }
-        let dispatch = op == 205;
-        let indexed = op == 204 || op == 236;
-        let counted = op == 235 || op == 236;
-        if counted && device.compute_features & compute::DRAW_INDIRECT_COUNT == 0 {
-            return unsupported();
-        }
-        let count = if dispatch { 1 } else { a[4] };
-        if !dispatch
-            && (count > device.max_indirect_draw_count as u64
-                || count > 1 && device.features.multi_draw_indirect == 0)
-        {
-            return unsupported();
-        }
-        let size = if dispatch {
-            12
-        } else if indexed {
-            20
-        } else {
-            16
-        };
-        indirect_span(buffer.size, a[3], count, a[5], size)?;
-        let recording = command.recording.borrow();
-        if dispatch {
-            if recording.pass.is_some() || recording.compute_pipeline.is_none() {
-                return invalid();
-            }
-        } else {
-            let pass = recording
-                .pass
-                .as_ref()
-                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-            let pipeline = recording
-                .pipeline
-                .as_ref()
-                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-            if pipeline.flags != vk::PipelineBindPoint::GRAPHICS.as_raw() as u32
-                || pipeline.size as usize != recording.subpass
-                || !pass.compatible_pipeline(pipeline, recording.subpass)
-                || indexed && recording.index.is_none()
-                || pipeline
-                    .vertex_inputs
-                    .borrow()
-                    .iter()
-                    .any(|v| v.extent != 0 && !recording.vertices.contains_key(&v.binding))
-            {
-                return invalid();
-            }
-        }
-        // GPU-written arguments stay on the GPU. No mapped-memory readback,
-        // count expansion, descriptor rescan or extra publication barrier.
-        let raw = vk::CommandBuffer::from_raw(command.raw);
-        let source = vk::Buffer::from_raw(buffer.raw);
-        unsafe {
-            if counted {
-                let counts = self.object(a[6], Kind::Buffer)?;
-                if counts.flags & vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw() == 0
-                    || counts.deps.borrow().is_empty()
-                    || !a[7].is_multiple_of(4)
-                    || a[7].checked_add(4).is_none_or(|end| end > counts.size)
-                {
-                    return invalid();
-                }
-                if indexed {
-                    device.native.cmd_draw_indexed_indirect_count(
-                        raw,
-                        source,
-                        a[3],
-                        vk::Buffer::from_raw(counts.raw),
-                        a[7],
-                        count as u32,
-                        a[5] as u32,
-                    );
-                } else {
-                    device.native.cmd_draw_indirect_count(
-                        raw,
-                        source,
-                        a[3],
-                        vk::Buffer::from_raw(counts.raw),
-                        a[7],
-                        count as u32,
-                        a[5] as u32,
-                    );
-                }
-                command.retain(counts);
-            } else if dispatch {
-                device.native.cmd_dispatch_indirect(raw, source, a[3]);
-            } else if indexed {
-                device.native.cmd_draw_indexed_indirect(
-                    raw,
-                    source,
-                    a[3],
-                    count as u32,
-                    a[5] as u32,
-                );
-            } else {
-                device
-                    .native
-                    .cmd_draw_indirect(raw, source, a[3], count as u32, a[5] as u32);
-            }
-        }
-        command.retain(buffer);
-        Ok(())
-    }
     pub(super) fn native_layout(&self, raw: u64, initial: bool) -> Result<vk::ImageLayout> {
         let value = layout(raw, initial)?;
         if matches!(
@@ -1437,7 +1324,7 @@ impl Backend {
     pub(super) fn image_barriers(
         &self,
         m: &impl CpuMemory,
-        command: &Rc<Object>,
+        command: &Arc<Object>,
         address: u64,
         count: u64,
         stride: u64,
@@ -2368,762 +2255,7 @@ impl Backend {
                 self.publish(m, a[6], id)?;
             }
             69 => self.remove(a[1], Kind::Framebuffer)?,
-            71..=76 | 94..=97 | 114 | 123..=124 | 134..=136 | 151 | 215 => {
-                let c = self.object(a[1], Kind::CommandBuffer)?;
-                if c.state.get() != 1 {
-                    return invalid();
-                }
-                let raw = vk::CommandBuffer::from_raw(c.raw);
-                match op {
-                    151 => {
-                        let recording = c.recording.borrow();
-                        let pass = recording
-                            .pass
-                            .as_ref()
-                            .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                        let info = pass.info(recording.subpass)?;
-                        let area = recording
-                            .render_area
-                            .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                        if a[3] == 0 || a[5] == 0 {
-                            return invalid();
-                        }
-                        let attachments = words64(m, a[2], bounded(a[3], MAX_ATTACHMENTS)? * 6)?
-                            .chunks_exact(6)
-                            .map(|v| clear_attachment(info, v))
-                            .collect::<Result<Vec<_>>>()?;
-                        let rects = words64(m, a[4], bounded(a[5], 64)? * 6)?
-                            .chunks_exact(6)
-                            .map(|v| clear_rectangle(area, v, recording.layers))
-                            .collect::<Result<Vec<_>>>()?;
-                        // Begin-pass dependencies already retain framebuffer,
-                        // views/images/memory through submission completion.
-                        unsafe {
-                            d.cmd_clear_attachments(raw, &attachments, &rects);
-                        }
-                    }
-                    135 => {
-                        let src = self.object(a[2], Kind::Image)?;
-                        let dst = self.object(a[4], Kind::Image)?;
-                        let src_shape = shape(&src)?;
-                        let dst_shape = shape(&dst)?;
-                        let src_layout = self.native_layout(a[3], false)?;
-                        let dst_layout = self.native_layout(a[5], false)?;
-                        if c.recording.borrow().pass.is_some()
-                            || a[7] == 0
-                            || a[8] > 1
-                            || [&src, &dst].iter().any(|i| {
-                                i.deps.borrow().is_empty()
-                                    && i.swapchain.borrow().is_none()
-                                    && i.wayland_pool.borrow().is_none()
-                            })
-                            || !matches!(
-                                src_layout,
-                                vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                            )
-                            || !matches!(
-                                dst_layout,
-                                vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                            )
-                            || is_depth_stencil(src_shape.format) && a[8] != 0
-                        {
-                            return invalid();
-                        }
-                        let properties = |s: ImageShape| {
-                            device.format_properties(s.format).optimal_tiling_features
-                        };
-                        if std::env::var_os("TRAMES_VULKAN_TRACE").is_some() {
-                            eprintln!(
-                                "trames-vulkan blit src={:?}/{:?} dst={:?}/{:?} filter={} src-features={:?} dst-features={:?}",
-                                src_shape.format,
-                                src_shape.ty,
-                                dst_shape.format,
-                                dst_shape.ty,
-                                a[8],
-                                properties(src_shape),
-                                properties(dst_shape)
-                            );
-                        }
-                        let src_flags = vk::FormatFeatureFlags::BLIT_SRC
-                            | if a[8] != 0 {
-                                vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
-                            } else {
-                                vk::FormatFeatureFlags::empty()
-                            };
-                        if !properties(src_shape).contains(src_flags)
-                            || !properties(dst_shape).contains(vk::FormatFeatureFlags::BLIT_DST)
-                        {
-                            return unsupported();
-                        }
-                        let wire = words64(m, a[6], bounded(a[7], 64)? * 20)?;
-                        let regions = wire
-                            .chunks_exact(20)
-                            .map(|r| {
-                                if aspect_usage(&src, r[0] as u32) & 1 == 0
-                                    || aspect_usage(&dst, r[10] as u32) & 2 == 0
-                                {
-                                    return invalid();
-                                }
-                                checked_blit(r, src_shape, dst_shape)
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        if src.raw == dst.raw
-                            && regions.iter().any(|a| {
-                                regions.iter().any(|b| {
-                                    subresources_overlap(a.src_subresource, b.dst_subresource)
-                                        && (src_layout != dst_layout || blit_overlap(a, b))
-                                })
-                            })
-                        {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_blit_image(
-                                raw,
-                                vk::Image::from_raw(src.raw),
-                                src_layout,
-                                vk::Image::from_raw(dst.raw),
-                                dst_layout,
-                                &regions,
-                                vk::Filter::from_raw(a[8] as i32),
-                            );
-                        }
-                        c.retain(src);
-                        c.retain(dst);
-                    }
-                    136 => {
-                        let image = self.object(a[2], Kind::Image)?;
-                        let shape = shape(&image)?;
-                        let native_layout = self.native_layout(a[3], false)?;
-                        if c.recording.borrow().pass.is_some()
-                            || !is_depth_stencil(shape.format)
-                            || image.deps.borrow().is_empty()
-                            || a[6] == 0
-                            || !matches!(
-                                native_layout,
-                                vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                            )
-                        {
-                            return invalid();
-                        }
-                        let clear = words32(m, a[4], 2)?;
-                        let depth = f32::from_bits(clear[0]);
-                        let clear = vk::ClearDepthStencilValue {
-                            depth,
-                            stencil: clear[1],
-                        };
-                        let wire = words64(m, a[5], bounded(a[6], 64)? * 5)?;
-                        let ranges = wire
-                            .chunks_exact(5)
-                            .map(|r| {
-                                if aspect_usage(&image, r[0] as u32) & 2 == 0 {
-                                    return invalid();
-                                }
-                                shape.range(r)
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        if ranges
-                            .iter()
-                            .any(|r| r.aspect_mask.contains(vk::ImageAspectFlags::DEPTH))
-                            && !(0.0..=1.0).contains(&depth)
-                        {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_clear_depth_stencil_image(
-                                raw,
-                                vk::Image::from_raw(image.raw),
-                                native_layout,
-                                &clear,
-                                &ranges,
-                            );
-                        }
-                        c.retain(image);
-                    }
-                    134 | 215 => {
-                        let src = self.object(a[2], Kind::Image)?;
-                        let dst = self.object(a[4], Kind::Image)?;
-                        let src_shape = shape(&src)?;
-                        let dst_shape = shape(&dst)?;
-                        let src_layout = self.native_layout(a[3], false)?;
-                        let dst_layout = self.native_layout(a[5], false)?;
-                        if c.recording.borrow().pass.is_some()
-                            || a[7] == 0
-                            || [&src, &dst].iter().any(|i| {
-                                i.deps.borrow().is_empty()
-                                    && i.swapchain.borrow().is_none()
-                                    && i.wayland_pool.borrow().is_none()
-                            })
-                            || !matches!(
-                                src_layout,
-                                vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                            )
-                            || !matches!(
-                                dst_layout,
-                                vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                            )
-                        {
-                            return invalid();
-                        }
-                        if op == 215 {
-                            if src_shape.samples == vk::SampleCountFlags::TYPE_1
-                                || dst_shape.samples != vk::SampleCountFlags::TYPE_1
-                                || src_shape.format != dst_shape.format
-                                || is_depth_stencil(src_shape.format)
-                            {
-                                return invalid();
-                            }
-                        } else if src_shape.samples != dst_shape.samples {
-                            return invalid();
-                        }
-                        let wire = words64(m, a[6], bounded(a[7], 64)? * 17)?;
-                        let regions = wire
-                            .chunks_exact(17)
-                            .map(|r| {
-                                if aspect_usage(&src, r[0] as u32) & 1 == 0
-                                    || aspect_usage(&dst, r[7] as u32) & 2 == 0
-                                {
-                                    return invalid();
-                                }
-                                checked_image_copy(r, src_shape, dst_shape)
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        if src.raw == dst.raw
-                            && regions.iter().any(|a| {
-                                regions.iter().any(|b| {
-                                    subresources_overlap(a.src_subresource, b.dst_subresource)
-                                        && (src_layout != dst_layout || copy_overlap(a, b))
-                                })
-                            })
-                        {
-                            return invalid();
-                        }
 
-                        unsafe {
-                            if op == 215 {
-                                let regions: Vec<_> = regions
-                                    .iter()
-                                    .map(|r| {
-                                        vk::ImageResolve::default()
-                                            .src_subresource(r.src_subresource)
-                                            .src_offset(r.src_offset)
-                                            .dst_subresource(r.dst_subresource)
-                                            .dst_offset(r.dst_offset)
-                                            .extent(r.extent)
-                                    })
-                                    .collect();
-                                d.cmd_resolve_image(
-                                    raw,
-                                    vk::Image::from_raw(src.raw),
-                                    src_layout,
-                                    vk::Image::from_raw(dst.raw),
-                                    dst_layout,
-                                    &regions,
-                                );
-                            } else {
-                                d.cmd_copy_image(
-                                    raw,
-                                    vk::Image::from_raw(src.raw),
-                                    src_layout,
-                                    vk::Image::from_raw(dst.raw),
-                                    dst_layout,
-                                    &regions,
-                                );
-                            }
-                        }
-                        // Old swapchain pools and regular image memory survive replacement,
-                        // command-buffer reset and guest handle destruction until submission completion.
-                        c.retain(src);
-                        c.retain(dst);
-                    }
-                    114 => {
-                        let image = self.object(a[2], Kind::Image)?;
-                        let shape = shape(&image)?;
-                        if c.recording.borrow().pass.is_some()
-                            || is_depth_stencil(shape.format)
-                            || compressed_block(shape.format.as_raw() as u64).is_some()
-                            || image.flags & vk::ImageUsageFlags::TRANSFER_DST.as_raw() == 0
-                            || (image.deps.borrow().is_empty()
-                                && image.swapchain.borrow().is_none()
-                                && image.wayland_pool.borrow().is_none())
-                            || a[6] == 0
-                        {
-                            return invalid();
-                        }
-                        let native_layout = self.native_layout(a[3], false)?;
-                        if !matches!(
-                            native_layout,
-                            vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                        ) {
-                            return invalid();
-                        }
-                        let color = m.read_array::<16>(a[4])?;
-                        let color = vk::ClearColorValue {
-                            uint32: std::array::from_fn(|i| {
-                                u32::from_le_bytes(color[i * 4..i * 4 + 4].try_into().unwrap())
-                            }),
-                        };
-                        let wire = words64(m, a[5], bounded(a[6], 64)? * 5)?;
-                        let mut ranges = Vec::new();
-                        for range in wire.chunks_exact(5) {
-                            ranges.push(shape.range(range)?);
-                        }
-                        unsafe {
-                            d.cmd_clear_color_image(
-                                raw,
-                                vk::Image::from_raw(image.raw),
-                                native_layout,
-                                &color,
-                                &ranges,
-                            );
-                        }
-                        c.retain(image);
-                    }
-                    71 | 123 => {
-                        if op == 123 && !device.renderpass2 {
-                            return unsupported();
-                        }
-                        if c.recording.borrow().pass.is_some() {
-                            return invalid();
-                        }
-                        let pass = self.object(a[2], Kind::RenderPass)?;
-                        let fb = self.object(a[3], Kind::Framebuffer)?;
-                        let s = shape(&fb)?;
-                        if !compatible_pass(&fb.deps.borrow()[0], &pass)
-                            || a[6] == 0
-                            || a[7] == 0
-                            || a[4].checked_add(a[6]).is_none_or(|x| x > s.width as u64)
-                            || a[5].checked_add(a[7]).is_none_or(|y| y > s.height as u64)
-                            || a[9] > pass.pass.get().unwrap().attachment_count() as u64
-                            || a[9] < pass.pass.get().unwrap().clear_count as u64
-                        {
-                            return invalid();
-                        }
-                        let mut clears = Vec::new();
-                        for index in 0..a[9] {
-                            let words = words32(m, a[8] + index * 16, 4)?;
-                            if !is_depth_stencil(
-                                pass.pass.get().unwrap().attachment_format(index as usize),
-                            ) {
-                                clears.push(vk::ClearValue {
-                                    color: vk::ClearColorValue {
-                                        float32: std::array::from_fn(|i| f32::from_bits(words[i])),
-                                    },
-                                });
-                            } else {
-                                let depth = f32::from_bits(words[0]);
-                                if format_aspects(
-                                    pass.pass.get().unwrap().attachment_format(index as usize),
-                                )
-                                .contains(vk::ImageAspectFlags::DEPTH)
-                                    && !(0.0..=1.0).contains(&depth)
-                                {
-                                    return invalid();
-                                }
-                                clears.push(vk::ClearValue {
-                                    depth_stencil: vk::ClearDepthStencilValue {
-                                        depth,
-                                        stencil: words[1],
-                                    },
-                                });
-                            }
-                        }
-                        let views: Vec<_> = descriptors::words(m, a[10], a[11], 1)?
-                            .into_iter()
-                            .map(|id| self.object(id, Kind::ImageView))
-                            .collect::<Result<_>>()?;
-                        let specs = fb.attachment_specs.borrow();
-                        if fb.flags == 1 {
-                            if views.len() != specs.len() {
-                                return invalid();
-                            }
-                            let p = pass.pass.get().unwrap();
-                            for (i, (v, spec)) in views.iter().zip(specs.iter()).enumerate() {
-                                let shape = shape(v)?;
-                                let image = &v.deps.borrow()[0];
-                                let wanted = p.attachment_format(i);
-                                if !shape.attachment()
-                                    || shape.format != wanted
-                                    || shape.samples != p.sample_counts[i]
-                                    || !spec.formats.contains(&shape.format)
-                                    || image.image_flags.get() != spec.flags.as_raw()
-                                    || image.flags != spec.usage.as_raw()
-                                    || shape.width < spec.width
-                                    || shape.height < spec.height
-                                    || shape.layers < spec.layers
-                                {
-                                    return invalid();
-                                }
-                            }
-                        } else if !views.is_empty() {
-                            return invalid();
-                        }
-                        drop(specs);
-                        let attachments: Vec<_> = views
-                            .iter()
-                            .map(|v| vk::ImageView::from_raw(v.raw))
-                            .collect();
-                        let mut attachment_info =
-                            vk::RenderPassAttachmentBeginInfo::default().attachments(&attachments);
-                        let mut info = vk::RenderPassBeginInfo::default()
-                            .render_pass(vk::RenderPass::from_raw(pass.raw))
-                            .framebuffer(vk::Framebuffer::from_raw(fb.raw))
-                            .render_area(vk::Rect2D {
-                                offset: vk::Offset2D {
-                                    x: a[4] as i32,
-                                    y: a[5] as i32,
-                                },
-                                extent: vk::Extent2D {
-                                    width: a[6] as u32,
-                                    height: a[7] as u32,
-                                },
-                            })
-                            .clear_values(&clears);
-                        if fb.flags == 1 {
-                            info = info.push_next(&mut attachment_info);
-                        }
-                        unsafe {
-                            if op == 123 {
-                                let api = &device.commands.renderpass2;
-                                api.cmd_begin_render_pass2(
-                                    raw,
-                                    &info,
-                                    &vk::SubpassBeginInfo::default()
-                                        .contents(vk::SubpassContents::from_raw(a[12] as i32)),
-                                );
-                            } else {
-                                d.cmd_begin_render_pass(
-                                    raw,
-                                    &info,
-                                    vk::SubpassContents::from_raw(a[12] as i32),
-                                );
-                            }
-                        }
-                        for view in views {
-                            c.retain(view);
-                        }
-                        c.recording.borrow_mut().subpass = 0;
-                        c.recording.borrow_mut().pass2 = op == 123;
-                        c.recording.borrow_mut().render_area = Some(info.render_area);
-                        c.recording.borrow_mut().layers = s.layers;
-                        c.recording.borrow_mut().pass = Some(dynamic::RenderScope::Pass(pass));
-                        c.retain(fb);
-                    }
-                    72 | 124 => {
-                        if op == 124 && !device.renderpass2 {
-                            return unsupported();
-                        }
-                        if c.flags != 0
-                            || c.recording.borrow().pass.as_ref().is_none_or(|p| {
-                                p.legacy().is_none()
-                                    || c.recording.borrow().subpass + 1 != p.subpass_count()
-                            })
-                            || c.recording.borrow().feedback_active
-                            || c.recording
-                                .borrow()
-                                .queries
-                                .keys()
-                                .any(|&(ty, _)| ty == vk::QueryType::OCCLUSION.as_raw())
-                        {
-                            return invalid();
-                        }
-                        unsafe {
-                            if op == 124 {
-                                let api = &device.commands.renderpass2;
-                                api.cmd_end_render_pass2(raw, &vk::SubpassEndInfo::default());
-                            } else {
-                                d.cmd_end_render_pass(raw);
-                            }
-                        }
-                        c.recording.borrow_mut().pass = None;
-                        c.recording.borrow_mut().render_area = None;
-                    }
-                    73 | 97 => {
-                        let r = c.recording.borrow();
-                        let pass = r
-                            .pass
-                            .as_ref()
-                            .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                        let p = r
-                            .pipeline
-                            .as_ref()
-                            .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                        if p.flags != vk::PipelineBindPoint::GRAPHICS.as_raw() as u32
-                            || p.size as usize != r.subpass
-                            || !pass.compatible_pipeline(p, r.subpass)
-                            || a[2..5].iter().any(|&x| x > u32::MAX as u64)
-                            || (op == 73 && a[5] > u32::MAX as u64)
-                            || (op == 97
-                                && ((a[5] as i64) != (a[5] as i32 as i64)
-                                    || a[6] > u32::MAX as u64))
-                        {
-                            return invalid();
-                        }
-                        // The original driver owns dynamic viewport/scissor and
-                        // rasterizer-discard state. Do not mirror validity here.
-                        let active = a[2] != 0 && a[3] != 0;
-                        let first_instance = if op == 97 { a[6] } else { a[5] };
-                        instance_base(&p.vertex_inputs.borrow(), first_instance)?;
-                        for input in p.vertex_inputs.borrow().iter().filter(|x| x.extent != 0) {
-                            let (buffer, offset) = r
-                                .vertices
-                                .get(&input.binding)
-                                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                            // GPU-resident index values stay on the GPU. Check the index
-                            // range below; as on Vulkan, indexed vertex values are the
-                            // application's responsibility, not a CPU readback/scan.
-                            let last = if !active || op == 97 && !input.instance {
-                                0
-                            } else if input.instance {
-                                last_instance(first_instance, a[3], input.divisor)?
-                            } else {
-                                a[4].checked_add(a[2] - 1)
-                                    .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
-                            };
-                            if active
-                                && last
-                                    .checked_mul(if p.static_states.get() & 4 != 0 {
-                                        *r.vertex_strides
-                                            .get(&input.binding)
-                                            .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
-                                    } else {
-                                        input.stride as u64
-                                    })
-                                    .and_then(|n| n.checked_add(*offset))
-                                    .and_then(|n| n.checked_add(input.extent as u64))
-                                    .is_none_or(|n| n > buffer.size)
-                            {
-                                return invalid();
-                            }
-                        }
-                        if op == 97 {
-                            let (buffer, offset, size) = r
-                                .index
-                                .as_ref()
-                                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                            if a[4]
-                                .checked_add(a[2])
-                                .and_then(|n| n.checked_mul(*size as u64))
-                                .and_then(|n| n.checked_add(*offset))
-                                .is_none_or(|n| n > buffer.size)
-                            {
-                                return invalid();
-                            }
-                            unsafe {
-                                d.cmd_draw_indexed(
-                                    raw,
-                                    a[2] as u32,
-                                    a[3] as u32,
-                                    a[4] as u32,
-                                    a[5] as i32,
-                                    a[6] as u32,
-                                );
-                            }
-                        } else {
-                            unsafe {
-                                d.cmd_draw(raw, a[2] as u32, a[3] as u32, a[4] as u32, a[5] as u32);
-                            }
-                        }
-                    }
-                    74 | 94 => {
-                        if c.recording.borrow().pass.is_some() {
-                            return invalid();
-                        }
-                        let image = self.object(a[2], Kind::Image)?;
-                        let buffer = self.object(a[4], Kind::Buffer)?;
-                        let s = shape(&image)?;
-                        if image.deps.borrow().is_empty()
-                            && image.swapchain.borrow().is_none()
-                            && image.wayland_pool.borrow().is_none()
-                            || buffer.deps.borrow().is_empty()
-                            || buffer.flags
-                                & (if op == 94 {
-                                    vk::BufferUsageFlags::TRANSFER_SRC
-                                } else {
-                                    vk::BufferUsageFlags::TRANSFER_DST
-                                })
-                                .as_raw()
-                                == 0
-                            || a[3] != 1 && a[3] != if op == 94 { 7 } else { 6 }
-                            || a[6] == 0
-                        {
-                            return invalid();
-                        }
-                        let wire = words64(m, a[5], bounded(a[6], 64)? * 13)?;
-                        let mut regions = Vec::new();
-                        for x in wire.chunks_exact(13) {
-                            if aspect_usage(&image, x[3] as u32) & (if op == 94 { 2 } else { 1 })
-                                == 0
-                            {
-                                return invalid();
-                            }
-                            checked_copy(x, s, buffer.size)?;
-                            regions.push(
-                                vk::BufferImageCopy::default()
-                                    .buffer_offset(x[0])
-                                    .buffer_row_length(x[1] as u32)
-                                    .buffer_image_height(x[2] as u32)
-                                    .image_subresource(
-                                        vk::ImageSubresourceLayers::default()
-                                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                                x[3] as u32,
-                                            ))
-                                            .mip_level(x[4] as u32)
-                                            .base_array_layer(x[5] as u32)
-                                            .layer_count(x[6] as u32),
-                                    )
-                                    .image_offset(vk::Offset3D {
-                                        x: x[7] as i32,
-                                        y: x[8] as i32,
-                                        z: x[9] as i32,
-                                    })
-                                    .image_extent(vk::Extent3D {
-                                        width: x[10] as u32,
-                                        height: x[11] as u32,
-                                        depth: x[12] as u32,
-                                    }),
-                            );
-                        }
-                        unsafe {
-                            if op == 94 {
-                                d.cmd_copy_buffer_to_image(
-                                    raw,
-                                    vk::Buffer::from_raw(buffer.raw),
-                                    vk::Image::from_raw(image.raw),
-                                    self.native_layout(a[3], false)?,
-                                    &regions,
-                                );
-                            } else {
-                                d.cmd_copy_image_to_buffer(
-                                    raw,
-                                    vk::Image::from_raw(image.raw),
-                                    self.native_layout(a[3], false)?,
-                                    vk::Buffer::from_raw(buffer.raw),
-                                    &regions,
-                                );
-                            }
-                        }
-                        c.retain(image);
-                        c.retain(buffer);
-                    }
-                    95 => {
-                        if a[3] == 0 || a[2].checked_add(a[3]).is_none_or(|n| n > 16) {
-                            return unsupported();
-                        }
-                        let count = bounded(a[3], 16)?;
-                        let mut ids = [0u64; 16];
-                        let mut offsets = [0u64; 16];
-                        descriptors::stack64(m, a[4], &mut ids[..count])?;
-                        descriptors::stack64(m, a[5], &mut offsets[..count])?;
-                        let mut buffers = [vk::Buffer::null(); 16];
-                        let mut objects = [const { None }; 16];
-                        for (i, (&id, &offset)) in
-                            ids[..count].iter().zip(&offsets[..count]).enumerate()
-                        {
-                            let b = self.object(id, Kind::Buffer)?;
-                            if b.flags & vk::BufferUsageFlags::VERTEX_BUFFER.as_raw() == 0
-                                || b.deps.borrow().is_empty()
-                                || offset >= b.size
-                            {
-                                return invalid();
-                            }
-                            buffers[i] = vk::Buffer::from_raw(b.raw);
-                            objects[i] = Some(b);
-                        }
-                        unsafe {
-                            d.cmd_bind_vertex_buffers(
-                                raw,
-                                a[2] as u32,
-                                &buffers[..count],
-                                &offsets[..count],
-                            );
-                        }
-                        for (i, b) in objects.into_iter().take(count).enumerate() {
-                            let b = b.unwrap();
-                            c.recording
-                                .borrow_mut()
-                                .vertices
-                                .insert(a[2] as u32 + i as u32, (b.clone(), offsets[i]));
-                            c.retain(b);
-                        }
-                    }
-                    96 => {
-                        let b = self.object(a[2], Kind::Buffer)?;
-                        let size = match a[4] {
-                            0 => 2,
-                            1 => 4,
-                            _ => return unsupported(),
-                        };
-                        if b.flags & vk::BufferUsageFlags::INDEX_BUFFER.as_raw() == 0
-                            || b.deps.borrow().is_empty()
-                            || a[3] >= b.size
-                            || !a[3].is_multiple_of(size as u64)
-                        {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_bind_index_buffer(
-                                raw,
-                                vk::Buffer::from_raw(b.raw),
-                                a[3],
-                                vk::IndexType::from_raw(a[4] as i32),
-                            );
-                        }
-                        c.recording.borrow_mut().index = Some((b.clone(), a[3], size));
-                        c.retain(b);
-                    }
-                    75 => {
-                        let mut words = [0u32; 6];
-                        descriptors::stack32(m, a[2], &mut words)?;
-                        let v = words.map(f32::from_bits);
-                        if !valid_viewport(
-                            &v,
-                            device.maintenance1,
-                            device.viewport_dimensions,
-                            device.viewport_bounds,
-                        ) {
-                            if std::env::var_os("TRAMES_VULKAN_TRACE").is_some() {
-                                eprintln!("trames-vulkan invalid viewport {v:?}");
-                            }
-                            return invalid();
-                        }
-                        let viewport = [vk::Viewport {
-                            x: v[0],
-                            y: v[1],
-                            width: v[2],
-                            height: v[3],
-                            min_depth: v[4],
-                            max_depth: v[5],
-                        }];
-                        unsafe {
-                            d.cmd_set_viewport(raw, 0, &viewport);
-                        }
-                    }
-                    76 => {
-                        if a[4] == 0
-                            || a[5] == 0
-                            || a[2].checked_add(a[4]).is_none_or(|x| x > DIMENSION as u64)
-                            || a[3].checked_add(a[5]).is_none_or(|y| y > DIMENSION as u64)
-                        {
-                            return invalid();
-                        }
-                        let rect = [vk::Rect2D {
-                            offset: vk::Offset2D {
-                                x: a[2] as i32,
-                                y: a[3] as i32,
-                            },
-                            extent: vk::Extent2D {
-                                width: a[4] as u32,
-                                height: a[5] as u32,
-                            },
-                        }];
-                        unsafe {
-                            d.cmd_set_scissor(raw, 0, &rect);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
             _ => return unsupported(),
         }
         Ok(())
@@ -3586,6 +2718,888 @@ fn clear_rectangle(area: vk::Rect2D, wire: &[u64], layers: u32) -> Result<vk::Cl
         })
         .base_array_layer(wire[4] as u32)
         .layer_count(wire[5] as u32))
+}
+
+impl Recorder<'_> {
+    pub(super) fn indirect_call(
+        &mut self,
+        op: u64,
+        a: [u64; 16],
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let command = self.command(a[1], resolved)?;
+        let buffer = self.object(a[2], Kind::Buffer)?;
+        let device = &command.device;
+        if command.state.get() != 1
+            || buffer.deps.borrow().is_empty()
+            || buffer.flags & vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw() == 0
+        {
+            return invalid();
+        }
+        let dispatch = op == 205;
+        let indexed = op == 204 || op == 236;
+        let counted = op == 235 || op == 236;
+        if counted && device.compute_features & compute::DRAW_INDIRECT_COUNT == 0 {
+            return unsupported();
+        }
+        let count = if dispatch { 1 } else { a[4] };
+        if !dispatch
+            && (count > device.max_indirect_draw_count as u64
+                || count > 1 && device.features.multi_draw_indirect == 0)
+        {
+            return unsupported();
+        }
+        let size = if dispatch {
+            12
+        } else if indexed {
+            20
+        } else {
+            16
+        };
+        indirect_span(buffer.size, a[3], count, a[5], size)?;
+        let recording = command.recording.borrow();
+        if dispatch {
+            if recording.pass.is_some() || recording.compute_pipeline.is_none() {
+                return invalid();
+            }
+        } else {
+            let pass = recording
+                .pass
+                .as_ref()
+                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+            let pipeline = recording
+                .pipeline
+                .as_ref()
+                .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+            if pipeline.flags != vk::PipelineBindPoint::GRAPHICS.as_raw() as u32
+                || pipeline.size as usize != recording.subpass
+                || !pass.compatible_pipeline(pipeline, recording.subpass)
+                || indexed && recording.index.is_none()
+                || pipeline
+                    .vertex_inputs
+                    .borrow()
+                    .iter()
+                    .any(|v| v.extent != 0 && !recording.vertices.contains_key(&v.binding))
+            {
+                return invalid();
+            }
+        }
+        // GPU-written arguments stay on the GPU. No mapped-memory readback,
+        // count expansion, descriptor rescan or extra publication barrier.
+        let raw = vk::CommandBuffer::from_raw(command.raw);
+        let source = vk::Buffer::from_raw(buffer.raw);
+        unsafe {
+            if counted {
+                let counts = self.object(a[6], Kind::Buffer)?;
+                if counts.flags & vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw() == 0
+                    || counts.deps.borrow().is_empty()
+                    || !a[7].is_multiple_of(4)
+                    || a[7].checked_add(4).is_none_or(|end| end > counts.size)
+                {
+                    return invalid();
+                }
+                if indexed {
+                    device.native.cmd_draw_indexed_indirect_count(
+                        raw,
+                        source,
+                        a[3],
+                        vk::Buffer::from_raw(counts.raw),
+                        a[7],
+                        count as u32,
+                        a[5] as u32,
+                    );
+                } else {
+                    device.native.cmd_draw_indirect_count(
+                        raw,
+                        source,
+                        a[3],
+                        vk::Buffer::from_raw(counts.raw),
+                        a[7],
+                        count as u32,
+                        a[5] as u32,
+                    );
+                }
+                command.retain(counts);
+            } else if dispatch {
+                device.native.cmd_dispatch_indirect(raw, source, a[3]);
+            } else if indexed {
+                device.native.cmd_draw_indexed_indirect(
+                    raw,
+                    source,
+                    a[3],
+                    count as u32,
+                    a[5] as u32,
+                );
+            } else {
+                device
+                    .native
+                    .cmd_draw_indirect(raw, source, a[3], count as u32, a[5] as u32);
+            }
+        }
+        command.retain(buffer);
+        Ok(())
+    }
+}
+
+impl Recorder<'_> {
+    pub(super) fn graphics_record(
+        &mut self,
+        m: &mut impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        device: &Device,
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        let d = &device.native;
+
+        let c = self.command(a[1], resolved)?;
+        if c.state.get() != 1 {
+            return invalid();
+        }
+        let raw = vk::CommandBuffer::from_raw(c.raw);
+        match op {
+            151 => {
+                let recording = c.recording.borrow();
+                let pass = recording
+                    .pass
+                    .as_ref()
+                    .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+                let info = pass.info(recording.subpass)?;
+                let area = recording
+                    .render_area
+                    .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+                if a[3] == 0 || a[5] == 0 {
+                    return invalid();
+                }
+                let attachments = words64(m, a[2], bounded(a[3], MAX_ATTACHMENTS)? * 6)?
+                    .chunks_exact(6)
+                    .map(|v| clear_attachment(info, v))
+                    .collect::<Result<Vec<_>>>()?;
+                let rects = words64(m, a[4], bounded(a[5], 64)? * 6)?
+                    .chunks_exact(6)
+                    .map(|v| clear_rectangle(area, v, recording.layers))
+                    .collect::<Result<Vec<_>>>()?;
+                // Begin-pass dependencies already retain framebuffer,
+                // views/images/memory through submission completion.
+                unsafe {
+                    d.cmd_clear_attachments(raw, &attachments, &rects);
+                }
+            }
+            135 => {
+                let src = self.object(a[2], Kind::Image)?;
+                let dst = self.object(a[4], Kind::Image)?;
+                let src_shape = shape(&src)?;
+                let dst_shape = shape(&dst)?;
+                let src_layout = self.native_layout(a[3], false)?;
+                let dst_layout = self.native_layout(a[5], false)?;
+                if c.recording.borrow().pass.is_some()
+                    || a[7] == 0
+                    || a[8] > 1
+                    || [&src, &dst].iter().any(|i| {
+                        i.deps.borrow().is_empty()
+                            && i.swapchain.borrow().is_none()
+                            && i.wayland_pool.borrow().is_none()
+                    })
+                    || !matches!(
+                        src_layout,
+                        vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    )
+                    || !matches!(
+                        dst_layout,
+                        vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                    )
+                    || is_depth_stencil(src_shape.format) && a[8] != 0
+                {
+                    return invalid();
+                }
+                let properties =
+                    |s: ImageShape| device.format_properties(s.format).optimal_tiling_features;
+                if std::env::var_os("TRAMES_VULKAN_TRACE").is_some() {
+                    eprintln!(
+                                "trames-vulkan blit src={:?}/{:?} dst={:?}/{:?} filter={} src-features={:?} dst-features={:?}",
+                                src_shape.format,
+                                src_shape.ty,
+                                dst_shape.format,
+                                dst_shape.ty,
+                                a[8],
+                                properties(src_shape),
+                                properties(dst_shape)
+                            );
+                }
+                let src_flags = vk::FormatFeatureFlags::BLIT_SRC
+                    | if a[8] != 0 {
+                        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                    } else {
+                        vk::FormatFeatureFlags::empty()
+                    };
+                if !properties(src_shape).contains(src_flags)
+                    || !properties(dst_shape).contains(vk::FormatFeatureFlags::BLIT_DST)
+                {
+                    return unsupported();
+                }
+                let wire = words64(m, a[6], bounded(a[7], 64)? * 20)?;
+                let regions = wire
+                    .chunks_exact(20)
+                    .map(|r| {
+                        if aspect_usage(&src, r[0] as u32) & 1 == 0
+                            || aspect_usage(&dst, r[10] as u32) & 2 == 0
+                        {
+                            return invalid();
+                        }
+                        checked_blit(r, src_shape, dst_shape)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if src.raw == dst.raw
+                    && regions.iter().any(|a| {
+                        regions.iter().any(|b| {
+                            subresources_overlap(a.src_subresource, b.dst_subresource)
+                                && (src_layout != dst_layout || blit_overlap(a, b))
+                        })
+                    })
+                {
+                    return invalid();
+                }
+                unsafe {
+                    d.cmd_blit_image(
+                        raw,
+                        vk::Image::from_raw(src.raw),
+                        src_layout,
+                        vk::Image::from_raw(dst.raw),
+                        dst_layout,
+                        &regions,
+                        vk::Filter::from_raw(a[8] as i32),
+                    );
+                }
+                c.retain(src);
+                c.retain(dst);
+            }
+            136 => {
+                let image = self.object(a[2], Kind::Image)?;
+                let shape = shape(&image)?;
+                let native_layout = self.native_layout(a[3], false)?;
+                if c.recording.borrow().pass.is_some()
+                    || !is_depth_stencil(shape.format)
+                    || image.deps.borrow().is_empty()
+                    || a[6] == 0
+                    || !matches!(
+                        native_layout,
+                        vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                    )
+                {
+                    return invalid();
+                }
+                let clear = words32(m, a[4], 2)?;
+                let depth = f32::from_bits(clear[0]);
+                let clear = vk::ClearDepthStencilValue {
+                    depth,
+                    stencil: clear[1],
+                };
+                let wire = words64(m, a[5], bounded(a[6], 64)? * 5)?;
+                let ranges = wire
+                    .chunks_exact(5)
+                    .map(|r| {
+                        if aspect_usage(&image, r[0] as u32) & 2 == 0 {
+                            return invalid();
+                        }
+                        shape.range(r)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if ranges
+                    .iter()
+                    .any(|r| r.aspect_mask.contains(vk::ImageAspectFlags::DEPTH))
+                    && !(0.0..=1.0).contains(&depth)
+                {
+                    return invalid();
+                }
+                unsafe {
+                    d.cmd_clear_depth_stencil_image(
+                        raw,
+                        vk::Image::from_raw(image.raw),
+                        native_layout,
+                        &clear,
+                        &ranges,
+                    );
+                }
+                c.retain(image);
+            }
+            134 | 215 => {
+                let src = self.object(a[2], Kind::Image)?;
+                let dst = self.object(a[4], Kind::Image)?;
+                let src_shape = shape(&src)?;
+                let dst_shape = shape(&dst)?;
+                let src_layout = self.native_layout(a[3], false)?;
+                let dst_layout = self.native_layout(a[5], false)?;
+                if c.recording.borrow().pass.is_some()
+                    || a[7] == 0
+                    || [&src, &dst].iter().any(|i| {
+                        i.deps.borrow().is_empty()
+                            && i.swapchain.borrow().is_none()
+                            && i.wayland_pool.borrow().is_none()
+                    })
+                    || !matches!(
+                        src_layout,
+                        vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    )
+                    || !matches!(
+                        dst_layout,
+                        vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                    )
+                {
+                    return invalid();
+                }
+                if op == 215 {
+                    if src_shape.samples == vk::SampleCountFlags::TYPE_1
+                        || dst_shape.samples != vk::SampleCountFlags::TYPE_1
+                        || src_shape.format != dst_shape.format
+                        || is_depth_stencil(src_shape.format)
+                    {
+                        return invalid();
+                    }
+                } else if src_shape.samples != dst_shape.samples {
+                    return invalid();
+                }
+                let wire = words64(m, a[6], bounded(a[7], 64)? * 17)?;
+                let regions = wire
+                    .chunks_exact(17)
+                    .map(|r| {
+                        if aspect_usage(&src, r[0] as u32) & 1 == 0
+                            || aspect_usage(&dst, r[7] as u32) & 2 == 0
+                        {
+                            return invalid();
+                        }
+                        checked_image_copy(r, src_shape, dst_shape)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if src.raw == dst.raw
+                    && regions.iter().any(|a| {
+                        regions.iter().any(|b| {
+                            subresources_overlap(a.src_subresource, b.dst_subresource)
+                                && (src_layout != dst_layout || copy_overlap(a, b))
+                        })
+                    })
+                {
+                    return invalid();
+                }
+
+                unsafe {
+                    if op == 215 {
+                        let regions: Vec<_> = regions
+                            .iter()
+                            .map(|r| {
+                                vk::ImageResolve::default()
+                                    .src_subresource(r.src_subresource)
+                                    .src_offset(r.src_offset)
+                                    .dst_subresource(r.dst_subresource)
+                                    .dst_offset(r.dst_offset)
+                                    .extent(r.extent)
+                            })
+                            .collect();
+                        d.cmd_resolve_image(
+                            raw,
+                            vk::Image::from_raw(src.raw),
+                            src_layout,
+                            vk::Image::from_raw(dst.raw),
+                            dst_layout,
+                            &regions,
+                        );
+                    } else {
+                        d.cmd_copy_image(
+                            raw,
+                            vk::Image::from_raw(src.raw),
+                            src_layout,
+                            vk::Image::from_raw(dst.raw),
+                            dst_layout,
+                            &regions,
+                        );
+                    }
+                }
+                // Old swapchain pools and regular image memory survive replacement,
+                // command-buffer reset and guest handle destruction until submission completion.
+                c.retain(src);
+                c.retain(dst);
+            }
+            114 => {
+                let image = self.object(a[2], Kind::Image)?;
+                let shape = shape(&image)?;
+                if c.recording.borrow().pass.is_some()
+                    || is_depth_stencil(shape.format)
+                    || compressed_block(shape.format.as_raw() as u64).is_some()
+                    || image.flags & vk::ImageUsageFlags::TRANSFER_DST.as_raw() == 0
+                    || (image.deps.borrow().is_empty()
+                        && image.swapchain.borrow().is_none()
+                        && image.wayland_pool.borrow().is_none())
+                    || a[6] == 0
+                {
+                    return invalid();
+                }
+                let native_layout = self.native_layout(a[3], false)?;
+                if !matches!(
+                    native_layout,
+                    vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                ) {
+                    return invalid();
+                }
+                let color = m.read_array::<16>(a[4])?;
+                let color = vk::ClearColorValue {
+                    uint32: std::array::from_fn(|i| {
+                        u32::from_le_bytes(color[i * 4..i * 4 + 4].try_into().unwrap())
+                    }),
+                };
+                let wire = words64(m, a[5], bounded(a[6], 64)? * 5)?;
+                let mut ranges = Vec::new();
+                for range in wire.chunks_exact(5) {
+                    ranges.push(shape.range(range)?);
+                }
+                unsafe {
+                    d.cmd_clear_color_image(
+                        raw,
+                        vk::Image::from_raw(image.raw),
+                        native_layout,
+                        &color,
+                        &ranges,
+                    );
+                }
+                c.retain(image);
+            }
+            71 | 123 => {
+                if op == 123 && !device.renderpass2 {
+                    return unsupported();
+                }
+                if c.recording.borrow().pass.is_some() {
+                    return invalid();
+                }
+                let pass = self.object(a[2], Kind::RenderPass)?;
+                let fb = self.object(a[3], Kind::Framebuffer)?;
+                let s = shape(&fb)?;
+                if !compatible_pass(&fb.deps.borrow()[0], &pass)
+                    || a[6] == 0
+                    || a[7] == 0
+                    || a[4].checked_add(a[6]).is_none_or(|x| x > s.width as u64)
+                    || a[5].checked_add(a[7]).is_none_or(|y| y > s.height as u64)
+                    || a[9] > pass.pass.get().unwrap().attachment_count() as u64
+                    || a[9] < pass.pass.get().unwrap().clear_count as u64
+                {
+                    return invalid();
+                }
+                let mut clears = Vec::new();
+                for index in 0..a[9] {
+                    let words = words32(m, a[8] + index * 16, 4)?;
+                    if !is_depth_stencil(pass.pass.get().unwrap().attachment_format(index as usize))
+                    {
+                        clears.push(vk::ClearValue {
+                            color: vk::ClearColorValue {
+                                float32: std::array::from_fn(|i| f32::from_bits(words[i])),
+                            },
+                        });
+                    } else {
+                        let depth = f32::from_bits(words[0]);
+                        if format_aspects(
+                            pass.pass.get().unwrap().attachment_format(index as usize),
+                        )
+                        .contains(vk::ImageAspectFlags::DEPTH)
+                            && !(0.0..=1.0).contains(&depth)
+                        {
+                            return invalid();
+                        }
+                        clears.push(vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue {
+                                depth,
+                                stencil: words[1],
+                            },
+                        });
+                    }
+                }
+                let views: Vec<_> = descriptors::words(m, a[10], a[11], 1)?
+                    .into_iter()
+                    .map(|id| self.object(id, Kind::ImageView))
+                    .collect::<Result<_>>()?;
+                let specs = fb.attachment_specs.borrow();
+                if fb.flags == 1 {
+                    if views.len() != specs.len() {
+                        return invalid();
+                    }
+                    let p = pass.pass.get().unwrap();
+                    for (i, (v, spec)) in views.iter().zip(specs.iter()).enumerate() {
+                        let shape = shape(v)?;
+                        let image = &v.deps.borrow()[0];
+                        let wanted = p.attachment_format(i);
+                        if !shape.attachment()
+                            || shape.format != wanted
+                            || shape.samples != p.sample_counts[i]
+                            || !spec.formats.contains(&shape.format)
+                            || image.image_flags.get() != spec.flags.as_raw()
+                            || image.flags != spec.usage.as_raw()
+                            || shape.width < spec.width
+                            || shape.height < spec.height
+                            || shape.layers < spec.layers
+                        {
+                            return invalid();
+                        }
+                    }
+                } else if !views.is_empty() {
+                    return invalid();
+                }
+                drop(specs);
+                let attachments: Vec<_> = views
+                    .iter()
+                    .map(|v| vk::ImageView::from_raw(v.raw))
+                    .collect();
+                let mut attachment_info =
+                    vk::RenderPassAttachmentBeginInfo::default().attachments(&attachments);
+                let mut info = vk::RenderPassBeginInfo::default()
+                    .render_pass(vk::RenderPass::from_raw(pass.raw))
+                    .framebuffer(vk::Framebuffer::from_raw(fb.raw))
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: a[4] as i32,
+                            y: a[5] as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: a[6] as u32,
+                            height: a[7] as u32,
+                        },
+                    })
+                    .clear_values(&clears);
+                if fb.flags == 1 {
+                    info = info.push_next(&mut attachment_info);
+                }
+                unsafe {
+                    if op == 123 {
+                        let api = &device.commands.renderpass2;
+                        api.cmd_begin_render_pass2(
+                            raw,
+                            &info,
+                            &vk::SubpassBeginInfo::default()
+                                .contents(vk::SubpassContents::from_raw(a[12] as i32)),
+                        );
+                    } else {
+                        d.cmd_begin_render_pass(
+                            raw,
+                            &info,
+                            vk::SubpassContents::from_raw(a[12] as i32),
+                        );
+                    }
+                }
+                for view in views {
+                    c.retain(view);
+                }
+                c.recording.borrow_mut().subpass = 0;
+                c.recording.borrow_mut().pass2 = op == 123;
+                c.recording.borrow_mut().render_area = Some(info.render_area);
+                c.recording.borrow_mut().layers = s.layers;
+                c.recording.borrow_mut().pass = Some(dynamic::RenderScope::Pass(pass));
+                c.retain(fb);
+            }
+            72 | 124 => {
+                if op == 124 && !device.renderpass2 {
+                    return unsupported();
+                }
+                if c.flags != 0
+                    || c.recording.borrow().pass.as_ref().is_none_or(|p| {
+                        p.legacy().is_none()
+                            || c.recording.borrow().subpass + 1 != p.subpass_count()
+                    })
+                    || c.recording.borrow().feedback_active
+                    || c.recording
+                        .borrow()
+                        .queries
+                        .keys()
+                        .any(|&(ty, _)| ty == vk::QueryType::OCCLUSION.as_raw())
+                {
+                    return invalid();
+                }
+                unsafe {
+                    if op == 124 {
+                        let api = &device.commands.renderpass2;
+                        api.cmd_end_render_pass2(raw, &vk::SubpassEndInfo::default());
+                    } else {
+                        d.cmd_end_render_pass(raw);
+                    }
+                }
+                c.recording.borrow_mut().pass = None;
+                c.recording.borrow_mut().render_area = None;
+            }
+            73 | 97 => {
+                let r = c.recording.borrow();
+                let pass = r
+                    .pass
+                    .as_ref()
+                    .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+                let p = r
+                    .pipeline
+                    .as_ref()
+                    .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+                if p.flags != vk::PipelineBindPoint::GRAPHICS.as_raw() as u32
+                    || p.size as usize != r.subpass
+                    || !pass.compatible_pipeline(p, r.subpass)
+                    || a[2..5].iter().any(|&x| x > u32::MAX as u64)
+                    || (op == 73 && a[5] > u32::MAX as u64)
+                    || (op == 97
+                        && ((a[5] as i64) != (a[5] as i32 as i64) || a[6] > u32::MAX as u64))
+                {
+                    return invalid();
+                }
+                // The original driver owns dynamic viewport/scissor and
+                // rasterizer-discard state. Do not mirror validity here.
+                let active = a[2] != 0 && a[3] != 0;
+                let first_instance = if op == 97 { a[6] } else { a[5] };
+                instance_base(&p.vertex_inputs.borrow(), first_instance)?;
+                for input in p.vertex_inputs.borrow().iter().filter(|x| x.extent != 0) {
+                    let (buffer, offset) = r
+                        .vertices
+                        .get(&input.binding)
+                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+                    // GPU-resident index values stay on the GPU. Check the index
+                    // range below; as on Vulkan, indexed vertex values are the
+                    // application's responsibility, not a CPU readback/scan.
+                    let last = if !active || op == 97 && !input.instance {
+                        0
+                    } else if input.instance {
+                        last_instance(first_instance, a[3], input.divisor)?
+                    } else {
+                        a[4].checked_add(a[2] - 1)
+                            .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
+                    };
+                    if active
+                        && last
+                            .checked_mul(if p.static_states.get() & 4 != 0 {
+                                *r.vertex_strides
+                                    .get(&input.binding)
+                                    .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
+                            } else {
+                                input.stride as u64
+                            })
+                            .and_then(|n| n.checked_add(*offset))
+                            .and_then(|n| n.checked_add(input.extent as u64))
+                            .is_none_or(|n| n > buffer.size)
+                    {
+                        return invalid();
+                    }
+                }
+                if op == 97 {
+                    let (buffer, offset, size) = r
+                        .index
+                        .as_ref()
+                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
+                    if a[4]
+                        .checked_add(a[2])
+                        .and_then(|n| n.checked_mul(*size as u64))
+                        .and_then(|n| n.checked_add(*offset))
+                        .is_none_or(|n| n > buffer.size)
+                    {
+                        return invalid();
+                    }
+                    unsafe {
+                        d.cmd_draw_indexed(
+                            raw,
+                            a[2] as u32,
+                            a[3] as u32,
+                            a[4] as u32,
+                            a[5] as i32,
+                            a[6] as u32,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        d.cmd_draw(raw, a[2] as u32, a[3] as u32, a[4] as u32, a[5] as u32);
+                    }
+                }
+            }
+            74 | 94 => {
+                if c.recording.borrow().pass.is_some() {
+                    return invalid();
+                }
+                let image = self.object(a[2], Kind::Image)?;
+                let buffer = self.object(a[4], Kind::Buffer)?;
+                let s = shape(&image)?;
+                if image.deps.borrow().is_empty()
+                    && image.swapchain.borrow().is_none()
+                    && image.wayland_pool.borrow().is_none()
+                    || buffer.deps.borrow().is_empty()
+                    || buffer.flags
+                        & (if op == 94 {
+                            vk::BufferUsageFlags::TRANSFER_SRC
+                        } else {
+                            vk::BufferUsageFlags::TRANSFER_DST
+                        })
+                        .as_raw()
+                        == 0
+                    || a[3] != 1 && a[3] != if op == 94 { 7 } else { 6 }
+                    || a[6] == 0
+                {
+                    return invalid();
+                }
+                let wire = words64(m, a[5], bounded(a[6], 64)? * 13)?;
+                let mut regions = Vec::new();
+                for x in wire.chunks_exact(13) {
+                    if aspect_usage(&image, x[3] as u32) & (if op == 94 { 2 } else { 1 }) == 0 {
+                        return invalid();
+                    }
+                    checked_copy(x, s, buffer.size)?;
+                    regions.push(
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(x[0])
+                            .buffer_row_length(x[1] as u32)
+                            .buffer_image_height(x[2] as u32)
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::from_raw(x[3] as u32))
+                                    .mip_level(x[4] as u32)
+                                    .base_array_layer(x[5] as u32)
+                                    .layer_count(x[6] as u32),
+                            )
+                            .image_offset(vk::Offset3D {
+                                x: x[7] as i32,
+                                y: x[8] as i32,
+                                z: x[9] as i32,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: x[10] as u32,
+                                height: x[11] as u32,
+                                depth: x[12] as u32,
+                            }),
+                    );
+                }
+                unsafe {
+                    if op == 94 {
+                        d.cmd_copy_buffer_to_image(
+                            raw,
+                            vk::Buffer::from_raw(buffer.raw),
+                            vk::Image::from_raw(image.raw),
+                            self.native_layout(a[3], false)?,
+                            &regions,
+                        );
+                    } else {
+                        d.cmd_copy_image_to_buffer(
+                            raw,
+                            vk::Image::from_raw(image.raw),
+                            self.native_layout(a[3], false)?,
+                            vk::Buffer::from_raw(buffer.raw),
+                            &regions,
+                        );
+                    }
+                }
+                c.retain(image);
+                c.retain(buffer);
+            }
+            95 => {
+                if a[3] == 0 || a[2].checked_add(a[3]).is_none_or(|n| n > 16) {
+                    return unsupported();
+                }
+                let count = bounded(a[3], 16)?;
+                let mut ids = [0u64; 16];
+                let mut offsets = [0u64; 16];
+                descriptors::stack64(m, a[4], &mut ids[..count])?;
+                descriptors::stack64(m, a[5], &mut offsets[..count])?;
+                let mut buffers = [vk::Buffer::null(); 16];
+                let mut objects = [const { None }; 16];
+                for (i, (&id, &offset)) in ids[..count].iter().zip(&offsets[..count]).enumerate() {
+                    let b = self.object(id, Kind::Buffer)?;
+                    if b.flags & vk::BufferUsageFlags::VERTEX_BUFFER.as_raw() == 0
+                        || b.deps.borrow().is_empty()
+                        || offset >= b.size
+                    {
+                        return invalid();
+                    }
+                    buffers[i] = vk::Buffer::from_raw(b.raw);
+                    objects[i] = Some(b);
+                }
+                unsafe {
+                    d.cmd_bind_vertex_buffers(
+                        raw,
+                        a[2] as u32,
+                        &buffers[..count],
+                        &offsets[..count],
+                    );
+                }
+                for (i, b) in objects.into_iter().take(count).enumerate() {
+                    let b = b.unwrap();
+                    c.recording
+                        .borrow_mut()
+                        .vertices
+                        .insert(a[2] as u32 + i as u32, (b.clone(), offsets[i]));
+                    c.retain(b);
+                }
+            }
+            96 => {
+                let b = self.object(a[2], Kind::Buffer)?;
+                let size = match a[4] {
+                    0 => 2,
+                    1 => 4,
+                    _ => return unsupported(),
+                };
+                if b.flags & vk::BufferUsageFlags::INDEX_BUFFER.as_raw() == 0
+                    || b.deps.borrow().is_empty()
+                    || a[3] >= b.size
+                    || !a[3].is_multiple_of(size as u64)
+                {
+                    return invalid();
+                }
+                unsafe {
+                    d.cmd_bind_index_buffer(
+                        raw,
+                        vk::Buffer::from_raw(b.raw),
+                        a[3],
+                        vk::IndexType::from_raw(a[4] as i32),
+                    );
+                }
+                c.recording.borrow_mut().index = Some((b.clone(), a[3], size));
+                c.retain(b);
+            }
+            75 => {
+                let mut words = [0u32; 6];
+                descriptors::stack32(m, a[2], &mut words)?;
+                let v = words.map(f32::from_bits);
+                if !valid_viewport(
+                    &v,
+                    device.maintenance1,
+                    device.viewport_dimensions,
+                    device.viewport_bounds,
+                ) {
+                    if std::env::var_os("TRAMES_VULKAN_TRACE").is_some() {
+                        eprintln!("trames-vulkan invalid viewport {v:?}");
+                    }
+                    return invalid();
+                }
+                let viewport = [vk::Viewport {
+                    x: v[0],
+                    y: v[1],
+                    width: v[2],
+                    height: v[3],
+                    min_depth: v[4],
+                    max_depth: v[5],
+                }];
+                unsafe {
+                    d.cmd_set_viewport(raw, 0, &viewport);
+                }
+            }
+            76 => {
+                if a[4] == 0
+                    || a[5] == 0
+                    || a[2].checked_add(a[4]).is_none_or(|x| x > DIMENSION as u64)
+                    || a[3].checked_add(a[5]).is_none_or(|y| y > DIMENSION as u64)
+                {
+                    return invalid();
+                }
+                let rect = [vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: a[2] as i32,
+                        y: a[3] as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: a[4] as u32,
+                        height: a[5] as u32,
+                    },
+                }];
+                unsafe {
+                    d.cmd_set_scissor(raw, 0, &rect);
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]

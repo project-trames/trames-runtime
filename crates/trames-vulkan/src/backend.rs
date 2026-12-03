@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Driver objects stay on the host. IDs and copied bytes are the only wire data.
+// Arc supplies atomic dependency lifetime inside the private arena/pool leases.
+// Object and its cells deliberately remain !Send/!Sync as independent values.
+#![allow(clippy::arc_with_non_send_sync)]
 use ash::{vk, Entry};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    rc::{Rc, Weak},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Weak,
     },
 };
 #[cfg(test)]
@@ -19,6 +21,10 @@ mod command_batch;
 mod completion;
 mod compute;
 mod core_commands;
+mod recording;
+use recording::Recorder;
+mod object_cell;
+use object_cell::ObjectCell;
 mod core_features;
 mod dependencies;
 mod descriptors;
@@ -225,42 +231,59 @@ enum Kind {
 // Its acquisition signal needs no native GPU work. Native signals remain 1;
 // the existing indeterminate/poisoned state 2 is not treated as signaled.
 const HOST_SIGNALED: u8 = 3;
-// Object Rc ownership stays on the backend's owner thread. Count each actual
+// Atomic object ownership spans original recording pools. Count each actual
 // lifetime once, including dependencies retained after the guest destroys its
 // ID; cloning a command/descriptor reference does not add another object.
 #[derive(Clone, Default)]
-struct ObjectCount(Rc<Cell<usize>>);
+struct ObjectCount(Arc<AtomicUsize>);
 impl ObjectCount {
     fn lease(&self) -> ObjectLease {
-        self.0.set(self.0.get() + 1);
+        self.0.fetch_add(1, Ordering::Relaxed);
         ObjectLease(self.clone())
     }
     fn get(&self) -> usize {
-        self.0.get()
+        self.0.load(Ordering::Relaxed)
     }
 }
 struct ObjectLease(ObjectCount);
 impl Drop for ObjectLease {
     fn drop(&mut self) {
-        self.0 .0.set(self.0.get() - 1);
+        self.0 .0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+// A tape owns one command capability for the whole immutable publication.
+// Individual records borrow it; immediate calls still obtain their own lease.
+enum Command<'a> {
+    Borrowed(&'a Arc<Object>),
+    Owned(Arc<Object>),
+}
+impl std::ops::Deref for Command<'_> {
+    type Target = Arc<Object>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(command) => command,
+            Self::Owned(command) => command,
+        }
+    }
+}
+
 struct Object {
-    self_weak: std::rc::Weak<Object>,
+    self_weak: std::sync::Weak<Object>,
     pool: Option<Box<pool::Pool>>,
+    command_pool: Option<Arc<Object>>,
     pool_slot: Cell<usize>,
     host_import: Cell<bool>,
-    external: RefCell<Option<Box<external::Resource>>>,
-    host_allocation: RefCell<Option<Arc<shared_memory::Allocation>>>,
+    external: ObjectCell<Option<Box<external::Resource>>>,
+    host_allocation: ObjectCell<Option<Arc<shared_memory::Allocation>>>,
     kind: Kind,
     raw: u64,
     device: Arc<Device>,
-    deps: RefCell<dependencies::Dependencies<Object>>,
+    deps: ObjectCell<dependencies::Dependencies<Object>>,
     layout_data: std::cell::OnceCell<Box<descriptors::layout::Layout>>,
-    descriptor_data: std::cell::OnceCell<Box<RefCell<descriptors::slots::Slots>>>,
-    record_summary: Option<Box<RefCell<Option<Rc<summary::Recording>>>>>,
+    descriptor_data: std::cell::OnceCell<Box<ObjectCell<descriptors::slots::Slots>>>,
+    record_summary: Option<Box<ObjectCell<Option<Arc<summary::Recording>>>>>,
     descriptor_epoch: Cell<u64>,
-    push_ranges: RefCell<Vec<(u32, u32, u32)>>,
+    push_ranges: ObjectCell<Vec<(u32, u32, u32)>>,
     size: u64,
     // Guest-visible size stays exact. Native coherent backing may own padding
     // so an original mapping covers complete host granules without a shadow.
@@ -280,21 +303,21 @@ struct Object {
     // Dynamic pipelines store just their format signature here, with empty
     // attachment tables; they never own or fabricate a native render pass.
     pass: std::cell::OnceCell<Box<PassInfo>>,
-    attachment_specs: RefCell<Vec<graphics::AttachmentSpec>>,
-    recording: RefCell<Recording>,
-    vertex_inputs: RefCell<Vec<graphics::VertexBinding>>,
+    attachment_specs: ObjectCell<Vec<graphics::AttachmentSpec>>,
+    recording: ObjectCell<Recording>,
+    vertex_inputs: ObjectCell<Vec<graphics::VertexBinding>>,
     static_states: Cell<u8>,
-    swapchain: RefCell<Option<Rc<wsi::Swapchain>>>,
-    wayland_pool: RefCell<Option<Rc<wayland::Pool>>>,
+    swapchain: ObjectCell<Option<Arc<wsi::Swapchain>>>,
+    wayland_pool: ObjectCell<Option<Arc<wayland::Pool>>>,
     // Acquire backing is private per use. Original MoltenVK can re-signal an
     // acquire fence at presentation completion, after the guest has reset it.
     // Keep that signal isolated from a later use of the guest's logical fence.
-    acquisition: RefCell<Option<Rc<Object>>>,
+    acquisition: ObjectCell<Option<Arc<Object>>>,
     budget: crate::Budget,
     _count: Option<ObjectLease>,
 }
 impl Object {
-    fn descriptors(&self) -> &RefCell<descriptors::slots::Slots> {
+    fn descriptors(&self) -> &ObjectCell<descriptors::slots::Slots> {
         self.descriptor_data.get().expect("original descriptor set")
     }
     fn layout(&self) -> &descriptors::layout::Layout {
@@ -319,7 +342,7 @@ impl Object {
         self.recording.borrow_mut().reset();
         if let Some(holder) = &self.record_summary {
             let mut holder = holder.borrow_mut();
-            if let Some(recording) = holder.as_mut().and_then(Rc::get_mut) {
+            if let Some(recording) = holder.as_mut().and_then(Arc::get_mut) {
                 recording.reset();
             } else {
                 holder.take();
@@ -328,12 +351,12 @@ impl Object {
     }
     fn finish_summary(&self) {
         if let Some(holder) = &self.record_summary {
-            if let Some(recording) = holder.borrow_mut().as_mut().and_then(Rc::get_mut) {
+            if let Some(recording) = holder.borrow_mut().as_mut().and_then(Arc::get_mut) {
                 recording.finish(&self.deps.borrow());
             }
         }
     }
-    fn retain(&self, other: Rc<Object>) -> bool {
+    fn retain(&self, other: Arc<Object>) -> bool {
         let descriptor = self.kind == Kind::CommandBuffer && other.kind == Kind::DescriptorSet;
         let mut deps = self.deps.borrow_mut();
         let position = deps.len();
@@ -342,8 +365,8 @@ impl Object {
             if let Some(holder) = &self.record_summary {
                 let mut holder = holder.borrow_mut();
                 let recording =
-                    holder.get_or_insert_with(|| Rc::new(summary::Recording::default()));
-                Rc::get_mut(recording)
+                    holder.get_or_insert_with(|| Arc::new(summary::Recording::default()));
+                Arc::get_mut(recording)
                     .expect("only recording commands mutate their summary")
                     .retain(&deps[position], position);
             }
@@ -451,12 +474,12 @@ impl Drop for Object {
     }
 }
 fn resource_graph(
-    mut pending: Vec<Rc<Object>>,
-) -> (Vec<Rc<Object>>, std::collections::HashSet<usize>) {
+    mut pending: Vec<Arc<Object>>,
+) -> (Vec<Arc<Object>>, std::collections::HashSet<usize>) {
     let mut seen = std::collections::HashSet::new();
     let mut resources = Vec::new();
     while let Some(object) = pending.pop() {
-        if !seen.insert(Rc::as_ptr(&object) as usize) {
+        if !seen.insert(Arc::as_ptr(&object) as usize) {
             continue;
         }
         pending.extend(object.deps.borrow().iter().cloned());
@@ -470,18 +493,18 @@ fn resource_graph(
     (resources, seen)
 }
 struct SubmitResources {
-    commands: Vec<Rc<Object>>,
-    semaphores: Vec<(u64, Rc<Object>)>,
+    commands: Vec<Arc<Object>>,
+    semaphores: Vec<(u64, Arc<Object>)>,
     states: BTreeMap<u64, u8>,
-    timeline_completion: Vec<(Rc<Object>, u64)>,
+    timeline_completion: Vec<(Arc<Object>, u64)>,
 }
 struct Submission {
-    fence: Rc<Object>,
-    commands: Vec<Rc<Object>>,
-    _resources: Vec<Rc<Object>>,
+    fence: Arc<Object>,
+    commands: Vec<Arc<Object>>,
+    _resources: Vec<Arc<Object>>,
     resource_ids: std::collections::HashSet<usize>,
-    descriptor_sets: Vec<Rc<Object>>,
-    timeline_completion: Vec<(Rc<Object>, u64)>,
+    descriptor_sets: Vec<Arc<Object>>,
+    timeline_completion: Vec<(Arc<Object>, u64)>,
     commands_complete: bool,
     recyclable: bool,
     _capture: Option<summary::Holds>,
@@ -515,7 +538,7 @@ impl Submission {
 }
 struct Mapping {
     direct: bool,
-    memory: Rc<Object>,
+    memory: Arc<Object>,
     guest: u64,
     offset: u64,
     size: u64,
@@ -595,9 +618,9 @@ impl Drop for CompiledPipeline {
     }
 }
 struct Compile {
-    // Task drops first: it must finish before these Rc-owned dependencies drop.
+    // Task drops first: it must finish before these Arc-owned dependencies drop.
     task: crate::task::Task<std::result::Result<CompiledPipeline, vk::Result>>,
-    dependencies: Vec<Rc<Object>>,
+    dependencies: Vec<Arc<Object>>,
     rendering: Option<Box<PassInfo>>,
     bind_point: vk::PipelineBindPoint,
     creation_flags: u32,
@@ -644,7 +667,7 @@ pub struct Backend {
     command_data: Vec<u8>,
     summaries: bool,
     fence_pool: bool,
-    free_private_fences: Vec<Rc<Object>>,
+    free_private_fences: Vec<Arc<Object>>,
     coherent_pending: coherent::Scope,
     submissions: Vec<Submission>,
     compiles: BTreeMap<u64, Compile>,
@@ -772,7 +795,13 @@ impl Backend {
             .clone()
             .ok_or(Failure::Vk(vk::Result::ERROR_DEVICE_LOST))
     }
-    fn object(&self, id: u64, kind: Kind) -> Result<Rc<Object>> {
+    fn command<'a>(&self, id: u64, resolved: Option<&'a Arc<Object>>) -> Result<Command<'a>> {
+        match resolved {
+            Some(command) => Ok(Command::Borrowed(command)),
+            None => self.object(id, Kind::CommandBuffer).map(Command::Owned),
+        }
+    }
+    fn object(&self, id: u64, kind: Kind) -> Result<Arc<Object>> {
         self.objects
             .get(&id)
             .filter(|x| x.kind == kind || kind == Kind::Image && x.kind == Kind::SwapchainImage)
@@ -783,31 +812,32 @@ impl Backend {
             .cloned()
             .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))
     }
-    fn put(&mut self, kind: Kind, raw: u64, deps: Vec<Rc<Object>>, size: u64, flags: u32) -> u64 {
-        let object = Rc::new_cyclic(|weak| Object {
+    fn put(&mut self, kind: Kind, raw: u64, deps: Vec<Arc<Object>>, size: u64, flags: u32) -> u64 {
+        let object = Arc::new_cyclic(|weak| Object {
             self_weak: if kind == Kind::CommandBuffer {
                 weak.clone()
             } else {
-                std::rc::Weak::new()
+                std::sync::Weak::new()
             },
+            command_pool: (kind == Kind::CommandBuffer).then(|| deps[0].clone()),
             pool: pool::Pool::for_kind(kind),
             pool_slot: Cell::new(usize::MAX),
             host_import: Cell::new(false),
-            external: RefCell::new(None),
+            external: ObjectCell::for_kind(None, kind),
             host_allocation: Default::default(),
             kind,
             raw,
             device: self.device.as_ref().unwrap().clone(),
-            deps: RefCell::new(deps.into()),
+            deps: ObjectCell::for_kind(deps.into(), kind),
             layout_data: Default::default(),
             descriptor_data: Default::default(),
             record_summary: if kind == Kind::CommandBuffer && self.summaries {
-                Some(Box::new(RefCell::new(None)))
+                Some(Box::new(ObjectCell::for_kind(None, kind)))
             } else {
                 None
             },
             descriptor_epoch: Cell::new(0),
-            push_ranges: RefCell::new(Vec::new()),
+            push_ranges: ObjectCell::for_kind(Vec::new(), kind),
             size,
             allocation_size: Cell::new(size),
             flags,
@@ -822,13 +852,13 @@ impl Backend {
             image_flags: Cell::new(0),
             stencil_usage: Cell::new(0),
             pass: Default::default(),
-            attachment_specs: RefCell::new(Vec::new()),
-            recording: RefCell::new(Recording::default()),
-            vertex_inputs: RefCell::new(Vec::new()),
+            attachment_specs: ObjectCell::for_kind(Vec::new(), kind),
+            recording: ObjectCell::for_kind(Recording::default(), kind),
+            vertex_inputs: ObjectCell::for_kind(Vec::new(), kind),
             static_states: Cell::new(0),
-            swapchain: RefCell::new(None),
-            wayland_pool: RefCell::new(None),
-            acquisition: RefCell::new(None),
+            swapchain: ObjectCell::for_kind(None, kind),
+            wayland_pool: ObjectCell::for_kind(None, kind),
+            acquisition: ObjectCell::for_kind(None, kind),
             budget: self.budget.clone(),
             _count: Some(self.live_objects.lease()),
         });
@@ -960,7 +990,7 @@ impl Backend {
                 }
                 let simultaneous = command.command_usage.get() & 4 != 0;
                 if !(command.state.get() == 2 || simultaneous && command.state.get() == 3)
-                    || !simultaneous && commands.iter().any(|c| Rc::ptr_eq(c, &command))
+                    || !simultaneous && commands.iter().any(|c| Arc::ptr_eq(c, &command))
                 {
                     return invalid();
                 }
@@ -1150,7 +1180,7 @@ impl Backend {
     pub(crate) fn take_completion_notice(&mut self) -> Option<Arc<trames_shared::Readiness>> {
         std::mem::take(&mut self.completion_notice).then(|| self.completion.clone())
     }
-    fn submission_fence(&mut self, device: Arc<Device>) -> Result<Rc<Object>> {
+    fn submission_fence(&mut self, device: Arc<Device>) -> Result<Arc<Object>> {
         if self.fence_pool {
             if let Some(fence) = self.free_private_fences.pop() {
                 unsafe {
@@ -1165,25 +1195,26 @@ impl Backend {
         }
         self.private_fence(device)
     }
-    fn private_fence(&self, device: Arc<Device>) -> Result<Rc<Object>> {
+    fn private_fence(&self, device: Arc<Device>) -> Result<Arc<Object>> {
         let d = &device.native;
         let raw = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
-        let fence = Rc::new(Object {
-            self_weak: std::rc::Weak::new(),
+        let fence = Arc::new(Object {
+            self_weak: std::sync::Weak::new(),
             pool: None,
+            command_pool: None,
             pool_slot: Cell::new(usize::MAX),
             host_import: Cell::new(false),
-            external: RefCell::new(None),
+            external: ObjectCell::new(None),
             host_allocation: Default::default(),
             kind: Kind::Fence,
             raw: raw.as_raw(),
             device,
-            deps: RefCell::new(Vec::new().into()),
+            deps: ObjectCell::new(Vec::new().into()),
             layout_data: Default::default(),
             descriptor_data: Default::default(),
             record_summary: None,
             descriptor_epoch: Cell::new(0),
-            push_ranges: RefCell::new(Vec::new()),
+            push_ranges: ObjectCell::new(Vec::new()),
             size: 0,
             allocation_size: Cell::new(0),
             flags: 0,
@@ -1198,13 +1229,13 @@ impl Backend {
             image_flags: Cell::new(0),
             stencil_usage: Cell::new(0),
             pass: Default::default(),
-            attachment_specs: RefCell::new(Vec::new()),
-            recording: RefCell::new(Recording::default()),
-            vertex_inputs: RefCell::new(Vec::new()),
+            attachment_specs: ObjectCell::new(Vec::new()),
+            recording: ObjectCell::new(Recording::default()),
+            vertex_inputs: ObjectCell::new(Vec::new()),
             static_states: Cell::new(0),
-            swapchain: RefCell::new(None),
-            wayland_pool: RefCell::new(None),
-            acquisition: RefCell::new(None),
+            swapchain: ObjectCell::new(None),
+            wayland_pool: ObjectCell::new(None),
+            acquisition: ObjectCell::new(None),
             budget: self.budget.clone(),
             _count: None, // Internal submission fences were never quota objects.
         });
@@ -1241,7 +1272,11 @@ impl Backend {
             if logical {
                 s.complete_commands();
             }
-            if done && pooling && s.recyclable && free.len() < 64 && Rc::strong_count(&s.fence) == 1
+            if done
+                && pooling
+                && s.recyclable
+                && free.len() < 64
+                && Arc::strong_count(&s.fence) == 1
             {
                 free.push(s.fence.clone());
             }
@@ -1331,19 +1366,23 @@ impl Backend {
         let a = Self::arguments(memory, address, size)?;
         self.invoke_graph(memory, operation, a)
     }
+    fn trace_enabled() -> bool {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE.get_or_init(|| std::env::var_os("TRAMES_VULKAN_TRACE").is_some())
+    }
     fn execute(
         &mut self,
         memory: &mut impl CpuMemory,
         operation: u64,
         a: [u64; 16],
     ) -> std::result::Result<Invocation, MemoryError> {
-        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace = *TRACE.get_or_init(|| std::env::var_os("TRAMES_VULKAN_TRACE").is_some());
+        let trace = Self::trace_enabled();
         if trace {
             eprintln!("trames-vulkan op={operation} args={a:x?}");
         }
         // Synchronous original-image host access needs no unrelated GPU poll.
         if !core_commands::records_only(operation)
+            && operation != 39
             && operation != command_batch::OPERATION
             && operation != command_batch::tape::OPERATION
             && !(259..=263).contains(&operation)
@@ -2261,15 +2300,33 @@ impl Backend {
         a: [u64; 16],
         dev: &Arc<Device>,
     ) -> Result<()> {
+        self.device_call_recording(m, op, a, dev, None)
+    }
+    fn device_call_recording(
+        &mut self,
+        m: &mut impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+        dev: &Arc<Device>,
+        resolved: Option<&Arc<Object>>,
+    ) -> Result<()> {
+        if recording::operation(op) {
+            let command_data = std::mem::take(&mut self.command_data);
+            let mut recorder = Recorder {
+                backend: self,
+                command_data,
+            };
+            let result = recorder.call(m, op, a, dev, resolved);
+            self.command_data = recorder.command_data;
+            return result;
+        }
+
         let d = &dev.native;
         match op {
             command_batch::OPERATION => self.command_batch(m, a, dev)?,
             command_batch::tape::OPERATION => self.command_tape(m, a, dev)?,
             240..=242 => self.image_fd_call(m, op, a)?,
             275 => self.android_image_layout(a)?,
-            253..=254 => self.dynamic_rendering(m, op, a)?,
-            255 => self.extended_state(m, a)?,
-            266..=270 => self.sync2_command(m, op, a)?,
             271 => self.submit2(m, a, dev.clone())?,
             259..=263 => self.host_image_call(m, op, a)?,
             112 => {
@@ -2365,7 +2422,7 @@ impl Backend {
                     vk::BufferDeviceAddressInfo::default().buffer(vk::Buffer::from_raw(buffer.raw));
                 let address = unsafe { api.get_buffer_device_address(&info) };
                 write(m, a[2], &address.to_le_bytes())?;
-                self.address_resources.insert(a[1], Rc::downgrade(&buffer));
+                self.address_resources.insert(a[1], Arc::downgrade(&buffer));
             }
             200 => write(
                 m,
@@ -2911,7 +2968,7 @@ impl Backend {
                 let ids = descriptors::words(m, a[2], a[3], 1)?;
                 for id in &ids {
                     let set = self.object(*id, Kind::DescriptorSet)?;
-                    if !Rc::ptr_eq(&set.deps.borrow()[0], &pool) {
+                    if !Arc::ptr_eq(&set.deps.borrow()[0], &pool) {
                         return invalid();
                     }
                 }
@@ -2922,10 +2979,8 @@ impl Backend {
             33 => self.write_descriptors(m, a)?,
             250 => self.descriptor_batch(m, a)?,
             216 => self.copy_descriptors(m, a)?,
-            218..=219 => self.command_control(m, op, a)?,
             220..=229 | 232..=233 | 237..=239 => self.sync_call(m, op, a)?,
             230..=231 => self.conversion_call(m, op, a)?,
-            235..=236 => self.indirect_call(op, a)?,
             34 => {
                 self.room(1)?;
                 output(m, a[3], 8)?;
@@ -2965,326 +3020,28 @@ impl Backend {
             37 => {
                 let c = self.object(a[2], Kind::CommandBuffer)?;
                 let pool = self.object(a[1], Kind::CommandPool)?;
-                if !Rc::ptr_eq(&c.deps.borrow()[0], &pool) {
+                if !Arc::ptr_eq(&c.deps.borrow()[0], &pool) {
                     return invalid();
                 }
                 self.remove(a[2], Kind::CommandBuffer)?;
             }
             38 => self.begin_command(m, a)?,
-            39..=40 => {
+            40 => {
                 let c = self.object(a[1], Kind::CommandBuffer)?;
-                if c.state.get() == 3 {
+                if c.state.get() == 3 || c.deps.borrow()[0].flags & 2 == 0 || a[2] & !1 != 0 {
                     return invalid();
                 }
-                let raw = vk::CommandBuffer::from_raw(c.raw);
                 unsafe {
-                    if op == 39 {
-                        if c.state.get() != 1
-                            || (c.flags == 0 || c.command_usage.get() & 2 == 0)
-                                && c.recording.borrow().pass.is_some()
-                            || c.recording.borrow().feedback_active
-                            || !c.recording.borrow().queries.is_empty()
-                        {
-                            return invalid();
-                        }
-                        d.end_command_buffer(raw)?;
-                        c.finish_summary();
-                        c.state.set(2);
-                    } else {
-                        if c.deps.borrow()[0].flags & 2 == 0 || a[2] & !1 != 0 {
-                            return invalid();
-                        }
-                        d.reset_command_buffer(
-                            raw,
-                            vk::CommandBufferResetFlags::from_raw(a[2] as u32),
-                        )?;
-                        c.deps.borrow_mut().truncate(1);
-                        c.reset_recording();
-                        c.state.set(0);
-                    }
-                }
+                    d.reset_command_buffer(
+                        vk::CommandBuffer::from_raw(c.raw),
+                        vk::CommandBufferResetFlags::from_raw(a[2] as u32),
+                    )
+                }?;
+                c.deps.borrow_mut().truncate(1);
+                c.reset_recording();
+                c.state.set(0);
             }
-            41..=47 => {
-                let c = self.object(a[1], Kind::CommandBuffer)?;
-                if c.state.get() != 1 {
-                    return invalid();
-                }
-                let raw = vk::CommandBuffer::from_raw(c.raw);
-                match op {
-                    41 => {
-                        let p = self.object(a[2], Kind::Pipeline)?;
-                        if a[3] != p.flags as u64 || a[3] > 1 {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_bind_pipeline(
-                                raw,
-                                vk::PipelineBindPoint::from_raw(p.flags as i32),
-                                vk::Pipeline::from_raw(p.raw),
-                            );
-                        }
-                        if p.flags == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 {
-                            c.recording.borrow_mut().pipeline = Some(p.clone());
-                        } else {
-                            c.recording.borrow_mut().compute_pipeline = Some(p.clone());
-                        }
-                        c.retain(p);
-                    }
-                    42 => {
-                        let layout = self.object(a[2], Kind::PipelineLayout)?;
-                        if a[6] > 1 {
-                            return unsupported();
-                        }
-                        if a[3]
-                            .checked_add(a[5])
-                            .is_none_or(|n| n > layout.deps.borrow().len() as u64)
-                        {
-                            return invalid();
-                        }
-                        let count = bounded(a[5], 8)?;
-                        let offset_count = bounded(a[8], 64)?;
-                        let mut ids = [0u64; 8];
-                        let mut offsets = [0u32; 64];
-                        descriptors::stack64(m, a[4], &mut ids[..count])?;
-                        descriptors::stack32(m, a[7], &mut offsets[..offset_count])?;
-                        let mut used_offsets = 0;
-                        let mut sets = [vk::DescriptorSet::null(); 8];
-                        let mut retained = [const { None }; 8];
-                        for (i, id) in ids[..count].iter().copied().enumerate() {
-                            let s = self.object(id, Kind::DescriptorSet)?;
-                            let expected = layout.deps.borrow()[a[3] as usize + i].clone();
-                            let actual = s.deps.borrow()[1].clone();
-                            if !Rc::ptr_eq(&expected, &actual)
-                                && expected.layout().bindings != actual.layout().bindings
-                            {
-                                return invalid();
-                            }
-                            let limits = dev.limits;
-                            let data = s.descriptors().borrow();
-                            for meta in actual.layout().dynamic.iter() {
-                                let (binding, ty, count) = (meta.binding, meta.ty, meta.count);
-                                let alignment = if ty == 8 {
-                                    limits.min_uniform_buffer_offset_alignment
-                                } else {
-                                    limits.min_storage_buffer_offset_alignment
-                                };
-                                for index in 0..count {
-                                    let dynamic = *offsets[..offset_count]
-                                        .get(used_offsets)
-                                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?
-                                        as u64;
-                                    used_offsets += 1;
-                                    let Some(&(base, range)) = data.range_at(
-                                        meta.range_base + index as usize,
-                                        (binding, index),
-                                    ) else {
-                                        // PARTIALLY_BOUND also covers unused dynamic
-                                        // descriptors. Their offset still occupies
-                                        // its native slot; no backing is required.
-                                        if meta.flags
-                                            & vk::DescriptorBindingFlags::PARTIALLY_BOUND.as_raw()
-                                            != 0
-                                        {
-                                            continue;
-                                        }
-                                        return invalid();
-                                    };
-                                    let buffer = data
-                                        .slot_at(meta.slot_base + index as usize, (binding, index))
-                                        .and_then(|slot| slot[0].as_ref())
-                                        .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))?;
-                                    if !dynamic.is_multiple_of(alignment.max(1))
-                                        || base
-                                            .checked_add(dynamic)
-                                            .and_then(|n| n.checked_add(range))
-                                            .is_none_or(|end| end > buffer.size)
-                                    {
-                                        return invalid();
-                                    }
-                                }
-                            }
-                            drop(data);
-                            sets[i] = vk::DescriptorSet::from_raw(s.raw);
-                            retained[i] = Some(s);
-                        }
-                        if used_offsets != offset_count {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_bind_descriptor_sets(
-                                raw,
-                                if a[6] == 1 {
-                                    vk::PipelineBindPoint::GRAPHICS
-                                } else {
-                                    vk::PipelineBindPoint::COMPUTE
-                                },
-                                vk::PipelineLayout::from_raw(layout.raw),
-                                a[3] as u32,
-                                &sets[..count],
-                                &offsets[..offset_count],
-                            );
-                        }
-                        for set in retained.into_iter().flatten() {
-                            c.retain(set);
-                        }
-                        c.retain(layout);
-                    }
-                    43 => {
-                        if c.recording.borrow().pass.is_some()
-                            || c.recording.borrow().compute_pipeline.is_none()
-                        {
-                            return invalid();
-                        }
-                        let lim = dev.compute_workgroup_count;
-                        if (0..3).any(|i| a[2 + i] > lim[i] as u64) {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_dispatch(raw, a[2] as u32, a[3] as u32, a[4] as u32);
-                        }
-                    }
-                    44 => {
-                        if a[9] & !7 != 0 {
-                            return unsupported();
-                        }
-                        // Preserve the native empty dependency mask at barrier
-                        // ingress, without accepting it as a queue-wait stage.
-                        let stage = |value| {
-                            if value == 0 {
-                                Ok(vk::PipelineStageFlags::empty())
-                            } else {
-                                dev.stage(value)
-                            }
-                        };
-                        let images = self.image_barriers(m, &c, a[6], a[7], a[8])?;
-                        let buffers = self.buffer_barriers(m, &c, a[10], a[11])?;
-                        let barriers = [vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::from_raw(a[4] as u32))
-                            .dst_access_mask(vk::AccessFlags::from_raw(a[5] as u32))];
-                        unsafe {
-                            d.cmd_pipeline_barrier(
-                                raw,
-                                stage(a[2] as u32)?,
-                                stage(a[3] as u32)?,
-                                vk::DependencyFlags::from_raw(a[9] as u32),
-                                &barriers,
-                                &buffers,
-                                &images,
-                            );
-                        }
-                    }
-                    45 => {
-                        if c.recording.borrow().pass.is_some() {
-                            return invalid();
-                        }
-                        let src = self.object(a[2], Kind::Buffer)?;
-                        let dst = self.object(a[3], Kind::Buffer)?;
-                        if src.deps.borrow().is_empty()
-                            || dst.deps.borrow().is_empty()
-                            || src.flags & vk::BufferUsageFlags::TRANSFER_SRC.as_raw() == 0
-                            || dst.flags & vk::BufferUsageFlags::TRANSFER_DST.as_raw() == 0
-                        {
-                            return invalid();
-                        }
-                        let count = bounded(a[5], 64)?;
-                        let mut wire = [0u64; 192];
-                        descriptors::stack64(m, a[4], &mut wire[..count * 3])?;
-                        let mut regions = [vk::BufferCopy::default(); 64];
-                        for (out, x) in regions.iter_mut().zip(wire[..count * 3].chunks_exact(3)) {
-                            if x[2] == 0
-                                || x[0].checked_add(x[2]).is_none_or(|n| n > src.size)
-                                || x[1].checked_add(x[2]).is_none_or(|n| n > dst.size)
-                            {
-                                return invalid();
-                            }
-                            *out = vk::BufferCopy::default()
-                                .src_offset(x[0])
-                                .dst_offset(x[1])
-                                .size(x[2]);
-                        }
-                        unsafe {
-                            d.cmd_copy_buffer(
-                                raw,
-                                vk::Buffer::from_raw(src.raw),
-                                vk::Buffer::from_raw(dst.raw),
-                                &regions[..count],
-                            );
-                        }
-                        c.retain(src);
-                        c.retain(dst);
-                    }
-                    46 => {
-                        if c.recording.borrow().pass.is_some() {
-                            return invalid();
-                        }
-                        let b = self.object(a[2], Kind::Buffer)?;
-                        if b.deps.borrow().is_empty()
-                            || b.flags & vk::BufferUsageFlags::TRANSFER_DST.as_raw() == 0
-                        {
-                            return invalid();
-                        }
-                        let len = if a[4] == u64::MAX {
-                            b.size.saturating_sub(a[3])
-                        } else {
-                            a[4]
-                        };
-                        if !a[3].is_multiple_of(4)
-                            || len % 4 != 0
-                            || a[3].checked_add(len).is_none_or(|n| n > b.size)
-                        {
-                            return invalid();
-                        }
-                        unsafe {
-                            d.cmd_fill_buffer(
-                                raw,
-                                vk::Buffer::from_raw(b.raw),
-                                a[3],
-                                a[4],
-                                a[5] as u32,
-                            );
-                        }
-                        c.retain(b);
-                    }
-                    47 => {
-                        let layout = self.object(a[2], Kind::PipelineLayout)?;
-                        let stages = visibility_stages(if a[6] == 0 { 32 } else { a[6] })?;
-                        let mut covered = 0;
-                        for &(offset, size, flags) in layout.push_ranges.borrow().iter() {
-                            if a[3] >= offset as u64
-                                && a[3]
-                                    .checked_add(a[4])
-                                    .is_some_and(|end| end <= (offset as u64 + size as u64))
-                            {
-                                covered |= flags;
-                            }
-                        }
-                        if covered & stages.as_raw() != stages.as_raw() {
-                            return invalid();
-                        }
-                        if !a[3].is_multiple_of(4)
-                            || a[4] == 0
-                            || !a[4].is_multiple_of(4)
-                            || a[3].checked_add(a[4]).is_none_or(|n| n > 128)
-                        {
-                            return invalid();
-                        }
-                        let mut bytes = [0u8; 128];
-                        let bytes = &mut bytes[..a[4] as usize];
-                        m.read(a[5], bytes)?;
-                        unsafe {
-                            d.cmd_push_constants(
-                                raw,
-                                vk::PipelineLayout::from_raw(layout.raw),
-                                stages,
-                                a[3] as u32,
-                                bytes,
-                            );
-                        }
-                        c.retain(layout);
-                    }
-                    _ => unreachable!(),
-                }
-            }
+
             48 => {
                 self.room(1)?;
                 output(m, a[2], 8)?;
@@ -3347,7 +3104,7 @@ impl Backend {
                 // A fence can become signaled after collect()'s earlier poll.
                 // Its actual submission now has no remaining GPU producers.
                 for submission in &mut self.submissions {
-                    if Rc::ptr_eq(&submission.fence, &f) {
+                    if Arc::ptr_eq(&submission.fence, &f) {
                         submission.complete_commands();
                     }
                 }
@@ -3408,8 +3165,6 @@ impl Backend {
             60..=76 | 94..=97 | 114 | 122..=125 | 134..=136 | 151 | 215 | 217 => {
                 self.graphics_call(m, op, a, dev)?
             }
-            132 => self.dynamic_call(m, a)?,
-            203..=205 => self.indirect_call(op, a)?,
             209..=211 | 213..=214 => self.core_command(m, op, a, dev)?,
             127..=128 => self.texel_view_call(m, op, a)?,
             92..=93 => self.sampler_call(m, op, a)?,
@@ -3824,7 +3579,7 @@ mod tests {
     fn live_object_count_follows_last_dependency_and_backend_lifetime() {
         let mut bounded = Backend::new();
         let mut objects: Vec<_> = (0..LIMIT)
-            .map(|_| Rc::new(bounded.live_objects.lease()))
+            .map(|_| Arc::new(bounded.live_objects.lease()))
             .collect();
         assert!(bounded.room(1).is_err());
         let dependency = objects.pop().unwrap();
