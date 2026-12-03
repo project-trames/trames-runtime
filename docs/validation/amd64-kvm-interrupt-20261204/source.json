@@ -1,0 +1,20 @@
+{
+  "base": "0102b7bb69ca5eb4c2f577de9f9bf8d3b46659c7",
+  "sha256": {
+    "Cargo.lock": "fc30dbf4b86e4deda99b51b0f4ce65d7158d49e4b69baf21c6b2518e2b325fa7",
+    "crates/trames-execution/Cargo.toml": "6498c713bbfe991b93808c7e870f04e8528c2b65d5c146f56bf70e8747b41d96",
+    "crates/trames-x86_64/README.md": "00c3b1582df27e604cea7e452d47802b763b81a1d0c30d94cb3a181f46854a1f",
+    "crates/trames-x86_64/src/checkpoint.rs": "159bc79263f562c6801bc5b86a796a295181fe5e4ea0e7dcb70c708b98ef6abb",
+    "crates/trames-x86_64/src/layout.h": "7e902b852dc0e37c1704d4091ec269d1148b7c1fa025d6398ab855554ad59cf1",
+    "crates/trames-x86_64/src/lib.rs": "e69923afc70d862dab81d94ee5cac19adfe2b9347fd4de7374f5db4ce78ba2f0",
+    "crates/trames-x86_64/src/monitor.S": "d49004c90a3e23b7ad489d35be375db497098cf2f780d02de6926e9d2ba2fecb",
+    "tests/abi/amd64-kvm-interrupt.S": "4475921cf6c444191e164ce974109e184087676da90ad7f8e0ab1d88933946d5",
+    "tests/abi/amd64-kvm-interrupt.rs": "8b11a61c8feadca38b2735ae158c085b06675a5c45af1c2eedb031e25e7eb857",
+    "tests/abi/amd64_kvm/interrupt_timer.rs": "0aeae1d75f6badf22f7b4721eacf6537656138ac4fd18f89216f7e814dbfa546",
+    "tests/abi/amd64_kvm/transport.rs": "5c341b06dcefe1a93db1bebecbbeadac2b5dde30915cb3ee025ee84302584dc9",
+    "tests/abi/amd64_kvm/transport/context.rs": "ec28715a06ec6365e5d7dd9f3079baf897b867dba6b7d9f134ed9cfb2f09c70d",
+    "tests/abi/amd64_kvm/transport/interruption.rs": "9ad0e9f67723b95197043e7f7c042889d7da5bd32a9bcfb9498dcdd86ca01dd6",
+    "tests/abi/build-amd64-probes.py": "4482967593d9d53273e47d7dbc36a6ccdeced2237721cf9c146103f3fe44ac31",
+    "tests/abi/x86_64-kvm.c": "7f0a5fc39fff76444177ebd6336d28de2dc44ce2a8af27b213745603aebdc43e"
+  }
+}

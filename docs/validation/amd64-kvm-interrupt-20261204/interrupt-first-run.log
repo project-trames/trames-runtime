@@ -1,0 +1,29 @@
+Running as unit: trames-amd64-interrupt-20261204-001.service
+amd64-kvm-context: OK
+amd64-kvm-exceptions: OK
+amd64-kvm-interrupt: OK
+amd64-kvm-runtime: OK
+amd64-kvm-smoke: OK
+context.bin: OK
+exceptions.bin: OK
+interrupt.bin: OK
+run-tests.sh: OK
+runtime-user.elf: OK
+smoke.bin: OK
+{"hardware_executed":true,"vcpu_count":1,"ram_bytes":2097152,"syscall_round_trips":2,"iretq_return":true,"registers_preserved":true,"supervisor_page_fault":true,"pending_io_completed":true,"production_backend":false}
+{"hardware_executed":true,"vcpu_count":1,"host_xsave_bytes":4096,"task_contexts":2,"syscall_checkpoints":8,"gpr_preserved":true,"x87_arithmetic":true,"all_xmm_preserved":true,"sse2_arithmetic":true,"fp_controls_preserved":true,"fs_gs_preserved":true,"pending_io_rejected":true,"production_backend":false}
+
+thread 'main' (1395580) panicked at crates/trames-execution/../../tests/abi/amd64-kvm-interrupt.rs:117:9:
+assertion failed: stops.iter().any(|(_, location)| *location == Location::Saving)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Finished with result: exit-code
+Main processes terminated with: code=exited, status=101/n/a
+Service runtime: 214ms
+CPU time consumed: 169ms
+Memory peak: 4.6M (swap: 0B)
+               total        used        free      shared  buff/cache   available
+Mem:            7774        6525         219          84        1381        1248
+Swap:           7771         693        7078
+some avg10=0.00 avg60=0.00 avg300=0.00 total=4647340
+full avg10=0.00 avg60=0.00 avg300=0.00 total=4080015
+running

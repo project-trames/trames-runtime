@@ -34,7 +34,9 @@ syscall_entry:
     leaq kernel_stack(%rip), %rsp
     cld
     movb $1, %al
+    jmp syscall_doorbell
 .org 0x200, 0x90
+syscall_doorbell:
     outb %al, $0xf4
 resume:
     pushq $0x2b
@@ -61,6 +63,7 @@ resume:
     movq mailbox+0x70(%rip), %r14
     movq mailbox+0x78(%rip), %r15
     iretq
+.org RETURN_LIMIT_OFFSET, 0x90
 
 /* Normalize all architectural exception frames to vector,error,RIP,CS,
  * RFLAGS,RSP,SS. Only the listed hardware exceptions push an error code. */
@@ -149,7 +152,9 @@ exception_entry:
     leaq kernel_stack(%rip), %rsp
     cld
     movb $2, %al
+    jmp exception_doorbell
 .org 0xa00, 0x90
+exception_doorbell:
     outb %al, $0xf4
     /* Host may restore any accepted user state via the normal IRETQ path.
      * Without an accepted restore, do not silently repeat a faulting task. */

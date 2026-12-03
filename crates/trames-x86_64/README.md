@@ -24,8 +24,12 @@ The current monitor uses fixed LP64 CS/SS, a supervisor mailbox and OUT doorbell
 complete syscall/user-exception snapshots, and IRETQ with a CR3 reload. The
 transport configures GDT/IDT/TSS, FP/TLS, physical memory and accepted exit checks.
 The KVM experiments exercise this same library image and page-table code.
-Production task/scheduler integration, asynchronous cancellation checkpoints,
-extended xstate and WHP remain unfinished.
+`checkpoint` classifies stopped live-user, full-mailbox return and partial-save
+locations. Transports must finish pending I/O and settle hardware events first;
+they may restart a return, but must finish a partial save before switching tasks.
+The KVM experiments exercise timer/kick interruption and every reachable return,
+syscall-save and UD2-save instruction. Production task/scheduler integration,
+pending hard-event reconciliation, extended xstate and WHP remain unfinished.
 
 Building the data blob uses LLVM clang and the pinned Rust toolchain's rust-lld;
 `TRAMES_X86_CLANG` can select clang. No guest instruction runs during this build.

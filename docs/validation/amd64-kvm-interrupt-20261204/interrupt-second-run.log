@@ -1,0 +1,10 @@
+Running as unit: trames-amd64-interrupt-20261204-002.service
+
+thread 'main' (1396026) panicked at crates/trames-execution/../../tests/abi/amd64_kvm/transport.rs:712:20:
+called `Result::unwrap_err()` on an `Ok` value: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Finished with result: exit-code
+Main processes terminated with: code=exited, status=101/n/a
+Service runtime: 37ms
+CPU time consumed: 19ms
+Memory peak: 1.7M (swap: 0B)

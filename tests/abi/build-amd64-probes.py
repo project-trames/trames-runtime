@@ -86,6 +86,13 @@ if args.abi_tests:
                  'run_case ./linux-tests image::resource_tests::amd64_stack',
                  'run_case ./linux-tests vdso::']
 commands += ['./amd64-kvm-smoke smoke.bin', './amd64-kvm-context context.bin']
+run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-kvm-interrupt.S',
+     '-o', out / 'interrupt.o'])
+run([lld, '-flavor', 'gnu', '-m', 'elf_x86_64', '--image-base=0', '-Ttext=0x10000',
+     '--oformat=binary', '-e', '_start', '-o', bundle / 'interrupt.bin', out / 'interrupt.o'])
+artifacts = cargo(['build', '-p', 'trames-execution', '--example', 'amd64-kvm-interrupt'])
+shutil.copy2(artifacts['amd64-kvm-interrupt'], bundle / 'amd64-kvm-interrupt')
+commands += ['./amd64-kvm-interrupt interrupt.bin']
 run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-kvm-exceptions.S',
      '-o', out / 'exceptions.o'])
 run([lld, '-flavor', 'gnu', '-m', 'elf_x86_64', '--image-base=0', '-Ttext=0x10000',
@@ -112,6 +119,7 @@ if args.runtime:
 (bundle / 'run-tests.sh').chmod(0o700)
 names = ['amd64-kvm-smoke', 'smoke.bin', 'amd64-kvm-context', 'context.bin', 'run-tests.sh']
 names += ['amd64-kvm-exceptions', 'exceptions.bin']
+names += ['amd64-kvm-interrupt', 'interrupt.bin']
 if args.abi_tests:
     names += [name + '-tests' for name in ['execution', 'kernel', 'elf', 'linux']]
 if args.runtime:

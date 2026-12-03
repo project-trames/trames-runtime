@@ -16,6 +16,9 @@ use trames_x86_64::{
 };
 #[path = "transport/context.rs"]
 mod context;
+#[path = "transport/interruption.rs"]
+mod interruption;
+pub use interruption::{Checkpoint, CheckpointKind};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RAM: usize = 2 * 1024 * 1024;
@@ -364,6 +367,7 @@ impl Vm {
             !self.pending_io.get(),
             "complete OUT before changing its table generation"
         );
+        self.mapping_checkpoint()?;
         let mut tables = self.tables.borrow_mut();
         // SAFETY: owning thread, stopped vCPU. The monitor flushes CR3 before
         // every user entry. Canonical storage is retained by the caller.
@@ -382,6 +386,8 @@ impl Vm {
             !self.pending_io.get(),
             "complete OUT before changing its table generation"
         );
+        self.mapping_checkpoint()
+            .expect("normalize user checkpoint before table edits");
         // SAFETY: same stopped root, with CR3 flush before the next user entry.
         unsafe {
             self.tables.borrow_mut().clear_users();
@@ -702,11 +708,17 @@ impl Vm {
         unsafe {
             std::ptr::write_volatile(self.run.pointer.as_ptr().add(1), 0);
         }
-        assert_eq!(
-            result.unwrap_err().raw_os_error(),
-            Some(4),
-            "I/O completion must return EINTR"
-        );
+        match result {
+            Err(error) if error.raw_os_error() == Some(4) => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(format!(
+                    "I/O completion returned unexpected exit {}",
+                    self.run.u32(8)
+                )
+                .into())
+            }
+        }
         self.pending_io.set(false);
         let rip = self.regs()?.rip;
         if [

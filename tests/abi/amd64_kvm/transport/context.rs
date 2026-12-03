@@ -4,7 +4,8 @@ use super::*;
 const START: u64 = monitor::VIRTUAL_BASE;
 const RESUME: u64 = START + monitor::RESUME_OFFSET;
 const EXCEPTION: u64 = START + monitor::EXCEPTION_OFFSET;
-use trames_execution::{GuestAbi, X86_64Abi, X86_64FpState, X86_64UserState};
+use trames_execution::{X86_64FpState, X86_64UserState};
+use trames_x86_64::checkpoint::{self, Location};
 
 // The transport buffer follows KVM's host XSAVE UAPI. Only the selected
 // 512-byte legacy user state crosses the Runtime boundary. Legacy GET/SET_FPU
@@ -88,6 +89,29 @@ impl Vm {
         if special.cs.selector != 8 {
             return Err("checkpoint is outside the trusted syscall continuation".into());
         }
+        self.events_settled()?;
+        self.capture_user(
+            self.user_state(),
+            &special,
+            if rip == EXCEPTION {
+                self.ram.u64(0x8090) as u16
+            } else {
+                0x33
+            },
+            if rip == EXCEPTION {
+                self.ram.u64(0x8098) as u16
+            } else {
+                0x2b
+            },
+        )
+    }
+    pub(super) fn capture_user(
+        &self,
+        regs: X86_64Registers,
+        special: &Sregs,
+        cs: u16,
+        ss: u16,
+    ) -> Result<X86_64UserState> {
         let mut fp = Xsave::new(self.xsave_bytes);
         call(
             &self.cpu,
@@ -99,23 +123,14 @@ impl Vm {
             fp.pointer(),
         )?;
         Ok(X86_64UserState {
-            regs: self.user_state(),
+            regs,
             fp: fp.guest()?,
             fs_base: special.fs.base,
             gs_base: special.gs.base,
             fs_selector: special.fs.selector,
             gs_selector: special.gs.selector,
-            // This shim accepts only the fixed 64-bit user CS/SS profile.
-            cs: if rip == EXCEPTION {
-                self.ram.u64(0x8090) as u16
-            } else {
-                0x33
-            },
-            ss: if rip == EXCEPTION {
-                self.ram.u64(0x8098) as u16
-            } else {
-                0x2b
-            },
+            cs,
+            ss,
             trap: self.ram.u64(0x80b8),
             error_code: self.ram.u64(0x80a0),
             fault_address: special.cr2,
@@ -127,25 +142,20 @@ impl Vm {
         if self.pending_io.get() {
             return Err("complete the old task's OUT before restoring user state".into());
         }
-        if !state.fp.valid()
-            || state.cs != 0x33
-            || state.ss != 0x2b
-            || state.fs_selector != 0
-            || state.gs_selector != 0
-            || [state.regs.rip, state.regs.rsp, state.fs_base, state.gs_base]
-                .iter()
-                .any(|address| *address >= X86_64Abi::ADDRESS_LIMIT)
-            || state.regs.rflags & (0x3000 | 0x4000 | 0x20000) != 0
-            || state.regs.rflags & 2 == 0
-        {
+        if !checkpoint::restorable(state) {
             return Err("user context is outside the bounded LP64 profile".into());
         }
         let mut special = Sregs::default();
         call(&self.cpu, GET_SREGS, pointer(&mut special))?;
         let mut regs = self.regs()?;
-        if special.cs.selector != 8 || !matches!(regs.rip, START | RESUME | EXCEPTION) {
-            return Err("restore requires a trusted initial/syscall safe point".into());
+        if !matches!(
+            checkpoint::location(regs.rip, special.cs.selector),
+            Some(Location::User | Location::Restoring | Location::Exception)
+        ) {
+            return Err("restore requires a complete stopped user checkpoint".into());
         }
+        self.events_settled()?;
+        special.cs = segment(8, true);
         special.ss = segment(16, false);
         special.cr2 = state.fault_address;
         special.fs = segment(0, false);

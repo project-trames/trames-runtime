@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! x86-64 hardware control code and four-level page tables. No interpreter,
 //! hypervisor handles, Linux syscall implementation or runtime ISA selection.
+pub mod checkpoint;
 pub mod paging;
 pub mod monitor {
     include!(concat!(env!("OUT_DIR"), "/layout.rs"));
