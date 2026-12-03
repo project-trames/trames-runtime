@@ -1,0 +1,6 @@
+{
+  "file": "task_aarch64_codegen-be0d437a55d6f590.ll",
+  "sha256": "2cc9d1193cff1dea356b3dfdb63b75692273e6267641412c4ac4322809ebd775",
+  "alias": "@fault_queue_aarch64 = unnamed_addr alias i1 (ptr, ptr, i64, ptr), ptr @baseline_fault_queue_aarch64",
+  "opposite_architecture_absent": true
+}

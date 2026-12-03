@@ -32,6 +32,10 @@ mod runtime {
         },
     };
     use trames_execution::{ArchitecturalState, X86_64Abi, X86_64UserState};
+    use trames_kernel::signal::{
+        x86_64::{self, Exception},
+        Action, Fault, Signals,
+    };
     use trames_linux::{CapturedOutput, Linux, SyscallReturn};
     use trames_memory::{
         parallel::{Registry, View},
@@ -261,9 +265,25 @@ mod runtime {
         let mut published_writes = 0;
         let original_code = memory.read_array::<4096>(0x11000)?;
         let mut protected_data = None;
+        let mut fault_state = None;
+        let mut signal_returned = false;
+        let mut signals = Signals::default();
+        signals.actions.set(
+            11,
+            Action {
+                handler: 0x11400,
+                flags: 0x0400_0004,
+                restorer: 0x11480,
+                mask: 0,
+            },
+        );
         vm.restart(marker)?;
         let mut initial = X86_64UserState::for_exec(0x11000, 0x13000);
         initial.regs.r15 = marker;
+        initial.regs.rbp = 0xfeed;
+        initial.fp.0[..2].copy_from_slice(&0x0b7fu16.to_le_bytes());
+        initial.fp.0[24..28].copy_from_slice(&0x3f80u32.to_le_bytes());
+        initial.fp.0[400..416].fill(0x5a);
         vm.restore_user(&initial)?;
         loop {
             memory.prepare_hardware()?;
@@ -304,11 +324,7 @@ mod runtime {
                 // No stale physical owner/PTE may survive joined COW/mprotect.
                 vm.user_page(binding.address, None);
             }
-            let user = if kind == 1 {
-                Some(vm.checkpoint_user()?)
-            } else {
-                None
-            };
+            let mut user = vm.checkpoint_user()?;
             drop(bindings);
             drop(view);
             memory.commit_parallel()?;
@@ -334,13 +350,78 @@ mod runtime {
                     protected_data.ok_or("missing accepted mprotect snapshot")?,
                     "faulting user store must leave the entire read-only page unchanged"
                 );
-                let _execution = arena.gate.execute();
-                assert_eq!(vm.step()?, 5);
-                break;
+                assert!(
+                    fault_state.is_none(),
+                    "only the accepted protection fault may enter the handler"
+                );
+                let Exception::PageFault { address, access } =
+                    x86_64::classify_exception(&user, vm.debug_status())
+                        .ok_or("unclassified exception")?
+                else {
+                    return Err("unexpected non-page exception in ELF fixture".into());
+                };
+                let error = memory
+                    .check(address, 1, access)
+                    .expect_err("original Memory revoked write");
+                let fault = Fault::memory(user.regs.rip, &error);
+                assert_eq!((fault.signal, fault.code, fault.address), (11, 2, 0x20308));
+                fault_state = Some(user.clone());
+                assert!(signals.force_fault_for::<X86_64Abi>(fault));
+                let (sig, shared) = signals
+                    .select(false, false)
+                    .ok_or("missing synchronous signal")?;
+                assert_eq!((sig, shared), (11, false));
+                let info = signals.take_signal(sig, shared);
+                let mut prepared =
+                    signals.prepare_x86_64(&user, sig, *info, signals.actions.get(11))?;
+                prepared.progress(memory)?;
+                let mut frame = signals.pending_frame_state();
+                prepared.commit(&mut frame, &mut user);
+                signals.commit_pending_frame(frame);
+                vm.restore_user(&user)?;
+                continue;
             }
             assert_eq!(kind, 1);
+            if let Some(saved) = &fault_state {
+                if !signal_returned {
+                    let entry = user.syscall_entry(0x114c0);
+                    assert_eq!((entry.dispatch_number(), entry.resume_pc), (15, 0x114c2));
+                    assert_eq!((user.regs.r12, user.regs.r15), (0, 0), "guest handler ran");
+                    assert_eq!(
+                        user.fp,
+                        Default::default(),
+                        "handler starts with clean FP state"
+                    );
+                    let mut frame = signals.pending_frame_state();
+                    let mut returned = x86_64::Return::new(user.regs.rsp)?;
+                    let _ = returned.progress(&mut frame, &mut user, memory)?;
+                    signals.commit_pending_frame(frame);
+                    assert_eq!((signals.frames, signals.mask), (0, 0));
+                    assert_eq!((user.regs.rip, user.regs.rsp), (0x11500, 0x13000));
+                    assert_eq!(user.fp, saved.fp);
+                    signal_returned = true;
+                    vm.restore_user(&user)?;
+                    continue;
+                }
+                let entry = user.syscall_entry(0x11540);
+                assert_eq!((entry.dispatch_number(), entry.resume_pc), (60, 0x11542));
+                assert_eq!(
+                    (user.regs.r12, user.regs.r15, user.regs.rbp),
+                    (saved.regs.r12, marker, 0xfeed)
+                );
+                assert_eq!(user.fp, saved.fp);
+                assert_eq!(
+                    (user.trap, user.error_code, user.fault_address),
+                    (14, 7, 0x20308)
+                );
+                assert_eq!(
+                    linux.dispatch_entry(7, entry, memory, &mut output),
+                    SyscallReturn::Exit(0)
+                );
+                calls += 1;
+                break;
+            }
             assert!(calls < CALLS.len());
-            let mut user = user.ok_or("missing accepted syscall checkpoint")?;
             let entry = user.syscall_entry(SITES[calls]);
             assert_eq!(entry.resume_pc, SITES[calls] + 2);
             assert_eq!(entry.dispatch_number(), CALLS[calls]);
@@ -360,6 +441,10 @@ mod runtime {
             user.set_syscall_result(value);
             vm.restore_user(&user)?;
         }
+        assert!(
+            signal_returned,
+            "the real handler and rt_sigreturn must finish"
+        );
         assert_eq!(memory.read_array::<5>(0x20200)?, *b"hello");
         assert_eq!(output.stdout.read(5), b"hello");
         assert!(
@@ -401,7 +486,7 @@ mod runtime {
         assert_eq!(parent.read_array::<5>(0x20200)?, *b"hello");
         assert_eq!(child.read_array::<5>(0x20200)?, *b"hello");
         transport::watchdog(0);
-        println!("{{\"hardware_executed\":true,\"canonical_memory\":true,\"real_linux_syscalls\":{},\"full_user_checkpoints\":true,\"elf_loaded\":true,\"file_round_trip\":true,\"stdout\":\"hello\",\"dirty_publication\":true,\"conservative_read_only_dirty\":{},\"read_only_bytes_unchanged\":true,\"mprotect_fault\":true,\"cow_isolated\":true,\"memory_survives_worker\":true,\"production_session\":false}}", parent_calls + child_calls, parent_read_only + child_read_only);
+        println!("{{\"hardware_executed\":true,\"canonical_memory\":true,\"real_linux_syscalls\":{},\"rt_sigreturns\":2,\"signal_handler_executed\":true,\"signal_restored_gpr_fp\":true,\"full_user_checkpoints\":true,\"elf_loaded\":true,\"file_round_trip\":true,\"stdout\":\"hello\",\"dirty_publication\":true,\"conservative_read_only_dirty\":{},\"read_only_bytes_unchanged\":true,\"mprotect_fault\":true,\"cow_isolated\":true,\"memory_survives_worker\":true,\"production_session\":false}}", parent_calls + child_calls, parent_read_only + child_read_only);
         Ok(())
     }
 }

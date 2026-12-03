@@ -441,13 +441,19 @@ impl Vm {
             ram.put(0x5000 + i * 8, &desc.to_le_bytes());
         }
         ram.put(0x6004, &0xa000u64.to_le_bytes());
+        ram.put(0x6024, &0xc000u64.to_le_bytes()); // IST1 for NMI/#DF/#MC
         ram.put(0x6066, &104u16.to_le_bytes()); // no user I/O bitmap
         for vector in 0..256 {
-            let target: u64 = if vector == 14 { 0x10500 } else { 0x10600 };
+            let target: u64 = if vector < 32 {
+                0x10500 + vector as u64 * 16
+            } else {
+                0x10b00
+            };
             let mut gate = [0u8; 16];
             gate[0..2].copy_from_slice(&(target as u16).to_le_bytes());
             gate[2..4].copy_from_slice(&8u16.to_le_bytes());
-            gate[5] = 0x8e;
+            gate[4] = u8::from(matches!(vector, 2 | 8 | 18));
+            gate[5] = if matches!(vector, 3 | 4) { 0xee } else { 0x8e };
             gate[6..8].copy_from_slice(&((target >> 16) as u16).to_le_bytes());
             gate[8..12].copy_from_slice(&((target >> 32) as u32).to_le_bytes());
             ram.put(0x7000 + vector * 16, &gate);
@@ -646,7 +652,7 @@ pub fn smoke() -> Result<()> {
     assert_eq!(reason, 2, "expected supervisor-page protection fault");
     assert_eq!(vm.doorbell()?, 2);
     vm.complete_io()?;
-    assert_eq!(vm.regs()?.rip, 0x10542);
+    assert_eq!(vm.regs()?.rip, 0x10a02);
     assert_eq!(
         (vm.ram.u64(0x80a0), vm.ram.u64(0x80a8), vm.ram.u64(0x80b0)),
         (5, 0x11300, 0x8000),

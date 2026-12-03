@@ -65,6 +65,41 @@ _start:
 .org 0x380, 0x90
 fail:
     ud2
+.org 0x400, 0x90
+signal_handler:
+    cmpl $11, %edi
+    jne fail
+    cmpl $2, 8(%rsi)
+    jne fail
+    cmpq $0x20308, 16(%rsi)
+    jne fail
+    cmpq $7, 192(%rdx)
+    jne fail
+    cmpq $14, 200(%rdx)
+    jne fail
+    cmpq $0x20308, 216(%rdx)
+    jne fail
+    /* Edit REG_RIP in the original ucontext to skip the rejected store. */
+    movq $0x11500, 168(%rdx)
+    xorq %r12, %r12
+    xorq %r15, %r15
+    pxor %xmm15, %xmm15
+    ret
+.org 0x480, 0x90
+signal_restorer:
+    movl $15, %eax
+.org 0x4c0, 0x90
+    syscall
+    ud2
+.org 0x500, 0x90
+recovered:
+    cmpq %r15, 0x20300
+    jne fail
+    movl $60, %eax
+    xorl %edi, %edi
+.org 0x540, 0x90
+    syscall
+    ud2
 .data
     .asciz "/shared.txt"
 .org 0x100

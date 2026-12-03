@@ -35,6 +35,7 @@ pub trait GuestAbi: SyscallAbi {
     const SIGNAL_STACK_MIN: u64;
     const ADDRESS_LIMIT: u64;
     const INSTRUCTION_ALIGNMENT: u64;
+    const FAULT_ADDRESS_MASK: u64;
 }
 impl GuestAbi for Aarch64Abi {
     const ELF_MACHINE: u16 = 183;
@@ -42,6 +43,7 @@ impl GuestAbi for Aarch64Abi {
     const SIGNAL_STACK_MIN: u64 = 5120;
     const ADDRESS_LIMIT: u64 = 1 << 48;
     const INSTRUCTION_ALIGNMENT: u64 = 4;
+    const FAULT_ADDRESS_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 }
 impl GuestAbi for X86_64Abi {
     const ELF_MACHINE: u16 = 62;
@@ -49,6 +51,7 @@ impl GuestAbi for X86_64Abi {
     const SIGNAL_STACK_MIN: u64 = 2048;
     const ADDRESS_LIMIT: u64 = (1 << 47) - 4096;
     const INSTRUCTION_ALIGNMENT: u64 = 1;
+    const FAULT_ADDRESS_MASK: u64 = u64::MAX;
 }
 
 /// Capture before writing a result or translating arguments. Policy, tracing

@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use trames_execution::{Aarch64Abi, Aarch64State, SyscallEntry};
 use trames_kernel::clone::{ChildStartFor, CloneAbi, CloneFor};
+use trames_kernel::signal::{Actions, Fault, Inbox};
 use trames_memory::Memory;
+
+#[no_mangle]
+pub fn fault_queue_aarch64(fault: Fault, actions: &Actions, mask: u64, inbox: &Inbox) -> bool {
+    fault.queue(actions, mask, inbox)
+}
+#[no_mangle]
+pub fn baseline_fault_queue_aarch64(
+    fault: Fault,
+    actions: &Actions,
+    mask: u64,
+    inbox: &Inbox,
+) -> bool {
+    fault.queue_for::<Aarch64Abi>(actions, mask, inbox)
+}
 
 #[no_mangle]
 pub fn clone_import_aarch64(

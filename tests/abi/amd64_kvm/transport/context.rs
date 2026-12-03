@@ -56,14 +56,29 @@ pub(super) fn verify_profile() -> Result<()> {
     Ok(())
 }
 impl Vm {
+    pub fn fixture_kernel_fault(&self) -> Result<()> {
+        if self.pending_io.get() || self.regs()?.rip != 0x10202 {
+            return Err("kernel-fault fixture requires the accepted syscall point".into());
+        }
+        let mut regs = self.regs()?;
+        regs.rip = 0x10c00;
+        regs.rflags = 2;
+        call(&self.cpu, SET_REGS, pointer(&mut regs))?;
+        Ok(())
+    }
+
+    pub fn debug_status(&self) -> u64 {
+        self.ram.u64(0x80c0)
+    }
     pub fn xsave_buffer_bytes(&self) -> usize {
         self.xsave_bytes
     }
-    /// Only the accepted syscall mailbox is a complete user checkpoint.
-    /// An interrupted shim or fault handler must never be captured as a task.
+    /// Only completed syscall/user-exception mailboxes are full checkpoints.
+    /// An interrupted shim or a kernel fault must never be captured as a task.
     pub fn checkpoint_user(&self) -> Result<X86_64UserState> {
-        if self.pending_io.get() || self.regs()?.rip != 0x10202 {
-            return Err("user checkpoint requires a completed syscall OUT".into());
+        let rip = self.regs()?.rip;
+        if self.pending_io.get() || !matches!(rip, 0x10202 | 0x10a02) {
+            return Err("user checkpoint requires a completed syscall/exception OUT".into());
         }
         let mut special = Sregs::default();
         call(&self.cpu, GET_SREGS, pointer(&mut special))?;
@@ -88,7 +103,19 @@ impl Vm {
             fs_selector: special.fs.selector,
             gs_selector: special.gs.selector,
             // This shim accepts only the fixed 64-bit user CS/SS profile.
-            ..Default::default()
+            cs: if rip == 0x10a02 {
+                self.ram.u64(0x8090) as u16
+            } else {
+                0x33
+            },
+            ss: if rip == 0x10a02 {
+                self.ram.u64(0x8098) as u16
+            } else {
+                0x2b
+            },
+            trap: self.ram.u64(0x80b8),
+            error_code: self.ram.u64(0x80a0),
+            fault_address: special.cr2,
         })
     }
     /// Replace user state while retaining this worker's trusted kernel context.
@@ -113,9 +140,11 @@ impl Vm {
         let mut special = Sregs::default();
         call(&self.cpu, GET_SREGS, pointer(&mut special))?;
         let mut regs = self.regs()?;
-        if special.cs.selector != 8 || !matches!(regs.rip, 0x10000 | 0x10202) {
+        if special.cs.selector != 8 || !matches!(regs.rip, 0x10000 | 0x10202 | 0x10a02) {
             return Err("restore requires a trusted initial/syscall safe point".into());
         }
+        special.ss = segment(16, false);
+        special.cr2 = state.fault_address;
         special.fs = segment(0, false);
         special.fs.dpl = 3;
         special.fs.base = state.fs_base;
@@ -130,6 +159,16 @@ impl Vm {
         let bytes =
             unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&state.regs).cast(), 144) };
         self.ram.put(0x8000, bytes);
+        for (at, value) in [
+            (0x8090, u64::from(state.cs)),
+            (0x8098, u64::from(state.ss)),
+            (0x80a0, state.error_code),
+            (0x80a8, state.regs.rip),
+            (0x80b0, state.fault_address),
+            (0x80b8, state.trap),
+        ] {
+            self.ram.put(at, &value.to_le_bytes());
+        }
         regs.rip = 0x10202;
         regs.rsp = 0xa000;
         regs.rflags = 2;

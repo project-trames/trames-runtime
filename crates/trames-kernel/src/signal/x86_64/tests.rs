@@ -2,6 +2,64 @@
 use super::super::frame_copy_tests::Faults;
 use super::*;
 use trames_memory::{Memory, Permissions};
+#[test]
+fn page_exception_returns_to_original_memory_instead_of_guessing_from_the_pte_present_bit() {
+    use trames_memory::Access;
+    let mut state = state();
+    state.trap = 14;
+    state.error_code = 4; // same hardware error for a hole and PROT_NONE
+    state.fault_address = 0x1000;
+    assert_eq!(
+        classify_exception(&state, 0),
+        Some(Exception::PageFault {
+            address: 0x1000,
+            access: Access::Read,
+        })
+    );
+    let mut memory = Memory::default();
+    let hole = memory.check(0x1000, 1, Access::Read).unwrap_err();
+    assert_eq!(Fault::memory(state.regs.rip, &hole).code, 1);
+    memory
+        .map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions {
+                read: false,
+                write: false,
+                execute: false,
+            },
+        )
+        .unwrap();
+    let denied = memory.check(0x1000, 1, Access::Read).unwrap_err();
+    assert_eq!(Fault::memory(state.regs.rip, &denied).code, 2);
+    state.error_code |= 8; // RSVD: our own page tables are invalid
+    assert!(classify_exception(&state, 0).is_none());
+    state.trap = 8; // #DF must not become an ordinary user SIGSEGV
+    assert!(classify_exception(&state, 0).is_none());
+}
+#[test]
+fn x86_fault_inbox_keeps_all_address_bits_and_step_requires_the_cpu_bs_cause() {
+    let mut signals = Signals::default();
+    signals.actions.set(11, action());
+    assert!(signals.force_fault_for::<X86_64Abi>(Fault {
+        signal: 11,
+        code: 1,
+        address: 0xffff_ffff_ffff_ffff
+    }));
+    assert_eq!(signals.io.inbox.peek(11).unwrap().fault, Some(u64::MAX));
+    let mut state = state();
+    state.trap = 1;
+    assert!(classify_exception(&state, 0).is_none());
+    assert!(classify_exception(&state, 0x4001).is_none());
+    assert_eq!(
+        classify_exception(&state, 0x4000),
+        Some(Exception::Signal(Fault {
+            signal: 5,
+            code: 2,
+            address: state.regs.rip,
+        }))
+    );
+}
 fn frame() -> FrameState {
     Signals::default().pending_frame_state()
 }

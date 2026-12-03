@@ -1012,6 +1012,7 @@ dependencies = [
  "parking_lot",
  "trames-elf",
  "trames-execution",
+ "trames-kernel",
  "trames-memory",
  "trames-net",
  "trames-shared",

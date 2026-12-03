@@ -20,6 +20,10 @@ path = "../../tests/abi/task-aarch64-codegen.rs"
 crate-type = ["lib"]
 
 [[example]]
+name = "amd64-kvm-exceptions"
+path = "../../tests/abi/amd64-kvm-exceptions.rs"
+
+[[example]]
 name = "task-amd64-codegen"
 path = "../../tests/abi/task-amd64-codegen.rs"
 crate-type = ["lib"]

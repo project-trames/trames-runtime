@@ -35,6 +35,7 @@ path = "../../tests/abi/amd64-base-oracle.rs"
 
 [dev-dependencies]
 parking_lot = "=0.12.5"
+trames-kernel = { path = "../trames-kernel" }
 
 [[example]]
 name = "amd64-kvm-runtime"

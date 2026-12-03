@@ -15,6 +15,49 @@ pub const SIGINFO: usize = 312;
 const RESTORER: u64 = 0x0400_0000;
 const FIX_EFLAGS: u64 = 0x50dd5;
 
+/// A hardware #PF first returns to the original Memory admission path. The
+/// hardware P bit cannot distinguish an unmapped VMA from PROT_NONE, a missing
+/// hardware alias or a pending page. Only a permanent Memory error is a signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exception {
+    PageFault {
+        address: u64,
+        access: trames_memory::Access,
+    },
+    Signal(Fault),
+}
+/// Baseline long-mode user exceptions. None denotes an unsupported or internal
+/// condition, never permission to invent a guest SIGSEGV for a transport fault.
+pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<Exception> {
+    let pc = state.regs.rip;
+    let (signal, code, address) = match state.trap {
+        0 => (8, 1, pc),                                    // #DE: FPE_INTDIV
+        1 if debug_status & 0x400f == 0x4000 => (5, 2, pc), // #DB: DR6.BS, TRAP_TRACE
+        3 => (5, 128, 0),                                   // INT3: Linux force_sig, SI_KERNEL
+        6 => (4, 2, pc),                                    // #UD: ILL_ILLOPN
+        13 => (11, 128, 0),                                 // #GP: Linux force_sig, SI_KERNEL
+        14 if state.error_code & !0x17 == 0 && state.error_code & 4 != 0 => {
+            use trames_memory::Access;
+            return Some(Exception::PageFault {
+                address: state.fault_address,
+                access: if state.error_code & 16 != 0 {
+                    Access::Execute
+                } else if state.error_code & 2 != 0 {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+            });
+        }
+        _ => return None,
+    };
+    Some(Exception::Signal(Fault {
+        signal,
+        code,
+        address,
+    }))
+}
+
 /// These LP64 control layouts are shared; syscall numbers and minimum stack
 /// size are selected before entering the common retained-copy implementation.
 pub fn control_call(

@@ -5,11 +5,23 @@
 #include <asm/sigcontext.h>
 #include <asm/ucontext.h>
 #include <asm/unistd.h>
+#include <asm/siginfo.h>
 #define OFFSET(type, field, n) _Static_assert(offsetof(struct type, field) == n, #type "." #field)
 _Static_assert(sizeof(struct sigcontext) == 256, "sigcontext size");
 _Static_assert(sizeof(struct ucontext) == 304, "kernel ucontext size");
 _Static_assert(sizeof(struct _fpstate) == 512, "fxsave size");
 _Static_assert(sizeof(stack_t) == 24, "stack_t size");
+/* Android's sanitized UAPI renames the kernel structure, preserving layout. */
+#ifdef _KERNEL_NSIG
+#define raw_sigaction __kernel_sigaction
+#else
+#define raw_sigaction sigaction
+#endif
+_Static_assert(sizeof(struct raw_sigaction) == 32, "raw rt_sigaction size");
+OFFSET(raw_sigaction,sa_flags,8); OFFSET(raw_sigaction,sa_restorer,16); OFFSET(raw_sigaction,sa_mask,24);
+_Static_assert(sizeof(siginfo_t) == 128, "siginfo size");
+_Static_assert(offsetof(siginfo_t, si_code) == 8, "si_code offset");
+_Static_assert(offsetof(siginfo_t, si_addr) == 16, "si_addr offset");
 _Static_assert(MINSIGSTKSZ == 2048, "altstack min");
 _Static_assert(UC_SIGCONTEXT_SS == 2 && UC_STRICT_RESTORE_SS == 4, "uc flags");
 OFFSET(ucontext, uc_stack, 16); OFFSET(ucontext, uc_mcontext, 40); OFFSET(ucontext, uc_sigmask, 296);

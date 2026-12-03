@@ -86,6 +86,15 @@ if args.abi_tests:
                  'run_case ./linux-tests image::resource_tests::amd64_stack',
                  'run_case ./linux-tests vdso::']
 commands += ['./amd64-kvm-smoke smoke.bin', './amd64-kvm-context context.bin']
+run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-kvm-exceptions.S',
+     '-o', out / 'exceptions.o'])
+run([lld, '-flavor', 'gnu', '-m', 'elf_x86_64', '--image-base=0', '-Ttext=0x10000',
+     '--oformat=binary', '-e', '_start', '-o', bundle / 'exceptions.bin', out / 'exceptions.o'])
+run(['clang', '--target=x86_64-linux-gnu', '-ffreestanding', *includes, '-std=c11', '-Werror',
+     '-c', root / 'tests/abi/x86_64-signal.c', '-o', out / 'signal-uapi.o'])
+artifacts = cargo(['build', '-p', 'trames-kernel', '--example', 'amd64-kvm-exceptions'])
+shutil.copy2(artifacts['amd64-kvm-exceptions'], bundle / 'amd64-kvm-exceptions')
+commands += ['./amd64-kvm-exceptions exceptions.bin']
 if args.runtime:
     run(['clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-runtime-entry.S',
          '-o', out / 'runtime-user.o'])
@@ -102,6 +111,7 @@ if args.runtime:
                                     '}\n' + '\n'.join(commands) + '\n')
 (bundle / 'run-tests.sh').chmod(0o700)
 names = ['amd64-kvm-smoke', 'smoke.bin', 'amd64-kvm-context', 'context.bin', 'run-tests.sh']
+names += ['amd64-kvm-exceptions', 'exceptions.bin']
 if args.abi_tests:
     names += [name + '-tests' for name in ['execution', 'kernel', 'elf', 'linux']]
 if args.runtime:
