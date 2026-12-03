@@ -3,10 +3,11 @@
 .text
 .global _start
 _start:
-    movq %r15, 0x20300
+    movabsq $0x100000000, %rbx
+    movq %r15, 0x300(%rbx)
     movl $257, %eax
     movq $-100, %rdi
-    movl $0x20000, %esi
+    movq %rbx, %rsi
     movl $0x242, %edx
     movl $0600, %r10d
 .org 0x40, 0x90
@@ -16,7 +17,7 @@ _start:
     movq %rax, %r12
     movl $1, %eax
     movq %r12, %rdi
-    movl $0x20100, %esi
+    leaq 0x100(%rbx), %rsi
     movl $5, %edx
 .org 0x80, 0x90
     syscall
@@ -32,7 +33,7 @@ _start:
     jne fail
     xorl %eax, %eax
     movq %r12, %rdi
-    movl $0x20200, %esi
+    leaq 0x200(%rbx), %rsi
     movl $5, %edx
 .org 0x100, 0x90
     syscall
@@ -40,18 +41,18 @@ _start:
     jne fail
     movl $1, %eax
     movl $1, %edi
-    movl $0x20200, %esi
+    leaq 0x200(%rbx), %rsi
     movl $5, %edx
 .org 0x140, 0x90
     syscall
     cmpq $5, %rax
     jne fail
-    cmpl $0x6c6c6568, 0x20200
+    cmpl $0x6c6c6568, 0x200(%rbx)
     jne fail
-    cmpb $0x6f, 0x20204
+    cmpb $0x6f, 0x204(%rbx)
     jne fail
     movl $10, %eax
-    movl $0x20000, %edi
+    movq %rbx, %rdi
     movl $4096, %esi
     movl $1, %edx
 .org 0x1c0, 0x90
@@ -60,7 +61,7 @@ _start:
     jne fail
 .org 0x300, 0x90
     /* Must fault after Runtime mprotect changed the authoritative mapping. */
-    movq %r15, 0x20308
+    movq %r15, 0x308(%rbx)
     ud2
 .org 0x380, 0x90
 fail:
@@ -71,16 +72,17 @@ signal_handler:
     jne fail
     cmpl $2, 8(%rsi)
     jne fail
-    cmpq $0x20308, 16(%rsi)
+    movabsq $0x100000308, %rax
+    cmpq %rax, 16(%rsi)
     jne fail
     cmpq $7, 192(%rdx)
     jne fail
     cmpq $14, 200(%rdx)
     jne fail
-    cmpq $0x20308, 216(%rdx)
+    cmpq %rax, 216(%rdx)
     jne fail
     /* Edit REG_RIP in the original ucontext to skip the rejected store. */
-    movq $0x11500, 168(%rdx)
+    movq $0x400500, 168(%rdx)
     xorq %r12, %r12
     xorq %r15, %r15
     pxor %xmm15, %xmm15
@@ -93,11 +95,68 @@ signal_restorer:
     ud2
 .org 0x500, 0x90
 recovered:
-    cmpq %r15, 0x20300
+    cmpq %r15, 0x300(%rbx)
+    jne fail
+    movl $9, %eax
+    movabsq $0x400000000000, %rdi
+    movl $0x100000, %esi
+    movl $3, %edx
+    movl $0x100022, %r10d
+    movq $-1, %r8
+    xorl %r9d, %r9d
+.org 0x580, 0x90
+    syscall
+    cmpq %rdi, %rax
+    jne fail
+    movq %rax, %r13
+    movabsq $0xfacebeef12345678, %r14
+    movq %r14, (%r13)
+    movq %r14, 0xffff8(%r13)
+    movl $10, %eax
+    movq %r13, %rdi
+    movl $4096, %esi
+    movl $1, %edx
+.org 0x5c0, 0x90
+    syscall
+    testq %rax, %rax
+    jne fail
+    cmpq %r14, (%r13)
+    jne fail
+    cmpq %r14, 0xffff8(%r13)
+    jne fail
+    movl $11, %eax
+    movq %r13, %rdi
+    movl $0x100000, %esi
+.org 0x600, 0x90
+    syscall
+    testq %rax, %rax
+    jne fail
+    movl $9, %eax
+    movabsq $0x400000000000, %rdi
+    movl $0x100000, %esi
+    movl $3, %edx
+    movl $0x100022, %r10d
+    movq $-1, %r8
+    xorl %r9d, %r9d
+.org 0x640, 0x90
+    syscall
+    cmpq %rdi, %rax
+    jne fail
+    movq %rax, %r13
+    cmpq $0, (%r13)
+    jne fail
+    cmpq $0, 0xffff8(%r13)
+    jne fail
+    movl $11, %eax
+    movq %r13, %rdi
+    movl $0x100000, %esi
+.org 0x680, 0x90
+    syscall
+    testq %rax, %rax
     jne fail
     movl $60, %eax
     xorl %edi, %edi
-.org 0x540, 0x90
+.org 0x6c0, 0x90
     syscall
     ud2
 .data

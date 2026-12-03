@@ -14,6 +14,9 @@ trames-vfs = { path = "../trames-vfs" }
 [lints]
 workspace = true
 
+[dev-dependencies]
+trames-x86_64 = { path = "../trames-x86_64" }
+
 [[example]]
 name = "task-aarch64-codegen"
 path = "../../tests/abi/task-aarch64-codegen.rs"

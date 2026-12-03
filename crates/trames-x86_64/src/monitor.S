@@ -1,0 +1,169 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Relocatable private long-mode monitor. Transport maps it at VIRTUAL_BASE.
+ * All state/stack references are RIP-relative; user addresses are never fixed. */
+#include "layout.h"
+.set mailbox, _start + MAILBOX_OFFSET
+.set kernel_stack, _start + STACK_OFFSET
+.text
+.code64
+.global _start
+_start:
+    jmp resume
+
+.org 0x100, 0x90
+/* SYSCALL changes CS, RCX/R11 and flags, but does not switch RSP. */
+syscall_entry:
+    movq %rax, mailbox+0x0(%rip)
+    movq %rbx, mailbox+0x8(%rip)
+    movq %rcx, mailbox+0x10(%rip)
+    movq %rdx, mailbox+0x18(%rip)
+    movq %rsi, mailbox+0x20(%rip)
+    movq %rdi, mailbox+0x28(%rip)
+    movq %rbp, mailbox+0x30(%rip)
+    movq %rsp, mailbox+0x38(%rip)
+    movq %r8,  mailbox+0x40(%rip)
+    movq %r9,  mailbox+0x48(%rip)
+    movq %r10, mailbox+0x50(%rip)
+    movq %r11, mailbox+0x58(%rip)
+    movq %r12, mailbox+0x60(%rip)
+    movq %r13, mailbox+0x68(%rip)
+    movq %r14, mailbox+0x70(%rip)
+    movq %r15, mailbox+0x78(%rip)
+    movq %rcx, mailbox+0x80(%rip)
+    movq %r11, mailbox+0x88(%rip)
+    leaq kernel_stack(%rip), %rsp
+    cld
+    movb $1, %al
+.org 0x200, 0x90
+    outb %al, $0xf4
+resume:
+    pushq $0x2b
+    pushq mailbox+0x38(%rip)
+    pushq mailbox+0x88(%rip)
+    pushq $0x33
+    pushq mailbox+0x80(%rip)
+    /* No PCID/PGE: joined mapping edits take effect before returning to user mode. */
+    movq %cr3, %rax
+    movq %rax, %cr3
+    movq mailbox+0x0(%rip), %rax
+    movq mailbox+0x8(%rip), %rbx
+    movq mailbox+0x10(%rip), %rcx
+    movq mailbox+0x18(%rip), %rdx
+    movq mailbox+0x20(%rip), %rsi
+    movq mailbox+0x28(%rip), %rdi
+    movq mailbox+0x30(%rip), %rbp
+    movq mailbox+0x40(%rip), %r8
+    movq mailbox+0x48(%rip), %r9
+    movq mailbox+0x50(%rip), %r10
+    movq mailbox+0x58(%rip), %r11
+    movq mailbox+0x60(%rip), %r12
+    movq mailbox+0x68(%rip), %r13
+    movq mailbox+0x70(%rip), %r14
+    movq mailbox+0x78(%rip), %r15
+    iretq
+
+/* Normalize all architectural exception frames to vector,error,RIP,CS,
+ * RFLAGS,RSP,SS. Only the listed hardware exceptions push an error code. */
+.macro exception_vector number has_error=0
+.org 0x500 + 16 * \number, 0x90
+.if !\has_error
+    pushq $0
+.endif
+    pushq $\number
+    jmp exception_entry
+.endm
+exception_vector 0
+exception_vector 1
+exception_vector 2
+exception_vector 3
+exception_vector 4
+exception_vector 5
+exception_vector 6
+exception_vector 7
+exception_vector 8, 1
+exception_vector 9
+exception_vector 10, 1
+exception_vector 11, 1
+exception_vector 12, 1
+exception_vector 13, 1
+exception_vector 14, 1
+exception_vector 15
+exception_vector 16
+exception_vector 17, 1
+exception_vector 18
+exception_vector 19
+exception_vector 20
+exception_vector 21, 1
+exception_vector 22
+exception_vector 23
+exception_vector 24
+exception_vector 25
+exception_vector 26
+exception_vector 27
+exception_vector 28
+exception_vector 29, 1
+exception_vector 30, 1
+exception_vector 31
+
+.org 0x700, 0x90
+exception_entry:
+    /* Never overwrite user state with a half-entered/half-returned shim. */
+    cmpq $0x33, 24(%rsp)
+    jne internal_exception
+    movq %rax, mailbox+0x0(%rip)
+    movq %rbx, mailbox+0x8(%rip)
+    movq %rcx, mailbox+0x10(%rip)
+    movq %rdx, mailbox+0x18(%rip)
+    movq %rsi, mailbox+0x20(%rip)
+    movq %rdi, mailbox+0x28(%rip)
+    movq %rbp, mailbox+0x30(%rip)
+    movq %r8,  mailbox+0x40(%rip)
+    movq %r9,  mailbox+0x48(%rip)
+    movq %r10, mailbox+0x50(%rip)
+    movq %r11, mailbox+0x58(%rip)
+    movq %r12, mailbox+0x60(%rip)
+    movq %r13, mailbox+0x68(%rip)
+    movq %r14, mailbox+0x70(%rip)
+    movq %r15, mailbox+0x78(%rip)
+    movq 40(%rsp), %rax
+    movq %rax, mailbox+0x38(%rip)
+    movq 16(%rsp), %rax
+    movq %rax, mailbox+0x80(%rip)
+    movq %rax, mailbox+0xa8(%rip)
+    movq 32(%rsp), %rax
+    movq %rax, mailbox+0x88(%rip)
+    movq 24(%rsp), %rax
+    movq %rax, mailbox+0x90(%rip)
+    movq 48(%rsp), %rax
+    movq %rax, mailbox+0x98(%rip)
+    movq 8(%rsp), %rax
+    movq %rax, mailbox+0xa0(%rip)
+    movq (%rsp), %rax
+    movq %rax, mailbox+0xb8(%rip)
+    movq %cr2, %rax
+    movq %rax, mailbox+0xb0(%rip)
+    movq %dr6, %rax
+    movq %rax, mailbox+0xc0(%rip)
+    movq $0xffff0ff0, %rax
+    movq %rax, %dr6
+    leaq kernel_stack(%rip), %rsp
+    cld
+    movb $2, %al
+.org 0xa00, 0x90
+    outb %al, $0xf4
+    /* Host may restore any accepted user state via the normal IRETQ path.
+     * Without an accepted restore, do not silently repeat a faulting task. */
+    hlt
+
+.org 0xb00, 0x90
+internal_exception:
+    movb $0xef, %al
+    outb %al, $0xf4
+    hlt
+
+.org 0xc00, 0x90
+/* Test-only trusted fault site: prove a shim fault cannot become user state. */
+kernel_fault_fixture:
+    ud2
+
+.org 0x1000, 0

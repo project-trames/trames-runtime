@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Stopped-vCPU user checkpoints for the bounded experiment, not arbitrary exits.
 use super::*;
+const START: u64 = monitor::VIRTUAL_BASE;
+const RESUME: u64 = START + monitor::RESUME_OFFSET;
+const EXCEPTION: u64 = START + monitor::EXCEPTION_OFFSET;
 use trames_execution::{GuestAbi, X86_64Abi, X86_64FpState, X86_64UserState};
 
 // The transport buffer follows KVM's host XSAVE UAPI. Only the selected
@@ -57,11 +60,11 @@ pub(super) fn verify_profile() -> Result<()> {
 }
 impl Vm {
     pub fn fixture_kernel_fault(&self) -> Result<()> {
-        if self.pending_io.get() || self.regs()?.rip != 0x10202 {
+        if self.pending_io.get() || self.regs()?.rip != RESUME {
             return Err("kernel-fault fixture requires the accepted syscall point".into());
         }
         let mut regs = self.regs()?;
-        regs.rip = 0x10c00;
+        regs.rip = START + monitor::KERNEL_FAULT_OFFSET;
         regs.rflags = 2;
         call(&self.cpu, SET_REGS, pointer(&mut regs))?;
         Ok(())
@@ -77,7 +80,7 @@ impl Vm {
     /// An interrupted shim or a kernel fault must never be captured as a task.
     pub fn checkpoint_user(&self) -> Result<X86_64UserState> {
         let rip = self.regs()?.rip;
-        if self.pending_io.get() || !matches!(rip, 0x10202 | 0x10a02) {
+        if self.pending_io.get() || !matches!(rip, RESUME | EXCEPTION) {
             return Err("user checkpoint requires a completed syscall/exception OUT".into());
         }
         let mut special = Sregs::default();
@@ -103,12 +106,12 @@ impl Vm {
             fs_selector: special.fs.selector,
             gs_selector: special.gs.selector,
             // This shim accepts only the fixed 64-bit user CS/SS profile.
-            cs: if rip == 0x10a02 {
+            cs: if rip == EXCEPTION {
                 self.ram.u64(0x8090) as u16
             } else {
                 0x33
             },
-            ss: if rip == 0x10a02 {
+            ss: if rip == EXCEPTION {
                 self.ram.u64(0x8098) as u16
             } else {
                 0x2b
@@ -140,7 +143,7 @@ impl Vm {
         let mut special = Sregs::default();
         call(&self.cpu, GET_SREGS, pointer(&mut special))?;
         let mut regs = self.regs()?;
-        if special.cs.selector != 8 || !matches!(regs.rip, 0x10000 | 0x10202 | 0x10a02) {
+        if special.cs.selector != 8 || !matches!(regs.rip, START | RESUME | EXCEPTION) {
             return Err("restore requires a trusted initial/syscall safe point".into());
         }
         special.ss = segment(16, false);
@@ -169,8 +172,8 @@ impl Vm {
         ] {
             self.ram.put(at, &value.to_le_bytes());
         }
-        regs.rip = 0x10202;
-        regs.rsp = 0xa000;
+        regs.rip = RESUME;
+        regs.rsp = monitor::STACK_TOP;
         regs.rflags = 2;
         call(&self.cpu, SET_REGS, pointer(&mut regs))?;
         Ok(())

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared bounded KVM transport for the hardware experiments, not a product backend.
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs::{File, OpenOptions},
     io,
     mem::{offset_of, size_of},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr::NonNull,
+    rc::Rc,
 };
-use trames_execution::X86_64Registers;
+use trames_execution::{X86_64Registers, X86_64UserState};
+use trames_x86_64::{
+    monitor,
+    paging::{TablePage, Tables},
+};
 #[path = "transport/context.rs"]
 mod context;
 
@@ -222,13 +227,61 @@ fn segment(selector: u16, code: bool) -> Segment {
         ..Default::default()
     }
 }
+struct TablePool {
+    ram: Rc<Mapping>,
+    next: Cell<usize>,
+    free: RefCell<Vec<usize>>,
+    reused: Cell<usize>,
+}
+struct ControlPage {
+    pool: Rc<TablePool>,
+    at: usize,
+}
+impl TablePool {
+    fn allocate(self: &Rc<Self>) -> io::Result<ControlPage> {
+        let at = if let Some(at) = self.free.borrow_mut().pop() {
+            self.reused.set(self.reused.get() + 1);
+            at
+        } else {
+            let at = self.next.get();
+            if at > RAM - 4096 {
+                return Err(io::Error::other("bounded private table pool exhausted"));
+            }
+            self.next.set(at + 4096);
+            at
+        };
+        Ok(ControlPage {
+            pool: self.clone(),
+            at,
+        })
+    }
+}
+// SAFETY: aligned distinct 4 KiB offsets in a retained OS mapping. A slot is
+// recycled only after its owning table leaves the retired queue after a flush.
+// No Rust byte reference crosses KVM_RUN; all control writes are stopped-only.
+unsafe impl TablePage for ControlPage {
+    fn physical_address(&self) -> u64 {
+        self.at as u64
+    }
+    fn pointer(&self) -> NonNull<u64> {
+        // SAFETY: allocate checked the complete aligned page within RAM.
+        unsafe { NonNull::new_unchecked(self.pool.ram.pointer.as_ptr().add(self.at).cast()) }
+    }
+}
+impl Drop for ControlPage {
+    fn drop(&mut self) {
+        self.pool.free.borrow_mut().push(self.at);
+    }
+}
 // Field drop order matters: no live memory slot may outlive its backing.
 pub struct Vm {
     cpu: OwnedFd,
     _vm: OwnedFd,
     _kvm: File,
     run: Mapping,
-    ram: Mapping,
+    ram: Rc<Mapping>,
+    tables: RefCell<Tables<ControlPage>>,
+    table_pool: Rc<TablePool>,
     pending_io: Cell<bool>,
     xsave_bytes: usize,
     xsave2: bool,
@@ -306,14 +359,42 @@ impl Vm {
             pages: len / 4096,
         })
     }
-    pub fn user_page(&self, address: u64, physical: Option<(u64, bool, bool)>) {
-        assert!(address.is_multiple_of(4096) && (0x11000..0x200000).contains(&address));
-        let entry = physical.map_or(0, |(gpa, write, execute)| {
-            assert!(gpa >= RAM as u64 && gpa.is_multiple_of(4096));
-            gpa | 5 | (u64::from(write) << 1) | (u64::from(!execute) << 63)
-        });
-        self.ram
-            .put(0x4000 + address as usize / 4096 * 8, &entry.to_le_bytes());
+    pub fn user_page(&self, address: u64, physical: Option<(u64, bool, bool)>) -> Result<()> {
+        assert!(
+            !self.pending_io.get(),
+            "complete OUT before changing its table generation"
+        );
+        let mut tables = self.tables.borrow_mut();
+        // SAFETY: owning thread, stopped vCPU. The monitor flushes CR3 before
+        // every user entry. Canonical storage is retained by the caller.
+        unsafe {
+            if let Some((gpa, write, execute)) = physical {
+                assert!(gpa >= RAM as u64);
+                tables.map_user(address, gpa, write, execute, || self.table_pool.allocate())?;
+            } else {
+                tables.unmap_user(address);
+            }
+        }
+        Ok(())
+    }
+    pub fn clear_user_pages(&self) {
+        assert!(
+            !self.pending_io.get(),
+            "complete OUT before changing its table generation"
+        );
+        // SAFETY: same stopped root, with CR3 flush before the next user entry.
+        unsafe {
+            self.tables.borrow_mut().clear_users();
+        }
+    }
+    pub fn table_pages(&self) -> usize {
+        self.tables.borrow().table_pages()
+    }
+    pub fn table_allocations(&self) -> (usize, usize) {
+        (
+            (self.table_pool.next.get() - 0x20000) / 4096,
+            self.table_pool.reused.get(),
+        )
     }
     pub fn user_state(&self) -> X86_64Registers {
         // SAFETY: owning stopped vCPU, initialized aligned plain-u64 mailbox.
@@ -332,8 +413,8 @@ impl Vm {
     pub fn restart(&self, marker: u64) -> Result<()> {
         assert!(!self.pending_io.get(), "complete the old task's OUT first");
         let mut regs = Regs {
-            rip: 0x10000,
-            rsp: 0xa000,
+            rip: monitor::VIRTUAL_BASE,
+            rsp: monitor::STACK_TOP,
             rflags: 2,
             r15: marker,
             ..Default::default()
@@ -345,8 +426,47 @@ impl Vm {
         context::verify_profile()?;
         assert!((0x1382..=0x2000).contains(&image.len()));
         // Allocate first so every constructor failure drops VM handles first.
-        let ram = Mapping::new(RAM, -1, 0x22)?;
+        assert_eq!(
+            &image[..monitor::CODE_SIZE as usize],
+            monitor::image(),
+            "use the library monitor"
+        );
+        let ram = Rc::new(Mapping::new(RAM, -1, 0x22)?);
         ram.put(0x10000, image);
+        let table_pool = Rc::new(TablePool {
+            ram: ram.clone(),
+            next: Cell::new(0x20000),
+            free: RefCell::default(),
+            reused: Cell::new(0),
+        });
+        // SAFETY: new private pages cannot be reached by a running vCPU.
+        let mut tables = unsafe { Tables::new(table_pool.allocate()?, 36)? };
+        for (offset, gpa, write, execute) in [
+            (0, 0x10000, false, true),
+            (0x5000, 0x5000, false, false),
+            (0x6000, 0x6000, false, false),
+            (0x7000, 0x7000, false, false),
+            (0x8000, 0x8000, true, false),
+            (0x9000, 0x9000, true, false),
+            (0xb000, 0xb000, true, false),
+        ] {
+            unsafe {
+                tables.map_supervisor(
+                    monitor::VIRTUAL_BASE + offset,
+                    gpa,
+                    write,
+                    execute,
+                    || table_pool.allocate(),
+                )?;
+            }
+        }
+        // Explicit fixture aliases only; Runtime clears them before entering
+        // its canonical Memory. No other private GPA is exposed to user mode.
+        for (va, write, execute) in [(0x11000, false, true), (0x12000, true, false)] {
+            unsafe {
+                tables.map_user(va, va, write, execute, || table_pool.allocate())?;
+            }
+        }
         let kvm = OpenOptions::new().read(true).write(true).open("/dev/kvm")?;
         assert_eq!(call(&kvm, IO, 0)?, 12, "KVM API");
         for capability in [3, 4, 55, 136] {
@@ -410,20 +530,9 @@ impl Vm {
         }
         cpuid.count = 4;
         call(&cpu, 0x4008_ae90, pointer(&mut cpuid))?;
-        // 4 KiB leaves; parent U/S bits allow only the explicitly user leaves.
-        for (at, next) in [(0x1000, 0x2000), (0x2000, 0x3000), (0x3000, 0x4000)] {
-            ram.put(at, &(next as u64 | 7).to_le_bytes());
-        }
-        for page in 1..512u64 {
-            let address = page * 4096;
-            let flags = match address {
-                0x10000 => 1,
-                0x11000 => 5,
-                0x12000 => 7 | 1 << 63,
-                _ => 3 | 1 << 63,
-            };
-            ram.put(0x4000 + page as usize * 8, &(address | flags).to_le_bytes());
-        }
+        let tss = monitor::VIRTUAL_BASE + 0x6000;
+        let tss_descriptor =
+            103 | ((tss & 0x00ff_ffff) << 16) | (0x8b << 40) | ((tss >> 24 & 0xff) << 56);
         for (i, desc) in [
             0,
             0x00af_9b00_0000_ffffu64,
@@ -432,22 +541,22 @@ impl Vm {
             0,
             0x00cf_f300_0000_ffff,
             0x00af_fb00_0000_ffff,
-            0x0000_8b00_6000_0067,
-            0,
+            tss_descriptor,
+            tss >> 32,
         ]
         .into_iter()
         .enumerate()
         {
             ram.put(0x5000 + i * 8, &desc.to_le_bytes());
         }
-        ram.put(0x6004, &0xa000u64.to_le_bytes());
-        ram.put(0x6024, &0xc000u64.to_le_bytes()); // IST1 for NMI/#DF/#MC
+        ram.put(0x6004, &monitor::STACK_TOP.to_le_bytes());
+        ram.put(0x6024, &monitor::IST_TOP.to_le_bytes()); // IST1 for NMI/#DF/#MC
         ram.put(0x6066, &104u16.to_le_bytes()); // no user I/O bitmap
         for vector in 0..256 {
             let target: u64 = if vector < 32 {
-                0x10500 + vector as u64 * 16
+                monitor::VIRTUAL_BASE + 0x500 + vector as u64 * 16
             } else {
-                0x10b00
+                monitor::VIRTUAL_BASE + monitor::INTERNAL_OFFSET
             };
             let mut gate = [0u8; 16];
             gate[0..2].copy_from_slice(&(target as u16).to_le_bytes());
@@ -468,7 +577,7 @@ impl Vm {
         special.fs.dpl = 3;
         special.gs = special.fs;
         special.tr = Segment {
-            base: 0x6000,
+            base: tss,
             limit: 103,
             selector: 0x38,
             kind: 11,
@@ -480,17 +589,17 @@ impl Vm {
             ..Default::default()
         };
         special.gdt = Dtable {
-            base: 0x5000,
+            base: monitor::VIRTUAL_BASE + 0x5000,
             limit: 71,
             ..Default::default()
         };
         special.idt = Dtable {
-            base: 0x7000,
+            base: monitor::VIRTUAL_BASE + 0x7000,
             limit: 4095,
             ..Default::default()
         };
         special.cr0 = 0x8001_0033; // PG/WP/NE/ET/MP/PE
-        special.cr3 = 0x1000;
+        special.cr3 = tables.root_address();
         special.cr4 = 0x620; // PAE/OSFXSR/OSXMMEXCPT, no XSAVE
         special.efer = 0xd01; // SCE/LME/LMA/NXE
         call(&cpu, SET_SREGS, pointer(&mut special))?;
@@ -506,7 +615,7 @@ impl Vm {
                 Msr {
                     index: 0xc000_0082,
                     reserved: 0,
-                    value: 0x10100,
+                    value: monitor::VIRTUAL_BASE + monitor::SYSCALL_OFFSET,
                 },
                 Msr {
                     index: 0xc000_0084,
@@ -529,22 +638,44 @@ impl Vm {
             r13: 0xdd,
             r14: 0xee,
             r15: 0xff,
-            rip: 0x10000,
-            rsp: 0xa000,
+            rip: monitor::VIRTUAL_BASE,
+            rsp: monitor::STACK_TOP,
             rflags: 2,
             ..Default::default()
         };
         call(&cpu, SET_REGS, pointer(&mut regs))?;
-        Ok(Self {
+        let vm = Self {
             cpu,
             _vm: vm,
             _kvm: kvm,
             run,
             ram,
+            tables: RefCell::new(tables),
+            table_pool,
             pending_io: Cell::new(false),
             xsave_bytes,
             xsave2,
-        })
+        };
+        let mut user = X86_64UserState::for_exec(0x11000, 0x13000);
+        [
+            user.regs.rdi,
+            user.regs.rsi,
+            user.regs.rdx,
+            user.regs.r10,
+            user.regs.r8,
+            user.regs.r9,
+        ] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        [
+            user.regs.rbx,
+            user.regs.rbp,
+            user.regs.r12,
+            user.regs.r13,
+            user.regs.r14,
+            user.regs.r15,
+        ] = [0xbb, 0xbc, 0xcc, 0xdd, 0xee, 0xff];
+        vm.restore_user(&user)?;
+        vm.restart(0)?;
+        Ok(vm)
     }
     pub fn regs(&self) -> Result<Regs> {
         let mut regs = Regs::default();
@@ -577,6 +708,19 @@ impl Vm {
             "I/O completion must return EINTR"
         );
         self.pending_io.set(false);
+        let rip = self.regs()?.rip;
+        if [
+            monitor::VIRTUAL_BASE + monitor::RESUME_OFFSET,
+            monitor::VIRTUAL_BASE + monitor::EXCEPTION_OFFSET,
+        ]
+        .contains(&rip)
+        {
+            // SAFETY: an accepted user exit proves the monitor passed the CR3
+            // flush before IRETQ. The vCPU is stopped after I/O completion.
+            unsafe {
+                self.tables.borrow_mut().after_flush();
+            }
+        }
         Ok(())
     }
     pub fn doorbell(&self) -> Result<u8> {
@@ -623,7 +767,10 @@ pub fn smoke() -> Result<()> {
         assert_eq!(vm.doorbell()?, 1);
         // Complete pending OUT before reading or changing the user context.
         vm.complete_io()?;
-        assert_eq!(vm.regs()?.rip, 0x10202);
+        assert_eq!(
+            vm.regs()?.rip,
+            monitor::VIRTUAL_BASE + monitor::RESUME_OFFSET
+        );
         // SAFETY: stopped vCPU, aligned initialized plain-u64 wire context.
         let user = unsafe {
             std::ptr::read(
@@ -652,10 +799,13 @@ pub fn smoke() -> Result<()> {
     assert_eq!(reason, 2, "expected supervisor-page protection fault");
     assert_eq!(vm.doorbell()?, 2);
     vm.complete_io()?;
-    assert_eq!(vm.regs()?.rip, 0x10a02);
+    assert_eq!(
+        vm.regs()?.rip,
+        monitor::VIRTUAL_BASE + monitor::EXCEPTION_OFFSET
+    );
     assert_eq!(
         (vm.ram.u64(0x80a0), vm.ram.u64(0x80a8), vm.ram.u64(0x80b0)),
-        (5, 0x11300, 0x8000),
+        (5, 0x11310, monitor::MAILBOX_ADDRESS),
         "user present/read #PF and exact RIP/CR2"
     );
     assert_eq!(

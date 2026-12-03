@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+trames-x86_64 = { path = "../trames-x86_64" }
+
 [[example]]
 name = "amd64-kvm-smoke"
 path = "../../tests/abi/amd64-kvm-smoke.rs"

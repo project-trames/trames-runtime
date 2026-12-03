@@ -25,6 +25,7 @@ mod runtime {
     };
     use std::{
         alloc::{alloc_zeroed, dealloc, Layout},
+        collections::BTreeMap,
         ptr::NonNull,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -39,13 +40,26 @@ mod runtime {
     use trames_linux::{CapturedOutput, Linux, SyscallReturn};
     use trames_memory::{
         parallel::{Registry, View},
-        Access, HardwareStorage, HardwareWriteFrame, Memory, MemoryError, Permissions, PAGE_SIZE,
+        Access, CpuMemory, HardwareStorage, HardwareWriteFrame, Memory, MemoryError, Permissions,
+        PAGE_SIZE,
     };
 
     const BASE: u64 = 0x200000;
     const BYTES: usize = 64 * 1024;
+    const TEXT: u64 = 0x400000;
+    const DATA: u64 = 0x100000000;
+    const STACK_TOP: u64 = 0x7fff_ffff_e000;
+    const MAP_ADDRESS: u64 = 0x4000_0000_0000;
+    const MAP_SIZE: usize = 0x100000;
     const CALLS: [u32; 6] = [257, 1, 8, 0, 1, 10];
-    const SITES: [u64; 6] = [0x11040, 0x11080, 0x110c0, 0x11100, 0x11140, 0x111c0];
+    const SITES: [u64; 6] = [
+        TEXT + 0x40,
+        TEXT + 0x80,
+        TEXT + 0xc0,
+        TEXT + 0x100,
+        TEXT + 0x140,
+        TEXT + 0x1c0,
+    ];
 
     /// One VM's byte-borrow gate, only at host leases and KVM entry. Original
     /// Memory region guards still synchronize host accesses to shared objects.
@@ -188,66 +202,59 @@ mod runtime {
         }
         bytes
     }
-    fn bind(
+    fn bind_page(
         vm: &Vm,
         arena: &Arc<Arena>,
         view: &View,
-        ranges: &[(u64, u64, Permissions)],
-    ) -> Result<Vec<Binding>> {
-        let mut bindings = Vec::new();
-        for &(start, end, permissions) in ranges {
-            for address in (start..end).step_by(4096) {
-                // A writable PTE must first cross Memory's normal COW/resident
-                // admission boundary. Exporting only Read would corrupt a fork.
-                let access = if permissions.write {
-                    Access::Write
-                } else if permissions.execute {
-                    Access::Execute
-                } else {
-                    Access::Read
-                };
-                // SAFETY: sole frozen hardware View; joined mutation occurs only
-                // after CPU stop, dirty publication, PTE retirement and View drop.
-                let (storage, info) = unsafe {
-                    view.export_hardware_page(address, access, |bytes| arena.page(bytes))?
-                };
-                // A GPA belongs to this VM's registered backing, not just to
-                // an integer address range. Foreign exports require an import.
-                let offset = storage
-                    .physical_address()
-                    .checked_sub(BASE)
-                    .filter(|offset| *offset < BYTES as u64)
-                    .ok_or("foreign hardware GPA")? as usize;
-                // SAFETY: checked offset within the retained allocation; only
-                // compare raw addresses, without borrowing live guest bytes.
-                let expected = unsafe { arena.backing.pointer.as_ptr().add(offset) };
-                if storage.pointer() != expected {
-                    return Err("foreign VM storage requires an explicit import".into());
-                }
-                assert_eq!(info.permissions, permissions);
-                assert!(!permissions.write || info.writable);
-                vm.user_page(
-                    address,
-                    Some((
-                        storage.physical_address(),
-                        permissions.write,
-                        permissions.execute,
-                    )),
-                );
-                let write = permissions
-                    .write
-                    .then(|| view.hardware_write_frame(address))
-                    .transpose()?;
-                let read_only = (!permissions.write).then(|| physical_snapshot(storage.as_ref()));
-                bindings.push(Binding {
-                    address,
-                    storage,
-                    write,
-                    read_only,
-                });
-            }
+        address: u64,
+        access: Access,
+    ) -> Result<Binding> {
+        // SAFETY: sole frozen hardware View; joined mutation occurs only
+        // after CPU stop, dirty publication, PTE retirement and View drop.
+        let (storage, info) =
+            unsafe { view.export_hardware_page(address, access, |bytes| arena.page(bytes))? };
+        // A GPA belongs to this VM's registered backing, not just to
+        // an integer address range. Foreign exports require an import.
+        let offset = storage
+            .physical_address()
+            .checked_sub(BASE)
+            .filter(|offset| *offset < BYTES as u64)
+            .ok_or("foreign hardware GPA")? as usize;
+        // SAFETY: checked offset within the retained allocation; only
+        // compare raw addresses, without borrowing live guest bytes.
+        let expected = unsafe { arena.backing.pointer.as_ptr().add(offset) };
+        if storage.pointer() != expected {
+            return Err("foreign VM storage requires an explicit import".into());
         }
-        Ok(bindings)
+        let permissions = info.permissions;
+        assert!(permissions.read, "baseline x86 mappings have implicit read");
+
+        let write = info
+            .writable
+            .then(|| view.hardware_write_frame(address))
+            .transpose()?;
+        let read_only = (!permissions.write).then(|| physical_snapshot(storage.as_ref()));
+        vm.user_page(
+            address,
+            Some((
+                storage.physical_address(),
+                info.writable,
+                permissions.execute,
+            )),
+        )?;
+        Ok(Binding {
+            address,
+            storage,
+            write,
+            read_only,
+        })
+    }
+    fn allowed(p: Permissions, access: Access) -> bool {
+        match access {
+            Access::Read => p.read,
+            Access::Write => p.write,
+            Access::Execute => p.execute,
+        }
     }
     fn execute(
         vm: &Vm,
@@ -255,7 +262,7 @@ mod runtime {
         memory: &mut Memory,
         linux: &mut Linux,
         marker: u64,
-    ) -> Result<(u64, usize, usize)> {
+    ) -> Result<(u64, usize, usize, usize)> {
         let mut registry = Registry::default();
         registry.use_hardware();
         let mut output = CapturedOutput::default();
@@ -263,7 +270,7 @@ mod runtime {
         let mut data_gpa = 0;
         let mut read_only_dirty = 0;
         let mut published_writes = 0;
-        let original_code = memory.read_array::<4096>(0x11000)?;
+        let original_code = memory.read_array::<4096>(TEXT)?;
         let mut protected_data = None;
         let mut fault_state = None;
         let mut signal_returned = false;
@@ -271,14 +278,19 @@ mod runtime {
         signals.actions.set(
             11,
             Action {
-                handler: 0x11400,
+                handler: TEXT + 0x400,
                 flags: 0x0400_0004,
-                restorer: 0x11480,
+                restorer: TEXT + 0x480,
                 mask: 0,
             },
         );
+        let mapped_baseline = memory.mapped_bytes();
+        let mut remembered = BTreeMap::<u64, Access>::new();
+        let mut internal_faults = 0usize;
+        let mut logical_trap = (0, 0, 0);
+        vm.clear_user_pages();
         vm.restart(marker)?;
-        let mut initial = X86_64UserState::for_exec(0x11000, 0x13000);
+        let mut initial = X86_64UserState::for_exec(TEXT, STACK_TOP);
         initial.regs.r15 = marker;
         initial.regs.rbp = 0xfeed;
         initial.fp.0[..2].copy_from_slice(&0x0b7fu16.to_le_bytes());
@@ -287,54 +299,117 @@ mod runtime {
         vm.restore_user(&initial)?;
         loop {
             memory.prepare_hardware()?;
-            let ranges = memory.regions();
             let mut view = memory
                 .parallel_view(&mut registry)
                 .ok_or("parallel hardware admission failed")?;
             view.enable_hardware();
-            let bindings = bind(vm, arena, &view, &ranges)?;
-            let kind = {
-                let _execution = arena.gate.execute();
-                assert_eq!(vm.step()?, 2, "expected syscall or reported fault");
-                let kind = vm.doorbell()?;
-                vm.complete_io()?;
-                kind
-            };
-            let dirty = arena.slot.dirty_pages()?;
-            for binding in &bindings {
-                if let Some(before) = &binding.read_only {
-                    assert_eq!(&physical_snapshot(binding.storage.as_ref()), before,
-                        "actual read-only hardware bytes must remain unchanged, including immutable exports");
-                }
-                let page = (binding.storage.physical_address() - BASE) as usize / 4096;
-                if dirty[page / 64] & (1 << (page % 64)) != 0 {
-                    // A writable EPT backing can be conservatively dirty even
-                    // for a read-only guest PTE. Only Memory's authoritative
-                    // writable bindings can acquire a publication token.
-                    if let Some(token) = binding.write.clone() {
-                        view.mark_hardware_frame_write(token)?;
-                        published_writes += 1;
-                    } else {
-                        read_only_dirty += 1;
+            let mut bindings = Vec::<Binding>::new();
+            for (address, prior) in remembered.clone() {
+                let info = match view.hardware_page_info(address) {
+                    Ok(info) => info,
+                    Err(MemoryError::Unmapped(_)) => {
+                        remembered.remove(&address);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let p = info.permissions;
+                let access = if allowed(p, prior) {
+                    prior
+                } else if p.read {
+                    Access::Read
+                } else if p.write {
+                    Access::Write
+                } else if p.execute {
+                    Access::Execute
+                } else {
+                    continue;
+                };
+                bindings.push(bind_page(vm, arena, &view, address, access)?);
+            }
+            let mut retired = Vec::<Binding>::new();
+            let (kind, mut user) = loop {
+                let kind = {
+                    let _execution = arena.gate.execute();
+                    assert_eq!(vm.step()?, 2, "expected syscall or reported fault");
+                    let kind = vm.doorbell()?;
+                    vm.complete_io()?;
+                    kind
+                };
+                let mut user = vm.checkpoint_user()?;
+                // An accepted user exit proves the preceding IRETQ passed the
+                // CR3 flush, so replaced old physical bindings may retire now.
+                retired.clear();
+                let dirty = arena.slot.dirty_pages()?;
+                for binding in &bindings {
+                    if let Some(before) = &binding.read_only {
+                        assert_eq!(
+                            &physical_snapshot(binding.storage.as_ref()),
+                            before,
+                            "actual read-only hardware bytes must remain unchanged"
+                        );
+                    }
+                    let page = (binding.storage.physical_address() - BASE) as usize / 4096;
+                    if dirty[page / 64] & (1 << (page % 64)) != 0 {
+                        if let Some(token) = binding.write.clone() {
+                            view.mark_hardware_frame_write(token)?;
+                            published_writes += 1;
+                        } else {
+                            read_only_dirty += 1;
+                        }
                     }
                 }
-                if binding.address == 0x20000 {
+                if kind == 2 {
+                    if let Some(Exception::PageFault { address, access }) =
+                        x86_64::classify_exception(&user, vm.debug_status())
+                    {
+                        // The original frozen Memory chooses access, residence
+                        // and COW; a missing shadow PTE is not a guest signal.
+                        if view.check(address, 1, access).is_ok() {
+                            let base = address & !(PAGE_SIZE - 1);
+                            let binding = bind_page(vm, arena, &view, base, access)?;
+                            if let Some(index) = bindings.iter().position(|old| old.address == base)
+                            {
+                                let old = &bindings[index];
+                                assert!(
+                                    old.storage.physical_address()
+                                        != binding.storage.physical_address()
+                                        || old.write.is_some() != binding.write.is_some(),
+                                    "fault on an already current readable mapping"
+                                );
+                                retired.push(std::mem::replace(&mut bindings[index], binding));
+                            } else {
+                                bindings.push(binding);
+                            }
+                            remembered.insert(base, access);
+                            internal_faults += 1;
+                            // Handled shadow faults must not leak into the
+                            // task's last Linux trap/error/CR2 signal metadata.
+                            (user.trap, user.error_code, user.fault_address) = logical_trap;
+                            vm.restore_user(&user)?;
+                            continue;
+                        }
+                    }
+                    logical_trap = (user.trap, user.error_code, user.fault_address);
+                }
+                break (kind, user);
+            };
+            for binding in &bindings {
+                if binding.address == DATA {
                     data_gpa = binding.storage.physical_address();
                 }
-                // No stale physical owner/PTE may survive joined COW/mprotect.
-                vm.user_page(binding.address, None);
+                vm.user_page(binding.address, None)?;
             }
-            let mut user = vm.checkpoint_user()?;
             drop(bindings);
             drop(view);
             memory.commit_parallel()?;
             assert_eq!(
-                memory.read_array::<4096>(0x11000)?,
+                memory.read_array::<4096>(TEXT)?,
                 original_code,
                 "a conservative dirty bit must not conceal changed RX bytes"
             );
             assert_eq!(
-                memory.read_u64(0x20300)?,
+                memory.read_u64(DATA + 0x300)?,
                 marker,
                 "hardware stores must be canonical immediately"
             );
@@ -342,11 +417,11 @@ mod runtime {
                 assert_eq!(calls, CALLS.len());
                 assert_eq!(
                     vm.fault(),
-                    (7, 0x11300, 0x20308),
+                    (7, TEXT + 0x300, DATA + 0x308),
                     "mprotect must revoke the cached writable translation"
                 );
                 assert_eq!(
-                    memory.read_array::<4096>(0x20000)?,
+                    memory.read_array::<4096>(DATA)?,
                     protected_data.ok_or("missing accepted mprotect snapshot")?,
                     "faulting user store must leave the entire read-only page unchanged"
                 );
@@ -364,7 +439,10 @@ mod runtime {
                     .check(address, 1, access)
                     .expect_err("original Memory revoked write");
                 let fault = Fault::memory(user.regs.rip, &error);
-                assert_eq!((fault.signal, fault.code, fault.address), (11, 2, 0x20308));
+                assert_eq!(
+                    (fault.signal, fault.code, fault.address),
+                    (11, 2, DATA + 0x308)
+                );
                 fault_state = Some(user.clone());
                 assert!(signals.force_fault_for::<X86_64Abi>(fault));
                 let (sig, shared) = signals
@@ -384,8 +462,11 @@ mod runtime {
             assert_eq!(kind, 1);
             if let Some(saved) = &fault_state {
                 if !signal_returned {
-                    let entry = user.syscall_entry(0x114c0);
-                    assert_eq!((entry.dispatch_number(), entry.resume_pc), (15, 0x114c2));
+                    let entry = user.syscall_entry(TEXT + 0x4c0);
+                    assert_eq!(
+                        (entry.dispatch_number(), entry.resume_pc),
+                        (15, TEXT + 0x4c2)
+                    );
                     assert_eq!((user.regs.r12, user.regs.r15), (0, 0), "guest handler ran");
                     assert_eq!(
                         user.fp,
@@ -397,14 +478,21 @@ mod runtime {
                     let _ = returned.progress(&mut frame, &mut user, memory)?;
                     signals.commit_pending_frame(frame);
                     assert_eq!((signals.frames, signals.mask), (0, 0));
-                    assert_eq!((user.regs.rip, user.regs.rsp), (0x11500, 0x13000));
+                    assert_eq!((user.regs.rip, user.regs.rsp), (TEXT + 0x500, STACK_TOP));
                     assert_eq!(user.fp, saved.fp);
                     signal_returned = true;
                     vm.restore_user(&user)?;
                     continue;
                 }
-                let entry = user.syscall_entry(0x11540);
-                assert_eq!((entry.dispatch_number(), entry.resume_pc), (60, 0x11542));
+                let stage = calls - CALLS.len();
+                let sites = [0x580, 0x5c0, 0x600, 0x640, 0x680, 0x6c0];
+                let numbers = [9, 10, 11, 9, 11, 60];
+                assert!(stage < sites.len());
+                let entry = user.syscall_entry(TEXT + sites[stage]);
+                assert_eq!(
+                    (entry.dispatch_number(), entry.resume_pc),
+                    (numbers[stage], TEXT + sites[stage] + 2)
+                );
                 assert_eq!(
                     (user.regs.r12, user.regs.r15, user.regs.rbp),
                     (saved.regs.r12, marker, 0xfeed)
@@ -412,14 +500,34 @@ mod runtime {
                 assert_eq!(user.fp, saved.fp);
                 assert_eq!(
                     (user.trap, user.error_code, user.fault_address),
-                    (14, 7, 0x20308)
+                    (14, 7, DATA + 0x308)
                 );
-                assert_eq!(
-                    linux.dispatch_entry(7, entry, memory, &mut output),
-                    SyscallReturn::Exit(0)
-                );
-                calls += 1;
-                break;
+                match linux.dispatch_entry(7, entry, memory, &mut output) {
+                    SyscallReturn::Exit(code) => {
+                        assert_eq!((stage, code), (5, 0));
+                        calls += 1;
+                        break;
+                    }
+                    SyscallReturn::Return(value) => {
+                        assert_eq!(value, if numbers[stage] == 9 { MAP_ADDRESS } else { 0 });
+                        if numbers[stage] == 9 {
+                            assert_eq!(memory.mapped_bytes(), mapped_baseline + MAP_SIZE);
+                        } else if numbers[stage] == 11 {
+                            assert_eq!(memory.mapped_bytes(), mapped_baseline);
+                            assert!(matches!(
+                                memory.check(MAP_ADDRESS, 1, Access::Read),
+                                Err(MemoryError::Unmapped(_))
+                            ));
+                        }
+                        calls += 1;
+                        user.set_syscall_result(value);
+                        vm.restore_user(&user)?;
+                        continue;
+                    }
+                    SyscallReturn::Deferred => {
+                        return Err("unexpected deferred mmap fixture".into())
+                    }
+                }
             }
             assert!(calls < CALLS.len());
             let entry = user.syscall_entry(SITES[calls]);
@@ -435,23 +543,27 @@ mod runtime {
                 _ => assert_eq!(value, 0),
             }
             if calls == 5 {
-                protected_data = Some(memory.read_array::<4096>(0x20000)?);
+                protected_data = Some(memory.read_array::<4096>(DATA)?);
             }
             calls += 1;
             user.set_syscall_result(value);
             vm.restore_user(&user)?;
         }
         assert!(
+            internal_faults >= 3,
+            "code, data and stack must enter real demand faults"
+        );
+        assert!(
             signal_returned,
             "the real handler and rt_sigreturn must finish"
         );
-        assert_eq!(memory.read_array::<5>(0x20200)?, *b"hello");
+        assert_eq!(memory.read_array::<5>(DATA + 0x200)?, *b"hello");
         assert_eq!(output.stdout.read(5), b"hello");
         assert!(
             published_writes > 0,
             "actual writable KVM dirty bits must enter Runtime publication"
         );
-        Ok((data_gpa, calls, read_only_dirty))
+        Ok((data_gpa, calls, read_only_dirty, internal_faults))
     }
     pub fn run() -> Result<()> {
         let args: Vec<_> = std::env::args().collect();
@@ -461,32 +573,45 @@ mod runtime {
         )?;
         let elf = std::fs::read(args.get(2).ok_or("missing user ELF")?)?;
         let mut image = trames_elf::load_for::<X86_64Abi>(&elf, 8 * 1024 * 1024)?;
-        assert_eq!(image.entry, 0x11000);
-        image.memory.map(0x12000, PAGE_SIZE, Permissions::RW)?;
+        assert_eq!(image.entry, TEXT);
+        image
+            .memory
+            .map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Permissions::RW)?;
         let mut parent = image.memory;
         let mut linux = Linux::new(0);
         transport::watchdog(15);
         let vm = Vm::new(&shim)?;
         let arena = Arena::new(&vm)?;
-        let (parent_gpa, parent_calls, parent_read_only) =
+        let (parent_gpa, parent_calls, parent_read_only, parent_faults) =
             execute(&vm, &arena, &mut parent, &mut linux, 0x1234)?;
         let mut child = parent.try_fork_for(8)?;
-        child.protect(0x20000, PAGE_SIZE, Permissions::RW)?;
+        child.protect(DATA, PAGE_SIZE, Permissions::RW)?;
         let mut child_linux = linux.clone_with_resources(false, false, false);
-        let (child_gpa, child_calls, child_read_only) =
+        let (child_gpa, child_calls, child_read_only, child_faults) =
             execute(&vm, &arena, &mut child, &mut child_linux, 0x5678)?;
         assert_ne!(
             parent_gpa, child_gpa,
             "writable child export must break COW"
         );
-        assert_eq!(parent.read_u64(0x20300)?, 0x1234);
-        assert_eq!(child.read_u64(0x20300)?, 0x5678);
+        assert_eq!(parent.read_u64(DATA + 0x300)?, 0x1234);
+        assert_eq!(child.read_u64(DATA + 0x300)?, 0x5678);
         // Canonical owners can outlive the worker/VM and remain host-readable.
+        let control_tables = vm.table_pages();
+        let (control_allocated, control_reused) = vm.table_allocations();
+        assert!(
+            control_reused > 0 && control_allocated < 64,
+            "bounded table pages must actually recycle after flush"
+        );
+        let canonical_pages = arena.next.load(Ordering::Relaxed) / 4096;
+        assert!(
+            canonical_pages <= 13,
+            "1 MiB mappings must only populate touched pages"
+        );
         drop(vm);
-        assert_eq!(parent.read_array::<5>(0x20200)?, *b"hello");
-        assert_eq!(child.read_array::<5>(0x20200)?, *b"hello");
+        assert_eq!(parent.read_array::<5>(DATA + 0x200)?, *b"hello");
+        assert_eq!(child.read_array::<5>(DATA + 0x200)?, *b"hello");
         transport::watchdog(0);
-        println!("{{\"hardware_executed\":true,\"canonical_memory\":true,\"real_linux_syscalls\":{},\"rt_sigreturns\":2,\"signal_handler_executed\":true,\"signal_restored_gpr_fp\":true,\"full_user_checkpoints\":true,\"elf_loaded\":true,\"file_round_trip\":true,\"stdout\":\"hello\",\"dirty_publication\":true,\"conservative_read_only_dirty\":{},\"read_only_bytes_unchanged\":true,\"mprotect_fault\":true,\"cow_isolated\":true,\"memory_survives_worker\":true,\"production_session\":false}}", parent_calls + child_calls, parent_read_only + child_read_only);
+        println!("{{\"hardware_executed\":true,\"canonical_memory\":true,\"real_linux_syscalls\":{},\"rt_sigreturns\":2,\"signal_handler_executed\":true,\"signal_restored_gpr_fp\":true,\"full_user_checkpoints\":true,\"demand_faults\":{},\"canonical_pages\":{},\"control_tables\":{},\"control_allocated\":{},\"control_reused\":{},\"sparse_mmap_remap_zeroed\":true,\"elf_loaded\":true,\"file_round_trip\":true,\"stdout\":\"hello\",\"dirty_publication\":true,\"conservative_read_only_dirty\":{},\"read_only_bytes_unchanged\":true,\"mprotect_fault\":true,\"cow_isolated\":true,\"memory_survives_worker\":true,\"production_session\":false}}", parent_calls + child_calls, parent_faults + child_faults, canonical_pages, control_tables, control_allocated, control_reused, parent_read_only + child_read_only);
         Ok(())
     }
 }
