@@ -1,0 +1,23 @@
+{
+  "Cargo.lock": "952071c0c6a33934d8946b4fbc876aefae438c423360dc28c4ddb2fef29643d7",
+  "crates/trames-kernel/src/signal/control_call.rs": "9f161fe3f1c09e06443afc3ade4f4049d0ae4eb6398fcfc36f34017719e66cbb",
+  "crates/trames-kernel/src/signal/x86_64/tests.rs": "b4c9c678ef79bf07006670421899a1e3cbc60bd08782d9496776c0b78c19561d",
+  "crates/trames-kernel/src/user_copy.rs": "c47da72c9d598c73852db4ead305de7a81bdf6195a9f216b61c505c204ac755f",
+  "crates/trames-kernel/src/x86_64.rs": "3bf1948b546f66585f6456a5d7e69fd737d3b2d101206ebc08839e9cd87a9dbb",
+  "crates/trames-linux/src/abi.rs": "09774b00ecd7351f0a7a3b227c16af46607588b6af39d38a023a14d8311d351b",
+  "crates/trames-linux/src/abi/pointer_tests.rs": "14091b8ea1f6f86561ae6e5ec76ee8c214aa18674e23b820ff2f173669c54349",
+  "crates/trames-linux/src/copy_replay.rs": "65e008701cf434e5e3cf18bc068013265c3946c3bf4018a2142258c6704b6833",
+  "crates/trames-linux/src/direct/file_input.rs": "ec9984d2cf3c259bf361ebe69dcf0ae13f84f2f80e84660910f074f7dc6ef25e",
+  "crates/trames-linux/src/direct/ioctl_control.rs": "912ec8c5f1a0b5db8c6bc562c57a1b4a45f243f578a8e441a54506246ade6e18",
+  "crates/trames-linux/src/memory_abi.rs": "e8034d6785f30190fb2fa3e658f840dfcc902430d12dac00f955fa7e1496fdbc",
+  "crates/trames-linux/src/state.rs": "7799f3a3199f31f6c41d75241a8375336f5e789c8abbd9b0ba947ac4f82a17bb",
+  "crates/trames-linux/src/time_read.rs": "eaad180fe2e0729de168a55cf0023580bd6e41e6cfa451472fdbf19fc5c2a245",
+  "crates/trames-memory/Cargo.toml": "44c0e01f7d5529f6fc60ad2f096bf195cd48b16be81bbc44bafb25a71e0fc4cb",
+  "crates/trames-memory/src/cpu_memory.rs": "69915707384fe2d7e3051b7294e5b311ef56be9e21b59523fec9aba29d8a258e",
+  "crates/trames-memory/src/lib.rs": "e6224adbcbe20797b1c57d4f2e2514e14428b52c332e54e88342db9da579d7a1",
+  "crates/trames-memory/src/user_abi.rs": "b9ef2a21a561e8d533f9336434bf3eb2e2be7ee1250a1126014480bc9a46df58",
+  "crates/trames-memory/src/user_abi/tests.rs": "6b3a22afde400e05db244cadfb3096752de02b03f9ae121c8c5b043b43505528",
+  "tests/abi/aarch64-codegen.rs": "84e6a63cc1e79f2c82469b21bca95e136455fe74e82447d10ddaa03348fbf89c",
+  "tests/abi/amd64-codegen.rs": "a3860d1d15d2ab37a2d8a410b34ca41a51d2b5e541dc9e95fc0f4d29cf375e4a",
+  "tests/abi/check-static-codegen.py": "05033d603b845e25a38838f35c5ec9005b6630b9287ec5b8a0a376c28e49efe5"
+}

@@ -189,6 +189,17 @@ unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(
 }
 
 pub trait CpuMemory {
+    /// Pure ABI range admission before an operation may consume input. Legacy
+    /// providers retain their existing range checks; typed user views refine it.
+    #[inline(always)]
+    fn check_user_range(&self, _address: u64, _len: usize) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn user_pointer(&self, address: u64) -> u64 {
+        address & 0x00ff_ffff_ffff_ffff
+    }
+
     /// Cold admission for the current slice, not a per-instruction check.
     fn interpreter_available(&self) -> bool {
         false
@@ -591,7 +602,7 @@ pub trait CpuMemory {
     where
         Self: Sized,
     {
-        c_string(self, address & 0x00ff_ffff_ffff_ffff, limit)
+        c_string(self, self.user_pointer(address), limit)
     }
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError>;

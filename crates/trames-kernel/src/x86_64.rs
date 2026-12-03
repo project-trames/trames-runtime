@@ -2,7 +2,7 @@
 //! LP64 task-context syscalls. The hardware backend applies these saved values
 //! to the original vCPU; no host FS/GS register is read or changed here.
 use trames_execution::{GuestAbi, SyscallEntry, X86_64Abi, X86_64UserState};
-use trames_memory::{CopiedOutput, CpuMemory, MemoryError, PageFault};
+use trames_memory::{CopiedOutput, CpuMemory, MemoryError, PageFault, UserAbi};
 use trames_vfs::Errno;
 
 /// One accepted arch_prctl. GET retains its original value across page waits;
@@ -42,6 +42,13 @@ impl ArchPrctl {
         state: &mut X86_64UserState,
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
+        X86_64Abi::with_user(memory, |memory| self.check_user(state, memory))
+    }
+    fn check_user(
+        &mut self,
+        state: &mut X86_64UserState,
+        memory: &mut impl CpuMemory,
+    ) -> Option<Result<u64, Errno>> {
         if let Some(result) = self.result {
             return Some(result);
         }
@@ -60,21 +67,13 @@ impl ArchPrctl {
                     Ok(())
                 }
                 0x1003 | 0x1004 => {
-                    if self
-                        .operand
-                        .checked_add(8)
-                        .is_none_or(|end| end > X86_64Abi::ADDRESS_LIMIT)
-                    {
-                        Err(Errno(14))
+                    let value = if self.command == 0x1003 {
+                        state.fs_base
                     } else {
-                        let value = if self.command == 0x1003 {
-                            state.fs_base
-                        } else {
-                            state.gs_base
-                        };
-                        self.output.push_scalar(self.operand, &value.to_le_bytes());
-                        Ok(())
-                    }
+                        state.gs_base
+                    };
+                    self.output.push_scalar(self.operand, &value.to_le_bytes());
+                    Ok(())
                 }
                 _ => Err(Errno(22)),
             };

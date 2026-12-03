@@ -32,3 +32,14 @@ pub fn mapping_address_amd64(address: u64) -> u64 {
 pub fn mapping_permissions_amd64(prot: u64) -> trames_memory::Permissions {
     <X86_64Abi as trames_linux::LinuxMemoryAbi>::permissions(prot)
 }
+
+#[no_mangle]
+pub fn user_read_amd64(
+    memory: &mut Memory,
+    address: u64,
+    out: &mut [u8],
+) -> Result<(), trames_memory::MemoryError> {
+    <X86_64Abi as trames_memory::UserAbi>::with_user(memory, |view| {
+        trames_memory::CpuMemory::read(view, address, out)
+    })
+}

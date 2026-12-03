@@ -124,7 +124,7 @@ pub(crate) fn copy_bytes(
     mut address: u64,
     bytes: &[u8],
 ) -> Result<(), Errno> {
-    address &= 0x00ff_ffff_ffff_ffff;
+    address = memory.user_pointer(address);
     let mut copied = 0;
     while copied < bytes.len() {
         let count = (bytes.len() - copied)

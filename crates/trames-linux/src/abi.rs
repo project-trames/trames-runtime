@@ -2,7 +2,7 @@
 //! Guest wire ABI at the solo syscall boundary. Shared handler numbers below
 //! are internal legacy ARM IDs, never guest-visible syscall identities.
 use crate::{Aarch64Abi, Linux, SyscallAbi, SyscallEntry, SyscallReturn, X86_64Abi};
-use trames_memory::{Access, Memory};
+use trames_memory::{Access, CpuMemory, Memory, UserAbi, UserMemoryAccess};
 use trames_vfs::{Errno, AT_FDCWD};
 
 /// Compile-time syscall frontend. Implementations are restricted to the sealed
@@ -69,7 +69,7 @@ impl LinuxSyscallAbi for X86_64Abi {
                 linux.dispatch_shared_entry(task, entry, call, memory, io, trace)
             }
             decoded => {
-                let result = decoded.invoke(linux, memory, io);
+                let result = Self::with_owner(memory, |memory| decoded.invoke(linux, memory, io));
                 linux.finish_entry(entry, result, trace)
             }
         }
@@ -107,7 +107,7 @@ impl Decoded {
     fn invoke(
         self,
         linux: &mut Linux,
-        memory: &mut Memory,
+        memory: &mut <X86_64Abi as UserAbi>::Owner<'_>,
         io: &mut impl crate::execution_io::Output,
     ) -> Result<u64, Errno> {
         match self {
@@ -182,7 +182,9 @@ impl Decoded {
                 Some(linux.boot_clock),
                 None,
             ),
-            Self::Mapping(number, a) => linux.mapping_syscall::<X86_64Abi>(number, a, memory),
+            Self::Mapping(number, a) => {
+                linux.mapping_syscall::<X86_64Abi>(number, a, memory.owner_mut())
+            }
             Self::Time(address) => {
                 let seconds = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -336,3 +338,6 @@ mod tests;
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod pointer_tests;

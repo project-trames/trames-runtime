@@ -7,7 +7,7 @@ use std::sync::Arc;
 use trames_memory::{CopiedOutput, MemoryError, PageFault};
 
 pub type ControlCall = ControlCallFor<trames_execution::Aarch64Abi>;
-pub struct ControlCallFor<A: trames_execution::GuestAbi> {
+pub struct ControlCallFor<A: trames_memory::UserAbi> {
     abi: std::marker::PhantomData<A>,
     number: u32,
     args: [u64; 6],
@@ -30,7 +30,7 @@ enum Input {
     Pending,
     Rseq,
 }
-impl<A: trames_execution::GuestAbi> ControlCallFor<A> {
+impl<A: trames_memory::UserAbi> ControlCallFor<A> {
     pub fn new(
         number: u32,
         args: [u64; 6],
@@ -70,6 +70,13 @@ impl<A: trames_execution::GuestAbi> ControlCallFor<A> {
         self.result = Some(Err(Errno(4)));
     }
     pub fn check(
+        &mut self,
+        task: &Arc<IoTask>,
+        memory: &mut impl CpuMemory,
+    ) -> Option<Result<u64, Errno>> {
+        A::with_user(memory, |memory| self.check_user(task, memory))
+    }
+    fn check_user(
         &mut self,
         task: &Arc<IoTask>,
         memory: &mut impl CpuMemory,

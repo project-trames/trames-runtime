@@ -14,7 +14,7 @@ pub(crate) fn write_bytes(
     mut address: u64,
     bytes: &[u8],
 ) -> Result<(), MemoryError> {
-    address &= 0x00ff_ffff_ffff_ffff;
+    address = memory.user_pointer(address);
     let mut copied = 0;
     while copied < bytes.len() {
         let count = (bytes.len() - copied).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
@@ -194,6 +194,15 @@ impl<M: CpuMemory> View<'_, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for View<'_, M> {
+    #[inline(always)]
+    fn user_pointer(&self, address: u64) -> u64 {
+        self.memory.user_pointer(address)
+    }
+    #[inline(always)]
+    fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
+        self.memory.check_user_range(address, len)
+    }
+
     fn mapped_at_or_after(&self, address: u64) -> bool {
         self.memory.mapped_at_or_after(address)
     }

@@ -12,6 +12,8 @@ mod atomic;
 pub mod benchmark;
 pub use atomic::AtomicOp;
 mod cpu_memory;
+mod user_abi;
+pub use user_abi::{UserAbi, UserMemoryAccess, X86_64UserMemory};
 mod fault_accounting;
 mod page_fault;
 pub use fault_accounting::{FaultCounts, FaultScope};

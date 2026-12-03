@@ -293,3 +293,43 @@ fn return_null_fp_resets_state_and_masks_privileged_flags_preserving_tls() {
     assert_eq!((s.fs_base, s.gs_base), (0x3000, 0x4000));
     assert_eq!(f.alt_stack, AltStack::default());
 }
+
+#[test]
+fn signal_control_input_cannot_alias_tagged_or_mapped_high_memory() {
+    let signals = Signals::default();
+    let mut m = memory();
+    m.map(1 << 47, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x1000, action().encode()).unwrap();
+    m.write_array(1 << 47, action().encode()).unwrap();
+    for input in [0xab00_0000_0000_1000, 1 << 47] {
+        let entry = SyscallEntry::new(13, [10, input, 0, 8, 0, 0], 0x8000, 0x8002);
+        let mut call = control_call(
+            entry,
+            0x9000,
+            signals.actions.shared(),
+            signals.io_directory.clone(),
+        )
+        .unwrap();
+        assert_eq!(call.check(&signals.io, &mut m), Some(Err(Errno(14))));
+        assert_eq!(signals.actions.get(10), Action::default());
+    }
+}
+#[test]
+fn signal_action_output_fault_preserves_the_native_prior_disposition_change() {
+    let signals = Signals::default();
+    let mut m = memory();
+    m.write_array(0x1000, action().encode()).unwrap();
+    m.map(1 << 47, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write(1 << 47, &[0x5a; 32]).unwrap();
+    let entry = SyscallEntry::new(13, [10, 0x1000, 1 << 47, 8, 0, 0], 0x8000, 0x8002);
+    let mut call = control_call(
+        entry,
+        0x9000,
+        signals.actions.shared(),
+        signals.io_directory.clone(),
+    )
+    .unwrap();
+    assert_eq!(call.check(&signals.io, &mut m), Some(Err(Errno(14))));
+    assert_eq!(signals.actions.get(10), action());
+    assert_eq!(m.read_array::<32>(1 << 47).unwrap(), [0x5a; 32]);
+}

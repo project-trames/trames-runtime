@@ -21,6 +21,7 @@ name = "memory-ownership-bench"
 required-features = ["bench-internals"]
 
 [dependencies]
+trames-execution = { path = "../trames-execution" }
 libc = "=0.2.190"
 parking_lot = "=0.12.5"
 trames-shared = { path = "../trames-shared" }

@@ -42,3 +42,23 @@ pub fn mapping_address_aarch64(address: u64) -> u64 {
 pub fn mapping_permissions_aarch64(prot: u64) -> trames_memory::Permissions {
     <Aarch64Abi as trames_linux::LinuxMemoryAbi>::permissions(prot)
 }
+
+#[no_mangle]
+pub fn user_read_aarch64(
+    memory: &mut Memory,
+    address: u64,
+    out: &mut [u8],
+) -> Result<(), trames_memory::MemoryError> {
+    <Aarch64Abi as trames_memory::UserAbi>::with_user(memory, |view| {
+        trames_memory::CpuMemory::read(view, address, out)
+    })
+}
+
+#[no_mangle]
+pub fn baseline_user_read_aarch64(
+    memory: &mut Memory,
+    address: u64,
+    out: &mut [u8],
+) -> Result<(), trames_memory::MemoryError> {
+    trames_memory::CpuMemory::read(memory, address, out)
+}

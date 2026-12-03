@@ -5,7 +5,7 @@ use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 use trames_vfs::Errno;
 
-pub trait LinuxMemoryAbi: GuestAbi {
+pub trait LinuxMemoryAbi: GuestAbi + trames_memory::UserAbi {
     const MMAP_FLAGS_EXTRA: u64;
     fn mapping_address(address: u64) -> u64;
     fn permissions(prot: u64) -> Permissions;
