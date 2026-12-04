@@ -1,0 +1,1222 @@
+{
+  "scope": "full_baseline_plus_exact_case_reruns_not_a_second_full_run",
+  "native_passed": 13764,
+  "latest_verified_counts": {
+    "passed": 13723,
+    "not_applicable_guest_abi": 4,
+    "failed": 10,
+    "invalid_result": 6,
+    "skipped": 14,
+    "timeout": 7
+  },
+  "strict_pass_fraction": 0.9970212147631502,
+  "reruns": [
+    {
+      "name": "fixture",
+      "changes": [
+        {
+          "before": "passed",
+          "after": "passed",
+          "count": 60
+        },
+        {
+          "before": "failed",
+          "after": "passed",
+          "count": 4
+        },
+        {
+          "before": "skipped",
+          "after": "skipped",
+          "count": 3
+        }
+      ],
+      "runner_sha256": "3fa3cad635e425bf8eb5b6ca6af6b6e7223e1a0e4cd300e19c9d3b57b4cc39a0"
+    },
+    {
+      "name": "fcntl-dev",
+      "changes": [
+        {
+          "before": "passed",
+          "after": "passed",
+          "count": 988
+        },
+        {
+          "before": "failed",
+          "after": "passed",
+          "count": 100
+        },
+        {
+          "before": "timeout",
+          "after": "passed",
+          "count": 7
+        },
+        {
+          "before": "invalid_result",
+          "after": "passed",
+          "count": 12
+        },
+        {
+          "before": "skipped",
+          "after": "skipped",
+          "count": 6
+        }
+      ],
+      "runner_sha256": "a3175e0d7a5463d521f1f8392ccab1060c3498328cdb93c0a2a052a6630995ce"
+    },
+    {
+      "name": "proc",
+      "changes": [
+        {
+          "before": "passed",
+          "after": "passed",
+          "count": 156
+        },
+        {
+          "before": "skipped",
+          "after": "skipped",
+          "count": 2
+        },
+        {
+          "before": "failed",
+          "after": "passed",
+          "count": 5
+        }
+      ],
+      "runner_sha256": "b68917760ce5ec611f2839e3bb544d3575186093e0667bef88dd9f8e0dcda503"
+    },
+    {
+      "name": "ioctl",
+      "changes": [
+        {
+          "before": "passed",
+          "after": "passed",
+          "count": 41
+        },
+        {
+          "before": "failed",
+          "after": "passed",
+          "count": 1
+        }
+      ],
+      "runner_sha256": "b68917760ce5ec611f2839e3bb544d3575186093e0667bef88dd9f8e0dcda503"
+    }
+  ],
+  "remaining": [
+    {
+      "suite": "32bit",
+      "case": "Syscall32Bit.Int80",
+      "native": {
+        "case": "Syscall32Bit.Int80",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000014",
+        "process_seconds": 0.06480572200001689,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "Syscall32Bit.Int80",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "32bit",
+      "case": "Syscall32Bit.Sysenter",
+      "native": {
+        "case": "Syscall32Bit.Sysenter",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000015",
+        "process_seconds": 0.0318286919999764,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "Syscall32Bit.Sysenter",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "32bit",
+      "case": "Syscall32Bit.Syscall",
+      "native": {
+        "case": "Syscall32Bit.Syscall",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.069,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000016",
+        "process_seconds": 0.1138279830000215,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "Syscall32Bit.Syscall",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "32bit",
+      "case": "Call32Bit.Disallowed",
+      "native": {
+        "case": "Call32Bit.Disallowed",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000017",
+        "process_seconds": 0.031713453999998364,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "Call32Bit.Disallowed",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "copy_file_range",
+      "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+      "native": {
+        "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "copy_file_range",
+        "code": 0,
+        "log_stem": "case-000585",
+        "process_seconds": 0.031624206000003596,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/copy_file_range.cc:201\nValue of: CopyFileRange(inf.get(), &in_off, outf.get(), &out_off, 4, 0)\nExpected: is equal to 4\n  Actual: -1 (of type long), with errno PosixError(errno=22 Invalid argument)\n",
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/copy_file_range.cc:205\nExpected equality of these values:\n  got.size()\n    Which is: 0\n  12\n"
+        ],
+        "seconds": 0.007,
+        "suite": "copy_file_range",
+        "code": 1,
+        "log_stem": "case-000045",
+        "process_seconds": 1.3650366729998495,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "copy_file_range",
+      "case": "CopyFileRangeTest.Resumable",
+      "native": {
+        "case": "CopyFileRangeTest.Resumable",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "copy_file_range",
+        "code": 0,
+        "log_stem": "case-000586",
+        "process_seconds": 0.031600964000006115,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "CopyFileRangeTest.Resumable",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/copy_file_range.cc:219\nValue of: n\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=22 Invalid argument)\n"
+        ],
+        "seconds": 0.006,
+        "suite": "copy_file_range",
+        "code": 1,
+        "log_stem": "case-000045",
+        "process_seconds": 1.3650366729998495,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.X87DivideByZeroUnmasked",
+      "native": {
+        "case": "ExceptionTest.X87DivideByZeroUnmasked",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.069,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000711",
+        "process_seconds": 0.11389929100005247,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "exceptions",
+        "case": "ExceptionTest.X87DivideByZeroUnmasked",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.614578272000017,
+        "log_stem": "case-000054",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.X87StatusClobber",
+      "native": {
+        "case": "ExceptionTest.X87StatusClobber",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.067,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000712",
+        "process_seconds": 0.11387418200001775,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "exceptions",
+        "case": "ExceptionTest.X87StatusClobber",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.6146934540001894,
+        "log_stem": "case-000058",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+      "native": {
+        "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.067,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000714",
+        "process_seconds": 0.11386155600001757,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "exceptions",
+        "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.6143612119999489,
+        "log_stem": "case-000061",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.AlignmentCheck",
+      "native": {
+        "case": "ExceptionTest.AlignmentCheck",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.07,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000719",
+        "process_seconds": 0.1139673800000196,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "ExceptionTest.AlignmentCheck",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exceptions.cc:340\nPlatformSupportAlignmentCheck() != PlatformSupport::Allowed\n"
+        ],
+        "seconds": 0.0,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000063",
+        "process_seconds": 0.6142410389998076,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "exec_binary",
+      "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+      "native": {
+        "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "exec_binary",
+        "code": 0,
+        "log_stem": "case-000753",
+        "process_seconds": 0.031624511999950755,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exec_binary.cc:1483\nExpected equality of these values:\n  read_after_exec(readable.path())\n    Which is: -22\n  8\n"
+        ],
+        "seconds": 0.028,
+        "suite": "exec_binary",
+        "code": 1,
+        "log_stem": "case-000067",
+        "process_seconds": 1.3651672009996219,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "mmap_eternal",
+      "case": "MmapEternalTest.PageTableLeak",
+      "native": {
+        "case": "MmapEternalTest.PageTableLeak",
+        "status": "passed",
+        "messages": [],
+        "seconds": 11.776,
+        "suite": "mmap_eternal",
+        "code": 0,
+        "log_stem": "case-001570",
+        "process_seconds": 11.824936578000006,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "mmap_eternal",
+        "case": "MmapEternalTest.PageTableLeak",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 1800.814611793,
+        "log_stem": "case-000114",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "mmap",
+      "case": "MMapNoFixtureTest.Map32Bit",
+      "native": {
+        "case": "MMapNoFixtureTest.Map32Bit",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "mmap",
+        "code": 0,
+        "log_stem": "case-001653",
+        "process_seconds": 0.031691891000036776,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "MMapNoFixtureTest.Map32Bit",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/mmap.cc:1883\nValue of: _expr_result\nExpected: is OK\n  Actual: PosixError(errno=22 Invalid argument) mmap((nil), 4096, 0, 62, -1, 0)\n"
+        ],
+        "seconds": 0.002,
+        "suite": "mmap",
+        "code": 1,
+        "log_stem": "case-000116",
+        "process_seconds": 1.5329917649996787,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.ChangeRegSetInOptSyscall",
+      "native": {
+        "case": "PtraceTest.ChangeRegSetInOptSyscall",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-002973",
+        "process_seconds": 0.03166970500001298,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "PtraceTest.ChangeRegSetInOptSyscall",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1697\nValue of: ptrace(PTRACE_SYSEMU, child_pid, 0, 0)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.007,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+      "native": {
+        "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+        "status": "passed",
+        "messages": [],
+        "seconds": 2.003,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-002974",
+        "process_seconds": 2.040282640999976,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2203\nValue of: ptrace(PTRACE_PEEKUSER, child_pid, __builtin_offsetof(struct user_regs_struct, orig_rax), 0)\nExpected: is equal to 61\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 2.036,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.Sysemu_PokeUser",
+      "native": {
+        "case": "PtraceTest.Sysemu_PokeUser",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-002976",
+        "process_seconds": 0.03170528500004366,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "PtraceTest.Sysemu_PokeUser",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2321\nValue of: ptrace(kPtraceSysemu, child_pid, 0, 0)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.006,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.85",
+      "native": {
+        "case": "PtraceTest.85",
+        "status": "passed",
+        "messages": [],
+        "seconds": 1.001,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-002977",
+        "process_seconds": 1.035340240000096,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "PtraceTest.85",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2399\nValue of: ptrace(PTRACE_GETREGS, child_pid, 0, &regs)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.008,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+      "native": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-002989",
+        "process_seconds": 0.03168813799993586,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1993\nValue of: ptrace(PTRACE_PEEKUSER, leader_tid, __builtin_offsetof(struct user_regs_struct, cs), 0)\nExpected: is equal to 51\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n",
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1996\nValue of: ptrace(PTRACE_GETREGS, leader_tid, 0, &regs)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.105,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+      "native": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-002990",
+        "process_seconds": 0.031816124999977546,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1993\nValue of: ptrace(PTRACE_PEEKUSER, leader_tid, __builtin_offsetof(struct user_regs_struct, cs), 0)\nExpected: is equal to 51\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n",
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1996\nValue of: ptrace(PTRACE_GETREGS, leader_tid, 0, &regs)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.105,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "readv",
+      "case": "ReadvTestNoFixture.TruncatedAtMax",
+      "native": {
+        "case": "ReadvTestNoFixture.TruncatedAtMax",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.729,
+        "suite": "readv",
+        "code": 0,
+        "log_stem": "case-003250",
+        "process_seconds": 0.7583304160000353,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "readv",
+        "case": "ReadvTestNoFixture.TruncatedAtMax",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 21.165959915000712,
+        "log_stem": "case-000245",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "rseq",
+      "case": "RseqTest.MembarrierResetsCpuIdStart",
+      "native": {
+        "case": "RseqTest.MembarrierResetsCpuIdStart",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "rseq",
+        "code": 0,
+        "log_stem": "case-003338",
+        "process_seconds": 0.031694014000095194,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "RseqTest.MembarrierResetsCpuIdStart",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/rseq.cc:204\n(cmds & MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ) == 0\n"
+        ],
+        "seconds": 0.001,
+        "suite": "rseq",
+        "code": 0,
+        "log_stem": "case-000249",
+        "process_seconds": 0.7823345599999811,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "seccomp",
+      "case": "SeccompTest.SeccompAppliesToVsyscall",
+      "native": {
+        "case": "SeccompTest.SeccompAppliesToVsyscall",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-003362",
+        "process_seconds": 0.03169680600012725,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "SeccompTest.SeccompAppliesToVsyscall",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/seccomp.cc:330\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.007,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-000253",
+        "process_seconds": 0.9658288199998424,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "seccomp",
+      "case": "SeccompTest.RetKillVsyscallCausesDeathBySIGSYS",
+      "native": {
+        "case": "SeccompTest.RetKillVsyscallCausesDeathBySIGSYS",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.068,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-003363",
+        "process_seconds": 0.1139084300000377,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "SeccompTest.RetKillVsyscallCausesDeathBySIGSYS",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/seccomp.cc:361\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.005,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-000253",
+        "process_seconds": 0.9658288199998424,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "sigreturn",
+      "case": "SigIretTest.BadHandler",
+      "native": {
+        "case": "SigIretTest.BadHandler",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.073,
+        "suite": "sigreturn",
+        "code": 0,
+        "log_stem": "case-003500",
+        "process_seconds": 0.11430865299985271,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "sigreturn",
+        "case": "SigIretTest.BadHandler",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.6144678640002894,
+        "log_stem": "case-000264",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "socket_data_transfer_stress",
+      "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/0",
+      "native": {
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.056,
+        "suite": "socket_data_transfer_stress",
+        "code": 0,
+        "log_stem": "case-003544",
+        "process_seconds": 0.11396761499986496,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "socket_data_transfer_stress",
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/0",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.864939272999436,
+        "log_stem": "case-000270",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "socket_data_transfer_stress",
+      "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/1",
+      "native": {
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.055,
+        "suite": "socket_data_transfer_stress",
+        "code": 0,
+        "log_stem": "case-003545",
+        "process_seconds": 0.11415616799990858,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "socket_data_transfer_stress",
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/1",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.864885727,
+        "log_stem": "case-000272",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "socket_data_transfer_stress",
+      "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/2",
+      "native": {
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/2",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.058,
+        "suite": "socket_data_transfer_stress",
+        "code": 0,
+        "log_stem": "case-003546",
+        "process_seconds": 0.11393193800017798,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "socket_data_transfer_stress",
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/2",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.864754813999753,
+        "log_stem": "case-000273",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "socket_netlink_netfilter",
+      "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+      "native": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-011439",
+        "process_seconds": 0.03175227499968969,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/socket_netlink_netfilter.cc:923\nversion.major < 6 || (version.major == 6 && version.minor < 5)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000646",
+        "process_seconds": 0.7145083870000235,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "socket_netlink_netfilter",
+      "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+      "native": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.01,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-011471",
+        "process_seconds": 0.06384404500022356,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/socket_netlink_netfilter.cc:3127\nversion.major < 6 || (version.major == 6 && version.minor < 5)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000646",
+        "process_seconds": 0.7145083870000235,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "socket_unix_pair",
+      "case": "UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap",
+      "native": {
+        "case": "UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.54,
+        "suite": "socket_unix_pair",
+        "code": 0,
+        "log_stem": "case-012068",
+        "process_seconds": 0.614531375000297,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "socket_unix_pair",
+        "case": "UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.865151799998785,
+        "log_stem": "case-000673",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "sysret",
+      "case": "SysretTest.BadRip",
+      "native": {
+        "case": "SysretTest.BadRip",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.067,
+        "suite": "sysret",
+        "code": 0,
+        "log_stem": "case-013347",
+        "process_seconds": 0.1139665150003566,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "sysret",
+        "case": "SysretTest.BadRip",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.5642239419994439,
+        "log_stem": "case-000715",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "sysret",
+      "case": "SysretTest.BadRsp",
+      "native": {
+        "case": "SysretTest.BadRsp",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.067,
+        "suite": "sysret",
+        "code": 0,
+        "log_stem": "case-013348",
+        "process_seconds": 0.11397575599994525,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "sysret",
+        "case": "SysretTest.BadRsp",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.5642688520001684,
+        "log_stem": "case-000716",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "time",
+      "case": "TimeTest.VsyscallTime_Succeeds",
+      "native": {
+        "case": "TimeTest.VsyscallTime_Succeeds",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-013542",
+        "process_seconds": 0.03187806699997964,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "TimeTest.VsyscallTime_Succeeds",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/time.cc:44\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.008,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-000722",
+        "process_seconds": 0.6142788619999919,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "time",
+      "case": "TimeTest.VsyscallGettimeofday_Succeeds",
+      "native": {
+        "case": "TimeTest.VsyscallGettimeofday_Succeeds",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-013544",
+        "process_seconds": 0.03211525200003962,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "TimeTest.VsyscallGettimeofday_Succeeds",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/time.cc:81\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.005,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-000722",
+        "process_seconds": 0.6142788619999919,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "time",
+      "case": "TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV",
+      "native": {
+        "case": "TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.073,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-013545",
+        "process_seconds": 0.11402535400020497,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/time.cc:103\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.005,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-000722",
+        "process_seconds": 0.6142788619999919,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "uidgid",
+      "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+      "native": {
+        "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "uidgid",
+        "code": 0,
+        "log_stem": "case-013828",
+        "process_seconds": 0.031781812999724934,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/uidgid.cc:550\nversion.major < 6 || (version.major == 6 && version.minor < 3)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "uidgid",
+        "code": 0,
+        "log_stem": "case-000759",
+        "process_seconds": 0.7145699060001789,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "vdso",
+      "case": "VvarTest.WriteVvar",
+      "native": {
+        "case": "VvarTest.WriteVvar",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "vdso",
+        "code": 0,
+        "log_stem": "case-013881",
+        "process_seconds": 0.03173767199996291,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "VvarTest.WriteVvar",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/vdso.cc:41\nit == maps.end()\n"
+        ],
+        "seconds": 0.006,
+        "suite": "vdso",
+        "code": 0,
+        "log_stem": "case-000764",
+        "process_seconds": 0.6144479820013657,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "processes",
+      "case": "Processes.ThousandsOfThreads",
+      "native": {
+        "case": "Processes.ThousandsOfThreads",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.171,
+        "suite": "processes",
+        "code": 0,
+        "log_stem": "case-014169",
+        "process_seconds": 0.22107948699976987,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "suite": "processes",
+        "case": "Processes.ThousandsOfThreads",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.965213735998987,
+        "log_stem": "case-000786",
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+      "native": {
+        "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-014293",
+        "process_seconds": 0.03192154799990021,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.008,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+      "native": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-014294",
+        "process_seconds": 0.03179644699957862,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.012,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+      "native": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-014295",
+        "process_seconds": 0.03181029300003502,
+        "source": "../gvisor-amd64/hyperv-native-full"
+      },
+      "trames": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.011,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "../gvisor-amd64/hyperv-kvm-full"
+      }
+    }
+  ]
+}

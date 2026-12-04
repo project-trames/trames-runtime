@@ -151,7 +151,87 @@ stops on a nonzero pre-test native bootstrap failure. The corrected 78-case
 native smoke completed: **75 passed / three skipped**. The raw eight-syscall
 fixture passed both native and KVM. See [Hyper-V evidence](amd64-legacy-syscalls-20261204/hyperv/environment.log).
 
-Full available enabled selection: **running on the new VM; final counts pending**.
+Full available enabled selection completed on the new VM: **14,606 / 14,606**
+unique cases on both native and KVM. The service exited successfully.
+
+| Outcome | Native | KVM |
+| --- | ---: | ---: |
+| Passed | 13,764 | 13,893 |
+| Skipped | 761 | 526 |
+| Assertion failed | 75 | 147 |
+| No result | 2 | 0 |
+| Invalid result | 0 | 19 |
+| Timeout | 4 | 17 |
+| Guest ABI not applicable | 0 | 4 |
+
+On the 13,764 native-passing cases, KVM passed 13,594 (**98.7649%**), failed
+120 assertions, had 18 invalid results, 14 timeouts, 14 skips and four ABI
+no-ops. All 19 signalfd cases passed. Counts exceeding the native overall pass
+count do not imply greater compatibility: native skips/failures are outside the
+reference oracle. Exact plans/results and comparison groups are in the
+[Hyper-V evidence](amd64-legacy-syscalls-20261204/hyperv/comparison-summary.json).
+The raw baseline archive is retained in the local build workspace; its digest
+is recorded alongside the evidence.
+
+### First repair batch
+
+The AMD64 fcntl frontend's earlier whitelist returned ENOSYS for native scalar,
+async-owner and pipe-capacity controls already implemented by shared Runtime.
+The Session frontend now routes them to the existing retained OFD controls;
+F_GETFL/F_SETFL keep native open-flag translation. The direct frontend also
+uses existing shared validation instead of the whitelist. Bad-fd and O_PATH
+error precedence, native command truncation and retained dispatch are covered
+by a new ABI regression, with all 49 ABI tests passing. Apple AArch64 and Linux
+AArch64 handler checks pass. No additional coordinator, lock or architecture
+runtime dispatch was added.
+
+The statfs/truncate/xattr groups also need a mounted /dev/shm in the minimal
+rootfs; this fixture correction is validated separately with the old runner.
+Hardware repair acceptance completed on the same Hyper-V VM and original
+GTest ELFs:
+
+| Rerun | Selected | Passed | Skipped | Failed/abnormal/timeout |
+| --- | ---: | ---: | ---: | ---: |
+| Fixture correction, original dev runner | 67 | 64 | 3 | 0 |
+| fcntl repair, same dev profile as baseline | 1,113 | 1,107 | 6 | 0 |
+| fcntl plus original eight-entry regression, release | 1,191 | 1,182 | 9 | 0 |
+| proc/CPU topology repair, release | 163 | 161 | 2 | 0 |
+| FUSE ioctl/async control regression, release | 42 | 42 | 0 | 0 |
+
+The dev rerun independently confirms 100 assertion failures, 12 invalid results
+and seven timeouts becoming passes after the fcntl entry correction. The additional FUSE ioctl case also passes after the same fcntl repair. Four more
+passes come from the missing /dev/shm fixture. Five proc/topology failures become
+passes after the next repair: proc CPU text and fdinfo flags now follow a VFS
+compile-time guest-amd64 feature forwarded by Linux/Kernel; ARM output retains
+its native format. The virtual topology includes one die, matching the existing
+one-package/one-cluster model. CPU text reports generic virtual properties, not
+the host's marketing model. AMD64 and ARM proc regression tests, topology mask
+boundaries and Apple/Linux AArch64 handler checks passed.
+
+Every rerun XML was independently checked against its saved case identities
+and process exit status: zero mismatches. Build records distinguish dev/release
+and exact Runtime revisions. `build-amd64-gvisor-cli.py --profile release`
+selects an optimized build explicitly; the default remains dev for reproducibility.
+
+The [repair overlay](amd64-legacy-syscalls-20261204/hyperv/repair-overlay.json)
+retains original baseline outcomes and hashes for each replacement. It records
+**129 nonpassing outcomes becoming passes**. Using those exact verified reruns,
+13,723/13,764 native-passing cases now have a passing result (**99.7021%**).
+This is the full baseline plus focused reruns at multiple revisions/profiles,
+not a second full run of one final binary.
+
+### Remaining diagnosed work
+
+Among native-passing cases, 10 assertion failures remain: six ptrace register/
+SYSEMU cases, two copy_file_range cases, one process_vm/execute-only ELF case and one mmap case. Six invalid-result cases remain in
+x87/SSE exceptions, sysret and sigreturn. Seven timeouts remain: the page-table
+long test, readv's roughly 2 GiB transfer, three socket-transfer stress cases,
+one Unix socket pair case and the thousand-thread process workload.
+Four 32-bit ABI no-ops and 14 runtime skips remain separately visible.
+No remaining result was silently counted as a pass; exact identities and
+assertion text are in the repair overlay. These are open follow-up items.
+
+
 Service `trames-gvisor-full-20261205` runs native then KVM sequentially from
 `/var/tmp/trames-gvisor-20261205`, with six guest CPUs, a 6 GiB guest resident
 budget, 10 GiB service memory, no service swap, 600% CPU, 2,048 tasks and the
