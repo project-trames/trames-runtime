@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use trames_vfs::{
-    sysv_semaphore::{Operation, Request, MAX_OPS},
     DescriptorFactory,
+    sysv_semaphore::{MAX_OPS, Operation, Request},
 };
 
 pub(super) fn control(
@@ -32,7 +32,12 @@ pub(super) fn control(
         let mut input = vec![
             0;
             match cmd {
-                1 => 88,
+                1 =>
+                    if cfg!(feature = "guest-amd64") {
+                        104
+                    } else {
+                        88
+                    },
                 17 => set.size() * 2,
                 _ => 0,
             }
@@ -40,7 +45,25 @@ pub(super) fn control(
         if !input.is_empty() {
             mem.read(a[3], &mut input).map_err(|_| Errno(14))?;
         }
+        // x86-64 inserts one reserved u64 after each timestamp. VFS owns the
+        // canonical generic LP64 record; its synchronization is unchanged.
+        #[cfg(feature = "guest-amd64")]
+        if cmd == 1 {
+            input.copy_within(64..72, 56);
+            input.copy_within(80..104, 64);
+            input.truncate(88);
+        }
         set.control(f, a[1] as u32, cmd, a[3], &input, pid)?
+    };
+    #[cfg(feature = "guest-amd64")]
+    let bytes = if matches!(cmd, 2 | 18 | 20) {
+        let mut wire = vec![0; 104];
+        wire[..56].copy_from_slice(&bytes[..56]);
+        wire[64..72].copy_from_slice(&bytes[56..64]);
+        wire[80..104].copy_from_slice(&bytes[64..88]);
+        wire
+    } else {
+        bytes
     };
     if !bytes.is_empty() {
         mem.write(a[3], &bytes).map_err(|_| Errno(14))?;

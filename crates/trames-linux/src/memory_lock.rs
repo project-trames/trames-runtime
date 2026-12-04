@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::Linux;
-use trames_memory::{Memory, ADDRESS_LIMIT, PAGE_SIZE};
-use trames_vfs::{capabilities, Errno};
+use trames_memory::{ADDRESS_LIMIT, Memory, PAGE_SIZE};
+use trames_vfs::{Errno, capabilities};
 type Result<T> = std::result::Result<T, Errno>;
 
 impl Linux {
@@ -50,7 +50,12 @@ impl Linux {
             Ok(())
         }
     }
-    pub(super) fn memory_lock(&self, n: u64, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    pub(super) fn memory_lock<A: crate::LinuxMemoryAbi>(
+        &self,
+        n: u64,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Result<u64> {
         let limit = self.memlock_limit();
         match n {
             230 => {
@@ -74,13 +79,13 @@ impl Linux {
                 if n != 229 && limit == 0 {
                     return Err(Errno(1));
                 }
-                let addr = crate::memory_queries::untag_mapping(a[0]);
+                let addr = A::mapping_address(a[0]);
                 let start = addr & !(PAGE_SIZE - 1);
                 let end = addr
                     .checked_add(a[1])
                     .and_then(|end| end.checked_add(PAGE_SIZE - 1))
                     .map(|end| end & !(PAGE_SIZE - 1))
-                    .filter(|end| *end <= ADDRESS_LIMIT)
+                    .filter(|end| *end <= A::ADDRESS_LIMIT)
                     .ok_or(Errno(12))?;
                 let len = end - start;
                 if len == 0 {

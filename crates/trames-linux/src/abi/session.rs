@@ -317,6 +317,92 @@ impl SessionSyscallAbi for X86_64Abi {
             454 => 454, // futex_wake
             455 => 455, // futex_wait
             456 => 456, // futex_requeue
+            // Native LP64 calls share the existing resource graph. Wire-specific
+            // structures and pointer access are selected at compile time below.
+            29 => 194,  // shmget
+            30 => 196,  // shmat
+            31 => 195,  // shmctl
+            64 => 190,  // semget
+            65 => 193,  // semop
+            66 => 191,  // semctl
+            67 => 197,  // shmdt
+            68 => 186,  // msgget
+            69 => 189,  // msgsnd
+            70 => 188,  // msgrcv
+            71 => 187,  // msgctl
+            100 => 153, // times
+            103 => 116, // syslog
+            140 => 141, // getpriority
+            141 => 140, // setpriority
+            142 => 118, // sched_setparam
+            143 => 121, // sched_getparam
+            144 => 119, // sched_setscheduler
+            145 => 120, // sched_getscheduler
+            146 => 125, // sched_get_priority_max
+            147 => 126, // sched_get_priority_min
+            148 => 127, // sched_rr_get_interval
+            155 => 41,  // pivot_root
+            161 => 51,  // chroot
+            162 => 81,  // sync
+            187 => 213, // readahead
+            206 => 0,   // io_setup
+            207 => 1,   // io_destroy
+            208 => 4,   // io_getevents
+            209 => 2,   // io_submit
+            210 => 3,   // io_cancel
+            220 => 192, // semtimedop
+            221 => 223, // fadvise64
+            237 => 235, // mbind
+            238 => 237, // set_mempolicy
+            239 => 236, // get_mempolicy
+            240 => {
+                args[1] = u64::from(open_flags(args[1] as u32));
+                180 // mq_open
+            }
+            241 => 181, // mq_unlink
+            242 => 182, // mq_timedsend
+            243 => 183, // mq_timedreceive
+            245 => 185, // mq_getsetattr
+            250 => 219, // keyctl
+            251 => 30,  // ioprio_set
+            252 => 31,  // ioprio_get
+            277 => 84,  // sync_file_range
+            295 => 69,  // preadv
+            296 => 70,  // pwritev
+            298 => 241, // perf_event_open
+            306 => 267, // syncfs
+            308 => 268, // setns
+            310 => 270, // process_vm_readv
+            311 => 271, // process_vm_writev
+            314 => 274, // sched_setattr
+            315 => 275, // sched_getattr
+            321 => 280, // bpf
+            323 => 282, // userfaultfd
+            325 => 284, // mlock2
+            327 | 328 => {
+                args[5] = u64::from(args[5] as u32); // Linux rwf_t is 32-bit.
+                if entry.dispatch_number() == 327 {
+                    286
+                } else {
+                    287
+                }
+            }
+            333 => 292, // io_pgetevents
+            428 => 428, // open_tree
+            429 => 429, // move_mount
+            430 => 430, // fsopen
+            431 => 431, // fsconfig
+            432 => 432, // fsmount
+            433 => 433, // fspick
+            437 => 437, // openat2
+            442 => 442, // mount_setattr
+            444 => 444, // landlock_create_ruleset
+            445 => 445, // landlock_add_rule
+            446 => 446, // landlock_restrict_self
+            448 => 448, // process_mrelease
+            450 => 450, // set_mempolicy_home_node
+            457 => 457, // statmount
+            458 => 458, // listmount
             _ => match decode(entry) {
                 Decoded::Shared(call) => {
                     return SessionCall {

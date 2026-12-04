@@ -3,7 +3,9 @@
 //! metadata without migrating host pages or consulting policy on a CPU access.
 use crate::Linux;
 use std::sync::atomic::{AtomicU32, Ordering};
-use trames_memory::{Access, CpuMemory, Memory, MemoryError, ADDRESS_LIMIT, PAGE_SIZE};
+use trames_memory::{
+    ADDRESS_LIMIT, Access, CpuMemory, Memory, MemoryError, PAGE_SIZE, UserMemoryAccess,
+};
 use trames_vfs::Errno;
 
 const DEFAULT: u32 = 0;
@@ -125,8 +127,8 @@ fn normalize(mode: u32, node: bool) -> Result<u32, Errno> {
     }
 }
 
-fn range(start: u64, len: u64) -> Result<(u64, u64), Errno> {
-    let start = crate::memory_queries::untag_mapping(start);
+fn range<A: crate::LinuxMemoryAbi>(start: u64, len: u64) -> Result<(u64, u64), Errno> {
+    let start = A::mapping_address(start);
     if !start.is_multiple_of(PAGE_SIZE) {
         return Err(Errno(22));
     }
@@ -134,7 +136,15 @@ fn range(start: u64, len: u64) -> Result<(u64, u64), Errno> {
     let end = start.checked_add(len).ok_or(Errno(22))?;
     Ok((start, end))
 }
-pub(crate) fn bind(memory: &mut Memory, a: [u64; 6], can_move_all: bool) -> Result<u64, Errno> {
+#[cfg(test)]
+fn bind(memory: &mut Memory, a: [u64; 6], can_move_all: bool) -> Result<u64, Errno> {
+    bind_for::<crate::Aarch64Abi>(memory, a, can_move_all)
+}
+pub(crate) fn bind_for<A: crate::LinuxMemoryAbi>(
+    memory: &mut A::Owner<'_>,
+    a: [u64; 6],
+    can_move_all: bool,
+) -> Result<u64, Errno> {
     let (mode, has_node) = arguments(memory, a[2], a[3], a[4])?;
     let flags = a[5] as u32;
     if flags & !7 != 0 {
@@ -143,15 +153,16 @@ pub(crate) fn bind(memory: &mut Memory, a: [u64; 6], can_move_all: bool) -> Resu
     if flags & 4 != 0 && !can_move_all {
         return Err(Errno(1));
     }
-    let (start, end) = range(a[0], a[1])?;
+    let (start, end) = range::<A>(a[0], a[1])?;
     if start == end {
         return Ok(0);
     }
     let mode = normalize(mode, has_node)?;
-    if end > ADDRESS_LIMIT {
+    if end > A::ADDRESS_LIMIT {
         return Err(Errno(14));
     }
     memory
+        .owner_mut()
         .bind_numa_policy(start, end - start, mode)
         .map_err(|e| match e {
             MemoryError::Unmapped(_) => Errno(14),
@@ -159,13 +170,19 @@ pub(crate) fn bind(memory: &mut Memory, a: [u64; 6], can_move_all: bool) -> Resu
         })?;
     Ok(0)
 }
-pub(crate) fn home_node(memory: &Memory, a: [u64; 6]) -> Result<u64, Errno> {
+pub(crate) fn home_node<A: crate::LinuxMemoryAbi>(
+    memory: &Memory,
+    a: [u64; 6],
+) -> Result<u64, Errno> {
     if a[2] != 0 || a[3] != 0 {
         return Err(Errno(22));
     }
-    let (start, end) = range(a[0], a[1])?;
+    let (start, end) = range::<A>(a[0], a[1])?;
     if start == end {
         return Ok(0);
+    }
+    if end > A::ADDRESS_LIMIT {
+        return Err(Errno(14));
     }
     let modes = memory.numa_modes_in(start, end);
     if modes.is_empty() {

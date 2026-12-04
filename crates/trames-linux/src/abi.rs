@@ -436,3 +436,6 @@ mod memory_tests;
 
 #[cfg(test)]
 mod pointer_tests;
+
+#[cfg(all(test, feature = "guest-amd64"))]
+mod shared_tests;

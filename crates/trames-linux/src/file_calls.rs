@@ -150,7 +150,7 @@ impl Linux {
         address: u64,
         size: u64,
     ) -> Result<(u32, u32, u64)> {
-        Self::decode_open_how_with(memory, address, size, |flags| flags)
+        Self::decode_open_how_with(memory, address, size, crate::uring::open_flags)
     }
     pub(crate) fn decode_open_how_with(
         memory: &impl CpuMemory,

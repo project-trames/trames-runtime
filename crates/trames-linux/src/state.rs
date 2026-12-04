@@ -1169,10 +1169,10 @@ impl Linux {
     fn mmap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
         self.mmap_impl(a, memory, false)
     }
-    fn attach_shm(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    fn attach_shm<A: crate::LinuxMemoryAbi>(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
         let flags = a[2] as u32;
         let fixed = flags & 0o40000 != 0;
-        let mut address = a[1];
+        let mut address = A::mapping_address(a[1]);
         if flags & 0o20000 != 0 {
             address &= !(PAGE_SIZE - 1);
         }
@@ -1192,11 +1192,14 @@ impl Linux {
             pid,
         )?;
         let len = Self::page_length(segment.size()).map_err(|_| Errno(12))?;
+        if !A::mapping_fits(address, len) {
+            return Err(Errno(22));
+        }
         if address != 0 && !fixed && !memory.is_free(address, len) {
             return Err(Errno(22));
         }
         let prot = 1 | (u64::from(write) << 1) | (u64::from(execute) << 2);
-        let plan = self.prepare_mmap(
+        let plan = self.prepare_mmap_for::<A>(
             [
                 address,
                 len,
@@ -1912,9 +1915,8 @@ impl Linux {
     ) -> Result<u64> {
         self.syscall_for::<Aarch64Abi>(number, a, memory, io)
     }
-    // owner_mut() below is either a structural mapping operation, or a legacy
-    // family absent from amd64 decode (BPF, advanced file calls,
-    // VMA naming and mempolicy). Qualify its byte copies before exposing one.
+    // Byte copies retain the ABI-qualified view. Only structural mapping
+    // operations receive owner_mut(), with geometry selected through A.
     trames_shared::syscall_dispatch! {
         number number, args a;
         pub(crate) fn syscall_for<A: crate::LinuxMemoryAbi>(
@@ -1945,15 +1947,17 @@ impl Linux {
             194..=195 => crate::shm::control(
                 &self.vfs.descriptor_factory(), number as u32, a, memory, self.vfs.process_context(),
             ),
-            196 => self.attach_shm(a, memory.owner_mut()),
+            196 => self.attach_shm::<A>(a, memory.owner_mut()),
             197 => {
                 let group = self.vfs.local_sender_credentials()[0];
                 let pid = if group == 0 { self.vfs.process_context() } else { group };
-                memory.owner_mut().detach_segment(a[0], pid).map_err(Self::memory_errno)?;
+                let address = A::mapping_address(a[0]);
+                if !A::mapping_fits(address, PAGE_SIZE) { return Err(Errno(22)); }
+                memory.owner_mut().detach_segment(address, pid).map_err(Self::memory_errno)?;
                 Ok(0)
             },
             182 | 183 | 185..=193 => crate::direct::message::call(&self.vfs.descriptor_factory(), number as u32, a, memory, self.vfs.process_context()),
-            280 => self.bpf_syscall(a, memory.owner_mut()),
+            280 => self.bpf_syscall(a, memory),
             number @ 160..=162 => {
                 crate::uts_call_for_task(&self.vfs.uts_capability(), &self.personality, number as u32, a, memory)
             },
@@ -2185,10 +2189,10 @@ impl Linux {
                     .expect("original writeback capability")?
                     .run().map(|()| 0).map_err(Self::memory_errno)
             },
-            235 => crate::mempolicy::bind(memory.owner_mut(), a, self.vfs.credentials.has_cap(trames_vfs::capabilities::SYS_NICE)),
+            235 => crate::mempolicy::bind_for::<A>(memory, a, self.vfs.credentials.has_cap(trames_vfs::capabilities::SYS_NICE)),
             236 => self.memory_policy.get(memory,a),
             237 => self.memory_policy.set(memory,a),
-            450 => crate::mempolicy::home_node(memory.owner_mut(),a),
+            450 => crate::mempolicy::home_node::<A>(memory.owner(),a),
             232 => crate::memory_query(memory,232,a).expect("original residency capability"),
             233 => {
                 if a[2] as u32 != 4 { return crate::memory_query(memory,233,a).expect("original mapping capability"); }
@@ -2218,7 +2222,7 @@ impl Linux {
             },
             222 => self.mmap_impl_for::<A>(a, memory.owner_mut(), false),
             215 | 226 => self.mapping_control::<A>(number as u32, a, memory.owner_mut()),
-            228..=231 | 284 => self.memory_lock(number, a, memory.owner_mut()),
+            228..=231 | 284 => self.memory_lock::<A>(number, a, memory.owner_mut()),
             @fallback => Err(Errno(38)),
 
         }

@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest cgroup device filters only. No program is handed to the host kernel.
-use super::{Access, Linux, Memory};
+#[cfg(test)]
+use super::Memory;
+use super::{Access, Linux};
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
 impl Linux {
-    pub(super) fn bpf_syscall(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64, Errno> {
+    pub(super) fn bpf_syscall(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl CpuMemory,
+    ) -> Result<u64, Errno> {
         call(&self.vfs.descriptor_factory(), a, memory)
     }
 }
@@ -135,13 +141,9 @@ pub(super) fn call(
             // BPF_OBJ_GET_INFO_BY_FD. Advertise only the implemented type/ID
             // prefix; do not fabricate tags, JIT state or execution stats.
             tail(16)?;
-            let info = factory.bpf_program_identity(u32_at(0)).map_err(|e| {
-                if e.0 == 9 {
-                    Errno(77)
-                } else {
-                    e
-                }
-            })?;
+            let info = factory
+                .bpf_program_identity(u32_at(0))
+                .map_err(|e| if e.0 == 9 { Errno(77) } else { e })?;
             let length = u32_at(4) as usize;
             if length > 4096 {
                 return Err(Errno(7));
@@ -229,7 +231,7 @@ mod tests {
     use super::*;
     use crate::DirectSyscalls;
     use trames_memory::Permissions;
-    use trames_vfs::{Credentials, RuntimeInfo, AT_FDCWD, O_PATH};
+    use trames_vfs::{AT_FDCWD, Credentials, O_PATH, RuntimeInfo};
 
     #[test]
     fn source_bpf_preflights_guest_outputs_and_publishes_original_files() {
