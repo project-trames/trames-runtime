@@ -54,6 +54,27 @@ pub(super) fn audio(
     };
     context.invoke(memory, op, address, size, notify)
 }
+/// Keep ARM's original access path; amd64 applies the same compile-selected
+/// user view used by syscalls, including pointers nested in the audio record.
+pub(super) fn audio_for_guest(
+    context: &trames_audio::Context,
+    events: Option<&NativeEvents>,
+    memory: &mut impl CpuMemory,
+    op: u64,
+    address: u64,
+    size: u64,
+) -> Result<u64, MemoryError> {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        audio(context, events, memory, op, address, size)
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        crate::profile::user(memory, |memory| {
+            audio(context, events, memory, op, address, size)
+        })
+    }
+}
 pub(super) fn video(
     context: &trames_video::Context,
     events: Option<&NativeEvents>,
@@ -145,5 +166,29 @@ mod tests {
         )
         .is_err());
         assert!(!vfs.has_native_event_sources());
+    }
+}
+
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_tests {
+    use super::*;
+    #[test]
+    fn audio_record_uses_native_pointer_bounds_and_queries_capabilities() {
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(0x1000, 4096, trames_memory::Permissions::RW)
+            .unwrap();
+        let context = trames_audio::Context::new(1);
+        assert_eq!(
+            audio_for_guest(&context, None, &mut memory, 0, 0x1000, 128),
+            Ok(1)
+        );
+        assert!(
+            audio_for_guest(&context, None, &mut memory, 0, 0xab00_0000_0000_1000, 128).is_err()
+        );
+        assert_eq!(
+            audio_for_guest(&context, None, &mut memory, 0, 0x1000, 127),
+            Ok((-22i64) as u64)
+        );
     }
 }

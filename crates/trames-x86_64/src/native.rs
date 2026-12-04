@@ -22,6 +22,31 @@ pub fn stub(module: u32, function: u32) -> [u8; STUB_BYTES] {
     bytes[16] = 0xc3; // ret
     bytes
 }
+/// Compare variable-length guest code through the existing aligned executable
+/// word accessor. No read permission or guest data-pointer semantics are added.
+pub fn matches_bytes<E>(
+    address: u64,
+    expected: &[u8],
+    mut fetch: impl FnMut(u64) -> Result<u32, E>,
+) -> bool {
+    let mut done = 0;
+    while done < expected.len() {
+        let Some(at) = address.checked_add(done as u64) else {
+            return false;
+        };
+        let Ok(word) = fetch(at & !3) else {
+            return false;
+        };
+        let bytes = word.to_le_bytes();
+        let offset = (at & 3) as usize;
+        let count = (4 - offset).min(expected.len() - done);
+        if bytes[offset..offset + count] != expected[done..done + count] {
+            return false;
+        }
+        done += count;
+    }
+    true
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MediaCalls(u8);
 impl MediaCalls {

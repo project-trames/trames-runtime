@@ -871,6 +871,7 @@ dependencies = [
  "trames-bridge",
  "trames-memory",
  "trames-native",
+ "trames-x86_64",
  "zstd-sys",
 ]
 

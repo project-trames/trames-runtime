@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+[features]
+guest-amd64 = ["dep:trames-x86_64"]
+
 [dependencies]
+trames-x86_64 = { path = "../trames-x86_64", optional = true }
 trames-bridge = { path = "../trames-bridge" }
 trames-memory = { path = "../trames-memory" }
 trames-native = { path = "../trames-native" }

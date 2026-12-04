@@ -70,8 +70,6 @@ pub(crate) fn validate_options(options: crate::RuntimeOptions) -> Result<(), cra
         || options.native_allocator
         || options.vulkan_accelerator
         || options.video_accelerator
-        || options.audio_output
-        || options.audio_input
     {
         return Err(crate::RuntimeError::Configuration(
             "amd64 native accelerator trampolines are not connected",
@@ -234,3 +232,44 @@ pub(crate) fn pending_step<C: Cpu>(task: &trames_kernel::signal::IoTask, cpu: &C
         false
     }
 }
+
+/// Native C-call arguments never pass through Linux syscall role decoding.
+#[inline(always)]
+pub(crate) fn native_arguments<C: Cpu>(cpu: &C) -> [u64; 3] {
+    [
+        cpu.syscall_argument(0),
+        cpu.syscall_argument(1),
+        cpu.syscall_argument(2),
+    ]
+}
+#[inline(always)]
+pub(crate) fn complete_native<C: Cpu>(cpu: &mut C, pc: u64, value: u64, fallback: bool) {
+    cpu.set_syscall_result(value);
+    #[cfg(not(feature = "guest-amd64"))]
+    cpu.set_syscall_argument(1, u64::from(fallback));
+    #[cfg(feature = "guest-amd64")]
+    cpu.set_syscall_argument(2, u64::from(fallback));
+    cpu.set_pc(pc + 4);
+}
+#[inline(always)]
+pub(crate) fn authorize_native(
+    registry: &mut trames_accel::native::Registry,
+    memory: &impl trames_memory::NativeMemory,
+    pc: u64,
+    module: u64,
+    function: u64,
+) -> Result<(), trames_accel::native::Error> {
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        registry.authorize_stateful(memory, pc, module, function)
+    }
+    #[cfg(feature = "guest-amd64")]
+    {
+        registry.authorize_stateful_amd64(memory, pc, module, function)
+    }
+}
+
+#[cfg(not(feature = "guest-amd64"))]
+pub(crate) const NATIVE_INSTRUCTION: u32 = trames_accel::native::INSTRUCTION;
+#[cfg(feature = "guest-amd64")]
+pub(crate) const NATIVE_INSTRUCTION: u32 = trames_accel::native::AMD64_INSTRUCTION;

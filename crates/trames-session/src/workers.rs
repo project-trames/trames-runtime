@@ -202,7 +202,7 @@ pub(super) fn native_fault(
             *rejected = Some((pc, module, function));
             trames_engine::CpuFault::Trap {
                 pc,
-                instruction: trames_accel::native::INSTRUCTION,
+                instruction: crate::profile::NATIVE_INSTRUCTION,
                 signal: 4,
                 code: 1,
             }
@@ -972,7 +972,7 @@ impl<C: Cpu> Starter<C> {
                                 match pending.progress(work.gpu.as_ref().expect("GPU authority"), work.memory.as_deref_mut().expect("worker view"), work.pid, &epoch.io_target, &mut gpu_stats, epoch.progress.load(Ordering::Relaxed)) {
                                     crate::gpu::Attempt::Complete(Ok(value)) => {
                                         if !accepted { instructions += 1; credit = credit.saturating_sub(1); }
-                                        work.cpu.set_syscall_result( value.value); crate::profile::restore_argument(&mut work.cpu, 1, u64::from(value.fallback)); work.cpu.set_pc(call.pc + 4);
+                                        crate::profile::complete_native(&mut work.cpu, call.pc, value.value, value.fallback);
                                         continue;
                                     }
                                     crate::gpu::Attempt::Complete(Err(error)) => {
@@ -1181,7 +1181,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         if matches!(module, trames_video::PROFILE | trames_audio::PROFILE) { return None; }
                                         let result = if module == trames_vulkan::PROFILE {
                                             let (Some(epoch), Some(gpu)) = (epoch.as_ref(), gpu.as_ref()) else { return None; };
-                                            match registry.authorize_stateful(memory, pc, module, function) {
+                                            match crate::profile::authorize_native(&mut registry, memory, pc, module, function) {
                                                 Err(error) => Err(error),
                                                 Ok(()) => {
                                                     let call = crate::gpu::Call { pc, operation: args[0], args };
@@ -1298,16 +1298,16 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             {
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
                                 work.cpu.clear_exclusive();
-                                let args = [crate::profile::argument(&work.cpu, 0), crate::profile::argument(&work.cpu, 1), crate::profile::argument(&work.cpu, 2)];
+                                let args = crate::profile::native_arguments(&work.cpu);
                                 let gpu = work.gpu.as_ref().filter(|_| *module == trames_vulkan::PROFILE && (epoch.is_some() || !matches!(args[0], 27 | 70 | 110 | 111 | 201 | 202)));
                                 let video = work.gpu.as_ref().filter(|_| *module == trames_video::PROFILE);
                                 let audio=work.audio.as_ref().filter(|_|*module==trames_audio::PROFILE);
                                 let native = if let Some(error) = inline_error.take() { Err(error) } else if let Some(authority)=audio {
-                                    registry.authorize_stateful(work.memory.as_deref().expect("worker view"),*pc,*module,*function)
-                                        .and_then(|()|crate::devices::audio(&authority.context,Some(&authority.events),work.memory.as_deref_mut().expect("worker view"),args[0],args[1],args[2]).map_err(trames_accel::native::Error::Memory))
+                                    crate::profile::authorize_native(&mut registry, work.memory.as_deref().expect("worker view"),*pc,*module,*function)
+                                        .and_then(|()|crate::devices::audio_for_guest(&authority.context,Some(&authority.events),work.memory.as_deref_mut().expect("worker view"),args[0],args[1],args[2]).map_err(trames_accel::native::Error::Memory))
                                         .map(|value|trames_accel::native::Return {value,fallback:false})
                                 } else if let Some(authority) = video {
-                                    registry.authorize_stateful(work.memory.as_deref().expect("worker view"), *pc, *module, *function)
+                                    crate::profile::authorize_native(&mut registry, work.memory.as_deref().expect("worker view"), *pc, *module, *function)
                                         .and_then(|()| {
                                             let memory=work.memory.as_deref_mut().expect("worker view");
                                             crate::devices::video(&authority.video,authority.events.as_ref(),authority.images.as_ref(),memory,args[0],args[1],args[2])
@@ -1315,7 +1315,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         .map(|value| trames_accel::native::Return { value, fallback: false })
                                         .map_err(trames_accel::native::Error::Memory))
                                 } else if let Some(authority) = gpu {
-                                    match if inline_gpu.is_some() { Ok(()) } else { registry.authorize_stateful(work.memory.as_deref().expect("worker view"), *pc, *module, *function) } {
+                                    match if inline_gpu.is_some() { Ok(()) } else { crate::profile::authorize_native(&mut registry, work.memory.as_deref().expect("worker view"), *pc, *module, *function) } {
                                         Err(error) => Err(error),
                                         Ok(()) => if let Some(epoch) = &epoch {
                                             let call = crate::gpu::Call { pc: *pc, operation: args[0], args };
@@ -1357,9 +1357,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 ) };
                                 match native {
                                     Ok(value) => {
-                                        work.cpu.set_syscall_result( value.value);
-                                        crate::profile::restore_argument(&mut work.cpu, 1, u64::from(value.fallback));
-                                        work.cpu.set_pc(pc + 4);
+                                        crate::profile::complete_native(&mut work.cpu, *pc, value.value, value.fallback);
                                         instructions += 1;
                                         credit = credit.saturating_sub(1);
                                         if !value.fallback && !stepping && !profile_native_overlap && perf_execution.is_none() && work.cpu.native_return(work.memory.as_deref_mut().expect("worker view"), credit) {
@@ -1388,7 +1386,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                                 rejected_native = Some((*pc, *module, *function));
                                                 trames_engine::CpuFault::Trap {
                                                     pc: *pc,
-                                                    instruction: trames_accel::native::INSTRUCTION,
+                                                    instruction: crate::profile::NATIVE_INSTRUCTION,
                                                     signal: 4,
                                                     code: 1,
                                                 }

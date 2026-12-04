@@ -385,8 +385,11 @@ impl InitialEntry {
     }
 }
 #[cfg(feature = "guest-amd64")]
-fn stack_auxv(_: RuntimeOptions) -> Vec<(u64, u64)> {
-    Vec::new()
+fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
+    vec![
+        (trames_audio::AUXV_KEY, if options.audio_output || options.audio_input { trames_audio::PROFILE } else { 0 }),
+        (trames_audio::CAPS_KEY, u64::from(options.audio_output) | (u64::from(options.audio_input) << 1)),
+    ]
 }
 fn stack_error(error: trames_linux::image::ImageError) -> RuntimeError {
     match error {
