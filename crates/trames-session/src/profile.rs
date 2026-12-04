@@ -24,6 +24,22 @@ pub(crate) fn user<'a, M: trames_memory::CpuMemory + 'a, R>(
     use trames_memory::UserAbi;
     GuestAbi::with_user(memory, operation)
 }
+
+/// Original-mm custody grants structural pin authority, while byte parameters
+/// still enter through the selected user view on the very first attempt.
+#[inline(always)]
+pub(crate) fn start_memory(
+    source: &trames_linux::DirectSyscalls,
+    memory: &mut trames_memory::Memory,
+    number: u32,
+    args: [u64; 6],
+    pid: u32,
+    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+) -> Option<trames_linux::IoAttempt> {
+    user(memory, |memory| {
+        source.start(number, args, memory, pid, target, None)
+    })
+}
 #[cfg(not(feature = "guest-amd64"))]
 pub(crate) type ContextCalls = ();
 #[cfg(feature = "guest-amd64")]

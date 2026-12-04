@@ -163,16 +163,15 @@ impl<C: Cpu> Lifecycle<C> {
                             .as_ref()
                             .expect("original memory registration domain")
                             .direct;
-                        direct
-                            .start(
-                                number,
-                                args(&p.cpu),
-                                &mut p.memory,
-                                pid,
-                                &epoch.io_target,
-                                None,
-                            )
-                            .expect("accepted original memory operation")
+                        crate::profile::start_memory(
+                            direct,
+                            &mut p.memory,
+                            number,
+                            args(&p.cpu),
+                            pid,
+                            &epoch.io_target,
+                        )
+                        .expect("accepted original memory operation")
                     };
                     match attempt {
                         trames_linux::IoAttempt::Complete(result) => p

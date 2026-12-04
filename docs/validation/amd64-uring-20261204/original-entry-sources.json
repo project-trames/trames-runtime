@@ -1,0 +1,8 @@
+{
+  "base": "d84b8288e158483d10af7cba40252819ee71c692",
+  "sha256": {
+    "crates/trames-session/src/profile.rs": "9ba73b91f52786372eecc92c2e746b2593ce2b60b668595a3ae9e5c5cda69470",
+    "crates/trames-session/src/process_lifecycle_mapping.rs": "e25bb1f0c1e64013df27990fd0fd875acb19046be1f14cfaba3adaab36d6be13",
+    "tests/abi/session-profile-codegen.rs": "27d149438294f5fb52785128aa185f35eaa99eac3eff685bbda56b180eedf1ba"
+  }
+}

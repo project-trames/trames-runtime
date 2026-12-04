@@ -31,3 +31,54 @@ pub fn session_context_bytes() -> usize {
 pub fn session_native_wire(number: u32) -> bool {
     profile::native_wire(number)
 }
+
+#[cfg(test)]
+#[test]
+fn original_pin_entry_keeps_user_ranges_before_any_registration_effect() {
+    use std::sync::Arc;
+    use trames_memory::{Permissions, PAGE_SIZE};
+    struct Target;
+    impl trames_shared::IoWake for Target {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(Target);
+    for address in [0xab00_0000_0000_2000u64, 1 << 47] {
+        let mut linux = trames_linux::Linux::new(0);
+        let mut memory = trames_memory::Memory::default();
+        memory.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        memory.map(1 << 47, PAGE_SIZE, Permissions::RW).unwrap();
+        let (fd, ring) = linux.vfs.uring_create(2, 4).unwrap();
+        memory.write_array(0x1100, address.to_le_bytes()).unwrap();
+        memory.write_array(0x1108, 8u64.to_le_bytes()).unwrap();
+        let source = trames_linux::DirectSyscalls::new(linux.vfs.direct_descriptors())
+            .with_paths(linux.vfs.path_queries())
+            .with_resources(linux.vfs.descriptor_factory())
+            .with_urings(
+                trames_linux::UringEpoch::default()
+                    .capture(&linux.vfs, memory.instruction_identity().0, 7)
+                    .with_actor(linux.uring_actor_root()),
+            );
+        let result = profile::start_memory(
+            &source,
+            &mut memory,
+            427,
+            [fd as u64, 0, 0x1100, 1, 0, 0],
+            7,
+            &Arc::downgrade(&target),
+        )
+        .unwrap();
+        #[cfg(feature = "guest-amd64")]
+        {
+            assert!(matches!(
+                result,
+                trames_linux::IoAttempt::Complete(Err(trames_vfs::Errno(14)))
+            ));
+            assert!(ring.state.lock().unwrap().buffers.is_none());
+        }
+        #[cfg(not(feature = "guest-amd64"))]
+        {
+            assert!(matches!(result, trames_linux::IoAttempt::Complete(Ok(0))));
+            assert!(ring.state.lock().unwrap().buffers.is_some());
+        }
+    }
+}
