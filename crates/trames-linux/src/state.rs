@@ -1841,7 +1841,7 @@ impl Linux {
                 None => return SyscallReturn::Deferred,
             }
         } else if number == 426 {
-            self.uring_enter(a, memory.owner_mut(), self.uring_submitted(task), task)
+            self.uring_enter(a, memory, self.uring_submitted(task), task)
                 .and_then(|(count, ready)| {
                     if ready {
                         Ok(count as u64)
@@ -1913,7 +1913,7 @@ impl Linux {
         self.syscall_for::<Aarch64Abi>(number, a, memory, io)
     }
     // owner_mut() below is either a structural mapping operation, or a legacy
-    // family absent from amd64 decode (io_uring, BPF, mmsg, advanced file calls,
+    // family absent from amd64 decode (BPF, mmsg, advanced file calls,
     // VMA naming and mempolicy). Qualify its byte copies before exposing one.
     trames_shared::syscall_dispatch! {
         number number, args a;
@@ -1931,9 +1931,9 @@ impl Linux {
             },
             219 => crate::keyctl(&self.session_keys, &self.vfs.key_registry(), &self.vfs.credentials, a, memory),
             92 => self.personality.call(a[0]),
-            425 => self.uring_setup(a, memory.owner_mut()),
+            425 => self.uring_setup(a, memory),
             426 => self
-                .uring_enter(a, memory.owner_mut(), self.uring_submitted(0), 0)
+                .uring_enter(a, memory, self.uring_submitted(0), 0)
                 .and_then(|(count, ready)| {
                     if ready {
                         Ok(count as u64)
@@ -1941,7 +1941,7 @@ impl Linux {
                         Err(Errno(11))
                     }
                 }),
-            427 => self.uring_register(a, memory.owner_mut()),
+            427 => self.uring_register(a, memory),
             194..=195 => crate::shm::control(
                 &self.vfs.descriptor_factory(), number as u32, a, memory, self.vfs.process_context(),
             ),

@@ -271,6 +271,16 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
         self.memory
             .cpu_exclusive_write(address, len, token, release, operation)
     }
+    fn pin_buffer_rw(
+        &mut self,
+        address: u64,
+        length: usize,
+    ) -> Option<Result<crate::PinnedBuffer, MemoryError>> {
+        if let Err(error) = Self::range(address, length) {
+            return Some(Err(error));
+        }
+        self.memory.pin_buffer_rw(address, length)
+    }
     fn proc_address_space(&self) -> Option<u64> {
         self.memory.proc_address_space()
     }

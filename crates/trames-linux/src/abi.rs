@@ -324,6 +324,8 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
             59
         }
         318 => 278,
+        #[cfg(feature = "guest-amd64")]
+        425..=427 => u64::from(number),
         439 => {
             a[2] = a[2] as u32 as u64;
             a[3] = a[3] as u32 as u64;
@@ -341,7 +343,7 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
 /// All other bits, including unknown ones, retain their original meaning so
 /// existing open/fcntl validation and ignore rules run in the original order.
 /// The permutation is its own inverse (including O_TMPFILE's directory bit).
-fn open_flags(flags: u32) -> u32 {
+pub(crate) fn open_flags(flags: u32) -> u32 {
     (flags & !0x3c000) | ((flags & 0xc000) << 2) | ((flags & 0x30000) >> 2)
 }
 

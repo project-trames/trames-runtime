@@ -150,6 +150,14 @@ impl Linux {
         address: u64,
         size: u64,
     ) -> Result<(u32, u32, u64)> {
+        Self::decode_open_how_with(memory, address, size, |flags| flags)
+    }
+    pub(crate) fn decode_open_how_with(
+        memory: &impl CpuMemory,
+        address: u64,
+        size: u64,
+        normalize_flags: impl FnOnce(u32) -> u32,
+    ) -> Result<(u32, u32, u64)> {
         if size < 24 {
             return Err(Errno(22));
         }
@@ -174,6 +182,7 @@ impl Linux {
         {
             return Err(Errno(22));
         }
+        let flags = u64::from(normalize_flags(flags as u32));
         if flags & trames_vfs::O_PATH as u64 != 0
             && flags
                 & !((trames_vfs::O_PATH

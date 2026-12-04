@@ -2428,14 +2428,14 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        linux.progress_uring(memory.owner_mut(), pid);
+        linux.progress_uring(memory, pid);
         let wait = wait.rearm(&linux.vfs.direct_descriptors()).unwrap_or(wait);
         let pending = self.event_pending(wait.clone(), pid, target);
         let host_error = pending
             ._subscriptions
             .iter()
             .find_map(|s| s.rearm_host().err());
-        linux.progress_uring(memory.owner_mut(), pid);
+        linux.progress_uring(memory, pid);
         let result = wait.check_owned(memory, &linux.vfs, 0, |_, _| Ok(None));
         if wait.needs_owner() {
             return IoAttempt::WaitCheckpoint(wait);

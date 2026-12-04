@@ -1,0 +1,62 @@
+[
+  {
+    "profile": "amd64",
+    "test": "direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter",
+    "exit": 0
+  },
+  {
+    "profile": "amd64",
+    "test": "direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context",
+    "exit": 0
+  },
+  {
+    "profile": "amd64",
+    "test": "direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation",
+    "exit": 0
+  },
+  {
+    "profile": "amd64",
+    "test": "direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof",
+    "exit": 0
+  },
+  {
+    "profile": "amd64",
+    "test": "direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation",
+    "exit": 0
+  },
+  {
+    "profile": "amd64",
+    "test": "direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation",
+    "exit": 0
+  },
+  {
+    "profile": "arm",
+    "test": "direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter",
+    "exit": 0
+  },
+  {
+    "profile": "arm",
+    "test": "direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context",
+    "exit": 0
+  },
+  {
+    "profile": "arm",
+    "test": "direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation",
+    "exit": 0
+  },
+  {
+    "profile": "arm",
+    "test": "direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof",
+    "exit": 0
+  },
+  {
+    "profile": "arm",
+    "test": "direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation",
+    "exit": 0
+  },
+  {
+    "profile": "arm",
+    "test": "direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation",
+    "exit": 0
+  }
+]

@@ -1,0 +1,18 @@
+{
+  "base": "94ab3c56863bd0368b8eba95e42da71dfedcf365",
+  "sha256": {
+    "crates/trames-linux/src/abi.rs": "3a243bf88b4142b52fafa1d55fb97fe0790762b1b81b4229c5a092e712a85a87",
+    "crates/trames-linux/src/direct.rs": "16ee6bb3091783a25a20ae2e8bda13fdedc571d8727d706139b7e0f0beb4128f",
+    "crates/trames-linux/src/direct/uring/background.rs": "3143b827b41e69f3b077d0662ffbecbdfdecbfb668380ccd8b3e9d8411446c2a",
+    "crates/trames-linux/src/direct/uring/subsystem_tests.rs": "ff48f3e93199ea046f67f943e4fcdb3a7b081692f53fedf707b44efb007b9dfa",
+    "crates/trames-linux/src/file_calls.rs": "6f5d570b465ff07e8169992bd62c12ec7e36f4592e4ea4268ab9fef5ceaee4de",
+    "crates/trames-linux/src/state.rs": "996fd57aca4993a2460dc9f5e5d1d4d6b21db3fb45fae1ec3bec175be010efbe",
+    "crates/trames-linux/src/uring.rs": "489af8ca3ed209799f7727e33306e92fc97ccb7dd33dd85b4d23bbde8acd4a0d",
+    "crates/trames-linux/src/uring/amd64_tests.rs": "12d2dbf6c10e20202541e01cc1230635b282d8e5f23b5bd32cc10646bbeb4507",
+    "crates/trames-memory/src/user_abi.rs": "3ed5441491961a56be89265f049c8404f73da4c869e3420137ae0e3671751e6e",
+    "crates/trames-memory/src/user_abi/tests.rs": "aea304f9f94fbf4d26372a7d90c6fb22d06abf3ede8b81ac07363892ef441576",
+    "crates/trames-session/src/process_lifecycle_dispatch.rs": "3d8462a90692b4906075d29fa73ba3636e32fc875d2e39cd68826b15961544ef"
+  },
+  "conformance_lock_sha256": "c34dc4cffd3b23ffc0685e7d95b2f844fe25d2893a204e980037e6c2bc56adbd",
+  "conformance_command": "CARGO_TARGET_DIR=../build CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --manifest-path ../uring-arm-conformance/Cargo.toml --test kernel-conformance --offline --locked uring"
+}

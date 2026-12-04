@@ -48,11 +48,14 @@ impl<C: Cpu> Lifecycle<C> {
             }
             if job.maintenance_scope {
                 if let Some(background) = &mut job.uring {
-                    background
-                        .progress_original(&mut p.linux, &mut p.memory)
-                        .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+                    crate::profile::user(&mut p.memory, |memory| {
+                        background.progress_original(&mut p.linux, memory)
+                    })
+                    .map_err(|e| RuntimeError::Backend(e.to_string()))?;
                 } else {
-                    p.linux.progress_uring(&mut p.memory, job.work.pid);
+                    crate::profile::user(&mut p.memory, |memory| {
+                        p.linux.progress_uring(memory, job.work.pid)
+                    });
                 }
                 job.maintenance_scope = false;
                 if !matches!(

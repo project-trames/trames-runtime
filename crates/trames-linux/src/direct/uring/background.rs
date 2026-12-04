@@ -2,7 +2,6 @@
 //! Event-driven maintenance on the source task's existing execution View.
 use super::poll::PollRingOps;
 use super::*;
-use trames_memory::Memory;
 pub struct UringBackground {
     actor: Arc<UringActor>,
     scope: Arc<actor::Scope>,
@@ -100,7 +99,7 @@ impl UringBackground {
     pub fn progress_original(
         &mut self,
         linux: &mut Linux,
-        memory: &mut Memory,
+        memory: &mut impl CpuMemory,
     ) -> std::io::Result<()> {
         self.original = true;
         self.signal.reset();

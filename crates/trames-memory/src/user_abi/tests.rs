@@ -2,6 +2,26 @@
 use super::*;
 use crate::{Permissions, PAGE_SIZE};
 #[test]
+fn amd64_pin_keeps_original_pages_and_rejects_tagged_or_high_ranges() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.map(1 << 47, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write(0x1000, b"original").unwrap();
+    let pin = X86_64Abi::with_user(&mut memory, |view| {
+        for address in [0xab00_0000_0000_1000, 1 << 47, u64::MAX] {
+            assert!(view.pin_buffer_rw(address, 8).unwrap().is_err());
+        }
+        view.pin_buffer_rw(0x1000, 8).unwrap().unwrap()
+    });
+    memory.unmap(0x1000, PAGE_SIZE).unwrap();
+    assert_eq!(pin.read(0, 8).unwrap(), b"original");
+    memory.map(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+    assert!(X86_64UserMemory::new(&mut memory)
+        .pin_buffer_rw(0x1000, 8)
+        .unwrap()
+        .is_err());
+}
+#[test]
 fn arm_factory_is_the_original_type_and_amd64_cannot_alias_tagged_or_high_mappings() {
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
