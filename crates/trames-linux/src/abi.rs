@@ -288,6 +288,13 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         }
         95 => 166,
         96 => 169,
+        125 => 90, // capget: common versioned u32 header/data records
+        126 => 91, // capset: original credential ownership and permission checks
+        165 => 40, // mount: retained guest VFS namespace operation
+        166 => {
+            a[1] = u64::from(a[1] as u32); // umount2 flags are int
+            39
+        }
         // Linux LP64 statfs is the same 120-byte wire record on both ISAs.
         137 => 43,
         138 => 44,

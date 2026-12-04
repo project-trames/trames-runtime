@@ -727,3 +727,89 @@ fn amd64_inotify_wire_calls_share_original_watch_events_and_descriptor_flags() {
     );
     assert_eq!(call(&mut linux, &mut memory, 3, [fd, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn amd64_capabilities_use_original_credentials_and_validate_user_pointers() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    memory
+        .write_array(0x1000, 0x20080522u32.to_le_bytes())
+        .unwrap();
+    memory.write(0x1100, &[0xa5; 32]).unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 125, [0x1000, 0x1104, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(memory.read_array::<4>(0x1100).unwrap(), [0xa5; 4]);
+    assert_eq!(memory.read_array::<4>(0x111c).unwrap(), [0xa5; 4]);
+    let before = linux.vfs.credentials.caps.effective;
+    assert_ne!(before & (1 << 21), 0);
+    memory
+        .write_array(0x1104, ((before as u32) & !(1 << 21)).to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 126, [0x1000, 0x1104, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(linux.vfs.credentials.caps.effective, before & !(1 << 21));
+    for raw in [125, 126] {
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                raw,
+                [0xab00_0000_0000_1000, 0x1104, 0, 0, 0, 0]
+            ),
+            error(14)
+        );
+    }
+}
+
+#[test]
+fn amd64_mount_entries_retain_vfs_mount_lifetime_and_int_umount_flags() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux.vfs.mkdir_at(-100, b"/mount-test", 0o700).unwrap();
+    memory.write(0x1000, b"tmpfs\0").unwrap();
+    memory.write(0x1100, b"/mount-test\0").unwrap();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            165,
+            [0x1000, 0x1100, 0x1000, 6, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            165,
+            [0, 0xab00_0000_0000_1100, 0, 1 << 18, 0, 0]
+        ),
+        error(14)
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            165,
+            [0, 0x1100, 0, (1 << 18) | (1 << 14), 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            166,
+            [0x1100, (1 << 32) | 2, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 166, [0x1100, 2, 0, 0, 0, 0]),
+        error(22)
+    );
+}
