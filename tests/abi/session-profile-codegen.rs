@@ -32,6 +32,55 @@ pub fn session_native_wire(number: u32) -> bool {
     profile::native_wire(number)
 }
 
+#[no_mangle]
+pub fn session_record_lock_prepare(
+    linux: &trames_linux::Linux,
+    memory: &mut trames_memory::Memory,
+    args: [u64; 6],
+) -> Result<trames_vfs::RecordLockRequest, trames_vfs::Errno> {
+    profile::prepare_record_lock(linux, memory, args)
+}
+#[no_mangle]
+pub fn baseline_record_lock_prepare(
+    linux: &trames_linux::Linux,
+    memory: &mut trames_memory::Memory,
+    args: [u64; 6],
+) -> Result<trames_vfs::RecordLockRequest, trames_vfs::Errno> {
+    linux.prepare_record_lock(memory, args)
+}
+
+#[cfg(test)]
+#[test]
+fn original_record_lock_admission_keeps_user_ranges_before_locking() {
+    use trames_memory::{Permissions, PAGE_SIZE};
+    for command in [7, 38] {
+        for address in [0xab00_0000_0000_1000u64, 1 << 47] {
+            let mut linux = trames_linux::Linux::new(0);
+            let fd = linux.vfs.open_at(-100, b"/lock", 0x42, 0o600).unwrap();
+            let mut memory = trames_memory::Memory::default();
+            memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            memory.map(1 << 47, PAGE_SIZE, Permissions::RW).unwrap();
+            let result = profile::prepare_record_lock(
+                &linux,
+                &mut memory,
+                [fd as u64, command, address, 0, 0, 0],
+            );
+            #[cfg(feature = "guest-amd64")]
+            assert!(matches!(result, Err(trames_vfs::Errno(14))));
+            #[cfg(not(feature = "guest-amd64"))]
+            assert_eq!(
+                result.and_then(|request| request.try_lock()),
+                if address >= trames_memory::ADDRESS_LIMIT {
+                    Err(trames_vfs::Errno(14))
+                } else {
+                    Ok(())
+                },
+                "command={command}, address={address:#x}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn original_pin_entry_keeps_user_ranges_before_any_registration_effect() {

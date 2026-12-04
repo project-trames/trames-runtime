@@ -40,6 +40,17 @@ pub(crate) fn start_memory(
         source.start(number, args, memory, pid, target, None)
     })
 }
+/// Conformance solo admission imports its flock before parking, through the same
+/// compile-time user view as the original worker's record-lock path.
+#[inline(always)]
+#[allow(dead_code)] // Solo executor is conformance-only; also checked by the codegen example.
+pub(crate) fn prepare_record_lock(
+    linux: &trames_linux::Linux,
+    memory: &mut trames_memory::Memory,
+    args: [u64; 6],
+) -> Result<trames_vfs::RecordLockRequest, trames_vfs::Errno> {
+    user(memory, |memory| linux.prepare_record_lock(memory, args))
+}
 #[cfg(not(feature = "guest-amd64"))]
 pub(crate) type ContextCalls = ();
 #[cfg(feature = "guest-amd64")]

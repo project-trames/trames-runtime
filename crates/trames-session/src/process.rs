@@ -2779,7 +2779,7 @@ impl<C: Cpu> Kernel<C> {
                 let request = match p.record_wait.take() {
                     Some(r) => r,
                     None => {
-                        let request=p.linux.prepare_record_lock(&mut p.memory,a)?;
+                        let request=crate::profile::prepare_record_lock(&p.linux,&mut p.memory,a)?;
                         match request.try_lock() {
                             Ok(())=>return Ok(Some(0)),
                             Err(Errno(11))=>request.wait()?,

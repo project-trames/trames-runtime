@@ -17,6 +17,75 @@ fn direct(v: &trames_vfs::Vfs) -> DirectSyscalls {
         .with_resources(v.descriptor_factory())
         .with_lock_context(v.record_lock_context(2))
 }
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn native_fcntl_wait_retains_range_and_ofd_after_descriptor_reuse() {
+    use crate::SessionSyscallAbi;
+    use trames_execution::{SyscallEntry, X86_64Abi};
+    use trames_memory::X86_64UserMemory;
+    for ofd in [false, true] {
+        let mut v = trames_vfs::Vfs::default();
+        v.set_lock_owner(1);
+        let a = v.open_at(-100, b"/original", 0x42, 0o600).unwrap();
+        let b = v.open_at(-100, b"/original", 2, 0).unwrap();
+        v.seek(a, 3, 0).unwrap();
+        v.seek(b, 3, 0).unwrap();
+        let locked = if ofd {
+            v.normalize_ofd_lock(a, 1, 1, 0, 8)
+        } else {
+            v.normalize_lock(a, 1, 1, 0, 8)
+        }
+        .unwrap();
+        v.record_lock_set(a, locked).unwrap();
+        let mut peer = v.clone_with_files(false);
+        peer.set_lock_owner(2);
+        let mut memory = Memory::default();
+        memory.map(0x1000, 4096, Permissions::RW).unwrap();
+        memory.write_array(0x1000, flock(1)).unwrap();
+        let args = [
+            b as u64,
+            (1u64 << 32) | if ofd { 38 } else { 7 },
+            0x1000,
+            0,
+            0,
+            0,
+        ];
+        let entry = SyscallEntry::<X86_64Abi>::new(72, args, 0x4000, 0x4002);
+        let call = X86_64Abi::session_call(entry);
+        assert_eq!(call.number, 25);
+        assert_eq!(call.args[1], if ofd { 38 } else { 7 });
+        assert_eq!(
+            entry.args, args,
+            "normalization must not overwrite the native entry"
+        );
+        let target: Arc<dyn IoWake> = Arc::new(Wake);
+        let Some(IoAttempt::Blocked(pending)) = direct(&peer).start(
+            call.number,
+            call.args,
+            &mut X86_64UserMemory::new(&mut memory),
+            2,
+            &Arc::downgrade(&target),
+            None,
+        ) else {
+            panic!("native blocking lock must use the original resource wait");
+        };
+        peer.close(b).unwrap();
+        assert_eq!(peer.open_at(-100, b"/replacement", 0x42, 0o600).unwrap(), b);
+        memory.write_array(0x1000, flock(2)).unwrap();
+        v.seek(a, 100, 0).unwrap();
+        v.record_lock_set(a, trames_vfs::RecordLock { kind: 2, ..locked })
+            .unwrap();
+        assert!(pending.signal.ready());
+        assert!(matches!(
+            direct(&peer).resume(pending, &mut X86_64UserMemory::new(&mut memory)),
+            IoAttempt::Complete(Ok(0))
+        ));
+        let requested = v.normalize_lock(a, 1, 0, 3, 8).unwrap();
+        assert!(v.record_lock_conflict(a, requested).unwrap().is_some());
+        let replacement = peer.normalize_lock(b, 1, 0, 3, 8).unwrap();
+        assert_eq!(peer.record_lock_conflict(b, replacement), Ok(None));
+    }
+}
 #[test]
 fn accepted_record_wait_keeps_its_original_range_file_and_owner_across_handoff() {
     for ofd in [false, true] {

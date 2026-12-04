@@ -177,6 +177,78 @@ fn open_flags_preserve_directory_symlink_and_fcntl_semantics() {
 }
 
 #[test]
+fn native_fcntl_range_locks_keep_lp64_layout_and_reject_tagged_pointers() {
+    let mut linux = Linux::new(0);
+    let mut memory = Memory::default();
+    memory
+        .map(0x1000, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    let a = linux.vfs.open_at(-100, b"/locked", 0x42, 0o600).unwrap() as u64;
+    let b = linux.vfs.open_at(-100, b"/locked", 2, 0).unwrap() as u64;
+    let path = linux
+        .vfs
+        .open_at(-100, b"/locked", trames_vfs::O_PATH, 0)
+        .unwrap() as u64;
+    let mut lock = [0x5a; 32];
+    lock[..2].copy_from_slice(&1u16.to_le_bytes());
+    lock[2..4].copy_from_slice(&0u16.to_le_bytes());
+    lock[8..16].copy_from_slice(&4i64.to_le_bytes());
+    lock[16..24].copy_from_slice(&8i64.to_le_bytes());
+    lock[24..28].fill(0);
+    memory.write_array(0x1000, lock).unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [a, 37, 0x1000, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [b, 6, 0x1000, 0, 0, 0]),
+        (-11i64) as u64
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [b, 5, 0x1000, 0, 0, 0]),
+        0
+    );
+    let result = memory.read_array::<32>(0x1000).unwrap();
+    assert_eq!(&result[4..8], &[0x5a; 4]);
+    assert_eq!(&result[28..32], &[0x5a; 4]);
+    assert_eq!(&result[24..28], &u32::MAX.to_le_bytes());
+    assert_eq!(&result[8..24], &lock[8..24]);
+    for command in [5, 6, 7, 36, 37, 38] {
+        let tagged = 0xab00_0000_0000_1000;
+        assert_eq!(
+            call(&mut linux, &mut memory, 72, [b, command, tagged, 0, 0, 0]),
+            (-14i64) as u64
+        );
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                72,
+                [path, command, tagged, 0, 0, 0]
+            ),
+            (-9i64) as u64
+        );
+    }
+    lock[..2].copy_from_slice(&2u16.to_le_bytes());
+    memory.write_array(0x1000, lock).unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [a, 37, 0x1000, 0, 0, 0]),
+        0
+    );
+    lock[..2].copy_from_slice(&1u16.to_le_bytes());
+    memory.write_array(0x1000, lock).unwrap();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            72,
+            [b, (1u64 << 32) | 7, 0x1000, 0, 0, 0]
+        ),
+        0
+    );
+}
+
+#[test]
 fn stat_serialization_matches_x86_uapi_offsets_and_zeroes_padding() {
     let mut source = [0xa5; 128];
     for (offset, value) in [

@@ -27,6 +27,8 @@ for arch, root, size in [('arm', args.arm, 0), ('amd64', args.amd64, 8)]:
         assert any(' alias ' in line and '@session_user_read' in line
                    and '@baseline_session_user_read' in line for line in ir.splitlines())
         assert 'ret i1 false' in body('session_native_wire')
+        assert any(' alias ' in line and '@session_record_lock_prepare' in line
+                   and '@baseline_record_lock_prepare' in line for line in ir.splitlines())
     else:
         read = body('session_user_read')
         assert '140737488351232' in read

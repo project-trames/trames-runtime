@@ -174,6 +174,12 @@ impl SessionSyscallAbi for X86_64Abi {
                 ];
                 220
             }
+            72 if matches!(args[1] as u32, 5..=7 | 36..=38) => {
+                // Native LP64 flock has the original 32-byte layout. Keep
+                // blocking commands on Session's retained record-lock path.
+                args[1] = u64::from(args[1] as u32);
+                25
+            }
             158 => SessionCall::ARCH_PRCTL,
             13 => 134,  // rt_sigaction
             14 => 135,  // rt_sigprocmask
