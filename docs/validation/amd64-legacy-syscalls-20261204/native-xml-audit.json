@@ -1,0 +1,13 @@
+{
+  "selected": 14606,
+  "verified_xml": {
+    "passed": 13269,
+    "skipped": 823,
+    "failed": 232,
+    "fixture_failed": 268
+  },
+  "non_xml_outcomes": 14,
+  "errors": [],
+  "archive_sha256": "9417607ae16911a8408bd32babd30881cb3b1b56b8e049955d8fb1327c209db6",
+  "archive_bytes": 4362873
+}

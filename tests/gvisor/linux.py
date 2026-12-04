@@ -141,7 +141,7 @@ def main():
             code,timed,seconds = execute(command,stdout,stderr,60+sum(timeout(suite,c) for c in cases),
                 progress=progress,min_free=512<<20,host_pty=suite=='host_pty')
             progress.remaining()
-            if a.platform == 'native' and code == 125 and not progress.completed and not progress.active:
+            if a.platform == 'native' and code != 0 and not progress.completed and not progress.active:
                 raise RuntimeError('Native sandbox failed before test execution: '+str(stderr))
             if a.platform == 'kvm' and not timed:
                 try:

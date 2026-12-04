@@ -1,7 +1,7 @@
 # gVisor syscall compatibility tests
 
 This standalone entry builds unmodified upstream C++ syscall tests and runs the
-same static ARM64 ELF files on native Linux and Trames. It does not build/run
+same static ARM64 or AMD64 ELF files on native Linux and Trames. It does not build/run
 `runsc`, fetch Go toolchains, or introduce a production runtime dependency.
 
 The default pilot is **11 groups / 408 enabled cases**. The optional broad
@@ -109,6 +109,9 @@ retains it for debugging. No application build/deployment is needed.
 and environment fingerprints; failures are retried. Reused evidence remains
 linked to its original logs. `compare.py --native-retry RETRY_OUTPUT` can overlay
 a documented reference-fixture retry and checks binary identities/case sets.
+`--trames-retry RETRY_OUTPUT` does the same for guest retries and additionally
+checks the runtime hash. Focused subsets are accepted; incomplete or duplicate
+results are rejected. The comparison retains each replaced status and source.
 The strict pass fraction uses only native-passing cases as its denominator;
 unexpected Trames skips are not counted as passes.
 
@@ -222,9 +225,10 @@ runtime/ELF/rootfs/network/CPU/runfile fingerprints, use `--reuse OLD_BATCH`.
 results; timeouts are retried. Completed singleton results can be reused by a
 chunked continuation. Keep the previous raw evidence directory.
 
-The broad runner currently automates Mac HVF only. iPad execution, upstream
-DISABLED cases, other architectures and gVisor-only save/restore modes remain
-separate coverage, irrespective of how many Linux syscall cases pass.
+The `batch.py` product path automates Mac HVF; the AMD64 Linux/KVM path is
+described below. iPad execution, upstream DISABLED cases and gVisor-only
+save/restore modes remain separate coverage, irrespective of how many Linux
+syscall cases pass.
 
 `normalize.py` independently checks every reported pass against its exact saved
 XML case and exit status. It can refine an old `mismatched_result` containing a
@@ -236,3 +240,42 @@ The harness evidence guards can be run without rebuilding any product:
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/gvisor -p '*_test.py'
 ```
+
+## AMD64 cross-build and shared Linux host
+
+`prepare.py --architecture amd64 --toolchain /absolute/toolchain.cmake --expanded`
+selects AMD64 source branches at build time and validates ELF machine 62. The
+compiler wrapper must carry the Linux target/sysroot/linker options, including
+for the original freestanding rseq runfile. Test source and assertions remain
+unmodified. The toolchain and source hashes belong in the validation record.
+
+`linux.py` runs the full inventory using native isolation or the Linux production
+CLI (`--runner`). Native requires a private prepared rootfs readable by mapped
+host uid/gid 1000000 and a static `native-init` inside it. For example:
+
+```sh
+python3 tests/gvisor/linux.py native --binaries /path/bin \
+  --inventory /path/inventory.json --rootfs /path/native-rootfs --output /path/native
+python3 tests/gvisor/linux.py kvm --runner /path/trames --binaries /path/bin \
+  --inventory /path/inventory.json --rootfs /path/guest-rootfs --output /path/kvm
+```
+
+Run these sequentially inside a bounded transient service, with
+`LimitNOFILE=1048576`, `OOMPolicy=continue`, a measured host memory allowance,
+`MemorySwapMax=0`, lowered priority, CPU and task limits. Native rootfs is a
+**dedicated copy**, owned by the mapped uid; do not change an ordinary rootfs or
+host directory's ownership. Each test gets fresh namespaces and a private tmpfs
+root. The harness exposes only its test binaries, original runfiles, required
+device nodes and result directory to native tests. This deliberately restricted
+reference can fail privilege and nested-root expectations; those remain explicit
+native failures rather than filtered cases.
+
+`--resume` requires the original plan and binary identities. `--suites` and
+`--case-filter` are diagnostic selections; omit both for the complete enabled
+inventory. `--retry-failed-from /path/complete-run` selects only failures from
+a complete matching run after a documented fixture/watchdog correction.
+Disabled upstream tests remain separately inventoried. Do not enable
+`--test-on-gvisor` globally as a shortcut to conformance: upstream signalfd tests
+then deliberately select gVisor's historical non-Linux semantics.
+
+See [the AMD64 entry and suite record](../../docs/validation/amd64-legacy-syscalls-20261204.md).

@@ -1,0 +1,12 @@
+{
+  "files": {
+    "tests/gvisor/native-init.c": "fe4df5a236d67dfac9d85da60c183b7f8d12b0d31b022eda663067dbaea50835",
+    "tests/gvisor/native-sandbox.sh": "cbcbcc56514c4646fc406bfb952e280b55209430eabd25a833b182b08cdf7364",
+    "../gvisor-amd64/native-init-v2": "9b499c9ccdbb7a13874ea072160000d9d0773f5c438cb862857bae810a42b834"
+  },
+  "compiler": "Apple clang cross-target x86_64-linux-gnu, static glibc, -O2 -Wall -Wextra -Werror",
+  "verification": [
+    "fixture-smoke.log",
+    "fixture-parent-death.log"
+  ]
+}

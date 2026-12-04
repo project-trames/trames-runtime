@@ -1,0 +1,10 @@
+{
+  "platform": "native",
+  "completed": 78,
+  "selected": 78,
+  "counts": {
+    "passed": 75,
+    "skipped": 3
+  },
+  "complete": true
+}

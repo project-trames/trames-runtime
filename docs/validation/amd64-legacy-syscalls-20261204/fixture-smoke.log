@@ -1,0 +1,7 @@
+fixture-pivot-and-devices-ok
+Running as unit: trames-gvisor-fixture-smoke-20261204.service
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 832ms
+CPU time consumed: 178ms
+Memory peak: 17.8M (swap: 0B)
