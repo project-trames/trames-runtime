@@ -312,6 +312,14 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         138 => 44,
         170 => 161, // sethostname: shared UTS ownership and int length
         171 => 162, // setdomainname
+        188..=190 => {
+            // set/lset/fsetxattr: pointers and size_t stay LP64, flags are int.
+            a[4] = u64::from(a[4] as u32);
+            u64::from(number - 183)
+        }
+        // get/list/remove, including no-follow and descriptor variants. The
+        // original namespace importer owns path lookup and byte copyout.
+        191..=199 => u64::from(number - 183),
         201 => return Decoded::Time(a[0]),
         #[cfg(feature = "guest-amd64")]
         213 => {

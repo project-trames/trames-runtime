@@ -986,3 +986,97 @@ fn amd64_mknod_entries_create_original_fifo_and_virtual_device_nodes() {
         error(14)
     );
 }
+
+#[test]
+fn amd64_xattrs_preserve_binary_values_sizes_and_all_twelve_entry_variants() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux.vfs.import_file(b"/file", Vec::new()).unwrap();
+    let fd = linux.vfs.open_at(-100, b"/file", 2, 0).unwrap() as u64;
+    memory.write(0x1000, b"/file\0").unwrap();
+    memory.write(0x1100, b"user.test\0").unwrap();
+    memory.write(0x1200, b"a\0b").unwrap();
+    for variant in 0..3 {
+        let target = if variant == 2 { fd | (1 << 32) } else { 0x1000 };
+        let set = [target, 0x1100, 0x1200, 3, (1 << 32) | 1, 0];
+        assert_eq!(call(&mut linux, &mut memory, 188 + variant, set), 0);
+        assert_eq!(call(&mut linux, &mut memory, 188 + variant, set), error(17));
+        for (address, size, expected) in [(0, 0, 3), (0x1300, 2, error(34)), (0x1300, 3, 3)] {
+            assert_eq!(
+                call(
+                    &mut linux,
+                    &mut memory,
+                    191 + variant,
+                    [target, 0x1100, address, size, 0, 0]
+                ),
+                expected
+            );
+        }
+        assert_eq!(memory.read_array::<3>(0x1300).unwrap(), *b"a\0b");
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                194 + variant,
+                [target, 0, 0, 0, 0, 0]
+            ),
+            10
+        );
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                194 + variant,
+                [target, 0x1400, 10, 0, 0, 0]
+            ),
+            10
+        );
+        assert_eq!(memory.read_array::<10>(0x1400).unwrap(), *b"user.test\0");
+        // An oversized size_t must not wrap to a small accepted value.
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                188 + variant,
+                [target, 0x1100, 0x1200, (1 << 32) | 3, 0, 0]
+            ),
+            error(7)
+        );
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                197 + variant,
+                [target, 0x1100, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                191 + variant,
+                [target, 0x1100, 0, 0, 0, 0]
+            ),
+            error(61)
+        );
+    }
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            188,
+            [0x1000, 0x1100, 0xab00_0000_0000_1200, 3, 0, 0]
+        ),
+        error(14)
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            191,
+            [0xab00_0000_0000_1000, 0x1100, 0, 0, 0, 0]
+        ),
+        error(14)
+    );
+}
