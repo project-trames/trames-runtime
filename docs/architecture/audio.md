@@ -1,5 +1,15 @@
 # Native audio
 
+The guest plugin can be built with `python3 scripts/build-audio-guest.py --arch
+amd64 --out target/audio-guest/amd64` (or `--arch aarch64`). Supply `--cc`,
+`--cflags` and `--ldflags` for a cross compiler and matching target ALSA/libc
+sysroot. The builder selects the assembly at build time, checks the output ELF
+machine and records source/output hashes. A plugin must match both the guest
+ISA and its libc. `asound.conf` is for isolated configurations;
+`asound-system.conf` omits the recursive system include for `/etc/asound.conf`.
+The distro installer selects the glibc multiarch directory and ELF machine from
+its compile-time guest ABI; musl keeps `/usr/lib/alsa-lib`.
+
 Trames exposes interleaved PCM through a standard ALSA ioplug terminal plugin.
 Linux applications keep their original ALSA, FFmpeg and cubeb implementations;
 Apple AVAudioEngine/AVAudioSourceNode supplies pull-based output, conversion
