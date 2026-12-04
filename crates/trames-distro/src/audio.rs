@@ -1,87 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold, opt-in ALSA resource preparation before any guest process starts.
-use crate::{Error, Vfs, AT_FDCWD};
-use std::{fs::File, io, path::Path};
-
-#[cfg(feature = "guest-amd64")]
-pub const BUNDLE_ARCH: &str = "amd64";
-#[cfg(not(feature = "guest-amd64"))]
-pub const BUNDLE_ARCH: &str = "aarch64";
-#[cfg(feature = "guest-amd64")]
-const GLIBC_LOADER: &[u8] = b"/lib64/ld-linux-x86-64.so.2";
-#[cfg(not(feature = "guest-amd64"))]
-const GLIBC_LOADER: &[u8] = b"/lib/ld-linux-aarch64.so.1";
+pub use crate::guest_assets::BUNDLE_ARCH;
+use crate::{Error, Vfs};
+use std::path::Path;
 pub const PLUGIN: &str = "libasound_module_pcm_trames.so";
 
-fn exists(vfs: &mut Vfs, path: &[u8]) -> Result<bool, Error> {
-    match vfs.stat_at(AT_FDCWD, path) {
-        Ok(_) => Ok(true),
-        Err(crate::Errno(2)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// The bundle contains `<ISA>/<glibc|musl>/libasound_module_pcm_trames.so`.
-/// ISA is a compile-time constant; libc selection occurs only at cold startup.
 /// A manually installed plugin is retained when no bundled replacement exists.
 pub fn prepare(bundle: &Path, vfs: &mut Vfs) -> Result<bool, Error> {
-    let glibc = match (exists(vfs, GLIBC_LOADER)?, exists(vfs, crate::MUSL_LOADER)?) {
-        (true, false) => true,
-        (false, true) => false,
-        _ => {
-            return Err(Error::Invalid(
-                "audio requires an unambiguous glibc or musl guest loader",
-            ))
-        }
-    };
-    let source = bundle
-        .join(BUNDLE_ARCH)
-        .join(if glibc { "glibc" } else { "musl" })
-        .join(PLUGIN);
-    match File::open(&source) {
-        Ok(mut file) => crate::install_alsa_plugin(&mut file, vfs, glibc),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let path = if glibc {
-                crate::vulkan::ALSA_PLUGIN_GLIBC
-            } else {
-                crate::vulkan::ALSA_PLUGIN_MUSL
-            };
-            let fd = vfs.open_at(AT_FDCWD, path, 0, 0).map_err(|e| {
-                if e.0 == 2 {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("missing guest audio plugin; install {}", source.display()),
-                    ))
-                } else {
-                    e.into()
-                }
-            })?;
-            let read = (|| -> Result<Vec<u8>, Error> {
-                let mut bytes = Vec::new();
-                loop {
-                    let chunk = vfs.read(fd, 64 * 1024)?;
-                    if chunk.is_empty() {
-                        return Ok(bytes);
-                    }
-                    if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-                        return Err(Error::Invalid("guest audio plugin exceeds size limit"));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-            })();
-            let closed = vfs.close(fd);
-            let bytes = read?;
-            closed?;
-            // Reuse the original validation, unchanged-file comparison and config seeding.
-            crate::install_alsa_plugin(&mut bytes.as_slice(), vfs, glibc)
-        }
-        Err(e) => Err(e.into()),
-    }
+    crate::guest_assets::prepare(
+        bundle,
+        vfs,
+        PLUGIN,
+        [
+            crate::vulkan::ALSA_PLUGIN_MUSL,
+            crate::vulkan::ALSA_PLUGIN_GLIBC,
+        ],
+        "audio plugin",
+        crate::install_alsa_plugin,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        guest_assets::{exists, GLIBC_LOADER},
+        AT_FDCWD,
+    };
     use std::{
         fs,
         path::PathBuf,

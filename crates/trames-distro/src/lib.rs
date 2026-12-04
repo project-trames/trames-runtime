@@ -7,6 +7,7 @@ pub mod bionic;
 pub mod boot;
 pub mod environment;
 pub mod glibc;
+mod guest_assets;
 pub mod networks;
 pub mod packages;
 pub mod progress;
@@ -28,7 +29,7 @@ pub use timezone::synchronize_timezone;
 use trames_vfs::{Errno, Vfs, AT_FDCWD, MAX_PATH};
 pub use vulkan::{
     install_alsa_plugin, install_vaapi_driver, install_video_codec, install_vulkan_icd,
-    install_zink_egl, install_zink_gallium,
+    install_zink_egl, install_zink_gallium, prepare_vulkan_icd,
 };
 pub use xwayland::{install_xwayland_launcher, install_xwayland_native};
 #[cfg(not(feature = "guest-amd64"))]

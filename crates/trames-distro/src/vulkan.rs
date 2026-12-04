@@ -22,6 +22,19 @@ const ALSA_CONF: &[u8] = b"/etc/asound.conf";
 // Omit </usr/share/alsa/alsa.conf> because standard ALSA already loads /etc/asound.conf.
 const ALSA_SYSTEM_CONF: &[u8] = b"# Expose the Trames native PCM plugin as the default ALSA device.\npcm.trames {\n    type trames\n    hint { show on description \"Trames host audio\" }\n}\npcm.!default {\n    type plug\n    slave.pcm trames\n    hint { show on description \"Trames host audio\" }\n}\n";
 
+/// Prepare `<ISA>/<glibc|musl>/libtrames_vulkan_icd.so` before named guest startup.
+/// Missing bundle entries may reuse the installed ICD through the same validator.
+pub fn prepare_vulkan_icd(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Error> {
+    crate::guest_assets::prepare(
+        bundle,
+        vfs,
+        "libtrames_vulkan_icd.so",
+        [LIBRARY, LIBRARY],
+        "Vulkan ICD",
+        |reader, vfs, _| install_vulkan_icd(reader, vfs),
+    )
+}
+
 /// Validate before changing the namespace, keep identical inodes, and replace
 /// updated files with a synced sibling + atomic rename before guest startup.
 pub fn install_vulkan_icd(reader: &mut impl Read, vfs: &mut Vfs) -> Result<bool, Error> {
@@ -440,3 +453,6 @@ mod tests {
         assert_eq!(read(&mut glibc_vfs, ALSA_CONF), custom);
     }
 }
+
+#[cfg(test)]
+mod assets_tests;
