@@ -43,10 +43,19 @@ pub const ALPINE_SHA256: &str = "821565fa8f3953eefd12497b166b4b50add2f7c57fb312e
 pub const ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.6-x86_64.tar.gz";
 #[cfg(feature = "guest-amd64")]
 pub const ALPINE_SHA256: &str = "27694aaa55fd7a9e3ef596e0ad4eb66802308bb20172b17030cd5f4d8ae9bac2";
-/// Official debuerreotype ARM64 slim OCI layer, immutable source revision.
+/// Official debuerreotype slim OCI layer for the compile-time guest ABI.
+#[cfg(not(feature = "guest-amd64"))]
 pub const DEBIAN_VERSION: &str = "13 (trixie), 20261027";
+#[cfg(not(feature = "guest-amd64"))]
 pub const DEBIAN_URL: &str = "https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/e36653f9967231373aeba7cff2102fd004ac4f4a/trixie/slim/oci/blobs/rootfs.tar.gz";
+#[cfg(not(feature = "guest-amd64"))]
 pub const DEBIAN_SHA256: &str = "2b70e040f7d132c8d366ee0223462552686510fb372ea5a83822973c30f19e36";
+#[cfg(feature = "guest-amd64")]
+pub const DEBIAN_VERSION: &str = "13 (trixie), 20261123";
+#[cfg(feature = "guest-amd64")]
+pub const DEBIAN_URL: &str = "https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/865e49bb5782df1fa4b4c4d8d474e3583b67bfda/trixie/slim/oci/blobs/rootfs.tar.gz";
+#[cfg(feature = "guest-amd64")]
+pub const DEBIAN_SHA256: &str = "40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861";
 const ARCHIVE_LIMIT: usize = 16 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 128 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 16_384;
@@ -188,7 +197,7 @@ fn path(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 pub fn install_alpine(reader: &mut impl Read, vfs: &mut Vfs) -> Result<usize, Error> {
     install(reader, vfs, ALPINE_SHA256, ARCHIVE_LIMIT, EXPANDED_LIMIT)
 }
-/// Install the pinned official Debian ARM64 slim rootfs using the same VFS
+/// Install the pinned official Debian slim rootfs for the selected guest ABI using the same VFS
 /// ownership, permission and archive path model as Alpine. No host extraction.
 pub fn install_debian(reader: &mut impl Read, vfs: &mut Vfs) -> Result<usize, Error> {
     install(
