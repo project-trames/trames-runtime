@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+guest-amd64 = []
 hostfs = []
 
 [[example]]

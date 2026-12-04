@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 # One task graph uses one guest ABI. Host target and execution backend are
 # selected independently; this flag never enables cross-ISA execution.
-guest-amd64 = []
+guest-amd64 = ["trames-vfs/guest-amd64"]
 
 [dependencies]
 trames-execution = { path = "../trames-execution" }
