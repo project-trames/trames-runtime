@@ -1,0 +1,2 @@
+process-vm-flags: native LP64 zero succeeds; nonzero high flags rejected
+process-vm-flags: native LP64 zero succeeds; nonzero high flags rejected

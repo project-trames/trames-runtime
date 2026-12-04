@@ -1,0 +1,98 @@
+{
+  "runs": [
+    {
+      "run": "differences-rerun",
+      "selected": 255,
+      "counts": {
+        "passed": 247,
+        "skipped": 6,
+        "failed": 1,
+        "timeout": 1
+      },
+      "audit": {
+        "xml_validated_cases": 254,
+        "abnormal_retained": 1
+      },
+      "native_passing_changes": 15,
+      "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+      "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+      "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862"
+    },
+    {
+      "run": "timeouts-release-rerun",
+      "selected": 956,
+      "counts": {
+        "passed": 862,
+        "skipped": 94
+      },
+      "audit": {
+        "xml_validated_cases": 956
+      },
+      "native_passing_changes": 6,
+      "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+      "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+      "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862"
+    },
+    {
+      "run": "eternal-release-rerun",
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "audit": {
+        "xml_validated_cases": 1
+      },
+      "native_passing_changes": 1,
+      "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+      "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+      "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862"
+    },
+    {
+      "run": "differences-final-rerun",
+      "selected": 284,
+      "counts": {
+        "passed": 278,
+        "skipped": 5,
+        "timeout": 1
+      },
+      "audit": {
+        "xml_validated_cases": 283,
+        "abnormal_retained": 1
+      },
+      "native_passing_changes": 0,
+      "runtime": "6cfbf0c754935724c5fb0e0b2e7f935a160e6d1b",
+      "product_revision": "406b27f6a4cbea2a31588b541a893d497c8ae4b7",
+      "runner_sha256": "bd966cc33cc7cdd2206a2f5d807dc9be3bb9f7dd8e81ab78e5c3ed1354ab6874"
+    },
+    {
+      "run": "ptrace85-v4",
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "audit": {
+        "xml_validated_cases": 1
+      },
+      "native_passing_changes": 1,
+      "runtime": "eeaf437bb4b2e03b223f035e8ce07071ad9db921",
+      "product_revision": "93346f59a69408ff7f7b3305b59c416c0b70d5ca",
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+    },
+    {
+      "run": "signal-v4",
+      "selected": 313,
+      "counts": {
+        "passed": 307,
+        "skipped": 6
+      },
+      "audit": {
+        "xml_validated_cases": 313
+      },
+      "native_passing_changes": 0,
+      "runtime": "eeaf437bb4b2e03b223f035e8ce07071ad9db921",
+      "product_revision": "93346f59a69408ff7f7b3305b59c416c0b70d5ca",
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+    }
+  ],
+  "mismatches": 0
+}

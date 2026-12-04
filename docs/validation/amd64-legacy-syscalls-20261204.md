@@ -220,7 +220,10 @@ retains original baseline outcomes and hashes for each replacement. It records
 This is the full baseline plus focused reruns at multiple revisions/profiles,
 not a second full run of one final binary.
 
-### Remaining diagnosed work
+### Remaining diagnosed work at the first repair checkpoint
+
+The [second repair batch](amd64-gvisor-differences-20261205.md) records the
+subsequent fixes and reruns; the counts below preserve this checkpoint.
 
 Among native-passing cases, 10 assertion failures remain: six ptrace register/
 SYSEMU cases, two copy_file_range cases, one process_vm/execute-only ELF case and one mmap case. Six invalid-result cases remain in
