@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest affinity and ready-queue policy; no execution engine or host threads.
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, Ordering},
     Arc,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
+
+/// Existing fair ready-queue handoff interval. This is a cooperative quantum,
+/// not a host real-time deadline; the syscall and executor share its value.
+pub const FAIR_QUANTUM_NS: u64 = 250_000;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Authority {

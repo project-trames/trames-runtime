@@ -1688,7 +1688,7 @@ impl<C: Cpu> Epoch<C> {
         self.deadline_due()
             || (progressed
                 && self.ready_slots.load(Ordering::Relaxed) & (1 << slot) != 0
-                && began.elapsed() >= Duration::from_micros(250))
+                && began.elapsed() >= Duration::from_nanos(trames_kernel::scheduling::FAIR_QUANTUM_NS))
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn unpreempted(control: Arc<Control>) -> Arc<Self> {

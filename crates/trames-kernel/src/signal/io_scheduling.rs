@@ -90,7 +90,7 @@ impl IoRoutes {
                 1 if !caller.has_cap(trames_vfs::capabilities::SYS_ADMIN)
                     && !caller.has_cap(trames_vfs::capabilities::SYS_NICE) =>
                 {
-                    return Err(Errno(1))
+                    return Err(Errno(1));
                 }
                 0..=3 => {}
                 _ => return Err(Errno(22)),
@@ -213,10 +213,15 @@ impl IoRoutes {
                 _ => Err(Errno(22)),
             };
         }
-        // Retain the existing unsupported interfaces as terminal ABI results,
-        // without joining the cohort just to produce ENOSYS.
         if number == 127 {
-            return Err(Errno(38));
+            // Only the existing OTHER/BATCH/IDLE policies can be installed.
+            // Report their actual cooperative ready-queue quantum; do not
+            // advertise or install unsupported real-time scheduling policies.
+            let _target = self.schedule_target(source, a[0] as u32)?;
+            let mut interval = [0u8; 16];
+            interval[8..].copy_from_slice(&crate::scheduling::FAIR_QUANTUM_NS.to_le_bytes());
+            memory.scalar(a[1], &interval);
+            return Ok(0);
         }
         if matches!(number, 140 | 141) {
             let targets = self.priority_targets(source, a[0] as u32, a[1] as u32)?;
@@ -408,11 +413,7 @@ impl FairAttr {
             }
             Some((policy | if reset { RESET_ON_FORK } else { 0 }, nice))
         });
-        if ok {
-            Ok(0)
-        } else {
-            Err(Errno(1))
-        }
+        if ok { Ok(0) } else { Err(Errno(1)) }
     }
 
     fn write(target: &IoTask, memory: &mut impl CpuMemory, addr: u64) -> Result<u64, Errno> {
@@ -432,7 +433,7 @@ impl FairAttr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trames_memory::{Memory, Permissions, PAGE_SIZE};
+    use trames_memory::{Memory, PAGE_SIZE, Permissions};
     use trames_vfs::Credentials;
     fn task(directory: &Arc<IoDirectory>, pid: u32, group: u32, uid: u32) -> Signals {
         let signals = Signals {
@@ -568,7 +569,21 @@ mod tests {
         assert_eq!(call(123, [0, 8, 0x1000, 0, 0, 0], &mut memory), Ok(8));
         assert_eq!(u64::from_le_bytes(memory.read_array(0x1000).unwrap()), 2);
         assert_eq!(target.io.scheduling.affinity(), 15);
-        assert_eq!(call(127, [0; 6], &mut memory), Err(Errno(38)));
+        assert_eq!(call(127, [0; 6], &mut memory), Err(Errno(14)));
+        assert_eq!(
+            call(127, [999, 0x1000, 0, 0, 0, 0], &mut memory),
+            Err(Errno(3))
+        );
+        assert_eq!(
+            call(127, [u32::MAX as u64, 0x1000, 0, 0, 0, 0], &mut memory),
+            Err(Errno(22))
+        );
+        assert_eq!(call(127, [0, 0x1000, 0, 0, 0, 0], &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(0x1000).unwrap(), 0);
+        assert_eq!(
+            memory.read_u64(0x1008).unwrap(),
+            crate::scheduling::FAIR_QUANTUM_NS
+        );
         for number in [274, 275] {
             assert_eq!(call(number, [0; 6], &mut memory), Err(Errno(22)));
         }
@@ -708,11 +723,13 @@ mod tests {
         routes
             .directory
             .publish(&replacement.io, 100, 100, 100, 1000, 1000);
-        assert!(routes
-            .directory
-            .tasks(0, 200)
-            .into_iter()
-            .all(|t| !t.live()));
+        assert!(
+            routes
+                .directory
+                .tasks(0, 200)
+                .into_iter()
+                .all(|t| !t.live())
+        );
         assert_eq!(replacement.io.scheduling.nice(), 0);
     }
     #[test]
