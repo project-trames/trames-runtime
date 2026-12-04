@@ -111,5 +111,15 @@ class IntegrityTests(unittest.TestCase):
         self.assertFalse(build_complete(self.record))
 
 
+class EmptyDiscoveryTests(unittest.TestCase):
+    def test_empty_listing_requires_explicit_reviewed_exception(self):
+        from run import discover_cases
+        from subprocess import CompletedProcess
+        with patch('run.subprocess.run', return_value=CompletedProcess([], 0, stdout='', stderr='')):
+            with self.assertRaises(RuntimeError):
+                discover_cases(Path('unexpected_test'))
+            self.assertEqual(discover_cases(Path('socketopt_test'), allow_empty=True), ([], []))
+
+
 if __name__ == '__main__':
     unittest.main()

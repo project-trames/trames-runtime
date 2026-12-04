@@ -19,7 +19,11 @@ def inventory(binaries):
         try:
             if digest(binary) != entry['sha256']:
                 raise ValueError('ELF hash differs from build record')
-            enabled, disabled = discover_cases(binary)
+            # This exact public source explicitly contains no cases; retain
+            # its built group without weakening discovery for other binaries.
+            empty_public = (name == 'socketopt' and record.get('inputs', {}).get('gvisor', {}).get('revision')
+                            == '89cacadae21eca4270a8f7c79281d0426d33ac5f')
+            enabled, disabled = discover_cases(binary, allow_empty=empty_public)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             errors.append(dict(suite=name, error=str(error)))
             continue

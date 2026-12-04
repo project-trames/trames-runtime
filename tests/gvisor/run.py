@@ -120,7 +120,7 @@ def guest_terminal(suite, wrapper):
         return '--pty', 'exec 3<&0; test -t 3; export TEST_HOST_PTY_FD=3; ' + wrapper
     return '--no-pty', wrapper
 
-def discover_cases(binary):
+def discover_cases(binary, *, allow_empty=False):
     result = subprocess.run([str(binary), '--gtest_list_tests'], capture_output=True,
                             text=True, timeout=20, check=True)
     suite = None
@@ -139,7 +139,7 @@ def discover_cases(binary):
             seen.add(name)
             is_disabled = any(part.startswith('DISABLED_') for part in re.split(r'[./]', name))
             (disabled if is_disabled else enabled).append(name)
-    if not seen:
+    if not seen and not allow_empty:
         raise RuntimeError('No gtest cases listed: ' + str(binary))
     return enabled, disabled
 
@@ -302,6 +302,12 @@ def reuse_rows(args, plan):
 # These upstream cases include a deliberate wait. Allow it to finish and
 # leave time for guest startup and XML export.
 UPSTREAM_WAIT_TIMEOUTS = {
+    # Thirty execs race four readers; this exceeds 20s on the bounded AMD64 host.
+    'signalfd': {'Signalfd.ReadDuringExecveInOtherProcess': 90},
+    # These native alarm tests deliberately wait 20s; Restart closes its pipe
+    # after 30s. The watchdog must allow the original workload to finish.
+    'alarm': {name: 45 for name in ('AlarmTest.Interrupt', 'AlarmTest.Restart',
+        'AlarmTest.SaSiginfo', 'AlarmTest.SaInterrupt', 'AlarmTest.UserModeSpinning')},
     # Creates 1000 watched directories before a five-second epoll workload.
     # The original case takes about 22s on the private-store guest fixture.
     'inotify': {'Inotify.EpollNoDeadlock': 60},

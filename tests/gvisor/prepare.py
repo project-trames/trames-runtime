@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Prepare pinned, unmodified C++ syscall sources; optionally build on ARM64 Linux."""
+"""Prepare pinned, unmodified C++ syscall sources; optionally cross-build for ARM64 or AMD64 Linux."""
 import argparse
 import hashlib
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import shutil
 import struct
@@ -72,6 +74,23 @@ def build_complete(record):
     return (record['build_exit_code'] == 0 and bool(record['binaries'])
             and not record['unavailable'] and not record['missing_runfiles'])
 
+def compiler_record(build):
+    # The host's c++ may differ from the configured cross compiler. CMake's
+    # generated compiler description records the tool actually used.
+    descriptions = list((build/'CMakeFiles').glob('*/CMakeCXXCompiler.cmake'))
+    if len(descriptions) != 1:
+        raise RuntimeError('Expected one configured CMake C++ compiler description')
+    text = descriptions[0].read_text()
+    def field(name):
+        match = re.search(r'^set\('+name+r' "([^"\n]*)"\)', text, re.M)
+        return match[1] if match else ''
+    command = [field('CMAKE_CXX_COMPILER')]
+    if not command[0]: raise RuntimeError('CMake compiler path missing')
+    command += shlex.split(field('CMAKE_CXX_COMPILER_ARG1'))
+    return dict(command=command, version=subprocess.check_output([*command,'--version'],text=True),
+                description_sha256=sha(descriptions[0]))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
@@ -79,7 +98,7 @@ def main():
     p.add_argument('--build',action='store_true')
     p.add_argument('--jobs',type=int,default=4)
     p.add_argument('--export',type=Path)
-    p.add_argument('--expanded',action='store_true',help='Resolve all ARM64 C++ syscall targets and record build blockers')
+    p.add_argument('--expanded',action='store_true',help='Resolve all selected-architecture C++ syscall targets and record build blockers')
     p.add_argument('--architecture', choices=['arm64','amd64'], default='arm64')
     p.add_argument('--toolchain', type=Path)
     a=p.parse_args()
@@ -141,7 +160,8 @@ def main():
     record=dict(schema_version=2, architecture=a.architecture, selected_suites=list(suites),
                 build_exit_code=build_exit_code, unavailable=unavailable,
                 runfiles=runfiles, missing_runfiles=missing_runfiles,
-                expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=subprocess.check_output(['c++','--version'],text=True),binaries=records)
+                expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=compiler_record(root/'build'),binaries=records)
+    if a.toolchain: record['toolchain_sha256'] = sha(a.toolchain.resolve())
     record['selection_complete'] = build_complete(record)
     (root/'build-record.json').write_text(json.dumps(record,indent=2)+'\n')
     if a.export:
