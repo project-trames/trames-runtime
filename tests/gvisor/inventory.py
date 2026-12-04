@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 
 from run import digest, discover_cases, save
+from integrity import audit
 
 
 def inventory(binaries):
@@ -24,8 +25,10 @@ def inventory(binaries):
             continue
         groups.append(dict(suite=name, sha256=entry['sha256'], enabled=enabled,
                            disabled=disabled, list_exit_code=0))
-    return dict(groups=groups, enabled=sum(len(r['enabled']) for r in groups),
-                disabled=sum(len(r['disabled']) for r in groups), discovery_errors=errors)
+    report = dict(groups=groups, enabled=sum(len(r['enabled']) for r in groups),
+                  disabled=sum(len(r['disabled']) for r in groups), discovery_errors=errors)
+    report['artifact_integrity'] = audit(binaries, report)
+    return report
 
 
 def main():
@@ -36,8 +39,9 @@ def main():
     report = inventory(args.binaries)
     save(args.output, report)
     print('Enabled:', report['enabled'], 'Upstream disabled:', report['disabled'],
-          'Discovery failures:', len(report['discovery_errors']))
-    return int(bool(report['discovery_errors']))
+          'Discovery failures:', len(report['discovery_errors']),
+          'Integrity errors:', len(report['artifact_integrity']['errors']))
+    return int(bool(report['discovery_errors']) or not report['artifact_integrity']['selection_complete'])
 
 
 if __name__ == '__main__':

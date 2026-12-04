@@ -49,6 +49,29 @@ def extract(archive, root, test_only=False):
             else:
                 path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data);path.chmod(item.mode&0o777)
 
+def collect_runfiles(root, manifest, export=None):
+    """Record every required helper, even when the build did not produce it."""
+    records, missing = [], []
+    for asset in manifest['runfiles'] if manifest else []:
+        src = root/'build'/asset['target'] if 'target' in asset else root/'source'/asset['source']
+        if not src.is_file():
+            missing.append(asset['path'])
+            continue
+        records.append(dict(path=asset['path'], sha256=sha(src), bytes=src.stat().st_size))
+        if export:
+            dest = export/'runfiles/_main'/asset['path']
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            dest.chmod(0o755)
+    return records, missing
+
+
+def build_complete(record):
+    # A failed rebuild may leave every old executable on disk. File existence
+    # cannot turn that failed invocation into fresh successful build evidence.
+    return (record['build_exit_code'] == 0 and bool(record['binaries'])
+            and not record['unavailable'] and not record['missing_runfiles'])
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
@@ -88,9 +111,11 @@ def main():
         args.append('-DGVISOR_EXPANDED_GRAPH='+str(root/'graph/expanded.cmake'))
     subprocess.run(args,check=True)
     from run import SUITES
+    build_exit_code = 0
     if manifest:
         targets=[s['target'] for s in manifest['suites']]+[s.get('build_target',s['target']) for s in manifest['runfiles'] if 'target' in s]
         result=subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target',*targets,'--','-k','0'])
+        build_exit_code = result.returncode
         suites=[s['name'] for s in manifest['suites']]
     else:
         subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target']+[s+'_test' for s in SUITES],check=True)
@@ -108,16 +133,21 @@ def main():
         if any(struct.unpack_from('<I',data,phoff+i*size)[0]==3 for i in range(count)):raise RuntimeError('Test must be statically linked')
         records.append(dict(suite=suite,sha256=sha(binary),bytes=len(data)))
         if a.export:shutil.copy2(binary,a.export/binary.name)
-    record=dict(unavailable=unavailable, expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=subprocess.check_output(['c++','--version'],text=True),binaries=records)
+    runfiles, missing_runfiles = collect_runfiles(root, manifest, a.export)
+    record=dict(schema_version=2, architecture='arm64', selected_suites=list(suites),
+                build_exit_code=build_exit_code, unavailable=unavailable,
+                runfiles=runfiles, missing_runfiles=missing_runfiles,
+                expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=subprocess.check_output(['c++','--version'],text=True),binaries=records)
+    record['selection_complete'] = build_complete(record)
     (root/'build-record.json').write_text(json.dumps(record,indent=2)+'\n')
     if a.export:
         shutil.copy2(root/'build-record.json',a.export.parent/'build-record.json')
         if manifest:
-            for asset in manifest['runfiles']:
-                src=root/'build'/asset['target'] if 'target' in asset else root/'source'/asset['source']
-                if src.is_file():
-                    dest=a.export/'runfiles/_main'/asset['path'];dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dest);dest.chmod(0o755)
             shutil.copy2(root/'graph/expanded.json',a.export.parent/'expanded.json')
     print('Built',len(records),'static ARM64 syscall binaries')
+    if not record['selection_complete']:
+        print('Incomplete build; see build-record.json for exit status, missing tests and runfiles')
+        return 1
+    return 0
 
-if __name__=='__main__':main()
+if __name__=='__main__':raise SystemExit(main())

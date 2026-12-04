@@ -10,6 +10,50 @@ mmap, futex and uname. Upstream disabled tests remain disabled; upstream runtime
 skips and reference failures are reported separately. No expectation is relaxed
 for Trames, and `TEST_ON_GVISOR`/save-restore mode are unset.
 
+## Selection integrity and coverage
+
+Before calling a run complete, distinguish the selected build, the upstream
+BUILD targets, the discovered cases and the native-passing comparison. The
+[2026-12-04 audit](../../docs/validation/gvisor-integrity-20261204.md) records
+the retained ARM64 artifact checks and the separate amd64 syscall-entry gaps.
+The historical ARM64 full selection is not an amd64 full-suite result.
+
+`prepare.py --expanded --build` records the build exit status, selected targets,
+missing binaries, and required helper hashes. A failed rebuild returns nonzero
+even if old binaries remain. Missing runfiles also fail the build. Known graph
+blockers remain explicitly listed in `expanded.json`.
+
+`inventory.py` checks artifact/selection integrity in addition to test listing
+and exits nonzero for missing selected groups or helpers. To audit retained
+artifacts and an existing inventory without executing any test binary:
+
+```sh
+python3 tests/gvisor/integrity.py --binaries /tmp/gvisor-artifacts/bin \
+  --inventory /tmp/gvisor-artifacts/inventory.json --output /tmp/integrity.json
+```
+
+`selection_complete` means that the selected artifacts and supplied inventory
+agree. `all_graph_targets_available` additionally requires no graph blockers;
+use `--require-all-targets` to enforce that stronger condition. It is not a
+claim about every gVisor test package or syscall semantics. Architecture-only
+blockers, upstream disabled cases and runtime skips must be reviewed separately.
+Old records lacking a build exit status or original helper hashes retain those
+limitations; auditing does not create missing historical evidence.
+
+Current source entry counts can be refreshed without executing guest code:
+
+```sh
+python3 scripts/audit-syscall-entries.py --source /path/to/runtime \
+  --amd64-header /path/to/x86_64-linux-gnu/asm/unistd_64.h \
+  --output /tmp/syscall-entries.json
+```
+
+Omit `--amd64-header` on an ARM-only tree. This audit records source hashes and
+entry locations, including dynamic credential/scheduler/AIO dispatch and retained
+restart. Entry presence includes partial implementations; it does not classify
+complete semantics or replace tests. Source-dispatch changes require reviewing
+the auditor's supported forms.
+
 See [the first Mac results and fix/rerun checkpoint](../../docs/validation/gvisor-syscalls-20261117.md#fix-and-rerun-checkpoint).
 
 The [network ABI repair checkpoint](../../docs/validation/gvisor-network-abi-fixes-20261117.md)
