@@ -346,6 +346,10 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
             a[2] = a[2] as u32 as u64;
             48
         }
+        285 => {
+            a[1] = u64::from(a[1] as u32); // fallocate mode is int; offsets stay LP64
+            47
+        }
         292 => 24,
         293 => {
             a[1] = open_flags(a[1] as u32) as u64;

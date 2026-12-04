@@ -865,3 +865,56 @@ fn amd64_personality_uses_task_state_and_preserves_it_on_rejected_modes() {
     assert_eq!(routed.args, power.args);
     assert_eq!(power.number, 169);
 }
+
+#[test]
+fn amd64_fallocate_preserves_file_bytes_position_and_shared_unsupported_modes() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux
+        .vfs
+        .import_file(b"/allocation", b"seed".to_vec())
+        .unwrap();
+    let fd = linux.vfs.open_at(-100, b"/allocation", 2, 0).unwrap() as u64;
+    assert_eq!(call(&mut linux, &mut memory, 8, [fd, 2, 0, 0, 0, 0]), 2);
+    assert_eq!(
+        call(&mut linux, &mut memory, 285, [fd, 1 << 32, 0, 4096, 0, 0]),
+        0
+    );
+    assert_eq!(call(&mut linux, &mut memory, 8, [fd, 0, 1, 0, 0, 0]), 2);
+    assert_eq!(
+        call(&mut linux, &mut memory, 17, [fd, 0x1000, 8, 0, 0, 0]),
+        8
+    );
+    assert_eq!(memory.read_array::<8>(0x1000).unwrap(), *b"seed\0\0\0\0");
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            285,
+            [fd, (1 << 32) | 1, 4096, 4096, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(&mut linux, &mut memory, 8, [fd, 0, 2, 0, 0, 0]), 4096);
+    for (mode, offset, length, errno) in [
+        (0, 0, 0, 22),
+        (0, u64::MAX, 1, 22),
+        (0, i64::MAX as u64, 1, 27),
+        (3, 0, 4096, 95),
+    ] {
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                285,
+                [fd, mode, offset, length, 0, 0]
+            ),
+            error(errno)
+        );
+    }
+    assert_eq!(
+        call(&mut linux, &mut memory, 17, [fd, 0x1000, 4, 0, 0, 0]),
+        4
+    );
+    assert_eq!(memory.read_array::<4>(0x1000).unwrap(), *b"seed");
+}
