@@ -2,6 +2,7 @@
 //! x86-64 hardware control code and four-level page tables. No interpreter,
 //! hypervisor handles, Linux syscall implementation or runtime ISA selection.
 pub mod checkpoint;
+pub mod native;
 pub mod paging;
 pub mod monitor {
     include!(concat!(env!("OUT_DIR"), "/layout.rs"));
