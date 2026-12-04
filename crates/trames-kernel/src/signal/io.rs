@@ -476,7 +476,7 @@ impl IoTask {
                 let masked = mask & (1u64 << (sig - 1)) != 0;
                 let init = policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
                 if init && action.handler <= 1 && !masked && !(matches!(sig, 9 | 19) && forced)
-                    || action.handler == 1 && !masked
+                    || action.handler == 1 && !masked && !self.is_traced()
                 {
                     ignored()
                 } else {

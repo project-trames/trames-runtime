@@ -795,6 +795,18 @@ impl<C: Cpu> Starter<C> {
                                         || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
                                         || job.io.as_ref().is_some_and(|io|matches!(io.number,2|270|271) || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_pending().is_some_and(|f|!f.interruptible()))
                                         || job.retry.as_ref().is_some_and(|io|io.number==2 || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_checkpoint.is_some() || io.file.as_ref().is_some_and(|f|!f.interruptible()));
+                                    #[cfg(feature = "guest-amd64")]
+                                    if sig != 9 && !stop_held && snapshot.io_signals.is_traced()
+                                        && work.cpu.syscall_number() == 34
+                                        && matches!(job.waiting, Some(crate::run_queue::WaitState::Signal(_)))
+                                        && matches!(disposition, trames_kernel::signal::Disposition::Ignore | trames_kernel::signal::Disposition::Handler) {
+                                        // Linux exposes the internal pause restart result at
+                                        // syscall-exit-stop before the signal-delivery stop.
+                                        work.trace.mark_pause_restart();
+                                        work.trace.finish(&mut work.cpu, 0u64.wrapping_sub(514));
+                                        job.waiting = None;
+                                        continue;
+                                    }
                                     if sig!=9 && !stop_held && snapshot.io_signals.trace_point(sig,Some(shared),||work.cpu.architectural_state()) {
                                         maintenance=true;break SliceOutcome::Yield {instructions:0};
                                     }
@@ -821,6 +833,8 @@ impl<C: Cpu> Starter<C> {
                                     let uninterruptible = snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Namespace(_) | crate::run_queue::WaitState::Policy(_) | crate::run_queue::WaitState::Barrier(_) | crate::run_queue::WaitState::Page(_))) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Completion(wait)) if !wait.release.finished()) || job.pending_cpu.is_some() || job.gpu_pending.is_some() || job.io.as_ref().is_some_and(|io| io.file_pending().is_some_and(|f|!f.interruptible()) || io.aio.as_ref().is_some_and(|call|!call.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || matches!(io.number, 2 | 270 | 271))
                                         || job.retry.as_ref().is_some_and(|call| call.file.as_ref().is_some_and(|f|!f.interruptible()) || call.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || call.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || call.number == 2);
                                     if disposition == trames_kernel::signal::Disposition::Handler && !uninterruptible {
+                                        #[cfg(feature = "guest-amd64")]
+                                        work.trace.resolve_pause_restart(&mut work.cpu, true);
                                         if let Some((action, info)) = snapshot.actions.take_handler(&snapshot.io_signals, sig, shared) {
                                             let io = job.io.take().as_ref().map(crate::run_queue::IoCall::from).or(job.retry.take());
                                             let delivery = crate::run_queue::Delivery::new(sig, info, action, job.waiting.take(), io);
@@ -1129,6 +1143,8 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 };
                                 credit = claimed;
                             }
+                            #[cfg(feature = "guest-amd64")]
+                            work.trace.resolve_pause_restart(&mut work.cpu, false);
                             let stepping = work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_single_step());
                             if stepping && work.syscalls.as_ref().is_some_and(|s| crate::profile::pending_step(&s.io_signals, &work.cpu)) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};

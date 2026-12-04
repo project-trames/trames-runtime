@@ -8,6 +8,8 @@ pub(crate) struct Trace(Option<Box<State>>);
 #[derive(Default)]
 struct State {
     enabled: bool,
+    #[cfg(feature = "guest-amd64")]
+    pause_restart: bool,
     observation: Observation,
     call: Option<Call>,
     line: String,
@@ -34,6 +36,18 @@ enum Outcome {
     Trapped,
 }
 impl Trace {
+    #[cfg(feature = "guest-amd64")]
+    pub fn mark_pause_restart(&mut self) {
+        self.0.get_or_insert_with(Default::default).pause_restart = true;
+    }
+    #[cfg(feature = "guest-amd64")]
+    pub fn resolve_pause_restart<C: Cpu>(&mut self, cpu: &mut C, caught: bool) {
+        if self.0.as_mut().is_some_and(|s| std::mem::take(&mut s.pause_restart))
+            && cpu.syscall_result() == 0u64.wrapping_sub(514) {
+            if caught { cpu.set_syscall_result(0u64.wrapping_sub(4)); }
+            else { crate::profile::restart(cpu); }
+        }
+    }
     pub fn enable(&mut self, enabled: bool) {
         if let Some(state) = &mut self.0 {
             state.enabled = enabled;

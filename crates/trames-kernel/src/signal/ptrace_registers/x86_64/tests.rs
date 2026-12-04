@@ -214,7 +214,12 @@ fn sysemu_entry_preserves_injected_result_and_skips_once_after_detach() {
     state.orig_rax = 231;
     assert!(task.trace_point(19, None, || state.clone()));
     let mut memory = memory(216);
+    assert_eq!(routes.ptrace(&tracer, [24, 43, 0, 0, 0, 0], &mut memory), Ok(0));
+    assert!(task.trace_syscall_stop(true, || state.clone()));
+    assert_eq!(routes.ptrace(&tracer, [12, 43, 0, 0x1200, 0, 0], &mut memory), Ok(0));
+    assert_eq!(memory.read_u64(0x1200 + 10 * 8).unwrap(), 0u64.wrapping_sub(38));
     assert_eq!(routes.ptrace(&tracer, [31, 43, 0, 0, 0, 0], &mut memory), Ok(0));
+    assert!(!task.take_trace_syscall_skip());
     assert!(task.trace_syscall_stop(true, || state.clone()));
     assert_eq!(routes.ptrace(&tracer, [12, 43, 0, 0x1200, 0, 0], &mut memory), Ok(0));
     assert_eq!(memory.read_u64(0x1200 + 10 * 8).unwrap(), 0u64.wrapping_sub(38));

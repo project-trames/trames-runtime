@@ -885,7 +885,7 @@ impl IoTask {
             let skip = rel.sysemu && matches!(syscall, Some(SyscallStop::Entry));
             if rel.sysemu && matches!(syscall, Some(SyscallStop::Exit)) { return false; }
             let mut cpu = cpu;
-            if skip { cpu.regs.rax = 0u64.wrapping_sub(38); }
+            if matches!(syscall, Some(SyscallStop::Entry)) { cpu.regs.rax = 0u64.wrapping_sub(38); }
             (cpu, skip)
         };
         #[cfg(not(feature = "guest-amd64"))]
