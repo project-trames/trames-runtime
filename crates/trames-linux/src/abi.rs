@@ -370,6 +370,14 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
             a[2] = a[2] as u32 as u64;
             48
         }
+        275 => {
+            a[5] = u64::from(a[5] as u32); // splice flags, LP64 offset pointers
+            76
+        }
+        276 => {
+            a[3] = u64::from(a[3] as u32); // tee flags, LP64 byte count
+            77
+        }
         285 => {
             a[1] = u64::from(a[1] as u32); // fallocate mode is int; offsets stay LP64
             47

@@ -1080,3 +1080,84 @@ fn amd64_xattrs_preserve_binary_values_sizes_and_all_twelve_entry_variants() {
         error(14)
     );
 }
+
+#[test]
+fn amd64_splice_and_tee_share_offsets_and_pipe_ownership() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    linux
+        .vfs
+        .import_file(b"/source", b"abcdef".to_vec())
+        .unwrap();
+    let input = linux.vfs.open_at(-100, b"/source", 0, 0).unwrap() as u64;
+    let output = linux.vfs.open_at(-100, b"/dest", 0x42, 0o600).unwrap() as u64;
+    let [read, write] = linux.vfs.pipe(0).unwrap().map(u64::from);
+    let [copy_read, copy_write] = linux.vfs.pipe(0).unwrap().map(u64::from);
+    memory.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            275,
+            [input, 0x1000, write, 0, 3, (1 << 32) | 2]
+        ),
+        3
+    );
+    assert_eq!(memory.read_u64(0x1000).unwrap(), 4);
+    assert_eq!(linux.vfs.seek(input as u32, 0, 1).unwrap(), 0);
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            276,
+            [read, copy_write, 3, (1 << 32) | 2, 0, 0]
+        ),
+        3
+    );
+    assert_eq!(linux.vfs.read(copy_read as u32, 3).unwrap(), b"bcd");
+    memory.write_array(0x1010, 2u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            275,
+            [read, 0, output, 0x1010, 3, 0]
+        ),
+        3
+    );
+    assert_eq!(memory.read_u64(0x1010).unwrap(), 5);
+    assert_eq!(linux.vfs.seek(output as u32, 0, 1).unwrap(), 0);
+    assert_eq!(linux.vfs.pread(output as u32, 8, 0).unwrap(), b"\0\0bcd");
+    assert_eq!(linux.vfs.read(read as u32, 1), Err(Errno(11)));
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            275,
+            [input, 0xab00_0000_0000_1000, write, 0, 1, 0]
+        ),
+        error(14)
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            275,
+            [read, 0xab00_0000_0000_1000, output, 0, 1, 0]
+        ),
+        error(29)
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 275, [input, 0, write, 0, 1, 16]),
+        error(22)
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            276,
+            [read, copy_write, 1, 16, 0, 0]
+        ),
+        error(22)
+    );
+}
