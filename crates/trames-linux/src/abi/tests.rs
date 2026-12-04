@@ -813,3 +813,55 @@ fn amd64_mount_entries_retain_vfs_mount_lifetime_and_int_umount_flags() {
         error(22)
     );
 }
+
+#[test]
+fn amd64_personality_uses_task_state_and_preserves_it_on_rejected_modes() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            135,
+            [u32::MAX as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            135,
+            [(1 << 32) | 0x20000, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(linux.personality.call(u32::MAX as u64), Ok(0x20000));
+    assert_eq!(
+        call(&mut linux, &mut memory, 135, [8, 0, 0, 0, 0, 0]),
+        error(22)
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 135, [u64::MAX, 0, 0, 0, 0, 0]),
+        0x20000
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 135, [0, 0, 0, 0, 0, 0]),
+        0x20000
+    );
+    let power = entry(
+        169,
+        [
+            0xaaaa_0000_fee1_dead,
+            0x28121969,
+            0x4321fedc,
+            u64::MAX,
+            0,
+            0,
+        ],
+    );
+    let routed = X86_64Abi::session_call(power);
+    assert_eq!(routed.number, 142);
+    assert_eq!(routed.args, power.args);
+    assert_eq!(power.number, 169);
+}

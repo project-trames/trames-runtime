@@ -290,6 +290,7 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         96 => 169,
         125 => 90, // capget: common versioned u32 header/data records
         126 => 91, // capset: original credential ownership and permission checks
+        135 => 92, // personality: original per-task word, no ISA mode switching
         165 => 40, // mount: retained guest VFS namespace operation
         166 => {
             a[1] = u64::from(a[1] as u32); // umount2 flags are int

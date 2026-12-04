@@ -250,6 +250,7 @@ impl SessionSyscallAbi for X86_64Abi {
             152 => 231, // munlockall
             157 => 167, // prctl
             160 => 164, // setrlimit
+            169 => 142, // reboot: guest-only shutdown through original Session lifecycle
             170 => 161, // sethostname
             171 => 162, // setdomainname
             186 => 178, // gettid
