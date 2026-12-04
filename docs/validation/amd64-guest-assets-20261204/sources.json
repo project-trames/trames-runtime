@@ -1,0 +1,11 @@
+{
+  "files": {
+    "crates/trames-distro/Cargo.toml": "74200bb770a6fd7441ee3610096979fa68ba75f2fda4e9e11acec18bcbe3a0c4",
+    "crates/trames-distro/build.rs": "78725422fa98b94e358f2bd56a9f34645128fa7da00ca18e9326399f4be28799",
+    "crates/trames-distro/src/android.rs": "9b78da35c9a245da56515f7753764813cdc9310d93b7771bf879a10a84b6c743",
+    "crates/trames-distro/src/environment.rs": "6b95b22827280a7211b0bc849a6330e79526956a70a8ca6a3eb3527983aa8595",
+    "crates/trames-distro/src/lib.rs": "af6aefd30dd0c14c3ddd420cc497cfc28b9f2284636f7621315ee44065334078",
+    "crates/trames-distro/src/rootfs.rs": "763aa57a0c009208f6bc1d23be501a935fa081160abdbc3e6ecd17632d01767a",
+    "scripts/build-guest-cli.py": "35a95984c83aa5491c8e3d25c84a7debd617bdfa56db4f3bc349b1a9a2b4aca0"
+  }
+}

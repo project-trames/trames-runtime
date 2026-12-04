@@ -404,7 +404,7 @@ fn import_tar(input: &mut File, vfs: &mut Vfs) -> Result<()> {
 /// Validate only the selected entrypoint, not every image binary. Execution
 /// still uses the common ELF loader and normal guest permissions.
 pub fn validate_command(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
-    validate_command_for::<trames_elf::Aarch64Abi>(vfs, argv)
+    validate_command_for::<crate::SelectedAbi>(vfs, argv)
 }
 pub fn validate_command_for<A: trames_elf::GuestAbi>(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
     let mut path = argv
@@ -451,14 +451,23 @@ mod directory_tests {
         }
         vfs.import_executable(b"/script", b"#!/amd\n".to_vec())
             .unwrap();
-        assert!(validate_command(&mut vfs, &["/arm".into()]).is_ok());
-        assert!(validate_command(&mut vfs, &["/amd".into()]).is_err());
+        assert_eq!(
+            validate_command(&mut vfs, &["/arm".into()]).is_ok(),
+            !cfg!(feature = "guest-amd64")
+        );
+        assert_eq!(
+            validate_command(&mut vfs, &["/amd".into()]).is_ok(),
+            cfg!(feature = "guest-amd64")
+        );
         assert!(validate_command_for::<trames_elf::X86_64Abi>(&mut vfs, &["/amd".into()]).is_ok());
         assert!(validate_command_for::<trames_elf::X86_64Abi>(&mut vfs, &["/arm".into()]).is_err());
         assert!(
             validate_command_for::<trames_elf::X86_64Abi>(&mut vfs, &["/script".into()]).is_ok()
         );
-        assert!(validate_command(&mut vfs, &["/script".into()]).is_err());
+        assert_eq!(
+            validate_command(&mut vfs, &["/script".into()]).is_ok(),
+            cfg!(feature = "guest-amd64")
+        );
     }
     #[test]
     fn private_import_directory_is_required_and_does_not_change_process_tmpdir() {

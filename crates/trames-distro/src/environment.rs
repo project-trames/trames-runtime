@@ -1150,10 +1150,13 @@ mod tests {
         let mut v = trames_vfs::Vfs::default();
         install_cli(&mut v).unwrap();
         install_cli(&mut v).unwrap();
-        assert!(v
-            .executable(b"/usr/local/bin/trames")
-            .unwrap()
-            .starts_with(b"\x7fELF"));
+        let bytes = v.executable(b"/usr/local/bin/trames").unwrap();
+        assert!(bytes.starts_with(b"\x7fELF"));
+        use trames_elf::GuestAbi;
+        assert_eq!(
+            &bytes[18..20],
+            &crate::SelectedAbi::ELF_MACHINE.to_le_bytes()
+        );
     }
     #[test]
     fn resolve_login_uses_passwd_shell_and_home_with_safe_fallback() {
