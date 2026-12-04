@@ -27,6 +27,8 @@ pub use event_input::WaitInput;
 pub use uring::Registration;
 #[cfg(all(test, feature = "guest-amd64"))]
 mod amd64_epoll_tests;
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_mmsg_tests;
 #[cfg(test)]
 mod console_tests;
 #[cfg(test)]

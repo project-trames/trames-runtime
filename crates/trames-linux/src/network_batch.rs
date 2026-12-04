@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AArch64 sendmmsg uses the existing sendmsg memory/socket path per message.
+//! LP64 message batches use the existing sendmsg/recvmsg memory and socket paths.
 use super::Linux;
-use trames_memory::{CpuMemory, Memory};
+use trames_memory::CpuMemory;
+#[cfg(test)]
+use trames_memory::Memory;
 use trames_vfs::{Errno, FdKind};
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_tests;
 
 type Result<T> = std::result::Result<T, Errno>;
 fn word(memory: &impl CpuMemory, address: u64, offset: u64) -> Result<u64> {
@@ -77,7 +81,11 @@ impl Receive {
     }
 }
 impl Linux {
-    pub(super) fn receive_messages(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    pub(super) fn receive_messages(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl CpuMemory,
+    ) -> Result<u64> {
         let receive = Receive::new(a, memory)?;
         if self.vfs.fd_kind(a[0] as u32)? != FdKind::Socket {
             return Err(Errno(88));
@@ -128,7 +136,11 @@ impl Linux {
     pub fn take_batch_pipe_signal(&mut self) -> bool {
         std::mem::take(&mut self.batch_pipe_signal)
     }
-    pub(super) fn send_messages(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    pub(super) fn send_messages(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl CpuMemory,
+    ) -> Result<u64> {
         // Linux rejects compat flags, validates fd even for vlen=0, caps vlen,
         // reports completed messages after later errors, and stops on a short
         // stream send. It writes msg_len after sending (an EFAULT cannot undo I/O).

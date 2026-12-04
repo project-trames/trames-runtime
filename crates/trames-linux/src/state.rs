@@ -1913,7 +1913,7 @@ impl Linux {
         self.syscall_for::<Aarch64Abi>(number, a, memory, io)
     }
     // owner_mut() below is either a structural mapping operation, or a legacy
-    // family absent from amd64 decode (BPF, mmsg, advanced file calls,
+    // family absent from amd64 decode (BPF, advanced file calls,
     // VMA naming and mempolicy). Qualify its byte copies before exposing one.
     trames_shared::syscall_dispatch! {
         number number, args a;
@@ -1997,8 +1997,8 @@ impl Linux {
             },
             278 => crate::getrandom(a, memory),
             198..=212 | 242 => self.network_syscall(number, a, memory),
-            243 => self.receive_messages(a, memory.owner_mut()),
-            269 => self.send_messages(a, memory.owner_mut()),
+            243 => self.receive_messages(a, memory),
+            269 => self.send_messages(a, memory),
             65 => self.readv(a, memory, io),
             45 => {
                 let path = Self::path(memory, a[0])?;
