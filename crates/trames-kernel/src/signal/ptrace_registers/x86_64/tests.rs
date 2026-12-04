@@ -199,7 +199,10 @@ fn sysemu_entry_preserves_injected_result_and_skips_once_after_detach() {
     use std::sync::Arc;
     let routes = IoRoutes { directory: Arc::default(), namespace: Default::default(), uid: 1000, euid: 1000 };
     let tracer = Arc::new(IoTask::default());
-    let task = Arc::new(IoTask::default());
+    let target_signals = Signals::default();
+    target_signals.actions.set_handler(10, 1);
+    target_signals.publish_policy(&routes.namespace, false);
+    let task = target_signals.io.clone();
     routes.directory.publish(&tracer, 42, 42, 1, 1000, 1000);
     routes.directory.publish(&task, 43, 43, 42, 1000, 1000);
     let parentage = Arc::new(crate::task_parent::Parentage::default());
@@ -210,6 +213,15 @@ fn sysemu_entry_preserves_injected_result_and_skips_once_after_detach() {
     task.lifecycle().bind(&child, Some(tracer.lifecycle()), 43, 1000);
     child.attach(Some(&children), 43, 42, 1000);
     assert_eq!(routes.trace_me(&task), Ok(0));
+    assert_eq!(routes.send(&tracer, 129, [43, 10, 0, 0, 0, 0]), Some(Ok(0)));
+    assert_ne!(task.pending_bits() & (1 << 9), 0, "ptracer must observe an otherwise ignored guest signal");
+    task.take(10, true);
+    task.host_signal(10);
+    assert_ne!(task.pending_bits() & (1 << 9), 0);
+    task.take(10, false);
+    task.lifecycle_signal(10, Info::default());
+    assert_ne!(task.pending_bits() & (1 << 9), 0);
+    task.take(10, true);
     let mut state = crate::GuestState::for_exec(0x400003, 0x8000);
     state.orig_rax = 231;
     assert!(task.trace_point(19, None, || state.clone()));
