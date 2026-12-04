@@ -1,0 +1,46 @@
+{
+  "runtime": "d53096fec1c57e09595b0f06895f7271ea29e688",
+  "arm64_entries": 278,
+  "amd64_entries": 306,
+  "same_named_adapter_gaps": [],
+  "unit_tests": {
+    "amd64_abi": 44,
+    "arm64_linux_passed": 595,
+    "arm64_ignored": 1,
+    "arm64_scheduling": 17,
+    "amd64_scheduling": 17
+  },
+  "hardware": {
+    "host": "pve.lan",
+    "native_subset": 49,
+    "kvm_1_vcpu": 75,
+    "kvm_4_vcpu": 75,
+    "full_gvisor_run": false
+  },
+  "limits": {
+    "memory_max": "512M",
+    "swap_max": 0,
+    "cpu_quota": "100%",
+    "nice": 10
+  },
+  "files": {
+    "shared-syscall-unit-arm64.log": "7e09a666629349b7d784f22f776c8e19b5e7272cc2a93309854d654299501631",
+    "shared-syscall-unit-amd64.log": "55ef3c74c2921b5e583896ba988112858f45153f79c4c83f882991221a853bbe",
+    "shared-syscalls-kvm4b.log": "38b4584cb70b66b6c0af6052abd1debcfb36b1e6e21201fa8b775bcfc24ce4c2",
+    "shared-syscall-unit-arm64-retry.log": "fe303096814e863f7011b3b729b8cd47b4d70c5f25beb392e9d47632c4a90a1c",
+    "shared-syscall-scheduling-tests.log": "93de431ad89aff3c8b875b022f98a4f90f4cc7082517a11722bc64b2a68f061f",
+    "shared-syscalls-host-health-after.log": "a2fb11f13ed6e8261e980ecda8e24c73ed1faa81dc9f068524f9d51b6a67adb2",
+    "shared-syscall-scheduling-amd64-tests.log": "d4061c44f7f64b98ac0dd959a7f1577b741c651911fa32c32e92a64d69073229",
+    "shared-syscalls-native-final.log": "bf367476c27f6cab1b8df8a84621711d6e007169d50de35510f69d7269cbb5e2",
+    "shared-syscalls-kvm1c.log": "14bcd8eb5113359151941884889948afff4dae64c0aa785ede1e4b5c96773709",
+    "shared-syscalls-kvm1b.log": "ef9d581e73e57d375b14fc4c8c24ef7981e761bc9065f7cafaf572bfb81206f5",
+    "build.json": "0df3908e16059400fdb683136d9238978b32259f1018a18b72bdb67e934bdaf0",
+    "shared-syscall-linux-arm-check.log": "1e34e4d00d8270cb7329487a270efdb90dfddbb4337aae31119e5088ea7bbd9c",
+    "shared-syscall-apple-session-check.log": "6f9fe1b9d4e29d9ee6103e7cb601700565b93d6024e2233c2db835398466a32b"
+  },
+  "platform_checks": [
+    "Apple AArch64 Session",
+    "Linux AArch64 kernel and handlers",
+    "Linux amd64 KVM build and execution"
+  ]
+}

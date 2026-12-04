@@ -1,0 +1,174 @@
+
+running 1 test
+test direct::event_tests::current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_write_sync ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::event_tests::generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_lifetime ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::event_tests::generic_socket_host_registration_failure_is_not_a_guest_errno_or_checkpoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::event_tests::v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::event_tests::stable_socket_data_and_would_block_do_not_self_wake_topology_waiters ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::ip_message::tests::parked_raw_ip_call_retains_scalar_or_vector_outputs_and_full_ofd ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::ip_message::tests::native_udp_message_copyout_preserves_truncation_pktinfo_and_preflight ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::ip_message::tests::ip_admission_preserves_empty_batch_errors_nonblocking_timeout_and_netlink_boundary ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::ip_message::tests::parked_receive_uses_original_ofd_and_destinations_or_faults_before_dequeue ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::ip_message::tests::raw_ip_nonblocking_timeout_and_netlink_exclusion_use_existing_semantics ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::ip_message::tests::raw_ip_bytes_keep_one_packet_and_the_original_vector_fault_order ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::socket_control_tests::native_and_virtual_full_socket_controls_publish_accept_to_existing_captures ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::socket_control_tests::immediate_blocking_udp_and_netlink_connect_complete_but_tcp_waits_defer_before_effects ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::socket_wait::tests::accept_rearms_on_a_new_target_and_keeps_original_files_after_close_reuse ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.01s
+
+
+running 1 test
+test direct::tests::native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.02s
+
+
+running 1 test
+test direct::tests::native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::tests::pending_tcp_uses_original_transport_until_completion_and_releases_close ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::tests::tcp_timeout_and_cancellation_drop_all_accepted_transport_leases ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test network::tests::invalid_accept_destination_does_not_drop_queued_connection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test network::tests::explicit_dns_send_retires_native_control_publication ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test network::tests::worker_so_error_fault_does_not_consume_the_original_pending_failure ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test network::tests::socket_output_preflight_and_descriptor_type_errors ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+
+
+running 1 test
+test network::tests::udp_pktinfo_cmsg_roundtrip_and_invalid_receive_are_transactional ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 0.00s
+

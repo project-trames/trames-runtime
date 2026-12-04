@@ -1,0 +1,15 @@
+Running as unit: trames-amd64-shared-kvm4b-20261204.service; invocation ID: fb0bbbed68da4a92835ef2c01d95f542
+exit=Exit { code: 0, instructions: 0 } syscalls=120 stdout=files ok
+ipc ok
+aio ok
+scheduling ok
+memory ok
+namespaces ok
+security ok
+shared-syscalls: 75/75 entries exercised (guest)
+ stderr=
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 131ms
+CPU time consumed: 109ms
+Memory peak: 4.7M (swap: 0B)

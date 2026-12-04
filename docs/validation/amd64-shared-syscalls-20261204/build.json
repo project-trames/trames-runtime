@@ -1,0 +1,27 @@
+{
+  "runtime": "d53096fec1c57e09595b0f06895f7271ea29e688",
+  "cargo_command": [
+    "cargo",
+    "build",
+    "-p",
+    "trames-kvm",
+    "--example",
+    "amd64-shared-syscalls",
+    "--features",
+    "guest-amd64",
+    "--locked",
+    "--offline",
+    "--target",
+    "x86_64-unknown-linux-musl",
+    "--message-format=json-render-diagnostics"
+  ],
+  "sources": {
+    "crates/trames-kvm/tests/amd64-shared-syscalls.c": "d2fd545f59fa10b1e318922543f0709ffa8669d3b978142956c5d1f05cf45bef",
+    "crates/trames-kvm/examples/amd64-shared-syscalls.rs": "46b6e15943667dd7c62b70c4bc544b5f4ff28cbca74f4692e2f8c6f7d5c92059",
+    "scripts/build-amd64-shared-syscalls.py": "fa0d5283bae983bfe6026313bf2cfa79562e768fd15be094cdb0ac705e712835"
+  },
+  "binaries": {
+    "amd64-shared-syscalls": "860189039d78bcfd4876f2b47475a9096bddeaa6a0b413e946af30e610532fd0",
+    "shared.elf": "a18fdedf1f5c1dced6b94c1c085a452ed02a9dafb227c52e50ba513c87357177"
+  }
+}
