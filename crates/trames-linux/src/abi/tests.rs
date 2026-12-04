@@ -528,3 +528,58 @@ fn amd64_vdso_syscalls_use_lp64_time_and_original_clock_errors() {
     assert_eq!(call(&mut linux, &mut m, 201, [1, 0, 0, 0, 0, 0]), error(14));
     assert_eq!(call(&mut linux, &mut m, 0x4000_00e4, [0; 6]), error(38));
 }
+
+#[test]
+fn amd64_statfs_uses_original_lp64_snapshot_and_native_pointer_checks() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    memory.write(0x1000, b"/file\0").unwrap();
+    linux.vfs.import_file(b"/file", vec![1; 4096]).unwrap();
+    let fd = linux.vfs.open_at(-100, b"/file", 0, 0).unwrap();
+    let expected = linux.vfs.statfs_at(b"/file").unwrap();
+    for (raw, shared, first) in [(137, 43, 0x1000), (138, 44, u64::from(fd))] {
+        let args = [first, 0x1200, 0, 0, 0, 0];
+        let accepted = entry(raw, args);
+        let routed = X86_64Abi::session_call(accepted);
+        assert_eq!(
+            routed,
+            SessionCall {
+                number: shared,
+                args
+            }
+        );
+        assert_eq!(accepted.number, raw);
+        memory.write(0x11f8, &[0xa5; 136]).unwrap();
+        assert_eq!(call(&mut linux, &mut memory, raw, args), 0);
+        assert_eq!(memory.read_array::<120>(0x1200).unwrap(), expected);
+        assert_eq!(memory.read_array::<8>(0x11f8).unwrap(), [0xa5; 8]);
+        assert_eq!(memory.read_array::<8>(0x1278).unwrap(), [0xa5; 8]);
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                raw,
+                [first, 0xab00_0000_0000_1200, 0, 0, 0, 0]
+            ),
+            error(14)
+        );
+    }
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            137,
+            [0xab00_0000_0000_1000, 0x1200, 0, 0, 0, 0]
+        ),
+        error(14)
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 138, [u64::MAX, 0x1200, 0, 0, 0, 0]),
+        error(9)
+    );
+    memory.write(0x1000, b"/absent\0").unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 137, [0x1000, 0x1200, 0, 0, 0, 0]),
+        error(2)
+    );
+}

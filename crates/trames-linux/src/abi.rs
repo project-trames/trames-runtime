@@ -280,6 +280,9 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         }
         95 => 166,
         96 => 169,
+        // Linux LP64 statfs is the same 120-byte wire record on both ISAs.
+        137 => 43,
+        138 => 44,
         201 => return Decoded::Time(a[0]),
         #[cfg(feature = "guest-amd64")]
         213 => {
