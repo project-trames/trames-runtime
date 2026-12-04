@@ -30,3 +30,7 @@ ARM ELF。没有改动生产资产来执行反例。
 初次 Android 测试还暴露了旧断言依赖 ARM64 文案的问题；现按实际 aarch64 ABI 名称
 检查，架构拒绝行为仍保留。Linux 常规 CLI 的硬件验收在配套产品提交中单独记录；
 本记录本身不宣称这些新 CLI 产物已经在 KVM guest 内执行。
+
+接入产品默认环境时，发现共享 Components 默认要求 Vulkan=true；amd64 profile
+现改为 auto，交给产品现有能力解析，避免尚未接通的 trampoline 阻止普通命令启动。
+默认 ARM 的 true 保持。该跟进的环境测试 10 项与严格 clippy 通过，另存源摘要。

@@ -152,7 +152,11 @@ pub struct Components {
 impl Default for Components {
     fn default() -> Self {
         Self {
-            vulkan: Switch::Enabled(true),
+            vulkan: if cfg!(feature = "guest-amd64") {
+                Switch::Auto("auto".into())
+            } else {
+                Switch::Enabled(true)
+            },
             vaapi: Default::default(),
             thunking: Default::default(),
             audio: false,
