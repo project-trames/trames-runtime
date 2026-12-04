@@ -150,3 +150,65 @@ fn amd64_mapping_capabilities_preserve_provider_custody_and_residency() {
     );
     assert_eq!(memory.read_array::<8>(0x1000).unwrap(), *b"original");
 }
+
+#[test]
+fn amd64_gpu_import_preserves_checkpoint_custody_and_shared_bytes() {
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    struct Allocation(usize, Layout);
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            unsafe { dealloc(self.0 as *mut u8, self.1) };
+        }
+    }
+    let size = crate::host_mapping_granule();
+    let layout = Layout::from_size_align(size, size).unwrap();
+    let pointer = unsafe { alloc_zeroed(layout) };
+    assert!(!pointer.is_null());
+    // SAFETY: the mapping retains initialized, aligned storage until all aliases
+    // are gone. This test observes it only through the shared memory providers.
+    let mapping = unsafe {
+        crate::SharedMapping::from_allocation(pointer, size, Allocation(pointer as usize, layout))
+    };
+    let address = 0x10000;
+    let mut memory = Memory::default();
+    memory.map(address, size as u64, Permissions::RW).unwrap();
+    memory.write(address, b"before").unwrap();
+    let mut registry = crate::parallel::Registry::default();
+    let mut worker = memory.parallel_view(&mut registry).unwrap();
+    X86_64Abi::with_user(&mut worker, |user| {
+        assert!(!user.can_import_mapping());
+        assert!(
+            user.import_mapping(address, size as u64, mapping.clone())
+                .is_err()
+        );
+        assert_eq!(user.read_array::<6>(address).unwrap(), *b"before");
+    });
+    drop(worker);
+    X86_64Abi::with_user(&mut memory, |user| {
+        assert!(user.can_import_mapping());
+        for bad in [0xab00_0000_0001_0000, 1 << 47, u64::MAX - PAGE_SIZE + 1] {
+            assert!(
+                user.import_mapping(bad, size as u64, mapping.clone())
+                    .is_err()
+            );
+        }
+        assert_eq!(user.read_array::<6>(address).unwrap(), *b"before");
+        user.import_mapping(address, size as u64, mapping.clone())
+            .unwrap();
+        user.write(address, b"shared").unwrap();
+    });
+    let mut alias = Memory::default();
+    alias.map(address, size as u64, Permissions::RW).unwrap();
+    alias.import_mapping(address, size as u64, mapping).unwrap();
+    assert_eq!(alias.read_array::<6>(address).unwrap(), *b"shared");
+    alias.write(address, b"device").unwrap();
+    assert_eq!(memory.read_array::<6>(address).unwrap(), *b"device");
+    memory
+        .protect(address, size as u64, Permissions::R)
+        .unwrap();
+    assert!(
+        X86_64UserMemory::new(&mut memory)
+            .write(address, b"bad")
+            .is_err()
+    );
+}

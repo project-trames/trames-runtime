@@ -25,15 +25,9 @@ const ALSA_SYSTEM_CONF: &[u8] = b"# Expose the Trames native PCM plugin as the d
 /// Validate before changing the namespace, keep identical inodes, and replace
 /// updated files with a synced sibling + atomic rename before guest startup.
 pub fn install_vulkan_icd(reader: &mut impl Read, vfs: &mut Vfs) -> Result<bool, Error> {
-    let mut bytes = Vec::new();
-    reader.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > LIMIT
-        || bytes.get(..6) != Some(b"\x7fELF\x02\x01")
-        || bytes.get(18..20) != Some(&183u16.to_le_bytes())
-    {
-        return Err(Error::Invalid("invalid bundled AArch64 Vulkan ICD"));
-    }
-    let library = replace(vfs, LIBRARY, &bytes)?;
+    use trames_elf::GuestAbi;
+    let library =
+        install_library_for::<{ crate::SelectedAbi::ELF_MACHINE }>(reader, vfs, LIBRARY, LIMIT)?;
     let manifest = replace(vfs, MANIFEST, JSON)?;
     Ok(library || manifest)
 }
@@ -243,6 +237,12 @@ mod tests {
         bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
         bytes
     }
+    fn vulkan_library() -> Vec<u8> {
+        use trames_elf::GuestAbi;
+        let mut bytes = library();
+        bytes[18..20].copy_from_slice(&crate::SelectedAbi::ELF_MACHINE.to_le_bytes());
+        bytes
+    }
     fn read(vfs: &mut Vfs, path: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         vfs.export_writer(path, &mut bytes).unwrap();
@@ -271,7 +271,7 @@ mod tests {
         vfs.mount_host(b"/guest", &root.0, false).unwrap();
         vfs.chroot(b"/guest").unwrap();
         vfs.chdir(b"/").unwrap();
-        let bytes = library();
+        let bytes = vulkan_library();
         assert!(install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap());
         let path = root.0.join("assets/lib/libtrames_vulkan_icd.so");
         let inode = std::fs::metadata(&path).unwrap().ino();
@@ -282,6 +282,7 @@ mod tests {
         );
         assert!(!install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        let bytes = library();
         assert!(install_zink_egl(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert!(install_vaapi_driver(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert!(install_video_codec(&mut bytes.as_slice(), &mut vfs, "libavcodec.so.61").unwrap());
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn refreshes_old_instance_manifest_without_replacing_identical_library() {
         let mut vfs = Vfs::default();
-        let bytes = library();
+        let bytes = vulkan_library();
         vfs.import_file(LIBRARY, bytes.clone()).unwrap();
         vfs.import_file(
             MANIFEST,
@@ -329,7 +330,7 @@ mod tests {
         let mut vfs = Vfs::default();
         vfs.import_file(b"/root/user-data", b"keep".to_vec())
             .unwrap();
-        let mut bytes = library();
+        let mut bytes = vulkan_library();
         assert!(install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap());
         let before = vfs.stat_at(AT_FDCWD, LIBRARY).unwrap();
         let manifest = vfs.stat_at(AT_FDCWD, MANIFEST).unwrap();
@@ -357,6 +358,23 @@ mod tests {
         assert_eq!(read(&mut vfs, LIBRARY), bytes);
         assert!(install_vulkan_icd(&mut b"bad".as_slice(), &mut vfs).is_err());
         assert_eq!(read(&mut vfs, LIBRARY), bytes);
+    }
+    #[test]
+    fn wrong_architecture_vulkan_icd_preserves_installed_library_and_manifest() {
+        use trames_elf::GuestAbi;
+        let mut vfs = Vfs::default();
+        let bytes = vulkan_library();
+        install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap();
+        let mut wrong = bytes.clone();
+        let other: u16 = if crate::SelectedAbi::ELF_MACHINE == 183 {
+            62
+        } else {
+            183
+        };
+        wrong[18..20].copy_from_slice(&other.to_le_bytes());
+        assert!(install_vulkan_icd(&mut wrong.as_slice(), &mut vfs).is_err());
+        assert_eq!(read(&mut vfs, LIBRARY), bytes);
+        assert_eq!(read(&mut vfs, MANIFEST), JSON);
     }
     #[test]
     fn egl_adapter_install_is_atomic_and_keeps_apk_owned_mesa() {

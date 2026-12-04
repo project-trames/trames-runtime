@@ -138,6 +138,27 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
     fn mapping_owner(&mut self) -> Option<&mut Memory> {
         self.memory.mapping_owner()
     }
+    // Preserve structural import authority through the ABI view. Workers still
+    // decline and park; only the original owner can replace the mapping.
+    fn can_import_mapping(&self) -> bool {
+        self.memory.can_import_mapping()
+    }
+    fn import_mapping(
+        &mut self,
+        address: u64,
+        len: u64,
+        mapping: crate::SharedMapping,
+    ) -> Result<(), MemoryError> {
+        Self::mapping_range(address, len)?;
+        self.memory.import_mapping(address, len, mapping)
+    }
+    fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
+        if address < X86_64Abi::ADDRESS_LIMIT {
+            self.memory.data_page_identity(address)
+        } else {
+            None
+        }
+    }
     fn numa_mode_at(&self, address: u64) -> u32 {
         if address < X86_64Abi::ADDRESS_LIMIT {
             self.memory.numa_mode_at(address)

@@ -1330,7 +1330,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                                 crate::gpu::Attempt::Checkpoint => { credit = credit.saturating_sub(1); vm_checkpoint = source_native(work, Some(epoch)); break result; }
                                             }
                                         } else {
-                                            let (value, transfers) = authority.context.invoke(work.memory.as_deref_mut().expect("worker view"), args[0], args[1], args[2], None);
+                                            let (value, transfers) = crate::profile::user(work.memory.as_deref_mut().expect("worker view"), |memory| authority.context.invoke(memory, args[0], args[1], args[2], None));
                                             gpu_stats.record(*pc, args[0], &value, transfers);
                                             value.map_err(trames_accel::native::Error::Memory).map(|value| {
                                                 let trames_vulkan::Invocation::Complete(value) = value else { unreachable!("test-only compile admission"); };

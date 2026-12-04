@@ -68,7 +68,6 @@ pub(crate) fn validate_options(options: crate::RuntimeOptions) -> Result<(), cra
     if options.pure_accelerator
         || options.native_bsearch
         || options.native_allocator
-        || options.vulkan_accelerator
         || options.video_accelerator
     {
         return Err(crate::RuntimeError::Configuration(
