@@ -1892,11 +1892,13 @@ impl Linux {
         if a[1] as u32 == 2 {
             return Ok((0, 0));
         }
-        Self::check(memory, a[3], 16, Access::Read)?;
+        Self::check(memory, a[3], crate::epoll_abi::SIZE as usize, Access::Read)?;
         let bytes = memory.read_array::<4>(a[3]).map_err(|_| Errno(14))?;
         Ok((
             u32::from_le_bytes(bytes),
-            memory.read_u64(a[3] + 8).map_err(|_| Errno(14))?,
+            memory
+                .read_u64(a[3] + crate::epoll_abi::DATA)
+                .map_err(|_| Errno(14))?,
         ))
     }
     #[cfg(test)]

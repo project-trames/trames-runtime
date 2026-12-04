@@ -68,7 +68,7 @@ fn event_family_rearms_nested_original_graph_after_close_reuse_and_executor_hand
         );
         assert_eq!(done(fresh.resume(wait, &mut m)), Ok(1));
         match number {
-            22 | 441 => assert_eq!(m.read_u64(0x1108).unwrap(), 42),
+            22 | 441 => assert_eq!(m.read_u64(0x1100 + crate::epoll_abi::DATA).unwrap(), 42),
             73 => assert_eq!(m.read_array::<2>(0x1106).unwrap(), 1u16.to_le_bytes()),
             _ => assert_eq!(m.read_u64(0x1100).unwrap(), 1u64 << root),
         }
@@ -186,7 +186,7 @@ fn generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_l
         );
         assert_eq!(done(DirectSyscalls::default().resume(wait, &mut m)), Ok(1));
         if number == 22 {
-            assert_eq!(m.read_u64(0x1108).unwrap(), 42);
+            assert_eq!(m.read_u64(0x1100 + crate::epoll_abi::DATA).unwrap(), 42);
         }
         assert_eq!(socket.recv(64, 0).unwrap().data, b"original");
         if number == 73 {

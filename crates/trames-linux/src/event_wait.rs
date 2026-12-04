@@ -402,9 +402,12 @@ impl RetainedWait {
                 }
                 let mut outputs = Vec::with_capacity(delivery.len() * 2);
                 for (i, (events, data)) in delivery.events().enumerate() {
-                    let address = self.args[1] + i as u64 * 16;
+                    let address = self.args[1] + i as u64 * crate::epoll_abi::SIZE;
                     outputs.push((address, events.to_le_bytes().to_vec()));
-                    outputs.push((address + 8, data.to_le_bytes().to_vec()));
+                    outputs.push((
+                        address + crate::epoll_abi::DATA,
+                        data.to_le_bytes().to_vec(),
+                    ));
                 }
                 Ok((delivery.len() as u64, outputs))
             }

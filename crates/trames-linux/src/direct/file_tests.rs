@@ -1335,6 +1335,6 @@ fn fd_control_and_epoll_errors_complete_after_their_original_parameter_preludes(
     v.close(epoll).unwrap();
     assert_eq!(v.eventfd(7, 0).unwrap(), epoll);
     assert_eq!(wait.check(&mut memory), Ok(1));
-    assert_eq!(memory.read_u64(0x1008), Ok(55));
+    assert_eq!(memory.read_u64(0x1000 + crate::epoll_abi::DATA), Ok(55));
     assert_eq!(v.read(epoll, 8).unwrap(), 7u64.to_le_bytes());
 }

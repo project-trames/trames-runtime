@@ -589,7 +589,7 @@ fn cq_ppoll_and_epoll_drive_pending_bytes_and_wait_on_original_resource() {
     assert!(wait.signal.ready());
     complete(direct.resume(wait, &mut m), 1);
     assert_eq!(m.read_array::<4>(0x2600).unwrap(), 1u32.to_le_bytes());
-    assert_eq!(m.read_u64(0x2608).unwrap(), 123);
+    assert_eq!(m.read_u64(0x2600 + crate::epoll_abi::DATA).unwrap(), 123);
     assert_eq!(flags(&mut m, &r), (2, 1, 0));
     assert_eq!(m.read_array::<2>(0x2200).unwrap(), *b"pe");
     drop(direct);

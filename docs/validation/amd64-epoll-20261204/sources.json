@@ -1,0 +1,24 @@
+{
+  "base": "c04fbd4818ac0992f8fe0d8bc92e7d92c4d9ce25",
+  "branch": "research/amd64-kvm",
+  "sha256": {
+    "crates/trames-linux/src/abi.rs": "cd75a155a2f1907bac662ca03636d047759b609d4854fcdaf1d71c07384cb16c",
+    "crates/trames-linux/src/direct.rs": "3b288aa7eedb4f3c7e959e310ae0ce0af849e7924efb240165472a554db81fe2",
+    "crates/trames-linux/src/direct/amd64_epoll_tests.rs": "7c88303c5744812e5fd2be6aeadc5d67ce44bdee8532336061ddb58a1921ea58",
+    "crates/trames-linux/src/direct/console_tests.rs": "6ee358410838dcadefafb58b72c779d8cfda08b9383ecd4043d16c5483e79a5d",
+    "crates/trames-linux/src/direct/event_copy_tests.rs": "c2c1ca9fefe2fd27135660ff614755f3d76d3d728166319cc037578737791e0c",
+    "crates/trames-linux/src/direct/event_tests.rs": "4bd462c8a01da0640a67fcb1c4ee6816ccd36f2b7b252c28b93e9e1be8293678",
+    "crates/trames-linux/src/direct/file_copyout_tests.rs": "7dec8f3b36c81071d0bccf22627cbd2192b439a6ecfaa2dac9ef0fcd82c9f8f9",
+    "crates/trames-linux/src/direct/file_tests.rs": "4ff7a2fa3fb72cc2c8d804524bc51ca9d5e8d4203ea32e77180cd5b95f1ba575",
+    "crates/trames-linux/src/direct/tests.rs": "d127888a8cabafd350bcd42edf1378f55fa9211d58dcdae0e26bc44e44a5b22c",
+    "crates/trames-linux/src/direct/uring/async_tests.rs": "49fa97d4a717d43e0dac88a9f98bb2d8376f1ba99a8bb4f8b94648348c0a12a1",
+    "crates/trames-linux/src/epoll_abi.rs": "0cf238a0aa134a6fe04d773c4de95cc9520713f7d1a37d447e0521f948d0849d",
+    "crates/trames-linux/src/event_wait.rs": "7ef60260ba2e349c606994f7dc89346d2c497b6b8d2e4f9b2fba83d2bad5e9a7",
+    "crates/trames-linux/src/lib.rs": "54ea4796737b9a40728b7471ef5607cd39562b2db80538aa5c24a49c298fb1e6",
+    "crates/trames-linux/src/state.rs": "695a88a59ac5be08003451d416a00ed13eb0d9edaefde0ca1b69362119b4b3f8",
+    "crates/trames-linux/tests/session_abi.rs": "32cdf0f6c49d5bab8b996fb1ec927590925a20e42000935c5cc8c614c2ae0519",
+    "tests/abi/aarch64-codegen.rs": "cbf8c8bce4bbe78d555f231b030d062dbd2bd60eb2440f973e6bd6daca10d6b5",
+    "tests/abi/amd64-codegen.rs": "8c0947ed24badfda51e61566afdc92c1356ab72be8ea316ec36d006d71c58e70",
+    "tests/abi/check-static-codegen.py": "9cee08cc406fcc5b7b1de1fc813673ec9f09165deaa630501f0988ff908ea072"
+  }
+}

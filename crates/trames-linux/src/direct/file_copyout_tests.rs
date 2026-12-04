@@ -628,7 +628,9 @@ fn epoll_output_page_wait_keeps_original_events_across_oneshot_and_epoll_fd_reus
     ));
     assert_eq!(memory.read_array::<2>(0x10ffe).unwrap(), *b"XY");
     assert_eq!(
-        memory.read_array::<8>(0x11006).unwrap(),
+        memory
+            .read_array::<8>(0x10ffe + crate::epoll_abi::DATA)
+            .unwrap(),
         55u64.to_le_bytes()
     );
     assert_eq!(
@@ -701,7 +703,9 @@ fn epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_
         let duplicate = v.dup(epoll, 0, false).unwrap();
         let mut memory = Memory::default();
         memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
-        memory.write_array(0x10ff8, 1u32.to_le_bytes()).unwrap();
+        memory
+            .write_array(0x11000 - crate::epoll_abi::DATA, 1u32.to_le_bytes())
+            .unwrap();
         let page = install(&mut memory, 0x11000);
         let direct = DirectSyscalls::new(v.direct_descriptors()).with_membership(v.shared_files());
         let args = [
@@ -712,7 +716,7 @@ fn epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_
             },
             1,
             event as u64,
-            0x10ff8,
+            0x11000 - crate::epoll_abi::DATA,
             0,
             0,
         ];
@@ -727,7 +731,9 @@ fn epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_
         else {
             panic!("original epoll_ctl import waits for its reached input page");
         };
-        memory.write_array(0x10ff8, 4u32.to_le_bytes()).unwrap();
+        memory
+            .write_array(0x11000 - crate::epoll_abi::DATA, 4u32.to_le_bytes())
+            .unwrap();
         v.shared_files().close_range(epoll, epoll, 0, 1).unwrap();
         assert_eq!(v.epoll_create(0).unwrap(), epoll);
         page.finish();

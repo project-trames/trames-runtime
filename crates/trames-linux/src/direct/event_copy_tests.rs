@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use crate::epoll_abi::{DATA as EPOLL_DATA, SIZE as EPOLL_SIZE};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 use trames_vfs::Vfs;
 
@@ -60,7 +61,7 @@ fn caller_epoll_handoff_retains_nested_provider_and_the_accepted_event_across_ou
         &v,
         &memory,
         22,
-        [parent as u64, 0x10ff4, 1, 0, 0, 0],
+        [parent as u64, 0x10ffc - EPOLL_DATA, 1, 0, 0, 0],
         None,
     )
     .unwrap()
@@ -119,9 +120,11 @@ fn epoll_failed_event_copy_commits_only_full_records_and_preserves_padding_and_u
         let direct = DirectSyscalls::new(v.direct_descriptors());
         let mut memory = Memory::default();
         memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
-        let address = 0x10ff4 - prior * 16;
-        for i in 0..=prior {
-            memory.write(address + i * 16 + 4, b"KEEP").unwrap();
+        let address = 0x10ffc - EPOLL_DATA - prior * EPOLL_SIZE;
+        if EPOLL_DATA == 8 {
+            for i in 0..=prior {
+                memory.write(address + i * EPOLL_SIZE + 4, b"KEEP").unwrap();
+            }
         }
         let args = [epoll as u64, address, prior + 1, 0, 0, 0];
         let attempt = direct
@@ -132,11 +135,15 @@ fn epoll_failed_event_copy_commits_only_full_records_and_preserves_padding_and_u
         } else {
             assert!(matches!(attempt, IoAttempt::Complete(Ok(1))));
         }
-        for i in 0..=prior {
-            assert_eq!(
-                memory.read_array::<4>(address + i * 16 + 4).unwrap(),
-                *b"KEEP"
-            );
+        if EPOLL_DATA == 8 {
+            for i in 0..=prior {
+                assert_eq!(
+                    memory
+                        .read_array::<4>(address + i * EPOLL_SIZE + 4)
+                        .unwrap(),
+                    *b"KEEP"
+                );
+            }
         }
         assert_eq!(
             v.epoll_wait(epoll, 4, |_, _| Ok(None)).unwrap(),
@@ -162,7 +169,14 @@ fn cancelling_epoll_copy_keeps_uncopied_events_and_releases_its_original_mutex()
         let mut memory = Memory::default();
         memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
         let _page = file::copyout_tests::install(&mut memory, 0x11000);
-        let args = [epoll as u64, 0x10ff4 - prior * 16, prior + 1, 0, 0, 0];
+        let args = [
+            epoll as u64,
+            0x10ffc - EPOLL_DATA - prior * EPOLL_SIZE,
+            prior + 1,
+            0,
+            0,
+            0,
+        ];
         let wait = blocked(
             direct
                 .start(22, args, &mut memory, 1, &Arc::downgrade(&target), None)
@@ -203,7 +217,9 @@ fn epoll_control_waits_for_the_original_copy_and_keeps_both_ofds_and_parameters_
             .unwrap(),
     );
     memory.write_array(0x10020, 1u32.to_le_bytes()).unwrap();
-    memory.write_array(0x10028, 88u64.to_le_bytes()).unwrap();
+    memory
+        .write_array(0x10020 + EPOLL_DATA, 88u64.to_le_bytes())
+        .unwrap();
     let args = [epoll as u64, 3, event as u64, 0x10020, 0, 0];
     assert_eq!(direct.invoke_epoll_control(21, args, &memory), None);
     let control = blocked(
@@ -217,14 +233,16 @@ fn epoll_control_waits_for_the_original_copy_and_keeps_both_ofds_and_parameters_
     v.shared_files().close_range(epoll, epoll, 0, 1).unwrap();
     assert_eq!(v.epoll_create(0).unwrap(), epoll);
     memory.write_array(0x10020, 4u32.to_le_bytes()).unwrap();
-    memory.write_array(0x10028, 99u64.to_le_bytes()).unwrap();
+    memory
+        .write_array(0x10020 + EPOLL_DATA, 99u64.to_le_bytes())
+        .unwrap();
     page.finish();
     assert!(matches!(
         direct.resume(wait, &mut memory),
         IoAttempt::Complete(Ok(1))
     ));
     assert_eq!(
-        memory.read_array::<8>(0x11006).unwrap(),
+        memory.read_array::<8>(0x10ffe + EPOLL_DATA).unwrap(),
         55u64.to_le_bytes()
     );
     assert!(
@@ -311,7 +329,7 @@ fn empty_epoll_checks_user_range_without_faulting_unused_pages_and_uses_native_i
     let epoll = v.epoll_create(0).unwrap();
     let direct = DirectSyscalls::new(v.direct_descriptors()).with_membership(v.shared_files());
     let mut memory = Memory::default();
-    for count in [1, (1u64 << 32) | 1, (i32::MAX / 16) as u64] {
+    for count in [1, (1u64 << 32) | 1, (i32::MAX / EPOLL_SIZE as i32) as u64] {
         for address in [0, 0x9000] {
             assert!(matches!(
                 direct
@@ -328,7 +346,7 @@ fn empty_epoll_checks_user_range_without_faulting_unused_pages_and_uses_native_i
             ));
         }
     }
-    for count in [0, 0x8000_0000, (i32::MAX / 16) as u64 + 1] {
+    for count in [0, 0x8000_0000, (i32::MAX / EPOLL_SIZE as i32) as u64 + 1] {
         assert!(matches!(
             direct
                 .start(

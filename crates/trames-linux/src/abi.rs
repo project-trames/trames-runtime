@@ -103,6 +103,8 @@ enum Decoded {
     Clock(u32, [u64; 6]),
     Mapping(u32, [u64; 6]),
     Time(u64),
+    #[cfg(feature = "guest-amd64")]
+    Invalid,
     Unsupported,
 }
 impl Decoded {
@@ -199,6 +201,8 @@ impl Decoded {
                 }
                 Ok(seconds)
             }
+            #[cfg(feature = "guest-amd64")]
+            Self::Invalid => Err(Errno(22)),
             Self::Unsupported => Err(Errno(38)),
             Self::Shared(call) => {
                 linux.syscall_for::<X86_64Abi>(call.number, call.args, memory, io)
@@ -277,6 +281,29 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         95 => 166,
         96 => 169,
         201 => return Decoded::Time(a[0]),
+        #[cfg(feature = "guest-amd64")]
+        213 => {
+            if a[0] as i32 <= 0 {
+                return Decoded::Invalid;
+            }
+            a = [0; 6];
+            20
+        }
+        #[cfg(feature = "guest-amd64")]
+        232 => {
+            // epoll_wait has four arguments; r8/r9 are arbitrary guest state.
+            a[4] = 0;
+            a[5] = 0;
+            22
+        }
+        #[cfg(feature = "guest-amd64")]
+        233 => 21,
+        #[cfg(feature = "guest-amd64")]
+        281 => 22,
+        #[cfg(feature = "guest-amd64")]
+        291 => 20,
+        #[cfg(feature = "guest-amd64")]
+        441 => 441,
         228 => return Decoded::Clock(113, a),
         229 => return Decoded::Clock(114, a),
         217 => 61,

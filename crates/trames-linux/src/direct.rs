@@ -25,6 +25,8 @@ pub use aio::{Aio, RetainedAio};
 pub use binder::RetainedBinder;
 pub use event_input::WaitInput;
 pub use uring::Registration;
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_epoll_tests;
 #[cfg(test)]
 mod console_tests;
 #[cfg(test)]
@@ -426,14 +428,17 @@ pub(crate) fn epoll_timeout(
 }
 pub(crate) fn epoll_count(a: [u64; 6]) -> Result<usize, Errno> {
     let count = a[2] as u32 as i32;
-    if count <= 0 || count > i32::MAX / 16 {
+    if count <= 0 || count > i32::MAX / crate::epoll_abi::SIZE as i32 {
         return Err(Errno(22));
     }
     Ok(count as usize)
 }
-pub(crate) fn epoll_buffer(_memory: &impl CpuMemory, a: [u64; 6]) -> Result<(), Errno> {
-    let count = epoll_count(a)? as u64 * 16;
-    let address = a[1] & 0x00ff_ffff_ffff_ffff;
+pub(crate) fn epoll_buffer(memory: &impl CpuMemory, a: [u64; 6]) -> Result<(), Errno> {
+    let count = epoll_count(a)? as u64 * crate::epoll_abi::SIZE;
+    memory
+        .check_user_range(a[1], count as usize)
+        .map_err(|_| Errno(14))?;
+    let address = memory.user_pointer(a[1]);
     if address >= trames_memory::ADDRESS_LIMIT || count > trames_memory::ADDRESS_LIMIT - address {
         return Err(Errno(14));
     }
@@ -444,16 +449,22 @@ pub fn epoll_scatter(
     address: u64,
     events: &[(u32, u64)],
 ) -> Result<u64, Errno> {
-    // Normalize the data top byte once, as epoll_buffer does at admission.
+    // Apply the selected memory view's pointer rule, as at admission.
     // A valid events slice is bounded by isize::MAX / size_of::<(u32,u64)>(),
     // so these stride additions cannot wrap u64 even for a public caller.
-    let address = address & 0x00ff_ffff_ffff_ffff;
+    let address = memory.user_pointer(address);
     for (i, (events, data)) in events.iter().enumerate() {
         memory
-            .write_array(address + i as u64 * 16, events.to_le_bytes())
+            .write_array(
+                address + i as u64 * crate::epoll_abi::SIZE,
+                events.to_le_bytes(),
+            )
             .map_err(|_| Errno(14))?;
         memory
-            .write_array(address + i as u64 * 16 + 8, data.to_le_bytes())
+            .write_array(
+                address + i as u64 * crate::epoll_abi::SIZE + crate::epoll_abi::DATA,
+                data.to_le_bytes(),
+            )
             .map_err(|_| Errno(14))?;
     }
     Ok(events.len() as u64)

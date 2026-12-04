@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Inspect the separately optimized ABI consumers after cargo rustc completes."""
+"""Inspect optimized consumers: default ARM, --features guest-amd64 for amd64."""
 import argparse
 import hashlib
 import json
@@ -45,6 +45,10 @@ for arch, opposite in [('aarch64', 'X86_64Abi'), ('amd64', 'Aarch64Abi')]:
                    and '@retained_stat_aarch64' in line and '@baseline_retained_stat_aarch64' in line]
         assert len(aliases) == 1, 'ARM retained stat must remain the original 128-byte record'
         user_copy['retained_stat_same_as_canonical_record'] = True
+        aliases = [line for line in ir.splitlines() if ' alias ' in line
+                   and '@epoll_layout_aarch64' in line and '@baseline_epoll_layout_aarch64' in line]
+        assert len(aliases) == 1, 'ARM epoll offsets must remain the original 16-byte layout'
+        user_copy['epoll_layout_same_as_original'] = True
     else:
         match = re.search(r'define[^\n]*@user_read_amd64\([^\n]*\).*?\n}', ir, re.S)
         assert match, 'missing qualified amd64 user read'
@@ -53,6 +57,10 @@ for arch, opposite in [('aarch64', 'X86_64Abi'), ('amd64', 'Aarch64Abi')]:
         assert '72057594037927935' not in body, 'amd64 user read contains ARM TBI masking'
         assert 'with_user' not in body, 'user-copy factory did not inline'
         user_copy = {'user_bound_present': True, 'no_arm_pointer_mask': True, 'factory_inlined': True}
+        aliases = [line for line in ir.splitlines() if ' alias ' in line
+                   and '@epoll_layout_amd64' in line and '@baseline_epoll_layout_amd64' in line]
+        assert len(aliases) == 1, 'amd64 epoll offsets must compile to the packed 12-byte layout'
+        user_copy['epoll_layout_same_as_packed_baseline'] = True
     report[arch] = {
         'file': artifact.name,
         'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),

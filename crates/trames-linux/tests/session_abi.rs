@@ -3,6 +3,75 @@
 use trames_execution::{Aarch64Abi, SyscallEntry, X86_64Abi};
 use trames_linux::{Linux, SessionSyscallAbi, SyscallReturn};
 
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn native_epoll_entries_keep_raw_identity_and_use_shared_waits() {
+    use trames_linux::{DirectSyscalls, RetainedWait};
+    let mut linux = Linux::new(0);
+    let mut memory = trames_memory::Memory::default();
+    memory
+        .map(0x1000, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    let mut output = trames_linux::CapturedOutput::default();
+    for size in [0, u32::MAX as u64, 0x8000_0000] {
+        let entry = SyscallEntry::<X86_64Abi>::new(213, [size, 0, 0, 0, 0, 0], 0, 2);
+        assert_eq!(
+            linux.dispatch_session_entry_untraced(1, entry, &mut memory, &mut output),
+            SyscallReturn::Return(0u64.wrapping_sub(22))
+        );
+    }
+    for (number, flags) in [(213, 1), (213, 0x1_0000_0001), (291, 0x80000)] {
+        let entry = SyscallEntry::<X86_64Abi>::new(number, [flags, 0, 0, 0, 0, 0], 0, 2);
+        let SyscallReturn::Return(fd) =
+            linux.dispatch_session_entry_untraced(1, entry, &mut memory, &mut output)
+        else {
+            panic!("create must complete")
+        };
+        assert!(fd < 1024);
+        assert_eq!(
+            linux.vfs.flags(fd as u32).unwrap() & 0x80000 != 0,
+            number == 291
+        );
+        linux.vfs.close(fd as u32).unwrap();
+    }
+    let epoll = linux.vfs.epoll_create(0).unwrap();
+    let direct = DirectSyscalls::new(linux.vfs.direct_descriptors());
+    memory.write_array(0x1100, [0u8; 16]).unwrap();
+    memory.write_array(0x1120, 0x1234u64.to_le_bytes()).unwrap();
+    for number in [281, 441] {
+        let args = [
+            epoll as u64,
+            0x1200,
+            2,
+            if number == 441 { 0x1100 } else { 0 },
+            0x1120,
+            8,
+        ];
+        let entry = SyscallEntry::<X86_64Abi>::new(number, args, 0x4000, 0x4002);
+        let call = X86_64Abi::session_call(entry);
+        assert_eq!(entry.number, number);
+        assert_eq!(entry.args, args);
+        assert_eq!(call.number, if number == 441 { 441 } else { 22 });
+        let wait = RetainedWait::prepare_joined(&linux.vfs, &memory, call.number, call.args, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait.mask, Some(0x1234));
+        assert!(wait.deadline.is_some());
+        assert_eq!(wait.check(&mut memory), Ok(0));
+        let mut invalid = call.args;
+        invalid[5] = 16;
+        assert!(matches!(
+            RetainedWait::prepare_joined(&linux.vfs, &memory, call.number, invalid, None),
+            Some(Err(trames_vfs::Errno(22)))
+        ));
+    }
+    let entry =
+        SyscallEntry::<X86_64Abi>::new(232, [epoll as u64, 0x1200, 1, 30000, u64::MAX, 1], 0, 2);
+    let call = X86_64Abi::session_call(entry);
+    assert_eq!(call.args[4..], [0, 0]);
+    assert_eq!(direct.invoke(call.number, call.args, &mut memory), None);
+}
+
 #[test]
 fn clone_reorders_only_the_internal_operation() {
     let raw = SyscallEntry::<X86_64Abi>::new(56, [1, 2, 3, 4, 5, 6], 0x4000, 0x4002);

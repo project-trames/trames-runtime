@@ -89,3 +89,19 @@ pub fn retained_stat_aarch64(source: [u8; 128]) -> [u8; 128] {
 pub fn baseline_retained_stat_aarch64(source: [u8; 128]) -> [u8; 128] {
     source
 }
+
+#[cfg(not(feature = "guest-amd64"))]
+#[path = "../../crates/trames-linux/src/epoll_abi.rs"]
+mod epoll_abi;
+#[cfg(not(feature = "guest-amd64"))]
+#[no_mangle]
+pub fn epoll_layout_aarch64(base: u64, index: u64) -> [u64; 2] {
+    let event = base + index * epoll_abi::SIZE;
+    [event, event + epoll_abi::DATA]
+}
+#[cfg(not(feature = "guest-amd64"))]
+#[no_mangle]
+pub fn baseline_epoll_layout_aarch64(base: u64, index: u64) -> [u64; 2] {
+    let event = base + index * 16;
+    [event, event + 8]
+}
