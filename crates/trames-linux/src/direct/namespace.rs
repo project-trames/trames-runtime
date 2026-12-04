@@ -7,6 +7,39 @@ pub(crate) fn supported(number: u32) -> bool {
     matches!(number, 5..=17 | 33..=41 | 43 | 44 | 49..=55 | 88 | 180 | 181 | 276 | 279 | 428..=433 | 442 | 452 | 457 | 458)
 }
 
+/// Legacy time inputs become the same retained nanosecond values before any
+/// pathname lookup or filesystem effect. No guest scratch allocation is needed.
+fn import_times(a: [u64; 6], memory: &impl CpuMemory) -> Result<Option<[[i64; 2]; 2]>, Errno> {
+    if a[2] == 0 {
+        return Ok(None);
+    }
+    #[cfg(feature = "guest-amd64")]
+    let format = a[4];
+    #[cfg(not(feature = "guest-amd64"))]
+    let format = 0;
+    let size = if format == 1 { 16 } else { 32 };
+    Linux::check(memory, a[2], size, Access::Read)?;
+    let mut values = [[0; 2]; 2];
+    for (i, pair) in values.iter_mut().enumerate() {
+        let stride = if format == 1 { 8 } else { 16 };
+        pair[0] = memory
+            .read_u64(a[2] + (i * stride) as u64)
+            .map_err(|_| Errno(14))? as i64;
+        if format != 1 {
+            pair[1] = memory
+                .read_u64(a[2] + (i * stride + 8) as u64)
+                .map_err(|_| Errno(14))? as i64;
+            if format == 2 {
+                if !(0..1_000_000).contains(&pair[1]) {
+                    return Err(Errno(22));
+                }
+                pair[1] *= 1000;
+            }
+        }
+    }
+    Ok(Some(values))
+}
+
 fn mount_query(
     list: bool,
     [request, address, capacity, flags, _, _]: [u64; 6],
@@ -306,20 +339,7 @@ pub(super) fn import(
             empty: false,
         },
         88 => {
-            let times = if a[2] == 0 {
-                None
-            } else {
-                Linux::check(memory, a[2], 32, Access::Read)?;
-                let mut values = [[0; 2]; 2];
-                for (i, pair) in values.iter_mut().enumerate() {
-                    for (j, value) in pair.iter_mut().enumerate() {
-                        *value = memory
-                            .read_u64(a[2] + (i * 16 + j * 8) as u64)
-                            .map_err(|_| Errno(14))? as i64;
-                    }
-                }
-                Some(values)
-            };
+            let times = import_times(a, memory)?;
             let omit =
                 times.is_some_and(|t| t.iter().all(|pair| pair[1] == trames_vfs::UTIME_OMIT));
             if !omit && a[3] as u32 & !0x1100 != 0 {
@@ -368,7 +388,7 @@ pub(super) fn import(
                     query_size: false,
                     zero: false,
                 },
-            ))
+            ));
         }
         43 | 44 => {
             return Ok((
@@ -390,7 +410,7 @@ pub(super) fn import(
                     query_size: false,
                     zero: true,
                 },
-            ))
+            ));
         }
         5..=16 => {
             let variant = (number - 5) % 3;

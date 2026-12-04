@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub enum SignalWait {
+    #[cfg(feature = "guest-amd64")]
+    Pause,
     Timed {
         mask: u64,
         info: u64,
@@ -16,6 +18,10 @@ pub enum SignalWait {
 }
 impl SignalWait {
     pub fn prepare(number: u32, a: [u64; 6], memory: &impl CpuMemory) -> Result<Self, Errno> {
+        #[cfg(feature = "guest-amd64")]
+        if number == 133 && a[5] == 1 {
+            return Ok(Self::Pause);
+        }
         if a[if number == 133 { 1 } else { 3 }] != 8 {
             return Err(Errno(22));
         }
@@ -49,6 +55,8 @@ impl SignalWait {
         match self {
             Self::Timed { deadline, .. } => *deadline,
             Self::Suspend { .. } => None,
+            #[cfg(feature = "guest-amd64")]
+            Self::Pause => None,
         }
     }
     pub fn ready(&self, task: &IoTask) -> bool {
@@ -57,6 +65,8 @@ impl SignalWait {
                 task.pending_bits() & mask != 0 || deadline.is_some_and(|d| d <= Instant::now())
             }
             Self::Suspend { .. } => task.ready(),
+            #[cfg(feature = "guest-amd64")]
+            Self::Pause => task.ready(),
         }
     }
     /// Linux consumes the selected signal before attempting siginfo copyout.

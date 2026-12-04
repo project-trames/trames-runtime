@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One accepted event wait: original resources, copied sets/mask and deadline.
 use crate::{
-    direct,
+    RetainedPoll, RetainedSelect, direct,
     poll::{Poll, PollOutput},
-    RetainedPoll, RetainedSelect,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -16,6 +15,18 @@ use trames_vfs::{
 
 // Internal timeout representation on the shared poll operation, never a guest
 // architecture tag. ARM's ppoll path compiles without this legacy-mode check.
+#[inline(always)]
+fn select_timeval(number: u32, args: [u64; 6]) -> bool {
+    #[cfg(feature = "guest-amd64")]
+    {
+        number == 72 && args[0] & (1 << 63) != 0
+    }
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        let _ = (number, args);
+        false
+    }
+}
 pub(crate) const POLL_MILLISECONDS: u64 = 1;
 #[cfg(feature = "guest-amd64")]
 pub(crate) fn poll_milliseconds(args: [u64; 6]) -> Option<Option<Duration>> {
@@ -136,12 +147,21 @@ impl RetainedWait {
             direct::epoll_timeout(memory, number, args)?
         } else if remaining != 0 {
             let bytes = memory.read_array::<16>(remaining).map_err(|_| Errno(14))?;
-            let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+            let mut sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let mut fraction = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+            let scale = if select_timeval(number, args) {
+                // kern_select normalizes whole microsecond seconds before
+                // validating. Unlike utimes, tv_usec may exceed a million.
+                sec = sec.wrapping_add(fraction / 1_000_000);
+                fraction %= 1_000_000;
+                1000
+            } else {
+                1
+            };
+            if sec < 0 || !(0..1_000_000_000 / scale).contains(&fraction) {
                 return Err(Errno(22));
             }
-            Some(Duration::new(sec, ns as u32))
+            Some(Duration::new(sec as u64, (fraction * scale) as u32))
         } else {
             None
         };
@@ -536,7 +556,12 @@ impl RetainedWait {
                     let d = deadline.saturating_duration_since(self.clock.now());
                     let mut timeout = crate::copy_replay::Replay::default();
                     timeout.capture(self.remaining, &d.as_secs().to_le_bytes());
-                    timeout.capture(self.remaining + 8, &(d.subsec_nanos() as u64).to_le_bytes());
+                    let fraction = if select_timeval(self.number, self.args) {
+                        d.subsec_micros()
+                    } else {
+                        d.subsec_nanos()
+                    };
+                    timeout.capture(self.remaining + 8, &u64::from(fraction).to_le_bytes());
                     copy.timeout = Some(timeout);
                 }
                 let timeout = copy.timeout.as_mut().unwrap();

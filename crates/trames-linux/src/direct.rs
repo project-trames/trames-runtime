@@ -1081,7 +1081,10 @@ impl DirectSyscalls {
                         a,
                         work,
                         if number == 61 {
-                            FileOutput::Directory(a[1])
+                            FileOutput::Directory(
+                                a[1],
+                                crate::path_queries::DirentLayout::from_args(a),
+                            )
                         } else {
                             FileOutput::None
                         },
@@ -1132,7 +1135,7 @@ impl DirectSyscalls {
                                 a,
                                 paths.take_open_work()?,
                                 memory,
-                            )
+                            );
                         }
                     }
                 }
@@ -1154,7 +1157,7 @@ impl DirectSyscalls {
                             FileOutput::FuseStat(number, a)
                         },
                         memory,
-                    )
+                    );
                 }
                 None => return None,
             }
@@ -1640,7 +1643,7 @@ impl DirectSyscalls {
                     return match self.transfer_tcp(&fd, number, args, memory) {
                         Err(Errno(11)) => IoAttempt::HostError(error),
                         result => self.complete_tcp(self.pipe_signal(number, args, result)),
-                    }
+                    };
                 }
             };
         self.resume(
@@ -1935,11 +1938,7 @@ impl DirectSyscalls {
             )?,
             _ => unreachable!(),
         };
-        if deferred.get() {
-            None
-        } else {
-            Some(result)
-        }
+        if deferred.get() { None } else { Some(result) }
     }
     fn nonblocking(&self, number: u32, args: [u64; 6]) -> bool {
         if number == 116 {
@@ -2180,7 +2179,7 @@ impl DirectSyscalls {
                         number,
                         args,
                         self.pipe_signal(number, args, result),
-                    ))
+                    ));
                 }
             }
             if number == 116 {
@@ -2211,7 +2210,7 @@ impl DirectSyscalls {
                         return Some(match self.transfer_tcp(&fd, number, args, memory) {
                             Err(Errno(11)) => IoAttempt::HostError(error),
                             result => self.complete_tcp(self.pipe_signal(number, args, result)),
-                        })
+                        });
                     }
                 };
             host_subscription = Some(subscription);
@@ -2697,7 +2696,7 @@ impl DirectSyscalls {
         }
         match result {
             Some(Err(Errno(11))) if file.datagram_path_failed() => {
-                return self.complete_byte(&file, Err(Errno(11)))
+                return self.complete_byte(&file, Err(Errno(11)));
             }
             Some(Err(Errno(11)))
                 if self.terminal_stop.get()
@@ -2959,7 +2958,7 @@ impl DirectSyscalls {
                     return pending
                         .retained_poll
                         .clone()
-                        .map_or(IoAttempt::Checkpoint, IoAttempt::WaitCheckpoint)
+                        .map_or(IoAttempt::Checkpoint, IoAttempt::WaitCheckpoint);
                 }
                 Err(error) => {
                     host_error.get_or_insert(error);

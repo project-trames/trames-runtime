@@ -100,6 +100,10 @@ impl WaitCall {
             );
         }
         let request = self.request.expect("accepted signal wait");
+        #[cfg(feature = "guest-amd64")]
+        if matches!(request, SignalWait::Pause) {
+            return Ok(None);
+        }
         if let SignalWait::Suspend { mask } = request {
             if !self.suspended {
                 let lease = trames_vfs::TaskSignal::temporary_mask(task.clone(), mask)

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
+use super::{MAX_WRITE, OutputFd, SyscallOutcome, errno, io_errno};
 use crate::LinuxMemoryAbi;
 use trames_execution::{Aarch64Abi, Registers};
 use trames_memory::{
-    Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
+    ADDRESS_LIMIT, Access, CpuMemory, Memory, MemoryError, PAGE_SIZE, Permissions, UserMemoryAccess,
 };
-use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
+use trames_vfs::{Errno, FdKind, MAX_PATH, Vfs};
 
 type Result<T> = std::result::Result<T, Errno>;
 pub(crate) struct VectorImport {
@@ -1169,7 +1169,11 @@ impl Linux {
     fn mmap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
         self.mmap_impl(a, memory, false)
     }
-    fn attach_shm<A: crate::LinuxMemoryAbi>(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    fn attach_shm<A: crate::LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Result<u64> {
         let flags = a[2] as u32;
         let fixed = flags & 0o40000 != 0;
         let mut address = A::mapping_address(a[1]);
@@ -2043,7 +2047,7 @@ impl Linux {
                 Ok(0)
             },
             62 => self.fd_query(62, a, memory),
-            61 => self.vfs.getdents_to(a[0] as u32, crate::path_queries::dirent_count(a[2]), crate::path_queries::copy_dirents(memory, a[1])).map(|bytes| bytes.len() as u64),
+            61 => self.vfs.getdents_to(a[0] as u32, crate::path_queries::dirent_count(a[2]), crate::path_queries::copy_dirents(memory, a[1], crate::path_queries::DirentLayout::from_args(a))).map(|bytes| bytes.len() as u64),
             79 => {
                 let (stat, _) = self.prepare_stat(a, memory);
                 Self::finish_stat(a, memory, stat)
@@ -2602,9 +2606,11 @@ mod tests {
                 Err(Errno(14))
             );
         }
-        assert!(String::from_utf8(l.vfs.syslog(3, 4096).unwrap())
-            .unwrap()
-            .contains("retained diagnostic"));
+        assert!(
+            String::from_utf8(l.vfs.syslog(3, 4096).unwrap())
+                .unwrap()
+                .contains("retained diagnostic")
+        );
         assert!(l.vfs.syslog_size(9).unwrap() > 0);
     }
     #[test]

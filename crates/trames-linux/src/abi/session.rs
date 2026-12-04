@@ -63,6 +63,47 @@ impl SessionSyscallAbi for X86_64Abi {
                 ];
                 73
             }
+            23 => {
+                args[0] = u64::from(args[0] as u32) | (1 << 63);
+                args[5] = 0;
+                72 // select: timeval, no temporary signal mask
+            }
+            34 => {
+                args = [0, 8, 0, 0, 0, 1];
+                133 // pause: retain the existing mask
+            }
+            78 => {
+                args[3] = 1;
+                61 // old LP64 linux_dirent
+            }
+            217 => {
+                args[3] = 0;
+                61
+            }
+            132 | 235 | 261 => {
+                let raw = entry.dispatch_number();
+                args = if raw == 261 {
+                    [args[0], args[1], args[2], 0, 2, 0]
+                } else {
+                    [
+                        trames_vfs::AT_FDCWD as i64 as u64,
+                        args[0],
+                        args[1],
+                        0,
+                        if raw == 132 { 1 } else { 2 },
+                        0,
+                    ]
+                };
+                88 // utime / utimes / futimesat: import once into shared Times
+            }
+            282 => {
+                args[3] = 0;
+                74
+            }
+            284 => {
+                args[1] = 0;
+                19
+            }
             21 | 83 | 84 | 87 | 89 | 90 => {
                 let raw = entry.dispatch_number();
                 args = [
@@ -245,7 +286,10 @@ impl SessionSyscallAbi for X86_64Abi {
             127 => 136, // rt_sigpending
             128 => 137, // rt_sigtimedwait
             129 => 138, // rt_sigqueueinfo
-            130 => 133, // rt_sigsuspend
+            130 => {
+                args[5] = 0;
+                133
+            } // rt_sigsuspend
             131 => 132, // sigaltstack
             149 => 228, // mlock
             150 => 229, // munlock
@@ -278,7 +322,10 @@ impl SessionSyscallAbi for X86_64Abi {
             265 => 37,  // linkat
             266 => 36,  // symlinkat
             268 => 53,  // fchmodat
-            270 => 72,  // pselect6
+            270 => {
+                args[0] = u64::from(args[0] as u32);
+                72 // pselect6
+            }
             271 => {
                 // r9 is not a ppoll argument and can contain arbitrary data.
                 args[5] = 0;
@@ -287,7 +334,10 @@ impl SessionSyscallAbi for X86_64Abi {
             272 => 97,  // unshare: original namespace operations
             273 => 99,  // set_robust_list
             274 => 100, // get_robust_list
-            280 => 88,  // utimensat
+            280 => {
+                args[4] = 0;
+                88 // utimensat
+            }
             283 => 85,  // timerfd_create
             286 => 86,  // timerfd_settime
             287 => 87,  // timerfd_gettime
