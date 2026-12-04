@@ -2192,7 +2192,7 @@ impl Linux {
             232 => crate::memory_query(memory,232,a).expect("original residency capability"),
             233 => {
                 if a[2] as u32 != 4 { return crate::memory_query(memory,233,a).expect("original mapping capability"); }
-                let start = crate::memory_queries::untag_mapping(a[0]);
+                let start = A::mapping_address(a[0]);
                 if !start.is_multiple_of(PAGE_SIZE) {
                     return Err(Errno(22));
                 }
@@ -2203,6 +2203,9 @@ impl Linux {
                     return Ok(0);
                 }
                 let len = Self::page_length(a[1])?;
+                if !A::mapping_fits(start, len) {
+                    return Err(Errno(12));
+                }
                 memory.owner_mut().discard(start, len).map_err(Self::memory_errno)?;
                 Ok(0)
             },

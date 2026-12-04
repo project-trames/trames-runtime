@@ -236,3 +236,73 @@ fn admitted_mapping_retains_its_original_file_after_the_fd_is_replaced() {
     assert_eq!(m.read_array::<4>(p).unwrap(), [17; 4]);
     assert!(!linux.has_pending_mmap());
 }
+
+#[test]
+fn amd64_mapping_queries_and_writeback_retain_owner_and_view_capabilities() {
+    let mut linux = Linux::new(0);
+    let mut m = memory();
+    let base = map(&mut linux, &mut m, 0, 2 * PAGE_SIZE, 3, 0x22);
+    m.write(base, b"KEEP").unwrap();
+    let resident = m.resident_bytes();
+    for (raw, shared, third) in [(26, 227, 4), (27, 232, 0x1000), (28, 233, 14)] {
+        let args = [base, 2 * PAGE_SIZE, third, 0, 0, 0];
+        assert_eq!(
+            X86_64Abi::session_call(SyscallEntry::new(raw, args, 0, 2)),
+            SessionCall {
+                number: shared,
+                args
+            }
+        );
+        assert_eq!(call(&mut linux, &mut m, raw, args), 0);
+    }
+    assert_eq!(m.read_array::<2>(0x1000).unwrap(), [1, 0]);
+    assert_eq!(m.resident_bytes(), resident + PAGE_SIZE as usize); // mincore result page only
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut m,
+            26,
+            [base, PAGE_SIZE, (1 << 32) | 4, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(&mut linux, &mut m, 26, [base + 1, PAGE_SIZE, 4, 0, 0, 0]),
+        error(22)
+    );
+    assert_eq!(
+        call(&mut linux, &mut m, 26, [base, PAGE_SIZE, 5, 0, 0, 0]),
+        error(22)
+    );
+    assert_eq!(
+        call(&mut linux, &mut m, 28, [base, PAGE_SIZE, 16, 0, 0, 0]),
+        0
+    );
+    assert!(!m.mapping_dumpable(base));
+    assert_eq!(
+        call(&mut linux, &mut m, 28, [base, PAGE_SIZE, 17, 0, 0, 0]),
+        0
+    );
+    assert!(m.mapping_dumpable(base));
+    for address in [base | 0xab00_0000_0000_0000, 1 << 47] {
+        for (raw, third) in [(26, 4), (27, 0x1000), (28, 0), (28, 4), (28, 16)] {
+            assert_eq!(
+                call(
+                    &mut linux,
+                    &mut m,
+                    raw,
+                    [address, PAGE_SIZE, third, 0, 0, 0]
+                ),
+                error(12),
+                "raw={raw} third={third} address={address:#x}"
+            );
+        }
+    }
+    assert_eq!(m.read_array::<4>(base).unwrap(), *b"KEEP");
+    assert!(m.mapping_dumpable(base));
+    assert_eq!(
+        call(&mut linux, &mut m, 28, [base, PAGE_SIZE, 4, 0, 0, 0]),
+        0
+    );
+    assert_eq!(m.read_array::<4>(base).unwrap(), [0; 4]);
+}

@@ -84,3 +84,69 @@ fn valid_cross_page_c_string_and_copy_use_the_same_backing_and_permissions() {
         .write(0x1000, b"x")
         .is_err());
 }
+
+#[test]
+fn amd64_mapping_capabilities_preserve_provider_custody_and_residency() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write(0x1000, b"original").unwrap();
+    memory.reserve(0x4000, PAGE_SIZE, false).unwrap();
+    memory.bind_numa_policy(0x1000, PAGE_SIZE, 2).unwrap();
+    memory
+        .set_range_lock(0x1000, PAGE_SIZE, Some(true))
+        .unwrap();
+    let before = memory.resident_bytes();
+    fn observe(m: &mut impl CpuMemory) {
+        X86_64Abi::with_user(m, |user| {
+            assert_eq!(user.validate_mapped(0x4000, PAGE_SIZE), Some(Ok(())));
+            assert_eq!(user.resident(0x1000, 2 * PAGE_SIZE), Some(Ok(vec![1, 0])));
+            assert_eq!(user.resident(0x4000, PAGE_SIZE), Some(Ok(vec![0])));
+            assert!(user
+                .prepare_sync(0x1000, PAGE_SIZE)
+                .unwrap()
+                .unwrap()
+                .is_empty());
+            assert_eq!(user.numa_mode_at(0x1000), 2);
+            assert!(user.range_locked(0x1000, PAGE_SIZE));
+            assert!(!user.range_locked(0x2000, PAGE_SIZE));
+            for bad in [0xab00_0000_0000_1000, 1 << 47, u64::MAX - PAGE_SIZE + 1] {
+                assert_eq!(
+                    user.validate_mapped(bad, PAGE_SIZE),
+                    Some(Err(MemoryError::Unmapped(bad)))
+                );
+                assert_eq!(
+                    user.resident(bad, PAGE_SIZE),
+                    Some(Err(MemoryError::Unmapped(bad)))
+                );
+                assert!(matches!(
+                    user.prepare_sync(bad, PAGE_SIZE),
+                    Some(Err(MemoryError::Unmapped(_)))
+                ));
+                assert_eq!(
+                    user.advise_fork(bad, PAGE_SIZE, 16),
+                    Some(Err(MemoryError::Unmapped(bad)))
+                );
+            }
+        });
+    }
+    observe(&mut memory);
+    let mut registry = crate::parallel::Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    observe(&mut view);
+    X86_64Abi::with_user(&mut view, |user| {
+        assert!(user.mapping_owner().is_none());
+        assert_eq!(user.advise_fork(0x1000, PAGE_SIZE, 16), None);
+    });
+    drop(view);
+    X86_64Abi::with_owner(&mut memory, |user| {
+        assert!(user.mapping_owner().is_some());
+        assert_eq!(user.advise_fork(0x1000, PAGE_SIZE, 16), Some(Ok(())));
+    });
+    assert!(!memory.mapping_dumpable(0x1000));
+    assert_eq!(
+        memory.resident_bytes(),
+        before,
+        "observations do not fault pages in"
+    );
+    assert_eq!(memory.read_array::<8>(0x1000).unwrap(), *b"original");
+}

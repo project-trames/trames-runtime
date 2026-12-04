@@ -45,7 +45,7 @@ impl TaskMemoryPolicy {
     }
 }
 fn mincore(memory: &mut impl CpuMemory, a: [u64; 6]) -> Option<Result<u64, Errno>> {
-    let start = untag_mapping(a[0]);
+    let start = memory.user_pointer(a[0]);
     if !start.is_multiple_of(PAGE_SIZE) {
         return Some(Err(Errno(22)));
     }
@@ -78,7 +78,7 @@ fn mincore(memory: &mut impl CpuMemory, a: [u64; 6]) -> Option<Result<u64, Errno
 }
 
 fn advice(memory: &mut impl CpuMemory, a: [u64; 6]) -> Option<Result<u64, Errno>> {
-    let start = untag_mapping(a[0]);
+    let start = memory.user_pointer(a[0]);
     if !start.is_multiple_of(PAGE_SIZE) || !matches!(a[2] as u32,0..=3|10..=11|14..=19) {
         return Some(Err(Errno(22)));
     }
@@ -292,6 +292,15 @@ mod tests {
             (233, [0x4000, PAGE_SIZE, 0, 0, 0, 0]),
         ] {
             assert_eq!(memory_query(&mut memory, number, args), None);
+            use trames_memory::UserAbi;
+            trames_execution::X86_64Abi::with_user(&mut memory, |user| {
+                assert_eq!(memory_query(user, number, args), None);
+                assert!(
+                    crate::memory_sync::prepare(user, [0x4000, PAGE_SIZE, 4, 0, 0, 0]).is_none()
+                );
+                assert_eq!(user.advise_fork(0x4000, PAGE_SIZE, 16), None);
+                assert!(user.mapping_owner().is_none());
+            });
             assert_eq!(memory.0.read_array::<256>(0x1000).unwrap(), [0xa5; 256]);
         }
         let discard = [0x4000, PAGE_SIZE, 4, 0, 0, 0];

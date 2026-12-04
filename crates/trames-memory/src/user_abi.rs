@@ -86,6 +86,18 @@ impl<'a, M: CpuMemory> X86_64UserMemory<'a, M> {
     pub fn new(memory: &'a mut M) -> Self {
         Self { memory }
     }
+    // Geometry-only admission: out-of-profile mappings are unmapped, rather
+    // than invalid user-copy buffers. Permissions/residency stay with M.
+    fn mapping_range(address: u64, len: u64) -> Result<(), MemoryError> {
+        if address
+            .checked_add(len)
+            .is_none_or(|end| end > X86_64Abi::ADDRESS_LIMIT)
+        {
+            Err(MemoryError::Unmapped(address))
+        } else {
+            Ok(())
+        }
+    }
     #[inline(always)]
     pub fn range(address: u64, len: usize) -> Result<(), MemoryError> {
         if address
@@ -119,6 +131,55 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
     }
     fn async_faults_possible(&self) -> bool {
         self.memory.async_faults_possible()
+    }
+    // These cold capabilities retain the provider's original resources and
+    // custody. A worker View still declines structural mutations; an owner
+    // keeps them. The ABI view must not erase either capability.
+    fn mapping_owner(&mut self) -> Option<&mut Memory> {
+        self.memory.mapping_owner()
+    }
+    fn numa_mode_at(&self, address: u64) -> u32 {
+        if address < X86_64Abi::ADDRESS_LIMIT {
+            self.memory.numa_mode_at(address)
+        } else {
+            0
+        }
+    }
+    fn range_locked(&self, address: u64, len: u64) -> bool {
+        Self::mapping_range(address, len).is_ok() && self.memory.range_locked(address, len)
+    }
+    fn advise_fork(
+        &mut self,
+        address: u64,
+        len: u64,
+        advice: u32,
+    ) -> Option<Result<(), MemoryError>> {
+        if let Err(error) = Self::mapping_range(address, len) {
+            return Some(Err(error));
+        }
+        self.memory.advise_fork(address, len, advice)
+    }
+    fn prepare_sync(
+        &self,
+        address: u64,
+        len: u64,
+    ) -> Option<Result<crate::SyncRange, MemoryError>> {
+        if let Err(error) = Self::mapping_range(address, len) {
+            return Some(Err(error));
+        }
+        self.memory.prepare_sync(address, len)
+    }
+    fn validate_mapped(&self, address: u64, len: u64) -> Option<Result<(), MemoryError>> {
+        if let Err(error) = Self::mapping_range(address, len) {
+            return Some(Err(error));
+        }
+        self.memory.validate_mapped(address, len)
+    }
+    fn resident(&self, address: u64, len: u64) -> Option<Result<Vec<u8>, MemoryError>> {
+        if let Err(error) = Self::mapping_range(address, len) {
+            return Some(Err(error));
+        }
+        self.memory.resident(address, len)
     }
     fn mapped_at_or_after(&self, address: u64) -> bool {
         address < X86_64Abi::ADDRESS_LIMIT && self.memory.mapped_at_or_after(address)

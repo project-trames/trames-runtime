@@ -437,7 +437,7 @@ fn legacy_pipe_ignores_unused_registers_and_pipe2_preserves_supported_flags() {
 fn unsupported_calls_never_alias_arm_numbers_or_x32_and_log_original_identity() {
     let mut linux = Linux::new(0);
     let mut memory = memory();
-    for number in [13, 16, 28, 59, 64, 93, 94, 158, 0x4000_0001, u64::MAX] {
+    for number in [13, 16, 29, 59, 64, 93, 94, 158, 0x4000_0001, u64::MAX] {
         assert_eq!(
             call(&mut linux, &mut memory, number, [1, 0x1000, 0, 0, 0, 0]),
             error(38)

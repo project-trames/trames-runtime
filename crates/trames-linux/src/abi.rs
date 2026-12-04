@@ -254,6 +254,14 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         11 => return Decoded::Mapping(215, a),
         12 => return Decoded::Mapping(214, a),
         25 => return Decoded::Mapping(216, a),
+        26 => {
+            // msync retains the original asynchronous writeback path. Linux's
+            // flags argument is an int; raw policy identity stays in entry.
+            a[2] = u64::from(a[2] as u32);
+            227
+        }
+        27 => 232, // mincore
+        28 => 233, // madvise
         17 => 67,
         18 => 68,
         19 => 65,
