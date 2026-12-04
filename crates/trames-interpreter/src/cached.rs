@@ -2876,6 +2876,40 @@ mod tests {
         ));
     }
     #[test]
+    fn worker_cache_tracks_wx_edits_even_without_a_shared_publication() {
+        use trames_engine::Cpu as _;
+        let mut memory = memory(&[0xd2800020, 0xd4000001]);
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut registry = Default::default();
+        let mut engine = crate::Engine::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        let before = view.instruction_page_identity(0x1000).unwrap();
+        let mut cpu = Cpu::new(0x1000, 0);
+        assert!(matches!(
+            cpu.run_scheduled(&mut engine, &mut view, 4096, false),
+            SliceOutcome::Syscall { instructions: 2 }
+        ));
+        assert_eq!(cpu.x(0), 1);
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut writer = memory.parallel_view(&mut registry).unwrap();
+        writer
+            .write_array(0x1000, 0xd2800120u32.to_le_bytes())
+            .unwrap();
+        drop(writer);
+        memory.commit_parallel().unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        assert_ne!(view.instruction_page_identity(0x1000).unwrap(), before);
+        cpu.pc = 0x1000;
+        assert!(matches!(
+            cpu.run_scheduled(&mut engine, &mut view, 4096, false),
+            SliceOutcome::Syscall { instructions: 2 }
+        ));
+        assert_eq!(cpu.x(0), 9);
+    }
+    #[test]
     fn self_modification_invalidates_the_next_instruction_inside_a_cached_page() {
         let mut memory = memory(&[0xb9000041, 0xd2800020, 0xd4000001]); // str w1,[x2]; mov x0,1; svc
         let mut cpu = Cpu::new(0x1000, 0);

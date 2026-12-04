@@ -30,7 +30,7 @@ mod stats {
 }
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct Key {
-    physical: (u64, u64),
+    physical: (u64, u64, u64),
     options: u8,
 }
 #[derive(Debug)]
@@ -342,8 +342,62 @@ mod tests {
         ));
     }
     #[test]
+    fn writable_epoch_cannot_reuse_a_readonly_publication_after_code_changes() {
+        let base = 0x1000;
+        let mut memory = Memory::default();
+        memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut image = [0; PAGE_SIZE as usize];
+        code().bytes.copy_read(0, &mut image);
+        memory.write(base, &image).unwrap();
+        memory.protect(base, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut registry = Default::default();
+        let mut a = memory.parallel_view(&mut registry).unwrap();
+        let mut b = a.clone();
+        let mut first = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut engine = crate::Engine::default();
+                    execute(&mut a, &mut engine, base);
+                    engine
+                })
+                .join()
+                .unwrap()
+        });
+        let second = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut engine = crate::Engine::default();
+                    execute(&mut b, &mut engine, base);
+                    rows(&engine);
+                    engine
+                })
+                .join()
+                .unwrap()
+        });
+        let physical = a.instruction_sharing_identity(base).unwrap();
+        drop(a);
+        drop(b);
+        memory.commit_parallel().unwrap();
+        memory.protect(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut writer = memory.parallel_view(&mut registry).unwrap();
+        writer
+            .write_array(base + 3072, 0xd4000001u32.to_le_bytes())
+            .unwrap();
+        drop(writer);
+        memory.commit_parallel().unwrap();
+        memory.protect(base, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut reader = memory.parallel_view(&mut registry).unwrap();
+        assert_ne!(reader.instruction_sharing_identity(base), Some(physical));
+        let mut cpu = Cpu::new(base + 3072, 0);
+        assert!(matches!(
+            cpu.run_scheduled(&mut first, &mut reader, 4096, false),
+            SliceOutcome::Syscall { instructions: 1 }
+        ));
+        drop(second);
+    }
+    #[test]
     fn physical_revisions_and_decode_options_use_distinct_publications() {
-        let physical = (trames_memory::new_backing_identity(), 0);
+        let physical = (trames_memory::new_backing_identity(), 0, 0);
         let original = ticket(Key {
             physical,
             options: 0,
@@ -354,7 +408,7 @@ mod tests {
         assert!(!Arc::ptr_eq(
             &original,
             &ticket(Key {
-                physical: (physical.0, 1),
+                physical: (physical.0, 0, 1),
                 options: 0
             })
         ));

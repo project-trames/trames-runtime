@@ -1386,7 +1386,7 @@ impl CpuMemory for View {
             self.snapshot.external_code.then(backing::external_epoch),
         ]))
     }
-    fn instruction_sharing_identity(&self, address: u64) -> Option<(u64, u64)> {
+    fn instruction_sharing_identity(&self, address: u64) -> Option<(u64, u64, u64)> {
         if self.hardware_mode || self.userfaults_active() {
             return None;
         }
@@ -1394,16 +1394,21 @@ impl CpuMemory for View {
         if frame.permissions.write {
             return None;
         }
-        let id = if frame.bytes.constant.is_some() {
-            frame.bytes.identity
+        let (id, observed) = if frame.bytes.constant.is_some() {
+            (frame.bytes.identity, 0)
         } else {
             let page = frame.bytes.mutable()?;
             if !page.owns_private_storage() {
                 return None;
             }
-            page.identity
+            // Read-only is a property of this mapping, not a promise that its
+            // storage will never be writable again. Ordinary RW epochs may
+            // deliberately omit per-store version RMWs. The existing lazy byte
+            // observer also sees those writes and retired raw writer grants.
+            let (id, observed, _) = page.data_token()?;
+            (id, observed)
         };
-        Some((id, frame.bytes.instruction_revision()))
+        Some((id, observed, frame.bytes.instruction_revision()))
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
         (
@@ -1431,7 +1436,12 @@ impl CpuMemory for View {
         Ok((
             self.snapshot.identity,
             frame.bytes.identity,
-            frame.bytes.instruction_revision(),
+            // W^X edits can keep the physical allocation and its byte version:
+            // unmonitored ordinary RW writes need no per-store version update.
+            // Retain this page's mapping/protection generation as well.
+            frame
+                .code_revision
+                .wrapping_add(frame.bytes.instruction_revision()),
         ))
     }
     fn raw_concurrent(&self, address: u64) -> bool {

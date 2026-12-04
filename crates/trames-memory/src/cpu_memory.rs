@@ -621,7 +621,9 @@ pub trait CpuMemory {
     /// address/mm. Opt in only for read-only executable normalized pages where
     /// fetch_instruction_words can return the whole page without extra faults or
     /// provider effects. All original code-write epochs/revisions still apply.
-    fn instruction_sharing_identity(&self, _address: u64) -> Option<(u64, u64)> {
+    /// Mutable allocations must also distinguish intervening writable epochs
+    /// whose ordinary stores may omit the executable byte-version counter.
+    fn instruction_sharing_identity(&self, _address: u64) -> Option<(u64, u64, u64)> {
         None
     }
     fn instruction_identity(&self) -> (u64, u64, u64);
