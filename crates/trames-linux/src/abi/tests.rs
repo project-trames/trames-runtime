@@ -918,3 +918,71 @@ fn amd64_fallocate_preserves_file_bytes_position_and_shared_unsupported_modes() 
     );
     assert_eq!(memory.read_array::<4>(0x1000).unwrap(), *b"seed");
 }
+
+#[test]
+fn amd64_mknod_entries_create_original_fifo_and_virtual_device_nodes() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    memory.write(0x1000, b"/fifo\0").unwrap();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            133,
+            [0x1000, (1 << 32) | 0o10600, u64::MAX, 0, 0, 0]
+        ),
+        0
+    );
+    let fd = linux
+        .vfs
+        .open_at(-100, b"/fifo", 2 | trames_vfs::O_NONBLOCK, 0)
+        .unwrap() as u64;
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [fd, 0x1200, 1, 0, 0, 0]),
+        error(11)
+    );
+    memory.write(0x1100, b"F").unwrap();
+    assert_eq!(
+        call(&mut linux, &mut memory, 1, [fd, 0x1100, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [fd, 0x1200, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(memory.read_array::<1>(0x1200).unwrap(), *b"F");
+    memory.write(0x1000, b"/zero\0").unwrap();
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            259,
+            [(-100i64) as u64, 0x1000, 0o20600, (1 << 32) | 0x105, 0, 0]
+        ),
+        0
+    );
+    let zero = linux.vfs.open_at(-100, b"/zero", 0, 0).unwrap() as u64;
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [zero, 0x1200, 4, 0, 0, 0]),
+        4
+    );
+    assert_eq!(memory.read_array::<4>(0x1200).unwrap(), [0; 4]);
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            133,
+            [0xab00_0000_0000_1000, 0o10600, 0, 0, 0, 0]
+        ),
+        error(14)
+    );
+    assert_eq!(
+        call(
+            &mut linux,
+            &mut memory,
+            259,
+            [(-100i64) as u64, 0xab00_0000_0000_1000, 0o10600, 0, 0, 0]
+        ),
+        error(14)
+    );
+}

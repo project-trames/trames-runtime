@@ -290,6 +290,17 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         96 => 169,
         125 => 90, // capget: common versioned u32 header/data records
         126 => 91, // capset: original credential ownership and permission checks
+        133 => {
+            a = [
+                AT_FDCWD as i64 as u64,
+                a[0],
+                a[1] as u32 as u64,
+                a[2] as u32 as u64,
+                0,
+                0,
+            ];
+            33 // mknod -> original namespace operation
+        }
         135 => 92, // personality: original per-task word, no ISA mode switching
         165 => 40, // mount: retained guest VFS namespace operation
         166 => {
@@ -339,6 +350,11 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         257 => {
             a[2] = open_flags(a[2] as u32) as u64;
             56
+        }
+        259 => {
+            a[2] = u64::from(a[2] as u32);
+            a[3] = u64::from(a[3] as u32);
+            33 // mknodat
         }
         262 => return Decoded::StatAt(a),
         267 => 78,
