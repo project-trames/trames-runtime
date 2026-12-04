@@ -11,12 +11,12 @@ const GALLIUM_LIMIT: usize = 64 * 1024 * 1024;
 const LIBRARY: &[u8] = b"/usr/lib/libtrames_vulkan_icd.so";
 const MANIFEST: &[u8] = b"/usr/share/vulkan/icd.d/trames.json";
 const JSON: &[u8] = br#"{"file_format_version":"1.0.0","ICD":{"api_version":"1.1.0","library_path":"/usr/lib/libtrames_vulkan_icd.so"}}"#;
-const ALSA_PLUGIN_MUSL: &[u8] = b"/usr/lib/alsa-lib/libasound_module_pcm_trames.so";
+pub(crate) const ALSA_PLUGIN_MUSL: &[u8] = b"/usr/lib/alsa-lib/libasound_module_pcm_trames.so";
 #[cfg(not(feature = "guest-amd64"))]
-const ALSA_PLUGIN_GLIBC: &[u8] =
+pub(crate) const ALSA_PLUGIN_GLIBC: &[u8] =
     b"/usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_trames.so";
 #[cfg(feature = "guest-amd64")]
-const ALSA_PLUGIN_GLIBC: &[u8] =
+pub(crate) const ALSA_PLUGIN_GLIBC: &[u8] =
     b"/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_trames.so";
 const ALSA_CONF: &[u8] = b"/etc/asound.conf";
 // Omit </usr/share/alsa/alsa.conf> because standard ALSA already loads /etc/asound.conf.

@@ -10,6 +10,13 @@ ISA and its libc. `asound.conf` is for isolated configurations;
 The distro installer selects the glibc multiarch directory and ELF machine from
 its compile-time guest ABI; musl keeps `/usr/lib/alsa-lib`.
 
+Products can call `trames_distro::audio::prepare(bundle, vfs)` during an opted-in
+cold start. Bundles use `<amd64|aarch64>/<glibc|musl>/libasound_module_pcm_trames.so`.
+The guest loader chooses libc; missing or simultaneous glibc/musl loaders are
+reported rather than guessing. If no bundled file exists, an already installed
+plugin is validated and retained. Missing or wrong-ISA plugins fail before
+seeding audio configuration. Existing `/etc/asound.conf` is preserved.
+
 Trames exposes interleaved PCM through a standard ALSA ioplug terminal plugin.
 Linux applications keep their original ALSA, FFmpeg and cubeb implementations;
 Apple AVAudioEngine/AVAudioSourceNode supplies pull-based output, conversion
