@@ -2813,13 +2813,13 @@ impl<C: Cpu> Kernel<C> {
                     }
                 }
                 if number == 222 {
-                    if let Err(layout) = p.linux.admit_mmap(a, &p.memory) {
+                    if let Err(layout) = p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory) {
                         let signal =
                             trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target));
                         let mut subscriptions = vec![layout.subscribe(&signal)];
                         subscriptions.push(p.memory.subscribe_parallel_idle(&signal));
                         p.memory.commit_retired_parallel().map_err(|_| Errno(5))?;
-                        if p.linux.admit_mmap(a, &p.memory).is_err() {
+                        if p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory).is_err() {
                             p.linux.retain_mmap_wait(signal, subscriptions);
                             return Ok(None);
                         }

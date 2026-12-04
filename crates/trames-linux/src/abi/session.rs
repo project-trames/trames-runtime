@@ -355,7 +355,10 @@ impl SessionSyscallAbi for X86_64Abi {
             319 => 279, // memfd_create
             322 => 281, // execveat
             324 => 283, // membarrier
-            326 => 285, // copy_file_range (LP64 offsets)
+            326 => {
+                args[5] = u64::from(args[5] as u32); // unsigned int flags
+                285 // copy_file_range (LP64 offsets)
+            }
             332 => 291, // statx
             334 => 293, // rseq
             424 => 424, // pidfd_send_signal

@@ -397,3 +397,16 @@ fn signal_action_output_fault_preserves_the_native_prior_disposition_change() {
     assert_eq!(signals.actions.get(10), action());
     assert_eq!(m.read_array::<32>(1 << 47).unwrap(), [0x5a; 32]);
 }
+
+#[test]
+fn floating_exceptions_use_unmasked_status_and_linux_priority() {
+    let mut s = state(); s.trap = 16;
+    s.fp.0[..2].copy_from_slice(&0x37bu16.to_le_bytes());
+    s.fp.0[2..4].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(classify_exception(&s, 0), Some(Exception::Signal(Fault { signal: 8, code: 3, address: s.regs.rip })));
+    s.trap = 19;
+    s.fp.0[24..28].copy_from_slice(&0x1d84u32.to_le_bytes());
+    assert_eq!(classify_exception(&s, 0), Some(Exception::Signal(Fault { signal: 8, code: 3, address: s.regs.rip })));
+    s.fp.0[24..28].copy_from_slice(&0x1f84u32.to_le_bytes());
+    assert!(classify_exception(&s, 0).is_none(), "masked status alone cannot invent SIGFPE");
+}

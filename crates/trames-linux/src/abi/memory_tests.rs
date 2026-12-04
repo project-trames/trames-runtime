@@ -306,3 +306,13 @@ fn amd64_mapping_queries_and_writeback_retain_owner_and_view_capabilities() {
     );
     assert_eq!(m.read_array::<4>(base).unwrap(), [0; 4]);
 }
+
+#[test]
+fn retained_map32_admission_keeps_native_flags_before_mapping() {
+    let mut linux = Linux::new(0);
+    let mut m = memory();
+    let args = [0, PAGE_SIZE, 0, 0x62, u64::MAX, 0];
+    assert!(linux.admit_mmap_for::<X86_64Abi>(args, &m).is_ok());
+    let at = call(&mut linux, &mut m, 9, args);
+    assert!(((1u64 << 30)..(1u64 << 31)).contains(&at), "{at:#x}");
+}

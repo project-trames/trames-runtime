@@ -35,6 +35,7 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
         1 if debug_status & 0x400f == 0x4000 => (5, 2, pc), // #DB: DR6.BS, TRAP_TRACE
         3 => (5, 128, 0),                                   // INT3: Linux force_sig, SI_KERNEL
         6 => (4, 2, pc),                                    // #UD: ILL_ILLOPN
+        12 => (7, 2, 0), // #SS: SIGBUS/BUS_ADRERR on an invalid user stack
         13 => (11, 128, 0),                                 // #GP: Linux force_sig, SI_KERNEL
         14 if state.error_code & !0x17 == 0 && state.error_code & 4 != 0 => {
             use trames_memory::Access;
@@ -48,6 +49,23 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
                     Access::Read
                 },
             });
+        }
+        16 | 19 => {
+            let fp = &state.fp.0;
+            let pending = if state.trap == 16 {
+                u16::from_le_bytes(fp[2..4].try_into().unwrap())
+                    & !u16::from_le_bytes(fp[..2].try_into().unwrap())
+            } else {
+                let mxcsr = u32::from_le_bytes(fp[24..28].try_into().unwrap());
+                (mxcsr & !(mxcsr >> 7)) as u16
+            };
+            let code = if pending & 1 != 0 { 7 } // FPE_FLTINV
+                else if pending & 4 != 0 { 3 } // FPE_FLTDIV
+                else if pending & 8 != 0 { 4 } // FPE_FLTOVF
+                else if pending & 0x12 != 0 { 5 } // FPE_FLTUND
+                else if pending & 0x20 != 0 { 6 } // FPE_FLTRES
+                else { return None; };
+            (8, code, pc)
         }
         _ => return None,
     };

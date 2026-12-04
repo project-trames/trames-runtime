@@ -268,3 +268,11 @@ fn fcntl_native_controls_reach_shared_owners_pipes_and_error_validation() {
         assert_eq!(session(&mut linux, &mut m, 72, [fd as u64, command, 0, 0, 0, 0]), error(9));
     }
 }
+
+#[test]
+fn copy_range_flags_truncate_to_native_unsigned_int_before_validation() {
+    let call = X86_64Abi::session_call(SyscallEntry::new(326,
+        [3, 0x1000, 4, 0x1010, 4, 0x431bde8200000000], 0x8000, 0x8002));
+    assert_eq!(call.number, 285);
+    assert_eq!(call.args, [3, 0x1000, 4, 0x1010, 4, 0]);
+}

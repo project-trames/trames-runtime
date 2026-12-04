@@ -1267,6 +1267,13 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     job.pending_accounted=true;
                                     maintenance=true;break SliceOutcome::Yield {instructions:0};
                                 }
+                                #[cfg(feature = "guest-amd64")]
+                                if !fresh_entry && work.syscalls.as_ref().is_some_and(|snapshot| snapshot.io_signals.take_trace_syscall_skip()) {
+                                    // SYSEMU resumes after this accepted instruction without
+                                    // executing the syscall; preserve the tracer's return value.
+                                    work.trace.record(work.cpu.syscall_result());
+                                    continue;
+                                }
                                 // Transfer only the local Box pointer across the
                                 // borrow boundary; no View clone or message is made.
                                 let mut memory = job.work.memory.take().expect("syscall View");

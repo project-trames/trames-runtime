@@ -95,11 +95,11 @@ impl<C: Cpu> Lifecycle<C> {
             }
             if call.mapping() {
                 let args = args(&job.work.cpu);
-                if let Err(layout) = p.linux.admit_mmap(args, &p.memory) {
+                if let Err(layout) = p.linux.admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory) {
                     let signal =
                         trames_shared::IoSignal::new(job.work.pid, epoch.io_target.clone());
                     let subscription = layout.subscribe(&signal);
-                    if p.linux.admit_mmap(args, &p.memory).is_err() {
+                    if p.linux.admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory).is_err() {
                         return Some(tasks::AdmissionWait {
                             signal,
                             subscriptions: vec![subscription],

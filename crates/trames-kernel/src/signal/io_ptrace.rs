@@ -87,6 +87,8 @@ pub(super) struct TraceSlot {
     relationship: Option<Relationship>,
     retirement: Weak<ExecPeerExit>,
     resume: Option<crate::GuestState>,
+    #[cfg(feature = "guest-amd64")]
+    skip_syscall: bool,
 }
 struct Relationship {
     cpu_override: Option<crate::GuestState>,
@@ -103,6 +105,8 @@ struct Relationship {
     stop: Option<Arc<TraceStop>>,
     options: u64,
     trace_syscalls: bool,
+    #[cfg(feature = "guest-amd64")]
+    sysemu: bool,
     #[cfg(not(feature = "guest-amd64"))]
     step_pending: bool,
     exit_reported: bool,
@@ -113,6 +117,8 @@ struct TraceStop {
     status: u32,
     signal: Option<RetainedInfo>,
     syscall: Option<SyscallStop>,
+    #[cfg(feature = "guest-amd64")]
+    skip_syscall: bool,
     exit_status: Option<i32>,
     acknowledgement: Option<Arc<crate::completion::Completion>>,
     group_stop: bool,
@@ -315,6 +321,13 @@ impl IoTask {
         let mut slot = slot.lock().unwrap();
         self.trace_update.store(false, Ordering::Relaxed);
         slot.resume.take()
+    }
+
+    #[cfg(feature = "guest-amd64")]
+    pub fn take_trace_syscall_skip(&self) -> bool {
+        self.trace.get().is_some_and(|slot| {
+            std::mem::take(&mut slot.lock().unwrap().skip_syscall)
+        })
     }
 
     pub fn tracer_tid(&self) -> u32 {
@@ -673,6 +686,8 @@ impl IoTask {
             stop: None,
             options,
             trace_syscalls: false,
+            #[cfg(feature = "guest-amd64")]
+            sysemu: false,
             #[cfg(not(feature = "guest-amd64"))]
             step_pending: false,
             exit_reported: false,
@@ -865,6 +880,14 @@ impl IoTask {
             });
         }
         let cpu = registers();
+        #[cfg(feature = "guest-amd64")]
+        let (cpu, skip_syscall) = {
+            let skip = rel.sysemu && matches!(syscall, Some(SyscallStop::Entry));
+            if rel.sysemu && matches!(syscall, Some(SyscallStop::Exit)) { return false; }
+            let mut cpu = cpu;
+            if skip { cpu.regs.rax = 0u64.wrapping_sub(38); }
+            (cpu, skip)
+        };
         #[cfg(not(feature = "guest-amd64"))]
         if matches!(origin, StopOrigin::SyscallStep) {
             rel.step_pending = true;
@@ -941,6 +964,8 @@ impl IoTask {
                 vfork_child
             },
             syscall,
+            #[cfg(feature = "guest-amd64")]
+            skip_syscall,
             exit_status,
             status,
             signal,
@@ -1068,6 +1093,8 @@ impl IoRoutes {
             stop: None,
             options,
             trace_syscalls: false,
+            #[cfg(feature = "guest-amd64")]
+            sysemu: false,
             #[cfg(not(feature = "guest-amd64"))]
             step_pending: false,
             exit_reported: false,
@@ -1172,7 +1199,8 @@ impl IoRoutes {
                 let stop = rel.stop.as_ref().ok_or(Errno(3))?;
                 let stop = stop.clone();
                 match request {
-                    PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL | PTRACE_DETACH => {
+                    request if matches!(request, PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL | PTRACE_DETACH)
+                        || cfg!(feature = "guest-amd64") && request == 31 => {
                         if options > 64 {
                             return Err(Errno(5));
                         }
@@ -1208,7 +1236,10 @@ impl IoRoutes {
                         } else {
                             rel.child.trace_event(None)
                         };
-                        rel.trace_syscalls = request == PTRACE_SYSCALL;
+                        rel.trace_syscalls = request == PTRACE_SYSCALL
+                            || cfg!(feature = "guest-amd64") && request == 31;
+                        #[cfg(feature = "guest-amd64")]
+                        { rel.sysemu = request == 31; }
                         #[cfg(not(feature = "guest-amd64"))]
                         if request != PTRACE_SINGLESTEP {
                             rel.step_pending = false;
@@ -1219,7 +1250,14 @@ impl IoRoutes {
                         rel.continued_while_stopped = false;
                         let released = rel.stop.take();
                         let changed = rel.cpu_override.take();
+                        #[cfg(feature = "guest-amd64")]
+                        let changed = {
+                            if stop.skip_syscall { Some(changed.unwrap_or_else(|| stop.cpu.clone())) }
+                            else { changed }
+                        };
                         rel.signal_override = None;
+                        #[cfg(feature = "guest-amd64")]
+                        { slot.skip_syscall = stop.skip_syscall; }
                         slot.resume = changed;
                         target
                             .trace_update
@@ -1253,6 +1291,20 @@ impl IoRoutes {
                         let stop = stop.clone();
                         drop(slot);
                         return stop.read_syscall_info(&cpu, addr, options, memory);
+                    }
+                    #[cfg(feature = "guest-amd64")]
+                    3 | 12 => {
+                        let cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
+                        drop(slot);
+                        return registers::legacy_read(&cpu, request, addr, options, memory);
+                    }
+                    #[cfg(feature = "guest-amd64")]
+                    6 | 13 => {
+                        let mut cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
+                        let result = registers::legacy_write(&mut cpu, request, addr, options, memory);
+                        rel.cpu_override = Some(cpu);
+                        result?;
+                        return Ok(0);
                     }
                     PTRACE_SETREGSET => {
                         let cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu);
@@ -1725,6 +1777,8 @@ mod tests {
             status: 0x85,
             signal: None,
             syscall: Some(SyscallStop::Entry),
+            #[cfg(feature = "guest-amd64")]
+            skip_syscall: false,
             exit_status: None,
             group_stop: false,
             acknowledgement: None,

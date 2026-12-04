@@ -109,6 +109,40 @@ fn put_word(state: &mut crate::GuestState, index: usize, value: u64) -> Result<(
     *field = value;
     Ok(())
 }
+pub(super) fn legacy_read(
+    state: &crate::GuestState, request: u64, address: u64, output: u64,
+    memory: &mut impl CpuMemory,
+) -> Result<u64, Errno> {
+    let words = words(state);
+    if request == 3 {
+        if address % 8 != 0 || address >= 216 { return Err(Errno(5)); }
+        memory.write_array(output, words[address as usize / 8].to_le_bytes())
+            .map_err(|_| Errno(14))?;
+    } else {
+        let mut bytes = [0; 216];
+        for (out, word) in bytes.chunks_exact_mut(8).zip(words) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+        memory.write(output, &bytes).map_err(|_| Errno(14))?;
+    }
+    Ok(0)
+}
+pub(super) fn legacy_write(
+    state: &mut crate::GuestState, request: u64, address: u64, input: u64,
+    memory: &impl CpuMemory,
+) -> Result<(), Errno> {
+    if request == 6 {
+        if address % 8 != 0 || address >= 216 { return Err(Errno(5)); }
+        return put_word(state, address as usize / 8, input);
+    }
+    for index in 0..27 {
+        let at = input.checked_add(index as u64 * 8).ok_or(Errno(14))?;
+        let value = u64::from_le_bytes(memory.read_array(at).map_err(|_| Errno(14))?);
+        put_word(state, index, value)?;
+    }
+    Ok(())
+}
+
 pub(super) fn read_regset(
     state: &crate::GuestState,
     kind: u64,

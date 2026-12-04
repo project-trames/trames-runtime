@@ -176,3 +176,51 @@ fn original_tracer_retains_amd64_override_even_when_setregset_later_fails() {
     );
     assert!(!task.trace_stopped());
 }
+
+#[test]
+fn legacy_user_words_and_regsets_share_validation_and_original_number() {
+    let mut state = crate::GuestState::for_exec(0x400003, 0x8000);
+    state.orig_rax = 61;
+    let mut memory = memory(216);
+    assert_eq!(legacy_read(&state, 3, 15 * 8, 0x1200, &mut memory), Ok(0));
+    assert_eq!(memory.read_u64(0x1200).unwrap(), 61);
+    assert_eq!(legacy_read(&state, 3, 1, 0x1200, &mut memory), Err(Errno(5)));
+    assert_eq!(legacy_write(&mut state, 6, 10 * 8, 123, &memory), Ok(()));
+    assert_eq!(state.regs.rax, 123);
+    assert_eq!(legacy_read(&state, 12, 0, 0x1200, &mut memory), Ok(0));
+    memory.write_array(0x1200 + 15 * 8, 39u64.to_le_bytes()).unwrap();
+    assert_eq!(legacy_write(&mut state, 13, 0, 0x1200, &memory), Ok(()));
+    assert_eq!(state.orig_rax, 39);
+    assert_eq!(state.regs.rax, 123);
+}
+
+#[test]
+fn sysemu_entry_preserves_injected_result_and_skips_once_after_detach() {
+    use std::sync::Arc;
+    let routes = IoRoutes { directory: Arc::default(), namespace: Default::default(), uid: 1000, euid: 1000 };
+    let tracer = Arc::new(IoTask::default());
+    let task = Arc::new(IoTask::default());
+    routes.directory.publish(&tracer, 42, 42, 1, 1000, 1000);
+    routes.directory.publish(&task, 43, 43, 42, 1000, 1000);
+    let parentage = Arc::new(crate::task_parent::Parentage::default());
+    parentage.set_parent_thread(42); task.bind_parentage(&parentage);
+    let child = Arc::new(crate::children::Child::default());
+    let children = Arc::new(crate::children::Children::default());
+    tracer.lifecycle().bind_wait_children(&children);
+    task.lifecycle().bind(&child, Some(tracer.lifecycle()), 43, 1000);
+    child.attach(Some(&children), 43, 42, 1000);
+    assert_eq!(routes.trace_me(&task), Ok(0));
+    let mut state = crate::GuestState::for_exec(0x400003, 0x8000);
+    state.orig_rax = 231;
+    assert!(task.trace_point(19, None, || state.clone()));
+    let mut memory = memory(216);
+    assert_eq!(routes.ptrace(&tracer, [31, 43, 0, 0, 0, 0], &mut memory), Ok(0));
+    assert!(task.trace_syscall_stop(true, || state.clone()));
+    assert_eq!(routes.ptrace(&tracer, [12, 43, 0, 0x1200, 0, 0], &mut memory), Ok(0));
+    assert_eq!(memory.read_u64(0x1200 + 10 * 8).unwrap(), 0u64.wrapping_sub(38));
+    assert_eq!(routes.ptrace(&tracer, [6, 43, 10 * 8, 42, 0, 0], &mut memory), Ok(0));
+    assert_eq!(routes.ptrace(&tracer, [17, 43, 0, 0, 0, 0], &mut memory), Ok(0));
+    assert_eq!(task.take_trace_update().unwrap().regs.rax, 42);
+    assert!(task.take_trace_syscall_skip());
+    assert!(!task.take_trace_syscall_skip());
+}
