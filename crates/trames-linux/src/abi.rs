@@ -291,6 +291,8 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         // Linux LP64 statfs is the same 120-byte wire record on both ISAs.
         137 => 43,
         138 => 44,
+        170 => 161, // sethostname: shared UTS ownership and int length
+        171 => 162, // setdomainname
         201 => return Decoded::Time(a[0]),
         #[cfg(feature = "guest-amd64")]
         213 => {

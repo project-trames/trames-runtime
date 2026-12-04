@@ -583,3 +583,86 @@ fn amd64_statfs_uses_original_lp64_snapshot_and_native_pointer_checks() {
         error(2)
     );
 }
+
+#[test]
+fn amd64_system_statistics_route_uses_live_provider_and_native_pointer_checks() {
+    struct Statistics;
+    impl crate::SystemStatistics for Statistics {
+        fn observe(&self) -> Option<crate::SystemInfo> {
+            Some(crate::SystemInfo {
+                uptime: std::time::Duration::from_secs(12),
+                total: 1 << 29,
+                free: 1 << 28,
+                tasks: 9,
+                ..Default::default()
+            })
+        }
+    }
+    let source =
+        crate::DirectSyscalls::default().with_statistics(Some(std::sync::Arc::new(Statistics)));
+    let mut memory = memory();
+    memory.write(0x11f8, &[0xa5; 128]).unwrap();
+    let raw = entry(99, [0x1200, 0, 0, 0, 0, 0]);
+    let call = X86_64Abi::session_call(raw);
+    let result = X86_64Abi::with_owner(&mut memory, |view| {
+        source.invoke_system(call.number, call.args, view)
+    });
+    assert_eq!(result, Some(Ok(0)));
+    assert_eq!(raw.number, 99);
+    assert_eq!(
+        u64::from_le_bytes(memory.read_array(0x1200 + 32).unwrap()),
+        1 << 29
+    );
+    assert_eq!(
+        u64::from_le_bytes(memory.read_array(0x1200 + 40).unwrap()),
+        1 << 28
+    );
+    assert_eq!(
+        u16::from_le_bytes(memory.read_array(0x1200 + 80).unwrap()),
+        9
+    );
+    assert_eq!(
+        u32::from_le_bytes(memory.read_array(0x1200 + 104).unwrap()),
+        1
+    );
+    assert_eq!(memory.read_array::<8>(0x11f8).unwrap(), [0xa5; 8]);
+    assert_eq!(memory.read_array::<8>(0x1270).unwrap(), [0xa5; 8]);
+    let bad = X86_64Abi::session_call(entry(99, [0xab00_0000_0000_1200, 0, 0, 0, 0, 0]));
+    assert_eq!(
+        X86_64Abi::with_owner(&mut memory, |view| source
+            .invoke_system(bad.number, bad.args, view)),
+        Some(Err(Errno(14)))
+    );
+}
+
+#[test]
+fn amd64_uts_updates_original_names_with_shared_length_and_fault_rules() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    memory.write(0x1000, b"amd64-name").unwrap();
+    for (raw, shared) in [(170, 161), (171, 162)] {
+        let accepted = entry(raw, [0x1000, (1 << 32) | 10, 0, 0, 0, 0]);
+        let routed = X86_64Abi::session_call(accepted);
+        assert_eq!(routed.number, shared);
+        assert_eq!(routed.args, accepted.args);
+        assert_eq!(accepted.number, raw);
+        assert_eq!(call(&mut linux, &mut memory, raw, accepted.args), 0);
+        assert_eq!(
+            call(&mut linux, &mut memory, raw, [0x1000, 65, 0, 0, 0, 0]),
+            error(22)
+        );
+        assert_eq!(
+            call(
+                &mut linux,
+                &mut memory,
+                raw,
+                [0xab00_0000_0000_1000, 10, 0, 0, 0, 0]
+            ),
+            error(14)
+        );
+    }
+    assert_eq!(
+        linux.vfs.uts_capability().names(),
+        [b"amd64-name".to_vec(), b"amd64-name".to_vec()]
+    );
+}

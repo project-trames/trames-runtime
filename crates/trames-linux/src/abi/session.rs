@@ -220,6 +220,7 @@ impl SessionSyscallAbi for X86_64Abi {
             93 => 55,   // fchown
             97 => 163,  // getrlimit
             98 => 165,  // getrusage
+            99 => 179,  // sysinfo: original live Session statistics, LP64 wire layout
             101 => 117, // ptrace
             102 => 174, // getuid
             104 => 176, // getgid
@@ -249,6 +250,8 @@ impl SessionSyscallAbi for X86_64Abi {
             152 => 231, // munlockall
             157 => 167, // prctl
             160 => 164, // setrlimit
+            170 => 161, // sethostname
+            171 => 162, // setdomainname
             186 => 178, // gettid
             200 => 130, // tkill
             202 => 98,  // futex
@@ -277,6 +280,7 @@ impl SessionSyscallAbi for X86_64Abi {
                 args[5] = 0;
                 73
             }
+            272 => 97,  // unshare: original namespace operations
             273 => 99,  // set_robust_list
             274 => 100, // get_robust_list
             280 => 88,  // utimensat
