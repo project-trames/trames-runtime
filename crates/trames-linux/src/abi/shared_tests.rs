@@ -249,3 +249,22 @@ fn legacy_fd_entries_ignore_unused_registers_and_keep_descriptor_flags_clear() {
     assert!(fd < 100);
     assert_eq!(session(&mut linux, &mut m, 72, [fd, 1, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn fcntl_native_controls_reach_shared_owners_pipes_and_error_validation() {
+    for command in [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 15, 16, 36, 37, 38, 1030, 1031, 1032, 1033, 1034, 9999] {
+        let call = X86_64Abi::session_call(SyscallEntry::new(72,
+            [3, (1 << 32) | command, 0x1000, 0, 0, 0], 0x8000, 0x8002));
+        assert_eq!(call.number, 25);
+        assert_eq!(call.args[1], command);
+    }
+    let mut linux = Linux::new(0);
+    let mut m = memory();
+    for command in [8, 9, 10, 11, 15, 16, 1031, 1032, 9999] {
+        assert_eq!(session(&mut linux, &mut m, 72, [u32::MAX as u64, command, 0, 0, 0, 0]), error(9));
+    }
+    let fd = linux.vfs.open_at(-100, b"/", trames_vfs::O_PATH, 0).unwrap();
+    for command in [8, 9, 10, 11, 15, 16, 1031, 1032] {
+        assert_eq!(session(&mut linux, &mut m, 72, [fd as u64, command, 0, 0, 0, 0]), error(9));
+    }
+}

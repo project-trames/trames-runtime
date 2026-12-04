@@ -217,9 +217,10 @@ impl SessionSyscallAbi for X86_64Abi {
                 ];
                 220
             }
-            72 if matches!(args[1] as u32, 5..=7 | 36..=38) => {
-                // Native LP64 flock has the original 32-byte layout. Keep
-                // blocking commands on Session's retained record-lock path.
+            72 if !matches!(args[1] as u32, 3 | 4) => {
+                // LP64 fcntl scalar commands, f_owner_ex and flock share their
+                // native layout. Route through retained OFD/async/pipe controls.
+                // F_GETFL/F_SETFL retain the native open-flag conversion below.
                 args[1] = u64::from(args[1] as u32);
                 25
             }

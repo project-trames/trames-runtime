@@ -104,7 +104,7 @@ def guest_wrapper(suite, *, pid2, test_on_gvisor=False, mount_fusectl=False):
         + guest_test_work(suite)
         + 'unset TEST_ON_GVISOR GVISOR_SAVE_TEST; shift; '
     )
-    if suite == 'posix_acl':
+    if suite in ('posix_acl', 'statfs', 'truncate', 'xattr'):
         wrapper = 'mkdir -p /dev/shm; mount -t tmpfs -o mode=1777 tmpfs /dev/shm; ' + wrapper
     if suite == 'fuse' and mount_fusectl:
         wrapper = 'mkdir -p "$1/fusectl"; mount -t fusectl fusectl "$1/fusectl"; ' + wrapper

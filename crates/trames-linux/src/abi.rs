@@ -152,11 +152,6 @@ impl Decoded {
             }
             Self::Fcntl(mut a) => {
                 a[1] = a[1] as u32 as u64;
-                // Other command families need their own layout/error-order
-                // validation before being exposed through the amd64 frontend.
-                if !matches!(a[1], 0..=7 | 36..=38 | 1030 | 1033 | 1034) {
-                    return Err(Errno(38));
-                }
                 if a[1] == 4 {
                     a[2] = open_flags(a[2] as u32) as u64;
                 }
