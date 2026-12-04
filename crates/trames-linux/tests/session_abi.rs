@@ -47,6 +47,113 @@ fn session_copy_rejects_tagged_amd64_addresses() {
     assert_eq!(memory.read_array::<8>(0x1000).unwrap(), [0; 8]);
 }
 
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn native_poll_uses_scalar_timeouts_and_ppoll_ignores_the_sixth_register() {
+    use trames_linux::{DirectSyscalls, RetainedWait};
+    let mut linux = Linux::new(0);
+    let [reader, writer] = linux.vfs.pipe(0).unwrap();
+    linux.vfs.write(writer, b"ready").unwrap();
+    let direct = DirectSyscalls::new(linux.vfs.direct_descriptors());
+    let mut memory = trames_memory::Memory::default();
+    memory
+        .map(0x1000, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    memory.write_array(0x1000, reader.to_le_bytes()).unwrap();
+    memory.write_array(0x1004, 1u32.to_le_bytes()).unwrap();
+    for timeout in [0, 1, 1000, u32::MAX as u64, 0xffff_fffe] {
+        let raw =
+            SyscallEntry::<X86_64Abi>::new(7, [0x1000, 1, timeout, u64::MAX, u64::MAX, 1], 0, 2);
+        let call = X86_64Abi::session_call(raw);
+        assert_eq!(call.number, 73);
+        assert_eq!(&call.args[3..5], &[0, 0]);
+        assert_eq!(
+            direct.invoke(call.number, call.args, &mut memory),
+            Some(Ok(1))
+        );
+        assert_eq!(memory.read_array::<2>(0x1006).unwrap(), 1u16.to_le_bytes());
+    }
+    for (timeout, immediate) in [(0, true), (30000, false), (u32::MAX as u64, false)] {
+        let raw = SyscallEntry::<X86_64Abi>::new(7, [u64::MAX, 0, timeout, 0, 0, 0], 0, 2);
+        let call = X86_64Abi::session_call(raw);
+        assert_eq!(
+            direct.invoke(call.number, call.args, &mut memory),
+            immediate.then_some(Ok(0))
+        );
+        let wait = RetainedWait::prepare_joined(&linux.vfs, &memory, call.number, call.args, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait.deadline.is_some(), timeout != u32::MAX as u64);
+    }
+    memory.write_array(0x1100, [0u8; 16]).unwrap();
+    let raw = SyscallEntry::<X86_64Abi>::new(271, [0x1000, 1, 0x1100, 0, 0, 1], 0, 2);
+    let call = X86_64Abi::session_call(raw);
+    assert_eq!(call.args[5], 0);
+    assert_eq!(
+        direct.invoke(call.number, call.args, &mut memory),
+        Some(Ok(1))
+    );
+    let raw = SyscallEntry::<X86_64Abi>::new(7, [0xab00_0000_0000_1000, 1, 0, 0, 0, 0], 0, 2);
+    let call = X86_64Abi::session_call(raw);
+    assert_eq!(
+        direct.invoke(
+            call.number,
+            call.args,
+            &mut trames_memory::X86_64UserMemory::new(&mut memory)
+        ),
+        Some(Err(trames_vfs::Errno(14)))
+    );
+}
+
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn native_poll_wait_retains_the_original_ofd_and_never_copies_a_scalar_timeout() {
+    let mut linux = Linux::new(0);
+    let [reader, writer] = linux.vfs.pipe(0).unwrap();
+    let mut memory = trames_memory::Memory::default();
+    memory
+        .map(0x1000, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    memory.write_array(0x1000, reader.to_le_bytes()).unwrap();
+    memory.write_array(0x1004, 1u32.to_le_bytes()).unwrap();
+    let raw = SyscallEntry::<X86_64Abi>::new(7, [0x1000, 1, 30000, 0, 0, 0], 0, 2);
+    let call = X86_64Abi::session_call(raw);
+    let wait = trames_linux::RetainedWait::prepare_joined(
+        &linux.vfs,
+        &memory,
+        call.number,
+        call.args,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(wait.deadline.is_some());
+    assert_eq!(wait.check(&mut memory), Err(trames_vfs::Errno(11)));
+    linux.vfs.close(reader).unwrap();
+    let [replacement, new_writer] = linux.vfs.pipe(0).unwrap();
+    assert_eq!(replacement, reader);
+    linux.vfs.write(new_writer, b"new").unwrap();
+    memory.write_array(0x1004, 0u32.to_le_bytes()).unwrap();
+    assert_eq!(wait.check(&mut memory), Err(trames_vfs::Errno(11)));
+    linux.vfs.write(writer, b"old").unwrap();
+    assert_eq!(wait.check(&mut memory), Ok(1));
+    assert_eq!(memory.read_array::<2>(0x1006).unwrap(), 1u16.to_le_bytes());
+    assert_eq!(linux.vfs.read(replacement, 3).unwrap(), b"new");
+    drop(wait);
+    assert_eq!(linux.vfs.write(writer, b"x"), Err(trames_vfs::Errno(32)));
+}
+
+#[cfg(not(feature = "guest-amd64"))]
+#[test]
+fn arm_ppoll_keeps_ignoring_the_unused_sixth_register() {
+    let linux = Linux::new(0);
+    let direct = trames_linux::DirectSyscalls::new(linux.vfs.direct_descriptors());
+    let mut memory = trames_memory::Memory::default();
+    let raw = SyscallEntry::<Aarch64Abi>::new(73, [0, 0, 0, 0, 0, 1], 0, 4);
+    let call = Aarch64Abi::session_call(raw);
+    assert_eq!(direct.invoke(call.number, call.args, &mut memory), None);
+}
+
 #[test]
 fn native_stat_fallback_keeps_native_layout_and_empty_path_errors() {
     let mut linux = Linux::new(0);

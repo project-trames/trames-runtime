@@ -3211,7 +3211,7 @@ impl DirectSyscalls {
             };
         }
         if number == 73 {
-            let result = match poll_deadline(memory, args[2], None) {
+            let result = match poll_deadline(memory, args, None) {
                 Ok(deadline) => {
                     let poll = crate::poll::Poll::prepare(&self.descriptors, memory, args)?;
                     if poll.as_ref().is_ok_and(|p| !p.poll_resources().is_empty()) {
@@ -3240,9 +3240,19 @@ impl DirectSyscalls {
 
 fn poll_deadline(
     memory: &impl CpuMemory,
-    address: u64,
+    args: [u64; 6],
     saved: Option<Instant>,
 ) -> Result<Option<Instant>, Errno> {
+    #[cfg(feature = "guest-amd64")]
+    if let Some(duration) = crate::event_wait::poll_milliseconds(args) {
+        if saved.is_some() {
+            return Ok(saved);
+        }
+        return duration
+            .map(|d| Instant::now().checked_add(d).ok_or(Errno(22)))
+            .transpose();
+    }
+    let address = args[2];
     if address == 0 {
         return Ok(saved);
     }

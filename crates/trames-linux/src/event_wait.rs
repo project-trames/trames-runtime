@@ -14,6 +14,17 @@ use trames_vfs::{
     DirectFd, DirectFds, DirectPoll, Errno, IoSignal, IoSubscription, OfdIdentity, Vfs,
 };
 
+// Internal timeout representation on the shared poll operation, never a guest
+// architecture tag. ARM's ppoll path compiles without this legacy-mode check.
+pub(crate) const POLL_MILLISECONDS: u64 = 1;
+#[cfg(feature = "guest-amd64")]
+pub(crate) fn poll_milliseconds(args: [u64; 6]) -> Option<Option<Duration>> {
+    (args[5] == POLL_MILLISECONDS).then(|| {
+        let milliseconds = args[2] as i32;
+        (milliseconds >= 0).then(|| Duration::from_millis(milliseconds as u64))
+    })
+}
+
 #[derive(Clone)]
 enum Sources {
     Poll(RetainedPoll),
@@ -109,6 +120,17 @@ impl RetainedWait {
         if saved.is_some() {
             return Ok((saved, Self::remaining(number, args) != 0));
         }
+        #[cfg(feature = "guest-amd64")]
+        if number == 73 {
+            if let Some(duration) = poll_milliseconds(args) {
+                return Ok((
+                    duration
+                        .map(|d| clock.now().checked_add(d).ok_or(Errno(22)))
+                        .transpose()?,
+                    false,
+                ));
+            }
+        }
         let remaining = Self::remaining(number, args);
         let duration = if matches!(number, 22 | 441) {
             direct::epoll_timeout(memory, number, args)?
@@ -135,6 +157,8 @@ impl RetainedWait {
     pub(crate) fn remaining(number: u32, args: [u64; 6]) -> u64 {
         match number {
             72 => args[4],
+            #[cfg(feature = "guest-amd64")]
+            73 if poll_milliseconds(args).is_some() => 0,
             73 => args[2],
             _ => 0,
         }

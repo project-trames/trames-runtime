@@ -48,6 +48,19 @@ impl SessionSyscallAbi for X86_64Abi {
     fn session_call(entry: SyscallEntry<Self>) -> SessionCall {
         let mut args = entry.args;
         let number = match entry.dispatch_number() {
+            7 => {
+                // The shared pollfd wait accepts a scalar millisecond timeout
+                // as well as ppoll's pointer. No guest scratch buffer is used.
+                args = [
+                    args[0],
+                    args[1],
+                    args[2] as i32 as i64 as u64,
+                    0,
+                    0,
+                    crate::event_wait::POLL_MILLISECONDS,
+                ];
+                73
+            }
             21 | 83 | 84 | 87 | 89 | 90 => {
                 let raw = entry.dispatch_number();
                 args = [
@@ -253,7 +266,11 @@ impl SessionSyscallAbi for X86_64Abi {
             266 => 36,  // symlinkat
             268 => 53,  // fchmodat
             270 => 72,  // pselect6
-            271 => 73,  // ppoll
+            271 => {
+                // r9 is not a ppoll argument and can contain arbitrary data.
+                args[5] = 0;
+                73
+            }
             273 => 99,  // set_robust_list
             274 => 100, // get_robust_list
             280 => 88,  // utimensat
