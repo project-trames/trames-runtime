@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One Session and its task graph have one compile-time guest architecture.
+const _: () = assert!(trames_linux::SessionCall::ALARM == trames_kernel::timers::ALARM);
 #[cfg(not(feature = "guest-amd64"))]
 pub(crate) use trames_engine::Aarch64Cpu as Cpu;
 #[cfg(feature = "guest-amd64")]

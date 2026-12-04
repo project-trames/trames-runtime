@@ -3,7 +3,7 @@
 use super::*;
 use crate::{CapturedOutput, SyscallReturn};
 use trames_execution::{Aarch64State, Registers, X86_64Registers};
-use trames_memory::{Permissions, PAGE_SIZE};
+use trames_memory::{PAGE_SIZE, Permissions};
 
 pub(super) fn memory() -> Memory {
     let mut memory = Memory::default();
@@ -1160,4 +1160,17 @@ fn amd64_splice_and_tee_share_offsets_and_pipe_ownership() {
         ),
         error(22)
     );
+}
+#[test]
+fn amd64_alarm_routes_scalar_arguments_without_changing_raw_identity() {
+    let args = [0x1_0000_0007, u64::MAX, 3, 4, 5, 6];
+    let accepted = entry(37, args);
+    assert_eq!(
+        X86_64Abi::session_call(accepted),
+        SessionCall {
+            number: SessionCall::ALARM,
+            args
+        }
+    );
+    assert_eq!(accepted.number, 37);
 }

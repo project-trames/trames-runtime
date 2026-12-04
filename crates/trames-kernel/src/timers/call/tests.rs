@@ -142,14 +142,16 @@ fn posix_input_is_complete_before_lookup_and_keeps_copied_fragments() {
             [id as u64, 0, 0x1ff0, 0, 0, 0],
         );
         assert_eq!(call.check(&mut memory), None);
-        assert!(timers
-            .lookup(42, id)
-            .unwrap()
-            .state
-            .lock()
-            .unwrap()
-            .deadline
-            .is_none());
+        assert!(
+            timers
+                .lookup(42, id)
+                .unwrap()
+                .state
+                .lock()
+                .unwrap()
+                .deadline
+                .is_none()
+        );
         memory
             .memory
             .write_array(0x1ff0, 99u64.to_le_bytes())
@@ -409,4 +411,73 @@ fn clock_specific_create_failure_happens_after_id_copy_and_retires_reservation()
     );
     assert!(timers.registry.read().unwrap().reserved.is_empty());
     assert!(timers.registry.read().unwrap().timers.is_empty());
+}
+
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn alarm_reuses_itimer_real_without_user_copies_and_exchanges_once() {
+    let (timers, directory, task, mut memory) = fixture();
+    spec(&mut memory.memory, 0x1200, 5, 30);
+    invoke(
+        &timers,
+        &directory,
+        &task,
+        &mut memory.memory,
+        103,
+        [0, 0x1200, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let old = timers.lookup(task.tgid(), -(task.tgid() as i32)).unwrap();
+    let mut call = request(
+        &timers,
+        &directory,
+        &task,
+        ALARM,
+        [0x1_0000_0007, u64::MAX, u64::MAX, 0, 0, 0],
+    );
+    assert_eq!(call.check(&mut memory), Some(Ok(30)));
+    assert!(call.fault().is_none());
+    let current = timers.lookup(task.tgid(), -(task.tgid() as i32)).unwrap();
+    assert!(Arc::ptr_eq(&old, &current));
+    assert!(current.state.lock().unwrap().interval.is_zero());
+    assert_eq!(
+        invoke(
+            &timers,
+            &directory,
+            &task,
+            &mut memory.memory,
+            ALARM,
+            [0; 6]
+        ),
+        Ok(7)
+    );
+    assert_eq!(call.check(&mut memory), Some(Ok(30)));
+    assert!(current.state.lock().unwrap().deadline.is_none());
+    assert_eq!(
+        invoke(
+            &timers,
+            &directory,
+            &task,
+            &mut memory.memory,
+            ALARM,
+            [0; 6]
+        ),
+        Ok(0)
+    );
+}
+
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn alarm_return_matches_linux_rounding_including_nonzero_subsecond_values() {
+    for (ns, expected) in [
+        (0, 0),
+        (1, 1),
+        (499_999_999, 1),
+        (1_000_000_001, 1),
+        (1_499_999_999, 1),
+        (1_500_000_000, 2),
+        (2_000_000_001, 2),
+    ] {
+        assert_eq!(alarm_remaining(Duration::from_nanos(ns)), expected);
+    }
 }

@@ -13,6 +13,8 @@ pub struct SessionCall {
 impl SessionCall {
     pub const WIRE: u32 = u32::MAX;
     pub const ARCH_PRCTL: u32 = u32::MAX - 1;
+    /// Internal scalar ITIMER_REAL exchange; never a guest syscall number.
+    pub const ALARM: u32 = u32::MAX - 2;
 }
 pub trait SessionSyscallAbi: LinuxSyscallAbi {
     fn session_call(entry: SyscallEntry<Self>) -> SessionCall;
@@ -181,15 +183,16 @@ impl SessionSyscallAbi for X86_64Abi {
                 25
             }
             158 => SessionCall::ARCH_PRCTL,
-            13 => 134,  // rt_sigaction
-            14 => 135,  // rt_sigprocmask
-            15 => 139,  // rt_sigreturn
-            16 => 29,   // ioctl
-            24 => 124,  // sched_yield
-            27 => 232,  // mincore
-            28 => 233,  // madvise
-            35 => 101,  // nanosleep
-            36 => 102,  // getitimer
+            13 => 134, // rt_sigaction
+            14 => 135, // rt_sigprocmask
+            15 => 139, // rt_sigreturn
+            16 => 29,  // ioctl
+            24 => 124, // sched_yield
+            27 => 232, // mincore
+            28 => 233, // madvise
+            35 => 101, // nanosleep
+            36 => 102, // getitimer
+            37 => SessionCall::ALARM,
             38 => 103,  // setitimer
             39 => 172,  // getpid
             40 => 71,   // sendfile (LP64 off_t)
@@ -319,10 +322,10 @@ impl SessionSyscallAbi for X86_64Abi {
                     return SessionCall {
                         number: call.number as u32,
                         args: call.args,
-                    }
+                    };
                 }
                 Decoded::Mapping(number, args) | Decoded::Clock(number, args) => {
-                    return SessionCall { number, args }
+                    return SessionCall { number, args };
                 }
                 _ => SessionCall::WIRE,
             },

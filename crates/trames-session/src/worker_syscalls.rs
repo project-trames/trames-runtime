@@ -1626,7 +1626,7 @@ impl Snapshot {
                 self.direct.record_fd_control();
                 result
             }
-            number @ (102 | 103 | 107..=111) => self.timers.as_ref()?.call(
+            number if trames_kernel::timers::timer_call(number) => self.timers.as_ref()?.call(
                 number,
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
                 memory,

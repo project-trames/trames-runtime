@@ -7,6 +7,8 @@ use trames_memory::{MemoryError, PageFault};
 mod tests;
 
 pub(super) enum Input {
+    #[cfg(feature = "guest-amd64")]
+    Alarm(u32),
     Interval(Option<(Duration, Duration)>),
     Create(Option<[u8; 64]>),
     Posix(Option<(Duration, Duration)>),
@@ -18,6 +20,8 @@ impl Input {
         memory: &impl CpuMemory,
     ) -> Result<Self, Errno> {
         match number {
+            #[cfg(feature = "guest-amd64")]
+            ALARM => Ok(Self::Alarm(args[0] as u32)),
             102 => Ok(Self::Interval(None)),
             103 => Ok(Self::Interval(Some(if args[1] == 0 {
                 (Duration::ZERO, Duration::ZERO)

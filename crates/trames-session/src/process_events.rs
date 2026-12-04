@@ -609,8 +609,8 @@ impl<C: Cpu> Kernel<C> {
                 }
             }
             137 => self.begin_signal_call(pid, p, number, a),
-            102 | 103 | 107..=111 => {
-                if number == 107 || number == 103 {
+            number if trames_kernel::timers::timer_call(number) => {
+                if number == 107 || number == 103 || number == trames_kernel::timers::ALARM {
                     self.publish_io_tasks(Some((pid, p)));
                 }
                 let mut call = trames_kernel::timers::Call::new(
