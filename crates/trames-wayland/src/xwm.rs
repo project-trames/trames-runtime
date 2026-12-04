@@ -221,15 +221,17 @@ fn run(
     let (stream, _) = DefaultStream::from_unix_stream(socket)?;
     let c = RustConnection::connect_to_stream(stream, 0)?;
     let root = c.setup().roots[0].root;
-    let a = Atoms::new(&c)?;
-    composite::query_version(&c, 0, 4)?.reply()?;
+    // Claim MapRequests before atom/extension round trips. Clients can already
+    // reach the X socket while this native XWM is completing its setup.
     c.change_window_attributes(
         root,
         &ChangeWindowAttributesAux::new()
             .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY),
     )?
     .check()?;
+    composite::query_version(&c, 0, 4)?.reply()?;
     composite::redirect_subwindows(&c, root, composite::Redirect::MANUAL)?.check()?;
+    let a = Atoms::new(&c)?;
     let owner = c.generate_id()?;
     c.create_window(
         0,
@@ -288,6 +290,10 @@ fn run(
     };
     // Clients may connect as soon as the X socket exists, before XWM setup.
     // Redirect and adopt already-mapped windows as well as future MapRequests.
+    // Xwayland's SetWindowPixmap creates a surface when redirecting an already
+    // realized window, but its damage registration happens in RealizeWindow.
+    // Remap these initial windows so that their existing contents and future
+    // drawing reach the surface. New MapRequests use the normal path below.
     for id in c
         .query_tree(root)?
         .reply()?
@@ -298,16 +304,14 @@ fn run(
     {
         if c.get_window_attributes(id)?
             .reply()
-            .is_ok_and(|a| a.map_state == MapState::VIEWABLE)
+            .is_ok_and(|a| a.map_state == MapState::VIEWABLE && a.class == WindowClass::INPUT_OUTPUT)
         {
             c.change_window_attributes(
                 id,
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
             )?;
-            if let Ok(w) = metadata(&c, &a, id, 0) {
-                publish(Update::Window(w.clone()))?;
-                windows.insert(id, w);
-            }
+            c.unmap_window(id)?;
+            c.map_window(id)?;
         }
     }
     loop {
