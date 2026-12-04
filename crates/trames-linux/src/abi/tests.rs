@@ -666,3 +666,64 @@ fn amd64_uts_updates_original_names_with_shared_length_and_fault_rules() {
         [b"amd64-name".to_vec(), b"amd64-name".to_vec()]
     );
 }
+
+#[test]
+fn amd64_inotify_wire_calls_share_original_watch_events_and_descriptor_flags() {
+    let mut linux = Linux::new(0);
+    let mut memory = memory();
+    let legacy = call(&mut linux, &mut memory, 253, [u64::MAX; 6]);
+    assert!(legacy < 1024);
+    assert_eq!(
+        call(&mut linux, &mut memory, 72, [legacy, 1, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(&mut linux, &mut memory, 3, [legacy, 0, 0, 0, 0, 0]), 0);
+    let fd = call(
+        &mut linux,
+        &mut memory,
+        294,
+        [(1 << 32) | 0x80800, 0, 0, 0, 0, 0],
+    );
+    assert!(fd < 1024);
+    assert_eq!(call(&mut linux, &mut memory, 72, [fd, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(
+        call(&mut linux, &mut memory, 294, [1, 0, 0, 0, 0, 0]),
+        error(22)
+    );
+    memory.write(0x1000, b"/\0").unwrap();
+    let watch = call(&mut linux, &mut memory, 254, [fd, 0x1000, 0x100, 0, 0, 0]);
+    assert!(watch < 1024);
+    memory.write(0x1100, b"/watched\0").unwrap();
+    let file = call(
+        &mut linux,
+        &mut memory,
+        257,
+        [(-100i64) as u64, 0x1100, 0x42, 0o600, 0, 0],
+    );
+    assert!(file < 1024);
+    assert_eq!(call(&mut linux, &mut memory, 3, [file, 0, 0, 0, 0, 0]), 0);
+    let count = call(&mut linux, &mut memory, 0, [fd, 0x1200, 256, 0, 0, 0]);
+    assert!((24..=256).contains(&count));
+    assert_eq!(
+        u32::from_le_bytes(memory.read_array(0x1200).unwrap()),
+        watch as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(memory.read_array(0x1204).unwrap()),
+        0x100
+    );
+    assert_eq!(memory.read_array::<8>(0x1210).unwrap(), *b"watched\0");
+    assert_eq!(
+        call(&mut linux, &mut memory, 255, [fd, watch, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut linux, &mut memory, 0, [fd, 0x1200, 256, 0, 0, 0]),
+        16
+    );
+    assert_eq!(
+        u32::from_le_bytes(memory.read_array(0x1204).unwrap()),
+        0x8000
+    );
+    assert_eq!(call(&mut linux, &mut memory, 3, [fd, 0, 0, 0, 0, 0]), 0);
+}

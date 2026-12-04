@@ -321,6 +321,13 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         229 => return Decoded::Clock(114, a),
         217 => 61,
         231 => 94,
+        253 => {
+            a = [0; 6]; // inotify_init has no flags argument
+            26
+        }
+        254 => 27, // inotify_add_watch
+        255 => 28, // inotify_rm_watch
+        294 => 26, // inotify_init1: same NONBLOCK/CLOEXEC bits
         257 => {
             a[2] = open_flags(a[2] as u32) as u64;
             56
