@@ -164,20 +164,36 @@ impl Cache {
                 .zip(memory.instruction_sharing_identity(page))
         };
         for (&page, code) in &mut pool.code_pages {
-            if let Some(old) = code.proof {
-                if observe(page) != Some(old) {
-                    return false;
-                }
+            let observed = observe(page);
+            if code.proof.is_some() && observed == code.proof {
                 continue;
             }
+            // A changed/lost optional identity is not itself changed code.
+            // Storage migration or alias admission can withdraw this proof;
+            // compare the original words before retiring the whole generation.
             // A new page has no proof yet. Custom/raw hardware providers may
             // retain this byte path for their entire lifetime.
-            for &(offset, word) in &code.words {
-                if memory.fetch_u32(page.wrapping_add(offset as u64)).ok() != Some(word) {
+            let mut expected = [0u32; trames_memory::PAGE_SIZE as usize / 4];
+            let mut i = 0;
+            while i < code.words.len() {
+                let offset = code.words[i].0;
+                let mut count = 0;
+                while i < code.words.len()
+                    && code.words[i].0 as usize == offset as usize + count * 4
+                {
+                    expected[count] = code.words[i].1;
+                    count += 1;
+                    i += 1;
+                }
+                if memory
+                    .instruction_words_equal(page.wrapping_add(offset as u64), &expected[..count])
+                    .ok()
+                    != Some(true)
+                {
                     return false;
                 }
             }
-            code.proof = observe(page);
+            code.proof = observed;
         }
         true
     }
@@ -338,8 +354,17 @@ impl Cache {
                 // Fresh slots and all immediate relocations are written before
                 // RX publication. No executable byte is patched afterwards.
                 unsafe {
-                    (slot as *mut AtomicUsize)
-                        .write(AtomicUsize::new(target as usize + cursor + link.miss));
+                    let entry = resolved.map_or(
+                        target as usize + cursor + link.miss,
+                        |(entry, call_entry)| {
+                            if link.call {
+                                call_entry
+                            } else {
+                                entry
+                            }
+                        },
+                    );
+                    (slot as *mut AtomicUsize).write(AtomicUsize::new(entry));
                 }
                 links.push((link.target, slot, link.call));
             }
@@ -412,6 +437,7 @@ impl Cache {
             .lock()
             .unwrap()
             .push(publication.clone());
+        let mut new_targets = Vec::with_capacity(entries.len());
         for (key, entry, call_entry, fallback) in entries {
             let block = Arc::new(Block {
                 generation: pool.generation.clone(),
@@ -429,16 +455,19 @@ impl Cache {
                     words.insert(index, source);
                 }
             }
+            new_targets.push(key.0);
             pool.active.insert(key.0, block.clone());
             pool.blocks.insert(key, block);
         }
         for (pc, slot, call) in links {
             pool.incoming.entry(pc).or_default().push((slot, call));
         }
-        // M2 has a single owner. Release publication is retained for the future
-        // shared cache, with plain aligned loads in generated AArch64 code.
-        for (pc, incoming) in &pool.incoming {
-            if let Some(block) = pool.active.get(pc) {
+        // Fresh slots already resolve old targets. Only targets published in
+        // this batch can make earlier miss slots linkable; do not rescan and
+        // rewrite every historical edge on each append.
+        for pc in new_targets {
+            let block = &pool.active[&pc];
+            if let Some(incoming) = pool.incoming.get(&pc) {
                 for &(slot, call) in incoming {
                     unsafe { &*(slot as *const AtomicUsize) }.store(
                         if call { block.call_entry } else { block.entry },
@@ -628,6 +657,117 @@ mod tests {
             .write_array(0x2000, 0xd4000001u32.to_le_bytes())
             .unwrap();
         assert!(!cache.validate(&memory));
+    }
+    #[test]
+    fn far_conditional_slots_link_old_and_new_targets_in_one_native_entry() {
+        use trames_engine::{Cpu as Backend, SliceOutcome};
+        use trames_execution::Registers;
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let source = [
+            (0x1000, vec![0x36008000u32, 0xd4000001]),
+            (0x2000, vec![0xd2800540u32, 0xd4000001]),
+        ];
+        for target_first in [false, true] {
+            let mut memory = Memory::default();
+            for (pc, words) in &source {
+                memory.map(*pc, PAGE_SIZE, Permissions::RW).unwrap();
+                for (i, word) in words.iter().enumerate() {
+                    memory
+                        .write_array(pc + i as u64 * 4, word.to_le_bytes())
+                        .unwrap();
+                }
+                memory.protect(*pc, PAGE_SIZE, Permissions::RX).unwrap();
+            }
+            let cache = Arc::new(Cache::default());
+            for (i, index) in if target_first { [1, 0] } else { [0, 1] }
+                .into_iter()
+                .enumerate()
+            {
+                if i != 0 {
+                    cache.pool.lock().unwrap().used = CODE;
+                }
+                let (pc, words) = &source[index];
+                cache
+                    .publish_batch(vec![Compiled {
+                        pc: *pc,
+                        source: words.clone(),
+                        translation: super::super::emit::compile_execution(*pc, words, true, true),
+                    }])
+                    .unwrap();
+            }
+            assert!(
+                cache
+                    .active(0x1000)
+                    .unwrap()
+                    .entry
+                    .abs_diff(cache.active(0x2000).unwrap().entry)
+                    > 32768
+            );
+            let mut engine = crate::Engine::default();
+            engine.set_statistics(true);
+            engine.native.cache = cache;
+            engine.native.fast = true;
+            engine.native.linked = true;
+            let mut cpu = crate::Cpu::new(0x1000, 0x9000);
+            assert!(matches!(
+                cpu.run_cooperative(&mut engine, &mut memory, u64::MAX),
+                SliceOutcome::Syscall { .. }
+            ));
+            assert_eq!(cpu.x(0), 42);
+            assert_eq!(
+                engine.stats.native_entries, 1,
+                "literal slot must not return to Rust"
+            );
+        }
+    }
+    #[test]
+    fn code_proof_loss_after_storage_migration_rechecks_bytes_without_invalidating() {
+        use trames_memory::{Access, CpuMemory, FastmemAllocator, Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let source = vec![0x91000400u32, 0xd4000001];
+        for (i, word) in source.iter().enumerate() {
+            memory
+                .write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let cache = Cache::default();
+        cache
+            .publish_batch(vec![Compiled {
+                pc: 0x1000,
+                translation: super::super::emit::compile_mode(0x1000, &source, true),
+                source,
+            }])
+            .unwrap();
+        assert!(cache.validate(&view));
+        assert!(cache.pool.lock().unwrap().code_pages[&0x1000]
+            .proof
+            .is_some());
+        let allocation = FastmemAllocator::default().allocate(0).unwrap();
+        let (storage, _) = unsafe {
+            view.export_hardware_page(0x1000, Access::Read, |bytes| Ok(allocation.page(0, bytes)))
+        }
+        .unwrap();
+        assert!(view.instruction_sharing_identity(0x1000).is_none());
+        assert!(
+            cache.validate(&view),
+            "unchanged instructions survive proof loss"
+        );
+        assert!(cache.validate(&view));
+        storage.begin_host_access();
+        unsafe {
+            storage.pointer().cast::<u32>().write(0x91000800);
+        }
+        storage.end_host_access();
+        assert!(
+            !cache.validate(&view),
+            "raw hardware storage still requires byte checks"
+        );
     }
     #[test]
     fn code_page_proofs_reject_rewrites_and_execute_permission_changes() {

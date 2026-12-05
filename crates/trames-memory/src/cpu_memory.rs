@@ -638,6 +638,18 @@ pub trait CpuMemory {
         Ok(1)
     }
 
+    /// Compare an already-derived contiguous instruction span at a cold cache
+    /// boundary. This is a byte check, not an immutable/shared decode identity.
+    /// Unknown providers retain their scalar fetch effects and first mismatch.
+    fn instruction_words_equal(&self, address: u64, words: &[u32]) -> Result<bool, MemoryError> {
+        for (i, &word) in words.iter().enumerate() {
+            if self.fetch_u32(address.wrapping_add(i as u64 * 4))? != word {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Optional physical full-page code identity for immutable decoded metadata.
     /// Equal keys name identical 4KiB instruction bytes, independent of virtual
     /// address/mm. Opt in only for read-only executable normalized pages where
@@ -1538,6 +1550,44 @@ mod tests {
     use super::*;
     use crate::{PageBacking, Permissions, PAGE_SIZE};
     use std::sync::{Arc, Weak};
+    #[test]
+    fn known_instruction_comparison_preserves_cross_page_execute_faults_and_first_mismatch() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x1ffc, 0xd503201fu32.to_le_bytes())
+            .unwrap();
+        memory
+            .write_array(0x2000, 0xd4000001u32.to_le_bytes())
+            .unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        memory.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        {
+            let view = memory.parallel_view(&mut registry).unwrap();
+            assert!(view.instruction_words_equal(3, &[]).unwrap());
+            assert!(matches!(
+                view.instruction_words_equal(0x1ffd, &[0]),
+                Err(MemoryError::Alignment(0x1ffd))
+            ));
+            assert!(!view
+                .instruction_words_equal(0x1ffc, &[0, 0xd4000001])
+                .unwrap());
+            assert!(matches!(
+                view.instruction_words_equal(0x1ffc, &[0xd503201f, 0xd4000001]),
+                Err(MemoryError::Permission {
+                    address: 0x2000,
+                    access: Access::Execute
+                })
+            ));
+        }
+        memory.commit_parallel().unwrap();
+        memory.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert!(view
+            .instruction_words_equal(0x1ffc, &[0xd503201f, 0xd4000001])
+            .unwrap());
+    }
     #[test]
     fn instruction_prefixes_keep_page_execute_and_writable_boundaries() {
         let mut memory = Memory::default();

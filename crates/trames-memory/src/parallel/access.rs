@@ -1390,6 +1390,39 @@ impl CpuMemory for View {
         }
         Ok(count)
     }
+    fn instruction_words_equal(
+        &self,
+        mut address: u64,
+        mut words: &[u32],
+    ) -> Result<bool, MemoryError> {
+        if !words.is_empty() && !address.is_multiple_of(4) {
+            return Err(MemoryError::Alignment(address));
+        }
+        // These words already belong to generated code. Unlike speculative
+        // decode prefetch this promises no reusable identity for hardware RAM.
+        // Hold the original page read/host guard once per compared span: releasing
+        // it per word revokes aliases and wakes peer CPUs hundreds of times.
+        let mut actual = [0u32; PAGE_SIZE as usize / 4];
+        while !words.is_empty() {
+            let (frame, offset) = self.reached(address, 4, Access::Execute)?;
+            let count = words.len().min((PAGE_SIZE as usize - offset) / 4);
+            self.read_fragment(
+                frame,
+                offset,
+                crate::cpu_memory::instruction_bytes(&mut actual[..count]),
+            );
+            if actual[..count]
+                .iter()
+                .zip(words)
+                .any(|(&a, &b)| u32::from_le(a) != b)
+            {
+                return Ok(false);
+            }
+            address = address.wrapping_add(count as u64 * 4);
+            words = &words[count..];
+        }
+        Ok(true)
+    }
     fn instruction_epochs(&self) -> Option<crate::InstructionEpochs<'_>> {
         Some(crate::InstructionEpochs([
             self.snapshot

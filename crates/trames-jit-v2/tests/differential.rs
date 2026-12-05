@@ -1310,11 +1310,18 @@ fn hardware_view_retains_ordinary_code_proofs_and_rejects_actual_hardware_bytes(
     .unwrap();
     assert!(view.instruction_sharing_identity(0x1000).is_none());
     assert_eq!(view.fetch_instruction_words(0x1000, &mut words).unwrap(), 1);
+    assert!(view
+        .instruction_words_equal(0x1000, &[0x91000400, 0xd4000001])
+        .unwrap());
+    assert!(view.instruction_sharing_identity(0x1000).is_none());
     storage.begin_host_access();
     unsafe {
         storage.pointer().cast::<u32>().write(0x91000800);
     }
     storage.end_host_access();
+    assert!(!view
+        .instruction_words_equal(0x1000, &[0x91000400, 0xd4000001])
+        .unwrap());
     cpu.set_pc(0x1000);
     cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
     assert_eq!(cpu.x(0), 3);

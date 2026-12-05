@@ -183,10 +183,49 @@ both wake and cancellation ownership. Linux now passes **392 memory tests,
 tests**. Scoped Clippy passes on both, and Android native/profile check passes.
 The unchanged Apple JIT differential result is reused.
 
+## Code-cache false invalidation and repeated wake cost
+
+The wait-lifetime repair passes Multi-Core Photo Library, then spends over half
+an hour in Clang. This retry was stopped after **92m36s** for measured cold-cache
+repairs. Its process time is **34m20s user + 74m22s system**, so it must not be
+reported as time spent running generated code. It contains short host perf
+samples and concurrent validation/build work, not a clean comparative score.
+
+A five-second user-only sample has 76 samples, mainly publication, page identity
+and validation. The separate kernel-inclusive sample has 536 samples: 63.06%
+`try_to_wake_up`, 10.07% context-switch completion, with publication/identity work
+also visible. Counts come from separate windows and are not a precise user/system
+ratio. The evidence and callers are retained.
+
+Three generic cold-path fixes follow:
+
+- An optional page proof changing/disappearing now falls back to the original
+  source-word comparison. It no longer immediately discards the entire pool.
+  A migration regression fails before the repair despite identical code bytes;
+  it passes afterward and still rejects a subsequent raw hardware byte edit.
+- Fresh link slots resolve already-published targets before publication. Earlier
+  unresolved slots are patched only for targets added in this batch. Appending
+  no longer scans/rewrites every historical incoming edge. A real far-TBZ test
+  forces separate code chunks and checks both publication orders finish with
+  exactly one native entry, covering old miss slots and new resolved slots.
+- `CpuMemory::instruction_words_equal` compares already-derived contiguous source
+  words. Unknown providers preserve scalar fetches. View compares each known
+  page span under its original read/host-borrow scope once, instead of releasing
+  it for every word and repeatedly revoking/waking peer aliases. This is not an
+  immutable code identity or speculative decode prefetch: hardware pages still
+  decline instruction-sharing identity, and every required word is compared.
+  Execute permission checks, cross-page faults, first mismatch across pages,
+  raw edits and writable/untracked-code rules remain covered.
+
+The scoped retry passes **393 Linux memory + 38 native JIT unit + 43 differential
+tests**, **384 Apple memory tests**, Clippy on both platforms and Android
+native/profile check. Unchanged broader results are reused. No PC/workload
+specialization, polling service or per-instruction metadata is introduced.
+
 ## Validation and evidence
 
-- AArch64 Linux: **36 native unit tests**, **43 differential tests**, and
-  **392 memory tests** pass; three memory tests and the separately invoked
+- AArch64 Linux: **38 native unit tests**, **43 differential tests**, and
+  **393 memory tests** pass; three memory tests and the separately invoked
   large alias teardown stress remain ignored in their normal suite.
 - The complete 524288-selector FP/SIMD classification audit passes. The frozen
   LLVM corpus has **10640 encodings + 7129 operand aliases**; full architectural
@@ -194,7 +233,7 @@ The unchanged Apple JIT differential result is reused.
 - New tests cover all guest HINT values, prefetch families and rejected modes,
   FP control/status/flags, CRC widths/polynomials/aliases, private reentry and
   100 software/native monitor handoffs followed by 100 fault-free native reads.
-- Apple: **36 differential + 383 memory tests** pass. Native emission is cfg
+- Apple: **36 differential + 384 memory tests** pass. Native emission is cfg
   excluded there. Scoped memory/JIT/Linux Clippy passes on Apple and Linux.
 - Linux mmap group: **9 tests pass**; Apple explicitly passes the new constrained
   cursor case. Android AArch64 native/profile cargo check also passes.
@@ -203,7 +242,7 @@ The unchanged Apple JIT differential result is reused.
   and unproved cross-page source validation. JIT tests run serially to avoid
   contending for the existing 128 GiB process-wide Fastmem VA budget; a default
   parallel invocation hit that budget and consequently failed native-entry
-  count assertions. The serial invocation passes all 36 + 43 tests.
+  count assertions. The serial invocation passes all 38 + 43 tests.
 
 The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated
