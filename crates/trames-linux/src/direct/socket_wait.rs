@@ -480,7 +480,11 @@ impl RetainedSocket {
                     crate::network::control(&self.factory, socket, self.number, self.args, memory)
                         .expect("accepted control ABI")
                 };
-                if self.number == 203 && matches!(result, Err(Errno(11 | 115))) {
+                // Only stream handshakes retain a pending connect. Datagram
+                // autobind exhaustion is a terminal EAGAIN, not EINPROGRESS.
+                if self.number == 203 && matches!(result, Err(Errno(11 | 115)))
+                    && socket.info().is_some_and(|info| info.kind == 1)
+                {
                     self.connecting = true;
                 }
                 Some(result)
