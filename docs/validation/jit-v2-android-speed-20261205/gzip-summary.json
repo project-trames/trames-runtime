@@ -1,0 +1,46 @@
+{
+  "cpu": 4,
+  "method": "native-before / App UID JIT / native-after; 8 samples per size per cohort; discard first of each cohort",
+  "rows": [
+    {
+      "input_bytes": 919304,
+      "native_ms": 67.013984,
+      "jit_ms": 168.304583,
+      "jit_over_native": 2.5114845134412542,
+      "jit_samples_ns": [
+        169714427,
+        168693594,
+        167993802,
+        168772604,
+        168304583,
+        167552708,
+        168031511,
+        168376250
+      ],
+      "native_before_ms": 66.781614,
+      "native_after_ms": 67.537864,
+      "output_sha256": "cd0171216d1797c63d08de4b2890b9a8a26ed8f57175c8ecf31d74cab22dfca1",
+      "output_bytes": 517581
+    },
+    {
+      "input_bytes": 3677216,
+      "native_ms": 263.5839585,
+      "jit_ms": 571.063125,
+      "jit_over_native": 2.16653216777606,
+      "jit_samples_ns": [
+        575338542,
+        571063125,
+        570396979,
+        575412813,
+        569709323,
+        571551510,
+        571191042,
+        569734479
+      ],
+      "native_before_ms": 264.359739,
+      "native_after_ms": 263.532396,
+      "output_sha256": "c75e9c8d27eff840f5a063e8b3b08af917c3053e0242e2317c9377c8afd3e004",
+      "output_bytes": 2070447
+    }
+  ]
+}

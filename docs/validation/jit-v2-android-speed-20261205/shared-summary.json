@@ -1,0 +1,25 @@
+{
+  "cores": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "workers": 4,
+  "processes_per_case": 32,
+  "binary_sha256": "3675ccf5416c3f43c5caa64d7624a8ea3962f48ef73d15085b001a57c9f5d31a",
+  "summary": {
+    "guarded": {
+      "ratio_of_medians": 0.9807534488058961,
+      "median_process_ratio": 0.9793459361398793,
+      "native_ns_median": 803674868.5,
+      "jit_ns_median": 788206899.0
+    },
+    "readonly": {
+      "ratio_of_medians": 1.1067819092281452,
+      "median_process_ratio": 1.1089214489890045,
+      "native_ns_median": 186870600.5,
+      "jit_ns_median": 206825000.0
+    }
+  }
+}

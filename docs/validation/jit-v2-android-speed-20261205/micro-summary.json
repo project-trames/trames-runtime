@@ -1,0 +1,37 @@
+{
+  "core": 4,
+  "processes_per_case": 32,
+  "samples_per_process": 7,
+  "warm_samples": 6,
+  "binary_sha256": "c642df04ef23811a7fc0c53e41131d1acaba128ff8024625be3e8e37d0d73cd1",
+  "summary": {
+    "scalar": {
+      "ratio_of_medians": 1.0219763214088848,
+      "median_process_ratio": 1.0212820585487785,
+      "native_ns_median": 28716953.5,
+      "jit_ns_median": 29348046.5,
+      "cold_ns_median": 5106354.5
+    },
+    "memory": {
+      "ratio_of_medians": 1.0059605334376498,
+      "median_process_ratio": 1.005881020345397,
+      "native_ns_median": 206510208.0,
+      "jit_ns_median": 207741119.0,
+      "cold_ns_median": 35056197.5
+    },
+    "cold": {
+      "ratio_of_medians": 3.6395869631570026,
+      "median_process_ratio": 3.638379930530533,
+      "native_ns_median": 28713516.0,
+      "jit_ns_median": 104505338.5,
+      "cold_ns_median": 17635104.0
+    },
+    "pointer": {
+      "ratio_of_medians": 1.3286935078228568,
+      "median_process_ratio": 1.328838498601446,
+      "native_ns_median": 141560208.5,
+      "jit_ns_median": 188090130.0,
+      "cold_ns_median": 31816354.0
+    }
+  }
+}
