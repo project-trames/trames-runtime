@@ -9,10 +9,10 @@ license = "GPL-3.0-or-later"
 [workspace]
 
 [features]
-native-jit = ["trames-jit/native-aarch64"]
+native-jit = ["trames-jit-v2/native-aarch64"]
 
 [dependencies]
-trames-jit = { path = "../../crates/trames-jit", default-features = false }
+trames-jit-v2 = { path = "../../crates/trames-jit-v2", default-features = false }
 trames-interpreter = { path = "../../crates/trames-interpreter" }
 trames-engine = { path = "../../crates/trames-engine" }
 trames-execution = { path = "../../crates/trames-execution" }

@@ -1,5 +1,7 @@
 # Region-local cold register residency
 
+> Archived: describes the removed pre-v2 compiler at `8906cbde`. Current implementation: [software execution](software-execution.md) and [JIT v2](jit-v2.md).
+
 Next-round JIT 3.5C retains the original block/native Frame ABI. Actual cold guest
 registers are [16,17,18,24,25,26,27,28], not the whole callee-saved range. Compiler
 frequency masks rank their uses over a real loop region. Slots are chosen only

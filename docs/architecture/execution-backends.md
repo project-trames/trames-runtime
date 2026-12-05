@@ -9,6 +9,10 @@ parity between the Mac bring-up runner and the iPad application.
 
 ## Current boundaries
 
+Software CPU ownership and the current opt-in Android AArch64 JIT are indexed in
+[software execution](software-execution.md) and [JIT v2](jit-v2.md). The retired
+`trames-jit` package is removed; older JIT design records are archived there.
+
 | Component | Responsibility |
 | --- | --- |
 | `trames-execution` | AArch64 architectural state, register access, advertised features and honest instruction-count availability. No dependencies, decoder or OS VM. |

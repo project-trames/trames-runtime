@@ -1,5 +1,7 @@
 # Structured multi-exit pointer windows
 
+> Archived: describes the removed pre-v2 compiler at `8906cbde`. Current implementation: [software execution](software-execution.md) and [JIT v2](jit-v2.md).
+
 Next-round JIT 3.5B extends the existing exact affine trace backend to a structured
 multi-exit CFG: up to four pointer recurrences, each stride in [-64,+64], a final
 backedge to the root, and any number of forward early branches outside that loop.

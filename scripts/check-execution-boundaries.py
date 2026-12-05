@@ -50,5 +50,8 @@ elif 'trames-mac' in members:
     assert members == {'trames-hvf', 'trames-mac'}
     assert {'trames-hvf', 'trames-linux', 'trames-kernel'} <= closure('trames-mac')
 else:
-    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit', 'trames-jit-v2', 'trames-x86_64'}, members
+    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64'}, members
 print('Project boundaries verified: standalone common runtime, iPad interpreter composition, Mac hardware composition')
+
+assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'
+assert not (Path(__file__).resolve().parents[1] / 'crates/trames-jit').exists()

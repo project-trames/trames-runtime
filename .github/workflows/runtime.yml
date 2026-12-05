@@ -44,16 +44,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: cargo clippy -p trames-jit --all-targets --features native-aarch64 --locked -- -D warnings
-      - run: cargo test -p trames-jit --features native-aarch64 --locked
-      - name: Record CPU-only JIT boundary microbenchmarks
+      - run: cargo clippy -p trames-jit-v2 --all-targets --features native-aarch64 --locked -- -D warnings
+      - run: cargo test -p trames-jit-v2 --features native-aarch64 --locked -- --test-threads=1
+      - name: Record JIT v2 CPU microbenchmarks
         shell: bash
         run: |
           set -o pipefail
-          cargo run --release --locked -p trames-jit --features native-aarch64 --example cpu-boundary | tee target/jit-cpu-boundary.jsonl
+          cargo build --release --locked -p trames-jit-v2 --features native-aarch64 --example m2-bench
+          target/release/examples/m2-bench scalar 200000 | tee target/jit-v2-cpu.jsonl
+          target/release/examples/m2-bench memory 200000 | tee -a target/jit-v2-cpu.jsonl
       - uses: actions/upload-artifact@v4
         with:
-          name: jit-cpu-boundary
-          path: target/jit-cpu-boundary.jsonl
+          name: jit-v2-cpu
+          path: target/jit-v2-cpu.jsonl
           if-no-files-found: error
           retention-days: 14

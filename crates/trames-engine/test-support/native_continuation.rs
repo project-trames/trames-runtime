@@ -62,11 +62,7 @@ pub fn check<C: Cpu>() {
             cpu.set_x(5, 42);
             cpu.set_native_calls(true);
             cpu.set_execution_options(trames_engine::ExecutionOptions {
-                cooperative: false,
                 interpreter_cooperative: false,
-                regions: false,
-                index_spans: false,
-                memory_groups: false,
                 ..Default::default()
             });
             let mut engine = C::Engine::default();

@@ -117,13 +117,6 @@ pub use trames_execution::ExecutionInterrupt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionOptions {
     pub statistics: bool,
-    pub cooperative: bool,
-    pub regions: bool,
-    pub memory_groups: bool,
-    pub loop_alignment: bool,
-    pub index_spans: bool,
-    pub shared_memory: bool,
-    pub shared_batches: bool,
     pub interpreter_data_tlb: bool,
     pub interpreter_cooperative: bool,
     pub interpreter_cached_extensions: bool,
@@ -134,13 +127,6 @@ impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
             statistics: false,
-            cooperative: true,
-            regions: true,
-            memory_groups: true,
-            loop_alignment: true,
-            index_spans: true,
-            shared_memory: true,
-            shared_batches: true,
             interpreter_data_tlb: true,
             interpreter_cooperative: true,
             interpreter_cached_extensions: true,

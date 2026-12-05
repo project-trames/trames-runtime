@@ -1,5 +1,7 @@
 # Shared-primary lowering and structured CFG byte leases
 
+> Archived: describes the removed pre-v2 compiler at `8906cbde`. Current implementation: [software execution](software-execution.md) and [JIT v2](jit-v2.md).
+
 JIT 3.5D keys shared-primary code on mode bit 32 in addition to existing option
 and instruction identity. Cold provider capability sampling selects it only
 when private native memory is unavailable and shared memory is enabled. A later

@@ -400,16 +400,8 @@ impl Default for Image {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Flags {
-    /// Emit optional per-block native diagnostics; normally no generated cost.
+    /// Collect optional JIT cold-boundary counters.
     pub jit_stats: bool,
-    /// Whole-block scheduling for ordinary sessions; debugger precision wins.
-    pub jit_cooperative: bool,
-    pub jit_regions: bool,
-    pub jit_memory_groups: bool,
-    pub jit_loop_alignment: bool,
-    pub jit_index_spans: bool,
-    pub jit_shared_memory: bool,
-    pub jit_shared_batches: bool,
     pub interpreter_data_tlb: bool,
     pub interpreter_cooperative: bool,
     pub interpreter_cached_extensions: bool,
@@ -420,13 +412,6 @@ impl Default for Flags {
     fn default() -> Self {
         Self {
             jit_stats: false,
-            jit_cooperative: true,
-            jit_regions: true,
-            jit_memory_groups: true,
-            jit_loop_alignment: true,
-            jit_index_spans: true,
-            jit_shared_memory: true,
-            jit_shared_batches: true,
             interpreter_data_tlb: true,
             interpreter_cooperative: true,
             interpreter_cached_extensions: true,
@@ -938,42 +923,42 @@ mod tests {
     fn execution_flags_default_to_throughput_and_roundtrip_without_host_grants() {
         let original = Manifest::default();
         assert!(!original.flags.jit_stats);
-        assert!(original.flags.jit_cooperative);
-        assert!(original.flags.jit_regions);
         assert!(
-            original.flags.jit_memory_groups
-                && original.flags.jit_index_spans
-                && original.flags.jit_loop_alignment
-                && original.flags.jit_shared_memory
-                && original.flags.jit_shared_batches
-                && original.flags.interpreter_data_tlb
+            original.flags.interpreter_data_tlb
                 && original.flags.interpreter_cooperative
                 && original.flags.interpreter_cached_extensions
                 && original.flags.interpreter_fusion
                 && original.flags.native_stub_fusion
         );
-        let config: Manifest =
-            decode("[flags]\njit_stats = true\njit_cooperative = false\njit_regions = true\njit_memory_groups = false\njit_index_spans = false\njit_loop_alignment = false\njit_shared_memory = false\njit_shared_batches = false\ninterpreter_data_tlb = false\ninterpreter_cooperative = false\ninterpreter_cached_extensions = false\ninterpreter_fusion = false\nnative_stub_fusion = false\n").unwrap();
-        assert!(config.flags.jit_stats);
-        assert!(!config.flags.jit_cooperative);
-        assert!(config.flags.jit_regions);
+        let config: Manifest = decode("[flags]\njit_stats = true\ninterpreter_data_tlb = false\ninterpreter_cooperative = false\ninterpreter_cached_extensions = false\ninterpreter_fusion = false\nnative_stub_fusion = false\n").unwrap();
         let again: Manifest = decode(&encode(&config).unwrap()).unwrap();
         assert!(again.flags.jit_stats);
-        assert!(!again.flags.jit_cooperative);
         assert!(
-            again.flags.jit_regions
-                && !again.flags.jit_memory_groups
-                && !again.flags.jit_index_spans
-                && !again.flags.jit_loop_alignment
-                && !again.flags.jit_shared_memory
-                && !again.flags.jit_shared_batches
-                && !again.flags.interpreter_data_tlb
+            !again.flags.interpreter_data_tlb
                 && !again.flags.interpreter_cooperative
                 && !again.flags.interpreter_cached_extensions
                 && !again.flags.interpreter_fusion
                 && !again.flags.native_stub_fusion
         );
         assert!(!Grant::default().effective(&again.interop).host_exec.enabled);
+    }
+
+    #[test]
+    fn removed_jit_switches_are_rejected_instead_of_silently_ignored() {
+        for name in [
+            "cooperative",
+            "regions",
+            "memory_groups",
+            "index_spans",
+            "loop_alignment",
+            "shared_memory",
+            "shared_batches",
+        ] {
+            assert!(
+                decode::<Manifest>(&format!("[flags]\njit_{name} = false\n")).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

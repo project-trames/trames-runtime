@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CPU/Registry routes. Only audited read-only effects retain cached loans.
 use std::{hint::black_box, time::Instant};
-use trames_engine::{Cpu, ExecutionOptions, SliceOutcome};
+use trames_engine::{Aarch64Cpu as Cpu, ExecutionOptions, SliceOutcome};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 struct Handler<'a> { registry: &'a mut trames_accel::native::Registry, backend: &'a mut trames_vulkan::Backend, gpu: bool, invoked: u64 }
 // SAFETY: read_only delegates the audited pure catalog; GPU is always mutable.
@@ -178,7 +178,7 @@ fn main() {
         std::mem::size_of::<trames_memory::NativePage>(), std::mem::size_of::<trames_memory::DirectPage>(),
         std::mem::size_of::<trames_memory::SharedNativePage>());
     bench::<trames_interpreter::Cpu>("interpreter");
-    if trames_jit::NATIVE_COMPILED {
-        bench::<trames_jit::Cpu>("jit");
+    if trames_jit_v2::NATIVE_COMPILED {
+        bench::<trames_jit_v2::Cpu>("jit-v2-precise");
     }
 }

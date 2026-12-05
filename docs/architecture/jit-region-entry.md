@@ -1,5 +1,7 @@
 # Native region entry and mixed groups
 
+> Archived: describes the removed pre-v2 compiler at `8906cbde`. Current implementation: [software execution](software-execution.md) and [JIT v2](jit-v2.md).
+
 Next-round 3.5A keeps the original worker-private Session/CPU/provider borrowing
 boundary. The generated fast entry reads `#[repr(C)] SpanCache` Cell metadata
 owned by that region's Rc. It never takes a Rust CPU/memory reference. Existing

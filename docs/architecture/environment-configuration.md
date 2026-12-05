@@ -182,14 +182,13 @@ using host networking.
 
 ## Software CPU performance flags
 
-The environment `[flags]` table keeps `jit_stats = false` and enables
-`jit_cooperative`, `jit_regions`, `jit_memory_groups`, `jit_index_spans`,
-`jit_loop_alignment`, `jit_shared_memory` and `jit_shared_batches` by default.
-The shared-memory flag selects inline, region-owned access to ordinary resident
-RAM; the batch flag admits bounded affine loops under the same region protocol.
-These are cold compilation/entry choices, not per-instruction configuration
-lookups. Changing a code-shape option revokes that worker's old compiled cache.
-Unsupported CPU backends ignore JIT options and never link executable-memory code.
+The environment `[flags]` table retains `jit_stats = false` for optional JIT
+cold-boundary statistics. Old compiler switches (`jit_cooperative`, `jit_regions`,
+`jit_memory_groups`, `jit_index_spans`, `jit_loop_alignment`, `jit_shared_memory`
+and `jit_shared_batches`) were removed with the old compiler. Remove these keys
+from manifests before upgrading; the schema rejects unknown fields rather than
+silently accepting ineffective settings. Exact scheduling and debugger precision
+remain selected by the existing CPU/Session API.
 
 `interpreter_data_tlb = true` enables worker-private, slice-scoped software data
 page loans and fixed-width load/store handlers. It needs no executable memory or

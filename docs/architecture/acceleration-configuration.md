@@ -77,7 +77,6 @@ Existing per-environment `[flags]` also select the new CPU paths:
 | Flag / profile | Default | Rollback scope |
 | --- | --- | --- |
 | `interpreter_data_tlb` | true | false selects legacy shared admission for interpreter CPUs and disables their DataTlb |
-| `jit_shared_memory` | true | false selects legacy admission for native JIT and disables its original shared native rows |
 | `native_stub_fusion` | true | false disables engine-owned native continuation together with prefix/RET fusion |
 | `TRAMES_MEMORY_FAST_PATHS` | on | off additionally prevents new raw RAM eligibility; it is process-wide |
 | `TRAMES_VULKAN_FAST_PATHS` | on | off disables optional coherent token page skipping together with prior coarse Vulkan accelerators |
@@ -94,3 +93,6 @@ There is no new independent switch for every inner mechanism.
 and [ownership/effects contract](shared-raw-tokens-continuation.md). Full source
 rollback uses paired Runtime/product pins; storage compatibility and deferred
 ordinary disk durability requirements above continue to apply.
+
+The old JIT-specific rollback switches were removed during the v2 cleanup; see
+[software CPU flags](environment-configuration.md#software-cpu-performance-flags).
