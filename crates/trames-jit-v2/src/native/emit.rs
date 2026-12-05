@@ -323,6 +323,40 @@ impl MemoryOp {
                 zero: true,
             });
         }
+        if word & 0xbf000000 == 0x0d000000 {
+            // Complete AdvSIMD single structures: lane LD/ST1..4 and
+            // LD1R..LD4R. Only Rn/Rm are GPRs; vector lanes stay resident.
+            let opcode = (word >> 13) & 7;
+            let size = (word >> 10) & 3;
+            let s = (word >> 12) & 1;
+            let load = word & (1 << 22) != 0;
+            let element = match opcode >> 1 {
+                0 => 1,
+                1 if size & 1 == 0 => 2,
+                2 if size == 0 => 4,
+                2 if size == 1 && s == 0 => 8,
+                3 if load && s == 0 => 1 << size,
+                _ => return None,
+            };
+            let post = word & (1 << 23) != 0;
+            if !post && (word >> 16) & 31 != 0 {
+                return None;
+            }
+            let structures = (((opcode & 1) << 1) | ((word >> 21) & 1)) + 1;
+            return Some(Self {
+                word,
+                write: !load,
+                rn: ((word >> 5) & 31) as usize,
+                offset: (element * structures) as i64,
+                register: false,
+                writeback: post,
+                post: true,
+                pair: false,
+                vector: true,
+                structure: true,
+                zero: false,
+            });
+        }
         if word & 0xbf200000 == 0x0c000000 {
             let vectors = match (word >> 12) & 15 {
                 7 => 1,
@@ -681,7 +715,7 @@ impl MemoryOp {
         );
         let bounds = a.position();
         a.emit(0);
-        let split = pair_boundary(a, rn, 0, self.offset as u32);
+        let split = (self.offset > 1).then(|| pair_boundary(a, rn, 0, self.offset as u32));
         a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
         a.add(reg(30), reg(27), reg(16));
         let instruction = a.position();
@@ -706,7 +740,7 @@ impl MemoryOp {
             instruction,
             instruction_count: 1,
             bounds: Some((bounds, 16)),
-            split: Some(split),
+            split,
             pc,
             retired,
         }
@@ -1264,6 +1298,66 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_structure_selector_space_matches_reference_admission() {
+        use trames_engine::{CpuFault, SliceOutcome};
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory
+            .map(
+                0x1000,
+                PAGE_SIZE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        for q in 0..2 {
+            for load in 0..2 {
+                for r in 0..2 {
+                    for opcode in 0..8 {
+                        for s in 0..2 {
+                            for size in 0..4 {
+                                for post in 0..2 {
+                                    for rm in [0, 17, 31] {
+                                        let word = 0x0d000000u32
+                                            | (q << 30)
+                                            | (post << 23)
+                                            | (load << 22)
+                                            | (r << 21)
+                                            | (rm << 16)
+                                            | (opcode << 13)
+                                            | (s << 12)
+                                            | (size << 10)
+                                            | 31;
+                                        memory.write_array(0x1000, word.to_le_bytes()).unwrap();
+                                        let mut cpu = trames_interpreter::Cpu::new(0x1000, 0x2ff0);
+                                        cpu.set_x(0, 0x2000);
+                                        cpu.set_x(17, 32);
+                                        let allocated = match cpu.run_slice(&mut memory, 1) {
+                                            SliceOutcome::Yield { instructions: 1 } => true,
+                                            SliceOutcome::Fault(CpuFault::Instruction {
+                                                ..
+                                            }) => false,
+                                            other => panic!("{word:08x}: {other:?}"),
+                                        };
+                                        assert_eq!(
+                                            MemoryOp::decode(word).is_some(),
+                                            allocated,
+                                            "{word:08x}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn rejected_encodings_do_not_reach_host_execution() {
         for word in [

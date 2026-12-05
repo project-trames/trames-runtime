@@ -838,6 +838,68 @@ fn resident_hardware_pages_survive_calls_fallbacks_and_unrelated_host_borrows() 
 }
 
 #[test]
+fn vector_single_structures_preserve_lanes_replication_writeback_and_faults() {
+    for q in 0..2 {
+        for load in 0..2 {
+            for r in 0..2 {
+                for opcode in 0..8 {
+                    for lane_s in 0..2 {
+                        for size in 0..4 {
+                            let allocated = match opcode >> 1 {
+                                0 => true,
+                                1 => size & 1 == 0,
+                                2 => size == 0 || size == 1 && lane_s == 0,
+                                3 => load == 1 && lane_s == 0,
+                                _ => unreachable!(),
+                            };
+                            if !allocated {
+                                continue;
+                            }
+                            for rn in [0, 12, 17, 31] {
+                                for (post, rm) in [(0, 0), (1, 17), (1, 31)] {
+                                    let word = 0x0d000000
+                                        | (q << 30)
+                                        | (post << 23)
+                                        | (load << 22)
+                                        | (r << 21)
+                                        | (rm << 16)
+                                        | (opcode << 13)
+                                        | (lane_s << 12)
+                                        | (size << 10)
+                                        | (rn << 5)
+                                        | 31;
+                                    for base in [0x2400, 0x2fff, 0x4000] {
+                                        let mut state = initial();
+                                        state.registers[17] = 32;
+                                        if rn == 31 {
+                                            state.sp = base;
+                                        } else {
+                                            state.registers[rn as usize] = base;
+                                        }
+                                        let engine = compare_with_data(
+                                            &[word, 0xd4000001],
+                                            &state,
+                                            100,
+                                            true,
+                                        );
+                                        if NATIVE_COMPILED && base == 0x2400 {
+                                            assert_eq!(
+                                                engine.stats.fallback_instructions, 0,
+                                                "{word:08x}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn vector_pairs_and_structures_keep_faults_writeback_and_register_wrap_precise() {
     for base in [0x2400, 0x2ff8, 0x4000] {
         for rn in [0, 12, 31] {

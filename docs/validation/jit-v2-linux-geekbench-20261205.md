@@ -3,7 +3,7 @@
 Started 2026-12-05, Asia/Hong_Kong. The owner requested moving Geekbench
 debugging from Android to the existing matching-ISA AArch64 Linux VM, then
 migrating the complete audited FP/SIMD tables instead of adding individual hot
-opcodes. Complete retries remain diagnostic; no score is claimed here yet.
+opcodes. The first complete JIT result is **644 single-core / 823 multi-core** after the cache repairs; the same-VM native reference is **3963 / 14324**. Remaining NEON single-structure memory fallbacks are being repaired separately. These scores precede that repair.
 
 ## Execution and inputs
 
@@ -366,9 +366,61 @@ and 7.73 GiB reported RAM; Trames uses Debian 13 libraries and its 4096 MiB
 profile. It is not by itself the strict same-environment ≤1.35× acceptance gate.
 Native runs serially with JIT. The 5e70fa9d diagnostic subsequently includes one five-second sample and concurrent validation of the working-set repair; those observations are not a clean comparative score.
 
+## First complete JIT result
+
+Runtime **e5d92b8d**, ordinary native release SHA256
+`c373e18fcb6c707ce78838dafb4770d96a04dea045006e9ae2fdca69768015a6`,
+completes all 32 stages and uploads successfully. The actual terminal marker is
+`LINUX_GEEKBENCH_DONE:0`, and the harness reports `completed: true`.
+Wall time: **28m58.681s**; aggregate process time: **29m56.803s user + 42m05.142s
+system**. The complete console and observed stage timestamps are retained with
+result-claim credentials removed.
+
+[Official JIT result](https://browser.geekbench.com/v6/cpu/19562870):
+**644 single-core / 823 multi-core**, visibly verified in the official browser
+page, matching Debian 13 / six cores / 4 GiB / 6.7.1 Preview. These are **16.3%
+and 5.7%** of the native reference scores. Functional completion is achieved;
+near-native throughput and the architecture's performance gates are not.
+
+Observed single-core Clang falls from about 92 s to **13.1 s**; multi-core Clang
+finishes in **36.2 s**, whereas the 32 MiB diagnostic was still in that stage
+when stopped after an hour. These are phase observations across diagnostic
+runs, not a standalone controlled speedup. Single-core Asset Compression remains
+**363.6 s**. The full score breakdown is retained in `scores.json`.
+
+This run has no concurrent build or perf recording. One **0.209-second read-only
+GDB observation** is taken during multi-core Asset Compression; its timing must
+be disclosed when using the scores. No inferior function is called or process
+memory written. The native/guest library and memory-profile differences above
+also apply, so this remains an informative reference rather than the formal
+same-environment parity gate.
+
+The state snapshot finds four guest PCs at `0x41b94ad8..0x41b94aec`; their
+software-exclusive reservation widths are all zero. The two repeated memory
+words are **`0x0d400141` (`ld1 {v1.b}[0], [x10]`)** and **`0x0d4011a1`
+(`ld1 {v1.b}[4], [x13]`)**. Actual original ELF disassembly and worker stacks are
+retained. One worker is in the reference step and two others in FP activation,
+consistent with repeated native/reference transitions in this loop. This window
+does not support a pending software-exclusive token as its cause.
+
+The missing family is AdvSIMD **single structures**: lane LD/ST1..4 and
+LD1R..LD4R, separate from the already admitted multiple structures. The follow-up
+emits their original legal instruction through the existing checked-address,
+page-boundary and recovery path, rewriting Rn and preserving all resident vector
+lanes. Post-index updates the original guest base only after the transfer;
+register offsets include cold GPRs, SP bases, self-index aliases and register
+wrap. A one-byte transfer omits the impossible page-split check. The complete
+selector space is compared against reference admission; full state/memory and
+fault differential tests cover the family and require zero fallback for normal
+resident accesses. Results above are **before** this follow-up repair. The follow-up passes **43
+Linux native unit + 44 differential tests**, **37 Apple differential tests**,
+scoped Clippy on both platforms and Android native/profile check. Its allocation
+audit covers **3072 selector combinations**; **9792 differential cases** cover
+lanes, replication, GPR/writeback aliases, register wrap and precise faults.
+
 ## Validation and evidence
 
-- AArch64 Linux: **42 native unit tests**, **43 differential tests**, and
+- AArch64 Linux: **43 native unit tests**, **44 differential tests**, and
   **394 memory tests** pass; three memory tests and the separately invoked
   large alias teardown stress remain ignored in their normal suite.
 - The complete 524288-selector FP/SIMD classification audit passes. The frozen
@@ -377,7 +429,7 @@ Native runs serially with JIT. The 5e70fa9d diagnostic subsequently includes one
 - New tests cover all guest HINT values, prefetch families and rejected modes,
   FP control/status/flags, CRC widths/polynomials/aliases, private reentry and
   100 software/native monitor handoffs followed by 100 fault-free native reads.
-- Apple: **36 differential + 384 memory tests** pass. Native emission is cfg
+- Apple: **37 differential + 384 memory tests** pass. Native emission is cfg
   excluded there. Scoped memory/JIT/Linux Clippy passes on Apple and Linux.
 - Linux mmap group: **9 tests pass**; Apple explicitly passes the new constrained
   cursor case. Android AArch64 native/profile cargo check also passes.
@@ -386,7 +438,7 @@ Native runs serially with JIT. The 5e70fa9d diagnostic subsequently includes one
   and unproved cross-page source validation. JIT tests run serially to avoid
   contending for the existing 128 GiB process-wide Fastmem VA budget; a default
   parallel invocation hit that budget and consequently failed native-entry
-  count assertions. The serial invocation passes all 42 + 43 tests.
+  count assertions. The serial invocation passes all 43 + 44 tests.
 
 The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated
@@ -394,4 +446,4 @@ histograms and the disposable Linux harness sources. Diagnostic builds enable
 `profile-fallbacks`; the final complete run disables both that feature and
 syscall tracing. The retained db55b24f retry includes a five-second perf sample and concurrent validation of the subsequent cache repair; it is diagnostic, not a clean throughput comparison. Cooperative
 `native_instructions` remains zero by design, and must not be read as an exact
-retirement count. Final score/outcome will be added when the full run ends.
+retirement count. The first full result is recorded above; the unprofiled single-structure follow-up remains pending.

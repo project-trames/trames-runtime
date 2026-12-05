@@ -1,0 +1,142 @@
+{
+  "native": {
+    "single_core": 3963,
+    "multi_core": 14324,
+    "workloads": {
+      "File Compression": {
+        "single_core": 3380,
+        "multi_core": 9480
+      },
+      "Navigation": {
+        "single_core": 3464,
+        "multi_core": 12903
+      },
+      "HTML5 Browser": {
+        "single_core": 4526,
+        "multi_core": 17827
+      },
+      "PDF Renderer": {
+        "single_core": 4332,
+        "multi_core": 17869
+      },
+      "Photo Library": {
+        "single_core": 3424,
+        "multi_core": 15888
+      },
+      "Clang": {
+        "single_core": 5004,
+        "multi_core": 23234
+      },
+      "Text Processing": {
+        "single_core": 4158,
+        "multi_core": 5390
+      },
+      "Asset Compression": {
+        "single_core": 3628,
+        "multi_core": 17031
+      },
+      "Object Detection": {
+        "single_core": 3192,
+        "multi_core": 11756
+      },
+      "Background Blur": {
+        "single_core": 3491,
+        "multi_core": 13690
+      },
+      "Horizon Detection": {
+        "single_core": 3983,
+        "multi_core": 15793
+      },
+      "Object Remover": {
+        "single_core": 4893,
+        "multi_core": 15782
+      },
+      "HDR": {
+        "single_core": 4826,
+        "multi_core": 18218
+      },
+      "Photo Filter": {
+        "single_core": 4892,
+        "multi_core": 15407
+      },
+      "Ray Tracer": {
+        "single_core": 3356,
+        "multi_core": 17069
+      },
+      "Structure from Motion": {
+        "single_core": 4045,
+        "multi_core": 15392
+      }
+    }
+  },
+  "capacity": {
+    "single_core": 644,
+    "multi_core": 823,
+    "workloads": {
+      "File Compression": {
+        "single_core": 1096,
+        "multi_core": 1665
+      },
+      "Navigation": {
+        "single_core": 1383,
+        "multi_core": 2153
+      },
+      "HTML5 Browser": {
+        "single_core": 1226,
+        "multi_core": 3704
+      },
+      "PDF Renderer": {
+        "single_core": 918,
+        "multi_core": 425
+      },
+      "Photo Library": {
+        "single_core": 206,
+        "multi_core": 177
+      },
+      "Clang": {
+        "single_core": 1118,
+        "multi_core": 3435
+      },
+      "Text Processing": {
+        "single_core": 883,
+        "multi_core": 665
+      },
+      "Asset Compression": {
+        "single_core": 60,
+        "multi_core": 48
+      },
+      "Object Detection": {
+        "single_core": 1638,
+        "multi_core": 3353
+      },
+      "Background Blur": {
+        "single_core": 886,
+        "multi_core": 1288
+      },
+      "Horizon Detection": {
+        "single_core": 283,
+        "multi_core": 267
+      },
+      "Object Remover": {
+        "single_core": 872,
+        "multi_core": 1037
+      },
+      "HDR": {
+        "single_core": 650,
+        "multi_core": 690
+      },
+      "Photo Filter": {
+        "single_core": 190,
+        "multi_core": 154
+      },
+      "Ray Tracer": {
+        "single_core": 502,
+        "multi_core": 493
+      },
+      "Structure from Motion": {
+        "single_core": 1439,
+        "multi_core": 4582
+      }
+    }
+  }
+}

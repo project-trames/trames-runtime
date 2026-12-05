@@ -16,13 +16,18 @@
   },
   "host": "Lima/VZ AArch64 Linux, six vCPUs, 4 KiB host pages, 8 GiB VM RAM",
   "guest": "Debian 13, six guest CPUs, 4096 MiB memory profile",
-  "final_score": null,
+  "final_score": {
+    "runtime": "e5d92b8d",
+    "single_core": 644,
+    "multi_core": 823,
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19562870"
+  },
   "final_build_profile_fallbacks": false,
   "final_build_syscall_trace": false,
   "source_hashes": {
     "crates/trames-jit-v2/src/lib.rs": "bac500035cc7047ab5ee200771cc3fe8d37081202059dd0898a5999a19e41515",
     "crates/trames-jit-v2/src/native/code_cache.rs": "0feecceeee264231788bd83d83c330dd18e4e8b368b9af954515b7d0dea4f9c1",
-    "crates/trames-jit-v2/src/native/emit.rs": "9bbc7e88d2226054ff98bc30f697981c3d4be784004fce1e9b267d1d4fb91d15",
+    "crates/trames-jit-v2/src/native/emit.rs": "e7e1477db6e44d9fe9c4893ee415e218a0e28290894528bc6052ec221b2defb5",
     "crates/trames-jit-v2/src/native/emit/arithmetic_ops.rs": "0193d084ea5da0491122fb1ca0763889bfa3f3209e41c3a224457f508eb56829",
     "crates/trames-jit-v2/src/native/emit/atomic.rs": "63dddb3aeabc031446749a36d09abc04c53d1fd2525f4a4a6522ec7aa09aba54",
     "crates/trames-jit-v2/src/native/emit/system_ops.rs": "e302eabaec2e3c0817617e0c755df926b124920a801c2603e6a7607d0fd1da3b",
@@ -32,7 +37,7 @@
     "crates/trames-jit-v2/src/native/features.rs": "67ea582e99ff168c989e0e875cc05a836e83181bce9560ce4169db73c43bdb1d",
     "crates/trames-jit-v2/src/native/mod.rs": "750c64e30e44663f25bc4168f5bdb6984158d715fc7def66fc1244a174b13d35",
     "crates/trames-jit-v2/src/native/shared_tests.rs": "bef3a131b8a8dfcc0ebb2238041aaa04556f5f1d0f321edbd5a177529b6c0aa0",
-    "crates/trames-jit-v2/tests/differential.rs": "382021d018fc0560efe89e25cfdfe24ca06e539eb74640168c033b76c52eb2d8",
+    "crates/trames-jit-v2/tests/differential.rs": "9ead398eaabc7e0e9dbb283004534fc727c3e76dcd4e44ad5620c26be28ef704",
     "crates/trames-linux/src/memory_abi.rs": "7728ff21ac45b9ab526b2262188d912016a3e782313b7eaad54b03477360c0a1",
     "crates/trames-linux/src/state.rs": "fc6b2e70823a8b62a8617467736f6c03d7f1e4e1dab9d60cba96bebc8feccd4f",
     "crates/trames-memory/src/fastmem_storage.rs": "ccfe7430134a25eab05d4653797785852fd1601986556b89889802201a2a9250",
@@ -155,6 +160,32 @@
     "profile_fallbacks": false,
     "syscall_trace": false,
     "code_pool_limit_bytes": 268435456,
-    "score": null
+    "score": null,
+    "runtime": "e5d92b8d9e79965e0cec3aed7e069e1fa75410b7",
+    "outcome": "completed successfully; all workloads and upload, marker 0",
+    "single_core": 644,
+    "multi_core": 823,
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19562870",
+    "wall_seconds": 1738.681,
+    "user_seconds": 1796.803,
+    "system_seconds": 2525.142,
+    "single_core_clang_observed_seconds": 13.087,
+    "multi_core_clang_observed_seconds": 36.2,
+    "single_core_asset_observed_seconds": 363.588,
+    "read_only_state_check_during_asset": true,
+    "debugger_pause_seconds": 0.209,
+    "concurrent_builds": false
+  },
+  "single_structure_fix": {
+    "selector_combinations": 3072,
+    "differential_cases": 9792,
+    "linux_native_unit_pass": 43,
+    "linux_differential_pass": 44,
+    "apple_differential_pass": 37,
+    "profile_fallbacks": false,
+    "syscall_trace": false,
+    "score": null,
+    "binary_sha256": "7d8cec52823ccdba0c670093e0924c01f2b93385d9d66f45e852d6a82ff17c77",
+    "outcome": "validated; complete unprofiled rerun pending"
   }
 }
