@@ -107,6 +107,8 @@ Matching-ISA execution: existing Lima ARM64 Linux VM, kernel
 - `cargo check -p trames-jit-v2 --all-features --target aarch64-apple-ios` and
   `--target aarch64-linux-android` passed. Android cross compilation is not
   Android execution or SELinux/ART/16KiB acceptance.
+- Runtime execution-boundary checks and generated dependency-notice checks
+  passed after adding the new first-party crate to their inventories.
 
 ## Remaining gates and design corrections
 
