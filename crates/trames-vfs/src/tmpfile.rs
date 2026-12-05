@@ -58,7 +58,13 @@ impl Vfs {
         let _namespace = fs.namespace.lock().unwrap();
         let mut data = fs.borrow_mut();
         data.admit_inode()?;
-        let inode = if let Some(o) = &data.overlay {
+        let object_inode = match &content {
+            Content::File(file) => file.inode(),
+            _ => None,
+        };
+        let inode = if let Some(inode) = object_inode {
+            inode
+        } else if let Some(o) = &data.overlay {
             o.allocate_inode()?
         } else {
             let inode = data.next_inode;

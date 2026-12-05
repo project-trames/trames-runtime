@@ -2491,3 +2491,20 @@ fn explicit_checkpoint_captures_written_file_metadata_before_close() {
     let actual = recovered.stat_at(AT_FDCWD, b"/file").unwrap();
     assert_eq!(&actual[72..120], &expected[72..120]);
 }
+
+#[test]
+fn linked_disk_tmpfile_reopens_with_its_original_object_identity() {
+    let dir = Temp::new();
+    {
+        let mut v = dir.open();
+        let fd = v.open_at(AT_FDCWD, b"/", O_TMPFILE | 2, 0o600).unwrap();
+        v.write(fd, b"published temporary file").unwrap();
+        v.link_at_follow(fd as i32, b"", AT_FDCWD, b"/published", false, true)
+            .unwrap();
+        v.close(fd).unwrap();
+        v.sync().unwrap();
+    }
+    let mut v = dir.open();
+    let fd = v.open_at(AT_FDCWD, b"/published", 0, 0).unwrap();
+    assert_eq!(v.read(fd, 64).unwrap(), b"published temporary file");
+}
