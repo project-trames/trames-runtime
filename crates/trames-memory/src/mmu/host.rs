@@ -241,7 +241,11 @@ impl Drop for CpuMapping {
 }
 /// Clone non-executable retained RAM into an already owned reservation. Both
 /// ordinary CPU windows and variable-sized native operands share this primitive.
-unsafe fn clone_alias(source: *mut libc::c_void, target: *mut libc::c_void, len: usize) -> bool {
+pub(crate) unsafe fn clone_alias(
+    source: *mut libc::c_void,
+    target: *mut libc::c_void,
+    len: usize,
+) -> bool {
     unsafe {
         #[cfg(target_os = "linux")]
         let ok = libc::mremap(

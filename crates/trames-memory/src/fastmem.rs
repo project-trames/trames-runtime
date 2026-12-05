@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Non-executable fastmem VA and compact, signal-safe generated-code recovery.
+//! Physical page ownership remains in CpuMemory; this module never grants RAM.
+use std::{
+    ptr::NonNull,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+};
+
+const GUARD: usize = 65536;
+const BUDGET: usize = 128 * 1024 * 1024 * 1024;
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+pub struct FastmemReservation {
+    pointer: NonNull<u8>,
+    length: usize,
+    granule: usize,
+    _registration: crate::mmu::NativeDataRange,
+}
+impl FastmemReservation {
+    /// Reserve inaccessible VA only. Standard Android starts at 16GiB; callers
+    /// may request 8GiB or 32GiB. The shared budget includes both guard regions.
+    pub fn new(bits: u8) -> std::io::Result<Self> {
+        if !(33..=35).contains(&bits) {
+            return Err(std::io::Error::other("unsupported fastmem geometry"));
+        }
+        let length = (1usize << bits) + 2 * GUARD;
+        USED.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(length).filter(|&n| n <= BUDGET)
+        })
+        .map_err(|_| std::io::Error::other("fastmem VA budget"))?;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            USED.fetch_sub(length, Ordering::Relaxed);
+            return Err(std::io::Error::last_os_error());
+        }
+        let Some(registration) = crate::mmu::NativeDataRange::new(raw as usize, length) else {
+            unsafe {
+                libc::munmap(raw, length);
+            }
+            USED.fetch_sub(length, Ordering::Relaxed);
+            return Err(std::io::Error::other("fastmem signal registration"));
+        };
+        Ok(Self {
+            pointer: NonNull::new(raw.cast()).expect("non-null mmap"),
+            length,
+            granule: crate::host_mapping_granule(),
+            _registration: registration,
+        })
+    }
+    pub fn base(&self) -> usize {
+        self.pointer.as_ptr() as usize + GUARD
+    }
+    pub fn size(&self) -> usize {
+        self.length - 2 * GUARD
+    }
+    /// # Safety
+    /// Source is a protected CpuMemory export for the complete host granule,
+    /// with uniform readable permissions and a write grant if writable=true.
+    /// Retain every original page loan until revoke or reservation destruction.
+    /// No execution/host byte borrow may race replacement of this alias.
+    pub unsafe fn project(&mut self, guest: u64, source: usize, writable: bool) -> bool {
+        if guest >= self.size() as u64
+            || !(guest as usize).is_multiple_of(self.granule)
+            || !source.is_multiple_of(self.granule)
+        {
+            return false;
+        }
+        let target = (self.base() + guest as usize) as *mut libc::c_void;
+        if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target, self.granule) } {
+            return false;
+        }
+        if unsafe {
+            libc::mprotect(
+                target,
+                self.granule,
+                libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 },
+            )
+        } == 0
+        {
+            return true;
+        }
+        // The caller must revoke/drop on failure, before any native execution.
+        false
+    }
+    /// Replace an alias with PROT_NONE and release its physical reference.
+    /// Failure requires dropping the reservation before releasing its loans.
+    pub fn revoke(&mut self, guest: u64) -> bool {
+        if guest >= self.size() as u64 || !(guest as usize).is_multiple_of(self.granule) {
+            return false;
+        }
+        let target = (self.base() + guest as usize) as *mut libc::c_void;
+        unsafe {
+            libc::mmap(
+                target,
+                self.granule,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                -1,
+                0,
+            ) == target
+        }
+    }
+}
+impl Drop for FastmemReservation {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.pointer.as_ptr().cast(), self.length);
+        }
+        USED.fetch_sub(self.length, Ordering::Relaxed);
+    }
+}
+
+/// Both offsets are relative to the immutable block's RX start.
+#[derive(Clone, Copy)]
+pub struct FastmemFault {
+    pub instruction: u32,
+    pub recovery: u32,
+}
+struct Table {
+    start: usize,
+    length: usize,
+    sites: Box<[FastmemFault]>,
+}
+struct Slot {
+    page: AtomicUsize,
+    table: AtomicPtr<Table>,
+}
+const SLOTS: usize = 16384;
+static TABLES: [Slot; SLOTS] = [const {
+    Slot {
+        page: AtomicUsize::new(0),
+        table: AtomicPtr::new(std::ptr::null_mut()),
+    }
+}; SLOTS];
+static PROBE: AtomicUsize = AtomicUsize::new(0);
+fn bucket(page: usize) -> usize {
+    (page >> 12).wrapping_mul(0x9e3779b97f4a7c15) & (SLOTS - 1)
+}
+
+pub struct FastmemCode {
+    slots: Vec<usize>,
+    _table: Box<Table>,
+}
+// SAFETY: publication is atomic, metadata immutable. The unsafe registration
+// contract requires each native entry to pin the owning token until return.
+unsafe impl Send for FastmemCode {}
+unsafe impl Sync for FastmemCode {}
+impl FastmemCode {
+    /// # Safety
+    /// Sites are exact faulting memory instructions and recovery stubs in this
+    /// live immutable code range. Every thread executing it retains this token
+    /// (typically via Arc<Block>). No other code may enter the registered range.
+    /// Drop only after all executions return, before unmapping or reusing RX VA.
+    pub unsafe fn register(
+        start: usize,
+        length: usize,
+        sites: &[FastmemFault],
+    ) -> std::io::Result<Self> {
+        if length == 0
+            || start.checked_add(length).is_none()
+            || sites.iter().any(|s| {
+                s.instruction as usize >= length
+                    || s.recovery as usize >= length
+                    || s.instruction % 4 != 0
+                    || s.recovery % 4 != 0
+            })
+            || sites
+                .windows(2)
+                .any(|s| s[0].instruction >= s[1].instruction)
+        {
+            return Err(std::io::Error::other("invalid fastmem recovery table"));
+        }
+        let mut result = Self {
+            slots: Vec::new(),
+            _table: Box::new(Table {
+                start,
+                length,
+                sites: sites.into(),
+            }),
+        };
+        let table = &mut *result._table as *mut Table;
+        for page in (start & !4095..=(start + length - 1) & !4095).step_by(4096) {
+            let first = bucket(page);
+            let Some((probe, slot)) =
+                (0..SLOTS)
+                    .map(|n| (n, (first + n) & (SLOTS - 1)))
+                    .find(|&(_, slot)| {
+                        TABLES[slot]
+                            .page
+                            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                            .is_ok()
+                    })
+            else {
+                return Err(std::io::Error::other("fastmem code registry full"));
+            };
+            result.slots.push(slot);
+            TABLES[slot].table.store(table, Ordering::Relaxed);
+            PROBE.fetch_max(probe + 1, Ordering::Release);
+            TABLES[slot].page.store(page, Ordering::Release);
+        }
+        Ok(result)
+    }
+}
+impl Drop for FastmemCode {
+    fn drop(&mut self) {
+        for &slot in &self.slots {
+            TABLES[slot].page.store(0, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn recovery(pc: usize) -> Option<usize> {
+    let page = pc & !4095;
+    let first = bucket(page);
+    for probe in 0..PROBE.load(Ordering::Acquire).min(SLOTS) {
+        let slot = &TABLES[(first + probe) & (SLOTS - 1)];
+        if slot.page.load(Ordering::Acquire) != page {
+            continue;
+        }
+        // SAFETY: an interrupted generated-code entry retains the owning Block,
+        // so its exact PC page cannot retire/recycle while this handler runs.
+        // Unrelated PCs cannot dereference these tables. Allocation/publication
+        // gives each registered 4KiB code page one owner, no overlapping blocks.
+        let table = unsafe { &*slot.table.load(Ordering::Relaxed) };
+        let offset = pc.wrapping_sub(table.start);
+        if offset >= table.length {
+            return None;
+        }
+        return table
+            .sites
+            .binary_search_by_key(&(offset as u32), |site| site.instruction)
+            .ok()
+            .map(|index| table.start + table.sites[index].recovery as usize);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_recovery_requires_exact_instruction_and_retires() {
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let start = page as usize;
+        let token = unsafe {
+            FastmemCode::register(
+                start,
+                4096,
+                &[FastmemFault {
+                    instruction: 12,
+                    recovery: 64,
+                }],
+            )
+        }
+        .unwrap();
+        assert_eq!(recovery(start + 12), Some(start + 64));
+        assert_eq!(recovery(start + 16), None);
+        drop(token);
+        assert_eq!(recovery(start + 12), None);
+        unsafe {
+            libc::munmap(page, 4096);
+        }
+    }
+}

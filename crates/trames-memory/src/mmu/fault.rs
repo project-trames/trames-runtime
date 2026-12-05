@@ -189,6 +189,22 @@ extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
             }
             let pc = context_pc(context);
             if !pc.is_null() {
+                #[cfg(all(
+                    feature = "native-code",
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "android")
+                ))]
+                if matches!(
+                    (signal, (*info).si_code),
+                    (libc::SIGSEGV, 1 | 2) | (libc::SIGBUS, 2)
+                ) && contains(address)
+                {
+                    if let Some(recovery) = crate::fastmem::recovery(*pc) {
+                        *context_register(context, 16) = address as u64;
+                        *pc = recovery;
+                        return;
+                    }
+                }
                 let recovery = super::access::recovery(*pc);
                 #[cfg(feature = "native-code")]
                 let native = if recovery.is_none() {

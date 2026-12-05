@@ -1,0 +1,25 @@
+[package]
+name = "trames-jit-v2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Android production / matching-ISA Linux development only. Apple and x86
+# compile the interpreter adapter even when a workspace enables this feature.
+native-aarch64 = ["trames-memory/native-code"]
+
+[dependencies]
+trames-engine = { path = "../trames-engine" }
+trames-execution = { path = "../trames-execution" }
+trames-interpreter = { path = "../trames-interpreter" }
+trames-memory = { path = "../trames-memory" }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dependencies]
+libc = "=0.2.190"
+
+[lints]
+workspace = true

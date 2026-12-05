@@ -32,9 +32,21 @@ pub fn host_mapping_granule() -> usize {
 mod locking;
 mod mapping_cleanup;
 pub use mapping_cleanup::{MappingCleanup, MappingCleanupStatus, MappingLease};
+#[cfg(all(
+    feature = "native-code",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+mod fastmem;
 mod mmu;
 #[cfg(feature = "native-code")]
 mod native_code;
+#[cfg(all(
+    feature = "native-code",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+pub use fastmem::{FastmemCode, FastmemFault, FastmemReservation};
 use mmu::PageBytes;
 #[cfg(feature = "native-code")]
 pub use native_code::{

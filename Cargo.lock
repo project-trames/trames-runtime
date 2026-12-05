@@ -1000,6 +1000,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trames-jit-v2"
+version = "1.3.0"
+dependencies = [
+ "libc",
+ "trames-engine",
+ "trames-execution",
+ "trames-interpreter",
+ "trames-memory",
+]
+
+[[package]]
 name = "trames-kernel"
 version = "1.3.0"
 dependencies = [
