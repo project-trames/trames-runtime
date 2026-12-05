@@ -30,7 +30,8 @@
     "trames-vfs",
     "trames-video",
     "trames-vulkan",
-    "trames-wayland"
+    "trames-wayland",
+    "trames-x86_64"
   ],
   "notice_copies": [],
   "packages": [
