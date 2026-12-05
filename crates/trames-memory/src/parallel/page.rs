@@ -649,17 +649,23 @@ impl MutablePage {
             )
     }
     pub(super) fn supports_raw(&self) -> bool {
-        // Raw byte loans/typed atomics require the actual initialized allocation.
-        // A read-only observer can resolve a logical zero dynamically instead.
+        self.supports_raw_geometry::<false>()
+    }
+    pub(super) fn supports_raw_atomic(&self) -> bool {
+        self.supports_raw_geometry::<true>()
+    }
+    fn supports_raw_geometry<const PENDING_ZERO: bool>(&self) -> bool {
+        // Byte loans require initialized storage. Typed atomics must select the
+        // raw backend even before zero materialization: publishing storage may
+        // admit a peer immediately, before the first operation has finished.
         self.supports_raw_read()
             && match self.storage() {
                 // The zero hint can change inside the initializer, before its
                 // OnceLock publishes storage. Never qualify the static ZERO
                 // fallback as writable raw bytes in that interval.
-                Bytes::Zero(zero) => zero
-                    .storage
-                    .get()
-                    .is_some_and(|bytes| (bytes.pointer() as usize).is_multiple_of(16)),
+                Bytes::Zero(zero) => zero.storage.get().map_or(PENDING_ZERO, |bytes| {
+                    (bytes.pointer() as usize).is_multiple_of(16)
+                }),
                 storage => (storage.as_ptr() as usize).is_multiple_of(16),
             }
     }
@@ -1325,7 +1331,7 @@ impl<'a> Guard<'a> {
             std::slice::from_raw_parts(self.page().storage().as_ptr().cast::<u8>().add(offset), len)
         }
     }
-    fn write_pointer(&mut self, offset: usize, len: usize) -> *mut u8 {
+    pub(in crate::parallel) fn write_pointer(&mut self, offset: usize, len: usize) -> *mut u8 {
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, len);
         self.page()

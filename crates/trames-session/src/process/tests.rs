@@ -2495,10 +2495,12 @@ fn native_workers_execute_shared_atomic_guest_loops_and_account_the_budget() {
         .unwrap();
     assert_eq!(exit.code, 0);
     assert_eq!(
-        k.processes.read(&1).memory.read_u64(0x8000).unwrap(),
-        100000
+        (
+            k.processes.read(&1).memory.read_u64(0x8000).unwrap(),
+            exit.instructions
+        ),
+        (100000, 300006)
     );
-    assert_eq!(exit.instructions, 300006);
     assert!(k.parallel_rounds > 0);
     assert!(k.parallel_memory.metrics.readonly_private_views > 0);
     // Without a startup barrier the host may schedule these finite tasks

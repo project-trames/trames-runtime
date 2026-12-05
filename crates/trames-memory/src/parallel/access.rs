@@ -1046,6 +1046,7 @@ impl CpuMemory for View {
             // Resolve and publish the existing write grant before LR; the
             // closed window then has no helper that can destroy its monitor.
             let (pointer, _) = self.raw_address(address, len, true).ok()?;
+            let pointer = pointer?;
             let clean = address & 0x00ff_ffff_ffff_ffff;
             let base = clean & !(PAGE_SIZE - 1);
             let cpu = (pointer as usize) - (clean - base) as usize;
@@ -1447,7 +1448,7 @@ impl CpuMemory for View {
     fn raw_concurrent(&self, address: u64) -> bool {
         self.frame(address & 0x00ff_ffff_ffff_ffff, Access::Read)
             .ok()
-            .is_some_and(|frame| self.raw_frame(frame))
+            .is_some_and(|frame| self.raw_atomic_frame(frame))
     }
     fn atomic_op(
         &mut self,

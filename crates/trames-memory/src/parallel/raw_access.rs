@@ -3,15 +3,24 @@
 use super::*;
 impl View {
     pub(super) fn raw_frame(&self, frame: &Frame) -> bool {
+        self.raw_frame_geometry::<false>(frame)
+    }
+    pub(super) fn raw_atomic_frame(&self, frame: &Frame) -> bool {
+        self.raw_frame_geometry::<true>(frame)
+    }
+    fn raw_frame_geometry<const ATOMIC: bool>(&self, frame: &Frame) -> bool {
         self.raw_enabled
             && frame.private_access & PrivateMode::Exclusive as u8 != 0
             && frame.direct
             && !frame.has_backing
             && !frame.permissions.execute
-            && frame
-                .bytes
-                .mutable()
-                .is_some_and(|page| page.supports_raw())
+            && frame.bytes.mutable().is_some_and(|page| {
+                if ATOMIC {
+                    page.supports_raw_atomic()
+                } else {
+                    page.supports_raw()
+                }
+            })
     }
     pub(super) fn retire_raw_page(&self, base: u64) {
         if let Some(writer) = self.raw_writes.borrow_mut().remove(&base) {
@@ -77,7 +86,7 @@ impl View {
         address: u64,
         len: usize,
         write: bool,
-    ) -> Result<(*mut u8, u128), MemoryError> {
+    ) -> Result<(Option<*mut u8>, u128), MemoryError> {
         let address = address & 0x00ff_ffff_ffff_ffff;
         if !matches!(len, 1 | 2 | 4 | 8 | 16) {
             return Err(MemoryError::InvalidRange);
@@ -91,21 +100,33 @@ impl View {
             if write { Access::Write } else { Access::Read },
         )?;
         let storage = frame.bytes.mutable().expect("raw physical allocation");
-        // Raw admission includes initialized resident bytes and excludes code,
-        // backing, monitors and external owners. LR pre-enrolls a possible SC
-        // grant so no metadata RMW intervenes between host LDXR and STXR.
+        // The frozen raw cohort excludes code, backing, software monitors and
+        // external owners. Actual bytes are prepared before host atomics. LR
+        // pre-enrolls a possible SC grant before establishing its host monitor.
         if write {
             self.ensure_resident(frame, address)?;
         }
+        let mut pointer = unsafe { storage.private_raw_base(true) };
+        if write && pointer.is_none() {
+            // Materialize canonical storage before the first host atomic. The
+            // old guarded read/modify/write must never overlap a peer that can
+            // already see the OnceLock-published allocation and use host RMWs.
+            let mut guard = self.frame_guard(frame, offset, len);
+            guard.write_pointer(offset, len);
+            pointer = unsafe { storage.private_raw_base(true) };
+        }
+        let token = (frame.bytes.identity as u128) << 64 | address as u128;
+        let Some(pointer) = pointer.filter(|p| (*p as usize).is_multiple_of(16)) else {
+            // LR on an untouched zero needs no resident allocation and must not
+            // install a software monitor in a raw cohort. A later SC can pay
+            // for storage, fail once, then retry on the actual host allocation.
+            return Ok((None, token));
+        };
         if frame.permissions.write {
             let entry = self.translations.entry(frame.base).get();
             self.grant_raw_write(frame, entry);
         }
-        let pointer = unsafe { storage.private_raw_base(false) }.expect("frozen canonical RAM");
-        Ok((
-            pointer.wrapping_add(offset),
-            (frame.bytes.identity as u128) << 64 | address as u128,
-        ))
+        Ok((Some(pointer.wrapping_add(offset)), token))
     }
     #[cfg(target_arch = "aarch64")]
     pub(super) fn raw_atomic(
@@ -116,6 +137,11 @@ impl View {
     ) -> Result<u128, MemoryError> {
         self.check(address, len, Access::Read)?;
         let (pointer, _) = self.raw_address(address, len, true)?;
+        let Some(pointer) = pointer else {
+            // An allocator with unsuitable alignment stays on the guarded
+            // backend after materialization; no raw byte capability is exported.
+            return self.atomic_op(address, len, operation);
+        };
         Ok(unsafe { crate::atomic::hardware::update(pointer, len, operation) }.0)
     }
     #[cfg(target_arch = "aarch64")]
@@ -125,6 +151,10 @@ impl View {
         out: &mut [u8],
     ) -> Result<u128, MemoryError> {
         let (pointer, token) = self.raw_address(address, out.len(), false)?;
+        let Some(pointer) = pointer else {
+            out.fill(0);
+            return Ok(token | (1 << 63));
+        };
         let value = unsafe { crate::atomic::hardware::load(pointer, out.len()) };
         out.copy_from_slice(&value.to_le_bytes()[..out.len()]);
         Ok(token)
@@ -140,6 +170,9 @@ impl View {
             return Ok(false);
         };
         let (pointer, current) = self.raw_address(address, bytes.len(), true)?;
+        let Some(pointer) = pointer else {
+            return Ok(false);
+        };
         if token != current {
             return Ok(false);
         }
@@ -154,6 +187,103 @@ impl View {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
+    fn zero_source() -> Memory {
+        let mut m = Memory::default();
+        m.map(0x10000, PAGE_SIZE * 256, Permissions::RW).unwrap();
+        m.anonymous
+            .containing(0x10000)
+            .unwrap()
+            .1
+            .store
+            .get(0x10000);
+        m
+    }
+    #[test]
+    fn first_zero_atomic_uses_the_same_backend_before_and_after_storage_publication() {
+        let mut m = zero_source();
+        let mut registry = Registry::default();
+        let mut a = m.parallel_view(&mut registry).unwrap();
+        let mut b = a.clone();
+        admit(&mut a, &mut b);
+        let page = a
+            .frame(0x10000, Access::Read)
+            .unwrap()
+            .bytes
+            .mutable()
+            .unwrap()
+            .clone();
+        assert!(page.unmaterialized_zero());
+        assert!(
+            !page.supports_raw(),
+            "no writable byte loan from static zero"
+        );
+        assert_eq!(m.resident_bytes(), 0);
+        assert_eq!(a.atomic_op(0x10000, 8, crate::AtomicOp::Add(1)).unwrap(), 0);
+        assert_eq!(b.atomic_op(0x10000, 8, crate::AtomicOp::Add(1)).unwrap(), 1);
+        assert!(page.supports_raw());
+        let locks = page.acquisitions();
+        for _ in 0..1000 {
+            a.atomic_op(0x10000, 8, crate::AtomicOp::Add(1)).unwrap();
+            b.atomic_op(0x10000, 8, crate::AtomicOp::Add(1)).unwrap();
+        }
+        assert_eq!(a.read_array::<8>(0x10000).unwrap(), 2002u64.to_le_bytes());
+        assert_eq!(
+            page.acquisitions(),
+            locks,
+            "warm host RMWs need no region lock"
+        );
+    }
+    #[test]
+    fn exclusive_zero_read_stays_unallocated_and_cannot_cross_to_a_software_monitor() {
+        let mut m = zero_source();
+        let mut a = m.parallel_view(&mut Default::default()).unwrap();
+        let mut b = a.clone();
+        admit(&mut a, &mut b);
+        let mut out = [0xff; 8];
+        let token = a.exclusive_read(0x10000, &mut out).unwrap();
+        assert_eq!(out, [0; 8]);
+        assert_eq!(m.resident_bytes(), 0);
+        b.atomic_op(0x10000, 8, crate::AtomicOp::Add(1)).unwrap();
+        assert!(!a
+            .exclusive_write(0x10000, &9u64.to_le_bytes(), Some(token))
+            .unwrap());
+        assert_eq!(a.read_array::<8>(0x10000).unwrap(), 1u64.to_le_bytes());
+        let page = a
+            .frame(0x10000, Access::Read)
+            .unwrap()
+            .bytes
+            .mutable()
+            .unwrap();
+        assert!(!page.has_reservations());
+    }
+    #[test]
+    fn first_exclusive_zero_store_can_retry_on_the_real_allocation_without_a_peer_writer() {
+        let mut m = zero_source();
+        let mut a = m.parallel_view(&mut Default::default()).unwrap();
+        let mut b = a.clone();
+        admit(&mut a, &mut b);
+        let mut out = [0; 8];
+        let token = a.exclusive_read(0x10000, &mut out).unwrap();
+        assert!(!a
+            .exclusive_write(0x10000, &7u64.to_le_bytes(), Some(token))
+            .unwrap());
+        assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
+        let mut stored = false;
+        for _ in 0..1024 {
+            let token = a.exclusive_read(0x10000, &mut out).unwrap();
+            if a.exclusive_write(0x10000, &7u64.to_le_bytes(), Some(token))
+                .unwrap()
+            {
+                stored = true;
+                break;
+            }
+        }
+        assert!(
+            stored,
+            "first materialization must not prevent LR/SC progress"
+        );
+        assert_eq!(a.read_array::<8>(0x10000).unwrap(), 7u64.to_le_bytes());
+    }
     fn source() -> Memory {
         let mut m = Memory::default();
         m.map(0x10000, PAGE_SIZE * 2, Permissions::RW).unwrap();
@@ -161,6 +291,7 @@ mod tests {
         m
     }
     fn admit(a: &mut View, b: &mut View) {
+        a.read_array::<8>(0x10000).unwrap();
         // SAFETY: the complete idle cohort and all roots are controlled here;
         // only typed atomics and raw ordinary access run until both Views drop.
         assert!(unsafe { View::try_shared_raw_epoch(&mut [a, b]) });

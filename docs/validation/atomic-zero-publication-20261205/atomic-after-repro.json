@@ -1,0 +1,7 @@
+{
+  "runs": 1000,
+  "failures": [],
+  "seconds": 13.969752708,
+  "workers": 4,
+  "binary": "/Users/main/dev/trames/target/amd64-research/build/debug/build/trames-core/4b016ae016ed4e9f/out/kernel_conformance-4b016ae016ed4e9f"
+}
