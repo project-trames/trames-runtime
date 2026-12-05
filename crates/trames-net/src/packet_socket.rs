@@ -197,7 +197,10 @@ impl Hub {
             state.packets = state.packets.wrapping_add(1);
             if enqueue {
                 state.bytes += length;
-                state.queue.push_back((bytes[..length].to_vec(), source));
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+                    .as_nanos().min(u128::from(u64::MAX)) as u64;
+                state.queue.push_back((bytes[..length].to_vec(), source, stamp));
             }
             if readable {
                 state.epoch = state.epoch.wrapping_add(1);
@@ -210,7 +213,8 @@ struct State {
     memberships: std::collections::BTreeMap<(u32, u16, [u8; 6]), u32>,
     index: u32,
     protocol: u16,
-    queue: VecDeque<(Vec<u8>, [u8; 20])>,
+    queue: VecDeque<(Vec<u8>, [u8; 20], u64)>,
+    last_packet_ns: Option<u64>,
     bytes: usize,
     buffer: usize,
     send_buffer: usize,
@@ -293,6 +297,7 @@ impl Socket {
                     index: 0,
                     protocol: (protocol as u16).swap_bytes(),
                     queue: VecDeque::new(),
+                    last_packet_ns: None,
                     bytes: 0,
                     buffer: MAX_BUFFER,
                     send_buffer: MAX_BUFFER,
@@ -433,13 +438,17 @@ impl Socket {
             .inject_frame(index, frame, Some(&self.receiver))?;
         Ok(bytes.len())
     }
+    pub fn last_packet_ns(&self) -> Result<u64> {
+        self.state.lock().last_packet_ns.ok_or(NetError(2))
+    }
     pub fn recv(&self, count: usize, flags: u32) -> Result<Received> {
         if flags & !(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) != 0 {
             return Err(NetError(95));
         }
         self.namespace.root_stack()?.fabric().tick();
         let mut s = self.state.lock();
-        let (packet, address) = s.queue.front().ok_or(NetError(11))?;
+        let (packet, address, stamp) = s.queue.front().ok_or(NetError(11))?;
+        let stamp = *stamp;
         let n = count.min(packet.len());
         let result = Received {
             netlink_address: None,
@@ -457,6 +466,7 @@ impl Socket {
             },
             truncated: n < packet.len(),
         };
+        s.last_packet_ns = Some(stamp);
         if flags & MSG_PEEK == 0 {
             s.bytes -= s.queue.pop_front().unwrap().0.len();
         }

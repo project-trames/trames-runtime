@@ -441,3 +441,21 @@ fn persistent_tun_reopens_without_stale_packets_and_uses_live_mtu() {
     drop(other);
     assert!(network.devices().iter().all(|d| d.index != index));
 }
+
+#[test]
+fn packet_ioctl_stamp_belongs_to_the_received_datagram_including_peeks() {
+    let net = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+    let socket = net.socket(17, 2, 0x0800u16.to_be() as u32).unwrap();
+    let peer = crate::packet_socket::address(1, 0x800, 0, [0; 6]);
+    assert_eq!(socket.last_packet_ns(), Err(NetError(2)));
+    socket.send_bytes(&[0x61; 32], 0, Some(&peer)).unwrap();
+    assert_eq!(socket.last_packet_ns(), Err(NetError(2)), "capture alone is not recv");
+    socket.recv(8, MSG_PEEK | MSG_DONTWAIT).unwrap();
+    let stamp = socket.last_packet_ns().unwrap();
+    assert!(stamp > 0);
+    std::thread::sleep(Duration::from_millis(2));
+    socket.recv(8, MSG_PEEK | MSG_DONTWAIT).unwrap();
+    assert_eq!(socket.last_packet_ns(), Ok(stamp));
+    socket.recv(32, MSG_DONTWAIT).unwrap();
+    assert_eq!(socket.last_packet_ns(), Ok(stamp));
+}
