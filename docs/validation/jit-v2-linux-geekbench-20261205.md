@@ -3,7 +3,7 @@
 Started 2026-12-05, Asia/Hong_Kong. The owner requested moving Geekbench
 debugging from Android to the existing matching-ISA AArch64 Linux VM, then
 migrating the complete audited FP/SIMD tables instead of adding individual hot
-opcodes. The final complete run is in progress; no score is claimed here yet.
+opcodes. Complete retries remain diagnostic; no score is claimed here yet.
 
 ## Execution and inputs
 
@@ -119,6 +119,33 @@ source words. A cross-page overlapping-source regression verifies that a later
 rewrite is rejected. This changes neither invalidation boundaries nor generated
 instruction checks.
 
+## Multi-core bulk publication regression
+
+The native-capability-profile retry completed every single-core workload, then
+spent over ten minutes in Multi-Core / HTML5 Browser. It was stopped after
+50m52s to repair a newly measured bottleneck; it has no complete score. One
+five-second host perf sample during that stage collected 489 user CPU samples,
+none lost. **97.96%** is in Anonymous range lookup/get_inner/frame_slow, with the
+caller chain **Arena::sync -> View::mark_hardware_write**. The full sample and
+caller report are retained. This retry includes host sampling and is not an
+unprofiled score.
+
+`hardware_writes` changes at joined dirty publication. Arena sync formerly
+replayed every writable resident page through frame lookup after each such
+join, even for private canonical RAM. Large heaps make this proportional to all
+resident pages while holding the shared Arena lock, serializing workers.
+
+The repair classifies writable bindings using the existing
+`HardwareWriteFrame::needs_publication` API at cold admission. Private bindings
+maintain one count and use the existing VM dirty bit once per sync. Only shared
+provider pages requiring publication remain in the per-page replay set.
+Mapping/COW generation changes still validate the affected bindings and refresh
+publication membership. A dirty-only join skips mapping traversal entirely.
+Revocation removes membership along with its binding. Generated instructions
+and memory/borrow permissions are unchanged. The existing 1000-cohort LL/SC,
+fork/protect/unmap and SMC tests, full differential suite and Clippy pass.
+Android native/profile cargo check passes; unchanged Apple results are reused.
+
 ## Validation and evidence
 
 - AArch64 Linux: **35 native unit tests**, **43 differential tests**, and
@@ -145,6 +172,6 @@ The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated
 histograms and the disposable Linux harness sources. Diagnostic builds enable
 `profile-fallbacks`; the final complete run disables both that feature and
-syscall tracing. Compilation/profiling is stopped during that run. Cooperative
+syscall tracing. The complete scoring retry stops compilation and profiling during the run. Cooperative
 `native_instructions` remains zero by design, and must not be read as an exact
 retirement count. Final score/outcome will be added when the full run ends.

@@ -535,3 +535,7 @@ Bail-Out 路径将全部 guest 状态刷回 `Aarch64State`，调用 `trames_inte
 auxv 与 `/proc/cpuinfo` 使用同一份冷路径缓存配置，避免 libc 选择仅软件实现的
 MOPS 等扩展。静态 FP/NEON/Crypto 编码表按宿主能力在编译时放行；不在生成热边
 探测能力。未知代码页仍按字节验证，源指令在发布时按页排序去重，避免逐指令哈希。
+
+共享 Arena 的 joined dirty 交接按既有 `HardwareWriteFrame` 分类维护写入发布集合：
+私有常驻 RAM 每轮只发布一次 VM dirty 位，只有共享 provider 页保留逐页发布；
+仅映射/COW 版本变化才重新校验受影响 binding。不得在每个 dirty 轮次扫描整个私有堆。

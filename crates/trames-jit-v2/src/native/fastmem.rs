@@ -8,6 +8,7 @@ struct Resident {
     mapping: Arc<FastmemMapping>,
     info: Vec<HardwarePageInfo>,
     write: bool,
+    private_writes: bool,
 }
 use trames_memory::{CpuMemory, FastmemReservation, PageWriter, PAGE_SIZE};
 
@@ -18,6 +19,10 @@ pub struct Arena {
     writers: Vec<PageWriter>,
     resident: HashMap<u64, Resident>,
     version: Option<(u64, u64, u64)>,
+    private_writers: usize,
+    // Only providers requiring per-page publication live here. Canonical
+    // private RAM uses the existing one-bit VM publication, as hardware MMUs do.
+    publications: HashMap<u64, Vec<u64>>,
     allocator: FastmemAllocator,
 }
 impl Arena {
@@ -31,6 +36,8 @@ impl Arena {
             writers: Vec::new(),
             resident: HashMap::new(),
             version: None,
+            private_writers: 0,
+            publications: HashMap::new(),
             allocator: FastmemAllocator::default(),
         })
     }
@@ -136,11 +143,12 @@ impl Arena {
             if old.0 != now.0 {
                 self.clear_resident();
                 self.allocator.clear();
-            } else {
+            } else if old.1 != now.1 {
                 let ranges = view
                     .hardware_mapping_ranges(old.1)
                     .map(|r| r.collect::<Vec<_>>());
                 let mut revoked = Vec::new();
+                let mut retained_writers = Vec::new();
                 for (&page, binding) in &self.resident {
                     if ranges.as_ref().is_some_and(|ranges| {
                         !ranges.iter().any(|r| {
@@ -156,16 +164,22 @@ impl Arena {
                     });
                     if !same {
                         revoked.push(page);
+                    } else if binding.write {
+                        retained_writers.push(page);
                     }
                 }
                 self.revoke_resident(revoked);
+                for page in retained_writers {
+                    self.refresh_publication(view, page);
+                }
             }
         }
-        for (&page, binding) in &self.resident {
-            if binding.write {
-                for i in 0..binding.info.len() {
-                    let _ = view.mark_hardware_write(page + i as u64 * PAGE_SIZE);
-                }
+        if self.private_writers != 0 {
+            view.mark_hardware_private_writes();
+        }
+        for pages in self.publications.values() {
+            for &page in pages {
+                let _ = view.mark_hardware_write(page);
             }
         }
         self.version = Some(now);
@@ -235,7 +249,7 @@ impl Arena {
         let Some(base) = self.base() else {
             return false;
         };
-        self.resident.remove(&guest); // Only replace this granule's old read grant.
+        self.remove_resident(guest); // Only replace this granule's old read grant.
         let Some(mapping) = (unsafe { native.bind(storage.clone(), base + guest as usize, write) })
         else {
             return false;
@@ -246,9 +260,40 @@ impl Arena {
                 mapping,
                 info: infos,
                 write,
+                private_writes: false,
             },
         );
+        if write {
+            self.refresh_publication(view, guest);
+        }
         true
+    }
+    fn refresh_publication(&mut self, view: &trames_memory::parallel::View, guest: u64) {
+        let binding = self.resident.get_mut(&guest).unwrap();
+        self.private_writers -= usize::from(binding.private_writes);
+        binding.private_writes = false;
+        let mut publications = Vec::new();
+        for i in 0..binding.info.len() {
+            let page = guest + i as u64 * PAGE_SIZE;
+            match view.hardware_write_frame(page) {
+                Ok(token) if !token.needs_publication() => binding.private_writes = true,
+                // Keep the original fresh-page path for shared providers and
+                // exceptional admission failures; never omit their publication.
+                _ => publications.push(page),
+            }
+        }
+        self.private_writers += usize::from(binding.private_writes);
+        if publications.is_empty() {
+            self.publications.remove(&guest);
+        } else {
+            self.publications.insert(guest, publications);
+        }
+    }
+    fn remove_resident(&mut self, guest: u64) {
+        if let Some(binding) = self.resident.remove(&guest) {
+            self.private_writers -= usize::from(binding.private_writes);
+        }
+        self.publications.remove(&guest);
     }
     pub fn clear(&mut self) {
         let mut pages: Vec<_> = self.projected.keys().copied().collect();
@@ -277,7 +322,7 @@ impl Arena {
         // predecessor. Only the cold set of revoked pages is sorted.
         pages.sort_unstable();
         for page in pages {
-            self.resident.remove(&page);
+            self.remove_resident(page);
         }
     }
 }
@@ -324,6 +369,7 @@ mod tests {
                     mapping,
                     info: Vec::new(),
                     write: false,
+                    private_writes: false,
                 },
             );
         }

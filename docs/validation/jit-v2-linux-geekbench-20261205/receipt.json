@@ -28,7 +28,7 @@
     "crates/trames-jit-v2/src/native/emit/system_ops.rs": "e302eabaec2e3c0817617e0c755df926b124920a801c2603e6a7607d0fd1da3b",
     "crates/trames-jit-v2/src/native/emit/vector_encoding_tests.rs": "8531b54ecf6c5dbae3aa6f0f2138161b94b4a471b687f78295f2f7042f88320d",
     "crates/trames-jit-v2/src/native/emit/vector_ops.rs": "9ab48dacebbde8f9e719e447454222541c98a9855d5eaac4e18cc60e07407bc8",
-    "crates/trames-jit-v2/src/native/fastmem.rs": "0d7107999990c08f4e58c09b6f3373b128ff192f307de417cf3d741f81c0ec6b",
+    "crates/trames-jit-v2/src/native/fastmem.rs": "d66549f850abd4b56eae9a939197d6583b9f7f35e5339467a18fed0ff9144884",
     "crates/trames-jit-v2/src/native/features.rs": "67ea582e99ff168c989e0e875cc05a836e83181bce9560ce4169db73c43bdb1d",
     "crates/trames-jit-v2/src/native/mod.rs": "0f58e86a709f113f1e1439a7ddc2c4b154c9bd57192e9be2b06389f86d274e14",
     "crates/trames-jit-v2/src/native/shared_tests.rs": "f1e6367588a08dddb4aa39d3efb9178baeb648c3d30f3292c92bf9873a54fa67",
@@ -40,5 +40,14 @@
     "crates/trames-memory/src/parallel/page.rs": "052b5bf71feb3118274e486a7360539bb366fa4ebf2570ceee173413923fdb7d"
   },
   "native_guest_profile": "host HWCAP/HWCAP2 intersect reference ceiling; shared auxv/procfs profile",
-  "final_run_timeout_seconds": 7200
+  "final_run_timeout_seconds": 7200,
+  "native_profile_retry": {
+    "outcome": "stopped for measured bulk publication repair",
+    "single_core": "all workloads completed",
+    "last_stage": "Multi-Core / HTML5 Browser",
+    "wall_seconds": 3052.752,
+    "host_perf_samples": 489,
+    "host_perf_seconds": 5,
+    "score": null
+  }
 }
