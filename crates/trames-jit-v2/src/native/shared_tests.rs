@@ -222,6 +222,53 @@ fn checked_exclusive_revokes_existing_native_aliases() {
 }
 
 #[test]
+fn completed_software_exclusives_do_not_poison_native_stack_pages() {
+    let mut memory = memory(&[0xf9400001, 0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut native = memory.parallel_view(&mut registry).unwrap();
+    let mut checked = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut native);
+    Cpu::prepare_hardware_view(&mut checked);
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, 0x20000);
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    for expected in 0..100 {
+        let token = checked.exclusive_read(0x20000, &mut [0; 8]).unwrap();
+        cpu.set_pc(0x10000);
+        engine.stats = Default::default();
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut native, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(cpu.x(1), expected);
+        assert_eq!(engine.stats.fallback_instructions, 0);
+        // Even a read-only native handoff invalidates the old software token.
+        assert!(!checked
+            .exclusive_write(0x20000, &999u64.to_le_bytes(), Some(token))
+            .unwrap());
+        let token = checked.exclusive_read(0x20000, &mut [0; 8]).unwrap();
+        assert!(checked
+            .exclusive_write(0x20000, &(expected + 1).to_le_bytes(), Some(token))
+            .unwrap());
+    }
+    cpu.set_pc(0x10000);
+    cpu.run_cooperative(&mut engine, &mut native, u64::MAX);
+    assert_eq!(cpu.x(1), 100);
+    let faults = engine.stats.fastmem_faults;
+    for _ in 0..100 {
+        cpu.set_pc(0x10000);
+        cpu.run_cooperative(&mut engine, &mut native, u64::MAX);
+    }
+    assert_eq!(
+        engine.stats.fastmem_faults, faults,
+        "resident page must stay native"
+    );
+    assert_eq!(engine.stats.fallback_instructions, 0);
+}
+
+#[test]
 fn shared_publication_and_llsc_stress_1000_cohorts() {
     for _ in 0..1000 {
         concurrent_increment(

@@ -80,7 +80,8 @@ impl LinuxMemoryAbi for Aarch64Abi {
             .is_some_and(|end| end <= memory.va_limit())
             && memory.is_free(address, len)
     }
-    // Retain the original ARM cursor/failure behavior, including no wraparound.
+    // Retain the legacy ARM cursor policy for the full address space. A small
+    // JIT layout must recycle holes once its upward cursor reaches the end.
     fn find_mapping(memory: &Memory, start: u64, len: u64, _: u64) -> Option<u64> {
         // Keep legacy placement unchanged unless the caller opted into a
         // smaller JIT address space. Its reservation cursor lives in the upper
@@ -91,7 +92,11 @@ impl LinuxMemoryAbi for Aarch64Abi {
             } else {
                 start
             };
-        memory.find_free(start, len)
+        memory.find_free(start, len).or_else(|| {
+            (memory.va_limit() < trames_memory::ADDRESS_LIMIT && start != 0x1000_0000)
+                .then(|| memory.find_free(0x1000_0000, len))
+                .flatten()
+        })
     }
 }
 impl LinuxMemoryAbi for X86_64Abi {

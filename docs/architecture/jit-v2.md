@@ -204,6 +204,7 @@ Android App 进程内同时运行着 ART（Android Runtime），ART 依赖 `SIGS
 - **硬件 LL/SC（`LDXR`/`STXR`/`LDAXR`/`STLXR`）**：
   - Fastmem 翻译序列仅使用寄存器 ALU 指令（`ubfx`/`cbnz`/`add`），**在 `LDXR` 与 `STXR` 之间零额外内存访存**，不会打断 CPU 本地 exclusive monitor，因此可以直接发射硬件 `LDXR`/`STXR`！
   - 仅当某页无法投影进 Fastmem（如 16 KiB 混合权限页或特殊 backing）时，才会触发 `SIGSEGV` 退回软件 exclusive monitor；此时该页在 Arena 中保持 `PROT_NONE`，保证同页上的普通写也会经过同一软件路径，避免出现硬件/软件混用 monitor 协议的不一致。
+  - 软件 monitor 的历史存在不能永久禁止该页恢复 Fastmem。冷导出持有整张逻辑页的 region/host-borrow guard，使此前的软件 reservation token 全部失效，再归还该 subpage 的硬件访问权；后续软件 reservation 每次重新撤销原生别名。STXR 允许因该交接而失败，保留中的本 CPU 软件 LL/SC 窗口仍完整走参考路径，避免自身每次 SC 都被交接打断。16 KiB 宿主页用每个 4 KiB subpage 独立的所有权 bit；全部归还后才允许整 granule 激活，普通生成访存不增加锁、版本计数或检查。
 - **Host Borrow / `fork` / `mprotect` / `munmap` / `mremap` 的 Revoke 边界**：
   - **常态内核访存**：`user_copy` 等常规 syscall 拷贝优先走 `trames-memory` 无 Rust slice 的 raw/atomic 字节拷贝（`copy_read`/`copy_write`），与运行中的 Fastmem 线程直接并发，**无需停顿或 revoke**。
   - **需要映射变更或独占 Rust `&mut [u8]` 借用时**（`munmap`、`mprotect` 降权、`mremap`、`fork` 建立 COW、需要借出 `&mut [u8]` 的原生回调）：
@@ -398,6 +399,7 @@ Android `untrusted_app` 的 SELinux 策略通常**禁止 `memfd` 映射为 `PROT
 - **每个 worker 独占一张表**，不随 Cpu task 在 worker 间传递；共享的是 RX CodeCache。仅当前 worker 在退出生成代码后的冷路径更新自己的 tag/target；信号处理器和其他 worker 不写此表。因此 `ldp` 不需要跨字段原子性，也无需在 IBTC 查询上增加原子、锁或间接描述符加载。
 - 换 VM、代码代际/SMC epoch 变化、代码回收时，在重新进入 JIT 前由所有者清空本表；当前执行期保留被引用代码代际。共享失效通知仍由既有 epoch/stop/safepoint 协议处理，不能从其他线程直接清除本 worker 的表，也不能把 worker 私有表当成无需失效协议的缓存。未命中项使用不可匹配的无效 tag 和常驻 miss stub，不能允许零地址命中后跳空指针。
 - 每条目 16 字节：`struct IbtcEntry { guest_pc: u64, host_target: usize }`，总大小 64 KiB；私有表避免并发写入和跨核争用，实际 L1/L2 驻留依宿主缓存容量测量。
+- Rust 回退后的冷分发也先查询该表，命中时跳过共享 `Mutex<HashMap>`；另用 4 KiB worker 私有标记区记录空 BAIL 入口。Rust 冷边比较代码池代际 ID，并持有该代全部 publication 的 `Arc`，代际变化才清表；生成代码的 16-byte 条目和查询序列不变。
 - 内联查找序列（7 条指令，不破坏 NZCV）：
   ```asm
   ldr  x17, [x28, #ibtc]
@@ -444,7 +446,8 @@ Android `untrusted_app` 的 SELinux 策略通常**禁止 `memfd` 映射为 `PROT
 | `MRS CNTVCT_EL0` / `CNTFRQ_EL0` | 直通宿主 `mrs`（保持与 `Cpu::clock_sample()` 同域）。 |
 | `MRS/MSR FPCR` / `FPSR` | 确保 `fp_active == 1` 后直通并同步 `Context` 掩码字段。 |
 | `DC ZVA` | 经 Fastmem 校验后展开缓存行对齐清零（或直通宿主 `dc zva` 当行宽一致时）。 |
-| `DMB` / `DSB` / `ISB` / `NOP` / `YIELD` / `HINT` | 原样直通宿主指令。 |
+| `DMB` / `DSB` / `ISB` | 执行宿主对应的显式屏障。 |
+| `NOP` / `YIELD` / `HINT` / guest `BTI` / `PRFM` / `PRFUM` | 按既有 guest profile 的可忽略提示语义编译为 NOP；不执行 guest PAC/GCS 等宿主控制 HINT，也不为预取获取内存权限或投影。 |
 | 短无条件跳转合并 | 编译块时若遇到短距离无条件静态 `B`（非回边且当前块指令数 < 64），直接沿目标内联解码，消除无谓跳转。 |
 
 ### 6.3 精确 Bail-Out 边界（解释器兜底）
@@ -527,3 +530,8 @@ Bail-Out 路径将全部 guest 状态刷回 `Aarch64State`，调用 `trames_inte
   - 将 Android 产品构建切换至 `trames-jit-v2`（或重命名为 `trames-jit`），跑通完整 Android 产物构建与真机端到端 smoke；
   - 完整移除旧版 `trames-jit` 的 33,100 行代码及相关废弃标志位（`regions`、`memory_groups`、`index_spans`、`shared_batches` 等），更新 `runtime/docs/architecture/` 索引与 paired pin。
 - **回滚策略**：M1–M3 期间旧 `trames-jit` 保持未改动；M4 切流通过单个配对 Runtime/产品 commit 实现，如发现回归可按 paired pin 整提交回退，无持久化格式或磁盘 ABI 变更。
+
+原生 CPU 的运行期扩展宣告取宿主 HWCAP/HWCAP2 与参考 CPU 上限的交集，
+auxv 与 `/proc/cpuinfo` 使用同一份冷路径缓存配置，避免 libc 选择仅软件实现的
+MOPS 等扩展。静态 FP/NEON/Crypto 编码表按宿主能力在编译时放行；不在生成热边
+探测能力。未知代码页仍按字节验证，源指令在发布时按页排序去重，避免逐指令哈希。

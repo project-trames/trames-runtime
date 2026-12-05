@@ -1,0 +1,44 @@
+{
+  "runtime_base": "f363aaef4b0d850e9ba032c498c3173f9e1143e0",
+  "decoder_source": "8906cbde90082056ebf288d4b38b11a7179979b5",
+  "fixture": {
+    "geekbench_version": "6.7.1 Linux ARM64 Preview",
+    "official_archive_sha256": "6e59acb83e6dea3671e2e295365fc37c40fdd280cdbddd50acf248910e14a0e3",
+    "original_inputs": {
+      "geekbench.plar": "892b4688411749dfabe9ef5290b643c7991365712501b894be9cfcb58429b527",
+      "geekbench6": "73ceafda276e6cd03709b333899742d8812dc05e2ee9c3a32591009b70cfc0ff",
+      "geekbench_aarch64": "2ab486aa545c2a62ad3debf53d6412d2eba0a189d6daf6dec213af2d89b247e5",
+      "geekbench-workload.plar": "41dfde1c9ea9b682e986608ba0bb7ad9e12ecbe5b957b76b978928b3415cede5"
+    },
+    "combined_fixture_bytes": 236805610,
+    "combined_fixture_sha256": "11fbb669976a5c86d88b67647fa66831996b5ee316a95ae2a1b33fc57545ea07",
+    "debian_sha256": "2b70e040f7d132c8d366ee0223462552686510fb372ea5a83822973c30f19e36"
+  },
+  "host": "Lima/VZ AArch64 Linux, six vCPUs, 4 KiB host pages, 8 GiB VM RAM",
+  "guest": "Debian 13, six guest CPUs, 4096 MiB memory profile",
+  "final_score": null,
+  "final_build_profile_fallbacks": false,
+  "final_build_syscall_trace": false,
+  "source_hashes": {
+    "crates/trames-jit-v2/src/lib.rs": "bac500035cc7047ab5ee200771cc3fe8d37081202059dd0898a5999a19e41515",
+    "crates/trames-jit-v2/src/native/code_cache.rs": "beacef35e21fae0a4df8eaad3f7c0195c5006a1668444802f68c4fb5752dfd37",
+    "crates/trames-jit-v2/src/native/emit.rs": "9bbc7e88d2226054ff98bc30f697981c3d4be784004fce1e9b267d1d4fb91d15",
+    "crates/trames-jit-v2/src/native/emit/arithmetic_ops.rs": "0193d084ea5da0491122fb1ca0763889bfa3f3209e41c3a224457f508eb56829",
+    "crates/trames-jit-v2/src/native/emit/atomic.rs": "63dddb3aeabc031446749a36d09abc04c53d1fd2525f4a4a6522ec7aa09aba54",
+    "crates/trames-jit-v2/src/native/emit/system_ops.rs": "e302eabaec2e3c0817617e0c755df926b124920a801c2603e6a7607d0fd1da3b",
+    "crates/trames-jit-v2/src/native/emit/vector_encoding_tests.rs": "8531b54ecf6c5dbae3aa6f0f2138161b94b4a471b687f78295f2f7042f88320d",
+    "crates/trames-jit-v2/src/native/emit/vector_ops.rs": "9ab48dacebbde8f9e719e447454222541c98a9855d5eaac4e18cc60e07407bc8",
+    "crates/trames-jit-v2/src/native/fastmem.rs": "0d7107999990c08f4e58c09b6f3373b128ff192f307de417cf3d741f81c0ec6b",
+    "crates/trames-jit-v2/src/native/features.rs": "67ea582e99ff168c989e0e875cc05a836e83181bce9560ce4169db73c43bdb1d",
+    "crates/trames-jit-v2/src/native/mod.rs": "0f58e86a709f113f1e1439a7ddc2c4b154c9bd57192e9be2b06389f86d274e14",
+    "crates/trames-jit-v2/src/native/shared_tests.rs": "f1e6367588a08dddb4aa39d3efb9178baeb648c3d30f3292c92bf9873a54fa67",
+    "crates/trames-jit-v2/tests/differential.rs": "1d3fcd9264872f032aec27f7b897418b389b9f4b61d60df11b839d72d6939909",
+    "crates/trames-linux/src/memory_abi.rs": "7728ff21ac45b9ab526b2262188d912016a3e782313b7eaad54b03477360c0a1",
+    "crates/trames-linux/src/state.rs": "fc6b2e70823a8b62a8617467736f6c03d7f1e4e1dab9d60cba96bebc8feccd4f",
+    "crates/trames-memory/src/fastmem_storage.rs": "ccfe7430134a25eab05d4653797785852fd1601986556b89889802201a2a9250",
+    "crates/trames-memory/src/parallel/hardware.rs": "ab88e0ab7cb280e1854dc6713781115bbd8b21441523895cc5dd9b2acdf95d80",
+    "crates/trames-memory/src/parallel/page.rs": "052b5bf71feb3118274e486a7360539bb366fa4ebf2570ceee173413923fdb7d"
+  },
+  "native_guest_profile": "host HWCAP/HWCAP2 intersect reference ceiling; shared auxv/procfs profile",
+  "final_run_timeout_seconds": 7200
+}

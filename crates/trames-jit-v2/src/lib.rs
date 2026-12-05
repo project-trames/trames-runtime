@@ -40,6 +40,10 @@ pub struct Engine {
     statistics: bool,
     #[cfg(feature = "profile-fallbacks")]
     fallbacks: std::collections::HashMap<(u64, u32), u64>,
+    #[cfg(feature = "profile-fallbacks")]
+    faults: std::collections::HashMap<(u64, u64, u32, bool), u64>,
+    #[cfg(feature = "profile-fallbacks")]
+    projection_failures: std::collections::HashMap<(u64, u64, bool, u8), u64>,
     pub stats: Stats,
     #[cfg(all(
         feature = "native-aarch64",
@@ -57,6 +61,9 @@ pub struct Stats {
     pub fallback_instructions: u64,
     pub fastmem_faults: u64,
     pub fastmem_projections: u64,
+    pub fastmem_projection_failures: u64,
+    pub ibtc_hits: u64,
+    pub cache_lookups: u64,
 }
 impl Engine {
     pub fn set_statistics(&mut self, enabled: bool) {
@@ -151,7 +158,7 @@ impl Registers for Cpu {
 
 impl Backend for Cpu {
     type Engine = Engine;
-    // Unsupported native extensions use the reference engine's software model.
+    // Constants retain the reference ceiling; native runtime hooks use host caps.
     const FEATURES: Features = <trames_interpreter::Cpu as Backend>::FEATURES;
     const FEATURE_NAMES: &'static str = <trames_interpreter::Cpu as Backend>::FEATURE_NAMES;
     const VA_LIMIT: u64 = if NATIVE_COMPILED {
@@ -160,6 +167,23 @@ impl Backend for Cpu {
         trames_memory::ADDRESS_LIMIT
     };
     const EXACT_INSTRUCTIONS: bool = false;
+    #[cfg(all(
+        feature = "native-aarch64",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    fn features() -> Features {
+        native::features::profile().allowed
+    }
+    #[cfg(all(
+        feature = "native-aarch64",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    fn feature_names() -> &'static str {
+        &native::features::profile().names
+    }
+
     fn prepare_hardware_memory(
         _: &mut Memory,
         registry: &mut trames_memory::parallel::Registry,
@@ -326,6 +350,17 @@ impl Backend for Cpu {
 #[cfg(feature = "profile-fallbacks")]
 impl Drop for Engine {
     fn drop(&mut self) {
+        eprintln!("JIT2_STATS {:?}", self.stats);
+        let mut faults: Vec<_> = self.faults.iter().collect();
+        faults.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(**count));
+        for (&(pc, page, word, write), &count) in faults.into_iter().take(64) {
+            eprintln!("JIT2_FASTMEM {pc:x} {page:x} {word:08x} {write} {count}");
+        }
+        let mut rejected: Vec<_> = self.projection_failures.iter().collect();
+        rejected.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(**count));
+        for (&(pc, page, write, flags), &count) in rejected.into_iter().take(64) {
+            eprintln!("JIT2_PROJECT_REJECT {pc:x} {page:x} {write} {flags:02x} {count}");
+        }
         for (&(pc, word), &count) in &self.fallbacks {
             eprintln!("JIT2_FALLBACK {pc:x} {word:08x} {count}");
         }

@@ -367,6 +367,22 @@ impl MutablePage {
         let regions = self.lock_regions(u64::MAX);
         if let Bytes::Hardware(storage) = self.storage() {
             if storage.is_live() {
+                #[cfg(all(
+                    feature = "native-code",
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "android")
+                ))]
+                if let Some(native) = storage.fastmem_storage() {
+                    if native.has_software_exclusives() {
+                        let mut guard = regions.into_bytes();
+                        self.invalidate_hardware_reservations(&mut guard);
+                        // SAFETY: the full page/host guard excludes new tokens;
+                        // its complete monitor reset precedes reactivation.
+                        unsafe {
+                            native.resume_hardware_after_invalidation();
+                        }
+                    }
+                }
                 return Ok(storage.clone());
             }
         }
@@ -419,6 +435,16 @@ impl MutablePage {
             }
         };
         assert!(!storage.pointer().is_null());
+        #[cfg(all(
+            feature = "native-code",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if storage.fastmem_storage().is_some() {
+            // Tokens issued before the first migration must also fail once
+            // native stores stop maintaining the software version rows.
+            self.invalidate_hardware_reservations(&mut guard);
+        }
         // SAFETY: the full byte lock excludes guarded byte actors; the caller
         // has retired MMU aliases. Pinned raw observers retain the old Bytes.
         self.unmaterialized.store(false, Ordering::Relaxed);
@@ -617,6 +643,30 @@ impl MutablePage {
         // The byte-region guard owns the first-monitor handoff. A disjoint
         // initializer cannot reserve this writer's bytes; no acquire is needed.
         !self.unmonitored.load(Ordering::Relaxed)
+    }
+    pub(super) fn has_hardware_reservations(&self) -> bool {
+        #[cfg(all(
+            feature = "native-code",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if let Bytes::Hardware(storage) = self.storage() {
+            if let Some(native) = storage.fastmem_storage() {
+                return native.has_software_exclusives();
+            }
+        }
+        self.has_reservations()
+    }
+    #[cfg(all(
+        feature = "native-code",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    fn invalidate_hardware_reservations(&self, guard: &mut Guard<'_>) {
+        if self.has_reservations() {
+            let version = self.version.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            guard.invalidate(0, PAGE, version);
+        }
     }
     pub(crate) fn changed(&self, guard: &mut Guard<'_>, offset: usize, len: usize) {
         self.observed_write();
@@ -1380,19 +1430,19 @@ impl<'a> Guard<'a> {
             .external_revision
             .as_ref()
             .map_or(0, |v| v.load(Ordering::Relaxed));
-        let rows = self.page().reservations.get_or_init(|| {
-            #[cfg(all(
-                feature = "native-code",
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "android")
-            ))]
-            if let Bytes::Hardware(storage) = self.page().storage() {
-                if let Some(native) = storage.fastmem_storage() {
-                    // The region/host-borrow guard is still held. No native
-                    // alias may resume after this software monitor is installed.
-                    native.use_software_exclusives();
-                }
+        #[cfg(all(
+            feature = "native-code",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if let Bytes::Hardware(storage) = self.page().storage() {
+            if let Some(native) = storage.fastmem_storage() {
+                // Every new software reservation reacquires the page, even
+                // when its version table predates a native ownership epoch.
+                native.use_software_exclusives();
             }
+        }
+        let rows = self.page().reservations.get_or_init(|| {
             // Same-region writers hold the same guard. They either finish
             // before this first reservation, or observe revocation after their
             // acquire. Disjoint initialization cannot monitor their bytes.

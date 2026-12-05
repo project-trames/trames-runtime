@@ -75,9 +75,18 @@ struct Publication {
     _fixups: Option<trames_memory::FastmemCode>,
     _owner: Arc<Chunk>,
 }
-#[derive(Default)]
 pub(super) struct Generation {
+    pub id: usize,
     publications: Mutex<Vec<Arc<Publication>>>,
+}
+impl Default for Generation {
+    fn default() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            publications: Mutex::default(),
+        }
+    }
 }
 pub struct Block {
     pub generation: Arc<Generation>,
@@ -93,6 +102,13 @@ pub struct Compiled {
 }
 type PageIdentity = ((u64, u64, u64), (u64, u64, u64));
 #[derive(Default)]
+struct CodePage {
+    proof: Option<PageIdentity>,
+    // Sorted, unique source words. Unknown providers must still validate bytes,
+    // but need neither a hash lookup per instruction nor overlapping rechecks.
+    words: Vec<(u16, u32)>,
+}
+#[derive(Default)]
 struct Pool {
     blocks: HashMap<(u64, Vec<u32>), Arc<Block>>,
     tail: Option<Arc<Chunk>>,
@@ -102,16 +118,19 @@ struct Pool {
     active: HashMap<u64, Arc<Block>>,
     incoming: HashMap<u64, Vec<(usize, bool)>>,
     generation: Arc<Generation>,
-    code_pages: HashMap<u64, Option<PageIdentity>>,
+    code_pages: HashMap<u64, CodePage>,
 }
 pub struct Cache {
     pool: Mutex<Pool>,
+    epoch: AtomicUsize,
     granule: usize,
 }
 impl Default for Cache {
     fn default() -> Self {
+        let pool = Pool::default();
         Self {
-            pool: Mutex::default(),
+            epoch: AtomicUsize::new(pool.generation.id),
+            pool: Mutex::new(pool),
             granule: trames_memory::host_mapping_granule(),
         }
     }
@@ -121,7 +140,12 @@ pub fn aligned_bytes(words: &[u32]) -> usize {
 }
 impl Cache {
     pub fn reset(&self) {
-        *self.pool.lock().unwrap() = Pool::default();
+        let mut pool = self.pool.lock().unwrap();
+        *pool = Pool::default();
+        self.epoch.store(pool.generation.id, Ordering::Release);
+    }
+    pub fn epoch(&self) -> usize {
+        self.epoch.load(Ordering::Acquire)
     }
     pub fn generation(&self) -> Arc<Generation> {
         self.pool.lock().unwrap().generation.clone()
@@ -139,31 +163,21 @@ impl Cache {
                 .ok()
                 .zip(memory.instruction_sharing_identity(page))
         };
-        for (&page, &old) in &pool.code_pages {
-            if let Some(old) = old {
+        for (&page, code) in &mut pool.code_pages {
+            if let Some(old) = code.proof {
                 if observe(page) != Some(old) {
                     return false;
                 }
+                continue;
             }
-        }
-        if pool.code_pages.values().all(Option::is_some) {
-            return true;
-        }
-        // A new page has no proof yet: compare its original bytes before
-        // recording an identity. Unknown/custom providers keep byte validation.
-        for (pc, words) in pool.blocks.keys() {
-            for (i, &word) in words.iter().enumerate() {
-                let at = pc.wrapping_add(i as u64 * 4);
-                let page = at & !(trames_memory::PAGE_SIZE - 1);
-                if pool.code_pages[&page].is_none() && memory.fetch_u32(at).ok() != Some(word) {
+            // A new page has no proof yet. Custom/raw hardware providers may
+            // retain this byte path for their entire lifetime.
+            for &(offset, word) in &code.words {
+                if memory.fetch_u32(page.wrapping_add(offset as u64)).ok() != Some(word) {
                     return false;
                 }
             }
-        }
-        for (&page, proof) in &mut pool.code_pages {
-            if proof.is_none() {
-                *proof = observe(page);
-            }
+            code.proof = observe(page);
         }
         true
     }
@@ -236,6 +250,7 @@ impl Cache {
             if pool.chunks * CHUNK >= LIMIT {
                 // Active entries still pin their old publication/epoch.
                 *pool = Pool::default();
+                self.epoch.store(pool.generation.id, Ordering::Release);
             }
             pool.tail = Some(Arc::new(Chunk::new(self.granule)?));
             pool.used = 0;
@@ -405,9 +420,14 @@ impl Cache {
                 call_entry,
                 fallback,
             });
-            for index in 0..key.1.len() {
-                let page = key.0.wrapping_add(index as u64 * 4) & !(trames_memory::PAGE_SIZE - 1);
-                pool.code_pages.entry(page).or_insert(None);
+            for (index, &word) in key.1.iter().enumerate() {
+                let at = key.0.wrapping_add(index as u64 * 4);
+                let page = at & !(trames_memory::PAGE_SIZE - 1);
+                let words = &mut pool.code_pages.entry(page).or_default().words;
+                let source = ((at - page) as u16, word);
+                if let Err(index) = words.binary_search(&source) {
+                    words.insert(index, source);
+                }
             }
             pool.active.insert(key.0, block.clone());
             pool.blocks.insert(key, block);
@@ -570,6 +590,46 @@ mod tests {
         }
     }
     #[test]
+    fn unproved_code_pages_validate_overlapping_sources_and_page_crossings() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory
+            .map(
+                0x1000,
+                PAGE_SIZE * 2,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        let nop = 0xd503201fu32;
+        memory.write_array(0x1ffc, nop.to_le_bytes()).unwrap();
+        memory.write_array(0x2000, nop.to_le_bytes()).unwrap();
+        let cache = Cache::default();
+        for (pc, source) in [(0x1ffc, vec![nop, nop]), (0x2000, vec![nop])] {
+            cache
+                .publish_batch(vec![Compiled {
+                    pc,
+                    translation: super::super::emit::compile_mode(pc, &source, true),
+                    source,
+                }])
+                .unwrap();
+        }
+        assert!(cache.validate(&memory));
+        assert!(cache.validate(&memory));
+        {
+            let pool = cache.pool.lock().unwrap();
+            assert!(pool.code_pages.values().all(|p| p.proof.is_none()));
+            assert_eq!(pool.code_pages[&0x2000].words.len(), 1);
+        }
+        memory
+            .write_array(0x2000, 0xd4000001u32.to_le_bytes())
+            .unwrap();
+        assert!(!cache.validate(&memory));
+    }
+    #[test]
     fn code_page_proofs_reject_rewrites_and_execute_permission_changes() {
         use trames_memory::{Memory, Permissions, PAGE_SIZE};
         let mut memory = Memory::default();
@@ -613,8 +673,8 @@ mod tests {
     #[test]
     fn packed_sixteen_k_publications_exceed_old_capacity_and_keep_live_pages_rx() {
         let cache = Cache {
-            pool: Mutex::default(),
             granule: 16384,
+            ..Cache::default()
         };
         let mut retained = Vec::new();
         // 4,352 memory-bearing blocks exceed both old 1,536-block cache and

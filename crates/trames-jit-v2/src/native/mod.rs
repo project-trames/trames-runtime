@@ -5,6 +5,7 @@ mod code_cache;
 mod emit;
 mod fallback;
 mod fastmem;
+pub(super) mod features;
 mod flow;
 mod shared;
 #[cfg(test)]
@@ -44,6 +45,7 @@ pub struct Engine {
     arena: Option<Arc<Mutex<fastmem::Arena>>>,
     shared: Option<(u64, Arc<shared::Vm>)>,
     generation: Option<Arc<code_cache::Generation>>,
+    cache_epoch: usize,
     wait: Option<Arc<trames_memory::HardwareWait>>,
     arena_attempted: bool,
     linked: bool,
@@ -56,10 +58,13 @@ impl Engine {
     }
 }
 
-struct Ibtc(Box<[[u64; 2]]>);
+struct Ibtc(Box<[[u64; 2]]>, Box<[bool]>);
 impl Default for Ibtc {
     fn default() -> Self {
-        Self(vec![[u64::MAX, trames_jit2_ras_miss as *const () as u64]; 4096].into_boxed_slice())
+        Self(
+            vec![[u64::MAX, trames_jit2_ras_miss as *const () as u64]; 4096].into_boxed_slice(),
+            vec![false; 4096].into_boxed_slice(),
+        )
     }
 }
 impl Ibtc {
@@ -67,8 +72,15 @@ impl Ibtc {
         self.0
             .fill([u64::MAX, trames_jit2_ras_miss as *const () as u64]);
     }
-    fn insert(&mut self, pc: u64, entry: usize) {
-        self.0[((pc >> 2) & 4095) as usize] = [pc, entry as u64];
+    fn get(&self, pc: u64) -> Option<(usize, bool)> {
+        let index = ((pc >> 2) & 4095) as usize;
+        (pc != u64::MAX && self.0[index][0] == pc)
+            .then_some((self.0[index][1] as usize, self.1[index]))
+    }
+    fn insert(&mut self, pc: u64, entry: usize, fallback: bool) {
+        let index = ((pc >> 2) & 4095) as usize;
+        self.0[index] = [pc, entry as u64];
+        self.1[index] = fallback;
     }
 }
 
@@ -78,6 +90,10 @@ pub fn run(
     memory: &mut impl CpuMemory,
     budget: u64,
 ) -> SliceOutcome {
+    #[cfg(feature = "profile-fallbacks")]
+    {
+        engine.statistics = true;
+    }
     let persistent = memory.fastmem_view().is_some();
     let vm = memory.instruction_identity().0;
     let fast = budget == u64::MAX && engine.deadline.is_none();
@@ -95,7 +111,12 @@ pub fn run(
             engine.native.shared = Some((vm, shared));
         }
         let shared = &engine.native.shared.as_ref().unwrap().1;
-        engine.native.cache = shared.caches[fast as usize].clone();
+        let cache = shared.caches[fast as usize].clone();
+        if !Arc::ptr_eq(&engine.native.cache, &cache) {
+            engine.native.ibtc.clear();
+            engine.native.generation = None;
+        }
+        engine.native.cache = cache;
     } else if engine.native.shared.take().is_some() {
         engine.native.ibtc.clear();
         engine.native.generation = None;
@@ -215,51 +236,92 @@ fn run_inner(
             validate = false;
         }
         let linked = engine.native.linked;
-        let block = if linked {
-            engine.native.cache.active(pc)
+        let epoch = engine.native.cache.epoch();
+        if engine.native.cache_epoch != epoch {
+            engine.native.ibtc.clear();
+            engine.native.cache_epoch = epoch;
+        }
+        let cached = if linked {
+            engine.native.ibtc.get(pc)
         } else {
             None
         };
-        let block = match block {
-            Some(block) => Ok(block),
-            None => {
-                let old = engine.native.cache.generation();
-                let words = match fetch_words(memory, pc) {
-                    Ok(words) => words,
-                    Err(error) => {
-                        cpu.fault_retired = retired;
-                        return SliceOutcome::Fault(CpuFault::Memory { pc, error });
+        let (entry, first_fallback) = if let Some(cached) = cached {
+            if engine.statistics {
+                engine.stats.ibtc_hits += 1;
+            }
+            cached
+        } else {
+            if engine.statistics {
+                engine.stats.cache_lookups += 1;
+            }
+            let block = if linked {
+                engine.native.cache.active(pc)
+            } else {
+                None
+            };
+            let block = match block {
+                Some(block) => Ok(block),
+                None => {
+                    let old = engine.native.cache.generation();
+                    let words = match fetch_words(memory, pc) {
+                        Ok(words) => words,
+                        Err(error) => {
+                            cpu.fault_retired = retired;
+                            return SliceOutcome::Fault(CpuFault::Memory { pc, error });
+                        }
+                    };
+                    if let Some(block) = engine.native.cache.get(pc, &words) {
+                        Ok(block)
+                    } else {
+                        let batch = compile_batch_mode(
+                            &engine.native.cache,
+                            memory,
+                            pc,
+                            &words,
+                            linked,
+                            fast,
+                        );
+                        // Pin the old generation through publication (including
+                        // failure), then discard IBTC pointers only if it rotated.
+                        let result = engine.native.cache.publish_generation(batch, &old);
+                        if !Arc::ptr_eq(&old, &engine.native.cache.generation()) {
+                            engine.native.ibtc.clear();
+                        }
+                        result
                     }
-                };
-                if let Some(block) = engine.native.cache.get(pc, &words) {
-                    Ok(block)
-                } else {
-                    let batch =
-                        compile_batch_mode(&engine.native.cache, memory, pc, &words, linked, fast);
-                    // Pin the old generation through publication (including
-                    // failure), then discard IBTC pointers only if it rotated.
-                    let result = engine.native.cache.publish_generation(batch, &old);
-                    if !Arc::ptr_eq(&old, &engine.native.cache.generation()) {
-                        engine.native.ibtc.clear();
-                    }
-                    result
                 }
+            };
+            let block = match block {
+                Ok(block) => block,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    validate = true;
+                    continue;
+                }
+                Err(error) => {
+                    cpu.fault_retired = retired;
+                    return SliceOutcome::Fault(CpuFault::Host(format!(
+                        "JIT code publication: {error}"
+                    )));
+                }
+            };
+            // Each private entry is owned by this exact code generation,
+            // including zero-instruction BAIL stubs. Generated lookups retain
+            // their original 64 KiB two-word layout; Rust adds one flag/slot.
+            if engine
+                .native
+                .generation
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &block.generation))
+            {
+                engine.native.ibtc.clear();
+                engine.native.generation = Some(block.generation.clone());
             }
+            engine.native.cache_epoch = block.generation.id;
+            engine.native.ibtc.insert(pc, block.entry, block.fallback);
+            (block.entry, block.fallback)
         };
-        let block = match block {
-            Ok(block) => block,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                validate = true;
-                continue;
-            }
-            Err(error) => {
-                cpu.fault_retired = retired;
-                return SliceOutcome::Fault(CpuFault::Host(format!(
-                    "JIT code publication: {error}"
-                )));
-            }
-        };
-        if block.fallback {
+        if first_fallback {
             // No guest instruction precedes this BAIL. The architectural state
             // is already in Cpu, so avoid an empty trampoline round trip.
             pending = None;
@@ -279,20 +341,8 @@ fn run_inner(
             }
             continue;
         }
-        // The IBTC can retain entries after a run and another worker can rotate
-        // the pool meanwhile. Pin exactly the generation of the selected block.
-        if engine
-            .native
-            .generation
-            .as_ref()
-            .is_none_or(|old| !Arc::ptr_eq(old, &block.generation))
-        {
-            engine.native.ibtc.clear();
-            engine.native.generation = Some(block.generation.clone());
-        }
-        engine.native.ibtc.insert(pc, block.entry);
         let prepared = pending.take();
-        if let Some((_, address, write)) = prepared {
+        if let Some((fault_pc, address, write)) = prepared {
             if !engine
                 .native
                 .arena
@@ -302,6 +352,29 @@ fn run_inner(
                 .unwrap()
                 .project(memory, address, write)
             {
+                if engine.statistics {
+                    engine.stats.fastmem_projection_failures += 1;
+                }
+                #[cfg(feature = "profile-fallbacks")]
+                {
+                    let page = address & !(trames_memory::PAGE_SIZE - 1);
+                    let flags = memory
+                        .fastmem_view()
+                        .and_then(|view| view.hardware_page_info(page).ok())
+                        .map_or(0, |info| {
+                            32 | u8::from(info.permissions.read)
+                                | (u8::from(info.permissions.write) << 1)
+                                | (u8::from(info.permissions.execute) << 2)
+                                | (u8::from(info.writable) << 3)
+                                | (u8::from(info.exclusive) << 4)
+                        });
+                    *engine
+                        .projection_failures
+                        .entry((fault_pc, page, write, flags))
+                        .or_default() += 1;
+                }
+                #[cfg(not(feature = "profile-fallbacks"))]
+                let _ = fault_pc;
                 if persistent {
                     engine.native.wait = engine
                         .native
@@ -369,7 +442,7 @@ fn run_inner(
         // SAFETY: the immutable entry pins every linked target/table in its
         // generation; the private IBTC is untouched until assembly returns.
         unsafe {
-            trames_jit2_enter(context, block.entry);
+            trames_jit2_enter(context, entry);
         }
         if !linked && !persistent {
             engine
@@ -419,6 +492,14 @@ fn run_inner(
                             (op.address(&cpu.inner), op.write())
                         };
                         let request = (context.pc, address, write);
+                        #[cfg(feature = "profile-fallbacks")]
+                        {
+                            let page = address & !(trames_memory::PAGE_SIZE - 1);
+                            *engine
+                                .faults
+                                .entry((context.pc, page, word, write))
+                                .or_default() += 1;
+                        }
                         if prepared != Some(request) {
                             pending = Some(request);
                             continue;

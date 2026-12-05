@@ -184,7 +184,12 @@ impl Arena {
         }
         if let Some(binding) = self.resident.get(&guest) {
             if !write || binding.write {
-                return binding.mapping.activate();
+                if binding.mapping.activate() {
+                    return true;
+                }
+                if !binding.mapping.needs_reservation_handoff() {
+                    return false;
+                }
             }
         }
         let access = if write { Access::Write } else { Access::Read };

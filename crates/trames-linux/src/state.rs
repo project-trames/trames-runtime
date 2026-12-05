@@ -2368,6 +2368,30 @@ mod tests {
         );
     }
     #[test]
+    fn constrained_mmap_cursor_reuses_freed_large_ranges_at_arena_end() {
+        let mut linux = Linux::new(0x3000);
+        let mut memory = Memory::new(PAGE_SIZE as usize);
+        let limit = 1 << 34;
+        memory.set_va_limit(limit).unwrap();
+        memory
+            .map(limit - PAGE_SIZE, PAGE_SIZE, Permissions::NONE)
+            .unwrap();
+        let len = 0x14004000; // Navigation's repeated 320 MiB + 16 KiB request.
+        let mut addresses = std::collections::HashSet::new();
+        let mut reused = false;
+        for _ in 0..100 {
+            let address = linux
+                .mmap([0, len, 3, 0x22, u64::MAX, 0], &mut memory)
+                .unwrap();
+            assert!(address + len <= limit - PAGE_SIZE);
+            reused |= !addresses.insert(address);
+            memory.unmap(address, len).unwrap();
+        }
+        assert!(reused, "bounded allocation must wrap into freed holes");
+        assert_eq!(memory.resident_bytes(), 0);
+        assert_eq!(memory.mapped_bytes(), PAGE_SIZE as usize);
+    }
+    #[test]
     fn huge_private_mmap_and_mremap_only_charge_reached_pages() {
         let mut linux = Linux::new(0x3000);
         let mut memory = Memory::new(2 * PAGE_SIZE as usize);

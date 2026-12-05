@@ -8,9 +8,12 @@ This is a guest Linux CPU test, not the native Android Geekbench application.
 
 **No completed CPU score has been obtained at this checkpoint.** Startup and
 sysinfo work after the [constrained signal-restorer fix](jit-v2-signal-restorer-20261205.md).
-The benchmark reaches Single-Core / File Compression but has required diagnosis
-before completing the first workload. A fresh full run is in progress after the
-fixes below; this document must not be cited as a passing performance gate.
+The benchmark reaches Single-Core / File Compression. The final retry with the
+fixes below remained there for approximately ten minutes and was stopped by the
+host. It produced no completed score or result URL. The helper restored the
+original resource profile without the earlier teardown assertion. The owner
+then requested moving further investigation to AArch64 Linux. This document
+must not be cited as a passing performance gate or a demonstrated deadlock.
 
 ## Inputs and resources
 
@@ -116,9 +119,22 @@ demand-zero aliases, then retires them and checks that the VMA layout coalesces.
 It passes on AArch64 Linux (**0.48 s**) and this Android phone (**0.95 s**), along
 with the existing unrelated-page projection regression. It is ignored in normal
 test runs and invoked explicitly with `--ignored`; no large physical data
-buffer is filled. This supports the teardown fix, but the full Geekbench App
-run and its shutdown must still complete to close the observed application
-failure. The native mmap failure no longer has an unknown errno.
+buffer is filled. The final large App retry also stopped successfully and
+restored its original profile without the prior assertion; the benchmark itself
+did not complete.
+
+After stopping Geekbench, a minimal native mmap reproduction on the same phone
+confirmed the mechanism independently. It clones one 1 GiB demand-zero shared
+mapping and replaces its 262144 granules with PROT_NONE in either shuffled or
+ascending order. Shuffled retirement fails after **38097 pages**, with
+**errno 12 / 65530 VMAs**. Ascending retirement completes **all 262144 pages**,
+errno zero, with **110 VMAs**. The source is `vma-order.c` and raw output is
+`vma-order.log.gz` in the artifact directory. This directly reproduces the
+transient VMA limit, without allocating or filling a 1 GiB physical buffer.
+
+The temporary HTTP server, USB port reverse, device simpleperf binary/data and
+symbol cache have been removed. The independent validation App and test images
+remain available for inspection. The production Android installation is unchanged.
 
 ## Evidence
 

@@ -40,5 +40,21 @@
       "native/code_cache.rs": "a5b666cfe443be139331ac5353036479d30c577430d651c6853c959c5eb589e0",
       "native/fastmem.rs": "259d5c499f41f7f1f9b31db9bcea840986176ed559b83c1ffbdfafafafe781fe"
     }
+  },
+  "final_runtime_code_revision": "f363aaef4b0d850e9ba032c498c3173f9e1143e0",
+  "final_outcome": "host stopped after approximately ten minutes in Single-Core / File Compression; no completed score or result URL",
+  "restored_profile": {
+    "cpus": 6,
+    "memory_mib": 1023,
+    "phase": "stopped"
+  },
+  "ordered_teardown_app_stop": "completed resource restoration without the previous assertion",
+  "negative_vma_reproduction": {
+    "random_retired_pages": 38097,
+    "random_errno": 12,
+    "random_vmas": 65530,
+    "ordered_retired_pages": 262144,
+    "ordered_errno": 0,
+    "ordered_vmas": 110
   }
 }

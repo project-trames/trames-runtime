@@ -49,6 +49,8 @@ struct MemorySite {
     retired: u64,
 }
 mod atomic;
+mod system_ops;
+mod vector_ops;
 pub use atomic::AtomicOp;
 #[cfg(test)]
 pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
@@ -186,44 +188,30 @@ fn compile_loop(
             } else if base_cache.base == Some((word & 31) as usize) {
                 base_cache.base = None;
             }
-            if word & 0xbfe0fc00 == 0x0e000c00
-                && (word >> 16) & 31 != 0
-                && ((word >> 16) & 31).trailing_zeros() <= 3
-                && (word & (1 << 30) != 0 || ((word >> 16) & 31).trailing_zeros() != 3)
-            {
+            if let Some(op) = vector_ops::decode(word).filter(|op| host_permits(op.required)) {
                 if !fp_loaded {
                     ensure_fp(&mut a);
                     fp_loaded = true;
                 }
-                // DUP GPR: only Rn is an integer register. Normalize ignored
-                // imm5 high bits to its canonical element-size encoding.
-                let size = 1 << ((word >> 16) & 31).trailing_zeros();
-                rewrite(
-                    &mut a,
-                    (word & !0x001f0000) | (size << 16),
-                    &[source(5, false)],
-                );
-            } else if matches!(
-                word & 0xfffffc00,
-                0x1e270000 | 0x9e670000 | 0x1e260000 | 0x9e660000
-            ) {
-                if !fp_loaded {
-                    ensure_fp(&mut a);
-                    fp_loaded = true;
+                match op.form {
+                    vector_ops::Form::FromGpr { .. } => {
+                        // DUP's ignored high imm5 bits are normalized exactly
+                        // as in the prior v2 path before GPR field rewriting.
+                        let canonical = if word & 0xbfe0fc00 == 0x0e000c00 {
+                            let size = 1 << ((word >> 16) & 31).trailing_zeros();
+                            (word & !0x001f0000) | (size << 16)
+                        } else {
+                            word
+                        };
+                        rewrite(&mut a, canonical, &[source(5, false)]);
+                    }
+                    vector_ops::Form::ToGpr | vector_ops::Form::ToGprFlags => {
+                        rewrite(&mut a, word, &[dest(false)]);
+                    }
+                    _ => a.emit(word),
                 }
-                // FMOV bit transfers: exactly one field names a GPR. FP16
-                // forms remain checked on hosts without that extension.
-                if word & (1 << 16) != 0 {
-                    rewrite(&mut a, word, &[source(5, false)]);
-                } else {
-                    rewrite(&mut a, word, &[dest(false)]);
-                }
-            } else if vector_baseline(word) {
-                if !fp_loaded {
-                    ensure_fp(&mut a);
-                    fp_loaded = true;
-                }
-                a.emit(word);
+            } else if system(&mut a, word, &mut fp_loaded) {
+                base_cache = BaseCache::default();
             } else if !plain(&mut a, word, here) {
                 exit(&mut a, here, abi::BAIL, retired);
                 terminated = true;
@@ -1120,6 +1108,9 @@ fn three_registers(word: u32) -> bool {
         || word & 0x1fe0fc00 == 0x1a000000 // ADC/SBC
         || word & 0x3fe00800 == 0x1a800000 // conditional select
         || (word & 0x7fe00000 == 0x1ac00000 && matches!((word >> 10) & 63, 2 | 3 | 8..=11))
+        || (word & 0x7fe0e000 == 0x1ac04000
+            && (sf != 0) == ((word >> 10) & 3 == 3)
+            && super::features::host().hwcap & (1 << 7) != 0)
 }
 
 fn constant_destination(a: &mut Assembler, guest: u8, value: u64) {
@@ -1154,27 +1145,120 @@ fn ensure_fp(a: &mut Assembler) {
     a.blr(reg(16));
     a.patch_branch(branch, a.position(), 0xb5000010, 19, 5);
 }
-fn vector_baseline(word: u32) -> bool {
-    // Only baseline vector-only fields: never interpret a GPR field as a SIMD
-    // register, nor forward optional FP16/SVE/PAC instructions on an old core.
-    let reverse = word & 0xbf3ffc00 == 0x0e200800 && (word >> 22) & 3 < 3;
-    let scalar_integer = matches!(word & 0xffe0fc00, 0x5ee08400 | 0x7ee08400);
-    let aes = matches!(
-        word & 0xfffffc00,
-        0x4e284800 | 0x4e285800 | 0x4e286800 | 0x4e287800
-    ) && std::arch::is_aarch64_feature_detected!("aes");
-    reverse
-        || scalar_integer
-        || aes
-        || matches!(
-            word & 0xffa0fc00,
-            0x1e200800 | 0x1e201800 | 0x1e202800 | 0x1e203800
-        )
-        || matches!(word & !31, 0x4f000400 | 0x0f000400)
-        || matches!(
-            word & 0xbfe0fc00,
-            0x0e208400 | 0x2e208400 | 0x0e201c00 | 0x0ea01c00 | 0x2e201c00
-        )
+fn host_permits(required: trames_execution::Features) -> bool {
+    let host = super::features::host();
+    host.hwcap & required.hwcap == required.hwcap
+        && host.hwcap2 & required.hwcap2 == required.hwcap2
+}
+fn destination(a: &mut Assembler, guest: u8, value: u8) {
+    if guest == 31 {
+        return;
+    }
+    if let Some(host) = MAP[guest as usize] {
+        a.mov(reg(host), reg(value));
+    } else {
+        a.store(reg(value), reg(CTX), (guest as usize - 12) * 8);
+    }
+}
+fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
+    use system_ops::Register::*;
+    use trames_interpreter::NativeSystemRegister as R;
+    let prefetch = word & 0xffc00000 == 0xf9800000
+        || word & 0xff000000 == 0xd8000000
+        || word & 0xffe00c00 == 0xf8800000
+        || word & 0xffe00c00 == 0xf8a00800 && word & (1 << 14) != 0;
+    if prefetch || system_ops::hint(word) {
+        // Disabled guest PAC/BTI/GCS/profiling HINTs have existing NOP
+        // semantics. Never execute guest host-control HINTs against our LR.
+        a.emit(0xd503201f);
+        return true;
+    }
+    if system_ops::barrier(word) {
+        if word == 0xd50330ff && super::features::host().hwcap & (1 << 29) == 0 {
+            return false;
+        }
+        a.emit(word);
+        return true;
+    }
+    if matches!(word & !31, 0xd53b4200 | 0xd51b4200) {
+        if word & (1 << 21) != 0 {
+            rewrite(a, word, &[dest(false)]);
+        } else {
+            rewrite(a, word, &[source(0, false)]);
+        }
+        return true;
+    }
+    let Some(op) = system_ops::register(word) else {
+        return false;
+    };
+    // RNDR retains the reference implementation unless real host RNG exists.
+    if matches!(op, Random) && super::features::host().hwcap2 & (1 << 16) == 0 {
+        return false;
+    }
+    if system_ops::floating(op) && !*fp_loaded {
+        ensure_fp(a);
+        *fp_loaded = true;
+    }
+    let guest = (word & 31) as u8;
+    match op {
+        Constant(value) => constant_destination(a, guest, value),
+        Counter { synchronized } => {
+            if synchronized {
+                a.emit(0xd5033fdf);
+            }
+            rewrite(a, 0xd53be040 | u32::from(guest), &[dest(false)]);
+        }
+        Random => rewrite(a, word, &[dest(false)]),
+        ClearExclusive => a.emit(word),
+        Read(R::Tls | R::Tls2 | R::Fpcr) => {
+            let Read(register) = op else { unreachable!() };
+            let offset = match register {
+                R::Tls => offset_of!(Context, tpidr_el0),
+                R::Tls2 => offset_of!(Context, tpidr2_el0),
+                _ => offset_of!(Context, fpcr),
+            };
+            a.load(reg(16), reg(CTX), offset);
+            destination(a, guest, 16);
+        }
+        Write(R::Tls | R::Tls2) => {
+            let Write(register) = op else { unreachable!() };
+            let value = read(a, guest, false, 16);
+            a.store(
+                reg(value),
+                reg(CTX),
+                if matches!(register, R::Tls) {
+                    offset_of!(Context, tpidr_el0)
+                } else {
+                    offset_of!(Context, tpidr2_el0)
+                },
+            );
+        }
+        Read(R::Fpsr) => {
+            a.emit(0xd53b4430); // MRS x16,FPSR
+            a.load(reg(17), reg(CTX), offset_of!(Context, fpsr));
+            a.emit(0xaa110210); // ORR x16,x16,x17: retain modeled sticky bits.
+            a.store(reg(16), reg(CTX), offset_of!(Context, fpsr));
+            destination(a, guest, 16);
+        }
+        Write(R::Fpcr | R::Fpsr) => {
+            let Write(register) = op else { unreachable!() };
+            let value = read(a, guest, false, 16);
+            let control = matches!(register, R::Fpcr);
+            a.constant(reg(17), if control { 0x07c80000 } else { 0x0800009f });
+            a.emit(0x0a110010 | ((value as u32) << 5)); // AND w16,wValue,w17
+            a.store(
+                reg(16),
+                reg(CTX),
+                if control {
+                    offset_of!(Context, fpcr)
+                } else {
+                    offset_of!(Context, fpsr)
+                },
+            );
+            a.emit(if control { 0xd51b4410 } else { 0xd51b4430 });
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1195,7 +1279,7 @@ mod tests {
         for q in 0..2 {
             for size in 0..4 {
                 let word = 0x0e200800 | (q << 30) | (size << 22) | (31 << 5) | 18;
-                assert_eq!(vector_baseline(word), size < 3, "{word:08x}");
+                assert_eq!(vector_ops::decode(word).is_some(), size < 3, "{word:08x}");
             }
         }
     }

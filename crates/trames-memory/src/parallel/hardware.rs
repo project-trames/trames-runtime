@@ -430,7 +430,7 @@ impl View {
             exclusive: frame
                 .bytes
                 .mutable()
-                .is_some_and(|page| page.has_reservations()),
+                .is_some_and(|page| page.has_hardware_reservations()),
             writable: frame.permissions.write
                 && frame.write_error.is_none()
                 && frame.charge.write_ready(),

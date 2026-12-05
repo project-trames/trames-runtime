@@ -1068,19 +1068,171 @@ fn aes_rounds_and_mix_columns_preserve_full_architectural_state() {
 }
 
 #[test]
+fn every_guest_hint_and_prefetch_keeps_full_state_without_fallback() {
+    let hints = (0..128)
+        .map(|i| 0xd503201f | (i << 5))
+        .chain((0..64).map(|i| 0xd5031000 | i));
+    let prefetch = (0..32).flat_map(|op| {
+        [
+            0xf9800000 | (12 << 5) | op,
+            0xf8800000 | (18 << 5) | op,
+            0xd8ffffe0 | op,
+            0xf8a00800 | (31 << 16) | (7 << 13) | (31 << 5) | op,
+        ]
+    });
+    for word in hints.chain(prefetch) {
+        let engine = compare(&[word, 0xd4000001], &initial(), 100);
+        if NATIVE_COMPILED {
+            assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+        }
+    }
+    // PRFUM has no pre/post-index/unprivileged variants.
+    for mode in 1..4 {
+        compare(&[0xf8800000 | (mode << 10), 0xd4000001], &initial(), 100);
+    }
+}
+
+#[test]
+fn fp_control_status_and_flags_transfers_keep_masked_guest_state() {
+    for guest in [0, 12, 18, 31] {
+        for value in [0, 0xffffffff, 0x07c80000, 0x0800009f] {
+            let mut state = initial();
+            if guest != 31 {
+                state.registers[guest as usize] = value;
+            }
+            let words = [
+                0xd51b4400 | guest,
+                0xd53b441f,
+                0xd51b4420 | guest,
+                0xd53b442d,
+                0xd51b4200 | guest,
+                0xd53b4212,
+                0xd4000001,
+            ];
+            let engine = compare(&words, &state, 100);
+            if NATIVE_COMPILED {
+                assert_eq!(engine.stats.fallback_instructions, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn crc_widths_polynomials_and_gpr_aliases_match_reference() {
+    for size in 0..4 {
+        for castagnoli in 0..2 {
+            for (rd, rn, rm) in [(0, 12, 18), (12, 12, 12), (18, 31, 18), (31, 18, 31)] {
+                let word = 0x1ac04000
+                    | (u32::from(size == 3) << 31)
+                    | (size << 10)
+                    | (castagnoli << 12)
+                    | (rm << 16)
+                    | (rn << 5)
+                    | rd;
+                let engine = compare(&[word, 0xd4000001], &initial(), 100);
+                #[cfg(all(
+                    feature = "native-aarch64",
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "android")
+                ))]
+                if unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 7) != 0 {
+                    assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+                }
+                let _ = engine;
+                compare(&[word ^ (1 << 31), 0xd4000001], &initial(), 100);
+            }
+        }
+    }
+}
+
+#[test]
+fn frozen_complete_fp_simd_corpus_and_operand_aliases_match_reference() {
+    let mut a = memory(&[0, 0xd4000001]);
+    let mut b = memory(&[0, 0xd4000001]);
+    let mut cpu = Cpu::default();
+    let mut reference = trames_interpreter::Cpu::default();
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    let mut state = initial();
+    state.vectors = std::array::from_fn(|r| (u128::MAX / 33).wrapping_mul(r as u128 + 1));
+    for row in include_str!("data/arithmetic-encodings.txt")
+        .lines()
+        .chain(include_str!("data/arithmetic-aliases.txt").lines())
+        .filter(|row| !row.starts_with('#') && !row.is_empty())
+    {
+        let mut fields = row.split_whitespace();
+        let word = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let required = [
+            u64::from_str_radix(fields.next().unwrap(), 16).unwrap(),
+            u64::from_str_radix(fields.next().unwrap(), 16).unwrap(),
+        ];
+        for memory in [&mut a, &mut b] {
+            memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            memory.write_array(0x1000, word.to_le_bytes()).unwrap();
+            memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        }
+        cpu.restore_architectural_state(&state);
+        reference.restore_architectural_state(&state);
+        engine.stats = Default::default();
+        let actual = cpu.run_cooperative(&mut engine, &mut a, 100);
+        let expected = reference.run_slice(&mut b, 100);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{word:08x}");
+        assert_eq!(
+            cpu.architectural_state(),
+            reference.architectural_state(),
+            "{word:08x}"
+        );
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        {
+            let host = unsafe {
+                [
+                    libc::getauxval(libc::AT_HWCAP) as u64,
+                    libc::getauxval(libc::AT_HWCAP2) as u64,
+                ]
+            };
+            if (0..2).all(|i| host[i] & required[i] == required[i]) {
+                assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+            }
+        }
+        let _ = required;
+    }
+}
+
+#[test]
 fn unsupported_first_instruction_skips_only_the_empty_native_entry() {
-    // CNT remains checked. A preceding ADD must still execute its native prefix.
+    // Cache maintenance remains checked. Preserve a preceding native ADD.
     for prefix in [false, true] {
         let mut words = Vec::new();
         if prefix {
             words.push(0x91000400);
         }
-        words.extend([0x4e205800, 0xd4000001]);
-        let engine = compare(&words, &initial(), 100);
+        words.extend([0xd50b7b20, 0xd4000001]);
+        let mut state = initial();
+        state.registers[0] = 0x2000;
+        let engine = compare(&words, &state, 100);
         if NATIVE_COMPILED {
             assert_eq!(engine.stats.fallback_instructions, 1);
             assert_eq!(engine.stats.native_entries, if prefix { 2 } else { 1 });
         }
+    }
+}
+
+#[test]
+fn fallback_reentry_reuses_private_ibtc_without_shared_cache_lookup() {
+    let mut state = initial();
+    state.registers[0] = 0x2000;
+    state.registers[1] = 10;
+    // Checked cache operation; native ADD/SUBS/backedge; SVC.
+    let words = [0xd50b7b20, 0x9100058c, 0xf1000421, 0x54ffffa1, 0xd4000001];
+    let engine = compare(&words, &state, 1000);
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.fallback_instructions, 10);
+        assert!(engine.stats.ibtc_hits >= 9, "{:?}", engine.stats);
+        assert!(engine.stats.cache_lookups <= 3, "{:?}", engine.stats);
     }
 }
 

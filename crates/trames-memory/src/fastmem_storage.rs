@@ -21,7 +21,9 @@ struct Gate {
     borrows: usize,
     aliases: Vec<Arc<Alias>>,
     waiters: Vec<Weak<crate::HardwareWait>>,
-    software_exclusive: bool,
+    // One bit per 4 KiB logical page in this host granule. A 16 KiB binding
+    // cannot resume until every subpage's software monitor has handed back.
+    software_exclusive: u64,
 }
 impl Gate {
     fn begin_host_access(&mut self) {
@@ -226,10 +228,27 @@ impl FastmemStorage {
     /// the existing region monitor then owns this exceptional page.
     pub fn use_software_exclusives(&self) {
         let mut gate = self.gate.lock().unwrap();
+        let bit = self.monitor_bit();
+        if gate.software_exclusive & bit != 0 {
+            return;
+        }
         for alias in &gate.aliases {
             assert!(alias.protect(false), "fastmem exclusive revocation failed");
         }
-        gate.software_exclusive = true;
+        gate.software_exclusive |= bit;
+    }
+    fn monitor_bit(&self) -> u64 {
+        let offset = self.mapping.pointer() as usize & (crate::host_mapping_granule() - 1);
+        1 << (offset / crate::PAGE_SIZE as usize)
+    }
+    pub(crate) fn has_software_exclusives(&self) -> bool {
+        self.gate.lock().unwrap().software_exclusive & self.monitor_bit() != 0
+    }
+    /// # Safety
+    /// The caller holds this logical page's complete byte/host-borrow guard
+    /// and has invalidated every previously issued software reservation token.
+    pub(crate) unsafe fn resume_hardware_after_invalidation(&self) {
+        self.gate.lock().unwrap().software_exclusive &= !self.monitor_bit();
     }
     /// Register under the same gate as borrow completion: no lost wakeup and
     /// one token per blocked task (HardwareWait has one scheduling subscriber).
@@ -266,7 +285,7 @@ impl FastmemStorage {
         writable: bool,
     ) -> Option<Arc<FastmemMapping>> {
         let mut gate = self.gate.lock().unwrap();
-        if gate.borrows != 0 || gate.software_exclusive {
+        if gate.borrows != 0 || gate.software_exclusive != 0 {
             return None;
         }
         let len = crate::host_mapping_granule();
@@ -377,12 +396,22 @@ impl Alias {
 }
 
 impl FastmemMapping {
+    pub fn needs_reservation_handoff(&self) -> bool {
+        self.owner
+            .fastmem_storage()
+            .unwrap()
+            .gate
+            .lock()
+            .unwrap()
+            .software_exclusive
+            != 0
+    }
     pub fn wait_for_access(&self) -> Option<Arc<crate::HardwareWait>> {
         self.owner.fastmem_storage().unwrap().wait_for_access()
     }
     pub fn activate(&self) -> bool {
         let gate = self.owner.fastmem_storage().unwrap().gate.lock().unwrap();
-        gate.borrows == 0 && !gate.software_exclusive && self.alias.protect(true)
+        gate.borrows == 0 && gate.software_exclusive == 0 && self.alias.protect(true)
     }
 }
 impl Drop for FastmemMapping {

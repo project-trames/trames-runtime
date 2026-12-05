@@ -1,0 +1,150 @@
+# JIT v2 Linux: complete SIMD admission and Fastmem ownership repair
+
+Started 2026-12-05, Asia/Hong_Kong. The owner requested moving Geekbench
+debugging from Android to the existing matching-ISA AArch64 Linux VM, then
+migrating the complete audited FP/SIMD tables instead of adding individual hot
+opcodes. The final complete run is in progress; no score is claimed here yet.
+
+## Execution and inputs
+
+Lima/VZ AArch64 Linux, six virtual CPUs, 8 GiB VM RAM, 4 KiB host pages. The
+disposable application harness retains the real control, PTY, Session, VFS and
+process path, using `trames-jit-v2` as Cpu. Guest: Debian 13, six CPUs / 4096 MiB.
+This is neither an Android run nor a native-host Geekbench score.
+
+The same original Geekbench 6.7.1 Linux ARM Preview files and verified combined
+Debian fixture are reused from the [Android investigation](jit-v2-geekbench-20261205.md).
+Their hashes are retained in [receipt.json](jit-v2-linux-geekbench-20261205/receipt.json).
+No Geekbench executable, workload or benchmark parameter is patched. Proprietary
+binaries/images remain outside Git. The Preview CLI automatically uploads results.
+
+## Complete instruction admission
+
+The stateless `vector_ops.rs`, `arithmetic_ops.rs` and system classification
+come from Runtime `8906cbde90082056ebf288d4b38b11a7179979b5`, the parent of the
+M4 cleanup. Only the tables/operand metadata move into v2; retired execution
+engines are not restored.
+
+- Pure FP/NEON/crypto operands retain all 32 resident SIMD registers and emit
+  the original instruction. GPR-producing/consuming forms rewrite only their
+  integer fields, including UMOV/SMOV/INS/DUP/FMOV/FCVT and conversions.
+- Process HWCAP/HWCAP2, the Linux/Android ABI behind Rust's AArch64 feature
+  detection, are read once. Every optional form must satisfy its frozen feature
+  requirements before emission. Absent extensions retain reference execution.
+- AES/PMULL/SHA1/SHA2/CRC32/DotProd/FP16 and the remaining audited stateless
+  extensions share these cold gates. CRC source-width validation stays explicit.
+- Guest HINT/BTI and timed waits follow the existing disabled-control-profile
+  NOP semantics. Guest PAC/GCS HINT words never act on host control state.
+- All allocated PRFM/PRFUM addressing classes become NOPs without a guest RAM
+  read, address translation or borrow. Reserved PRFUM modes stay rejected.
+- FPCR/FPSR/NZCV and existing system fields use the current Context and FP bank;
+  FP writes retain the reference masks and sticky-status behavior.
+
+The initial 60-second Linux histogram contained tens of millions of PRFM
+fallbacks, plus FP/SIMD and ordinary memory fallbacks. Complete admission removes
+that instruction-family gap; it does not by itself repair memory ownership.
+
+## Private cold dispatch
+
+Rust reentry after a checked step first checks the worker's existing IBTC.
+A hit bypasses the shared Mutex/HashMap. The generated table remains 4096 ×
+16 bytes; a separate 4 KiB worker-private flag bank marks empty BAIL entries.
+A worker pins the complete publication generation, and cold dispatch compares
+its immutable generation ID against the cache's published epoch. Reset/SMC or
+pool rotation invalidates private entries. Generated direct/indirect loops gain
+no counter, lock or generation load; the cooperative backedge remains its
+existing stop load/branch.
+
+The repeated-fallback regression verifies at least nine private hits and at
+most three shared-cache lookups across ten checked/native iterations. Existing
+SMC, generation lifetime, pool rotation and fork/COW regressions remain passing.
+
+## Repeated stack-page faults
+
+With complete admission and private dispatch but before the ownership repair,
+the 60-second diagnostic recorded **54,920,159 Fastmem faults** and
+**54,294,275 failed projections**. The dominant failures target stack page
+`0x3ffefb000`, with metadata `0x3b`: known, readable/writable, admitted writable,
+and software-exclusive. The page's historical software monitor permanently
+prevented Fastmem reactivation. Ordinary stack loads and stores consequently
+repeated the signal/projection/reference path.
+
+Cold hardware export now invalidates all prior software reservation tokens
+while holding the complete logical-page region/host-borrow guard, then returns
+that subpage's native ownership. Each later software reservation reacquires
+ownership and revokes native aliases, even if its version rows already exist.
+The current Cpu's still-live software LL/SC window stays interpreted through
+SC/CLREX. A peer's old SC may fail spuriously after a handoff, as the architecture
+permits. Native ordinary loads/stores gain no bookkeeping or barrier.
+
+Ownership uses one bit per 4 KiB subpage of a host granule. Clearing one bit
+cannot reenable a 16 KiB alias while another subpage still belongs to software.
+Physical 16 KiB execution remains an outstanding device gate.
+
+The next 60-second window records **zero failed projections**, passes File
+Compression and reaches Navigation. Its total 3,137,379 faults include cold
+population and borrow reactivation; it is at a different workload position.
+These diagnostics are not a controlled end-to-end speedup measurement. The
+remaining leading fallbacks are bounded MOPS memory operations; this Linux
+host lacks that native extension.
+
+## Navigation allocation failure
+
+Navigation then reported `std::bad_alloc`. Guest syscall trace shows repeated
+320 MiB + 16 KiB mmap/munmap pairs advancing the cursor toward 16 GiB. A request
+of `0x14004000` finally returns ENOMEM despite earlier ranges being released.
+The AArch64-specific placement override preserved a no-wrap legacy policy,
+omitting the generic ABI's lower-hole retry.
+
+Constrained layouts now retry from the normal low allocation area after the
+upward search fails. Full legacy address-space placement is unchanged. The
+regression maps/releases that exact size 100 times below 16 GiB and verifies
+hole reuse without resident data allocation. Apple and Linux pass; the full
+retry has subsequently advanced beyond Navigation, HTML5 and PDF Renderer.
+
+## Clang diagnostic and validation cost
+
+The pre-profile-fix run progresses through Clang, Text Processing, Asset
+Compression and the image workloads, but is diagnostic rather than a score.
+A five-second, 486-sample user CPU perf recording during Clang attributes
+14.40% to Cache::validate, 12.96% to hash_one and 8.85% to DefaultHasher::write.
+Interpreter Cpu::step accounts for 11.73%; execute_extended adds 1.44%.
+No claim of an exclusive-token stall is supported by that sample.
+
+The cache now groups source words by guest page at publication, sorted and
+deduplicated across overlapping blocks. Unknown/raw providers still compare
+all required bytes, and proven pages still compare their original identities.
+Validation no longer hashes a page for each instruction or repeats overlapping
+source words. A cross-page overlapping-source regression verifies that a later
+rewrite is rejected. This changes neither invalidation boundaries nor generated
+instruction checks.
+
+## Validation and evidence
+
+- AArch64 Linux: **35 native unit tests**, **43 differential tests**, and
+  **391 memory tests** pass; three memory tests and the separately invoked
+  large alias teardown stress remain ignored in their normal suite.
+- The complete 524288-selector FP/SIMD classification audit passes. The frozen
+  LLVM corpus has **10640 encodings + 7129 operand aliases**; full architectural
+  state matches the reference, and host-supported forms assert zero fallback.
+- New tests cover all guest HINT values, prefetch families and rejected modes,
+  FP control/status/flags, CRC widths/polynomials/aliases, private reentry and
+  100 software/native monitor handoffs followed by 100 fault-free native reads.
+- Apple: **36 differential + 382 memory tests** pass. Native emission is cfg
+  excluded there. Scoped memory/JIT/Linux Clippy passes on Apple and Linux.
+- Linux mmap group: **9 tests pass**; Apple explicitly passes the new constrained
+  cursor case. Android AArch64 native/profile cargo check also passes.
+  Existing passed results outside the affected scope are reused.
+- The two new Linux unit cases cover host capability/profile-name consistency
+  and unproved cross-page source validation. JIT tests run serially to avoid
+  contending for the existing 128 GiB process-wide Fastmem VA budget; a default
+  parallel invocation hit that budget and consequently failed native-entry
+  count assertions. The serial invocation passes all 35 + 43 tests.
+
+The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
+compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated
+histograms and the disposable Linux harness sources. Diagnostic builds enable
+`profile-fallbacks`; the final complete run disables both that feature and
+syscall tracing. Compilation/profiling is stopped during that run. Cooperative
+`native_instructions` remains zero by design, and must not be read as an exact
+retirement count. Final score/outcome will be added when the full run ends.
