@@ -74,6 +74,16 @@ def build_complete(record):
     return (record['build_exit_code'] == 0 and bool(record['binaries'])
             and not record['unavailable'] and not record['missing_runfiles'])
 
+def static_elf(binary, architecture):
+    data=binary.read_bytes()
+    if data[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',data,18)[0]!={'arm64':183,'amd64':62}[architecture]:
+        raise RuntimeError('ELF architecture differs from selection: '+str(binary))
+    phoff=struct.unpack_from('<Q',data,32)[0];size,count=struct.unpack_from('<HH',data,54)
+    if any(struct.unpack_from('<I',data,phoff+i*size)[0]==3 for i in range(count)):
+        raise RuntimeError('Test/helper must be statically linked: '+str(binary))
+    return data
+
+
 def compiler_record(build):
     # The host's c++ may differ from the configured cross compiler. CMake's
     # generated compiler description records the tool actually used.
@@ -150,14 +160,12 @@ def main():
         binary=root/'build'/(suite+'_test')
         if not binary.is_file():
             unavailable.append(suite);continue
-        data=binary.read_bytes()
-        if data[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',data,18)[0]!={'arm64':183,'amd64':62}[a.architecture]:raise RuntimeError('ELF architecture differs from selection')
-        phoff=struct.unpack_from('<Q',data,32)[0];size,count=struct.unpack_from('<HH',data,54)
-        if any(struct.unpack_from('<I',data,phoff+i*size)[0]==3 for i in range(count)):raise RuntimeError('Test must be statically linked')
+        data=static_elf(binary,a.architecture)
         records.append(dict(suite=suite,sha256=sha(binary),bytes=len(data)))
         if a.export:shutil.copy2(binary,a.export/binary.name)
     peer = root/'build/peer-fixture'
     if not peer.is_file(): raise RuntimeError('Peer fixture build missing')
+    static_elf(peer,a.architecture)
     peer_record = dict(sha256=sha(peer), source_sha256=sha(HERE/'peer-fixture.c'), bytes=peer.stat().st_size)
     if a.export: shutil.copy2(peer,a.export/'peer-fixture')
     runfiles, missing_runfiles = collect_runfiles(root, manifest, a.export)

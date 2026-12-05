@@ -279,3 +279,42 @@ Disabled upstream tests remain separately inventoried. Do not enable
 then deliberately select gVisor's historical non-Linux semantics.
 
 See [the AMD64 entry and suite record](../../docs/validation/amd64-legacy-syscalls-20261204.md).
+
+## Linux external IPC fixtures and diagnostic variants
+
+`prepare.py --build --expanded --export ...` builds and exports `peer-fixture`
+with the same cross compiler, checks its static ELF architecture and records its
+source/binary hashes. `linux.py` uses the helper for bind_external,
+connect_external, pipe_external and ping_socket. The native reference uses
+`rootfs-native`, readable by its mapped unprivileged host identity; the KVM
+runner uses the normal rootfs. The original test ELFs remain unchanged.
+
+The IPC helper runs independent socket/FIFO peer processes, checks startup and
+FIFO payloads, propagates failed peers and terminates its peers on completion.
+The socket attach path is a separate bind mount. KVM peers run inside the guest:
+these cases cover the shared Unix/FIFO namespace contract, **not host socket or
+FIFO passthrough**. Plans record `peer_scope` and the exact fixture hash.
+The ping fixture grants its test a 131,072 descriptor soft budget; the native
+ping permission sysctl changes only inside its fresh test network namespace.
+
+`linux.py --case-filter` accepts colon-separated fnmatch patterns. The existing
+`--test-on-gvisor` option selects upstream's userspace-kernel test mode. It can
+exercise version-gated ACL/identity/netfilter assertions without changing the
+guest's `6.0.0-trames` release or editing the test. Keep this mode separate from
+the default baseline and retain both sets of results.
+
+For upstream tests with missing prerequisites or early exits, build explicit
+supplemental variants:
+
+```sh
+python3 tests/gvisor/diagnostic_variants.py --workspace /path/to/gvisor-amd64 \
+  --out /path/to/diagnostics
+```
+
+The tool leaves the original sources and ELFs intact, saves exact patches,
+compiler/link commands and original/variant hashes, and exports a separate
+inventory. It supplies PACKET_COPY_THRESH for MmapCopy, brings up TUNNoPacketInfo's
+interface, makes fault handler assertions determine a child exit code while the
+parent emits complete GTest XML, and gives process_vm_readv's variadic LP64
+arguments their declared widths. Results from these different ELFs must remain
+supplemental; they cannot replace original baseline case results.

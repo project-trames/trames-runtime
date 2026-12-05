@@ -87,6 +87,8 @@ def main():
                 rootfs_sha256=fingerprint.hexdigest(), test_on_gvisor=a.test_on_gvisor,
                 harness_sha256=digest(Path(__file__)), platform=a.platform, machine=os.uname().machine, suites=suites,
                 upstream_disabled=inventory['disabled'], cpus=a.cpus, memory_mib=a.memory_mib,
+                case_execution=dict(timeout_base=a.timeout, upstream_wait_timeouts=UPSTREAM_WAIT_TIMEOUTS),
+                diagnostic_variants=inventory.get('diagnostic_variants', []),
                 native_isolation='user uid/gid 0..65535 -> host 1000000..1065535; private root; fresh mount,pid,net,ipc,uts',
                 chunk_size=1 if a.platform == 'native' else a.chunk_size,
                 blocked_targets=integrity['blocked_targets'],

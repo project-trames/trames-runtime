@@ -292,3 +292,27 @@ fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
     assert_eq!(client.recv(&mut bytes).unwrap(), 2);
     assert_eq!(&bytes, b"ok");
 }
+
+#[test]
+fn socket_storage_reuses_lowest_holes_with_owned_and_borrowed_storage() {
+    use smoltcp::{iface::{SocketSet, SocketStorage}, socket::udp};
+    fn socket() -> udp::Socket<'static> {
+        udp::Socket::new(udp::PacketBuffer::new(vec![], vec![]),
+                         udp::PacketBuffer::new(vec![], vec![]))
+    }
+    let mut set = SocketSet::new(Vec::new());
+    let handles: Vec<_> = (0..256).map(|_| set.add(socket())).collect();
+    set.remove(handles[101]);
+    set.remove(handles[7]);
+    assert_eq!(set.add(socket()), handles[7]);
+    assert_eq!(set.add(socket()), handles[101]);
+    assert_ne!(set.add(socket()), handles[255]);
+    let mut slots: Vec<_> = (0..4).map(|_| SocketStorage::EMPTY).collect();
+    let mut borrowed = SocketSet::new(&mut slots[..]);
+    let handles: Vec<_> = (0..4).map(|_| borrowed.add(socket())).collect();
+    borrowed.remove(handles[2]);
+    borrowed.remove(handles[0]);
+    assert_eq!(borrowed.add(socket()), handles[0]);
+    assert_eq!(borrowed.add(socket()), handles[2]);
+    assert_eq!(borrowed.iter().count(), 4);
+}
