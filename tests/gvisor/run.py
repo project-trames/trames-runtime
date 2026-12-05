@@ -307,6 +307,8 @@ def reuse_rows(args, plan):
 # These upstream cases include a deliberate wait. Allow it to finish and
 # leave time for guest startup and XML export.
 UPSTREAM_WAIT_TIMEOUTS = {
+    # Full 16-bit identifier exhaustion can allocate 65,536 guest endpoints.
+    'ping_socket': {'PingSocket.ICMPPortExhaustion': 600},
     # Original negative-readiness assertion deliberately polls for 60 seconds.
     'packet_socket_dgram': {'BasicCookedPacketTest.WrongType': 90},
     # Thirty execs race four readers; this exceeds 20s on the bounded AMD64 host.

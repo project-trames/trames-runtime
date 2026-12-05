@@ -1,0 +1,11 @@
+--- original/tuntap.cc
++++ diagnostic/tuntap.cc
+@@ -714,6 +714,8 @@
+   // Interface setup.
+   auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(kTunName));
+   EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
++  // Address assignment alone does not bring the interface up on Linux.
++  ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
+   const struct in_addr dev_ipv4_addr = {.s_addr = kTapIPAddr};
+   FileDescriptor nlsk =
+       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));

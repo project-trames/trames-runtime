@@ -1,0 +1,13 @@
+--- original/packet_mmap.cc
++++ diagnostic/packet_mmap.cc
+@@ -460,6 +460,10 @@
+     ASSERT_THAT(munmap(ring, tp_block_size * tp_block_nr), SyscallSucceeds());
+   });
+ 
++  // Conventional recvfrom of a truncated ring capture requires COPY_THRESH.
++  int copy_threshold = 1;
++  ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
++                         &copy_threshold, sizeof(copy_threshold)), SyscallSucceeds());
+   std::string kMessage = "123abc" + std::string(1000, '*');
+   ASSERT_THAT(
+       sendto(mmap_sock.get(), kMessage.c_str(), kMessage.size(), 0 /* flags */,

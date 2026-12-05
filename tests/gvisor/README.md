@@ -314,7 +314,7 @@ python3 tests/gvisor/diagnostic_variants.py --workspace /path/to/gvisor-amd64 \
 The tool leaves the original sources and ELFs intact, saves exact patches,
 compiler/link commands and original/variant hashes, and exports a separate
 inventory. It supplies PACKET_COPY_THRESH for MmapCopy, brings up TUNNoPacketInfo's
-interface, makes fault handler assertions determine a child exit code while the
+interface and selects IPv4 traffic, makes fault handler assertions determine a child exit code while the
 parent emits complete GTest XML, and gives process_vm_readv's variadic LP64
 arguments their declared widths. Results from these different ELFs must remain
 supplemental; they cannot replace original baseline case results.

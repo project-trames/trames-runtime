@@ -42,6 +42,17 @@ def changed(suite, text):
             '''  EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
   // Address assignment alone does not bring the interface up on Linux.
   ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));''')
+        body=replace_once(body,
+            """    EXPECT_THAT(read(fd.get(), &ping_resp, sizeof(ping_req)),
+                SyscallSucceedsWithValue(sizeof(ping_req)));""",
+            """    ssize_t received = read(fd.get(), &ping_resp, sizeof(ping_req));
+    // Bringing a Linux interface up may also emit IPv6 link-local control
+    // traffic. This case asserts an IPv4 ICMP exchange, not an empty IPv6 link.
+    if (received > 0 &&
+        (reinterpret_cast<const unsigned char*>(&ping_resp)[0] >> 4) != 4) {
+      continue;
+    }
+    EXPECT_THAT(received, SyscallSucceedsWithValue(sizeof(ping_req)));""")
         return text[:start]+body+text[end:]
     if suite == 'exec_binary':
         return replace_once(text,'syscall(SYS_process_vm_readv, child, &local, 1, &remote, 1, 0);',
@@ -66,6 +77,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--workspace',type=Path,required=True,help='Existing gvisor-amd64 prepared build/export directory')
     p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--suites', nargs='+', choices=['exec_binary','packet_mmap','tuntap','fault'], default=['exec_binary','packet_mmap','tuntap','fault'])
     a=p.parse_args();root=a.workspace.resolve();out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
     cache=(root/'build/CMakeCache.txt').read_text().splitlines()
     ninja=next(line.split('=',1)[1] for line in cache if line.startswith('CMAKE_MAKE_PROGRAM:'))
@@ -75,7 +87,7 @@ def main():
     inventory=json.loads((root/'inventory.json').read_text())
     if (original/'expanded.json').is_file():shutil.copy2(original/'expanded.json',out/'expanded.json')
     records=[]
-    for suite in ['exec_binary','packet_mmap','tuntap','fault']:
+    for suite in a.suites:
         source=root/'source/test/syscalls/linux'/(suite+'.cc')
         before=source.read_text();after=changed(suite,before)
         variant=out/(suite+'.cc');variant.write_text(after)

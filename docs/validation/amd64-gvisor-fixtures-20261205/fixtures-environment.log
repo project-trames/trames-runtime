@@ -1,0 +1,7 @@
+Linux trames-test-amd64 6.8.0-147-generic #147-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep 24 11:33:16 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+               total        used        free      shared  buff/cache   available
+Mem:           15991         625       11979           3        3724       15365
+Swap:              0           0           0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=175
+full avg10=0.00 avg60=0.00 avg300=0.00 total=128
+cpu memory pids

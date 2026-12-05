@@ -126,3 +126,8 @@ Runtime bug, invalid backend exits or timeouts in this focused comparison.
 This is the complete original baseline plus targeted reruns at multiple
 commits and resource profiles, not a new full run of one final binary.
 
+
+The [next fixture/remaining-case batch](amd64-gvisor-fixtures-20261205.md)
+extends validation beyond the originally native-passing oracle, fixes IPC
+fixtures and ping exhaustion, and records explicit compatibility-mode and
+separately hashed upstream-test diagnostics. Counts above retain this checkpoint.

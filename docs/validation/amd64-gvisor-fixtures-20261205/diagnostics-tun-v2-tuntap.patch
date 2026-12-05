@@ -1,0 +1,28 @@
+--- original/tuntap.cc
++++ diagnostic/tuntap.cc
+@@ -714,6 +714,8 @@
+   // Interface setup.
+   auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(kTunName));
+   EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
++  // Address assignment alone does not bring the interface up on Linux.
++  ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
+   const struct in_addr dev_ipv4_addr = {.s_addr = kTapIPAddr};
+   FileDescriptor nlsk =
+       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+@@ -729,8 +731,14 @@
+   // Receive loop to process inbound packets.
+   while (1) {
+     ping_ip_pkt ping_resp = {};
+-    EXPECT_THAT(read(fd.get(), &ping_resp, sizeof(ping_req)),
+-                SyscallSucceedsWithValue(sizeof(ping_req)));
++    ssize_t received = read(fd.get(), &ping_resp, sizeof(ping_req));
++    // Bringing a Linux interface up may also emit IPv6 link-local control
++    // traffic. This case asserts an IPv4 ICMP exchange, not an empty IPv6 link.
++    if (received > 0 &&
++        (reinterpret_cast<const unsigned char*>(&ping_resp)[0] >> 4) != 4) {
++      continue;
++    }
++    EXPECT_THAT(received, SyscallSucceedsWithValue(sizeof(ping_req)));
+ 
+     // Process ping response packet.
+     if (!memcmp(&ping_resp.ip.saddr, &ping_req.ip.daddr, kIPLen) &&

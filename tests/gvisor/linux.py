@@ -82,7 +82,7 @@ def main():
         if path.is_symlink(): fingerprint.update(os.readlink(path).encode())
         elif path.is_file(): fingerprint.update(bytes.fromhex(digest(path)))
     plan = dict(tool_sha256={name: digest(HERE/name) for name in
-                    [Path(__file__).name,'run.py','chunks.py','native-sandbox.sh']},
+                    [Path(__file__).name,'run.py','chunks.py','integrity.py','compare.py','native-sandbox.sh']},
                 retry_failed_from=str(a.retry_failed_from.resolve()) if a.retry_failed_from else None,
                 rootfs_sha256=fingerprint.hexdigest(), test_on_gvisor=a.test_on_gvisor,
                 harness_sha256=digest(Path(__file__)), platform=a.platform, machine=os.uname().machine, suites=suites,

@@ -1,0 +1,1236 @@
+{
+  "scope": "original_full_baseline_plus_exact_focused_reruns_not_a_new_full_run",
+  "default_mode": {
+    "all_cases": 14606,
+    "all_counts": {
+      "passed": 14069,
+      "not_applicable_guest_abi": 4,
+      "skipped": 526,
+      "failed": 4,
+      "invalid_result": 1,
+      "timeout": 2
+    },
+    "native_original_passed": 13764,
+    "on_native_original_passed": {
+      "passed": 13745,
+      "not_applicable_guest_abi": 4,
+      "skipped": 14,
+      "failed": 1
+    },
+    "remaining": [
+      {
+        "suite": "exec_binary",
+        "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+        "native": "passed",
+        "trames": {
+          "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exec_binary.cc:1483\nExpected equality of these values:\n  read_after_exec(readable.path())\n    Which is: -22\n  8\n"
+          ],
+          "seconds": 0.01,
+          "suite": "exec_binary",
+          "code": 1,
+          "log_stem": "case-000002",
+          "process_seconds": 0.5321905259988853,
+          "source": "differences-rerun"
+        }
+      },
+      {
+        "suite": "fault",
+        "case": "FaultTest.InRange",
+        "native": "no_result",
+        "trames": {
+          "suite": "fault",
+          "case": "FaultTest.InRange",
+          "status": "invalid_result",
+          "messages": [],
+          "code": 0,
+          "seconds": 0.6143751470003735,
+          "log_stem": "case-000072",
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "packet_mmap",
+        "case": "PacketMmapTest.MmapCopy",
+        "native": "timeout",
+        "trames": {
+          "suite": "packet_mmap",
+          "case": "PacketMmapTest.MmapCopy",
+          "status": "timeout",
+          "messages": [],
+          "code": 143,
+          "seconds": 20.814867345000494,
+          "log_stem": "case-000143",
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "tuntap",
+        "case": "TuntapTest.CreateWithExclFlag",
+        "native": "failed",
+        "trames": {
+          "case": "TuntapTest.CreateWithExclFlag",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/tuntap.cc:375\nValue of: memcmp(&ifr_expect, &ifr_get, sizeof(ifr_get))\nExpected: is equal to 0\n  Actual: 128 (of type int)\n",
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/tuntap.cc:383\nValue of: ioctl(fd2.get(), (((1U) << (((0+8)+8)+14)) | ((('T')) << (0+8)) | (((202)) << 0) | ((((sizeof(int)))) << ((0+8)+8))), &ifr_set)\nExpected: -1 (failure), with errno PosixError(errno=17 File exists)\n  Actual: -1 (of type int), with errno PosixError(errno=16 Device or resource busy)\n"
+          ],
+          "seconds": 0.007,
+          "suite": "tuntap",
+          "code": 1,
+          "log_stem": "case-000731",
+          "process_seconds": 0.6143227419997856,
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "tuntap",
+        "case": "TuntapTest.LargeWritesFailWithEMSGSIZE",
+        "native": "failed",
+        "trames": {
+          "case": "TuntapTest.LargeWritesFailWithEMSGSIZE",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/tuntap.cc:659\nValue of: writev(fd.get(), iov, 2)\nExpected: -1 (failure), with errno PosixError(errno=90 Message too long)\n  Actual: 4206 (of type long)\n"
+          ],
+          "seconds": 0.007,
+          "suite": "tuntap",
+          "code": 1,
+          "log_stem": "case-000739",
+          "process_seconds": 0.6143650930007425,
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "tuntap",
+        "case": "TuntapTest.TUNNoPacketInfo",
+        "native": "timeout",
+        "trames": {
+          "suite": "tuntap",
+          "case": "TuntapTest.TUNNoPacketInfo",
+          "status": "timeout",
+          "messages": [],
+          "code": 143,
+          "seconds": 20.81625642399922,
+          "log_stem": "case-000741",
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "cgroup2_transfer",
+        "case": "Cgroup2Test.V1MountSucceedsAndV2OwnershipReturnsOnUnmount",
+        "native": "failed",
+        "trames": {
+          "case": "Cgroup2Test.V1MountSucceedsAndV2OwnershipReturnsOnUnmount",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/cgroup2_transfer.cc:132\nValue of: _expr_result\nExpected: is OK\n  Actual: PosixError(errno=16 Device or resource busy) mount failed\n"
+          ],
+          "seconds": 5.023,
+          "suite": "cgroup2_transfer",
+          "code": 1,
+          "log_stem": "case-000796",
+          "process_seconds": 5.619864434000192,
+          "source": "kvm-full"
+        }
+      }
+    ]
+  },
+  "with_explicit_compatibility_mode": {
+    "all_cases": 14606,
+    "all_counts": {
+      "passed": 14075,
+      "not_applicable_guest_abi": 4,
+      "skipped": 520,
+      "failed": 4,
+      "invalid_result": 1,
+      "timeout": 2
+    },
+    "native_original_passed": 13764,
+    "on_native_original_passed": {
+      "passed": 13751,
+      "not_applicable_guest_abi": 4,
+      "skipped": 8,
+      "failed": 1
+    },
+    "remaining": [
+      {
+        "suite": "exec_binary",
+        "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+        "native": "passed",
+        "trames": {
+          "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exec_binary.cc:1483\nExpected equality of these values:\n  read_after_exec(readable.path())\n    Which is: -22\n  8\n"
+          ],
+          "seconds": 0.01,
+          "suite": "exec_binary",
+          "code": 1,
+          "log_stem": "case-000002",
+          "process_seconds": 0.5321905259988853,
+          "source": "differences-rerun"
+        }
+      },
+      {
+        "suite": "fault",
+        "case": "FaultTest.InRange",
+        "native": "no_result",
+        "trames": {
+          "suite": "fault",
+          "case": "FaultTest.InRange",
+          "status": "invalid_result",
+          "messages": [],
+          "code": 0,
+          "seconds": 0.6143751470003735,
+          "log_stem": "case-000072",
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "packet_mmap",
+        "case": "PacketMmapTest.MmapCopy",
+        "native": "timeout",
+        "trames": {
+          "suite": "packet_mmap",
+          "case": "PacketMmapTest.MmapCopy",
+          "status": "timeout",
+          "messages": [],
+          "code": 143,
+          "seconds": 20.814867345000494,
+          "log_stem": "case-000143",
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "tuntap",
+        "case": "TuntapTest.CreateWithExclFlag",
+        "native": "failed",
+        "trames": {
+          "case": "TuntapTest.CreateWithExclFlag",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/tuntap.cc:375\nValue of: memcmp(&ifr_expect, &ifr_get, sizeof(ifr_get))\nExpected: is equal to 0\n  Actual: 128 (of type int)\n",
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/tuntap.cc:383\nValue of: ioctl(fd2.get(), (((1U) << (((0+8)+8)+14)) | ((('T')) << (0+8)) | (((202)) << 0) | ((((sizeof(int)))) << ((0+8)+8))), &ifr_set)\nExpected: -1 (failure), with errno PosixError(errno=17 File exists)\n  Actual: -1 (of type int), with errno PosixError(errno=16 Device or resource busy)\n"
+          ],
+          "seconds": 0.007,
+          "suite": "tuntap",
+          "code": 1,
+          "log_stem": "case-000731",
+          "process_seconds": 0.6143227419997856,
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "tuntap",
+        "case": "TuntapTest.LargeWritesFailWithEMSGSIZE",
+        "native": "failed",
+        "trames": {
+          "case": "TuntapTest.LargeWritesFailWithEMSGSIZE",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/tuntap.cc:659\nValue of: writev(fd.get(), iov, 2)\nExpected: -1 (failure), with errno PosixError(errno=90 Message too long)\n  Actual: 4206 (of type long)\n"
+          ],
+          "seconds": 0.007,
+          "suite": "tuntap",
+          "code": 1,
+          "log_stem": "case-000739",
+          "process_seconds": 0.6143650930007425,
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "tuntap",
+        "case": "TuntapTest.TUNNoPacketInfo",
+        "native": "timeout",
+        "trames": {
+          "suite": "tuntap",
+          "case": "TuntapTest.TUNNoPacketInfo",
+          "status": "timeout",
+          "messages": [],
+          "code": 143,
+          "seconds": 20.81625642399922,
+          "log_stem": "case-000741",
+          "source": "kvm-full"
+        }
+      },
+      {
+        "suite": "cgroup2_transfer",
+        "case": "Cgroup2Test.V1MountSucceedsAndV2OwnershipReturnsOnUnmount",
+        "native": "failed",
+        "trames": {
+          "case": "Cgroup2Test.V1MountSucceedsAndV2OwnershipReturnsOnUnmount",
+          "status": "failed",
+          "messages": [
+            "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/cgroup2_transfer.cc:132\nValue of: _expr_result\nExpected: is OK\n  Actual: PosixError(errno=16 Device or resource busy) mount failed\n"
+          ],
+          "seconds": 5.023,
+          "suite": "cgroup2_transfer",
+          "code": 1,
+          "log_stem": "case-000796",
+          "process_seconds": 5.619864434000192,
+          "source": "kvm-full"
+        }
+      }
+    ]
+  },
+  "default_changes": [
+    {
+      "suite": "bind_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.BindListenAccept/0",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.BindListenAccept/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:65\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.002,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.BindListenAccept/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.005,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.BindListenAccept/1",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.BindListenAccept/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:65\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.BindListenAccept/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.EpollBindListenWaitAccept/0",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.EpollBindListenWaitAccept/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:116\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.EpollBindListenWaitAccept/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.009,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.EpollBindListenWaitAccept/1",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.EpollBindListenWaitAccept/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:116\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.EpollBindListenWaitAccept/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "AllUnixDomainSockets/BindHardLinkTest.HardLinkThenUnlink/0",
+      "before": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.HardLinkThenUnlink/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:186\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.HardLinkThenUnlink/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "AllUnixDomainSockets/BindHardLinkTest.HardLinkThenUnlink/1",
+      "before": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.HardLinkThenUnlink/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:186\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.HardLinkThenUnlink/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "AllUnixDomainSockets/BindHardLinkTest.UnlinkOriginalFirst/0",
+      "before": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.UnlinkOriginalFirst/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:234\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.UnlinkOriginalFirst/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "bind_external",
+      "case": "AllUnixDomainSockets/BindHardLinkTest.UnlinkOriginalFirst/1",
+      "before": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.UnlinkOriginalFirst/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/bind_external.cc:234\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "bind_external",
+        "code": 1,
+        "log_stem": "case-000042",
+        "process_seconds": 0.6142874790002679,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllUnixDomainSockets/BindHardLinkTest.UnlinkOriginalFirst/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "bind_external",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3640782130023581,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "GoferStreamTest.ConnectWithSupplementaryGroup",
+      "before": {
+        "case": "GoferStreamTest.ConnectWithSupplementaryGroup",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:186\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "GoferStreamTest.ConnectWithSupplementaryGroup",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.006,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/0",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:79\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.002,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/1",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:79\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/2",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/2",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:79\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/2",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/3",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/3",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:79\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.Echo/3",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/0",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:115\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/1",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:115\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/2",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/2",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:115\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/2",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/3",
+      "before": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/3",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:115\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "StreamSeqpacket/GoferStreamSeqpacketTest.NonListening/3",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "Dgram/GoferDgramTest.Null/0",
+      "before": {
+        "case": "Dgram/GoferDgramTest.Null/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:150\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Dgram/GoferDgramTest.Null/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "connect_external",
+      "case": "Dgram/GoferDgramTest.Null/1",
+      "before": {
+        "case": "Dgram/GoferDgramTest.Null/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/connect_external.cc:150\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 1,
+        "log_stem": "case-000043",
+        "process_seconds": 0.6145485970000664,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Dgram/GoferDgramTest.Null/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "connect_external",
+        "code": 0,
+        "log_stem": "case-000003",
+        "process_seconds": 0.36400221700023394,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "pipe_external",
+      "case": "Paths/HostPipeTest.Read/0",
+      "before": {
+        "case": "Paths/HostPipeTest.Read/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/pipe_external.cc:56\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "pipe_external",
+        "code": 1,
+        "log_stem": "case-000044",
+        "process_seconds": 0.6144414349996623,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Paths/HostPipeTest.Read/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.018,
+        "suite": "pipe_external",
+        "code": 0,
+        "log_stem": "case-000004",
+        "process_seconds": 0.36404751599911833,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "pipe_external",
+      "case": "Paths/HostPipeTest.Read/1",
+      "before": {
+        "case": "Paths/HostPipeTest.Read/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/pipe_external.cc:56\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "pipe_external",
+        "code": 1,
+        "log_stem": "case-000044",
+        "process_seconds": 0.6144414349996623,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Paths/HostPipeTest.Read/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.015,
+        "suite": "pipe_external",
+        "code": 0,
+        "log_stem": "case-000004",
+        "process_seconds": 0.36404751599911833,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "pipe_external",
+      "case": "Paths/HostPipeTest.Write/0",
+      "before": {
+        "case": "Paths/HostPipeTest.Write/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/pipe_external.cc:81\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "pipe_external",
+        "code": 1,
+        "log_stem": "case-000044",
+        "process_seconds": 0.6144414349996623,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Paths/HostPipeTest.Write/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.016,
+        "suite": "pipe_external",
+        "code": 0,
+        "log_stem": "case-000004",
+        "process_seconds": 0.36404751599911833,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "pipe_external",
+      "case": "Paths/HostPipeTest.Write/1",
+      "before": {
+        "case": "Paths/HostPipeTest.Write/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/pipe_external.cc:81\nExpected: (val) != (nullptr), actual: NULL vs (nullptr)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "pipe_external",
+        "code": 1,
+        "log_stem": "case-000044",
+        "process_seconds": 0.6144414349996623,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Paths/HostPipeTest.Write/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.014,
+        "suite": "pipe_external",
+        "code": 0,
+        "log_stem": "case-000004",
+        "process_seconds": 0.36404751599911833,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    },
+    {
+      "suite": "packet_socket_dgram",
+      "case": "BasicCookedPacketTest.WrongType",
+      "before": {
+        "suite": "packet_socket_dgram",
+        "case": "BasicCookedPacketTest.WrongType",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.78279670900065,
+        "log_stem": "case-000135",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "BasicCookedPacketTest.WrongType",
+        "status": "passed",
+        "messages": [],
+        "seconds": 60.002,
+        "suite": "packet_socket_dgram",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 60.284368827000435,
+        "source": "wrongtype-kvm",
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": null
+      }
+    },
+    {
+      "suite": "ping_socket",
+      "case": "PingSocket.ICMPPortExhaustion",
+      "before": {
+        "case": "PingSocket.ICMPPortExhaustion",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ping_socket.cc:81\nValue of: _expr_result\nExpected: is OK\n  Actual: PosixError(errno=24 Too many open files) socket(2, 2, 1)\n"
+        ],
+        "seconds": 0.455,
+        "suite": "ping_socket",
+        "code": 1,
+        "log_stem": "case-000152",
+        "process_seconds": 1.1147310409996862,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "PingSocket.ICMPPortExhaustion",
+        "status": "passed",
+        "messages": [],
+        "seconds": 247.65,
+        "suite": "ping_socket",
+        "code": 0,
+        "log_stem": "case-000005",
+        "process_seconds": 248.01418866099993,
+        "source": "peers-kvm-final",
+        "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+        "peer_scope": "independent_guest_processes_no_host_passthrough",
+        "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1"
+      }
+    }
+  ],
+  "compatibility_mode_changes": [
+    {
+      "suite": "socket_netlink_netfilter",
+      "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+      "before": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/socket_netlink_netfilter.cc:923\nversion.major < 6 || (version.major == 6 && version.minor < 5)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000646",
+        "process_seconds": 0.7145083870000235,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 0.2662109229931957,
+        "source": "gates-kvm",
+        "test_on_gvisor": true,
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+      }
+    },
+    {
+      "suite": "socket_netlink_netfilter",
+      "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+      "before": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/socket_netlink_netfilter.cc:3127\nversion.major < 6 || (version.major == 6 && version.minor < 5)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000646",
+        "process_seconds": 0.7145083870000235,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 0.2662109229931957,
+        "source": "gates-kvm",
+        "test_on_gvisor": true,
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+      }
+    },
+    {
+      "suite": "uidgid",
+      "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+      "before": {
+        "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/uidgid.cc:550\nversion.major < 6 || (version.major == 6 && version.minor < 3)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "uidgid",
+        "code": 0,
+        "log_stem": "case-000759",
+        "process_seconds": 0.7145699060001789,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.002,
+        "suite": "uidgid",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.2657807750001666,
+        "source": "gates-kvm",
+        "test_on_gvisor": true,
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+      "before": {
+        "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.008,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.003,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3643557859977591,
+        "source": "gates-kvm",
+        "test_on_gvisor": true,
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+      "before": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.012,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.007,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3643557859977591,
+        "source": "gates-kvm",
+        "test_on_gvisor": true,
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+      "before": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.011,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.006,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3643557859977591,
+        "source": "gates-kvm",
+        "test_on_gvisor": true,
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+      }
+    }
+  ],
+  "supplemental_diagnostics_never_replace_original_elf_results": true
+}

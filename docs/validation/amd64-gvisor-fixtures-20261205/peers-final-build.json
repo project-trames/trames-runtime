@@ -1,0 +1,31 @@
+{
+  "runtime": "a7b5357507166922a98c21282ec2dda85e02cf25",
+  "product_revision": "2cd0e4411c51a842657450e3bbde8a7aa41eb994",
+  "host": "aarch64-apple-darwin",
+  "command": [
+    "cargo",
+    "build",
+    "-p",
+    "trames-linux-app",
+    "--features",
+    "guest-amd64",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--locked",
+    "--offline",
+    "--message-format=json-render-diagnostics",
+    "--profile",
+    "release"
+  ],
+  "rustflags": [
+    "-Zunstable-options",
+    "-Clinker-flavor=gnu-lld",
+    "-Clink-arg=--sysroot=/Users/main/dev/trames/target/amd64-research/alsa-sysroot",
+    "-Lnative=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr/lib/x86_64-linux-gnu",
+    "-Clink-arg=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr/lib/x86_64-linux-gnu/Scrt1.o",
+    "-Clink-arg=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr/lib/x86_64-linux-gnu/crti.o",
+    "-Clink-arg=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr/lib/x86_64-linux-gnu/crtn.o",
+    "-Clink-arg=--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
+  ],
+  "sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2"
+}

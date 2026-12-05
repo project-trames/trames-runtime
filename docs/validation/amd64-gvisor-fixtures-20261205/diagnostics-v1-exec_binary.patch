@@ -1,0 +1,11 @@
+--- original/exec_binary.cc
++++ diagnostic/exec_binary.cc
+@@ -1472,7 +1472,7 @@
+       struct iovec remote = {reinterpret_cast<void*>(0x40000), sizeof(buf)};
+       errno = 0;
+       int64_t n =
+-          syscall(SYS_process_vm_readv, child, &local, 1, &remote, 1, 0);
++          syscall(SYS_process_vm_readv, child, &local, 1UL, &remote, 1UL, 0UL);
+       int64_t result = (n < 0) ? -errno : n;
+       kill(child, SIGKILL);
+       RetryEINTR(waitpid)(child, nullptr, 0);

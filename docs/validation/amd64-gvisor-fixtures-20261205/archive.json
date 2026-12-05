@@ -1,0 +1,6 @@
+{
+  "path": "raw-evidence.tgz",
+  "bytes": 300898,
+  "sha256": "1b9fa13f2eb01da2011e429cb9f5e4d5df0e23f8ffa4486ba7cdd2da91cd4103",
+  "contents": "13 complete original/diagnostic runs, the rejected pre-test fixture attempt, resource logs, and four exact test-driver source snapshots"
+}
