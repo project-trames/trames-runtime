@@ -1,0 +1,10 @@
+{
+  "platform": "kvm",
+  "completed": 313,
+  "selected": 313,
+  "counts": {
+    "passed": 307,
+    "skipped": 6
+  },
+  "complete": true
+}

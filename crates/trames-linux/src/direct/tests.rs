@@ -1222,8 +1222,9 @@ fn file_scalar_vector_positioned_seek_and_stat_share_the_original_abi() {
             Some(Ok(0))
         );
         assert_eq!(
-            m.read_array::<128>(0x1200).unwrap(),
-            vfs.stat_fd(fd).unwrap()
+            m.read_array::<{ std::mem::size_of::<crate::stat_abi::Bytes>() }>(0x1200)
+                .unwrap(),
+            crate::stat_abi::encode(vfs.stat_fd(fd).unwrap())
         );
         assert_eq!(
             direct.invoke_file(62, [fd as u64, 0, 1, 0, 0, 0], &mut m),

@@ -1,0 +1,11 @@
+{
+  "gvisor_cases": 313,
+  "exact_selection": true,
+  "gvisor_counts": {
+    "passed": 307,
+    "skipped": 6
+  },
+  "runner_sha256": "820c56342b28b8d21fe49dad848fc4098820be40542abc3b3dd60c4f0a94b5ad",
+  "runtime": "b6bb6bee18f145cc1154ad9b991c46d8d23b5486",
+  "linux": "2f9b62c0bbdab05ffbcefaf95a97e73a1edaa50e"
+}

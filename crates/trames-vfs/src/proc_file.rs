@@ -635,10 +635,15 @@ mod published_tests {
             let bytes = v.pread(fd, 2048, 0).unwrap();
             assert!(!bytes.is_empty());
             if path == b"/proc/cpuinfo" {
+                let bogomips = if cfg!(feature = "guest-amd64") {
+                    "bogomips\t: 48.00"
+                } else {
+                    "BogoMIPS\t: 48.00"
+                };
                 assert_eq!(
                     std::str::from_utf8(&bytes)
                         .unwrap()
-                        .matches("BogoMIPS\t: 48.00")
+                        .matches(bogomips)
                         .count(),
                     2
                 );

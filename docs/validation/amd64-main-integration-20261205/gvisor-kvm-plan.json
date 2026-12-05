@@ -1,0 +1,496 @@
+{
+  "tool_sha256": {
+    "linux.py": "919865e1a9c5464868d67cca97501ec683db213192bb3bf6f30077ec6ee5d7b7",
+    "run.py": "3715b43d54b9c659c83e32d2cd13b13d5c7062e8cfc537163e6329c16c89094c",
+    "chunks.py": "5c07ce5e58659570aaac77cc8cb86a33da86467a562ed4d4f2f7aaff99103281",
+    "integrity.py": "4435d22b11a770d7c75568777604e27b4205529aa1842b74cd84af85236b7864",
+    "compare.py": "5a44bc84e99dd7368d57bc26378def1fbb5d760a0d3feba3de061e24e1b61efd",
+    "native-sandbox.sh": "4d2e4e6cebbc2943a99efbcde823d5600e704eb718bf2170fadaf936488fed65"
+  },
+  "retry_failed_from": null,
+  "rootfs_sha256": "77dd60a169fa370a69f9c6b021176e950c3add7d8980858a2a44a115fa3e4d9e",
+  "test_on_gvisor": false,
+  "harness_sha256": "919865e1a9c5464868d67cca97501ec683db213192bb3bf6f30077ec6ee5d7b7",
+  "platform": "kvm",
+  "machine": "x86_64",
+  "suites": [
+    {
+      "name": "copy_file_range",
+      "sha256": "e3e7071c691e61d695b38ce27396a75d139570fedb5d22d8ba475a9f30db507a",
+      "cases": [
+        "CopyFileRangeTest.BasicNullOffsets",
+        "CopyFileRangeTest.ExplicitOffsetsDoNotMoveFilePositions",
+        "CopyFileRangeTest.MixedOffsetsImplicitOutput",
+        "CopyFileRangeTest.MixedOffsetsImplicitInput",
+        "CopyFileRangeTest.ShortenedToEOF",
+        "CopyFileRangeTest.StartAtEOF",
+        "CopyFileRangeTest.ZeroCount",
+        "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+        "CopyFileRangeTest.Resumable",
+        "CopyFileRangeTest.NonZeroFlagsIsEINVAL",
+        "CopyFileRangeTest.BadFDIsEBADF",
+        "CopyFileRangeTest.UnreadableInputIsEBADF",
+        "CopyFileRangeTest.UnwritableOutputIsEBADF",
+        "CopyFileRangeTest.AppendOnlyOutputIsEBADF",
+        "CopyFileRangeTest.DirectoryInputIsEISDIR",
+        "CopyFileRangeTest.PipeIsEINVAL",
+        "CopyFileRangeTest.NegativeOffsetIsEOVERFLOW",
+        "CopyFileRangeTest.NegativeOffsetZeroCountIsEINVAL",
+        "CopyFileRangeTest.SameFileOverlapIsEINVAL",
+        "CopyFileRangeTest.SameFileNoOverlapSucceeds",
+        "CopyFileRangeTest.SameFileTwoFDsOverlapIsEINVAL",
+        "CopyFileRangeTest.HugeCountIsShortenedNotRejected",
+        "CopyFileRangeTest.OverflowingRangeIsEOVERFLOW",
+        "CopyFileRangeTest.EmptyInput",
+        "CopyFileRangeTest.LargeCopy"
+      ]
+    },
+    {
+      "name": "eventfd",
+      "sha256": "b5a5085443ea1a8a0c1f15b89f925cca6e2d28d6b3a2f767179e15e86275b1a4",
+      "cases": [
+        "EventfdTest.Nonblock",
+        "EventfdTest.BlockingWrite",
+        "EventfdTest.SmallWrite",
+        "EventfdTest.SmallRead",
+        "EventfdTest.IllegalSeek",
+        "EventfdTest.IllegalPread",
+        "EventfdTest.IllegalPwrite",
+        "EventfdTest.BigWriteFails",
+        "EventfdTest.BigRead",
+        "EventfdTest.NotifyNonZero",
+        "EventfdTest.SpliceReturnsEINVAL"
+      ]
+    },
+    {
+      "name": "exceptions",
+      "sha256": "3401157332772edd1e4c28f7c45a780cc20bd99ba7e076f7bcc2b12c8c80957f",
+      "cases": [
+        "ExceptionTest.Halt",
+        "ExceptionTest.DivideByZero",
+        "ExceptionTest.X87DivideByZeroMasked",
+        "ExceptionTest.X87DivideByZeroUnmasked",
+        "ExceptionTest.X87StatusClobber",
+        "ExceptionTest.SSEDivideByZeroMasked",
+        "ExceptionTest.SSEDivideByZeroUnmasked",
+        "ExceptionTest.SSEStatusClobber",
+        "ExceptionTest.IOAccessFault",
+        "ExceptionTest.Alignment",
+        "ExceptionTest.AlignmentHalt",
+        "ExceptionTest.AlignmentCheck",
+        "ExceptionTest.Int3Normal",
+        "ExceptionTest.Int3Compact"
+      ]
+    },
+    {
+      "name": "getdents",
+      "sha256": "5b5a2f117413eb1a62d3453494dbe5726d84c417084e2e1a82b883cb2125a8d2",
+      "cases": [
+        "GetdentsTest/0.VerifyEntries",
+        "GetdentsTest/0.InodeNumbersMatchStat",
+        "GetdentsTest/0.VerifyPadding",
+        "GetdentsTest/0.SmallDir",
+        "GetdentsTest/0.LargeDir",
+        "GetdentsTest/0.PartialBuffer",
+        "GetdentsTest/0.ProcSelfFd",
+        "GetdentsTest/0.NotDir",
+        "GetdentsTest/0.OpathFile",
+        "GetdentsTest/0.OpathDirectory",
+        "GetdentsTest/0.SeekResetsCursor",
+        "GetdentsTest/0.Issue128ProcSeekEnd",
+        "GetdentsTest/0.BoundaryStraddling",
+        "GetdentsTest/0.ZeroLengthOutBuffer",
+        "GetdentsTest/0.TooLargeSize",
+        "GetdentsTest/1.VerifyEntries",
+        "GetdentsTest/1.InodeNumbersMatchStat",
+        "GetdentsTest/1.VerifyPadding",
+        "GetdentsTest/1.SmallDir",
+        "GetdentsTest/1.LargeDir",
+        "GetdentsTest/1.PartialBuffer",
+        "GetdentsTest/1.ProcSelfFd",
+        "GetdentsTest/1.NotDir",
+        "GetdentsTest/1.OpathFile",
+        "GetdentsTest/1.OpathDirectory",
+        "GetdentsTest/1.SeekResetsCursor",
+        "GetdentsTest/1.Issue128ProcSeekEnd",
+        "GetdentsTest/1.BoundaryStraddling",
+        "GetdentsTest/1.ZeroLengthOutBuffer",
+        "GetdentsTest/1.TooLargeSize",
+        "ReaddirTest.OpenDir",
+        "ReaddirTest.RootContainsBasicDirectories",
+        "ReaddirTest.Bug24096713Dev",
+        "ReaddirTest.Bug24096713ProcTid",
+        "ReaddirTest.Bug33429925Proc",
+        "ReaddirTest.Bug35110122Root",
+        "ReaddirTest.GoneAfterRemoveCache",
+        "ReaddirTest.GoneAfterRenameCache"
+      ]
+    },
+    {
+      "name": "kill",
+      "sha256": "3ff8a9e59b7d805ea312a1fcd48c43fe0d5f3cdda0c7a7a8d908c0c665460dd4",
+      "cases": [
+        "KillTest.CanKillValidPid",
+        "KillTest.CanKillAllPIDs",
+        "KillTest.CannotKillInvalidPID",
+        "KillTest.CannotUseInvalidSignal",
+        "KillTest.CanKillRemoteProcess",
+        "KillTest.CanKillOwnProcess",
+        "KillTest.CannotKillTid",
+        "KillTest.SetPgid",
+        "KillTest.ProcessGroups",
+        "KillTest.ChildDropsPrivsCannotKill",
+        "KillTest.CanSIGCONTSameSession",
+        "KillTest.SIGTERMDoesNotEndGroupStop"
+      ]
+    },
+    {
+      "name": "mmap",
+      "sha256": "d04aab6f65fd15b732fe1ffa9eed053f8e20929e0ac2e1938552ab6985dd69a3",
+      "cases": [
+        "MMapDeathTest.TruncateAfterCOWBreak",
+        "MMapTest.MapPipe",
+        "MMapTest.MapDevZeroShared",
+        "MMapTest.MapDevZeroPrivate",
+        "MMapTest.MapDevZeroNoPersistence",
+        "MMapTest.MapDevZeroSharedMultiplePages",
+        "MMapTest.MapDevZeroSharedFdNoPersistence",
+        "MMapTest.MapDevZeroSegfaultAfterUnmap",
+        "MMapTest.MapDevZeroUnaligned",
+        "MMapTest.MapCharDevice",
+        "MMapTest.MapDirectory",
+        "MMapTest.MapAnything",
+        "MMapTest.SmallMap",
+        "MMapTest.HintAddress",
+        "MMapTest.MapFixed",
+        "MMapTest.MapFixed64",
+        "MMapTest.MapFixedNoReplaceEmpty",
+        "MMapTest.MapFixedNoReplaceExisting",
+        "MMapTest.MapFixedNoReplacePartialOverlap",
+        "MMapTest.MapFixedNoReplaceWithMapFixed",
+        "MMapTest.MapFixedNoReplaceAlignment",
+        "MMapTest.MapStack",
+        "MMapTest.MapLocked",
+        "MMapTest.NotPrivateOrShared",
+        "MMapTest.PrivateAndShared",
+        "MMapTest.FixedAlignment",
+        "MMapTest.NonFixedAlignment",
+        "MMapTest.InvalidLength",
+        "MMapTest.BadFd",
+        "MMapTest.ProtWrite",
+        "MMapTest.ProtWriteOnly",
+        "MMapTest.ProtWriteOnlyReadable",
+        "MMapTest.ProtectProtWrite",
+        "MMapTest.ProtNoneDeath",
+        "MMapTest.ReadOnlyDeath",
+        "MMapTest.MprotectReadOnlyDeath",
+        "MMapTest.MprotectNotPageAligned",
+        "MMapTest.MprotectProtNone",
+        "MMapTest.MprotectHugeLength",
+        "MMapTest.ProtExec",
+        "MMapTest.NoProtExecDeath",
+        "MMapTest.NoExceedLimitData",
+        "MMapTest.ExceedLimitData",
+        "MMapTest.ExceedLimitDataPrlimit",
+        "MMapTest.ExceedLimitDataPrlimitPID",
+        "MMapTest.NoExceedLimitAS",
+        "MMapTest.ExceedLimitAS",
+        "MMapTest.SettingProtNoneDoesntFreeMemory",
+        "MMapTest.HugeLength",
+        "MMapTest.AccessCOWInvalidatesCachedSegments",
+        "MMapTest.NoReserve",
+        "MMapFileTest.Read",
+        "MMapFileTest.MapOffset",
+        "MMapFileTest.MapOffsetBeyondEnd",
+        "MMapFileTest.MapSecondToLastPositivePage",
+        "MMapFileTest.MapLastPositivePage",
+        "MMapFileTest.MapFirstNegativePage",
+        "MMapFileTest.MapSecondToLastNegativePage",
+        "MMapFileTest.MapLastNegativePage",
+        "MMapFileTest.WritePrivateOnReadOnlyFd",
+        "MMapFileTest.WriteSharedOnReadOnlyFd",
+        "MMapFileTest.MmapFileWithOpath",
+        "MMapFileTest.ReadSharedConsistentWithOverwrite",
+        "MMapFileTest.ReadSharedConsistentWithPartialOverwrite",
+        "MMapFileTest.ReadSharedConsistentWithWriteAndFile",
+        "MMapFileTest.WriteShared",
+        "MMapFileTest.WriteSharedBeyondEnd",
+        "MMapFileTest.WriteSharedTruncateUp",
+        "MMapFileTest.ReadSharedTruncateDownThenUp",
+        "MMapFileTest.WriteSharedTruncateDownThenUp",
+        "MMapFileTest.ReadSharedTruncateSIGBUS",
+        "MMapFileTest.WriteSharedTruncateSIGBUS",
+        "MMapFileTest.ReadSharedTruncatePartialPage",
+        "MMapFileTest.WriteSharedTruncatePartialPage",
+        "MMapFileTest.WritePrivate",
+        "MMapFileTest.ReadingWritableSharedFilePageSucceeds",
+        "MMapFileTest.InternalSigBus",
+        "MMapFileTest.InternalSigBusZeroing",
+        "MMapFileTest.Bug38498194",
+        "MMapFileTest.SelfRead",
+        "MMapFileTest.SelfWrite",
+        "MMapNoFixtureTest.MapReadOnlyAfterCreateWriteOnly",
+        "MMapNoFixtureTest.Map32Bit",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/0",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/1",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/2",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/3",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/4",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/5",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/0",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/1",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/2",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/3",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/4",
+        "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/5",
+        "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/0",
+        "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/1",
+        "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/2",
+        "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/3",
+        "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/4",
+        "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/5",
+        "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/0",
+        "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/1",
+        "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/2",
+        "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3",
+        "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/4",
+        "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/5",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/0",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/1",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/2",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/3",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/4",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/5",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/0",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/1",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/2",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/3",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/4",
+        "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/5"
+      ]
+    },
+    {
+      "name": "pause",
+      "sha256": "53010638ae83a23110a6d2861187e729c40b07cf90360e212c30e329b2c31306",
+      "cases": [
+        "PauseTest.OnlyReturnsWhenSignalHandled"
+      ]
+    },
+    {
+      "name": "ptrace",
+      "sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+      "cases": [
+        "PtraceTest.AttachSelf",
+        "PtraceTest.AttachSameThreadGroup",
+        "PtraceTest.AccessVmUsesAttachCreds_CapDroppedAfterAttach",
+        "PtraceTest.AccessVmUsesAttachCreds_CapGainedAfterAttach",
+        "PtraceTest.TracemeNonDumpableInUserns",
+        "PtraceTest.TraceParentNotAllowed",
+        "PtraceTest.TraceNonDescendantNotAllowed",
+        "PtraceTest.TraceNonDescendantWithCapabilityAllowed",
+        "PtraceTest.TraceDescendantsAllowed",
+        "PtraceTest.PrctlSetPtracerInvalidPID",
+        "PtraceTest.PrctlSetPtracer",
+        "PtraceTest.PrctlSetPtracerPersistsPastTraceeThreadExit",
+        "PtraceTest.PrctlSetPtracerPersistsPastLeaderExec",
+        "PtraceTest.PrctlSetPtracerDoesNotPersistPastNonLeaderExec",
+        "PtraceTest.PrctlSetPtracerDoesNotPersistPastTracerThreadExit",
+        "PtraceTest.PrctlSetPtracerRespectsTracerThreadID",
+        "PtraceTest.PrctlClearPtracerDoesNotAffectCurrentTracer",
+        "PtraceTest.PrctlNotInherited",
+        "PtraceTest.AttachParent_PeekData_PokeData_SignalSuppression",
+        "PtraceTest.GetSigMask",
+        "PtraceTest.GetSiginfo_SetSiginfo_SignalInjection",
+        "PtraceTest.SIGKILLDoesNotCauseSignalDeliveryStop",
+        "PtraceTest.PtraceKill",
+        "PtraceTest.GetRegSet",
+        "PtraceTest.GetRegSetPartialRead",
+        "PtraceTest.ChangeRegSetInOptSyscall",
+        "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+        "PtraceTest.Int3",
+        "PtraceTest.Sysemu_PokeUser",
+        "PtraceTest.85",
+        "PtraceTest.Seize_Interrupt_Listen",
+        "PtraceTest.Interrupt_Listen_RequireSeize",
+        "PtraceTest.SingleStep",
+        "PtraceTest.SeizeSetOptions",
+        "PtraceTest.SetYAMAPtraceScope",
+        "PtraceTest.ExecvePtraceLockStress",
+        "Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/0",
+        "Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/1",
+        "TracingMethods/PtracePatchRollbackTest.RestoresSyscallPatchOnTracing/0",
+        "TracingMethods/PtracePatchRollbackTest.RestoresSyscallPatchOnTracing/1",
+        "TracingMethods/PtracePatchRollbackTest.RestoresSyscallPatchOnTracing/2",
+        "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+        "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1"
+      ]
+    },
+    {
+      "name": "rtsignal",
+      "sha256": "e3813259fed74083e89b0f36a88e7306dcaeda6e2b3adfc8c9208442735d2d55",
+      "cases": [
+        "RtSignalTest.InvalidTID",
+        "RtSignalTest.InvalidCodes",
+        "RtSignalTest.ValueDelivered",
+        "RtSignalTest.SignoMatch"
+      ]
+    },
+    {
+      "name": "select",
+      "sha256": "953512345ecfe9c10bc3dc124dfbabfb3eb2beef5771bf7a315afda2c4db6a51",
+      "cases": [
+        "SelectTest.NullFds",
+        "SelectTest.NegativeNfds",
+        "SelectTest.ClosedFds",
+        "SelectTest.ZeroTimeout",
+        "SelectTest.NoTimeout",
+        "SelectTest.InvalidTimeoutNegative",
+        "SelectTest.InterruptedBySignal",
+        "SelectTest.IgnoreBitsAboveNfds",
+        "SelectTest.SetrlimitCallNOFILE"
+      ]
+    },
+    {
+      "name": "sigaction",
+      "sha256": "a2892396157b91e885d8f2d6948c6a0d723118ae022baa8897f13b95b836cf7a",
+      "cases": [
+        "SigactionTest.GetLessThanOrEqualToZeroFails",
+        "SigactionTest.SetLessThanOrEqualToZeroFails",
+        "SigactionTest.GetGreaterThanMaxFails",
+        "SigactionTest.SetGreaterThanMaxFails",
+        "SigactionTest.SetSigkillFails",
+        "SigactionTest.SetSigstopFails",
+        "SigactionTest.BadSigsetFails"
+      ]
+    },
+    {
+      "name": "sigreturn",
+      "sha256": "9611dc89b6c08acf1997d048cedcc2f6e43355faf310ed40bba32db07f71ed63",
+      "cases": [
+        "SigIretTest.CheckRcxR11",
+        "SigIretTest.BadHandler"
+      ]
+    },
+    {
+      "name": "signalfd",
+      "sha256": "24194629502a913970b02e7191af74f6d9ba9630eb322aa04b4c411a62470b91",
+      "cases": [
+        "Signalfd.Cloexec",
+        "Signalfd.Ppoll",
+        "Signalfd.KillStillKills",
+        "Signalfd.RtQueueDeliversPayload",
+        "Signalfd.ReadDuringExecveInOtherProcess",
+        "Signalfd/SignalfdTest.Basic/kSigno",
+        "Signalfd/SignalfdTest.Basic/kSignoMax",
+        "Signalfd/SignalfdTest.MaskWorks/kSigno",
+        "Signalfd/SignalfdTest.MaskWorks/kSignoMax",
+        "Signalfd/SignalfdTest.Blocking/kSigno",
+        "Signalfd/SignalfdTest.Blocking/kSignoMax",
+        "Signalfd/SignalfdTest.ThreadGroup/kSigno",
+        "Signalfd/SignalfdTest.ThreadGroup/kSignoMax",
+        "Signalfd/SignalfdTest.Nonblock/kSigno",
+        "Signalfd/SignalfdTest.Nonblock/kSignoMax",
+        "Signalfd/SignalfdTest.SetMask/kSigno",
+        "Signalfd/SignalfdTest.SetMask/kSignoMax",
+        "Signalfd/SignalfdTest.Poll/kSigno",
+        "Signalfd/SignalfdTest.Poll/kSignoMax"
+      ]
+    },
+    {
+      "name": "sysret",
+      "sha256": "e0c57740881e5e240347cab29b30a56ebdfbc72918f5206cda8c980ebbbc7bf8",
+      "cases": [
+        "SysretTest.JustDetach",
+        "SysretTest.BadRip",
+        "SysretTest.BadRsp"
+      ]
+    },
+    {
+      "name": "tgkill",
+      "sha256": "ec856c56d6d6310b28638f8abebdb9ba749ae61a9ac1a588a0d3d5138ed015e4",
+      "cases": [
+        "TgkillTest.InvalidTID",
+        "TgkillTest.InvalidTGID",
+        "TgkillTest.ValidInput"
+      ]
+    },
+    {
+      "name": "tkill",
+      "sha256": "d0d1037b1a9b66027037a65738bd4496b1ff55449a0cd29bfbb2b221d5cc1681",
+      "cases": [
+        "TkillTest.InvalidTID",
+        "TkillTest.ValidTID",
+        "TkillTest.ValidTIDAndRealSignal"
+      ]
+    }
+  ],
+  "upstream_disabled": 29,
+  "cpus": 6,
+  "memory_mib": 3072,
+  "case_execution": {
+    "timeout_base": 30.0,
+    "upstream_wait_timeouts": {
+      "ping_socket": {
+        "PingSocket.ICMPPortExhaustion": 600
+      },
+      "packet_socket_dgram": {
+        "BasicCookedPacketTest.WrongType": 90
+      },
+      "signalfd": {
+        "Signalfd.ReadDuringExecveInOtherProcess": 90
+      },
+      "alarm": {
+        "AlarmTest.Interrupt": 45,
+        "AlarmTest.Restart": 45,
+        "AlarmTest.SaSiginfo": 45,
+        "AlarmTest.SaInterrupt": 45,
+        "AlarmTest.UserModeSpinning": 45
+      },
+      "inotify": {
+        "Inotify.EpollNoDeadlock": 60
+      },
+      "mmap_eternal": {
+        "MmapEternalTest.PageTableLeak": 1800
+      },
+      "flock": {
+        "FlockTest.BlockingLockNoBlockingForSharedLocks": 45
+      },
+      "ppoll": {
+        "PpollTest.SignalMaskBlocksSignal": 45
+      },
+      "vfork": {
+        "VforkTest.ParentStopsUntilChildExits": 20,
+        "VforkTest.ParentStopsUntilChildExecves": 40,
+        "VforkTest.ExecedChildExitDoesntUnstopParent": 30,
+        "VforkTest.SigchldReceivedDuringVforkIsDelivered": 20
+      },
+      "sigstop": {
+        "SigstopTest.Correctness": 45
+      },
+      "itimer": {
+        "ItimerTest.DeliversSIGALRMToMainThread": 45,
+        "ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyActive": 100,
+        "ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyIdle": 220
+      },
+      "pselect": {
+        "PselectTest.SignalMaskBlocksSignal": 45
+      }
+    }
+  },
+  "diagnostic_variants": [],
+  "native_isolation": "user uid/gid 0..65535 -> host 1000000..1065535; private root; fresh mount,pid,net,ipc,uts",
+  "chunk_size": 50,
+  "blocked_targets": [
+    {
+      "name": "pointer_auth",
+      "reason": "No upstream source for amd64"
+    },
+    {
+      "name": "prctl",
+      "reason": "Unavailable runfile: //test/cmd/test_app:test_app"
+    }
+  ],
+  "peer_fixture_sha256": null,
+  "peer_scope": "independent_guest_processes_no_host_passthrough",
+  "runner_sha256": "820c56342b28b8d21fe49dad848fc4098820be40542abc3b3dd60c4f0a94b5ad"
+}

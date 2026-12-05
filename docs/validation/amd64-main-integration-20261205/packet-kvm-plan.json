@@ -1,0 +1,191 @@
+{
+  "platform": "kvm",
+  "machine": "amd64",
+  "build": {
+    "upstream": {
+      "repository": "https://github.com/google/packetdrill",
+      "revision": "165814187bf73e6ae8450f9adad1b5b50b2d9483",
+      "license": "GPL-2.0-or-later",
+      "mode": "local TUN; explicit software-only adapter; no GSO/offload coverage"
+    },
+    "target": "amd64",
+    "compiler_command": [
+      "/usr/bin/clang",
+      "--target=x86_64-linux-gnu",
+      "--sysroot=/Users/main/dev/trames/target/amd64-research/alsa-sysroot",
+      "--gcc-toolchain=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr",
+      "--ld-path=/Users/main/dev/trames/target/amd64-research/alsa-ld",
+      "-static",
+      "-Wno-unused-command-line-argument"
+    ],
+    "build_command": [
+      "make",
+      "-f",
+      "Makefile.Linux",
+      "CC=/Users/main/dev/trames/target/amd64-research/packetdrill-software/cc",
+      "CFLAGS=-O2 -g0 -Wall",
+      "-j6",
+      "packetdrill"
+    ],
+    "source_sha256": "c5c1fb74b36c24a2721377cbccbcce3dde150591bf3419bfaee78e7c808dd4b6",
+    "adapter_sha256": "8f8147dfb90c8e18a2fd1f1a20d10ef0ce69fe1eded445f7419df74337a47563",
+    "patch_sha256": "6cbd04836104270b637aab65f5a16be5ca9639151b929f5ce9fc3ca466b49e00",
+    "binary_sha256": "3e68c4945de283a82c2fa54d0f3c0b2f7c37d09a89a4b97e46e90217656696f4",
+    "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /Library/Developer/CommandLineTools/usr/bin\n",
+    "adapter_enabled_by": "PD_SOFTWARE_TUN=1",
+    "offload_coverage": false
+  },
+  "runner_sha256": "820c56342b28b8d21fe49dad848fc4098820be40542abc3b3dd60c4f0a94b5ad",
+  "mode": "software",
+  "backend": "Runtime virtual packet stack in fresh guest netns",
+  "cpus": 4,
+  "memory_mib": 2048,
+  "timeout": 30,
+  "tolerance_usecs": 50000,
+  "native_memlock": null,
+  "strict_packet_matching": true,
+  "offload_requested": false,
+  "offload_coverage": false,
+  "cases": [
+    {
+      "name": "udp-send-ipv4",
+      "script": "udp-send.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 0,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "a2fb628db1669b96f748b2e06bf75a23757b9b55070c2a0cf5eda0e46faf227f"
+    },
+    {
+      "name": "udp-receive-ipv4",
+      "script": "udp-receive.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "494ef21255b311e149a039c1d964f890727703d4572979f641d5e39c5ed5b377"
+    },
+    {
+      "name": "tcp-passive-ipv4",
+      "script": "tcp-passive.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 4,
+      "min_observed": 3,
+      "kind": "protocol",
+      "sha256": "edc037d64c06727d3b956ecd7ff2291606f073cc885662dd0ae89ff01a620769"
+    },
+    {
+      "name": "tcp-active-ipv4",
+      "script": "tcp-active.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 2,
+      "min_observed": 4,
+      "kind": "protocol",
+      "sha256": "8fb6fc6bbd361e2e4407be70707a5d938a6de1ad537388d9a9a716bb438be64e"
+    },
+    {
+      "name": "udp-send-ipv6",
+      "script": "udp-send.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 0,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "a2fb628db1669b96f748b2e06bf75a23757b9b55070c2a0cf5eda0e46faf227f"
+    },
+    {
+      "name": "udp-receive-ipv6",
+      "script": "udp-receive.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "494ef21255b311e149a039c1d964f890727703d4572979f641d5e39c5ed5b377"
+    },
+    {
+      "name": "tcp-passive-ipv6",
+      "script": "tcp-passive.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 4,
+      "min_observed": 3,
+      "kind": "protocol",
+      "sha256": "edc037d64c06727d3b956ecd7ff2291606f073cc885662dd0ae89ff01a620769"
+    },
+    {
+      "name": "tcp-active-ipv6",
+      "script": "tcp-active.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 2,
+      "min_observed": 4,
+      "kind": "protocol",
+      "sha256": "8fb6fc6bbd361e2e4407be70707a5d938a6de1ad537388d9a9a716bb438be64e"
+    },
+    {
+      "name": "udp-zero-ipv4",
+      "script": "udp-zero.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "c4c7e56e480383b5bad8d6ec24d32e3a936be49ac37d1d0612bca4f4d1d9ff4d"
+    },
+    {
+      "name": "tcp-refused-ipv4",
+      "script": "tcp-refused.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "e2ba5486172cd036cd3839a32292b3d6ba39367587238973ba8ce9fa99e7a529"
+    },
+    {
+      "name": "tcp-reset-ipv4",
+      "script": "tcp-reset.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 3,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "dd9b5971e23d9153c1171747e59f0c79773d9408361e3c771c76ee45c9637aee"
+    },
+    {
+      "name": "udp-zero-ipv6",
+      "script": "udp-zero.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "c4c7e56e480383b5bad8d6ec24d32e3a936be49ac37d1d0612bca4f4d1d9ff4d"
+    },
+    {
+      "name": "tcp-refused-ipv6",
+      "script": "tcp-refused.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "e2ba5486172cd036cd3839a32292b3d6ba39367587238973ba8ce9fa99e7a529"
+    },
+    {
+      "name": "tcp-reset-ipv6",
+      "script": "tcp-reset.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 3,
+      "min_observed": 1,
+      "kind": "protocol",
+      "sha256": "dd9b5971e23d9153c1171747e59f0c79773d9408361e3c771c76ee45c9637aee"
+    },
+    {
+      "name": "control-udp-length-ipv4",
+      "script": "control-udp-length.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 0,
+      "min_observed": 1,
+      "kind": "negative_control",
+      "expected_error": "error handling packet: (Timed out waiting for packet|.*(?:udp_len|length))",
+      "observed_udp_payload_bytes": 4,
+      "rejected_udp_payload_bytes": 5,
+      "sha256": "1b5b0a51fabea31031af09ada7eb3fef2a9d6729310d4ae3571aed33835bd43d"
+    }
+  ],
+  "driver_sha256": "327672367cc7c426fc5b3f67a8b29d771d13fe5d657cb5a2edba9bc8a82e84ad",
+  "native_isolation_sha256": "4d2e4e6cebbc2943a99efbcde823d5600e704eb718bf2170fadaf936488fed65"
+}

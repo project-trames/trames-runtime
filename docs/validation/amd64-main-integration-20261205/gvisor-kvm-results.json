@@ -1,0 +1,3144 @@
+[
+  {
+    "case": "CopyFileRangeTest.BasicNullOffsets",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.ExplicitOffsetsDoNotMoveFilePositions",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.MixedOffsetsImplicitOutput",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.MixedOffsetsImplicitInput",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.ShortenedToEOF",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.StartAtEOF",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.ZeroCount",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.Resumable",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.NonZeroFlagsIsEINVAL",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.BadFDIsEBADF",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.UnreadableInputIsEBADF",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.UnwritableOutputIsEBADF",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.AppendOnlyOutputIsEBADF",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.DirectoryInputIsEISDIR",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.PipeIsEINVAL",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.NegativeOffsetIsEOVERFLOW",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.NegativeOffsetZeroCountIsEINVAL",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.SameFileOverlapIsEINVAL",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.SameFileNoOverlapSucceeds",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.SameFileTwoFDsOverlapIsEINVAL",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.HugeCountIsShortenedNotRejected",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.OverflowingRangeIsEOVERFLOW",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.EmptyInput",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "CopyFileRangeTest.LargeCopy",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.172,
+    "suite": "copy_file_range",
+    "code": 0,
+    "log_stem": "case-000000",
+    "process_seconds": 0.5008460169992759
+  },
+  {
+    "case": "EventfdTest.Nonblock",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.BlockingWrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.SmallWrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.SmallRead",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.IllegalSeek",
+    "status": "skipped",
+    "messages": [
+      "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/eventfd.cc:112\n!IsRunningOnGvisor()\n"
+    ],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.IllegalPread",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.IllegalPwrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.BigWriteFails",
+    "status": "skipped",
+    "messages": [
+      "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/eventfd.cc:134\nversion.major < 6 || (version.major == 6 && version.minor < 9)\n"
+    ],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.BigRead",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.NotifyNonZero",
+    "status": "passed",
+    "messages": [],
+    "seconds": 5.002,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "EventfdTest.SpliceReturnsEINVAL",
+    "status": "skipped",
+    "messages": [
+      "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/eventfd.cc:202\nGvisorPlatform() == Platform::kNative\n"
+    ],
+    "seconds": 0.0,
+    "suite": "eventfd",
+    "code": 0,
+    "log_stem": "case-000001",
+    "process_seconds": 5.263897369004553
+  },
+  {
+    "case": "ExceptionTest.Halt",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.DivideByZero",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.X87DivideByZeroMasked",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.X87DivideByZeroUnmasked",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.X87StatusClobber",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.SSEDivideByZeroMasked",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.SSEStatusClobber",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.IOAccessFault",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.018,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.Alignment",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.AlignmentHalt",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.AlignmentCheck",
+    "status": "skipped",
+    "messages": [
+      "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exceptions.cc:340\nPlatformSupportAlignmentCheck() != PlatformSupport::Allowed\n"
+    ],
+    "seconds": 0.0,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.Int3Normal",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "ExceptionTest.Int3Compact",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "exceptions",
+    "code": 0,
+    "log_stem": "case-000002",
+    "process_seconds": 0.363990895995812
+  },
+  {
+    "case": "GetdentsTest/0.VerifyEntries",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.InodeNumbersMatchStat",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.009,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.VerifyPadding",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.008,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.SmallDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.LargeDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.049,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.PartialBuffer",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.04,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.ProcSelfFd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.NotDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.OpathFile",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.OpathDirectory",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.SeekResetsCursor",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.006,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.Issue128ProcSeekEnd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.BoundaryStraddling",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.041,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.ZeroLengthOutBuffer",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/0.TooLargeSize",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.VerifyEntries",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.InodeNumbersMatchStat",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.006,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.VerifyPadding",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.008,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.SmallDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.LargeDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.04,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.PartialBuffer",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.044,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.ProcSelfFd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.NotDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.OpathFile",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.OpathDirectory",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.SeekResetsCursor",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.006,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.Issue128ProcSeekEnd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.BoundaryStraddling",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.049,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.ZeroLengthOutBuffer",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "GetdentsTest/1.TooLargeSize",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.OpenDir",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.RootContainsBasicDirectories",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.Bug24096713Dev",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.Bug24096713ProcTid",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.Bug33429925Proc",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.Bug35110122Root",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.GoneAfterRemoveCache",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "ReaddirTest.GoneAfterRenameCache",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "getdents",
+    "code": 0,
+    "log_stem": "case-000003",
+    "process_seconds": 0.6644989110063761
+  },
+  {
+    "case": "KillTest.CanKillValidPid",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CanKillAllPIDs",
+    "status": "skipped",
+    "messages": [
+      "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/kill.cc:76\nGvisorPlatform() == Platform::kNative\n"
+    ],
+    "seconds": 0.0,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CannotKillInvalidPID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CannotUseInvalidSignal",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CanKillRemoteProcess",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CanKillOwnProcess",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CannotKillTid",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.005,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.SetPgid",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.011,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.ProcessGroups",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.ChildDropsPrivsCannotKill",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.CanSIGCONTSameSession",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "KillTest.SIGTERMDoesNotEndGroupStop",
+    "status": "passed",
+    "messages": [],
+    "seconds": 1.022,
+    "suite": "kill",
+    "code": 0,
+    "log_stem": "case-000004",
+    "process_seconds": 1.367929104999348
+  },
+  {
+    "case": "MMapDeathTest.TruncateAfterCOWBreak",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.008,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapPipe",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroShared",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroPrivate",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroNoPersistence",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroSharedMultiplePages",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroSharedFdNoPersistence",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroSegfaultAfterUnmap",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDevZeroUnaligned",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapCharDevice",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapDirectory",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapAnything",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.SmallMap",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.HintAddress",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixed",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixed64",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixedNoReplaceEmpty",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixedNoReplaceExisting",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixedNoReplacePartialOverlap",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixedNoReplaceWithMapFixed",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapFixedNoReplaceAlignment",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapStack",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MapLocked",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.NotPrivateOrShared",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.PrivateAndShared",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.FixedAlignment",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.NonFixedAlignment",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.InvalidLength",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.BadFd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ProtWrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ProtWriteOnly",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ProtWriteOnlyReadable",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ProtectProtWrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ProtNoneDeath",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ReadOnlyDeath",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MprotectReadOnlyDeath",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MprotectNotPageAligned",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MprotectProtNone",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.MprotectHugeLength",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ProtExec",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.NoProtExecDeath",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.NoExceedLimitData",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ExceedLimitData",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ExceedLimitDataPrlimit",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ExceedLimitDataPrlimitPID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.NoExceedLimitAS",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.ExceedLimitAS",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.SettingProtNoneDoesntFreeMemory",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.HugeLength",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.AccessCOWInvalidatesCachedSegments",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000005",
+    "process_seconds": 0.3140222769943648
+  },
+  {
+    "case": "MMapTest.NoReserve",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.068,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.Read",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapOffset",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapOffsetBeyondEnd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.005,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapSecondToLastPositivePage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapLastPositivePage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapFirstNegativePage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapSecondToLastNegativePage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MapLastNegativePage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WritePrivateOnReadOnlyFd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteSharedOnReadOnlyFd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.MmapFileWithOpath",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadSharedConsistentWithOverwrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadSharedConsistentWithPartialOverwrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadSharedConsistentWithWriteAndFile",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteShared",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteSharedBeyondEnd",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteSharedTruncateUp",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadSharedTruncateDownThenUp",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteSharedTruncateDownThenUp",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadSharedTruncateSIGBUS",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.005,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteSharedTruncateSIGBUS",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.005,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadSharedTruncatePartialPage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WriteSharedTruncatePartialPage",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.WritePrivate",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.ReadingWritableSharedFilePageSucceeds",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.InternalSigBus",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.InternalSigBusZeroing",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.Bug38498194",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.098,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.SelfRead",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapFileTest.SelfWrite",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapNoFixtureTest.MapReadOnlyAfterCreateWriteOnly",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "MMapNoFixtureTest.Map32Bit",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/4",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/5",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/4",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/5",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/4",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000006",
+    "process_seconds": 0.5161253600017517
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/5",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.007,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/4",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/5",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/4",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/5",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/4",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/5",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "mmap",
+    "code": 0,
+    "log_stem": "case-000007",
+    "process_seconds": 0.3139815659960732
+  },
+  {
+    "case": "PauseTest.OnlyReturnsWhenSignalHandled",
+    "status": "passed",
+    "messages": [],
+    "seconds": 9.01,
+    "suite": "pause",
+    "code": 0,
+    "log_stem": "case-000008",
+    "process_seconds": 9.273465401005524
+  },
+  {
+    "case": "PtraceTest.AttachSelf",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.AttachSameThreadGroup",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.AccessVmUsesAttachCreds_CapDroppedAfterAttach",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.AccessVmUsesAttachCreds_CapGainedAfterAttach",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.TracemeNonDumpableInUserns",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.TraceParentNotAllowed",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.TraceNonDescendantNotAllowed",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.TraceNonDescendantWithCapabilityAllowed",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.TraceDescendantsAllowed",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.024,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracerInvalidPID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracer",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.031,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracerPersistsPastTraceeThreadExit",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.025,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracerPersistsPastLeaderExec",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.023,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracerDoesNotPersistPastNonLeaderExec",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.045,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracerDoesNotPersistPastTracerThreadExit",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.023,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlSetPtracerRespectsTracerThreadID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.046,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlClearPtracerDoesNotAffectCurrentTracer",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PrctlNotInherited",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.AttachParent_PeekData_PokeData_SignalSuppression",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.005,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.GetSigMask",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.GetSiginfo_SetSiginfo_SignalInjection",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.SIGKILLDoesNotCauseSignalDeliveryStop",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.PtraceKill",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.GetRegSet",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.GetRegSetPartialRead",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.ChangeRegSetInOptSyscall",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+    "status": "passed",
+    "messages": [],
+    "seconds": 2.008,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.Int3",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.005,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.Sysemu_PokeUser",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.85",
+    "status": "passed",
+    "messages": [],
+    "seconds": 1.004,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.Seize_Interrupt_Listen",
+    "status": "passed",
+    "messages": [],
+    "seconds": 1.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.Interrupt_Listen_RequireSeize",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.SingleStep",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.SeizeSetOptions",
+    "status": "passed",
+    "messages": [],
+    "seconds": 1.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.SetYAMAPtraceScope",
+    "status": "skipped",
+    "messages": [
+      "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2671\nGvisorPlatform() == Platform::kNative\n"
+    ],
+    "seconds": 0.0,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "PtraceTest.ExecvePtraceLockStress",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.046,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "TracingMethods/PtracePatchRollbackTest.RestoresSyscallPatchOnTracing/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "TracingMethods/PtracePatchRollbackTest.RestoresSyscallPatchOnTracing/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.003,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "TracingMethods/PtracePatchRollbackTest.RestoresSyscallPatchOnTracing/2",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.035,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.037,
+    "suite": "ptrace",
+    "code": 0,
+    "log_stem": "case-000009",
+    "process_seconds": 5.75926713100489
+  },
+  {
+    "case": "RtSignalTest.InvalidTID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "rtsignal",
+    "code": 0,
+    "log_stem": "case-000010",
+    "process_seconds": 0.2659934450057335
+  },
+  {
+    "case": "RtSignalTest.InvalidCodes",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "rtsignal",
+    "code": 0,
+    "log_stem": "case-000010",
+    "process_seconds": 0.2659934450057335
+  },
+  {
+    "case": "RtSignalTest.ValueDelivered",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "rtsignal",
+    "code": 0,
+    "log_stem": "case-000010",
+    "process_seconds": 0.2659934450057335
+  },
+  {
+    "case": "RtSignalTest.SignoMatch",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "rtsignal",
+    "code": 0,
+    "log_stem": "case-000010",
+    "process_seconds": 0.2659934450057335
+  },
+  {
+    "case": "SelectTest.NullFds",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.02,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.NegativeNfds",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.ClosedFds",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.004,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.ZeroTimeout",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.NoTimeout",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.101,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.InvalidTimeoutNegative",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.InterruptedBySignal",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.104,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.IgnoreBitsAboveNfds",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SelectTest.SetrlimitCallNOFILE",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "select",
+    "code": 0,
+    "log_stem": "case-000011",
+    "process_seconds": 0.5008830279984977
+  },
+  {
+    "case": "SigactionTest.GetLessThanOrEqualToZeroFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigactionTest.SetLessThanOrEqualToZeroFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigactionTest.GetGreaterThanMaxFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigactionTest.SetGreaterThanMaxFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigactionTest.SetSigkillFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigactionTest.SetSigstopFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigactionTest.BadSigsetFails",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "sigaction",
+    "code": 0,
+    "log_stem": "case-000012",
+    "process_seconds": 0.26594750300137093
+  },
+  {
+    "case": "SigIretTest.CheckRcxR11",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.501,
+    "suite": "sigreturn",
+    "code": 0,
+    "log_stem": "case-000013",
+    "process_seconds": 0.7662184380023973
+  },
+  {
+    "case": "SigIretTest.BadHandler",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "sigreturn",
+    "code": 0,
+    "log_stem": "case-000013",
+    "process_seconds": 0.7662184380023973
+  },
+  {
+    "case": "Signalfd.Cloexec",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd.Ppoll",
+    "status": "passed",
+    "messages": [],
+    "seconds": 1.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd.KillStillKills",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.007,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd.RtQueueDeliversPayload",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd.ReadDuringExecveInOtherProcess",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.614,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Basic/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Basic/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.MaskWorks/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.MaskWorks/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Blocking/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.007,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Blocking/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.ThreadGroup/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.ThreadGroup/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Nonblock/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Nonblock/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.SetMask/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.SetMask/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Poll/kSigno",
+    "status": "passed",
+    "messages": [],
+    "seconds": 5.004,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "Signalfd/SignalfdTest.Poll/kSignoMax",
+    "status": "passed",
+    "messages": [],
+    "seconds": 5.004,
+    "suite": "signalfd",
+    "code": 0,
+    "log_stem": "case-000014",
+    "process_seconds": 11.942920330999186
+  },
+  {
+    "case": "SysretTest.JustDetach",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "sysret",
+    "code": 0,
+    "log_stem": "case-000015",
+    "process_seconds": 0.2658024660049705
+  },
+  {
+    "case": "SysretTest.BadRip",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.002,
+    "suite": "sysret",
+    "code": 0,
+    "log_stem": "case-000015",
+    "process_seconds": 0.2658024660049705
+  },
+  {
+    "case": "SysretTest.BadRsp",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.001,
+    "suite": "sysret",
+    "code": 0,
+    "log_stem": "case-000015",
+    "process_seconds": 0.2658024660049705
+  },
+  {
+    "case": "TgkillTest.InvalidTID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "tgkill",
+    "code": 0,
+    "log_stem": "case-000016",
+    "process_seconds": 0.2515685270045651
+  },
+  {
+    "case": "TgkillTest.InvalidTGID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "tgkill",
+    "code": 0,
+    "log_stem": "case-000016",
+    "process_seconds": 0.2515685270045651
+  },
+  {
+    "case": "TgkillTest.ValidInput",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "tgkill",
+    "code": 0,
+    "log_stem": "case-000016",
+    "process_seconds": 0.2515685270045651
+  },
+  {
+    "case": "TkillTest.InvalidTID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "tkill",
+    "code": 0,
+    "log_stem": "case-000017",
+    "process_seconds": 0.2658813119996921
+  },
+  {
+    "case": "TkillTest.ValidTID",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "tkill",
+    "code": 0,
+    "log_stem": "case-000017",
+    "process_seconds": 0.2658813119996921
+  },
+  {
+    "case": "TkillTest.ValidTIDAndRealSignal",
+    "status": "passed",
+    "messages": [],
+    "seconds": 0.0,
+    "suite": "tkill",
+    "code": 0,
+    "log_stem": "case-000017",
+    "process_seconds": 0.2658813119996921
+  }
+]

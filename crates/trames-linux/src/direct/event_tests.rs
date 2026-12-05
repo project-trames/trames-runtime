@@ -530,7 +530,10 @@ fn nested_virtual_udp_wait_uses_original_stack_deadline_without_owner_or_service
             done(DirectSyscalls::default().resume(wait, &mut memory)),
             Ok(1)
         );
-        assert_eq!(memory.read_u64(0x1108).unwrap(), 42);
+        assert_eq!(
+            memory.read_u64(0x1100 + crate::epoll_abi::DATA).unwrap(),
+            42
+        );
         assert_eq!(socket.recv(4, 0).unwrap().data, b"data");
     }
     std::thread::Builder::new()

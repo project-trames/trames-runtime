@@ -1,0 +1,46 @@
+Dec 05 06:11:26 trames-test-amd64 systemd[1]: Started trames-main-merge-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; p=\$b/main-merge; python3 \$p/runtime/tests/network/run-packetdrill.py kvm --build \$b/packetdrill-pilot-v5/build --rootfs \$b/rootfs --runner \$p/runner/trames --out \$p/packet-kvm; python3 \$p/runtime/tests/gvisor/linux.py kvm --binaries \$b/bin --inventory \$b/inventory.json --rootfs \$b/rootfs --output \$p/gvisor-kvm --runner \$p/runner/trames --suites copy_file_range,exceptions,mmap,ptrace,sigreturn,sysret,pause,select,eventfd,getdents,signalfd,sigaction,kill,tkill,tgkill,rtsignal --cpus 6 --memory-mib 3072 --timeout 30".
+Dec 05 06:11:27 trames-test-amd64 sh[724983]: kvm udp-send-ipv4 passed {'observed': 1}
+Dec 05 06:11:27 trames-test-amd64 sh[724983]: kvm udp-receive-ipv4 passed {'observed': 1, 'inject': 1}
+Dec 05 06:11:28 trames-test-amd64 sh[724983]: kvm tcp-passive-ipv4 passed {'inject': 5, 'observed': 4}
+Dec 05 06:11:28 trames-test-amd64 sh[724983]: kvm tcp-active-ipv4 passed {'observed': 4, 'inject': 3}
+Dec 05 06:11:29 trames-test-amd64 sh[724983]: kvm udp-send-ipv6 passed {'observed': 1}
+Dec 05 06:11:29 trames-test-amd64 sh[724983]: kvm udp-receive-ipv6 passed {'observed': 1, 'inject': 1}
+Dec 05 06:11:30 trames-test-amd64 sh[724983]: kvm tcp-passive-ipv6 passed {'inject': 5, 'observed': 4}
+Dec 05 06:11:30 trames-test-amd64 sh[724983]: kvm tcp-active-ipv6 passed {'observed': 4, 'inject': 3}
+Dec 05 06:11:31 trames-test-amd64 sh[724983]: kvm udp-zero-ipv4 passed {'observed': 1, 'inject': 1}
+Dec 05 06:11:31 trames-test-amd64 sh[724983]: kvm tcp-refused-ipv4 passed {'observed': 1, 'inject': 2}
+Dec 05 06:11:32 trames-test-amd64 sh[724983]: kvm tcp-reset-ipv4 passed {'inject': 4, 'observed': 1}
+Dec 05 06:11:33 trames-test-amd64 sh[724983]: kvm udp-zero-ipv6 passed {'observed': 1, 'inject': 1}
+Dec 05 06:11:33 trames-test-amd64 sh[724983]: kvm tcp-refused-ipv6 passed {'observed': 1, 'inject': 2}
+Dec 05 06:11:34 trames-test-amd64 sh[724983]: kvm tcp-reset-ipv6 passed {'inject': 4, 'observed': 1}
+Dec 05 06:11:36 trames-test-amd64 sh[724983]: kvm control-udp-length-ipv4 expected_failure {'observed': 1}
+Dec 05 06:11:37 trames-test-amd64 sh[725120]: kvm 25 copy_file_range 25 {'passed': 25}
+Dec 05 06:11:43 trames-test-amd64 sh[725120]: kvm 36 eventfd 11 {'passed': 8, 'skipped': 3}
+Dec 05 06:11:43 trames-test-amd64 sh[725120]: kvm 50 exceptions 14 {'passed': 13, 'skipped': 1}
+Dec 05 06:11:44 trames-test-amd64 sh[725120]: kvm 88 getdents 38 {'passed': 38}
+Dec 05 06:11:45 trames-test-amd64 sh[725120]: kvm 100 kill 12 {'passed': 11, 'skipped': 1}
+Dec 05 06:11:46 trames-test-amd64 sh[725120]: kvm 150 mmap 50 {'passed': 50}
+Dec 05 06:11:46 trames-test-amd64 sh[725120]: kvm 200 mmap 50 {'passed': 50}
+Dec 05 06:11:46 trames-test-amd64 sh[725120]: kvm 219 mmap 19 {'passed': 19}
+Dec 05 06:11:56 trames-test-amd64 sh[725120]: kvm 220 pause 1 {'passed': 1}
+Dec 05 06:12:01 trames-test-amd64 sh[725120]: kvm 263 ptrace 43 {'passed': 42, 'skipped': 1}
+Dec 05 06:12:02 trames-test-amd64 sh[725120]: kvm 267 rtsignal 4 {'passed': 4}
+Dec 05 06:12:02 trames-test-amd64 sh[725120]: kvm 276 select 9 {'passed': 9}
+Dec 05 06:12:03 trames-test-amd64 sh[725120]: kvm 283 sigaction 7 {'passed': 7}
+Dec 05 06:12:03 trames-test-amd64 sh[725120]: kvm 285 sigreturn 2 {'passed': 2}
+Dec 05 06:12:15 trames-test-amd64 sh[725120]: kvm 304 signalfd 19 {'passed': 19}
+Dec 05 06:12:16 trames-test-amd64 sh[725120]: kvm 307 sysret 3 {'passed': 3}
+Dec 05 06:12:16 trames-test-amd64 sh[725120]: kvm 310 tgkill 3 {'passed': 3}
+Dec 05 06:12:16 trames-test-amd64 sh[725120]: kvm 313 tkill 3 {'passed': 3}
+Dec 05 06:12:16 trames-test-amd64 sh[725120]: {
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:   "platform": "kvm",
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:   "completed": 313,
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:   "selected": 313,
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:   "counts": {
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:     "passed": 307,
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:     "skipped": 6
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:   },
+Dec 05 06:12:16 trames-test-amd64 sh[725120]:   "complete": true
+Dec 05 06:12:16 trames-test-amd64 sh[725120]: }
+Dec 05 06:12:16 trames-test-amd64 systemd[1]: trames-main-merge-20261205.service: Deactivated successfully.
+Dec 05 06:12:16 trames-test-amd64 systemd[1]: trames-main-merge-20261205.service: Consumed 13.067s CPU time.
