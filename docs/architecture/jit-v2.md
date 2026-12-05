@@ -2,6 +2,7 @@
 
 > **状态**：设计草案（RFC）
 > **实现进度**（2026-12-05）：已实现 M2 的私有链接执行主干、RW LinkSlot、RAS、worker 私有 IBTC、回边 Safepoint 和 16 GiB 进程布局；性能门禁尚未全部通过，M3 共享执行主干已落地但完整验收未完成，M4 已完成旧源码与开关清理，Android 产品切流和真机验收待完成。清理记录见 [M4 清理](../validation/jit-v2-m4-cleanup-20261205.md)。M3 的共享 Arena/代码缓存、标量原子、撤销唤醒及并发压力记录见 [M3 共享执行](../validation/jit-v2-m3-shared-20261205.md)。slab/撤销竞态、直接跳转、局部基址证明和热点指令的最新实测见 [M2 热路径修复](../validation/jit-v2-m2-hotpaths-20261205.md)；持久 Fastmem、epoch 链接与无计数热回边的修复见 [M2 生命周期修复](../validation/jit-v2-m2-residency-20261205.md)，初始范围与实测见 [M2 实现记录](../validation/jit-v2-m2-20261205.md)，M1 基线见 [首批实现记录](../validation/jit-v2-bootstrap-20261205.md)。以下性能数字仍是目标，不能视作当前实现的测量结果。
+> **真机进展**（2026-12-05）：moto X40 / 4 KiB / SELinux Enforcing 已通过 30 原生单测、35 差分及独立非 debuggable App UID 的 Fastmem、Alpine Session/gzip smoke；[证据与边界](../validation/jit-v2-android-device-20261205.md)。16 KiB 与正式 Android 产品切流仍待验收。
 > **实现目录**：`runtime/crates/trames-jit-v2`；旧 `runtime/crates/trames-jit` 已在 M4 清理阶段移除。
 > **定位与平台矩阵**：
 > - **唯一生产目标**：**Android AArch64**（无 root / 无 `/dev/kvm` 的标准 Android App 沙箱，兼容 4 KiB 与 Android 15+ 16 KiB 宿主页、39-bit / 48-bit VA、SELinux W^X 与 ART 信号链）。

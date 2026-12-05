@@ -124,3 +124,10 @@ python3 scripts/benchmark-jit-v2-shared.py /path/to/release/examples/m3-bench /t
   required before marking M3 complete or proceeding to product cutover.
 
 Raw logs and source hashes are retained alongside the sample JSON.
+
+## Subsequent physical-device evidence
+
+The focused 4 KiB moto X40 checkpoint now passes native tests and an isolated
+non-debuggable App-UID Session/gzip smoke. See [physical Android validation](jit-v2-android-device-20261205.md)
+for exact scope, source composition and outstanding gates. Earlier statements
+about unavailable devices describe this report's original checkpoint.

@@ -62,3 +62,10 @@ product migration. Updating it to this Runtime requires changing its dependency
 to `trames-jit-v2`, replacing old diagnostic/host-feature APIs and removing
 retired configuration fields. There is no compatibility crate retaining the
 old compiler. Source rollback uses the previous paired Runtime/product commits.
+
+## Subsequent physical-device evidence
+
+The focused 4 KiB moto X40 checkpoint now passes native tests and an isolated
+non-debuggable App-UID Session/gzip smoke. See [physical Android validation](jit-v2-android-device-20261205.md)
+for exact scope, source composition and outstanding gates. Earlier statements
+about unavailable devices describe this report's original checkpoint.
