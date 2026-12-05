@@ -347,7 +347,7 @@ Android `untrusted_app` 的 SELinux 策略通常**禁止 `memfd` 映射为 `PROT
    - 首次命中 Link Stub 时，Rust 侧无锁编译目标块并发布，随后对 RW 槽位执行一次 **`AtomicUsize::store(target_rx, Release)`**——**100% 无锁、零 `mprotect`、零 `ic ivau`、完全遵守 Android SELinux W^X**！
    - **块内/短 Trace 内部循环回边**：同一个翻译单元内部的后向回边（如紧循环）在编译期即生成原生 `b.cond rel19` / `b rel26`，连这 1 次 `ldr` 都省掉！
 3. **Arena 上限与 Epoch 回收（Android 内存友好）**：
-   - 单 VM 共享 Code Cache 默认上限 **32 MiB**（防 Android LMK）；满载或大量页面因 `munmap`/SMC 失效时，切至新一代 `CodeCache`，旧代在所有 worker 退出当前切片边界后自动 `munmap`，无需 Stop-The-World 锁。
+   - 单 VM／执行模式共享 Code Cache 按需分配，上限 **256 MiB**（192 MiB RX + 64 MiB RW LinkSlot 虚拟区；小程序不预分配整池）；满载或大量页面因 `munmap`/SMC 失效时，切至新一代 `CodeCache`，旧代在所有 worker 退出当前切片边界后自动 `munmap`，无需 Stop-The-World 锁。
 
 ### 5.2 可选增强：原地分支修补（仅限允许双映射的环境）
 
@@ -565,3 +565,8 @@ payload 与 RX 页。不得为普通访存添加索引操作、计数或屏障�
 入口前升级为强引用并核对代码代，强引用保持至汇编及恢复 stub 完全返回，随后释放。
 失效 Weak/代码代变化须丢弃旧 IBTC 地址；代码编译只比较唯一代 ID，不为编译或私有
 缓存的休眠生命周期额外保留退休 RX 池。
+
+原 32 MiB 原型池只有 24 MiB RX，面对编译器等大型代码工作集会反复整池轮换。
+通用上限调整为 256 MiB，并保持按 1 MiB chunk 需求分配；这是缓存驻留/内存占用的
+取舍，Android LMK 与内存压力回收仍需真机验收。源页快照改为 256 页一组的不可变
+chunk：发布只复制根指针表和改动的页组／源字集合，避免池扩大后每批复制所有页引用。

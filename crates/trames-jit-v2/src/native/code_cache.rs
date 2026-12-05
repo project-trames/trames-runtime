@@ -13,7 +13,9 @@ use std::{
 
 const CHUNK: usize = 1024 * 1024;
 const CODE: usize = 768 * 1024;
-const LIMIT: usize = 32 * 1024 * 1024;
+// Demand-allocated chunks: the prototype's 24 MiB RX capacity is smaller than
+// ordinary compiler/browser text even before translation expands instructions.
+const LIMIT: usize = 256 * 1024 * 1024;
 
 struct Chunk {
     base: NonNull<u8>,
@@ -108,16 +110,53 @@ struct CodePage {
     // but need neither a hash lookup per instruction nor overlapping rechecks.
     words: Vec<(u16, u32)>,
 }
-// Publication copies only this vector and the changed pages while workers pin
+const SOURCE_CHUNK: usize = 256;
+#[derive(Clone, Default)]
+struct CodePages {
+    chunks: Vec<Arc<Vec<Arc<CodePage>>>>,
+    len: usize,
+}
+impl CodePages {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn get(&self, index: usize) -> Option<&Arc<CodePage>> {
+        self.chunks
+            .get(index / SOURCE_CHUNK)?
+            .get(index % SOURCE_CHUNK)
+    }
+    fn iter(&self) -> impl Iterator<Item = &Arc<CodePage>> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+    fn push(&mut self, page: Arc<CodePage>) {
+        if self.len.is_multiple_of(SOURCE_CHUNK) {
+            self.chunks.push(Arc::new(Vec::with_capacity(SOURCE_CHUNK)));
+        }
+        Arc::make_mut(self.chunks.last_mut().unwrap()).push(page);
+        self.len += 1;
+    }
+    fn page_mut(&mut self, index: usize) -> &mut CodePage {
+        Arc::make_mut(
+            &mut Arc::make_mut(&mut self.chunks[index / SOURCE_CHUNK])[index % SOURCE_CHUNK],
+        )
+    }
+}
+impl std::ops::Index<usize> for CodePages {
+    type Output = Arc<CodePage>;
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).unwrap()
+    }
+}
+// Publication copies only the root, changed chunks/pages while workers pin
 // an older snapshot. Proofs belong to the worker's borrowed memory, never to a
 // shared validation lock. Stable page indices preserve proofs across appends.
 #[derive(Default)]
 pub(super) struct Validation {
-    pages: Arc<Vec<Arc<CodePage>>>,
+    pages: Arc<CodePages>,
     proofs: Vec<Option<PageIdentity>>,
 }
 impl Validation {
-    fn snapshot(&mut self, pages: Arc<Vec<Arc<CodePage>>>) {
+    fn snapshot(&mut self, pages: Arc<CodePages>) {
         if Arc::ptr_eq(&self.pages, &pages) {
             return;
         }
@@ -144,7 +183,7 @@ struct Pool {
     active: HashMap<u64, Arc<Block>>,
     incoming: HashMap<u64, Vec<(usize, bool)>>,
     generation: Arc<Generation>,
-    code_pages: Arc<Vec<Arc<CodePage>>>,
+    code_pages: Arc<CodePages>,
     code_page_indices: HashMap<u64, usize>,
 }
 pub struct Cache {
@@ -499,7 +538,8 @@ impl Cache {
                 };
                 let source = ((at - page) as u16, word);
                 if let Err(position) = pool.code_pages[index].words.binary_search(&source) {
-                    Arc::make_mut(&mut Arc::make_mut(&mut pool.code_pages)[index])
+                    Arc::make_mut(&mut pool.code_pages)
+                        .page_mut(index)
                         .words
                         .insert(position, source);
                 }
@@ -962,19 +1002,28 @@ mod tests {
     #[test]
     fn appended_source_rearms_only_its_changed_worker_page_proof() {
         use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let count = SOURCE_CHUNK + 1;
         let mut memory = Memory::default();
-        memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
-        for (address, word) in [(0x1000, 1024u32), (0x1004, 0), (0x2000, 2048)] {
+        memory
+            .map(0x1000, PAGE_SIZE * count as u64, Permissions::RW)
+            .unwrap();
+        for page in 0..count {
+            let address = 0x1000 + page as u64 * PAGE_SIZE;
+            let word = ((address / 4) & 65535) as u32;
             memory.write_array(address, word.to_le_bytes()).unwrap();
         }
         memory
-            .protect(0x1000, PAGE_SIZE * 2, Permissions::RX)
+            .protect(0x1000, PAGE_SIZE * count as u64, Permissions::RX)
             .unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         let view = memory.parallel_view(&mut registry).unwrap();
         let cache = Cache::default();
         cache
-            .publish_batch(vec![sample(1024, false), sample(2048, false)])
+            .publish_batch(
+                (0..count)
+                    .map(|page| sample(1024 + page as u64 * PAGE_SIZE / 4, false))
+                    .collect(),
+            )
             .unwrap();
         let mut validation = Validation::default();
         assert!(cache.validate(&view, &mut validation));
@@ -987,13 +1036,30 @@ mod tests {
         assert!(!cache.validate(&view, &mut validation));
         assert!(!Arc::ptr_eq(&pages[0], &validation.pages[0]));
         assert!(Arc::ptr_eq(&pages[1], &validation.pages[1]));
+        assert!(!Arc::ptr_eq(&pages.chunks[0], &validation.pages.chunks[0]));
+        assert!(Arc::ptr_eq(&pages.chunks[1], &validation.pages.chunks[1]));
         assert!(validation.proofs[0].is_none());
         assert!(validation.proofs[1].is_some());
+        assert!(validation.proofs[SOURCE_CHUNK].is_some());
         cache.reset();
         cache.publish_batch(vec![sample(2048, false)]).unwrap();
         assert!(cache.validate(&view, &mut validation));
         assert_eq!(validation.proofs.len(), 1);
         assert_eq!(validation.pages[0].address, 0x2000);
+    }
+    #[test]
+    fn code_working_sets_above_prototype_limit_keep_their_entries_and_generation() {
+        let cache = Cache::default();
+        let generation = cache.epoch();
+        for id in 1..=40 {
+            let mut block = sample(id, false);
+            block.translation.words.resize(CODE / 4, 0xd503201f);
+            cache.publish_batch(vec![block]).unwrap();
+        }
+        assert_eq!(cache.pool.lock().unwrap().chunks, 40);
+        assert_eq!(cache.epoch(), generation);
+        assert!(cache.active(4).is_some(), "early code must remain reusable");
+        assert!(cache.active(160).is_some());
     }
     fn assert_rx(entry: usize) {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();

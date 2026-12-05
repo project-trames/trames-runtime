@@ -318,9 +318,57 @@ unit + 43 differential tests**, scoped Clippy on Linux/Apple, and Android
 native/profile compile check. Unchanged Apple memory/differential results are
 reused because both changed native implementations are cfg-excluded there.
 
+## Code working-set capacity
+
+A five-second Clang sample from `5e70fa9d` collects **945 samples**, none lost.
+Cache::get has **40.42% inclusive** cost and publish_generation **39.58%**;
+the latter includes whole-Pool destruction on capacity rotation. The original
+Geekbench executable has **0x306df30 bytes (48.4 MiB)** in `.text`, before
+translation expansion. The prototype pool's 32 MiB total contains only 24 MiB RX.
+Together, capacity rotation and the source size point to code-cache working-set pressure in this window.
+
+The sample also contains **20.63% inclusive** perf mmap-event sideband work
+under mprotect (`perf_event_mmap_output -> local_clock -> arch_counter_get_cntpct`).
+This counter cost belongs to the profiler's publication observation, and must
+not be attributed to deadline reads in generated cooperative loops. The run is
+stopped after **60m59.827s** (33m35s user + 79m59s system), still in Multi-Core
+Clang, and retained as diagnostic. A fresh repaired-binary run follows. It has
+no completed score.
+
+The general Linux/Android cache bound becomes **256 MiB total / 192 MiB RX**,
+allocated only as chunks are needed. This trades a higher worst-case cache
+footprint for reuse of large compiler/browser working sets. Source snapshots
+now copy a root of 256-page groups plus changed groups/pages, rather than a
+reference to every source page on each publication. Stable page indices and
+per-worker proofs are unchanged. The same default applies to all programs.
+Android memory-pressure/LMK behavior remains a device gate.
+
+A real 40-chunk publication regression verifies early entries and their generation
+remain reusable beyond the old limit. The proof regression now crosses the
+256-source-page boundary, checking changed-page rejection, retained proofs and
+unchanged neighboring groups across append/reset. Linux passes **42 native unit
++ 43 differential tests**, scoped Clippy and Android check. Unchanged memory and
+Apple differential results are reused; Apple scoped Clippy passes.
+
+## Native reference
+
+The original official files complete natively on the same six-vCPU VM after
+all tests/builds and before the repaired JIT run: **3m53.956s wall, 2m25.295s
+user, 10.895s system**, exit 0 and successful upload. The public result page
+reports **3963 single-core / 14324 multi-core**:
+[official native result](https://browser.geekbench.com/v6/cpu/19562621).
+The webpage tool/direct HTTP fetch cannot read it, but the actual in-app browser
+shows the complete official result, matching 6.7.1 Preview, the six-core VM and
+its 7.73 GiB reported memory. Result-claim links are removed from retained logs.
+
+This is an informative same-VM reference. Native uses Ubuntu 24.04.5 libraries
+and 7.73 GiB reported RAM; Trames uses Debian 13 libraries and its 4096 MiB
+profile. It is not by itself the strict same-environment ≤1.35× acceptance gate.
+Native runs serially with JIT. The 5e70fa9d diagnostic subsequently includes one five-second sample and concurrent validation of the working-set repair; those observations are not a clean comparative score.
+
 ## Validation and evidence
 
-- AArch64 Linux: **41 native unit tests**, **43 differential tests**, and
+- AArch64 Linux: **42 native unit tests**, **43 differential tests**, and
   **394 memory tests** pass; three memory tests and the separately invoked
   large alias teardown stress remain ignored in their normal suite.
 - The complete 524288-selector FP/SIMD classification audit passes. The frozen
@@ -338,7 +386,7 @@ reused because both changed native implementations are cfg-excluded there.
   and unproved cross-page source validation. JIT tests run serially to avoid
   contending for the existing 128 GiB process-wide Fastmem VA budget; a default
   parallel invocation hit that budget and consequently failed native-entry
-  count assertions. The serial invocation passes all 41 + 43 tests.
+  count assertions. The serial invocation passes all 42 + 43 tests.
 
 The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated

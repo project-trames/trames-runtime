@@ -21,7 +21,7 @@
   "final_build_syscall_trace": false,
   "source_hashes": {
     "crates/trames-jit-v2/src/lib.rs": "bac500035cc7047ab5ee200771cc3fe8d37081202059dd0898a5999a19e41515",
-    "crates/trames-jit-v2/src/native/code_cache.rs": "ccf66f02375066502f44c6bf1bb7d3c8aa5dddc930b0c08954ec93866ed3b109",
+    "crates/trames-jit-v2/src/native/code_cache.rs": "0feecceeee264231788bd83d83c330dd18e4e8b368b9af954515b7d0dea4f9c1",
     "crates/trames-jit-v2/src/native/emit.rs": "9bbc7e88d2226054ff98bc30f697981c3d4be784004fce1e9b267d1d4fb91d15",
     "crates/trames-jit-v2/src/native/emit/arithmetic_ops.rs": "0193d084ea5da0491122fb1ca0763889bfa3f3209e41c3a224457f508eb56829",
     "crates/trames-jit-v2/src/native/emit/atomic.rs": "63dddb3aeabc031446749a36d09abc04c53d1fd2525f4a4a6522ec7aa09aba54",
@@ -116,5 +116,45 @@
     "system_seconds": 1458.691,
     "profiled_while_guest_running": false,
     "read_only_debugger_after_session_exit": true
+  },
+  "registry_retry": {
+    "runtime": "5e70fa9d6cae253e820a62bc6789c728f2afaa95",
+    "binary_sha256": "d6cf4541d5ecb06ad91f02e88b4e34dbc357d50845879a680925d3cff6bcda0d",
+    "profile_fallbacks": false,
+    "syscall_trace": false,
+    "harness_status_poll_seconds": 1,
+    "score": null,
+    "host_perf": {
+      "seconds": 5,
+      "samples": 945,
+      "lost_samples": 0,
+      "cache_get_inclusive_percent": 40.42,
+      "cache_publish_inclusive_percent": 39.58,
+      "observer_mprotect_sideband_inclusive_percent": 20.63
+    },
+    "concurrent_validation_work": true,
+    "outcome": "stopped for measured generic code-cache working-set repair",
+    "wall_seconds": 3659.827,
+    "user_seconds": 2015.086,
+    "system_seconds": 4798.651,
+    "last_stage": "Multi-Core / Clang"
+  },
+  "native_control": {
+    "single_core": 3963,
+    "multi_core": 14324,
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19562621",
+    "wall_seconds": 233.956,
+    "user_seconds": 145.295,
+    "system_seconds": 10.895,
+    "result_readback": "official result page visible through in-app browser; web tool and curl returned access errors",
+    "host": "same six-vCPU VM, Ubuntu 24.04.5 LTS, 7.73 GiB reported RAM",
+    "comparison_scope": "guest uses Debian 13 and 4 GiB profile; informative same-VM reference, not the strict parity gate"
+  },
+  "capacity_retry": {
+    "binary_sha256": "c373e18fcb6c707ce78838dafb4770d96a04dea045006e9ae2fdca69768015a6",
+    "profile_fallbacks": false,
+    "syscall_trace": false,
+    "code_pool_limit_bytes": 268435456,
+    "score": null
   }
 }
