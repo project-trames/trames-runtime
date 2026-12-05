@@ -449,7 +449,11 @@ fn packet_ioctl_stamp_belongs_to_the_received_datagram_including_peeks() {
     let peer = crate::packet_socket::address(1, 0x800, 0, [0; 6]);
     assert_eq!(socket.last_packet_ns(), Err(NetError(2)));
     socket.send_bytes(&[0x61; 32], 0, Some(&peer)).unwrap();
-    assert_eq!(socket.last_packet_ns(), Err(NetError(2)), "capture alone is not recv");
+    assert_eq!(
+        socket.last_packet_ns(),
+        Err(NetError(2)),
+        "capture alone is not recv"
+    );
     socket.recv(8, MSG_PEEK | MSG_DONTWAIT).unwrap();
     let stamp = socket.last_packet_ns().unwrap();
     assert!(stamp > 0);

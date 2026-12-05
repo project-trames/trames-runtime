@@ -1,0 +1,11 @@
+// Zero bytes remain a datagram: a peek must not consume it or signal stream EOF.
+0 socket(..., SOCK_DGRAM, IPPROTO_UDP) = 3
++.020 bind(3, ..., ...) = 0
++.020 connect(3, ..., ...) = 0
++.020 sendto(3, ..., 0, 0, ..., ...) = 0
++0 > udp (0)
++.020 < udp (0)
++.020 recvfrom(3, ..., 4, MSG_DONTWAIT|MSG_PEEK, ..., ...) = 0
++.020 recvfrom(3, ..., 4, MSG_DONTWAIT, ..., ...) = 0
++.020 recvfrom(3, ..., 4, MSG_DONTWAIT, ..., ...) = -1 EAGAIN (Resource temporarily unavailable)
++.020 close(3) = 0

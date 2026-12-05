@@ -1,0 +1,76 @@
+--- upstream/netdev.c
++++ software-tun/netdev.c
+@@ -56,6 +56,25 @@
+ #include "tun.h"
+ #include "wrap.h"
+ 
++/* Explicit software-only test transport. No Runtime feature is fabricated. */
++static int software_tun(void) {
++    const char *mode = getenv("PD_SOFTWARE_TUN");
++    return mode && strcmp(mode, "1") == 0;
++}
++static void trace_packet(const char *direction, struct packet *packet) {
++    const char *path = getenv("PD_PACKET_LOG");
++    if (!path || !*path) return;
++    FILE *out = fopen(path, "a");
++    if (!out) die_perror("open packet evidence");
++    struct timeval now;
++    gettimeofday(&now, NULL);
++    fprintf(out, "%lld.%06ld %s %u ", (long long)now.tv_sec,
++            (long)now.tv_usec, direction, packet->ip_bytes);
++    const unsigned char *bytes = packet_start(packet);
++    for (unsigned int i = 0; i < packet->ip_bytes; ++i) fprintf(out, "%02x", bytes[i]);
++    if (fputc('\n', out) == EOF || fclose(out)) die_perror("write packet evidence");
++}
++
+ /* Internal private state for the netdev for purely local tests. */
+ struct local_netdev {
+ 	struct netdev netdev;		/* "inherit" from netdev */
+@@ -144,7 +163,7 @@
+ 	 */
+ 	struct ifreq ifr;
+ 	memset(&ifr, 0, sizeof(ifr));
+-	ifr.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_VNET_HDR;
++	ifr.ifr_flags = IFF_TUN | IFF_NO_PI | (software_tun() ? 0 : IFF_VNET_HDR);
+ 	int status = ioctl(netdev->tun_fd, TUNSETIFF, (void *)&ifr);
+ 	if (status < 0)
+ 		die_perror("TUNSETIFF");
+@@ -223,7 +242,7 @@
+ {
+ #ifdef linux
+ 	const u32 offload =
+-	    TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
++	    software_tun() ? 0 : TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
+ 	if (ioctl(netdev->tun_fd, TUNSETOFFLOAD, offload) != 0)
+ 		die_perror("TUNSETOFFLOAD");
+ #endif
+@@ -377,7 +396,12 @@
+ 			gso.gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
+ 		gso.gso_size = packet->mss;
+ 	}
+-	if (writev(netdev->tun_fd, vector, ARRAY_SIZE(vector)) < 0)
++	if (software_tun() && packet->mss) {
++        errno = EOPNOTSUPP;
++        die_perror("GSO script requires offload mode");
++    }
++    const int skip = software_tun() ? 1 : 0;
++    if (writev(netdev->tun_fd, vector + skip, ARRAY_SIZE(vector) - skip) < 0)
+ 		die_perror("Linux tun write()");
+ }
+ #endif  /* linux */
+@@ -400,6 +424,7 @@
+ #endif /* defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) */
+ 
+ #ifdef linux
++	trace_packet("inject", packet);
+ 	linux_tun_write(netdev, packet);
+ #endif  /* linux */
+ 
+@@ -453,6 +478,7 @@
+ 				     &num_packets, error);
+ 	if (status == STATUS_TIMEOUT)
+ 		return STATUS_TIMEOUT;
++	if (status == STATUS_OK) trace_packet("observed", *packet);
+ 	local_netdev_read_queue(netdev, num_packets);
+ 	return status;
+ }

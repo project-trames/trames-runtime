@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "scope": "shared virtual packet stack, not optional native-host backend",
+  "statuses": [
+    "implemented",
+    "partial",
+    "unsupported",
+    "out_of_scope"
+  ],
+  "limitations": [
+    "Source admission is not protocol completeness proof.",
+    "Unit, syscall, packet, topology and stress evidence must remain distinct."
+  ],
+  "features": [
+    {
+      "feature": "socket_syscall_abi",
+      "implementation": "partial",
+      "scope": "Core socket entrypoints exist for both guest ISAs; argument/option coverage is separate.",
+      "source": {
+        "path": "crates/trames-linux/src/network.rs",
+        "anchor": "fn control_number"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "AF_UNIX",
+      "implementation": "partial",
+      "scope": "Guest stream/datagram/seqpacket IPC and credentials; no pathname-to-host Unix socket passthrough.",
+      "source": {
+        "path": "crates/trames-vfs/src/descriptor_factory.rs",
+        "anchor": "pub fn socket("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "TCP",
+      "implementation": "partial",
+      "scope": "IPv4/IPv6 streams, readiness, state, retransmission and selected socket options; not full Linux TCP implementation.",
+      "source": {
+        "path": "crates/trames-net/src/virtualnet/sockets.rs",
+        "anchor": "pub fn connect("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "UDP",
+      "implementation": "partial",
+      "scope": "IPv4/IPv6 datagrams, buffering, multicast and error queues; packet-level scope tracked independently.",
+      "source": {
+        "path": "crates/trames-net/src/virtualnet/sockets.rs",
+        "anchor": "fn bind_locked("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "ICMP",
+      "implementation": "partial",
+      "scope": "IPv4/IPv6 ping/raw paths and selected ICMP errors; not every ICMP message/control behavior.",
+      "source": {
+        "path": "crates/trames-net/src/virtualnet/mod.rs",
+        "anchor": "pub fn socket("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "raw_IP",
+      "implementation": "partial",
+      "scope": "Virtual raw endpoints admit selected protocols 1/6/17/58/255, not arbitrary protocol endpoint implementations.",
+      "source": {
+        "path": "crates/trames-net/src/virtualnet/mod.rs",
+        "anchor": "if kind == 3 && !matches!"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "SCTP_DCCP_MPTCP",
+      "implementation": "unsupported",
+      "scope": "No virtual SCTP/DCCP/MPTCP transport endpoint implementation. Opaque forwarding is not endpoint support.",
+      "source": {
+        "path": "crates/trames-net/src/virtualnet/mod.rs",
+        "anchor": "match (kind, protocol)"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "other_socket_families",
+      "implementation": "unsupported",
+      "scope": "Virtual socket families outside Unix/INET/INET6/NETLINK/PACKET, e.g. VSOCK/CAN/ALG, are not implemented by this path.",
+      "source": {
+        "path": "crates/trames-net/src/lib.rs",
+        "anchor": "pub fn socket("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "netlink_route_netfilter_uevent",
+      "implementation": "partial",
+      "scope": "Protocols 0/12/15 accepted; only implemented message/attribute subsets are supported.",
+      "source": {
+        "path": "crates/trames-net/src/netlink.rs",
+        "anchor": "if !matches!(protocol, 0 | 12 | 15)"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "netlink_generic_sock_diag",
+      "implementation": "unsupported",
+      "scope": "NETLINK_GENERIC and NETLINK_SOCK_DIAG are rejected; /proc views are not diagnostic-netlink implementation.",
+      "source": {
+        "path": "crates/trames-net/src/netlink.rs",
+        "anchor": "if !matches!(protocol, 0 | 12 | 15)"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "routes_rules_nft_conntrack",
+      "implementation": "partial",
+      "scope": "Shared route/rule/firewall/NAT/conntrack controls; not all Linux extensions and expressions.",
+      "source": {
+        "path": "crates/trames-net/src/rtnetlink.rs",
+        "anchor": "pub(crate) fn request("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "AF_PACKET_rings",
+      "implementation": "partial",
+      "scope": "RAW/DGRAM, capture, filters and V1/V2/V3 RX-ring paths; not all Linux packet/offload APIs.",
+      "source": {
+        "path": "crates/trames-net/src/packet_socket.rs",
+        "anchor": "(263, 10) if (0..=2).contains"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "classic_socket_BPF",
+      "implementation": "partial",
+      "scope": "Verified classic socket filters; distinct from general networking eBPF.",
+      "source": {
+        "path": "crates/trames-net/src/lib.rs",
+        "anchor": "pub fn attach_filter("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "XDP_TC_eBPF",
+      "implementation": "unsupported",
+      "scope": "No general XDP/TC networking eBPF or Linux qdisc subsystem.",
+      "source": {
+        "path": "docs/architecture/packet-networking.md",
+        "anchor": "does not add XDP"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "links_bridge_veth_dummy",
+      "implementation": "partial",
+      "scope": "Dummy, bridge, veth creation and implemented controls; other link kinds rejected.",
+      "source": {
+        "path": "crates/trames-net/src/rtnetlink.rs",
+        "anchor": "let index = match link_kind"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "bridge_VLAN_filtering",
+      "implementation": "partial",
+      "scope": "802.1Q port VLAN/PVID/tag filtering exists; VLAN endpoint netdevices and stacked/service tags are separate missing features.",
+      "source": {
+        "path": "crates/trames-net/src/rtnetlink_ethernet.rs",
+        "anchor": "fn vlan_config("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "STP_multicast_snooping",
+      "implementation": "unsupported",
+      "scope": "Enabling STP or multicast snooping is rejected; disabling/zero attributes can be accepted.",
+      "source": {
+        "path": "crates/trames-net/src/rtnetlink_ethernet.rs",
+        "anchor": "pub(super) fn bridge_config("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "tunnel_overlay_link_devices",
+      "implementation": "unsupported",
+      "scope": "No VXLAN/GRE/WireGuard/bond/VRF link-kind creation in the virtual link dispatcher.",
+      "source": {
+        "path": "crates/trames-net/src/rtnetlink.rs",
+        "anchor": "let index = match link_kind"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "ARP_NDP_neighbors",
+      "implementation": "partial",
+      "scope": "Actual ARP/NS/NA and bounded pending/retry cache; not the complete Linux NUD state machine.",
+      "source": {
+        "path": "crates/trames-net/src/ethernet_neighbor.rs",
+        "anchor": "pub fn ethernet_ip("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "IPv6_RA_SLAAC",
+      "implementation": "unsupported",
+      "scope": "Stored IPv6 knobs do not constitute an autonomous RA/SLAAC implementation.",
+      "source": {
+        "path": "crates/trames-net/src/netdev_ipv6.rs",
+        "anchor": "does not advertise SLAAC support"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "TUN_TAP",
+      "implementation": "partial",
+      "scope": "Single queue, PI/no-PI, persistence toggle, poll and descriptor lifetime; persistence is implemented despite older documentation.",
+      "source": {
+        "path": "crates/trames-linux/src/ioctl.rs",
+        "anchor": "0x400454cb => file.set_persist"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "TUN_owner_group_multiqueue_vnet_offload",
+      "implementation": "unsupported",
+      "scope": "Owner/group delegation, multiqueue, virtio header, checksum/TSO offload are not admitted. Only offload=0 is accepted.",
+      "source": {
+        "path": "crates/trames-linux/src/ioctl.rs",
+        "anchor": "0x400454d0 if argument == 0"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "TCP_INFO",
+      "implementation": "partial",
+      "scope": "104-byte basic diagnostic snapshot; unimplemented counters remain zero.",
+      "source": {
+        "path": "crates/trames-net/src/lib.rs",
+        "anchor": "pub fn tcp_info("
+      },
+      "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "application_protocols",
+      "implementation": "out_of_scope",
+      "scope": "TLS/HTTP/QUIC belong to guest libraries/applications; QUIC uses UDP and does not require a new IP socket protocol.",
+      "source": {
+        "path": "docs/architecture/packet-networking.md",
+        "anchor": "Guest Ethernet and packet networking"
+      },
+      "validation": "capability presence only; see case-level evidence"
+    }
+  ]
+}

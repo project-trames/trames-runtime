@@ -198,9 +198,13 @@ impl Hub {
             if enqueue {
                 state.bytes += length;
                 let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
-                    .as_nanos().min(u128::from(u64::MAX)) as u64;
-                state.queue.push_back((bytes[..length].to_vec(), source, stamp));
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64;
+                state
+                    .queue
+                    .push_back((bytes[..length].to_vec(), source, stamp));
             }
             if readable {
                 state.epoch = state.epoch.wrapping_add(1);

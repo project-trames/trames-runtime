@@ -1,0 +1,9 @@
+{
+  "selected": 15,
+  "completed": 15,
+  "complete": true,
+  "counts": {
+    "passed": 14,
+    "expected_failure": 1
+  }
+}

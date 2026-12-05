@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/google/packetdrill",
+  "revision": "165814187bf73e6ae8450f9adad1b5b50b2d9483",
+  "license": "GPL-2.0-or-later",
+  "mode": "local TUN; explicit software-only adapter; no GSO/offload coverage"
+}

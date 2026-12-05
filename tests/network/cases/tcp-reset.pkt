@@ -1,0 +1,12 @@
+// An established connection must expose an incoming reset to its reader.
+0 socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0 bind(3, ..., ...) = 0
++0 listen(3, 1) = 0
++.020 < S 0:0(0) win 32792
++0 > S. 0:0(0) ack 1 <...>
++.020 < . 1:1(0) ack 1 win 32792
++.020 accept(3, ..., ...) = 4
++.020 < R. 1:1(0) ack 1 win 0
++.020 read(4, ..., 4) = -1 ECONNRESET (Connection reset by peer)
++.020 close(4) = 0
++.020 close(3) = 0
