@@ -44,7 +44,9 @@ pub struct Engine {
     cache: Arc<code_cache::Cache>,
     arena: Option<Arc<Mutex<fastmem::Arena>>>,
     shared: Option<(u64, Arc<shared::Vm>)>,
-    generation: Option<Arc<code_cache::Generation>>,
+    // Dormant/private IBTC metadata must not retain an entire retired RX pool.
+    // A strong generation owner exists only around an actual native entry.
+    generation: Option<std::sync::Weak<code_cache::Generation>>,
     cache_epoch: usize,
     validation: code_cache::Validation,
     wait: Option<Arc<trames_memory::HardwareWait>>,
@@ -246,17 +248,23 @@ fn run_inner(
             engine.native.ibtc.clear();
             engine.native.cache_epoch = epoch;
         }
-        let cached = if linked {
+        let generation = engine
+            .native
+            .generation
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let cached = if linked && generation.as_ref().is_some_and(|g| g.id == epoch) {
             engine.native.ibtc.get(pc)
         } else {
             None
         };
-        let (entry, first_fallback) = if let Some(cached) = cached {
+        let (entry, first_fallback, generation) = if let Some((entry, fallback)) = cached {
             if engine.statistics {
                 engine.stats.ibtc_hits += 1;
             }
-            cached
+            (entry, fallback, generation.unwrap())
         } else {
+            drop(generation);
             if engine.statistics {
                 engine.stats.cache_lookups += 1;
             }
@@ -268,7 +276,7 @@ fn run_inner(
             let block = match block {
                 Some(block) => Ok(block),
                 None => {
-                    let old = engine.native.cache.generation();
+                    let old = engine.native.cache.epoch();
                     let words = match fetch_words(memory, pc) {
                         Ok(words) => words,
                         Err(error) => {
@@ -287,10 +295,10 @@ fn run_inner(
                             linked,
                             fast,
                         );
-                        // Pin the old generation through publication (including
-                        // failure), then discard IBTC pointers only if it rotated.
-                        let result = engine.native.cache.publish_generation(batch, &old);
-                        if !Arc::ptr_eq(&old, &engine.native.cache.generation()) {
+                        // Generation IDs reject stale lock-free compilation
+                        // without retaining a retired RX pool while compiling.
+                        let result = engine.native.cache.publish_generation(batch, old);
+                        if old != engine.native.cache.epoch() {
                             engine.native.ibtc.clear();
                         }
                         result
@@ -317,16 +325,17 @@ fn run_inner(
                 .native
                 .generation
                 .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, &block.generation))
+                .is_none_or(|old| old.as_ptr() != Arc::as_ptr(&block.generation))
             {
                 engine.native.ibtc.clear();
-                engine.native.generation = Some(block.generation.clone());
+                engine.native.generation = Some(Arc::downgrade(&block.generation));
             }
             engine.native.cache_epoch = block.generation.id;
             engine.native.ibtc.insert(pc, block.entry, block.fallback);
-            (block.entry, block.fallback)
+            (block.entry, block.fallback, block.generation.clone())
         };
         if first_fallback {
+            drop(generation);
             // No guest instruction precedes this BAIL. The architectural state
             // is already in Cpu, so avoid an empty trampoline round trip.
             pending = None;
@@ -404,6 +413,7 @@ fn run_inner(
                         .clear();
                 }
                 validate = true;
+                drop(generation);
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                     return outcome;
                 }
@@ -449,6 +459,10 @@ fn run_inner(
         unsafe {
             trames_jit2_enter(context, entry);
         }
+        // Assembly has returned from every linked target and recovery stub.
+        // The cache owns its current generation; old ones may now retire even
+        // while this worker waits, interprets, or keeps stale private IBTC rows.
+        drop(generation);
         if !linked && !persistent {
             engine
                 .native
@@ -691,6 +705,51 @@ mod tests {
     "#, linux = const cfg!(target_os = "linux") as u32);
     unsafe extern "C" {
         fn trames_jit2_test_x18(context: *mut Context, entry: usize) -> u64;
+    }
+    #[test]
+    fn idle_worker_releases_retired_rx_generation_and_rebuilds_private_ibtc() {
+        use trames_engine::Cpu as _;
+        use trames_execution::Registers;
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.map(0x20000, PAGE_SIZE, Permissions::RW).unwrap();
+        for (i, word) in [0xf9400020u32, 0xd4000001].into_iter().enumerate() {
+            memory
+                .write_array(0x10000 + i as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        memory.protect(0x10000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut cpu = Cpu::new(0x10000, 0x20ff0);
+        cpu.set_x(1, 0x20000);
+        let mut engine = super::super::Engine::default();
+        engine.set_statistics(true);
+        for value in 0..32u64 {
+            memory.write_array(0x20000, value.to_le_bytes()).unwrap();
+            cpu.set_pc(0x10000);
+            cpu.set_x(0, u64::MAX);
+            assert!(matches!(
+                cpu.run_cooperative(&mut engine, &mut memory, u64::MAX),
+                SliceOutcome::Syscall { .. }
+            ));
+            assert_eq!(cpu.x(0), value);
+            let old = Arc::downgrade(&engine.native.cache.generation());
+            assert!(old.upgrade().is_some());
+            engine.native.cache.reset();
+            assert!(
+                old.upgrade().is_none(),
+                "a parked worker must not retain retired recovery tables"
+            );
+            assert!(engine
+                .native
+                .generation
+                .as_ref()
+                .unwrap()
+                .upgrade()
+                .is_none());
+        }
+        assert!(engine.stats.native_entries >= 32);
+        assert_eq!(engine.stats.fallback_instructions, 0);
     }
     #[test]
     fn retained_entry_pins_linked_code_and_recovery_tables_across_chunks() {

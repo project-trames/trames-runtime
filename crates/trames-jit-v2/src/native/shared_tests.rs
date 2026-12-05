@@ -374,7 +374,7 @@ fn invalidation_during_lock_free_compile_rejects_stale_publication() {
     cache.reset();
     assert_eq!(
         cache
-            .publish_generation(vec![compiled], &epoch)
+            .publish_generation(vec![compiled], epoch.id)
             .err()
             .unwrap()
             .kind(),

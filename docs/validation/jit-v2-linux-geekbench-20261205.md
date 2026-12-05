@@ -49,7 +49,7 @@ that instruction-family gap; it does not by itself repair memory ownership.
 Rust reentry after a checked step first checks the worker's existing IBTC.
 A hit bypasses the shared Mutex/HashMap. The generated table remains 4096 ×
 16 bytes; a separate 4 KiB worker-private flag bank marks empty BAIL entries.
-A worker pins the complete publication generation, and cold dispatch compares
+A worker pins the complete publication generation while executing native code; dormant IBTC metadata keeps only a Weak. Cold dispatch compares
 its immutable generation ID against the cache's published epoch. Reset/SMC or
 pool rotation invalidates private entries. Generated direct/indirect loops gain
 no counter, lock or generation load; the cooperative backedge remains its
@@ -225,9 +225,15 @@ specialization, polling service or per-instruction metadata is introduced.
 ## Shared validation lock serializes Clang workers
 
 The `db55b24f` retry completes every single-core stage in approximately 13
-minutes, passes the previous multi-core stalls, and remains in Multi-Core
-Clang. This binary is retained through its full outcome while the next repair
-is validated; no final score or measured gain for that repair is claimed yet.
+minutes, passes the previous multi-core stalls, then is stopped in Multi-Core
+Clang after **66m06s** to validate the repaired implementation. Process time is
+**18m04s user + 65m49s system**. Two read-only debugger snapshots about a minute
+apart show five compiling guest CPUs changing PC/registers and one guest wait
+loop: this is slow progress, not a claimed deadlock. The decision to retain the
+old binary was revised after identifying its exact shared-lock release hotspot.
+The subsequent `ffa99a57` run uses the same original inputs without profiling
+or syscall tracing, and reaches a separate recovery-registry capacity failure
+described below. It has no complete score.
 
 A five-second sample collects 551 kernel-inclusive CPU samples, none lost.
 `Cache::validate` has **88.75% inclusive** CPU cost; kernel self costs include
@@ -256,10 +262,66 @@ separate unchanged page retains its proof. Linux passes **40 native unit +
 its unchanged **36 differential tests** and scoped Clippy. Memory code is
 unchanged, so its previous passing results are reused.
 
+## Recovery-registry capacity and dormant generation ownership
+
+The `ffa99a57` release completes single-core in **786.6 seconds**. Observed
+Clang time is **93.4 s** and Asset Compression **370.6 s**. Multi-core passes
+PDF Renderer and Photo Library, then all Session workers disappear in Clang.
+Only the harness's terminal-polling thread remains by process elapsed 30m21s.
+This is a failed Session, not continuing guest computation or a completed score.
+The harness is terminated after **43m24s**, which includes subsequent diagnosis.
+
+The final application `Live.phase` is read without calling any inferior
+function: **`failed: execution backend: JIT code publication: fastmem code
+registry full`**. `App::live` disassembly identifies the sessions map root and
+Arc value offsets, and offline type information decodes the retained Live.
+The exact readout, supporting assembly and full console are retained. No guest
+terminal command or process-memory write is used. The next harness checks its
+normal read-only status API once per second and reports an ended Session instead
+of silently polling until the four-hour timeout.
+
+The old recovery index has one global 16,384-slot budget across VMs and live
+code generations. Even correctly retained concurrent pools can exceed it. Its
+maximum hash-probe length also only grows over process lifetime. The index now
+uses a sparse address radix covering untagged AArch64 VA, including 52-bit hosts.
+A 4 KiB leaf covers 2 MiB of code VA, with one entry per actual host granule
+containing fault sites. Cold registration allocates missing nodes; signal
+recovery performs fixed-depth atomic pointer loads plus the original exact-site
+binary search. It allocates nothing, takes no lock and maintains no reader RMW.
+Overlapping registration is rejected, and partial failure removes only its own
+new entries. No generated memory instruction gains metadata work.
+
+Radix nodes remain for process lifetime so signal readers cannot race node
+reclamation. Retiring code clears table entries and frees their recovery payload
+and RX owner; reused code VA reuses nodes. Metadata scales with the distinct VA
+regions ever covered, approximately 4 KiB per 2 MiB plus sparse upper nodes.
+This retention is limited to index nodes, not retired RX code or guest RAM.
+Physical 16 KiB execution remains a device gate.
+
+Independently, the worker formerly retained a strong Generation through idle,
+reference execution and resource waits. It now keeps a Weak and upgrades it
+before using a private native entry. The strong local owner pins the complete
+linked generation until assembly returns; it is dropped before checked execution
+or parking. A stale/missing owner discards the cached entry. Lock-free compilation
+compares unique generation IDs without retaining an old RX pool. This adds an
+Arc upgrade only at cold native entry, never to emitted loops or ordinary memory.
+
+A four-thread recovery test concurrently publishes **20,480 host code pages**,
+checks every exact/missing site, retires one pool, reuses its VA and finally
+retires all entries. It exceeds the previous hard capacity and passes. The
+partial-overlap case preserves existing pages while rolling back the newly
+registered page. A worker regression spans 32 run/reset cycles and proves old
+generations expire while the worker/IBTC remain alive, then successfully reenters
+native code. Existing linked-entry lifetime, real fault recovery and 1000-cohort
+SMC/LLSC tests remain passing. Validation: **394 Linux memory unit + 41 native
+unit + 43 differential tests**, scoped Clippy on Linux/Apple, and Android
+native/profile compile check. Unchanged Apple memory/differential results are
+reused because both changed native implementations are cfg-excluded there.
+
 ## Validation and evidence
 
-- AArch64 Linux: **40 native unit tests**, **43 differential tests**, and
-  **393 memory tests** pass; three memory tests and the separately invoked
+- AArch64 Linux: **41 native unit tests**, **43 differential tests**, and
+  **394 memory tests** pass; three memory tests and the separately invoked
   large alias teardown stress remain ignored in their normal suite.
 - The complete 524288-selector FP/SIMD classification audit passes. The frozen
   LLVM corpus has **10640 encodings + 7129 operand aliases**; full architectural
@@ -276,7 +338,7 @@ unchanged, so its previous passing results are reused.
   and unproved cross-page source validation. JIT tests run serially to avoid
   contending for the existing 128 GiB process-wide Fastmem VA budget; a default
   parallel invocation hit that budget and consequently failed native-entry
-  count assertions. The serial invocation passes all 40 + 43 tests.
+  count assertions. The serial invocation passes all 41 + 43 tests.
 
 The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated

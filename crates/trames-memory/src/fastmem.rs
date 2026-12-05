@@ -158,24 +158,56 @@ struct Table {
     length: usize,
     sites: Box<[FastmemFault]>,
 }
-struct Slot {
-    page: AtomicUsize,
-    table: AtomicPtr<Table>,
+// Sparse address radix: one 4 KiB leaf covers 2 MiB of code VA. Internal
+// pointers name Nodes; leaf pointers name immutable Tables. Nodes live until
+// process exit, so signal readers need neither a lock nor reclamation RMWs.
+// Reusing code VA reuses these small metadata pages. Unlike the old global
+// open-addressed table, unrelated VMs/generations share no fixed slot budget or
+// historical maximum probe length.
+struct Node {
+    entries: [AtomicPtr<()>; 512],
 }
-const SLOTS: usize = 16384;
-static TABLES: [Slot; SLOTS] = [const {
-    Slot {
-        page: AtomicUsize::new(0),
-        table: AtomicPtr::new(std::ptr::null_mut()),
+static ROOT: [AtomicPtr<()>; 256] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 256];
+fn child<const ALLOCATE: bool>(slot: &AtomicPtr<()>) -> Option<&'static Node> {
+    let mut pointer = slot.load(Ordering::Acquire);
+    if pointer.is_null() && ALLOCATE {
+        let fresh = Box::into_raw(Box::new(Node {
+            entries: [const { AtomicPtr::new(std::ptr::null_mut()) }; 512],
+        }))
+        .cast();
+        pointer = match slot.compare_exchange(
+            std::ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(existing) => {
+                // SAFETY: this allocation was never published or observed.
+                unsafe { drop(Box::from_raw(fresh.cast::<Node>())) };
+                existing
+            }
+        };
     }
-}; SLOTS];
-static PROBE: AtomicUsize = AtomicUsize::new(0);
+    // SAFETY: internal slots only publish Nodes, and published Nodes are never
+    // freed. Table leaf slots are never passed to this helper.
+    unsafe { pointer.cast::<Node>().as_ref() }
+}
+fn page_slot<const ALLOCATE: bool>(page: usize) -> Option<&'static AtomicPtr<()>> {
+    // Cover untagged AArch64 userspace, including 52-bit Linux VA. This code
+    // registry does not accept guest tags or authenticated instruction pointers.
+    if page >> 56 != 0 {
+        return None;
+    }
+    let mut node = child::<ALLOCATE>(&ROOT[page >> 48])?;
+    for shift in [39, 30, 21] {
+        node = child::<ALLOCATE>(&node.entries[(page >> shift) & 511])?;
+    }
+    Some(&node.entries[(page >> 12) & 511])
+}
 // Written before publishing any table; the host granule is process-invariant.
 // The signal handler must not call sysconf or initialize a lazy runtime value.
 static CODE_GRANULE: AtomicUsize = AtomicUsize::new(4096);
-fn bucket(page: usize, granule: usize) -> usize {
-    (page / granule).wrapping_mul(0x9e3779b97f4a7c15) & (SLOTS - 1)
-}
 
 pub struct FastmemCode {
     slots: Vec<usize>,
@@ -235,23 +267,16 @@ impl FastmemCode {
                 continue;
             }
             previous = Some(page);
-            let first = bucket(page, granule);
-            let Some((probe, slot)) =
-                (0..SLOTS)
-                    .map(|n| (n, (first + n) & (SLOTS - 1)))
-                    .find(|&(_, slot)| {
-                        TABLES[slot]
-                            .page
-                            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                            .is_ok()
-                    })
-            else {
-                return Err(std::io::Error::other("fastmem code registry full"));
-            };
-            result.slots.push(slot);
-            TABLES[slot].table.store(table, Ordering::Relaxed);
-            PROBE.fetch_max(probe + 1, Ordering::Release);
-            TABLES[slot].page.store(page, Ordering::Release);
+            let slot = page_slot::<true>(page)
+                .ok_or_else(|| std::io::Error::other("unsupported fastmem code address"))?;
+            slot.compare_exchange(
+                std::ptr::null_mut(),
+                table.cast(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .map_err(|_| std::io::Error::other("overlapping fastmem recovery table"))?;
+            result.slots.push(slot as *const AtomicPtr<()> as usize);
         }
         Ok(result)
     }
@@ -259,7 +284,9 @@ impl FastmemCode {
 impl Drop for FastmemCode {
     fn drop(&mut self) {
         for &slot in &self.slots {
-            TABLES[slot].page.store(0, Ordering::Release);
+            // SAFETY: these leaf slots belong to process-lifetime radix Nodes.
+            unsafe { &*(slot as *const AtomicPtr<()>) }
+                .store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 }
@@ -267,33 +294,99 @@ impl Drop for FastmemCode {
 pub(crate) fn recovery(pc: usize) -> Option<usize> {
     let granule = CODE_GRANULE.load(Ordering::Relaxed);
     let page = pc & !(granule - 1);
-    let first = bucket(page, granule);
-    for probe in 0..PROBE.load(Ordering::Acquire).min(SLOTS) {
-        let slot = &TABLES[(first + probe) & (SLOTS - 1)];
-        if slot.page.load(Ordering::Acquire) != page {
-            continue;
-        }
-        // SAFETY: an interrupted generated-code entry retains the owning Block,
-        // so its exact PC page cannot retire/recycle while this handler runs.
-        // Unrelated PCs cannot dereference these tables. Allocation/publication
-        // gives every host page one publication owner, even with many blocks.
-        let table = unsafe { &*slot.table.load(Ordering::Relaxed) };
-        let offset = pc.wrapping_sub(table.start);
-        if offset >= table.length {
-            return None;
-        }
-        return table
-            .sites
-            .binary_search_by_key(&(offset as u32), |site| site.instruction)
-            .ok()
-            .map(|index| table.start + table.sites[index].recovery as usize);
+    let pointer = page_slot::<false>(page)?.load(Ordering::Acquire);
+    // SAFETY: an interrupted generated-code entry retains its generation, so
+    // this exact PC page/table cannot retire while the handler runs. Every
+    // registered host page has one publication owner, even with many blocks.
+    let table = unsafe { pointer.cast::<Table>().as_ref() }?;
+    let offset = pc.wrapping_sub(table.start);
+    if offset >= table.length {
+        return None;
     }
-    None
+    table
+        .sites
+        .binary_search_by_key(&(offset as u32), |site| site.instruction)
+        .ok()
+        .map(|index| table.start + table.sites[index].recovery as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_recovery_supports_concurrent_pools_beyond_old_global_slot_limit() {
+        const WORKERS: usize = 4;
+        const PAGES_PER_WORKER: usize = 5120;
+        let granule = crate::host_mapping_granule();
+        let pages = WORKERS * PAGES_PER_WORKER;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                pages * granule,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED);
+        let base = raw as usize;
+        let mut tokens = std::thread::scope(|scope| {
+            (0..WORKERS)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        let sites: Vec<_> = (0..64)
+                            .map(|page| FastmemFault {
+                                instruction: (page * granule + 12) as u32,
+                                recovery: (page * granule + 16) as u32,
+                            })
+                            .collect();
+                        (0..PAGES_PER_WORKER / 64)
+                            .map(|batch| unsafe {
+                                FastmemCode::register(
+                                    base + (worker * PAGES_PER_WORKER + batch * 64) * granule,
+                                    granule * 64,
+                                    &sites,
+                                )
+                                .unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for page in 0..pages {
+            let pc = base + page * granule;
+            assert_eq!(recovery(pc + 12), Some(pc + 16));
+            assert_eq!(recovery(pc + 8), None);
+        }
+        drop(tokens.remove(0));
+        for page in 0..pages {
+            let pc = base + page * granule;
+            assert_eq!(
+                recovery(pc + 12),
+                (page >= PAGES_PER_WORKER).then_some(pc + 16)
+            );
+        }
+        let sites: Vec<_> = (0..PAGES_PER_WORKER)
+            .map(|page| FastmemFault {
+                instruction: (page * granule + 12) as u32,
+                recovery: (page * granule + 16) as u32,
+            })
+            .collect();
+        let reused =
+            unsafe { FastmemCode::register(base, PAGES_PER_WORKER * granule, &sites).unwrap() };
+        assert_eq!(recovery(base + 12), Some(base + 16));
+        drop(reused);
+        drop(tokens);
+        for page in 0..pages {
+            assert_eq!(recovery(base + page * granule + 12), None);
+        }
+        unsafe { libc::munmap(raw, pages * granule) };
+    }
     #[test]
     fn compact_recovery_requires_exact_instruction_and_retires() {
         let granule = crate::host_mapping_granule();
@@ -335,6 +428,30 @@ mod tests {
         assert_eq!(recovery(start + 12), Some(start + 64));
         assert_eq!(recovery(start + 128), Some(start + 192));
         assert_eq!(recovery(start + granule + 12), None);
+        assert_eq!(
+            recovery(start + granule * 2 + 12),
+            Some(start + granule * 2 + 64)
+        );
+        let overlap = unsafe {
+            FastmemCode::register(
+                start + granule,
+                granule * 2,
+                &[
+                    FastmemFault {
+                        instruction: 12,
+                        recovery: 64,
+                    },
+                    FastmemFault {
+                        instruction: (granule + 12) as u32,
+                        recovery: (granule + 64) as u32,
+                    },
+                ],
+            )
+        };
+        assert!(overlap.is_err());
+        // A failed partial registration retires only its own middle page.
+        assert_eq!(recovery(start + granule + 12), None);
+        assert_eq!(recovery(start + 12), Some(start + 64));
         assert_eq!(
             recovery(start + granule * 2 + 12),
             Some(start + granule * 2 + 64)

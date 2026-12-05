@@ -174,6 +174,7 @@ impl Cache {
     pub fn epoch(&self) -> usize {
         self.epoch.load(Ordering::Acquire)
     }
+    #[cfg(test)]
     pub fn generation(&self) -> Arc<Generation> {
         self.pool.lock().unwrap().generation.clone()
     }
@@ -253,21 +254,21 @@ impl Cache {
     pub fn publish_generation(
         &self,
         compiled: Vec<Compiled>,
-        generation: &Arc<Generation>,
+        generation: usize,
     ) -> std::io::Result<Arc<Block>> {
         self.publish(compiled, Some(generation))
     }
     fn publish(
         &self,
         compiled: Vec<Compiled>,
-        generation: Option<&Arc<Generation>>,
+        generation: Option<usize>,
     ) -> std::io::Result<Arc<Block>> {
         let first = compiled
             .first()
             .ok_or_else(|| std::io::Error::other("empty JIT batch"))?;
         let first_key = (first.pc, first.source.clone());
         let mut pool = self.pool.lock().unwrap();
-        if generation.is_some_and(|old| !Arc::ptr_eq(old, &pool.generation)) {
+        if generation.is_some_and(|old| old != pool.generation.id) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "JIT generation changed during compilation",

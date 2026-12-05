@@ -21,7 +21,7 @@
   "final_build_syscall_trace": false,
   "source_hashes": {
     "crates/trames-jit-v2/src/lib.rs": "bac500035cc7047ab5ee200771cc3fe8d37081202059dd0898a5999a19e41515",
-    "crates/trames-jit-v2/src/native/code_cache.rs": "eabfe6fa1567415fd002a465c50a3cbf3d2af50c225734dc5acf33574265e100",
+    "crates/trames-jit-v2/src/native/code_cache.rs": "ccf66f02375066502f44c6bf1bb7d3c8aa5dddc930b0c08954ec93866ed3b109",
     "crates/trames-jit-v2/src/native/emit.rs": "9bbc7e88d2226054ff98bc30f697981c3d4be784004fce1e9b267d1d4fb91d15",
     "crates/trames-jit-v2/src/native/emit/arithmetic_ops.rs": "0193d084ea5da0491122fb1ca0763889bfa3f3209e41c3a224457f508eb56829",
     "crates/trames-jit-v2/src/native/emit/atomic.rs": "63dddb3aeabc031446749a36d09abc04c53d1fd2525f4a4a6522ec7aa09aba54",
@@ -30,8 +30,8 @@
     "crates/trames-jit-v2/src/native/emit/vector_ops.rs": "9ab48dacebbde8f9e719e447454222541c98a9855d5eaac4e18cc60e07407bc8",
     "crates/trames-jit-v2/src/native/fastmem.rs": "d66549f850abd4b56eae9a939197d6583b9f7f35e5339467a18fed0ff9144884",
     "crates/trames-jit-v2/src/native/features.rs": "67ea582e99ff168c989e0e875cc05a836e83181bce9560ce4169db73c43bdb1d",
-    "crates/trames-jit-v2/src/native/mod.rs": "ee076529f041fe2f43875df19860b55db8ef29351cf77f97da97034792b3b13a",
-    "crates/trames-jit-v2/src/native/shared_tests.rs": "789c0cb383292db7169bdbc5c5b389ac5fb7f1bca3461df1a0bfab4d1a7e91ac",
+    "crates/trames-jit-v2/src/native/mod.rs": "750c64e30e44663f25bc4168f5bdb6984158d715fc7def66fc1244a174b13d35",
+    "crates/trames-jit-v2/src/native/shared_tests.rs": "bef3a131b8a8dfcc0ebb2238041aaa04556f5f1d0f321edbd5a177529b6c0aa0",
     "crates/trames-jit-v2/tests/differential.rs": "382021d018fc0560efe89e25cfdfe24ca06e539eb74640168c033b76c52eb2d8",
     "crates/trames-linux/src/memory_abi.rs": "7728ff21ac45b9ab526b2262188d912016a3e782313b7eaad54b03477360c0a1",
     "crates/trames-linux/src/state.rs": "fc6b2e70823a8b62a8617467736f6c03d7f1e4e1dab9d60cba96bebc8feccd4f",
@@ -40,7 +40,8 @@
     "crates/trames-memory/src/parallel/page.rs": "052b5bf71feb3118274e486a7360539bb366fa4ebf2570ceee173413923fdb7d",
     "crates/trames-memory/src/hardware_shared.rs": "06b4fea3b93c367176fc2bdac9d1209486dbeefe7630c7147eb678b745653a61",
     "crates/trames-memory/src/cpu_memory.rs": "18371e00fa1f1ce6c6563a602289ca8ca308fce747f4d74bed802e58eaf1838c",
-    "crates/trames-memory/src/parallel/access.rs": "205bd57ac80b3450d539a01a8822e8dfa261b461ba8073525c484ea10c1e21d3"
+    "crates/trames-memory/src/parallel/access.rs": "205bd57ac80b3450d539a01a8822e8dfa261b461ba8073525c484ea10c1e21d3",
+    "crates/trames-memory/src/fastmem.rs": "fa824a4ab6f17e481fe7a0d53a657de8d13cd2299e79f9828d3d528a9b93d475"
   },
   "native_guest_profile": "host HWCAP/HWCAP2 intersect reference ceiling; shared auxv/procfs profile",
   "final_run_timeout_seconds": 14400,
@@ -80,7 +81,7 @@
   "comparison_retry": {
     "runtime": "db55b24f03c337c067b49a97c57090f0cff286a3",
     "binary_sha256": "d94018601044d92e3f7b4024c2b98cbf15e4f8c73a2a3e853a0b5753d45c1ef1",
-    "outcome": "still running; retained while the next generic cache repair is validated",
+    "outcome": "stopped after read-only progress confirmation to validate the repaired snapshot implementation",
     "single_core": "all workloads complete in approximately 13 minutes",
     "last_observed_stage": "Multi-Core / Clang",
     "host_perf_seconds": 5,
@@ -89,6 +90,31 @@
     "cache_validation_pool_unlock_stacks": 446,
     "sampled_pool_unlock_offset": "Cache::validate + 0x333",
     "concurrent_validation_work": true,
-    "score": null
+    "score": null,
+    "wall_seconds": 3966.061,
+    "user_seconds": 1084.239,
+    "system_seconds": 3949.107,
+    "read_only_debugger_checks": true,
+    "guest_progress": "five compiling workers changed PC/registers between snapshots; one guest wait loop"
+  },
+  "snapshot_retry": {
+    "runtime": "ffa99a57",
+    "binary_sha256": "a9de6b96fa29dca44a037de276db17f9066a010b9b0dc16851ac9dbb897dec9a",
+    "outcome": "Session failed in Multi-Core Clang; failure read from Live.phase without inferior calls",
+    "profile_fallbacks": false,
+    "syscall_trace": false,
+    "timeout_seconds": 14400,
+    "score": null,
+    "error": "execution backend: JIT code publication: fastmem code registry full",
+    "single_core_observed_seconds": 786.615,
+    "single_core_asset_compression_observed_seconds": 370.571,
+    "single_core_clang_observed_seconds": 93.448,
+    "multi_core_clang_started_observed_seconds": 1052.928,
+    "all_workers_gone_by_process_elapsed_seconds": 1821,
+    "harness_stopped_wall_seconds": 2604.341,
+    "user_seconds": 1332.437,
+    "system_seconds": 1458.691,
+    "profiled_while_guest_running": false,
+    "read_only_debugger_after_session_exit": true
   }
 }
