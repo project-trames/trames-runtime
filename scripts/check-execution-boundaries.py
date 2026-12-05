@@ -33,6 +33,8 @@ for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'tr
 if 'trames-host' in ids:
     assert not closure('trames-host') & {'trames-cli-common', 'trames-hvf', 'trames-mac'}, 'host transports must remain independent of CLI/product/CPU backends'
 assert closure('trames-execution') == {'trames-execution'}
+if 'trames-x86_64' in ids:
+    assert closure('trames-x86_64') == {'trames-x86_64', 'trames-execution'}
 for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session']:
     if name not in ids:
         continue
@@ -48,5 +50,5 @@ elif 'trames-mac' in members:
     assert members == {'trames-hvf', 'trames-mac'}
     assert {'trames-hvf', 'trames-linux', 'trames-kernel'} <= closure('trames-mac')
 else:
-    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit'}, members
+    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit', 'trames-x86_64'}, members
 print('Project boundaries verified: standalone common runtime, iPad interpreter composition, Mac hardware composition')

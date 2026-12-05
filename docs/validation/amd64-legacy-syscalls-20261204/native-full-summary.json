@@ -1,0 +1,14 @@
+{
+  "platform": "native",
+  "completed": 14606,
+  "selected": 14606,
+  "counts": {
+    "passed": 13269,
+    "no_result": 8,
+    "timeout": 6,
+    "skipped": 823,
+    "failed": 232,
+    "fixture_failed": 268
+  },
+  "complete": true
+}

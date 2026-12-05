@@ -1,0 +1,976 @@
+warning: unused variable: `source_hardware_addr`
+  --> vendor/smoltcp/src/iface/interface/ipv4.rs:89:9
+   |
+89 |         source_hardware_addr: HardwareAddress,
+   |         ^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_source_hardware_addr`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> vendor/smoltcp/src/iface/interface/ipv4.rs:480:35
+    |
+480 |         tx_token.consume(tx_len, |mut tx_buffer| {
+    |                                   ----^^^^^^^^^
+    |                                   |
+    |                                   help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> vendor/smoltcp/src/iface/interface/ipv4.rs:457:13
+    |
+457 |         let mut tx_len = ip_len;
+    |             ----^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `source_hardware_addr`
+   --> vendor/smoltcp/src/iface/interface/ipv6.rs:191:9
+    |
+191 |         source_hardware_addr: HardwareAddress,
+    |         ^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_source_hardware_addr`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1459:51
+     |
+1459 |                         tx_token.consume(tx_len, |mut tx_buffer| {
+     |                                                   ----^^^^^^^^^
+     |                                                   |
+     |                                                   help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1484:50
+     |
+1484 |                     tx_token.consume(total_len, |mut tx_buffer| {
+     |                                                  ----^^^^^^^^^
+     |                                                  |
+     |                                                  help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1498:61
+     |
+1498 |             IpRepr::Ipv6(_) => tx_token.consume(total_len, |mut tx_buffer| {
+     |                                                             ----^^^^^^^^^
+     |                                                             |
+     |                                                             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1331:13
+     |
+1331 |         let mut total_len = ip_repr.buffer_len();
+     |             ----^^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: field `hardware_addr` is never read
+   --> vendor/smoltcp/src/iface/interface/mod.rs:224:5
+    |
+210 | pub struct InterfaceInner {
+    |            -------------- field in this struct
+...
+224 |     hardware_addr: HardwareAddress,
+    |     ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variants `NoRoute` and `NeighborPending` are never constructed
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1530:5
+     |
+1525 | enum DispatchError {
+     |      ------------- variants in this enum
+...
+1530 |     NoRoute,
+     |     ^^^^^^^
+...
+1534 |     NeighborPending,
+     |     ^^^^^^^^^^^^^^^
+     |
+     = note: `DispatchError` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: methods `link_local_ipv6_address` and `mldv2_report_packet` are never used
+   --> vendor/smoltcp/src/iface/interface/ipv6.rs:171:8
+    |
+ 21 | impl InterfaceInner {
+    | ------------------- methods in this implementation
+...
+171 |     fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+...
+563 |     pub(super) fn mldv2_report_packet<'any>(
+    |                   ^^^^^^^^^^^^^^^^^^^
+
+warning: variant `HopByHopIcmpv6` is never constructed
+   --> vendor/smoltcp/src/iface/packet.rs:263:5
+    |
+255 | pub(crate) enum IpPayload<'p> {
+    |                 --------- variant in this enum
+...
+263 |     HopByHopIcmpv6(Ipv6HopByHopRepr<'p>, Icmpv6Repr<'p>),
+    |     ^^^^^^^^^^^^^^
+    |
+    = note: `IpPayload` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: type alias `Rest` is never used
+  --> vendor/smoltcp/src/wire/mod.rs:75:14
+   |
+75 |     pub type Rest = ::core::ops::RangeFrom<usize>;
+   |              ^^^^
+
+warning: constant `CUR_HOP_LIMIT` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:220:15
+    |
+220 |     pub const CUR_HOP_LIMIT: usize = 4;
+    |               ^^^^^^^^^^^^^
+
+warning: constant `ROUTER_FLAGS` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:221:15
+    |
+221 |     pub const ROUTER_FLAGS: usize = 5;
+    |               ^^^^^^^^^^^^
+
+warning: constant `ROUTER_LT` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:222:15
+    |
+222 |     pub const ROUTER_LT: Field = 6..8;
+    |               ^^^^^^^^^
+
+warning: constant `REACHABLE_TM` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:223:15
+    |
+223 |     pub const REACHABLE_TM: Field = 8..12;
+    |               ^^^^^^^^^^^^
+
+warning: constant `NEIGH_FLAGS` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:230:15
+    |
+230 |     pub const NEIGH_FLAGS: usize = 4;
+    |               ^^^^^^^^^^^
+
+warning: methods `solicited_node` and `is_solicited_node_multicast` are never used
+   --> vendor/smoltcp/src/wire/ipv6.rs:121:8
+    |
+ 79 | pub(crate) trait AddressExt {
+    |                  ---------- methods in this trait
+...
+121 |     fn solicited_node(&self) -> Address;
+    |        ^^^^^^^^^^^^^^
+...
+131 |     fn is_solicited_node_multicast(&self) -> bool;
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `emit_header` is never used
+   --> vendor/smoltcp/src/wire/udp.rs:264:19
+    |
+221 | impl Repr {
+    | --------- method in this implementation
+...
+264 |     pub(crate) fn emit_header<T>(&self, packet: &mut Packet<&mut T>, payload_len: usize)
+    |                   ^^^^^^^^^^^
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/smoltcp/src/storage/assembler.rs:330:22
+    |
+330 |     pub fn iter_data(&self, first_offset: usize) -> AssemblerIter {
+    |                      ^^^^^                          ^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                      |
+    |                      the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+330 |     pub fn iter_data(&self, first_offset: usize) -> AssemblerIter<'_> {
+    |                                                                  ++++
+
+warning: `smoltcp` (lib) generated 21 warnings (run `cargo fix --lib -p smoltcp` to apply 9 suggestions)
+   Compiling trames-linux v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-linux)
+    Finished `test` profile [unoptimized] target(s) in 24.55s
+     Running unittests src/lib.rs (../build/debug/build/trames-linux/f6a7b38e55ae769d/out/trames_linux-f6a7b38e55ae769d)
+
+running 596 tests
+test abi::pointer_tests::arm_path_keeps_its_existing_tag_semantics ... ok
+test abi::pointer_tests::metadata_time_entropy_and_pipe_outputs_cannot_alias_a_low_or_high_mapping ... ok
+test abi::memory_tests::fixed_replace_noreplace_and_invalid_requests_keep_original_bytes ... ok
+test abi::memory_tests::map32_hints_and_fixed_ignore_rule_stay_in_the_requested_address_domain ... ok
+test abi::memory_tests::amd64_mapping_queries_and_writeback_retain_owner_and_view_capabilities ... ok
+test abi::memory_tests::invalid_and_tagged_mapping_addresses_never_alias_arm_low_mappings ... ok
+test abi::pointer_tests::async_address_admission_rejects_before_consuming_a_pipe_payload ... ok
+test abi::memory_tests::program_break_grows_shrinks_and_keeps_the_original_on_rejection ... ok
+test abi::memory_tests::anonymous_mapping_protection_and_proc_permissions_follow_x86_paging ... ok
+test abi::memory_tests::remap_moves_the_original_mapping_and_rejects_invalid_destinations_before_effects ... ok
+test abi::memory_tests::admitted_mapping_retains_its_original_file_after_the_fd_is_replaced ... ok
+test abi::pointer_tests::directory_fault_preserves_cursor_and_truncate_cannot_use_a_tagged_path ... ok
+test abi::memory_tests::file_mapping_offsets_private_cow_and_shared_aliases_use_original_vfs_backing ... ok
+test abi::tests::amd64_alarm_routes_scalar_arguments_without_changing_raw_identity ... ok
+test abi::pointer_tests::ordinary_mapping_faults_keep_the_original_short_read_semantics ... ok
+test abi::tests::amd64_personality_uses_task_state_and_preserves_it_on_rejected_modes ... ok
+test abi::pointer_tests::scalar_and_vector_faults_keep_file_offsets_and_contents_unchanged ... ok
+test abi::pointer_tests::tagged_and_high_paths_are_rejected_before_filesystem_effects ... ok
+test abi::tests::amd64_fallocate_preserves_file_bytes_position_and_shared_unsupported_modes ... ok
+test abi::tests::amd64_capabilities_use_original_credentials_and_validate_user_pointers ... ok
+test abi::pointer_tests::path_metadata_readlink_and_error_order_use_the_same_qualified_access ... ok
+test abi::tests::amd64_uts_updates_original_names_with_shared_length_and_fault_rules ... ok
+test abi::tests::amd64_statfs_uses_original_lp64_snapshot_and_native_pointer_checks ... ok
+test abi::tests::amd64_system_statistics_route_uses_live_provider_and_native_pointer_checks ... ok
+test abi::tests::amd64_inotify_wire_calls_share_original_watch_events_and_descriptor_flags ... ok
+test abi::tests::amd64_mknod_entries_create_original_fifo_and_virtual_device_nodes ... ok
+test abi::tests::amd64_vdso_syscalls_use_lp64_time_and_original_clock_errors ... ok
+test abi::tests::stat_serialization_matches_x86_uapi_offsets_and_zeroes_padding ... ok
+test abi::tests::arm_register_dispatch_and_new_entry_share_completion_and_errno ... ok
+test abi::tests::amd64_mount_entries_retain_vfs_mount_lifetime_and_int_umount_flags ... ok
+test abi::tests::dup2_same_fd_keeps_cloexec_and_replacement_shares_the_original_offset ... ok
+test abi::tests::legacy_pipe_ignores_unused_registers_and_pipe2_preserves_supported_flags ... ok
+test abi::tests::positioned_and_vector_io_use_lp64_arguments_without_changing_the_file_offset ... ok
+test abi::tests::exit_has_no_return_register_and_clears_the_shared_tid_registration ... ok
+test abi::tests::amd64_xattrs_preserve_binary_values_sizes_and_all_twelve_entry_variants ... ok
+test abi::tests::open_flags_preserve_directory_symlink_and_fcntl_semantics ... ok
+test credentials::tests::denied_or_faulting_mutations_do_not_publish_partial_credentials ... ok
+test abi::tests::native_fcntl_range_locks_keep_lp64_layout_and_reject_tagged_pointers ... ok
+test abi::tests::stat_variants_follow_links_and_require_the_full_144_byte_buffer ... ok
+test credentials::tests::capget_resolves_original_target_before_copyout_and_supports_version_queries ... ok
+test credentials::tests::groups_sort_atomically_and_sensitive_commits_clear_shared_dumpability_only ... ok
+test abi::tests::x86_register_entry_runs_shared_file_io_and_preserves_original_registers ... ok
+test credentials::tests::invalid_fsids_are_queries_and_resid_noop_preserves_filesystem_identity ... ok
+test abi::tests::amd64_splice_and_tee_share_offsets_and_pipe_ownership ... ok
+test abi::tests::unsupported_calls_never_alias_arm_numbers_or_x32_and_log_original_identity ... ok
+test bpf::tests::source_bpf_preflights_guest_outputs_and_publishes_original_files ... ok
+test direct::aio::mask_tests::pgetevents_descriptor_prefix_survives_wait_before_mask_installation ... ok
+test direct::aio::mask_tests::pgetevents_applies_original_mask_before_context_page_wait_and_restores_on_lookup_error ... ok
+test direct::aio::mapping::tests::moving_a_partial_ring_records_that_vma_start_and_destroy_uses_the_original_mmap_size ... ok
+test direct::aio::mask_tests::pgetevents_missing_task_capability_hands_off_accepted_mask_without_rereading_parameters ... ok
+test direct::aio::mapping::tests::moved_ring_uses_recorded_address_and_user_slot_without_backing_identity_checks ... ok
+test direct::aio::mapping::tests::fork_inherits_ring_bytes_without_a_context_and_failed_file_move_restores_source_metadata ... ok
+test direct::aio::exit_tests::fatal_submit_waits_for_actual_write_and_publishes_original_event_before_destroy ... ok
+test direct::aio::exit_tests::last_mm_close_waits_for_destroy_mapping_writeback_and_releases_its_original_context ... ok
+test direct::aio::mask_tests::pgetevents_null_mask_ignores_sigsetsize_and_bad_nonnull_size_precedes_mask_access ... ok
+test direct::aio::mask_tests::pgetevents_output_wait_keeps_mask_until_completion_and_old_snapshot_cannot_restore_it_twice ... ok
+test direct::aio::mask_tests::aio_raw_signed_timeout_fields_are_converted_after_copy_and_do_not_preempt_sigmask_import ... ok
+test direct::aio::mask_tests::pgetevents_signal_pending_defers_mask_restore_for_zero_and_positive_event_results ... ok
+test direct::aio::exit_tests::fatal_read_copy_publishes_actual_prefix_or_fault_without_replaying_earlier_stores ... ok
+test direct::aio::retire::tests::final_context_teardown_wakes_original_pipe_caller_and_finishes_on_its_existing_slot ... ok
+test direct::aio::retire::tests::last_mm_waits_for_native_requests_even_after_io_destroy_detaches_original_context ... ok
+test direct::aio::retire::tests::ordinary_unmap_and_fork_do_not_run_or_inherit_last_mm_aio_teardown ... ok
+test direct::aio::setup::tests::abandoned_setup_reaps_its_recorded_moved_range_and_preserves_the_old_address ... ok
+test direct::aio::retire::tests::losing_the_close_executor_releases_its_receipt_but_keeps_accepted_native_aio_alive ... ok
+test direct::aio::setup::tests::a_setup_user_released_after_destroy_cannot_unmap_the_range_twice ... ok
+test descriptor_create::tests::owner_and_worker_creation_share_abi_flags_copyout_and_error_order ... ok
+test direct::aio::setup::tests::abandoned_setup_unmaps_a_replacement_inside_the_recorded_context_range ... ok
+test direct::aio::setup::tests::abandoned_setup_waits_for_existing_views_and_cannot_publish_a_new_view ... ok
+test direct::aio::setup::tests::failed_setup_output_removes_its_original_allocation_before_returning_fault ... ok
+test direct::aio::setup::tests::setup_store_wait_keeps_the_original_context_handle_and_copied_prefix ... ok
+test direct::aio::setup::tests::context_allocation_failure_precedes_handle_output_permissions ... ok
+test direct::aio::submit_tests::async_fsync_finishes_while_next_iocb_input_is_missing_and_destroy_keeps_original_producer ... ok
+test direct::aio::submit_tests::buffered_predecessor_can_supply_the_next_iocb_header_or_pointer_before_it_is_imported ... ok
+test direct::aio::submit_tests::completed_prefix_is_published_before_later_input_wait_and_survives_fatal_copy_failure ... ok
+test direct::aio::submit_tests::later_fd_lookup_observes_reuse_after_the_buffered_predecessor_finishes ... ok
+test direct::aio::submit_tests::directory_fsync_waits_on_original_daemon_reply_after_submit_returns_and_fd_is_reused ... ok
+test direct::aio::submit_tests::missing_async_executor_hands_off_the_original_fsync_without_rereading_its_iocb ... ok
+test direct::aio::submit_tests::negative_count_precedes_context_lookup_and_fsync_rejects_nonzero_data_operands ... ok
+test direct::aio::submit_tests::repeated_fsync_iocb_address_owns_separate_async_requests_and_original_eventfd ... ok
+test direct::aio::tests::accepted_aio_bytes_wait_for_the_destination_before_cq_and_eventfd_publication ... ok
+test direct::aio::tests::cancel_import_reads_key_before_waiting_for_an_unaccepted_context ... ok
+test direct::aio::tests::buffered_submit_yields_slot_then_copies_bytes_before_cq_and_eventfd ... ok
+test direct::aio::tests::cancelled_submit_keeps_native_credit_until_completion_without_retired_snapshot_copyout ... ok
+test direct::aio::tests::cq_copy_failure_keeps_the_whole_batch_and_releases_the_original_reader ... ok
+test direct::aio::tests::cq_copy_wait_preserves_its_already_copied_record_prefix ... ok
+test direct::aio::tests::destroy_waits_for_blocked_pipe_and_unmaps_replaced_pages_in_its_recorded_range ... ok
+test direct::aio::resource_tests::aio_read_keeps_original_io_memory_and_output_origin_across_later_resource_waits ... ok
+test direct::aio::tests::getevents_keeps_an_earlier_successful_batch_when_a_later_batch_copy_fails ... ok
+test direct::aio::tests::getevents_interrupt_preserves_its_previously_reaped_count_and_releases_user ... ok
+test direct::aio::resource_tests::a_native_aio_submitter_does_not_inherit_an_unrelated_workers_guest_limit ... ok
+test direct::aio::tests::destroy_waits_for_the_original_getevents_copy_and_its_context_user ... ok
+test direct::aio::resource_tests::aio_payload_wait_keeps_the_accepted_file_and_group_without_inheriting_the_resume_worker ... ok
+test direct::aio::tests::parked_getevents_retains_destroyed_context_across_numeric_reuse ... ok
+test direct::aio::tests::setup_input_fault_preserves_its_read_prefix_and_allocates_only_after_import ... ok
+test direct::aio::tests::setup_structural_checkpoint_keeps_the_original_zero_input ... ok
+test direct::binder_copy_tests::cancelling_a_shared_copy_invalidates_old_handoff_clones ... ok
+test direct::binder_copy_tests::interrupt_keeps_the_accepted_header_and_copy_cursor_across_the_last_page ... ok
+test direct::binder_copy_tests::control_copy_survives_fd_reuse_and_executor_handoff_on_the_original_page_wait ... ok
+test direct::console_tests::parked_console_input_wakes_and_finishes_against_original_resource_after_close_reuse ... ok
+test direct::console_tests::console_scalar_vector_alias_and_fork_keep_original_bytes_after_fd_reuse ... ok
+test direct::aio::tests::submit_input_fault_retains_original_iocb_file_and_payload_before_dispatch ... ok
+test direct::console_tests::source_pipe_errors_signal_exactly_once_and_nosignal_keeps_the_errno ... ok
+test direct::console_tests::all_fd_observations_and_epoll_creation_match_solo_without_compatibility_service ... ok
+test direct::aio::tests::large_submit_keeps_only_one_buffered_request_live_without_an_artificial_batch_prefix ... ok
+test direct::event_copy_tests::caller_epoll_handoff_retains_nested_provider_and_the_accepted_event_across_output_faults ... ok
+test direct::event_copy_tests::caller_poll_provider_observes_the_accepted_stdin_after_its_numeric_fd_is_reused ... ok
+test direct::event_copy_tests::cancelling_epoll_copy_keeps_uncopied_events_and_releases_its_original_mutex ... ok
+test direct::event_copy_tests::empty_epoll_checks_user_range_without_faulting_unused_pages_and_uses_native_int_arguments ... ok
+test direct::event_copy_tests::epoll_control_waits_for_the_original_copy_and_keeps_both_ofds_and_parameters_across_reuse ... ok
+test direct::event_copy_tests::epoll_failed_event_copy_commits_only_full_records_and_preserves_padding_and_uncopied_oneshots ... ok
+test direct::event_copy_tests::zero_timeout_poll_and_select_wait_for_a_busy_nested_epoll_before_sampling_readiness ... ok
+test direct::event_input::tests::mask_and_timeout_origin_survive_input_wait_and_restore_before_faultable_timeout_output ... ok
+test direct::event_input::tests::poll_array_fragments_survive_input_fault_and_fd_lookup_occurs_after_the_complete_copy ... ok
+test direct::event_input::tests::native_pointer_rules_survive_input_wait_and_joined_resource_binding ... ok
+test direct::event_input::tests::pselect_copies_argument_pack_before_timeout_and_preserves_its_successful_word ... ok
+test direct::event_input::tests::select_keeps_the_original_fdtable_extent_while_a_later_input_set_faults ... ok
+test direct::event_input::tests::zero_timeout_never_requires_write_permission_for_the_timespec ... ok
+test direct::event_tests::current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_write_sync ... FAILED
+test direct::event_tests::current_position_v2_unix_and_signal_waits_keep_original_resources_and_captured_packets ... ok
+test direct::event_tests::event_family_rearms_nested_original_graph_after_close_reuse_and_executor_handoff ... ok
+test direct::event_tests::generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_lifetime ... FAILED
+test direct::file::copyout_tests::a_fault_before_any_read_bytes_still_returns_efault ... ok
+test direct::event_tests::generic_socket_host_registration_failure_is_not_a_guest_errno_or_checkpoint ... FAILED
+test direct::file::copyout_tests::a_read_reports_only_the_copied_prefix_when_the_remaining_destination_disappears ... ok
+test direct::event_tests::nested_wait_cancellation_drops_child_subscriptions_and_oneshot_is_shared ... ok
+test direct::event_tests::v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd ... FAILED
+test direct::event_tests::stable_socket_data_and_would_block_do_not_self_wake_topology_waiters ... FAILED
+test direct::file::copyout_tests::cancellation_releases_original_read_position_while_old_copy_snapshots_remain ... ok
+test direct::file::copyout_tests::accepted_file_result_survives_page_wait_fd_reuse_and_source_rebinding_once ... ok
+test direct::event_tests::nested_virtual_udp_wait_uses_original_stack_deadline_without_owner_or_service_thread ... ok
+test direct::file::copyout_tests::cancelled_completion_discards_a_late_read_reply_and_its_original_position ... ok
+test direct::file::copyout_tests::epoll_output_page_wait_keeps_original_events_across_oneshot_and_epoll_fd_reuse ... ok
+test direct::file::copyout_tests::output_wait_keeps_its_cursor_instead_of_overwriting_an_already_copied_prefix ... ok
+test direct::file::copyout_tests::epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_copy ... ok
+test direct::file::copyout_tests::ordinary_path_outputs_keep_the_accepted_result_across_unlink_and_fd_reuse ... ok
+test direct::aio::resource_tests::a_retired_aio_snapshot_does_not_keep_a_deleted_resource_group_alive ... ok
+test direct::aio::resource_tests::setup_input_fault_preserves_output_allocation_origin_including_native_absence ... ok
+test direct::file::copyout_tests::poll_timeout_output_page_wait_preserves_prefix_and_the_original_ready_result ... ok
+test direct::file::copyout_tests::pipe_copy_cancellation_commits_only_the_prefix_and_releases_the_original_reservation ... ok
+test direct::file::copyout_tests::readlink_rejects_nonpositive_int_lengths_before_importing_the_path ... ok
+test direct::file::copyout_tests::stat_output_keeps_its_inline_body_and_copied_prefix_across_a_page_wait ... ok
+test direct::aio::resource_tests::event_copy_wait_keeps_the_reapers_origin_and_cancel_releases_the_consumption_lease ... ok
+test direct::file::tests::current_position_v2_pipe_wait_retains_original_fd_and_sync_error_follows_write ... ok
+test direct::file::copyout_tests::ready_local_work_keeps_its_original_output_through_copyout_wait_and_fd_reuse ... ok
+test direct::file::tests::finite_file_limit_returns_partial_progress_then_one_original_signal_boundary ... ok
+test direct::file::tests::fuse_getdents_parks_and_preserves_original_ofd_through_fd_reuse_and_partial_copy ... ok
+test direct::file::tests::memfd_source_solo_import_and_allocation_errors_share_original_ordering ... ok
+test direct::file::tests::fuse_path_only_bind_fstat_parks_one_original_request_across_fd_reuse ... ok
+test direct::file::tests::mmap_plan_waits_before_page_preparation_and_retains_original_fd ... ok
+test direct::file::tests::fd_control_and_epoll_errors_complete_after_their_original_parameter_preludes ... ok
+test direct::file::tests::mapped_file_layout_keeps_the_original_call_through_driver_replacement_and_fd_reuse ... ok
+test direct::file::copyout_tests::pread_holds_its_original_ofd_through_copyout_but_fstat_releases_after_snapshot ... ok
+test direct::file::tests::fuse_socket_namespace_eagain_completes_instead_of_waiting_or_replaying ... ok
+test direct::file::tests::original_copy_range_validates_requested_overflow_before_shortening_or_advancing ... ok
+test direct::file::copyout_tests::proc_cgroup_and_mqueue_reads_commit_only_copied_bytes_and_wake_original_position_waiters ... ok
+test direct::file::tests::source_file_copy_preserves_explicit_offsets_and_implicit_cursors ... ok
+test direct::file::tests::stream_wait_rearms_original_fds_and_copies_offsets_only_on_commit ... ok
+test direct::file_input::user_abi_tests::retained_reader_keeps_the_user_pointer_abi_for_strings_and_range_admission ... ok
+test direct::ioctl_control::tests::bare_exit_invalidates_old_ioctl_receipts_and_releases_original_unused_slot_before_late_page ... ok
+test direct::ioctl_control::tests::binder_classification_keeps_entire_original_file_before_worker_start_and_page_wait ... ok
+test direct::ioctl_control::tests::bare_ioctl_dispatch_retains_registers_snapshot_and_original_ofd_until_resume_or_handoff ... ok
+test direct::file::tests::native_memfd_creation_retains_original_name_files_credentials_and_handoff ... ok
+test direct::ioctl_control::tests::concurrent_userfault_api_negotiation_clears_the_losing_response_after_copyout ... ok
+test direct::file::tests::source_fd_errors_preserve_canonical_abi_precedence_without_owner_work ... ok
+test direct::ioctl_control::tests::fionbio_keeps_input_fragments_and_original_pipe_until_cancel_or_completion ... ok
+test direct::file::tests::mapped_write_seal_parks_and_keeps_its_original_inode_through_close_and_fd_reuse ... ok
+test direct::ioctl_control::tests::fuse_clone_keeps_destination_and_input_error_order_before_later_source_fd_lookup ... ok
+test direct::ioctl_control::tests::ifconf_keeps_records_before_its_final_length_store_and_preserves_header_pointer_and_padding ... ok
+test direct::ioctl_control::tests::nested_ethtool_command_keeps_original_device_decision_and_accepted_input_fragments ... ok
+test direct::ioctl_control::tests::perf_id_and_namespace_owner_keep_one_original_scalar_across_output_wait_and_fd_reuse ... ok
+test direct::file::tests::first_destination_fault_leaves_disk_read_unsubmitted_and_offset_unchanged ... ok
+test direct::ioctl_control::tests::public_terminal_query_releases_state_lock_before_the_actual_faultable_write ... ok
+test direct::ioctl_control::tests::readable_count_is_one_scalar_snapshot_on_original_ofd_after_close_and_reuse ... ok
+test direct::file::tests::namespace_call_retains_original_path_and_dirfd_across_native_wait_and_reuse ... ok
+test direct::ioctl_control::tests::render_discovery_keeps_multiple_outputs_ordered_after_fd_reuse_and_never_replays_prefixes ... ok
+test direct::ioctl_control::tests::slot_controls_without_factory_defer_before_input_instead_of_creating_an_unfillable_checkpoint ... ok
+test direct::ioctl_control::tests::sync_create_cancel_and_copy_failure_release_original_hidden_slot_and_old_receipts ... ok
+test direct::ioctl_control::tests::sync_info_keeps_original_records_and_header_when_fences_complete_during_output_wait ... ok
+test direct::ioctl_control::tests::sync_create_keeps_unpublished_slot_and_original_input_through_copyout_wait ... ok
+test direct::ioctl_control::tests::sync_merge_accepts_second_fd_after_input_and_keeps_its_original_fence_through_output ... ok
+test direct::ioctl_control::tests::sync_unused_slot_precedes_input_and_failed_merge_uses_native_enoent ... ok
+test direct::ioctl_control::tests::terminal_attributes_import_without_a_state_lock_and_do_not_repeat_job_check_after_page_wait ... ok
+test direct::ioctl_control::tests::terminal_query_keeps_original_snapshot_prefix_and_endpoint_after_fd_reuse ... ok
+test direct::ioctl_control::tests::terminal_job_stop_uses_original_notification_then_becomes_an_uninterruptible_input_copy ... ok
+test direct::ioctl_control::tests::userfault_control_retains_original_mm_from_a_foreign_caller_without_async_pages ... ok
+test direct::ioctl_control::tests::window_update_signals_original_task_once_and_stale_copy_cannot_repeat_it ... ok
+test direct::ioctl_control::tests::tun_attach_happens_once_before_copyout_and_survives_copy_failure_or_cancellation ... ok
+test direct::ioctl_control::tests::userfault_copy_keeps_imported_bytes_across_original_budget_pressure_and_fd_reuse ... ok
+test direct::ioctl_tests::interface_controls_observe_live_original_network_and_credentials ... ok
+test direct::file::tests::imported_write_survives_epoch_drop_input_changes_fd_reuse_and_native_completion ... ok
+test direct::ioctl_tests::loopback_rename_and_mtu_share_ioctl_state_and_permissions ... ok
+test direct::ioctl_tests::managed_ip_link_can_roundtrip_netd_noarp_flags_on_both_dispatch_paths ... ok
+test direct::ioctl_tests::musl_signed_render_ioctl_and_high_register_bits_use_the_same_u32_command ... ok
+test direct::ip_message::tests::batch_partial_errors_short_send_and_post_transport_fault_preserve_progress ... ok
+test direct::ip_message::tests::batch_retains_only_the_accepted_item_and_never_replays_terminal_effects ... ok
+test direct::ip_message::tests::guest_tcp_retained_reads_preserve_vector_offsets_peeks_and_partial_batches ... ok
+test direct::ip_message::tests::interrupted_socket_copy_returns_the_slot_and_resumes_the_original_socket_after_fd_reuse ... ok
+test direct::file::tests::size_failure_notifies_the_source_without_inline_or_native_owner_checkpoint ... ok
+test direct::ip_message::tests::parked_raw_ip_call_retains_scalar_or_vector_outputs_and_full_ofd ... FAILED
+test direct::ip_message::tests::native_udp_message_copyout_preserves_truncation_pktinfo_and_preflight ... FAILED
+test direct::ip_message::tests::ip_admission_preserves_empty_batch_errors_nonblocking_timeout_and_netlink_boundary ... FAILED
+test direct::ip_message::tests::interrupted_timeout_output_preserves_its_copied_prefix_and_original_message_count ... ok
+test direct::ioctl_tests::ioctl_rejections_and_partial_render_outputs_preserve_error_precedence ... ok
+test direct::ip_message::tests::parked_receive_uses_original_ofd_and_destinations_or_faults_before_dequeue ... FAILED
+test direct::ip_message::tests::raw_ip_nonblocking_timeout_and_netlink_exclusion_use_existing_semantics ... FAILED
+test direct::ip_message::tests::raw_ip_bytes_keep_one_packet_and_the_original_vector_fault_order ... FAILED
+test direct::local_message::signal_interleaving_tests::partial_stream_batch_signals_once_after_peer_shutdown_between_messages ... ok
+test direct::file::tests::pathname_truncate_retains_the_resolved_file_and_imported_path_through_native_wait ... ok
+test direct::local_message::tests::blocked_receive_of_epoll_right_keeps_original_transport_and_output_ranges ... ok
+test direct::local_message::tests::batch_epoll_rights_complete_on_source_without_replaying_any_item ... ok
+test direct::local_message::tests::batch_partial_datagram_epipe_returns_count_without_signal_or_owner_handoff ... ok
+test direct::ip_message::tests::virtual_tcp_raw_epipe_retains_terminal_result_through_owner_handoff_and_fd_reuse ... ok
+test direct::local_message::tests::batch_capacity_wait_keeps_first_input_target_and_ofd_then_imports_later_messages_once ... ok
+test direct::ip_message::tests::large_stream_batch_keeps_original_length_and_retries_only_accepted_prefix ... ok
+test direct::ip_message::tests::partial_batch_length_copy_keeps_original_progress_through_page_wait_and_failure ... ok
+test direct::local_message::tests::mixed_epoll_rights_and_output_faults_keep_source_effect_order ... ok
+test direct::local_message::tests::blocked_send_keeps_original_rights_and_bytes_after_source_fd_and_header_reuse ... ok
+test direct::local_message::tests::low_water_timeout_discards_ancillary_metadata_on_the_original_plain_read ... ok
+test direct::local_message::tests::datagram_raw_vectors_and_message_rights_keep_packet_abi_and_original_outputs_on_wait ... ok
+test direct::local_message::tests::independent_files_receive_actual_ofds_credentials_and_timestamps_on_workers ... ok
+test direct::local_message::signal_interleaving_tests::closed_unix_transports_match_linux_sigpipe_for_scalar_vector_message_and_batch ... ok
+test direct::local_message::tests::datagram_blocked_send_subscribes_target_space_and_retains_original_target_bytes_and_ofd ... ok
+test direct::ioctl_tests::descriptor_discovery_and_unsupported_ioctl_share_the_complete_source_solo_abi ... ok
+test direct::local_message::tests::peek_installs_aliases_of_the_same_ofd_and_truncation_releases_unreceived_rights ... ok
+test direct::local_message::tests::parked_shared_unix_rights_receive_resumes_without_an_owner_checkpoint ... ok
+test direct::local_message::tests::pty_rights_retain_real_endpoints_after_source_close_and_reuse ... ok
+test direct::local_message::tests::receive_batch_parks_with_progress_and_retains_original_outputs_after_fd_reuse ... ok
+test direct::local_message::tests::receive_batch_waitforone_timeout_and_signal_return_completed_count ... ok
+test direct::local_message::tests::directory_and_memfd_rights_keep_actual_cursor_seals_and_backing_after_reuse ... ok
+test direct::local_message::tests::signal_bpf_and_namespace_rights_use_original_shared_objects_after_source_reuse ... ok
+test direct::local_message::tests::stream_sendmsg_reports_committed_prefix_on_interrupt_and_dontwait ... ok
+test direct::local_message::tests::unix_owning_rights_preserve_fault_before_dequeue_and_original_fd_after_reuse ... ok
+test direct::locks::tests::all_range_lock_commands_preserve_source_solo_error_and_pointer_precedence ... ok
+test direct::locks::tests::original_source_and_solo_waits_share_one_deadlock_graph ... ok
+test direct::local_message::tests::unix_receive_timeouts_park_on_original_socket_and_expire_after_fd_reuse ... ok
+test direct::locks::tests::accepted_record_wait_keeps_its_original_range_file_and_owner_across_handoff ... ok
+test direct::local_message::tests::stream_waitall_and_low_water_timeout_return_the_original_queued_prefix ... ok
+test direct::local_message::tests::worker_batches_preserve_packet_lengths_late_faults_and_post_send_copyout_order ... ok
+test direct::local_message::tests::worker_batch_zero_count_cap_short_stream_and_partial_eagain_keep_linux_results ... ok
+test direct::memory_sync::tests::failed_close_executor_releases_waiters_without_changing_the_completed_vma_result ... ok
+test direct::memory_sync::tests::fixed_replacement_and_remap_shrink_capture_the_detached_original_inode_once ... ok
+test direct::memory_sync::tests::mapped_sync_cancelled_wait_and_dropped_layout_owner_do_not_form_a_resource_cycle ... ok
+test direct::memory_sync::tests::msync_missing_original_layout_capability_defers_before_callback_effects ... ok
+test direct::memory_sync::tests::msync_source_solo_errors_and_noop_ranges_share_one_import_without_native_work ... ok
+test direct::message::tests::receive_copyout_fault_consumes_message_but_msg_copy_does_not ... ok
+test direct::memory_sync::tests::vma_close_keeps_original_result_and_continues_other_inodes_after_writeback_error ... ok
+test direct::message::tests::blocking_receive_rearms_the_original_queue_after_namespace_change_and_id_collision ... ok
+test direct::memory_sync::tests::mapped_sync_retains_original_resources_and_completion_across_unmap_and_handoff ... ok
+test direct::memory_sync::tests::mapped_sync_error_unwind_and_closed_pool_release_admissions_and_stop_the_suffix ... ok
+test direct::metadata::tests::clock_validation_resolution_and_original_group_clock_precede_output_faults ... ok
+test direct::message::tests::removal_wakes_blocked_sender_without_reimporting_a_changed_buffer ... ok
+test direct::metadata::tests::cpu_clock_keeps_original_observation_and_copied_prefix_through_page_wait ... ok
+test direct::metadata::tests::getcpu_retains_prior_error_while_later_destination_waits_and_still_attempts_both ... ok
+test direct::metadata::tests::getcpu_uses_original_scalar_store_and_processor_across_cross_page_wait ... ok
+test direct::metadata::tests::entropy_retains_accepted_bytes_handles_partial_faults_and_cancels_old_snapshots ... ok
+test direct::metadata::tests::later_timezone_failure_keeps_the_already_copied_timeval ... ok
+test direct::metadata::tests::sysinfo_samples_once_and_keeps_output_prefix_and_original_statistics_across_wait ... ok
+test direct::metadata::tests::timeval_finishes_original_scalar_then_timezone_without_replaying_earlier_store ... ok
+test direct::metadata::tests::uname_keeps_snapshot_and_defers_compatibility_override_until_whole_output_is_copied ... ok
+test direct::metadata::tests::uts_permission_and_length_errors_precede_any_lazy_input ... ok
+test direct::netlink::reply_notifications_allow_reentering_the_original_socket_read_and_control ... ok
+test direct::netlink::nf_tables_batch_completes_every_message_on_worker ... ok
+test direct::netlink::netlink_receive_and_poll_waits_wake_without_reactor_and_survive_close_reuse ... ok
+test direct::metadata::tests::uts_input_keeps_original_namespace_fragments_and_scalar_width_across_copy_wait ... ok
+test direct::namespace::tests::worker_namespace_lifecycle_has_original_error_order_output_and_live_context ... ok
+test direct::process_vm::tests::ptrace_word_never_copies_a_prefix_of_an_inaccessible_word ... ok
+test direct::socket_control_tests::full_socket_controls_preserve_captured_low_port_authority_and_error_order ... ok
+test direct::socket_control_tests::native_and_virtual_full_socket_controls_publish_accept_to_existing_captures ... FAILED
+test direct::socket_control_tests::immediate_blocking_udp_and_netlink_connect_complete_but_tcp_waits_defer_before_effects ... FAILED
+test direct::process_vm::tests::inaccessible_second_page_preserves_exact_progress_at_either_end ... ok
+test direct::socket_control_tests::tcp_qos_scalar_abi_matches_linux_for_native_and_virtual_controls ... ok
+test direct::netlink::route_scalar_message_vector_and_batch_queries_complete_on_original_socket ... ok
+test direct::socket_control_tests::reuseport_socket_control_abi_preserves_scalar_and_error_semantics ... ok
+test direct::socket_wait::tests::accept_rearms_on_a_new_target_and_keeps_original_files_after_close_reuse ... FAILED
+test direct::socket_control_tests::worker_creation_and_connection_use_the_actual_task_identity_in_either_capture_order ... ok
+test direct::socket_wait::tests::packet_receive_parks_until_an_incoming_frame_and_preserves_nonblocking_reads ... ok
+test direct::socket_wait::unix_tests::accepted_listener_ofd_survives_close_reuse_until_accept_returns ... ok
+test direct::socket_wait::unix_tests::closing_the_original_listener_wakes_connect_and_does_not_follow_rebind ... ok
+test direct::socket_wait::unix_tests::deferred_bind_handoff_keeps_accepted_ofd_and_original_address_bytes ... ok
+test direct::tests::blocked_eventfd_writer_and_pipe_eof_resume_without_replaying_completed_transfers ... ok
+test direct::socket_wait::unix_tests::full_backlog_connect_parks_then_uses_original_client_and_resolved_target ... ok
+test direct::tests::accepted_ppoll_keeps_original_pipe_after_close_and_numeric_reuse ... ok
+test direct::tests::blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse ... ok
+test direct::tests::blocking_waits_and_sigpipe_complete_without_replaying_io ... ok
+test direct::tests::epoll_deadline_preflight_event_layout_and_mask_validation ... ok
+test direct::tests::entropy_controls_keep_the_original_ofd_and_do_not_touch_unused_guest_pointers ... ok
+test direct::tests::device_scalar_vector_and_positioned_abi_preserves_faults_access_and_original_ofd ... ok
+test direct::file::tests::read_resources::a_parked_guest_read_signal_returns_its_original_prefix_without_resubmitting_disk_work ... ok
+test direct::tests::eventless_regular_file_poll_retains_the_complete_accepted_ofd_until_cancel ... ok
+test direct::tests::epoll_wait_retains_original_epoll_after_close_reuse_and_new_epoch ... ok
+test direct::tests::native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close ... FAILED
+test direct::tests::fifo_open_waits_on_original_endpoint_and_cancellation_releases_hidden_fd ... ok
+test direct::tests::host_stdio_terminal_probes_use_the_original_nonterminal_without_a_checkpoint ... ok
+test direct::tests::inotify_read_vectors_queries_and_waits_use_the_shared_queue_without_replay ... ok
+test direct::tests::file_scalar_vector_positioned_seek_and_stat_share_the_original_abi ... ok
+test direct::tests::native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes ... FAILED
+test direct::tests::blocking_pipe_scalar_and_vector_writes_retain_progress_without_replaying_bytes ... ok
+test direct::tests::parked_byte_retry_reads_live_nonblock_but_poll_ignores_status_flags ... ok
+test direct::tests::pending_tcp_uses_original_transport_until_completion_and_releases_close ... FAILED
+test direct::tests::membership_changes_resolve_live_slots_and_final_close_before_owner_handoff ... ok
+test direct::tests::parked_epoll_subscribes_to_a_new_interest_without_a_cohort_restart ... ok
+test direct::tests::ppoll_checkpoint_rearms_original_set_without_reimporting_changed_guest_buffers ... ok
+test direct::tests::positioned_write_keeps_the_accessible_prefix_and_source_growth_preserves_position ... ok
+test direct::tests::pipe_backpressure_rechecks_pipe_buf_and_broken_pipe_keeps_signal_path ... ok
+test direct::socket_control_tests::unix_owner_and_worker_controls_share_original_abi_and_error_order ... ok
+test direct::local_message::tests::large_packets_preserve_all_bytes_on_embedding_and_worker_scalar_vector_and_message_paths ... ok
+test direct::tests::ppoll_mixed_resources_preflight_invalid_fd_and_preserve_timeout_and_mask_boundaries ... ok
+test direct::tests::pty_peer_creation_preserves_type_flags_lock_limit_and_permission_order ... ok
+test direct::tests::pty_short_controls_keep_original_endpoint_fault_order_and_shared_state ... ok
+test direct::tests::pty_vectors_queries_and_faults_preserve_bytes_and_original_abi ... ok
+test direct::tests::shared_blocked_writer_keeps_original_endpoint_and_reports_epipe_to_owner ... ok
+test direct::tests::shared_byte_wait_and_fresh_dispatch_keep_original_ofd_after_close_and_reuse ... ok
+test direct::tests::tcp_timeout_and_cancellation_drop_all_accepted_transport_leases ... FAILED
+test direct::tests::shared_named_fifo_read_keeps_original_ofd_when_replaced_during_the_wait ... ok
+test direct::tests::syslog_subscription_retries_without_lost_wake_and_cancel_drops_listener ... ok
+test direct::tests::shared_named_fifo_ppoll_waits_for_real_data_then_reports_the_original_hangup ... ok
+test direct::tests::scalar_and_vector_preflight_does_not_consume_eventfd_or_pipe_bytes ... ok
+test direct::tests::timer_control_updates_before_output_and_keeps_relative_and_absolute_state ... ok
+test direct::tests::shared_anonymous_waits_keep_original_event_timer_and_inotify_after_fd_reuse ... ok
+test direct::tests::unix_message_rights_defer_before_bytes_and_use_the_original_owner_once ... ok
+test direct::socket_wait::tests::virtual_connect_timeout_survives_handoff_without_rereading_peer_or_fd ... ok
+test direct::tests::timer_rearm_and_disarm_refresh_a_parked_reads_resource_deadline ... ok
+test direct::tests::vector_eventfd_obeys_record_sizes_and_commits_partial_progress_once ... ok
+test direct::tests::unix_preflight_waitall_nonblocking_shutdown_and_sigpipe_keep_their_boundaries ... ok
+test direct::tests::worker_close_releases_process_locks_then_final_flock_and_close_notification ... ok
+test direct::timer_control::tests::alarm_permission_follows_input_validation_and_does_not_update_original_timer ... ok
+test direct::tests::shared_anonymous_completion_uses_accepted_type_when_callbacks_replace_the_slot ... ok
+test direct::tests::unix_stream_timeout_nonblock_and_fault_preserve_queued_prefix ... ok
+test direct::tests::zero_device_reads_snapshot_iovecs_and_report_only_written_bytes ... ok
+test direct::timer_control::tests::get_snapshot_survives_rearm_and_original_source_release ... ok
+test direct::timer_control::tests::cancellation_retires_original_input_and_output_without_reexecuting_timer_update ... ok
+test direct::tests::worker_created_resources_wait_on_the_original_ofd_after_close_and_reuse ... ok
+test direct::tests::worker_epoll_control_matches_owner_event_layout_flags_and_fault_order ... ok
+test direct::tests::unix_scalar_and_message_bytes_match_the_original_socket_abi ... ok
+test direct::timer_control::tests::missing_alarm_authority_hands_off_original_import_and_ofd_before_any_effect ... ok
+test direct::timer_control::tests::input_precedes_validation_and_fdget_and_keeps_fragments_across_fd_reuse ... ok
+test direct::timer_control::tests::set_effect_and_old_snapshot_are_not_replayed_by_output_fault_or_fd_reuse ... ok
+test direct::uring::actor::scope::tests::stale_idle_cannot_erase_new_pending_publication ... ok
+test direct::timer_control::tests::permanent_output_error_does_not_undo_update_and_native_error_order_is_retained ... ok
+test direct::timer_control::tests::native_integer_flags_and_large_timespecs_saturate_at_ktime_conversion ... ok
+test direct::uring::actor::scope::tests::secondary_origins_are_canonical_until_last_drop_without_retaining_history ... ok
+test direct::uring::enter::tests::canceled_parameter_copy_invalidates_old_page_wait_without_submitting_later_sqes ... ok
+test direct::uring::enter::tests::bare_dispatch_defers_with_original_registers_and_exports_the_original_page_wait ... ok
+test direct::uring::enter::tests::bare_resume_keeps_original_scalars_and_imported_fields_without_numeric_fd_lookup ... ok
+test direct::uring::enter::tests::a_new_sq_timeout_completion_releases_a_larger_cq_wait ... ok
+test direct::uring::enter::tests::bare_missing_task_handoff_keeps_mask_bytes_and_original_context ... ok
+test direct::uring::enter::tests::minimum_timer_switches_once_and_sq_timeout_completions_release_the_wait ... ok
+test direct::uring::enter::tests::masked_wait_retains_ring_across_fd_reuse_and_old_receipt_cannot_finish_a_later_wait ... ok
+test direct::uring::enter::tests::pending_signal_after_mask_import_keeps_native_cq_override_and_saved_mask ... ok
+test direct::uring::enter::tests::ready_cq_skips_actual_timeout_mask_and_size_checks_and_min_complete_is_clamped ... ok
+test direct::uring::maintenance_tests::an_accepted_opaque_sqe_without_a_fast_provider_completes_on_its_original_body ... ok
+test direct::uring::maintenance_tests::bpf_poll_retains_canonical_never_ready_semantics_after_descriptor_reuse ... ok
+test direct::uring::enter::tests::timeout_page_wait_precedes_mask_and_retains_original_descriptor_and_timeout_origin ... ok
+test direct::uring::enter::tests::partial_submission_skips_getevents_parameters_and_positive_count_wins_over_later_import_failure ... ok
+test direct::uring::maintenance_tests::buffer_registration_reuses_original_iovec_after_its_length_page_arrives ... ok
+test direct::uring::enter::tests::signal_interruption_preserves_submitted_count_and_defers_the_original_mask ... ok
+test direct::uring::maintenance_tests::cold_packet_binding_keeps_the_accepted_ofd_through_numeric_reuse ... ok
+test direct::uring::maintenance_tests::compatibility_capture_retains_original_body_resources_without_a_later_owner_or_observer ... ok
+test direct::uring::maintenance_tests::probe_import_precedes_output_and_retains_its_input_prefix_across_a_page_wait ... ok
+test direct::uring::maintenance_tests::byte_cqe_waits_for_original_copy_even_with_nowait_and_fd_reuse ... ok
+test direct::uring::maintenance_tests::enter_header_fault_keeps_its_original_ring_and_accepted_parameter_prefix ... ok
+test direct::uring::maintenance_tests::cold_poll_and_select_bind_the_original_reader_without_fd_or_buffer_donation ... ok
+test direct::uring::maintenance_tests::original_poll_keeps_native_backend_failure_but_ready_results_win_stale_interests ... ok
+test direct::uring::maintenance_tests::retained_epoll_watching_its_request_ring_has_no_ownership_cycle ... ok
+test direct::uring::maintenance_tests::registration_fault_keeps_each_accepted_slot_after_numeric_fd_reuse ... ok
+test direct::uring::enter::tests::no_getevents_ignores_faulting_control_and_sq_hints_without_creating_a_wait ... ok
+test direct::uring::owned_tests::asynchronous::cq_observer_does_not_borrow_another_tasks_guest_memory ... ok
+test direct::uring::owned_tests::asynchronous::ext_arg_wait_handoff_keeps_original_deadline_without_reimport_or_resubmit ... ok
+test direct::uring::maintenance_tests::vector_import_fault_retains_its_already_accepted_file_and_copied_header ... ok
+test direct::uring::owned_tests::asynchronous::cq_ppoll_and_epoll_drive_pending_bytes_and_wait_on_original_resource ... ok
+test direct::uring::owned_tests::asynchronous::invalid_selected_data_waits_for_readiness_without_consuming_pool_or_bytes ... ok
+test direct::uring::owned_tests::asynchronous::in_flight_cancel_reports_already_executing_and_other_worker_keeps_running ... ok
+test direct::uring::owned_tests::asynchronous::linked_timeout_can_cancel_issued_predecessor_and_preserves_drain_and_chain ... ok
+test direct::uring::owned_tests::asynchronous::multishot_recv_keeps_link_until_terminal_and_cancels_without_stale_flags ... ok
+test direct::uring::owned_tests::asynchronous::registered_descriptor_ring_keeps_original_pin_and_controls_stay_local ... ok
+test direct::uring::owned_tests::accepted_shared_file_releases_at_completion_or_cancel_after_handoff_and_reuse ... ok
+test direct::uring::owned_tests::asynchronous::selected_buffers_preserve_vm_authority_errors_and_empty_retry ... ok
+test direct::uring::owned_tests::asynchronous::multishot_poll_preserves_epochs_and_update_remove_rules ... ok
+test direct::uring::owned_tests::asynchronous::same_group_leases_are_distinct_and_other_same_ring_work_is_parallel ... ok
+test direct::uring::owned_tests::asynchronous::timeout_relative_issue_count_multishot_and_updates_use_imported_values ... ok
+test direct::uring::owned_tests::asynchronous::multishot_backpressure_reserves_terminal_space_and_rotates_past_budget ... ok
+test direct::uring::owned_tests::asynchronous::worker_unregister_buffers_keeps_accepted_pin_and_rejects_new_fixed_io ... ok
+test direct::uring::owned_tests::concurrent_drain_waits_for_claimed_io_but_unrelated_work_uses_same_ring ... ok
+test direct::uring::owned_tests::compatibility_source_survives_snapshot_handoff_but_does_not_cycle_through_files ... ok
+test direct::uring::owned_tests::fixed_buffer_cross_vm_uses_registered_bytes_and_shared_page_guards ... ok
+test direct::uring::owned_tests::fixed_sparse_and_bad_indexes_complete_errors_without_disabling_ring ... ok
+test direct::uring::owned_tests::fixed_request_keeps_pin_and_ofd_across_unmap_unregister_and_epoch_handoff ... ok
+test direct::uring::owned_tests::linked_eagain_and_drain_survive_owner_handoff_without_early_effects ... ok
+test direct::uring::owned_tests::foreign_capture_leaves_legacy_requests_unbound_until_the_original_submitter_admits_them ... ok
+test direct::uring::owned_tests::numeric_shared_uring_caches_do_not_retain_closed_files_or_pipe_endpoints ... ok
+test direct::uring::owned_tests::ring_fd_aliases_share_one_fixed_table_per_task_and_execute_same_queue ... ok
+test direct::uring::owned_tests::retained_regular_fixed_file_keeps_original_data_permissions_and_position ... ok
+test direct::uring::owned_tests::shared_pending_pipe_keeps_original_across_handoff_and_releases_at_completion ... ok
+test direct::uring::owned_tests::shared_sqe_acceptance_resolves_new_file_aliases_replacement_and_missing_slots ... ok
+test direct::uring::maintenance_tests::nested_interest_changes_refresh_background_enter_and_cq_waits_after_numeric_reuse ... ok
+test direct::uring::owned_tests::linked_short_vector_uses_uncapped_requested_length_and_hardlink_continues ... ok
+test direct::uring::owned_tests::unregister_and_reuse_buffer_group_keeps_the_inflight_original_generation ... ok
+test direct::tests::unix_stream_resumes_the_original_vectors_and_returns_partial_progress ... ok
+test direct::uring::scope_tests::completing_one_submitter_keeps_other_original_scope_active ... ok
+test direct::uring::scope_tests::foreign_background_does_not_adopt_another_submitters_pending_request ... ok
+test direct::uring::owned_tests::signalfd_uring_read_vector_fixed_and_poll_keep_submitter_and_original_ofd ... ok
+test direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter ... FAILED
+test direct::uring::scope_tests::original_body_completion_does_not_disable_another_submitters_live_maintenance ... ok
+test direct::uring::scope_tests::queued_file_work_is_external_only_to_its_original_submitter ... ok
+test direct::uring::scope_tests::linked_published_metadata_observes_original_updates_and_releases_on_cancel_or_completion ... ok
+test direct::file::tests::read_resources::read_and_readv_resume_after_io_wait_then_commit_only_successful_guest_copyout ... ok
+test direct::uring::subsystem_tests::capability_less_embedding_defers_before_import_and_original_caller_can_complete ... ok
+test direct::uring::subsystem_tests::credential_drop_keeps_accepted_sqe_authority_but_rejects_future_opens ... ok
+test direct::uring::subsystem_tests::file_size_completion_without_mailbox_uses_original_task_flag_not_an_owner_message ... ok
+test direct::uring::subsystem_tests::corrupt_cq_during_accepted_enter_preserves_submissions_without_replay_or_owner_pump ... ok
+test direct::uring::owned_tests::solo_accepted_signalfd_keeps_original_reader_across_foreign_capture_and_source_pump ... ok
+test direct::uring::resource_tests::uring_read_keeps_io_and_memory_origins_through_resource_wait_and_observer_copyout ... ok
+test direct::uring::resource_tests::getevents_control_fault_keeps_the_original_origin_for_later_timeout_page_in ... ok
+test direct::uring::resource_tests::setup_keeps_its_original_group_when_parameter_import_precedes_a_cow_output_wait ... ok
+test direct::uring::subsystem_tests::native_device_opens_and_bridge_requests_use_original_source_resources ... ok
+test direct::uring::subsystem_tests::namespace_switch_preserves_accepted_sqe_context_and_refreshes_new_submissions ... ok
+test direct::uring::subsystem_tests::fifo_open_sqes_wait_for_original_peer_and_cancel_the_hidden_descriptor ... ok
+test direct::uring::subsystem_tests::mapped_layout_sqe_uses_source_resource_and_cancels_before_host_restart ... ok
+test direct::uring::subsystem_tests::mqueue_uring_paths_and_accepted_directory_fds_do_not_require_owner_maintenance ... ok
+test direct::uring::subsystem_tests::native_device_scalar_vector_and_positioned_errors_share_the_original_abi ... ok
+test direct::uring::subsystem_tests::fixed_file_size_failure_keeps_original_submitter_signal_when_another_context_pumps ... ok
+test direct::uring::subsystem_tests::layout_completion_without_driver_waits_on_original_backing_and_cancels_cleanly ... ok
+test direct::uring::subsystem_tests::proc_control_registered_files_keep_original_resource_and_complete_on_source ... ok
+test direct::uring::subsystem_tests::shared_volatile_registered_file_completes_its_original_body_on_source ... ok
+test direct::uring::subsystem_tests::registrations_remain_live_across_snapshots_and_source_fd_reuse ... ok
+test direct::uring::subsystem_tests::source_maintenance_owns_the_original_vm_after_the_ring_fd_is_closed ... ok
+test direct::uring::subsystem_tests::solo_accepted_drain_keeps_source_context_across_worker_admission ... ok
+test direct::uring::subsystem_tests::worker_path_and_socket_controls_publish_live_ofds_and_share_the_original_engine ... ok
+test direct::uring::subsystem_tests::retained_enter_survives_cohort_stop_close_reuse_and_unmapped_queue ... ok
+test direct::uring::tests::local_uring_boundary_invalid_adopted_cq_head_clears_saved_wait ... ok
+test direct::uring::subsystem_tests::socket_path_eagain_is_a_terminal_cqe_after_the_original_fuse_wait ... ok
+test direct::uring::tests::local_uring_boundary_poll_flags_and_timerfd_deadline_rearm ... ok
+test direct::uring::tests::local_uring_handoff_retains_closed_ofd_and_never_resubmits_batch ... ok
+test direct::uring::tests::local_uring_inotify_wait_retains_watch_after_fd_reuse_and_wakes_from_file_worker ... ok
+test direct::uring::tests::local_uring_mixed_batch_reports_unknown_opcode_without_owner_dispatch ... ok
+test direct::uring::subsystem_tests::worker_setup_publishes_a_new_ring_without_recapturing_the_descriptor_table ... ok
+test direct::uring::resource_tests::uring_payload_fault_keeps_source_origin_across_observer_handoff_or_cancellation ... ok
+test direct::uring::tests::local_uring_nop_overflow_wrap_and_bad_head_use_private_cursors ... ok
+test direct::uring::tests::local_uring_parked_enter_is_adopted_without_resubmitting_on_next_epoch ... ok
+test direct::uring::tests::local_uring_pipe_wait_keeps_submission_and_ignores_new_sqes_on_resume ... ok
+test direct::uring::tests::local_uring_other_submitter_notifies_cq_only_waiter ... ok
+test direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context ... FAILED
+test direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation ... FAILED
+test direct::uring::tests::local_uring_regular_files_preserve_offsets_and_grow_without_handoff ... ok
+test direct::uring::tests::local_uring_vectors_faults_and_eventfd_count_actual_cq_publication ... ok
+test direct::uring::tests::local_uring_shared_ring_arbitrates_two_worker_consumers ... ok
+test direct::uring::wait::tests::host_interest_distinguishes_direction_and_replacement_ofd ... ok
+test direct::uring::tests::local_uring_vm_authority_and_drop_restore_accepted_request ... ok
+test direct::uring::wait::tests::cq_aliases_do_not_multiply_a_rings_progress_budget ... ok
+test direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof ... FAILED
+test direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation ... FAILED
+test direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation ... FAILED
+test direct::uring::wait::tests::subscription_lifetime_cost ... ignored, manual host subscription lifetime cost comparison
+test direct::uring::wait::tests::local_ring_retries_deduplicate_resources_and_drop_finished_interests ... ok
+test direct::uring::wait::tests::retained_host_interest_rearms_without_reopening_and_actors_remain_independent ... ok
+test direct::uring::subsystem_tests::queued_file_read_reserves_its_selected_buffer_and_copies_out_on_the_source ... ok
+test entropy::tests::original_output_permissions_and_whole_range_faults_are_preserved ... ok
+test fcntl::tests::source_and_solo_short_control_share_errors_and_never_read_unused_arguments ... ok
+test file_advice::tests::owned_and_direct_file_advice_need_no_memory_or_native_executor ... ok
+test file_calls::tests::copy_checks_the_full_range_before_eof_and_has_no_effect_on_error ... ok
+test file_advice::tests::source_and_solo_file_advice_share_fd_type_range_and_unused_operand_precedence ... ok
+test file_advice::tests::source_file_advice_observes_original_live_files_and_detached_membership ... ok
+test direct::uring::subsystem_tests::queued_disk_sync_keeps_the_actual_ofd_after_ring_close_until_host_work_finishes ... ok
+test file_layouts::tests::mapped_host_work_keeps_readiness_wait_and_original_lease_until_the_last_reader_leaves ... ok
+test file_calls::tests::openat2_never_ignores_containment_flags_or_unknown_tail_fields ... ok
+test file_calls::tests::invalid_copy_offset_does_not_write_or_advance_descriptors ... ok
+test file_calls::tests::splice_offsets_backpressure_and_pipe_espipe_are_transactional ... ok
+test file_layouts::tests::resource_deadline_uses_the_existing_layout_driver_without_holding_publication ... ok
+test file_layouts::tests::retiring_a_resource_wait_fails_the_original_sync_once_and_removes_its_subscription ... ok
+test file_layouts::tests::pending_sync_releases_layout_and_keeps_original_progress_until_resource_completion ... ok
+test file_layouts::tests::retiring_layout_admission_fails_a_queued_sync_once_without_running_its_provider ... ok
+test file_layouts::tests::unmapped_host_work_uses_the_existing_pool_with_original_publication_exclusion ... ok
+test image::resource_tests::amd64_stack_has_native_platform_auxv_and_sigreturn_without_arm_features ... ok
+test image::resource_tests::stack_entropy_pointers_and_completed_page_writes_survive_allocation_pressure ... ok
+test memory_queries::tests::dump_policy_defers_to_the_original_mm_before_mutating_the_view ... ok
+test memory_queries::tests::missing_observation_capability_defers_before_effects_and_discard_keeps_its_mutator ... ok
+test mempolicy::tests::mask_width_and_move_all_capability_precede_policy_changes ... ok
+test memory_queries::tests::mincore_observes_before_an_overlapping_result_buffer_becomes_resident ... ok
+test file_layouts::tests::retiring_the_real_executor_finishes_a_parked_fuse_notification_and_releases_its_writer_wait ... ok
+test ioctl::tun_tests::tun_creation_faults_before_input_effects_and_reports_real_interface_flags ... ok
+test host_process_tests::cancellation_and_publication_cannot_miss_each_other_or_deliver_twice ... ok
+test network::data::tests::control_capacity_distinguishes_short_payload_from_missing_padding ... ok
+test network::local::tests::message_records_cross_pages_and_fault_before_transport_effects ... ok
+test network::packet_filter_tests::classic_filter_import_never_dereferences_guest_pointers_in_the_backend ... ok
+test network::tests::invalid_accept_destination_does_not_drop_queued_connection ... FAILED
+test network::tests::explicit_dns_send_retires_native_control_publication ... FAILED
+test network::tests::ipv4_scalar_options_touch_only_the_abi_value ... ok
+test network::tests::worker_so_error_fault_does_not_consume_the_original_pending_failure ... FAILED
+test network::tests::unsupported_socket_options_defer_before_memory_or_native_effects ... ok
+test memory_queries::tests::memory_query_abi_is_shared_by_original_memory_and_admitted_views ... ok
+test network::tests::socket_output_preflight_and_descriptor_type_errors ... FAILED
+test network::unix::tests::explicit_credentials_reject_nonexistent_pid_after_permission_checks ... ok
+test network::unix::tests::explicit_credentials_enforce_authority_and_receive_faults_leave_packets_queued ... ok
+test network_batch::tests::batches_preserve_datagrams_lengths_and_partial_progress ... ok
+test network::tests::udp_pktinfo_cmsg_roundtrip_and_invalid_receive_are_transactional ... FAILED
+test network_batch::tests::zero_length_fd_validation_and_post_send_length_fault_match_linux ... ok
+test network::unix::tests::unix_linger_and_pending_error_share_the_original_owner_and_worker_control_abi ... ok
+test process_memory::tests::import_order_and_empty_vectors_do_not_require_a_target ... ok
+test process_memory::tests::scatter_gather_reverse_and_partial_page_fault_use_original_permissions ... ok
+test path_queries::tests::deferred_pseudo_queries_do_not_write_guest_memory ... ok
+test record_locks::tests::worker_conflict_pid_and_faults_match_owner_without_partial_effects ... ok
+test path_queries::tests::directory_abi_matches_owner_errors_cookies_and_output_preflight ... ok
+test shm::tests::removed_key_can_be_reused_while_fork_and_old_namespace_retain_original_bytes ... ok
+test state::tests::accepted_mmap_hints_do_not_relocate_ordinary_allocations ... ok
+test state::tests::allocation_context_shares_only_with_vm_and_commits_after_mapping_success ... ok
+test shm::tests::shared_segment_remap_and_detach_preserve_aliases_and_replacements ... ok
+test poll::tests::accepted_poll_keeps_the_live_ring_across_captures_and_numeric_fd_replacement ... ok
+test state::tests::brk_rejection_keeps_the_previous_break_and_mapping ... ok
+test state::tests::first_touch_output_quota_failure_does_not_consume_file_input ... ok
+test state::tests::fionread_bad_pointer_preserves_socket_and_pipe_data ... ok
+test network::unix::tests::null_control_and_zero_length_messages_preserve_original_rights_and_payload_boundaries ... ok
+test path_queries::tests::worker_abi_matches_owner_for_paths_empty_fds_errors_and_buffers ... ok
+test network::tests::direct_and_owner_controls_share_copyout_and_option_error_order ... ok
+test record_locks::tests::owner_and_worker_share_flock_abi_access_errors_and_range_rules ... ok
+test direct::uring::owned_tests::proc_image_reads_use_original_mm_for_fixed_fds_vectors_and_registered_buffers ... ok
+test state::tests::futex_wait_does_not_pretend_to_complete_and_fds_are_stateful ... ok
+test state::tests::invalid_read_buffer_does_not_consume_file_or_stdin ... ok
+test state::tests::huge_private_mmap_and_mremap_only_charge_reached_pages ... ok
+test state::tests::invalid_syslog_buffer_cannot_consume_or_clear_diagnostics ... ok
+test state::tests::mmap_fixed_noreplace_and_protection_are_checked ... ok
+test state::tests::mmap_virtual_capacity_is_independent_of_the_resident_budget ... ok
+test state::tests::readv_preflights_every_destination_before_consuming_input ... ok
+test state::tests::positioned_vectors_preserve_offset_and_validate_descriptors ... ok
+test state::tests::regular_file_fault_advances_only_the_transferred_prefix ... ok
+test state::tests::partial_vectored_output_is_returned_without_retry ... ok
+test state::tests::reservation_remaps_and_fixed_moves_preserve_ordinary_cursor ... ok
+test state::tests::proc_address_policy_matches_fixed_zero_and_repeatable_mmap_layout ... ok
+test state::tests::reused_write_scratch_shrinks_and_never_emits_stale_or_faulting_bytes ... ok
+test state::tests::statx_has_real_identity_and_does_not_claim_birth_time ... ok
+test state::tests::writev_validates_all_buffers_before_any_output ... ok
+test state::tests::stdio_nonblocking_ioctl_preserves_alias_flags_and_fault_atomicity ... ok
+test state::tests::tagged_existing_mappings_and_untagged_placement_have_distinct_roles ... ok
+test state::tests::virtual_reservations_do_not_scatter_ordinary_heap_regions ... ok
+test state::tests::thread_exit_registration_accepts_unmapped_addresses_and_keeps_original_task_identity ... ok
+test system_info::tests::sysinfo_encodes_original_aarch64_layout_and_zeroes_padding ... ok
+test system_info::tests::sysinfo_checks_full_destination_before_sampling_and_preserves_legacy_deferral ... ok
+test task_copy::tests::join_keyring_keeps_original_name_fragments_credentials_and_one_selection_change ... ok
+test task_copy::tests::get_name_keeps_original_snapshot_and_actual_prefix_on_success_or_permanent_error ... ok
+test task_copy::tests::key_description_keeps_permission_snapshot_and_short_buffers_do_not_touch_pointer ... ok
+test task_copy::tests::bare_exit_releases_original_key_copy_and_group_exit_cancels_other_metadata_calls ... ok
+test task_copy::tests::bare_dispatch_keeps_original_registers_and_metadata_owner_until_handoff_or_resume ... ok
+test task_copy::tests::key_description_holds_original_key_until_copy_success_error_or_cancel ... ok
+test state::tests::large_regular_read_and_pread_stop_at_destination_fault_or_eof ... ok
+test task_copy::tests::key_name_validation_and_cancel_precede_selection_and_unsupported_ops_skip_memory ... ok
+test task_copy::tests::prctl_tid_and_auxv_resume_faulting_output_without_restarting ... ok
+test task_copy::tests::name_input_cancellation_and_permanent_failure_do_not_publish_a_partial_name ... ok
+test task_copy::tests::set_name_keeps_imported_bytes_and_publishes_only_once_after_complete_input ... ok
+test task_copy::tests::task_scalar_output_is_one_original_store_even_when_crossing_a_lazy_page ... ok
+test task_name::tests::comm_abi_stops_at_nul_or_fifteen_bytes_and_faults_before_publication ... ok
+test task_name::tests::accepted_diagnostics_observe_the_original_name_after_a_later_rename ... ok
+test tests::partial_write_and_error_are_never_retried ... ok
+test tests::validates_fd_and_buffer_before_output ... ok
+test time_read::tests::realtime_keeps_earlier_stores_on_later_fault_and_preserves_overlap_and_null_abi ... ok
+test time_read::tests::thread_clock_resolution_and_fault_abi ... ok
+test tests::writes_binary_streams_and_returns_count ... ok
+test time_read::tests::thread_clock_uses_original_task_accounting_across_slots_and_parking ... ok
+test uring::tests::accepted_cq_overflow_applies_backpressure_without_dropping_requests ... ok
+test uring::tests::buffer_registration_is_transactional_and_shared_backings_are_not_fake_pinned ... ok
+test uring::tests::backpressured_multishot_timer_does_not_force_expired_scheduler_wakeups ... ok
+test network::unix::tests::large_stream_messages_short_write_on_owner_and_worker_and_keep_rights_once ... ok
+test uring::tests::cancel_fixed_file_uses_original_ofd_after_numeric_fd_reuse ... ok
+test uring::tests::buffer_ring_registration_validates_before_pin_and_classic_pools_have_metadata_limits ... ok
+test uring::tests::cached_ring_discovery_is_weak_and_mappings_retain_the_original_registered_files ... ok
+test uring::tests::corrupt_user_indices_are_bounded_and_bad_sqe_indices_are_dropped ... ok
+test uring::tests::fixed_file_registration_is_transactional_and_private_fd_views_restore_on_panic ... ok
+test uring::tests::fsync_uses_the_retained_file_and_invalid_enter_does_not_consume_sqes ... ok
+test uring::tests::invalid_timeout_update_preserves_the_original_deadline ... ok
+test uring::tests::malformed_absolute_open_cannot_clear_invalid_flags_or_allocate_a_file ... ok
+test uring::tests::multishot_budget_rotates_past_64_requests_and_idle_high_sequences_do_not_starve_peers ... ok
+test uring::tests::linked_timeout_can_expire_a_drain_predecessor_and_cancel_the_rest ... ok
+test uring::tests::ordinary_timeout_arms_after_its_dependency_and_count_starts_at_issue ... ok
+test uring::tests::multishot_notifications_include_more_and_cancellation_has_no_stale_flags ... ok
+test uring::tests::pending_buffers_are_never_used_in_another_task_or_address_space ... ok
+test uring::tests::multishot_cq_pressure_preserves_more_flags_and_leaves_room_for_terminal_results ... ok
+test uring::tests::setup_validates_before_allocating_and_rejects_unimplemented_modes ... ok
+test uring::tests::short_linked_read_cancels_following_request_and_preserves_file_position ... ok
+test uring::tests::repeating_timeout_update_copies_the_new_interval_and_absolute_multishot_is_rejected ... ok
+test uring::tests::provided_pools_do_not_translate_another_vms_addresses_or_pin_invalid_data ... ok
+test uring::tests::queue_indices_wrap_without_losing_or_overwriting_completions ... ok
+test uring::tests::provided_ring_tail_wrap_is_bounded_and_status_does_not_advance_it ... ok
+test vdso::amd64_tests::architecture_caches_elf_identity_versions_symbols_and_code_are_separate ... ok
+test uts::tests::uts_abi_checks_faults_lengths_and_permission_without_changing_names ... ok
+test uts::tests::uname_release_tracks_the_calling_task ... ok
+test vdso::tests::a_removed_or_replaced_optional_mapping_is_not_overwritten_on_resume ... ok
+test vdso::live::tests::fork_aliases_observe_refresh_without_writable_guest_pages_or_rebinding ... ok
+test vdso::tests::partial_install_keeps_its_original_address_owner_and_written_prefix ... ok
+test vdso::tests::elf_and_versioned_exports_have_separate_rx_code_and_readonly_data ... ok
+test uring::tests::source_exit_cancellation_keeps_peer_requests_and_original_closed_ring ... ok
+test uring::tests::submitted_requests_keep_progressing_after_submitter_closes_its_ring_fd ... ok
+test uring::tests::submission_is_not_replayed_while_getevents_waits_and_exit_cancels_it ... ok
+test vdso::tests::recalibration_preserves_guest_permissions_and_can_disable_the_fast_clock ... ok
+test direct::uring::resource_tests::fixed_and_descriptor_ring_pins_keep_the_registration_origin_through_import_and_retirement ... ok
+test state::tests::canonical_sync_persists_open_file_length_and_contents ... ok
+test uring::tests::imported_vector_metadata_is_bounded_and_partial_submissions_are_not_lost ... ok
+test state::tests::munmap_metadata_exhaustion_returns_enomem_and_retains_the_range ... ok
+test direct::socket_wait::tests::connect_checkpoint_resumes_original_handshake_after_peer_bytes_and_fd_change ... ok
+
+failures:
+
+---- direct::event_tests::current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_write_sync stdout ----
+
+thread 'direct::event_tests::current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_write_sync' (18210393) panicked at crates/trames-linux/src/direct/event_tests.rs:344:67:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- direct::event_tests::generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_lifetime stdout ----
+
+thread 'direct::event_tests::generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_lifetime' (18210396) panicked at crates/trames-linux/src/direct/event_tests.rs:150:14:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::event_tests::generic_socket_host_registration_failure_is_not_a_guest_errno_or_checkpoint stdout ----
+
+thread 'direct::event_tests::generic_socket_host_registration_failure_is_not_a_guest_errno_or_checkpoint' (18210397) panicked at crates/trames-linux/src/direct/event_tests.rs:213:10:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::event_tests::v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd stdout ----
+
+thread 'direct::event_tests::v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd' (18210402) panicked at crates/trames-linux/src/direct/event_tests.rs:456:57:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::event_tests::stable_socket_data_and_would_block_do_not_self_wake_topology_waiters stdout ----
+
+thread 'direct::event_tests::stable_socket_data_and_would_block_do_not_self_wake_topology_waiters' (18210401) panicked at crates/trames-linux/src/direct/event_tests.rs:556:10:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::ip_message::tests::parked_raw_ip_call_retains_scalar_or_vector_outputs_and_full_ofd stdout ----
+
+thread 'direct::ip_message::tests::parked_raw_ip_call_retains_scalar_or_vector_outputs_and_full_ofd' (18210599) panicked at crates/trames-linux/src/direct/ip_message.rs:857:61:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::ip_message::tests::native_udp_message_copyout_preserves_truncation_pktinfo_and_preflight stdout ----
+
+thread 'direct::ip_message::tests::native_udp_message_copyout_preserves_truncation_pktinfo_and_preflight' (18210598) panicked at crates/trames-linux/src/direct/ip_message.rs:1158:57:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::ip_message::tests::ip_admission_preserves_empty_batch_errors_nonblocking_timeout_and_netlink_boundary stdout ----
+
+thread 'direct::ip_message::tests::ip_admission_preserves_empty_batch_errors_nonblocking_timeout_and_netlink_boundary' (18210596) panicked at crates/trames-linux/src/direct/ip_message.rs:930:53:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::ip_message::tests::parked_receive_uses_original_ofd_and_destinations_or_faults_before_dequeue stdout ----
+
+thread 'direct::ip_message::tests::parked_receive_uses_original_ofd_and_destinations_or_faults_before_dequeue' (18210622) panicked at crates/trames-linux/src/direct/ip_message.rs:1110:61:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::ip_message::tests::raw_ip_nonblocking_timeout_and_netlink_exclusion_use_existing_semantics stdout ----
+
+thread 'direct::ip_message::tests::raw_ip_nonblocking_timeout_and_netlink_exclusion_use_existing_semantics' (18210625) panicked at crates/trames-linux/src/direct/ip_message.rs:686:53:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::ip_message::tests::raw_ip_bytes_keep_one_packet_and_the_original_vector_fault_order stdout ----
+
+thread 'direct::ip_message::tests::raw_ip_bytes_keep_one_packet_and_the_original_vector_fault_order' (18210624) panicked at crates/trames-linux/src/direct/ip_message.rs:781:53:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::socket_control_tests::native_and_virtual_full_socket_controls_publish_accept_to_existing_captures stdout ----
+
+thread 'direct::socket_control_tests::native_and_virtual_full_socket_controls_publish_accept_to_existing_captures' (18210731) panicked at crates/trames-linux/src/direct/socket_control_tests.rs:160:9:
+assertion `left == right` failed
+  left: Some(Err(Errno(1)))
+ right: Some(Ok(0))
+
+---- direct::socket_control_tests::immediate_blocking_udp_and_netlink_connect_complete_but_tcp_waits_defer_before_effects stdout ----
+
+thread 'direct::socket_control_tests::immediate_blocking_udp_and_netlink_connect_complete_but_tcp_waits_defer_before_effects' (18210730) panicked at crates/trames-linux/src/direct/socket_control_tests.rs:280:5:
+assertion `left == right` failed
+  left: Some(Err(Errno(1)))
+ right: Some(Ok(0))
+
+---- direct::socket_wait::tests::accept_rearms_on_a_new_target_and_keeps_original_files_after_close_reuse stdout ----
+
+thread 'direct::socket_wait::tests::accept_rearms_on_a_new_target_and_keeps_original_files_after_close_reuse' (18210742) panicked at crates/trames-linux/src/direct/socket_wait.rs:1139:57:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- direct::tests::native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close stdout ----
+
+thread 'direct::tests::native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close' (18210777) panicked at crates/trames-linux/src/direct/tests.rs:1445:68:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::tests::native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes stdout ----
+
+thread 'direct::tests::native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes' (18210778) panicked at crates/trames-linux/src/direct/tests.rs:434:64:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::tests::pending_tcp_uses_original_transport_until_completion_and_releases_close stdout ----
+
+thread 'direct::tests::pending_tcp_uses_original_transport_until_completion_and_releases_close' (18210781) panicked at crates/trames-linux/src/direct/tests.rs:1332:64:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::tests::tcp_timeout_and_cancellation_drop_all_accepted_transport_leases stdout ----
+
+thread 'direct::tests::tcp_timeout_and_cancellation_drop_all_accepted_transport_leases' (18210797) panicked at crates/trames-linux/src/direct/tests.rs:1386:68:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter stdout ----
+
+thread 'direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter' (18210892) panicked at crates/trames-linux/src/direct/uring/scope_tests.rs:229:68:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context stdout ----
+
+thread 'direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context' (18210938) panicked at crates/trames-linux/src/direct/uring.rs:2155:68:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation stdout ----
+
+thread 'direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation' (18210940) panicked at crates/trames-linux/src/direct/uring/wait_tests.rs:35:68:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof stdout ----
+
+thread 'direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof' (18210946) panicked at crates/trames-linux/src/direct/uring/wait_tests.rs:255:64:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation stdout ----
+
+thread 'direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation' (18210947) panicked at crates/trames-linux/src/direct/uring/wait_tests.rs:209:64:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation stdout ----
+
+thread 'direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation' (18210948) panicked at crates/trames-linux/src/direct/uring/wait_tests.rs:433:64:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- network::tests::invalid_accept_destination_does_not_drop_queued_connection stdout ----
+
+thread 'network::tests::invalid_accept_destination_does_not_drop_queued_connection' (18211048) panicked at crates/trames-linux/src/network.rs:1283:53:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- network::tests::explicit_dns_send_retires_native_control_publication stdout ----
+
+thread 'network::tests::explicit_dns_send_retires_native_control_publication' (18211045) panicked at crates/trames-linux/src/network.rs:1149:9:
+assertion `left == right` failed
+  left: Err(Errno(1))
+ right: Ok(0)
+
+---- network::tests::worker_so_error_fault_does_not_consume_the_original_pending_failure stdout ----
+
+thread 'network::tests::worker_so_error_fault_does_not_consume_the_original_pending_failure' (18211053) panicked at crates/trames-linux/src/network.rs:1015:68:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- network::tests::socket_output_preflight_and_descriptor_type_errors stdout ----
+
+thread 'network::tests::socket_output_preflight_and_descriptor_type_errors' (18211050) panicked at crates/trames-linux/src/network.rs:1322:55:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+---- network::tests::udp_pktinfo_cmsg_roundtrip_and_invalid_receive_are_transactional stdout ----
+
+thread 'network::tests::udp_pktinfo_cmsg_roundtrip_and_invalid_receive_are_transactional' (18211051) panicked at crates/trames-linux/src/network.rs:1189:51:
+called `Result::unwrap()` on an `Err` value: NetError(1)
+
+
+failures:
+    direct::event_tests::current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_write_sync
+    direct::event_tests::generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_lifetime
+    direct::event_tests::generic_socket_host_registration_failure_is_not_a_guest_errno_or_checkpoint
+    direct::event_tests::stable_socket_data_and_would_block_do_not_self_wake_topology_waiters
+    direct::event_tests::v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd
+    direct::ip_message::tests::ip_admission_preserves_empty_batch_errors_nonblocking_timeout_and_netlink_boundary
+    direct::ip_message::tests::native_udp_message_copyout_preserves_truncation_pktinfo_and_preflight
+    direct::ip_message::tests::parked_raw_ip_call_retains_scalar_or_vector_outputs_and_full_ofd
+    direct::ip_message::tests::parked_receive_uses_original_ofd_and_destinations_or_faults_before_dequeue
+    direct::ip_message::tests::raw_ip_bytes_keep_one_packet_and_the_original_vector_fault_order
+    direct::ip_message::tests::raw_ip_nonblocking_timeout_and_netlink_exclusion_use_existing_semantics
+    direct::socket_control_tests::immediate_blocking_udp_and_netlink_connect_complete_but_tcp_waits_defer_before_effects
+    direct::socket_control_tests::native_and_virtual_full_socket_controls_publish_accept_to_existing_captures
+    direct::socket_wait::tests::accept_rearms_on_a_new_target_and_keeps_original_files_after_close_reuse
+    direct::tests::native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close
+    direct::tests::native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes
+    direct::tests::pending_tcp_uses_original_transport_until_completion_and_releases_close
+    direct::tests::tcp_timeout_and_cancellation_drop_all_accepted_transport_leases
+    direct::uring::scope_tests::hubless_native_wait_uses_original_sources_without_escalating_any_submitter
+    direct::uring::tests::original_capture_validates_native_tcp_extended_flags_without_owner_context
+    direct::uring::wait::tests::failed_native_backend_keeps_accepted_request_until_source_completion_or_cancellation
+    direct::uring::wait::tests::native_ring_aliases_share_one_interest_and_survive_retry_partial_read_and_eof
+    direct::uring::wait::tests::native_wait_retains_transport_and_releases_it_on_worker_cancellation
+    direct::uring::wait::tests::ready_native_request_finishes_before_missing_event_capability_escalation
+    network::tests::explicit_dns_send_retires_native_control_publication
+    network::tests::invalid_accept_destination_does_not_drop_queued_connection
+    network::tests::socket_output_preflight_and_descriptor_type_errors
+    network::tests::udp_pktinfo_cmsg_roundtrip_and_invalid_receive_are_transactional
+    network::tests::worker_so_error_fault_does_not_consume_the_original_pending_failure
+
+test result: FAILED. 566 passed; 29 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+error: test failed, to rerun pass `-p trames-linux --lib`

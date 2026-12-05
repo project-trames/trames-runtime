@@ -1,0 +1,10 @@
+{
+  "execution": {
+    "passed": 10
+  },
+  "kernel": {
+    "passed": 229
+  },
+  "target": "aarch64-apple-darwin",
+  "scope": "original syscall identity, register roles, staged sigreturn; kernel suite ran after execution restart expectation was updated"
+}

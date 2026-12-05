@@ -5,7 +5,7 @@ use trames_memory::{CpuMemory, SyncRange, PAGE_SIZE};
 use trames_vfs::Errno;
 
 pub(crate) fn prepare(memory: &impl CpuMemory, args: [u64; 6]) -> Option<Result<SyncRange, Errno>> {
-    let start = crate::memory_queries::untag_mapping(args[0]);
+    let start = memory.user_pointer(args[0]);
     if !start.is_multiple_of(PAGE_SIZE) || args[2] & !7 != 0 || args[2] & 5 == 5 {
         return Some(Err(Errno(22)));
     }

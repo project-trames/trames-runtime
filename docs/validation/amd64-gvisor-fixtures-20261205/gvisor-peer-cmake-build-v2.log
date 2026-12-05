@@ -1,0 +1,7 @@
+[0/1] Re-running CMake...
+-- Failed to find LLVM FileCheck
+-- Google Benchmark version: v1.7.0-2-gc450fbd9, normalized to 1.7.0.2
+-- Configuring done (0.1s)
+-- Generating done (0.6s)
+-- Build files have been written to: /Users/main/dev/trames/target/amd64-research/gvisor-amd64/build
+ninja: no work to do.

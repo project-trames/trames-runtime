@@ -53,10 +53,7 @@ impl<C: Cpu> Kernel<C> {
         budget: usize,
         clock_origin: Instant,
     ) -> Result<(), Errno> {
-        let path = Linux::path(&p.memory, a[0])?;
-        let mut budget_bytes = trames_linux::image::EXEC_ARGUMENT_BYTES;
-        let argv = strings(&p.memory, a[1], &mut budget_bytes)?;
-        let envp = strings(&p.memory, a[2], &mut budget_bytes)?;
+        let ExecInputs { path, argv, envp } = exec_inputs(&mut p.memory, a)?;
         Self::exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -109,10 +106,7 @@ impl<C: Cpu> Kernel<C> {
             } else {
                 (a[0] as i32, [a[1], a[2], a[3], 0, 0, 0], a[4] as u32)
             };
-            let path = Linux::path(&p.memory, a[0])?;
-            let mut budget_bytes = trames_linux::image::EXEC_ARGUMENT_BYTES;
-            let argv = strings(&p.memory, a[1], &mut budget_bytes)?;
-            let envp = strings(&p.memory, a[2], &mut budget_bytes)?;
+            let ExecInputs { path, argv, envp } = exec_inputs(&mut p.memory, a)?;
             Self::prepare_exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
         };
         match image {
@@ -318,7 +312,7 @@ impl<C: Cpu> Kernel<C> {
         replaced: &mut Vec<u32>,
     ) -> Result<bool, RuntimeError> {
         while let Some(index) = checkpoint.jobs.iter().position(|job| {
-            job.checkpoint.is_some() && matches!(job.work.cpu.x(8) as u32, 221 | 281)
+            job.checkpoint.is_some() && matches!(crate::profile::number(&job.work.cpu), 221 | 281)
         }) {
             let job = &mut checkpoint.jobs[index];
             let pid = job.work.pid;
@@ -334,13 +328,10 @@ impl<C: Cpu> Kernel<C> {
                 return Ok(false);
             }
             if p.seccomp.mode() != 0 {
-                let entry = job.seccomp_entry.take().unwrap_or_else(|| {
-                    p.seccomp.entry_decision(
-                        job.work.cpu.x(8) as u32,
-                        job.work.cpu.pc(),
-                        args(&job.work.cpu),
-                    )
-                });
+                let entry = job
+                    .seccomp_entry
+                    .take()
+                    .unwrap_or_else(|| p.seccomp.entry_cpu(&job.work.cpu));
                 let allowed = entry.allowed();
                 job.seccomp_entry = Some(entry);
                 if !allowed {
@@ -367,7 +358,7 @@ impl<C: Cpu> Kernel<C> {
             self.adopt_worker_return(done, false);
             let mut p = self.processes.checkout(&pid).expect("exec task");
             let old_vm = p.vm_id;
-            let number = p.cpu.x(8) as u32;
+            let number = crate::profile::number(&p.cpu);
             let a = args(&p.cpu);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
             let mut retirement_error = None;
@@ -1425,8 +1416,8 @@ struct Inputs {
     bytes: Option<Vec<u8>>,
     loader: Option<InterpreterInput>,
     credentials: Option<trames_vfs::ExecCredentials>,
-    mapping: Option<trames_elf::Loader>,
-    loaded: Option<trames_elf::LoadedElf>,
+    mapping: Option<crate::profile::ElfLoader>,
+    loaded: Option<crate::profile::LoadedElf>,
     entry: Option<crate::InitialEntry>,
     no_new_privs: Option<bool>,
     stack: Option<u64>,
@@ -1531,7 +1522,7 @@ impl Request {
         request
     }
     pub(super) fn capture<C: Cpu>(
-        p: &Process<C>,
+        p: &mut Process<C>,
         number: u32,
         a: [u64; 6],
         budget: usize,
@@ -1542,10 +1533,7 @@ impl Request {
         } else {
             (a[0] as i32, [a[1], a[2], a[3], 0, 0, 0], a[4] as u32)
         };
-        let path = Linux::path(&p.memory, a[0])?;
-        let mut budget_bytes = trames_linux::image::EXEC_ARGUMENT_BYTES;
-        let argv = strings(&p.memory, a[1], &mut budget_bytes)?;
-        let envp = strings(&p.memory, a[2], &mut budget_bytes)?;
+        let ExecInputs { path, argv, envp } = exec_inputs(&mut p.memory, a)?;
         let file = p
             .linux
             .vfs
@@ -1695,8 +1683,10 @@ impl Request {
             if input.credentials.is_none() {
                 let mut credentials = self.vfs.exec_credentials(self.file.as_ref().unwrap())?;
                 self.options.memory_limits.validate().map_err(image_error)?;
-                let interpreter = trames_elf::interpreter(input.bytes.as_ref().unwrap())
-                    .map_err(|e| image_error(RuntimeError::Elf(e)))?;
+                let interpreter = trames_elf::interpreter_for::<crate::profile::GuestAbi>(
+                    input.bytes.as_ref().unwrap(),
+                )
+                .map_err(|e| image_error(RuntimeError::Elf(e)))?;
                 if let Some(path) = interpreter {
                     let file = self.vfs.executable_file_at(AT_FDCWD, path, 0)?;
                     credentials.include_interpreter(&self.vfs, &file);
@@ -1743,7 +1733,7 @@ impl Request {
                 )
             });
             input.mapping = Some(
-                trames_elf::Loader::new(
+                crate::profile::ElfLoader::new(
                     input.bytes.take().expect("original main image bytes"),
                     self.options.memory_limits.per_process,
                     Some(self.vfs.executable_mapping(self.file.as_ref().unwrap())),
@@ -1966,4 +1956,21 @@ impl<C: Cpu> Pending<C> {
         }
         subscriptions
     }
+}
+
+// Reuse the native copy view on the original memory for cold image inputs too.
+struct ExecInputs {
+    path: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    envp: Vec<Vec<u8>>,
+}
+fn exec_inputs(memory: &mut Memory, a: [u64; 6]) -> Result<ExecInputs, Errno> {
+    use trames_memory::UserAbi;
+    crate::profile::GuestAbi::with_user(memory, |memory| {
+        let path = Linux::path(memory, a[0])?;
+        let mut budget = trames_linux::image::EXEC_ARGUMENT_BYTES;
+        let argv = strings(memory, a[1], &mut budget)?;
+        let envp = strings(memory, a[2], &mut budget)?;
+        Ok(ExecInputs { path, argv, envp })
+    })
 }

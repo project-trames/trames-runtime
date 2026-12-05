@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use trames_engine::{Cpu, NativeCall, NativeHandler, NativeReturn, SliceOutcome};
+use trames_engine::{Aarch64Cpu as Cpu, NativeCall, NativeHandler, NativeReturn, SliceOutcome};
 use trames_memory::{parallel::View, CpuMemory, Memory, Permissions, PAGE_SIZE};
 struct Handler {
     calls: usize,

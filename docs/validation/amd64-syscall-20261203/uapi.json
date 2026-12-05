@@ -1,0 +1,14 @@
+{
+  "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "target": "x86_64-linux-android",
+  "scope": "Linux kernel UAPI compile-only; no libc or execution",
+  "header_sha256": {
+    "x86_64-linux-android/asm/unistd_64.h": "353e7a6d34b84183845c5881970641c2f4c1506e0cd660711a17f61624d9aa19",
+    "x86_64-linux-android/asm/stat.h": "a7e9d7b9d4aa5743f791ad0d63010a3560d1b838d3fa044ac3d6bd50d4b72f24",
+    "x86_64-linux-android/asm/fcntl.h": "6c9355fe91c426182946518feb76bd73ea6264a6969deb1bfd66222bfa2b436d",
+    "asm-generic/fcntl.h": "0344cc9d595fd81deb2c0bdce745c189448f7955ffc0618ffc7be20bbfd4b509",
+    "linux/audit.h": "deceb61ca8c9eeef2cdd5d8cba640009199c6ca18a165af654fa01e07604165f"
+  },
+  "oracle_sha256": "35a3f38c22ff632607d02a5f59e1fcfb9b88b392862c26562e58dab4f82b0570",
+  "passed": true
+}

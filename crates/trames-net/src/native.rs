@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex};
 mod edge;
 #[path = "native_pktinfo.rs"]
 mod pktinfo;
+#[cfg(target_os = "linux")]
+#[path = "native_udp_errors.rs"]
+mod udp_errors;
 use std::os::fd::AsRawFd;
 #[path = "native_icmp.rs"]
 mod icmp;
@@ -447,6 +450,7 @@ impl Socket {
         flags: u8,
         source: Option<IpAddr>,
     ) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
         if self.dns_receive_errors.get() && !direct_dns::system_address(peer) {
             return Err(NetError(92));
         }
@@ -1057,6 +1061,15 @@ impl Socket {
             if flags & !(0x2000 | MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC) != 0 {
                 return Err(NetError(95));
             }
+            #[cfg(target_os = "linux")]
+            if self.family == 2 && self.kind == 2 && !self.dns_peer.get() {
+                return udp_errors::receive(
+                    self.native.as_fd().as_raw_fd(),
+                    count,
+                    flags,
+                    self.receive_controls.get(),
+                );
+            }
             if self.kind == 2
                 && (self.dns_peer.get()
                     || self.dns_receive_errors.get()
@@ -1064,7 +1077,7 @@ impl Socket {
             {
                 // An in-process DNS service has no ICMP route: failures are DNS
                 // replies. Reading its genuinely empty error queue consumes no
-                // normal reply. Ordinary host UDP error queues stay unsupported.
+                // normal reply. Other hosts retain this DNS-only capability.
                 return Err(NetError(11));
             }
             return Err(NetError(95));
@@ -1099,9 +1112,14 @@ impl Socket {
                 Err(e) => return Err(e),
             }
         }
-        if self.dns_peer.get() || self.dns_receive_errors.get() && !self.dns.borrow().is_empty() {
+        if self.dns_peer.get()
+            || cfg!(not(target_os = "linux"))
+                && self.dns_receive_errors.get()
+                && !self.dns.borrow().is_empty()
+        {
             return Err(NetError(11));
         }
+        #[cfg(not(target_os = "linux"))]
         if self.dns_receive_errors.get() {
             return Err(NetError(92));
         }
@@ -1302,6 +1320,12 @@ impl Socket {
             return Ok(());
         }
         if (level, name) == (0, 11) && self.family == 2 && self.kind == 2 {
+            // Keep the native option and its shadow in one object-level update.
+            #[cfg(target_os = "linux")]
+            let _update = self.receive_control_update.lock().unwrap();
+            #[cfg(target_os = "linux")]
+            udp_errors::enable(self.native.as_fd().as_raw_fd(), value != 0)?;
+            #[cfg(not(target_os = "linux"))]
             if value != 0
                 && self.native.state.connection() != Connection::Idle
                 && !self.dns_peer.get()
@@ -1740,6 +1764,7 @@ mod dns_error_options {
         socket.set_option(0, 11, 0).unwrap();
         assert_eq!(socket.get_option(0, 11), Ok(0));
     }
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn native_udp_does_not_silently_claim_linux_icmp_error_queue_support() {
         let network = crate::Network::new(NetworkMode::Loopback);

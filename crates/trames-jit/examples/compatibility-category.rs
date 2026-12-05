@@ -18,7 +18,11 @@ fn memory(words: &[u32]) -> Memory {
     m.write(DATA, &[0; 16384]).unwrap();
     m
 }
-fn run<C: Backend>(cpu: &mut C, engine: &mut C::Engine, memory: &mut Memory) -> u64 {
+fn run<C: trames_engine::Aarch64Cpu>(
+    cpu: &mut C,
+    engine: &mut C::Engine,
+    memory: &mut Memory,
+) -> u64 {
     let mut retired = 0;
     loop {
         match cpu.run(engine, memory, 1_048_576) {

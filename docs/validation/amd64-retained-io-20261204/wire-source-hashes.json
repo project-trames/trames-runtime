@@ -1,0 +1,7 @@
+{
+  "crates/trames-session/Cargo.toml": "46f4daf9825c0b87fd81f5bd5f73d46de459977f06debfb2cd0d8a189e1689ed",
+  "crates/trames-session/src/profile.rs": "d86fd130e3a3acb310107e677a1f87c5cf047e7d8d0eae418a733bc1887b7ba4",
+  "crates/trames-session/src/worker_syscalls.rs": "c1b0b4ad56fe96edef17fb8c1f90883549a433b96c82a0e9919546cce9a40747",
+  "tests/abi/session-profile-codegen.rs": "671b9ad295d0078fc53ca238fa0cbbb363ab4ad5907a2ce5e95174ef054e757d",
+  "tests/abi/check-session-profile-codegen.py": "2518a6e494213b6d3dbcb3f8b6f945113cb2024e297e9714af62ddcbe56dc6f2"
+}

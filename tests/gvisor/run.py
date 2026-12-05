@@ -78,11 +78,16 @@ def suite_flags(suite):
     # fixture otherwise skips all setgid cases on a single-group rootfs.
     return ['--groups=0,1'] if suite == 'setgid' else []
 
+PEER_SUITES = {'bind_external', 'connect_external', 'pipe_external', 'ping_socket'}
+
+def fixture_binary(suite):
+    return ['/opt/gvisor/peer-fixture', suite] if suite in PEER_SUITES else []
+
 def guest_binary(suite):
     # The TUN/TAP fixtures own 10.0.0.1/24 and use .2 as the remote peer.
     # Run in an empty netns, matching the native harness, to avoid eth0's subnet.
     prefix = ['/usr/bin/unshare', '-n'] if suite == 'tuntap' else []
-    return [*prefix, '/opt/gvisor/' + suite + '_test']
+    return [*prefix, *fixture_binary(suite), '/opt/gvisor/' + suite + '_test']
 
 def guest_test_work(suite):
     if suite == 'memfd':
@@ -104,7 +109,7 @@ def guest_wrapper(suite, *, pid2, test_on_gvisor=False, mount_fusectl=False):
         + guest_test_work(suite)
         + 'unset TEST_ON_GVISOR GVISOR_SAVE_TEST; shift; '
     )
-    if suite == 'posix_acl':
+    if suite in ('posix_acl', 'statfs', 'truncate', 'xattr'):
         wrapper = 'mkdir -p /dev/shm; mount -t tmpfs -o mode=1777 tmpfs /dev/shm; ' + wrapper
     if suite == 'fuse' and mount_fusectl:
         wrapper = 'mkdir -p "$1/fusectl"; mount -t fusectl fusectl "$1/fusectl"; ' + wrapper
@@ -120,7 +125,7 @@ def guest_terminal(suite, wrapper):
         return '--pty', 'exec 3<&0; test -t 3; export TEST_HOST_PTY_FD=3; ' + wrapper
     return '--no-pty', wrapper
 
-def discover_cases(binary):
+def discover_cases(binary, *, allow_empty=False):
     result = subprocess.run([str(binary), '--gtest_list_tests'], capture_output=True,
                             text=True, timeout=20, check=True)
     suite = None
@@ -139,7 +144,7 @@ def discover_cases(binary):
             seen.add(name)
             is_disabled = any(part.startswith('DISABLED_') for part in re.split(r'[./]', name))
             (disabled if is_disabled else enabled).append(name)
-    if not seen:
+    if not seen and not allow_empty:
         raise RuntimeError('No gtest cases listed: ' + str(binary))
     return enabled, disabled
 
@@ -302,6 +307,16 @@ def reuse_rows(args, plan):
 # These upstream cases include a deliberate wait. Allow it to finish and
 # leave time for guest startup and XML export.
 UPSTREAM_WAIT_TIMEOUTS = {
+    # Full 16-bit identifier exhaustion can allocate 65,536 guest endpoints.
+    'ping_socket': {'PingSocket.ICMPPortExhaustion': 600},
+    # Original negative-readiness assertion deliberately polls for 60 seconds.
+    'packet_socket_dgram': {'BasicCookedPacketTest.WrongType': 90},
+    # Thirty execs race four readers; this exceeds 20s on the bounded AMD64 host.
+    'signalfd': {'Signalfd.ReadDuringExecveInOtherProcess': 90},
+    # These native alarm tests deliberately wait 20s; Restart closes its pipe
+    # after 30s. The watchdog must allow the original workload to finish.
+    'alarm': {name: 45 for name in ('AlarmTest.Interrupt', 'AlarmTest.Restart',
+        'AlarmTest.SaSiginfo', 'AlarmTest.SaInterrupt', 'AlarmTest.UserModeSpinning')},
     # Creates 1000 watched directories before a five-second epoll workload.
     # The original case takes about 22s on the private-store guest fixture.
     'inotify': {'Inotify.EpollNoDeadlock': 60},

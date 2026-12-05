@@ -234,7 +234,7 @@ fn source_session_controls_signal_input_and_automatic_slave_opens_need_no_owner(
                 value,
                 "slots={slots} call={i} pc={:#x} x0={:#x} returns={:?}",
                 p.cpu.pc,
-                p.cpu.x(0),
+                crate::profile::argument(&p.cpu, 0),
                 k.cohort_return_syscalls
             );
         }
@@ -616,7 +616,10 @@ fn serial_background_write_and_ioctl_waits_wake_on_ignored_continue() {
             args,
             &mut CapturedOutput::default(),
         );
-        assert_eq!(child.cpu.x(0), u64::from(number == 64));
+        assert_eq!(
+            crate::profile::argument(&child.cpu, 0),
+            u64::from(number == 64)
+        );
         assert!(child.byte_wait.is_none());
     }
 }

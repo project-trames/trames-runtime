@@ -1,0 +1,16 @@
+{
+  "aarch64": {
+    "file": "syscall_aarch64_codegen-79ca2194f3f8bc9a.ll",
+    "sha256": "775aa0c286c99afcd15f9135573c4ec56de63b8d71f4793aea858477e4b05433",
+    "opposite_abi_absent": true,
+    "mapping_address_ir": "define noundef range(i64 0, 72057594037927936) i64 @mapping_address_aarch64(i64 noundef %address) unnamed_addr #14 !guid !26464 {\nstart:\n  %_0 = and i64 %address, 72057594037927935\n  ret i64 %_0\n}",
+    "mapping_permissions_inlined": true
+  },
+  "amd64": {
+    "file": "syscall_amd64_codegen-9d3f673b8f3e1492.ll",
+    "sha256": "6df8ecb2c600f79867f687c8b48923fc046a443017b44747196c5db04a366079",
+    "opposite_abi_absent": true,
+    "mapping_address_ir": "define noundef i64 @mapping_address_amd64(i64 noundef returned %address) unnamed_addr #14 !guid !26708 {\nstart:\n  ret i64 %address\n}",
+    "mapping_permissions_inlined": true
+  }
+}

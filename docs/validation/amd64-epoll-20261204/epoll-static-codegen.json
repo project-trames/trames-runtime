@@ -1,0 +1,29 @@
+{
+  "aarch64": {
+    "file": "syscall_aarch64_codegen-c1e5bbe9014a33f1.ll",
+    "sha256": "0ffff05db5234661321b3c9e1a124161285b4d0775bf4d3289d789fa3136b914",
+    "opposite_abi_absent": true,
+    "mapping_address_ir": "define noundef range(i64 0, 72057594037927936) i64 @mapping_address_aarch64(i64 noundef %address) unnamed_addr #16 !guid !26715 {\nstart:\n  %_0 = and i64 %address, 72057594037927935\n  ret i64 %_0\n}",
+    "mapping_permissions_inlined": true,
+    "user_copy": {
+      "same_as_direct_memory_read": true,
+      "alias_ir": "@user_read_aarch64 = unnamed_addr alias void (ptr, ptr, i64, ptr, i64), ptr @baseline_user_read_aarch64",
+      "session_call_same_as_direct_capture": true,
+      "retained_stat_same_as_canonical_record": true,
+      "epoll_layout_same_as_original": true
+    }
+  },
+  "amd64": {
+    "file": "syscall_amd64_codegen-7acf9e5673b46e99.ll",
+    "sha256": "a1331a0e95eb8ce52aabf7e792db0db823554a02e405e80b61608f3741b5c106",
+    "opposite_abi_absent": true,
+    "mapping_address_ir": "define noundef i64 @mapping_address_amd64(i64 noundef returned %address) unnamed_addr #15 !guid !28452 {\nstart:\n  ret i64 %address\n}",
+    "mapping_permissions_inlined": true,
+    "user_copy": {
+      "user_bound_present": true,
+      "no_arm_pointer_mask": true,
+      "factory_inlined": true,
+      "epoll_layout_same_as_packed_baseline": true
+    }
+  }
+}

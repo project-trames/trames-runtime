@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Compile-time mapping ABI. Resource ownership and publication remain shared.
+use crate::Linux;
+use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
+use trames_memory::{Memory, Permissions, PAGE_SIZE};
+use trames_vfs::Errno;
+
+pub trait LinuxMemoryAbi: GuestAbi + trames_memory::UserAbi {
+    const MMAP_FLAGS_EXTRA: u64;
+    fn mapping_address(address: u64) -> u64;
+    fn permissions(prot: u64) -> Permissions;
+    fn report_no_read(prot: u64) -> bool;
+    fn mmap_window(flags: u64) -> (u64, u64);
+    #[inline(always)]
+    fn hint_address(address: u64, _: u64) -> Option<u64> {
+        Some(address & !(PAGE_SIZE - 1))
+    }
+    #[inline(always)]
+    fn hint_available(memory: &Memory, address: u64, len: u64, flags: u64) -> bool {
+        let (_, high) = Self::mmap_window(flags);
+        address.checked_add(len).is_some_and(|end| end <= high) && memory.is_free(address, len)
+    }
+    #[inline(always)]
+    fn mapping_fits(address: u64, len: u64) -> bool {
+        address < Self::ADDRESS_LIMIT
+            && address
+                .checked_add(len)
+                .is_some_and(|end| end <= Self::ADDRESS_LIMIT)
+    }
+    fn find_mapping(memory: &Memory, start: u64, len: u64, flags: u64) -> Option<u64> {
+        let (low, high) = Self::mmap_window(flags);
+        let start = if start >= high {
+            low.max(0x1000_0000)
+        } else {
+            start.max(low)
+        };
+        let fits = |at: u64| at.checked_add(len).is_some_and(|end| end <= high);
+        let first = memory.find_free(start, len).filter(|&at| fits(at));
+        let fallback = low.max(0x1000_0000);
+        first.or_else(|| {
+            (start != fallback)
+                .then(|| memory.find_free(fallback, len).filter(|&at| fits(at)))
+                .flatten()
+        })
+    }
+}
+impl LinuxMemoryAbi for Aarch64Abi {
+    const MMAP_FLAGS_EXTRA: u64 = 0;
+    #[inline(always)]
+    fn mapping_address(address: u64) -> u64 {
+        crate::memory_queries::untag_mapping(address)
+    }
+    #[inline(always)]
+    fn permissions(prot: u64) -> Permissions {
+        Permissions {
+            read: prot & 3 != 0,
+            write: prot & 2 != 0,
+            execute: prot & 4 != 0,
+        }
+    }
+    #[inline(always)]
+    fn report_no_read(prot: u64) -> bool {
+        prot & 3 == 2
+    }
+    #[inline(always)]
+    fn mmap_window(_: u64) -> (u64, u64) {
+        (0, Self::ADDRESS_LIMIT)
+    }
+    // ARM keeps its original Memory range/error validation and hint path.
+    #[inline(always)]
+    fn mapping_fits(_: u64, _: u64) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn hint_available(memory: &Memory, address: u64, len: u64, _: u64) -> bool {
+        memory.is_free(address, len)
+    }
+    // Retain the original ARM cursor/failure behavior, including no wraparound.
+    fn find_mapping(memory: &Memory, start: u64, len: u64, _: u64) -> Option<u64> {
+        memory.find_free(start, len)
+    }
+}
+impl LinuxMemoryAbi for X86_64Abi {
+    #[inline(always)]
+    fn hint_address(address: u64, flags: u64) -> Option<u64> {
+        if flags & 0x40 != 0 {
+            address
+                .checked_add(PAGE_SIZE - 1)
+                .map(|at| at & !(PAGE_SIZE - 1))
+        } else {
+            Some(address & !(PAGE_SIZE - 1))
+        }
+    }
+    const MMAP_FLAGS_EXTRA: u64 = 0x40; // MAP_32BIT
+    #[inline(always)]
+    fn mapping_address(address: u64) -> u64 {
+        address
+    }
+    #[inline(always)]
+    fn permissions(prot: u64) -> Permissions {
+        // Baseline x86 paging has no execute-only or write-only permission.
+        // Pkeys/READ_IMPLIES_EXEC are not enabled by the current task profile.
+        Permissions {
+            read: prot & 7 != 0,
+            write: prot & 2 != 0,
+            execute: prot & 4 != 0,
+        }
+    }
+    #[inline(always)]
+    fn report_no_read(prot: u64) -> bool {
+        prot & 1 == 0 && prot & 6 != 0
+    }
+    #[inline(always)]
+    fn mmap_window(flags: u64) -> (u64, u64) {
+        if flags & 0x40 != 0 && flags & (0x10 | 0x100000) == 0 {
+            (1 << 30, 1 << 31)
+        } else {
+            (0, Self::ADDRESS_LIMIT)
+        }
+    }
+}
+impl Linux {
+    pub(crate) fn mapping_syscall<A: LinuxMemoryAbi>(
+        &mut self,
+        number: u32,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Result<u64, Errno> {
+        match number {
+            214 => Ok(self.brk_for::<A>(a[0], memory)),
+            222 => self.mmap_impl_for::<A>(a, memory, false),
+            216 => self.mremap_for::<A>(a, memory),
+            215 | 226 => self.mapping_control::<A>(number, a, memory),
+            _ => unreachable!("statically decoded mapping call"),
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn mapping_control<A: LinuxMemoryAbi>(
+        &self,
+        number: u32,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Result<u64, Errno> {
+        let start = A::mapping_address(a[0]);
+        if number == 215 {
+            let len = Self::page_length(a[1])?;
+            if !start.is_multiple_of(PAGE_SIZE) || !A::mapping_fits(start, len) {
+                return Err(Errno(22));
+            }
+            memory.unmap(start, len).map_err(Self::memory_errno)?;
+        } else {
+            if a[2] & !7 != 0 {
+                return Err(Errno(22));
+            }
+            if a[1] == 0 {
+                return if start.is_multiple_of(PAGE_SIZE) {
+                    Ok(0)
+                } else {
+                    Err(Errno(22))
+                };
+            }
+            let len = Self::page_length(a[1]).map_err(|_| Errno(12))?;
+            if !start.is_multiple_of(PAGE_SIZE) {
+                return Err(Errno(22));
+            }
+            if !A::mapping_fits(start, len) {
+                return Err(Errno(12));
+            }
+            memory
+                .protect(start, len, A::permissions(a[2]))
+                .map_err(Self::memory_errno)?;
+            memory.report_write_only(start, len, A::report_no_read(a[2]));
+        }
+        Ok(0)
+    }
+}

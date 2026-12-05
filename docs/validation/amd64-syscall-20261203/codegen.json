@@ -1,0 +1,28 @@
+{
+  "aarch64": {
+    "opposite_abi_referenced": false,
+    "direct_entry_return_adapter_calls": false,
+    "files": [
+      {
+        "name": "syscall_aarch64_codegen-bbcec8b13024bb76.ll",
+        "bytes": 11678926,
+        "sha256": "a3295477205aa356171f2420f13284203068cf4885bed03fa3b533add075e15b"
+      }
+    ],
+    "entry_size": 72,
+    "marker_size": 0
+  },
+  "amd64": {
+    "opposite_abi_referenced": false,
+    "direct_entry_return_adapter_calls": false,
+    "files": [
+      {
+        "name": "syscall_amd64_codegen-c35625b73df80f4e.ll",
+        "bytes": 11675631,
+        "sha256": "ac7f3f0f04a770392a2bbf3a7e6cc64dfacc78257b28bf811ecb1ef6e42ea96b"
+      }
+    ],
+    "entry_size": 72,
+    "marker_size": 0
+  }
+}

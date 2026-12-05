@@ -1,0 +1,14 @@
+{
+  "target": "x86_64-unknown-linux-musl",
+  "built_on": "aarch64-apple-darwin",
+  "uapi_oracle": "passed",
+  "sha256": {
+    "amd64-kvm-context": "b73d709117ef1c8cd869abaa679103d0faaacae625c99c41da9d1acb4da54fb5",
+    "amd64-kvm-runtime": "712e3f0061fe3542d1415e76423fc4a0bb38ae9ba2f3df8dbff46500ec24cd14",
+    "amd64-kvm-smoke": "a66b8da52960bc332710e919ea3142d716af58f68ede5fbfdee8898707b989d6",
+    "context.bin": "10c2fd6ced559fcba112a3630a11ac5ea36b015e15efaa2d0ccdf43627996364",
+    "run-tests.sh": "622d318de8a52b0b2e7544472e8683080b309fa842c656dfc662b79c850511b4",
+    "runtime-user.elf": "57d9fe74415fc928c65bbec3e515f0ce2693b9625f16216a8501701a027af1cb",
+    "smoke.bin": "24e00ad51fe978a0e1b86df2efe881edb476cf00063bb14a9147f92d65f4635f"
+  }
+}

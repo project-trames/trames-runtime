@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "amd64-kvm-context.S"
+.org 0x1600, 0x90
+    divq %rcx
+.org 0x1620, 0x90
+    .byte 0x66
+    ud2
+.org 0x1640, 0x90
+    cli
+.org 0x1660, 0x90
+    int3
+.org 0x1680, 0x90
+    nop
+.org 0x16a0, 0x90
+    movq (%rax), %rdx
+.org 0x16c0, 0x90
+    movq $0, (%rax)
+.org 0x16e0, 0x90
+    movw %ax, %ss
+.org 0x1700, 0x90
+    jmp *%rax
+.org 0x1780, 0x90
+    movq $39, %rax
+.org 0x17c0, 0x90
+    syscall
+    ud2

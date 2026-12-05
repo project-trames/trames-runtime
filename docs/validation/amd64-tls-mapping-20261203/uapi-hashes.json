@@ -1,0 +1,7 @@
+{
+  "x86_64-linux-android/asm/prctl.h": "bb6daf8a7f18bc236694f54b6cd83b4c7adc8dfaa8b454a7f391a729371a5fa6",
+  "x86_64-linux-android/asm/unistd_64.h": "353e7a6d34b84183845c5881970641c2f4c1506e0cd660711a17f61624d9aa19",
+  "x86_64-linux-android/asm/mman.h": "414627a9233ac03bbd58d5e3c72cb8d354d3a4c23fdc0de87c23bfd3c2482337",
+  "linux/mman.h": "704550866f0e30fd6e8aad6f824ee6d405fd1718aeedc325d0770637d9b9951e",
+  "asm-generic/mman-common.h": "2935a2f2a04d9255455226c9f9133031df942e426aecf2df351253d75cfc835f"
+}

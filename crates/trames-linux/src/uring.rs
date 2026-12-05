@@ -12,6 +12,8 @@ use trames_vfs::{
     Errno, Uring, UringFileView, UringRequest, UringSqe, UringState, URING_CQES, URING_MAX_ENTRIES,
     URING_OPS, URING_SQ_ARRAY,
 };
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_tests;
 pub(crate) mod buffers;
 pub(crate) mod execute;
 pub(crate) mod input;
@@ -123,7 +125,11 @@ impl Linux {
         self.uring_clock = started;
     }
 
-    pub(crate) fn uring_setup(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    pub(crate) fn uring_setup(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl trames_memory::CpuMemory,
+    ) -> Result<u64> {
         let (entries, cq_entries, output) = setup_parameters(a, memory)?;
         self.vfs
             .uring_create_with_output(entries, cq_entries, || {
@@ -131,20 +137,28 @@ impl Linux {
             })
             .map(|(fd, _)| fd as u64)
     }
-    pub(crate) fn uring_register(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
+    pub(crate) fn uring_register(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl trames_memory::CpuMemory,
+    ) -> Result<u64> {
         let ring = self.vfs.uring(a[0] as u32)?;
         register(&ring, a, memory, |fd| Some(self.vfs.retain_uring_file(fd)))
             .expect("owner has original Files and pin authority")
     }
 
-    pub fn uring_enter_deadline(&self, a: [u64; 6], memory: &Memory) -> Result<Option<Instant>> {
+    pub fn uring_enter_deadline(
+        &self,
+        a: [u64; 6],
+        memory: &impl trames_memory::CpuMemory,
+    ) -> Result<Option<Instant>> {
         time::enter_deadline(a, memory, self.uring_clock)
     }
 
     pub fn uring_enter(
         &mut self,
         a: [u64; 6],
-        memory: &mut Memory,
+        memory: &mut impl trames_memory::CpuMemory,
         saved: Option<u32>,
         task: u32,
     ) -> Result<(u32, bool)> {
@@ -163,7 +177,7 @@ impl Linux {
         &mut self,
         ring: Arc<Uring>,
         a: [u64; 6],
-        memory: &mut Memory,
+        memory: &mut impl trames_memory::CpuMemory,
         saved: Option<u32>,
         task: u32,
     ) -> Result<(u32, bool)> {
@@ -292,7 +306,12 @@ impl Linux {
         state.post(request, Ok(result), flags, terminal);
     }
 
-    fn progress_ring(&mut self, ring: &Arc<Uring>, memory: &mut Memory, task: u32) -> bool {
+    fn progress_ring(
+        &mut self,
+        ring: &Arc<Uring>,
+        memory: &mut impl trames_memory::CpuMemory,
+        task: u32,
+    ) -> bool {
         use crate::direct::uring::RingOps;
         let before = {
             let state = ring.state.lock().unwrap();
@@ -324,7 +343,11 @@ impl Linux {
     }
     /// Existing joined scheduling checkpoints drive only rings with accepted
     /// requests. No SQPOLL, new thread, timer bus or per-operation RPC is added.
-    pub fn progress_uring(&mut self, memory: &mut Memory, task: u32) -> bool {
+    pub fn progress_uring(
+        &mut self,
+        memory: &mut impl trames_memory::CpuMemory,
+        task: u32,
+    ) -> bool {
         let mut changed = false;
         let owner = memory.instruction_identity().0;
         let scope = self
@@ -697,6 +720,20 @@ pub(crate) fn register(
     }
 }
 
+/// Native SQE open bits enter the same canonical VFS format as syscall open.
+/// The default ARM graph compiles to the original identity operation.
+#[inline(always)]
+pub(crate) fn open_flags(flags: u32) -> u32 {
+    #[cfg(feature = "guest-amd64")]
+    {
+        crate::abi::open_flags(flags)
+    }
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        flags
+    }
+}
+
 /// Shared one-time SQE metadata import. Ordinary data bytes remain execution-time
 /// accesses; no guest pointer, vector table or sockaddr is re-read after parking.
 #[allow(clippy::too_many_arguments)] // One accepted SQE plus original source/import context.
@@ -810,7 +847,12 @@ pub(crate) fn import_request(
     if matches!(s.opcode(), 4 | 5) {
         let index = u16::from_le_bytes(s.0[40..42].try_into().unwrap()) as usize;
         match state.buffer(index) {
-            Some(buffer) if buffer.range(s.address(), s.length() as usize).is_ok() => {
+            Some(buffer)
+                if memory
+                    .check_user_range(s.address(), s.length() as usize)
+                    .is_ok()
+                    && buffer.range(s.address(), s.length() as usize).is_ok() =>
+            {
                 request.buffer = Some(buffer)
             }
             _ => request.error = Some(Errno(14)),
@@ -848,8 +890,11 @@ pub(crate) fn import_request(
             Err(e) => request.error = Some(e),
         }
     }
+    if s.opcode() == 18 {
+        request.how = Some((open_flags(s.op_flags()), s.length(), 0));
+    }
     if s.opcode() == 28 {
-        let how = Linux::decode_open_how(memory, s.offset(), s.length() as u64);
+        let how = Linux::decode_open_how_with(memory, s.offset(), s.length() as u64, open_flags);
         match how {
             Ok(how) => request.how = Some(how),
             Err(e) => request.error = Some(e),

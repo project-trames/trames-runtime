@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux process-entry ABI shared by interpreter and hardware execution.
-use trames_elf::LoadedElf;
+use std::marker::PhantomData;
+use trames_elf::{LoadedElf, LoadedElfFor};
 use trames_execution::Features;
+use trames_execution::{Aarch64Abi, ExecutionArchitecture, X86_64Abi};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[cfg(test)]
 #[path = "image_resource_tests.rs"]
@@ -46,6 +48,32 @@ fn push_string(
     writes.push((*cursor, bytes));
     Ok(*cursor)
 }
+/// Architecture-specific auxv and signal trampoline. No architecture field is stored.
+pub trait ProcessAbi: ExecutionArchitecture {
+    fn capabilities(features: Self::Features) -> (u64, u64, Option<u64>);
+    const SIGRETURN: &'static [u8];
+}
+impl ProcessAbi for Aarch64Abi {
+    fn capabilities(f: Features) -> (u64, u64, Option<u64>) {
+        (
+            f.hwcap,
+            f.hwcap2,
+            (f.hwcap2 & (1 << 23) != 0).then_some(trames_execution::SME_SIGNAL_STACK_MIN),
+        )
+    }
+    const SIGRETURN: &'static [u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+}
+/// Baseline x87/SSE2 only; do not advertise XSAVE/AVX/CET until their signal state exists.
+pub use trames_execution::X86_64Features;
+impl ProcessAbi for X86_64Abi {
+    fn capabilities(_: X86_64Features) -> (u64, u64, Option<u64>) {
+        (0, 0, Some(2048))
+    }
+    // mov $15, %eax; syscall; ud2. x86 handlers must supply SA_RESTORER.
+    const SIGRETURN: &'static [u8] = &[0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b];
+}
+pub type InitialStack = InitialStackFor<Aarch64Abi>;
+#[allow(clippy::too_many_arguments)]
 pub fn build_initial_stack(
     elf: &mut LoadedElf,
     argv: &[Vec<u8>],
@@ -55,7 +83,27 @@ pub fn build_initial_stack(
     extra_auxv: &[(u64, u64)],
     exec_filename: Option<&[u8]>,
 ) -> Result<u64, ImageError> {
-    let mut stack = InitialStack::new(
+    build_initial_stack_for::<Aarch64Abi>(
+        elf,
+        argv,
+        envp,
+        credentials,
+        features,
+        extra_auxv,
+        exec_filename,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn build_initial_stack_for<A: ProcessAbi>(
+    elf: &mut LoadedElfFor<A>,
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
+    credentials: &trames_vfs::Credentials,
+    features: A::Features,
+    extra_auxv: &[(u64, u64)],
+    exec_filename: Option<&[u8]>,
+) -> Result<u64, ImageError> {
+    let mut stack = InitialStackFor::<A>::new(
         elf,
         argv,
         envp,
@@ -90,7 +138,8 @@ pub fn build_initial_stack(
 
 /// One unpublished initial stack. Entropy, pointers and completed physical
 /// page writes remain the originals when allocation pressure suspends exec.
-pub struct InitialStack {
+pub struct InitialStackFor<A: ProcessAbi> {
+    abi: PhantomData<A>,
     writes: Vec<(u64, Vec<u8>)>,
     index: usize,
     written: usize,
@@ -100,14 +149,14 @@ pub struct InitialStack {
     resources: trames_memory::CgroupMemoryContext,
     sp: u64,
 }
-impl InitialStack {
+impl<A: ProcessAbi> InitialStackFor<A> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        elf: &LoadedElf,
+        elf: &LoadedElfFor<A>,
         argv: &[Vec<u8>],
         envp: &[Vec<u8>],
         credentials: &trames_vfs::Credentials,
-        features: Features,
+        features: A::Features,
         extra_auxv: &[(u64, u64)],
         exec_filename: Option<&[u8]>,
     ) -> Result<Self, ImageError> {
@@ -146,19 +195,20 @@ impl InitialStack {
         let env_end = environment
             .last()
             .map_or(arg_end, |last| last + envp.last().unwrap().len() as u64 + 1);
-        let platform = push_string(&mut writes, &mut cursor, b"aarch64")?;
+        let platform = push_string(&mut writes, &mut cursor, A::NAME.as_bytes())?;
         cursor -= 16;
         let mut entropy = [0; 16];
         crate::fill_entropy(&mut entropy)
             .map_err(|_| ImageError::Arguments("host entropy source unavailable"))?;
         writes.push((cursor, entropy.to_vec()));
         // Static Linux auxv, including real host entropy for the guest stack guard.
+        let (hwcap, hwcap2, min_stack) = A::capabilities(features);
         let mut auxv = vec![
             (6u64, PAGE_SIZE),
             (17, 100),      // AT_CLKTCK: the same Linux USER_HZ used by /proc stat.
             (15, platform), // AT_PLATFORM points into the new image.
-            (16, features.hwcap),
-            (26, features.hwcap2),
+            (16, hwcap),
+            (26, hwcap2),
             (27, 28), // AT_RSEQ_FEATURE_SIZE: through mm_cid.
             (28, 32), // AT_RSEQ_ALIGN.
             (9, elf.entry),
@@ -171,8 +221,8 @@ impl InitialStack {
             (31, execfn.unwrap_or(arguments[0])),
             (25, cursor),
         ];
-        if features.hwcap2 & (1 << 23) != 0 {
-            auxv.push((51, trames_execution::SME_SIGNAL_STACK_MIN));
+        if let Some(min_stack) = min_stack {
+            auxv.push((51, min_stack));
         }
         if let Some(phdr) = elf.phdr {
             auxv.extend([(3, phdr), (4, 56), (5, elf.phnum as u64)]);
@@ -208,6 +258,7 @@ impl InitialStack {
         }
         writes.push((sp, bytes));
         Ok(Self {
+            abi: PhantomData,
             writes,
             index: 0,
             written: 0,
@@ -240,10 +291,7 @@ impl InitialStack {
             self.trampoline = 1;
         }
         if self.trampoline == 1 {
-            memory.write(
-                trampoline,
-                &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4],
-            )?;
+            memory.write(trampoline, A::SIGRETURN)?;
             self.trampoline = 2;
         }
         if self.trampoline == 2 {

@@ -716,6 +716,15 @@ struct Capture<'a, M> {
     scalar_address: Option<u64>,
 }
 impl<M: CpuMemory> CpuMemory for Capture<'_, M> {
+    #[inline(always)]
+    fn user_pointer(&self, address: u64) -> u64 {
+        self.reader.user_pointer(address)
+    }
+    #[inline(always)]
+    fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
+        self.reader.check_user_range(address, len)
+    }
+
     fn mapped_at_or_after(&self, address: u64) -> bool {
         self.reader.mapped_at_or_after(address)
     }

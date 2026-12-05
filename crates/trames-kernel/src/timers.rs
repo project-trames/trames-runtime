@@ -19,8 +19,21 @@ use std::{
 use trames_memory::CpuMemory;
 use trames_vfs::{Errno, PidNamespace};
 
+/// Internal operation selected by the AMD64 syscall frontend, not a wire ID.
+pub const ALARM: u32 = u32::MAX - 2;
 pub fn timer_call(number: u32) -> bool {
-    matches!(number, 102 | 103 | 107..=111)
+    matches!(number, 102 | 103 | 107..=111) || (cfg!(feature = "guest-amd64") && number == ALARM)
+}
+#[cfg(feature = "guest-amd64")]
+fn alarm_remaining(left: Duration) -> u64 {
+    // Linux alarm_setitimer rounds to the nearest second, but a nonzero
+    // subsecond remainder must never report zero. The result is unsigned int.
+    u64::from(
+        (left.as_secs()
+            + u64::from(
+                (left.as_secs() == 0 && !left.is_zero()) || left.subsec_nanos() >= 500_000_000,
+            )) as u32,
+    )
 }
 pub trait TimerWake: Send + Sync {
     fn timers_changed(&self);
@@ -406,6 +419,24 @@ impl Timers {
         directory: &IoDirectory,
         namespace: &PidNamespace,
     ) -> Result<call::Prepared, Errno> {
+        #[cfg(feature = "guest-amd64")]
+        let alarm = matches!(input, call::Input::Alarm(_));
+        #[cfg(feature = "guest-amd64")]
+        let (number, a, input) = match input {
+            call::Input::Alarm(seconds) => (
+                103,
+                [0; 6],
+                call::Input::Interval(Some((
+                    Duration::ZERO,
+                    Duration::from_secs(u64::from(seconds)),
+                ))),
+            ),
+            input => (number, a, input),
+        };
+        #[cfg(feature = "guest-amd64")]
+        let mut value = 0;
+        #[cfg(not(feature = "guest-amd64"))]
+        let value = 0;
         let tgid = caller.tgid();
         let mut output = crate::user_copy::Output::default();
         match input {
@@ -481,6 +512,13 @@ impl Timers {
                         if state.deleted {
                             return Err(Errno(22));
                         }
+                        #[cfg(feature = "guest-amd64")]
+                        if alarm {
+                            let left = state.deadline.map_or(Duration::ZERO, |deadline| {
+                                deadline.saturating_duration_since(self.monotonic().now())
+                            });
+                            value = alarm_remaining(left);
+                        }
                         if let Some(address) = address {
                             export(
                                 &mut output,
@@ -510,6 +548,8 @@ impl Timers {
                     }
                 }
             }
+            #[cfg(feature = "guest-amd64")]
+            call::Input::Alarm(_) => unreachable!("scalar alarm normalized to ITIMER_REAL"),
             call::Input::Create(event) => {
                 let clock = a[0] as u32;
                 if clock > 3 {
@@ -568,7 +608,7 @@ impl Timers {
                             output,
                             create: None,
                             value: state.overrun as u64,
-                        })
+                        });
                     }
                     111 => {
                         self.retire(id, &timer, &mut state);
@@ -646,7 +686,7 @@ impl Timers {
         Ok(call::Prepared {
             output,
             create: None,
-            value: 0,
+            value,
         })
     }
 }

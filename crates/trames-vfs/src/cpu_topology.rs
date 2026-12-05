@@ -3,6 +3,9 @@
 
 pub(super) const FILES: &[&str] = &[
     "core_id",
+    "die_id",
+    "die_cpus",
+    "die_cpus_list",
     "cluster_id",
     "physical_package_id",
     "core_cpus",
@@ -30,15 +33,15 @@ pub(super) fn value(cpu: usize, count: usize, name: &[u8]) -> Option<String> {
         b"core_id" | b"thread_siblings_list" | b"core_cpus_list" => {
             return Some(format!("{cpu}\n"))
         }
-        b"physical_package_id" | b"cluster_id" => return Some("0\n".into()),
-        b"core_siblings_list" | b"package_cpus_list" | b"cluster_cpus_list" => {
+        b"physical_package_id" | b"cluster_id" | b"die_id" => return Some("0\n".into()),
+        b"core_siblings_list" | b"package_cpus_list" | b"cluster_cpus_list" | b"die_cpus_list" => {
             return Some(list(count))
         }
         _ => {}
     }
     let single = match name {
         b"thread_siblings" | b"core_cpus" => true,
-        b"package_cpus" | b"core_siblings" | b"cluster_cpus" => false,
+        b"package_cpus" | b"core_siblings" | b"cluster_cpus" | b"die_cpus" => false,
         _ => return None,
     };
     use std::fmt::Write;
@@ -73,6 +76,9 @@ mod tests {
             (32, 33, "core_cpus", "00000001,00000000\n"),
             (0, 33, "cluster_cpus", "00000001,ffffffff\n"),
             (63, 64, "core_siblings", "ffffffff,ffffffff\n"),
+            (32, 33, "die_cpus", "00000001,ffffffff\n"),
+            (32, 33, "die_cpus_list", "0-32\n"),
+            (32, 33, "die_id", "0\n"),
         ] {
             assert_eq!(value(cpu, count, name.as_bytes()).unwrap(), expected);
         }

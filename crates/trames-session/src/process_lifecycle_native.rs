@@ -53,7 +53,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.signals.io.proc_view.begin_accounting(began, slot);
             let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let a = [job.work.cpu.x(0), job.work.cpu.x(1), job.work.cpu.x(2)];
+            let a = crate::profile::native_arguments(&job.work.cpu);
             // A changed backing may invalidate a stub observation. Retry before
             // effects with the same bounded rule as solo execution; an unstable
             // entry becomes its original guest fault, never an owner handoff.
@@ -86,9 +86,12 @@ impl<C: Cpu> Lifecycle<C> {
             }
             match attempt {
                 crate::gpu::Attempt::Complete(Ok(value)) => {
-                    job.work.cpu.set_x(0, value.value);
-                    job.work.cpu.set_x(1, u64::from(value.fallback));
-                    job.work.cpu.set_pc(pc + 4);
+                    crate::profile::complete_native(
+                        &mut job.work.cpu,
+                        pc,
+                        value.value,
+                        value.fallback,
+                    );
                     job.stats.instructions += 1;
                 }
                 crate::gpu::Attempt::Blocked(pending) => {
@@ -161,7 +164,7 @@ fn invoke<C: Cpu>(
         if !accelerated(p, key, module) {
             return crate::gpu::Attempt::Complete(Err(Error::InvalidEntry));
         }
-        match registry.authorize_stateful(&p.memory, pc, module, function) {
+        match crate::profile::authorize_native(registry, &p.memory, pc, module, function) {
             Err(Error::Checkpoint) => return crate::gpu::Attempt::Checkpoint,
             Err(error) => return crate::gpu::Attempt::Complete(Err(error)),
             Ok(()) => {}
@@ -203,7 +206,7 @@ fn invoke<C: Cpu>(
                 let Some(authority) = &work.audio else {
                     return crate::gpu::Attempt::Complete(Err(Error::InvalidEntry));
                 };
-                crate::devices::audio(
+                crate::devices::audio_for_guest(
                     &authority.context,
                     Some(&authority.events),
                     &mut p.memory,
@@ -233,7 +236,6 @@ mod tests {
     use crate::workers::{Control, Event};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use trames_cpu::Cpu;
-    use trames_engine::Cpu as _;
     use trames_memory::CpuMemory;
     use trames_memory::{MemoryError, PageBacking, Permissions, PAGE_SIZE};
 

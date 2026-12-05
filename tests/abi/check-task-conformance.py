@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run scoped session regressions against this Runtime checkout alone.
+
+The existing ARM interpreter supplies the test CPU, exactly as the product's
+kernel-conformance target does. This neither executes amd64 nor changes pins.
+"""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--out', type=Path, required=True, help='temporary harness directory')
+parser.add_argument('--filter', action='append', help='repeat for several scoped runs')
+args = parser.parse_args()
+root = Path(__file__).resolve().parents[2]
+out = args.out.resolve()
+out.mkdir(parents=True, exist_ok=True)
+manifest = (root / 'crates/trames-session/Cargo.toml').read_text()
+blocks = []
+for section in ['dependencies', 'dev-dependencies']:
+    match = re.search(r'^\[' + section + r'\]\n(.*?)(?=^\[|\Z)', manifest, re.M | re.S)
+    blocks.append(match[1])
+dependencies = re.sub(r'path = "([^"]+)"',
+                      lambda m: 'path = "' + str((root / 'crates/trames-session' / m[1]).resolve()) + '"',
+                      '\n'.join(blocks))
+(out / 'Cargo.toml').write_text(f'''[package]
+name = "trames-amd64-task-conformance"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[workspace]
+[lib]
+path = "{root}/crates/trames-session/src/lib.rs"
+[dependencies]
+{dependencies}
+trames-cpu = {{ package = "trames-interpreter", path = "{root}/crates/trames-interpreter" }}
+trames-bridge = {{ path = "{root}/crates/trames-bridge" }}
+serde_json = "1.0"
+[patch.crates-io]
+smoltcp = {{ path = "{root}/vendor/smoltcp" }}
+wayland-backend = {{ path = "{root}/vendor/wayland-backend" }}
+''')
+(out / 'build.rs').write_text('''fn main() {
+    println!("cargo:rustc-cfg=trames_interpreter_conformance");
+    println!("cargo:rustc-check-cfg=cfg(trames_interpreter_conformance)");
+}
+''')
+common = ['--offline', '--manifest-path', str(out / 'Cargo.toml')]
+if not (out / 'Cargo.lock').exists():
+    subprocess.run(['cargo', 'generate-lockfile', *common], cwd=root, check=True)
+for selected in args.filter or ['process::birth::tests']:
+    subprocess.run(['cargo', 'test', '--locked', *common, '--lib', selected], cwd=root, check=True)

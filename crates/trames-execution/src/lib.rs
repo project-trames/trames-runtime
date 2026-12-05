@@ -2,6 +2,17 @@
 //! Architectural state at kernel/executor boundaries; no decoder or host VM.
 #![no_std]
 
+mod syscall;
+pub use syscall::{Aarch64Abi, GuestAbi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
+mod syscall_registers;
+pub use syscall_registers::{SyscallRegisters, X86_64RegisterFile};
+mod task;
+pub use task::CloneRegisters;
+mod context;
+pub use context::{ArchitecturalState, ExecutionArchitecture, X86_64Features};
+mod exception;
+pub use exception::{ArchitecturalException, X86_64Exception};
+
 /// Original per-thread user addresses at the kernel/executor boundary. A
 /// snapshot retains this object; it never copies mutable exit registration.
 #[derive(Default)]
@@ -252,3 +263,6 @@ mod sme_tests {
         assert_eq!(c.on_exec, None);
     }
 }
+
+mod x86_64;
+pub use x86_64::{X86_64FpState, X86_64UserState};

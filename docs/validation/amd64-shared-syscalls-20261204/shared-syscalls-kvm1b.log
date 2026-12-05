@@ -1,0 +1,17 @@
+Running as unit: trames-amd64-shared-kvm1b-20261204.service; invocation ID: 5729e65b4d8e46559bd68ed633c7e2ca
+exit=Exit { code: 1, instructions: 0 } syscalls=63 stdout=files ok
+ipc ok
+aio ok
+ stderr=line 111: S(148,0,&interval,0,0,0,0)==0: errno=38 (Function not implemented)
+
+
+thread 'main' (1675454) panicked at crates/trames-kvm/examples/amd64-shared-syscalls.rs:39:5:
+assertion `left == right` failed
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Finished with result: exit-code
+Main processes terminated with: code=exited, status=101/n/a
+Service runtime: 101ms
+CPU time consumed: 83ms
+Memory peak: 4.6M (swap: 0B)

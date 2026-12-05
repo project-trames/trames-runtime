@@ -20,24 +20,24 @@ def canonical(label):
     return label
 
 
-def value(node):
+def value(node, architecture="arm64"):
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.List, ast.Tuple)):
-        return [value(n) for n in node.elts]
+        return [value(n, architecture) for n in node.elts]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return value(node.left) + value(node.right)
+        return value(node.left, architecture) + value(node.right, architecture)
     if isinstance(node, ast.Name) and node.id in ('gbenchmark', 'gbenchmark_internal'):
         return '@benchmark'
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         name = node.func.id
-        kwargs = {k.arg: value(k.value) for k in node.keywords}
+        kwargs = {k.arg: value(k.value, architecture) for k in node.keywords}
         if name == 'select_arch':
-            if 'arm64' in kwargs:
-                return kwargs['arm64']
+            if architecture in kwargs:
+                return kwargs[architecture]
             if 'default' in kwargs:
                 return kwargs['default']
-            raise ValueError('No upstream ARM64 selection')
+            raise ValueError('No upstream ' + architecture + ' selection')
         if name == 'select_system':
             return kwargs.get('linux', ['__linux__'])
         if name == 'select_gtest':
@@ -47,7 +47,8 @@ def value(node):
     raise ValueError('Unsupported upstream expression: ' + ast.dump(node)[:180])
 
 
-def rules(source):
+def rules(source, architecture="arm64"):
+    parse = lambda node: value(node, architecture)
     found = {}
     for package in PACKAGES:
         for stmt in ast.parse((source / package / 'BUILD').read_text()).body:
@@ -57,20 +58,22 @@ def rules(source):
             if not isinstance(call.func, ast.Name) or call.func.id not in ('cc_binary', 'cc_library', 'sh_binary', 'genrule'):
                 continue
             fields = {k.arg: k.value for k in call.keywords}
-            name = value(fields['name'])
+            name = parse(fields['name'])
             found['//' + package + ':' + name] = dict(kind=call.func.id, package=package, name=name, fields=fields)
             if call.func.id == 'genrule' and package == 'test/syscalls/linux/rseq' and name == 'rseq_binary':
                 # Bazel exposes this generated output as the package's default
                 # target. Preserve that exact upstream runfile identity.
-                if value(fields['outs']) != ['rseq']:
+                if parse(fields['outs']) != ['rseq']:
                     raise ValueError('Unexpected pinned rseq outputs')
                 found['//' + package + ':rseq'] = found['//' + package + ':' + name]
     return found
 
 
-def generate(source, destination):
+def generate(source, destination, architecture="arm64"):
+    if architecture not in ("arm64", "amd64"): raise ValueError("Unsupported architecture")
+    parse = lambda node: value(node, architecture)
     source, destination = Path(source), Path(destination)
-    nodes = rules(source)
+    nodes = rules(source, architecture)
     objects = {}
     lines = ['add_library(gvisor_test_main STATIC "${GVISOR_SOURCE}/test/util/test_main.cc")']
     suites, blocked, helpers = [], [], {}
@@ -92,7 +95,7 @@ def generate(source, destination):
         node = nodes[label]
         if node['kind'] == 'genrule':
             raise ValueError('Generated dependency is not a C++ library: ' + label)
-        fields = {k: value(n) for k, n in node['fields'].items() if k in ('srcs', 'deps', 'data', 'malloc', 'defines')}
+        fields = {k: parse(n) for k, n in node['fields'].items() if k in ('srcs', 'deps', 'data', 'malloc', 'defines')}
         if node['kind'] == 'sh_binary':
             return set(), set(), [(label, node, fields)]
         srcs = {node['package'] + '/' + p for p in fields.get('srcs', []) if p.endswith(('.cc', '.c', '.S'))}
@@ -131,9 +134,9 @@ def generate(source, destination):
 
     def executable(label, target, selected):
         srcs, libraries, data = resolve(label)
-        direct = value(nodes[label]['fields'].get('srcs', ast.List(elts=[])))
+        direct = parse(nodes[label]['fields'].get('srcs', ast.List(elts=[])))
         if not any(p.endswith(('.cc', '.c', '.S')) for p in direct):
-            raise ValueError('No upstream source for ARM64')
+            raise ValueError('No upstream source for ' + architecture)
         needs_main = 'test/util/test_main.cc' in srcs
         srcs.discard('test/util/test_main.cc')
         lines.append('add_executable(' + target + ' ' + ' '.join(objects_for(srcs)) + ')')
@@ -167,7 +170,7 @@ def generate(source, destination):
         done.add(label)
         node = nodes[label]
         if node['kind'] == 'sh_binary':
-            srcs = value(node['fields']['srcs'])
+            srcs = parse(node['fields']['srcs'])
             if len(srcs) != 1:
                 raise ValueError('Expected one shell runfile')
             assets.append(dict(path=node['package']+'/'+node['name'], source=node['package']+'/'+srcs[0]))
@@ -175,7 +178,7 @@ def generate(source, destination):
             executable(label, node['name'], False)
             assets.append(dict(path=node['package']+'/'+node['name'], target=node['name']))
         elif node['kind'] == 'genrule' and node['package'] == 'test/syscalls/linux/rseq' and node['name'] == 'rseq_binary':
-            inputs = value(node['fields']['srcs'])
+            inputs = parse(node['fields']['srcs'])
             required = {'critical.h', 'critical_amd64.S', 'critical_arm64.S', 'rseq.cc',
                         'syscalls.h', 'start_amd64.S', 'start_arm64.S', 'test.h', 'types.h', 'uapi.h'}
             if set(inputs) != required:
@@ -190,8 +193,8 @@ def generate(source, destination):
             # the selected C++ toolchain. No test/main/allocator/libc is linked.
             lines.extend([
                 'add_custom_command(OUTPUT "' + output + '"',
-                '  COMMAND "${CMAKE_CXX_COMPILER}" "-I${GVISOR_SOURCE}" -Wall -Werror -O2 -std=c++17 -static -nostdlib -ffreestanding -fno-exceptions -fno-pie -no-pie',
-                '    "' + prefix + 'critical_arm64.S" "' + prefix + 'start_arm64.S" "' + prefix + 'rseq.cc" -o "' + output + '"',
+                '  COMMAND "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1} "-I${GVISOR_SOURCE}" -Wall -Werror -O2 -std=c++17 -static -nostdlib -ffreestanding -fno-exceptions -fno-pie -no-pie',
+                '    "' + prefix + 'critical_' + architecture + '.S" "' + prefix + 'start_' + architecture + '.S" "' + prefix + 'rseq.cc" -o "' + output + '"',
                 '  DEPENDS ' + ' '.join('"' + prefix + name + '"' for name in sorted(inputs)),
                 '  VERBATIM)',
                 'add_custom_target(' + target + '_build DEPENDS "' + output + '")',
@@ -202,7 +205,7 @@ def generate(source, destination):
         else:
             raise ValueError('Unsupported runfile kind: '+label)
         pending.extend(set(helpers)-done)
-    manifest = dict(schema_version=1, suites=suites, blocked=blocked, runfiles=assets, compatibility_compile_flags={'test/syscalls/linux/sticky.cc':['-U_FORTIFY_SOURCE']}, library_link_semantics='test_main uses normal lazy static archive extraction; test registration libraries retain their original alwayslink objects')
+    manifest = dict(schema_version=1, architecture=architecture, suites=suites, blocked=blocked, runfiles=assets, compatibility_compile_flags={'test/syscalls/linux/sticky.cc':['-U_FORTIFY_SOURCE']}, library_link_semantics='test_main uses normal lazy static archive extraction; test registration libraries retain their original alwayslink objects')
     destination.mkdir(parents=True, exist_ok=True)
     (destination/'expanded.cmake').write_text('\n'.join(lines)+'\n')
     (destination/'expanded.json').write_text(json.dumps(manifest, indent=2)+'\n')
@@ -214,6 +217,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--architecture', choices=['arm64','amd64'], default='arm64')
     args = parser.parse_args()
-    manifest = generate(args.source, args.output)
+    manifest = generate(args.source, args.output, args.architecture)
     print('Buildable groups:', len(manifest['suites']), 'Blocked:', len(manifest['blocked']))

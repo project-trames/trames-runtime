@@ -1,0 +1,2790 @@
+{
+  "schema_version": 1,
+  "cases": 14606,
+  "native_counts": {
+    "passed": 13764,
+    "skipped": 761,
+    "failed": 75,
+    "no_result": 2,
+    "timeout": 4
+  },
+  "trames_counts": {
+    "passed": 13893,
+    "not_applicable_guest_abi": 4,
+    "skipped": 526,
+    "failed": 147,
+    "invalid_result": 19,
+    "timeout": 17
+  },
+  "native_passed_cases": 13764,
+  "outcomes_on_native_passed": {
+    "passed": 13594,
+    "not_applicable_guest_abi": 4,
+    "failed": 120,
+    "invalid_result": 18,
+    "skipped": 14,
+    "timeout": 14
+  },
+  "strict_pass_fraction": 0.9876489392618425,
+  "groups": [
+    {
+      "name": "clock_nanosleep",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 14
+      }
+    },
+    {
+      "name": "32bit",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "not_applicable_guest_abi": 4
+      }
+    },
+    {
+      "name": "accept_bind",
+      "cases": 248,
+      "native": {
+        "passed": 248
+      },
+      "trames": {
+        "passed": 248
+      }
+    },
+    {
+      "name": "accept_bind_stream",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "access",
+      "cases": 19,
+      "native": {
+        "passed": 19
+      },
+      "trames": {
+        "passed": 19
+      }
+    },
+    {
+      "name": "affinity",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 14
+      }
+    },
+    {
+      "name": "aio",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 14
+      }
+    },
+    {
+      "name": "alarm",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "bad",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "bind",
+      "cases": 96,
+      "native": {
+        "passed": 96
+      },
+      "trames": {
+        "passed": 96
+      }
+    },
+    {
+      "name": "socket",
+      "cases": 10,
+      "native": {
+        "passed": 10
+      },
+      "trames": {
+        "passed": 10
+      }
+    },
+    {
+      "name": "socket_capability",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "bridge",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "brk",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "capabilities",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 14
+      }
+    },
+    {
+      "name": "chdir",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "chmod",
+      "cases": 19,
+      "native": {
+        "passed": 19
+      },
+      "trames": {
+        "passed": 19
+      }
+    },
+    {
+      "name": "chown",
+      "cases": 29,
+      "native": {
+        "passed": 29
+      },
+      "trames": {
+        "passed": 29
+      }
+    },
+    {
+      "name": "sticky",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "chroot",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "pivot_root",
+      "cases": 19,
+      "native": {
+        "passed": 18,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 18,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "clock_getres",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "clock_gettime",
+      "cases": 10,
+      "native": {
+        "passed": 9,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 9,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "concurrency",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "bind_external",
+      "cases": 8,
+      "native": {
+        "failed": 8
+      },
+      "trames": {
+        "failed": 8
+      }
+    },
+    {
+      "name": "connect_external",
+      "cases": 11,
+      "native": {
+        "failed": 11
+      },
+      "trames": {
+        "failed": 11
+      }
+    },
+    {
+      "name": "pipe_external",
+      "cases": 4,
+      "native": {
+        "failed": 4
+      },
+      "trames": {
+        "failed": 4
+      }
+    },
+    {
+      "name": "copy_file_range",
+      "cases": 25,
+      "native": {
+        "passed": 25
+      },
+      "trames": {
+        "passed": 23,
+        "failed": 2
+      }
+    },
+    {
+      "name": "creat",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "dev",
+      "cases": 17,
+      "native": {
+        "passed": 17
+      },
+      "trames": {
+        "passed": 17
+      }
+    },
+    {
+      "name": "dup",
+      "cases": 11,
+      "native": {
+        "passed": 10,
+        "failed": 1
+      },
+      "trames": {
+        "passed": 11
+      }
+    },
+    {
+      "name": "cgroup2_ebpf",
+      "cases": 39,
+      "native": {
+        "skipped": 39
+      },
+      "trames": {
+        "passed": 36,
+        "skipped": 3
+      }
+    },
+    {
+      "name": "epoll",
+      "cases": 24,
+      "native": {
+        "passed": 24
+      },
+      "trames": {
+        "passed": 24
+      }
+    },
+    {
+      "name": "eventfd",
+      "cases": 11,
+      "native": {
+        "passed": 8,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 8,
+        "skipped": 3
+      }
+    },
+    {
+      "name": "exceptions",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 10,
+        "invalid_result": 3,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "getcpu",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "getcpu_host",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "getrusage",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "exec_binary",
+      "cases": 49,
+      "native": {
+        "passed": 45,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 44,
+        "skipped": 4,
+        "failed": 1
+      }
+    },
+    {
+      "name": "exec",
+      "cases": 73,
+      "native": {
+        "passed": 71,
+        "failed": 2
+      },
+      "trames": {
+        "passed": 73
+      }
+    },
+    {
+      "name": "exit",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "fallocate",
+      "cases": 11,
+      "native": {
+        "passed": 11
+      },
+      "trames": {
+        "passed": 11
+      }
+    },
+    {
+      "name": "fault",
+      "cases": 1,
+      "native": {
+        "no_result": 1
+      },
+      "trames": {
+        "invalid_result": 1
+      }
+    },
+    {
+      "name": "fchdir",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "fcntl",
+      "cases": 97,
+      "native": {
+        "passed": 97
+      },
+      "trames": {
+        "passed": 56,
+        "failed": 41
+      }
+    },
+    {
+      "name": "flock",
+      "cases": 34,
+      "native": {
+        "passed": 34
+      },
+      "trames": {
+        "passed": 34
+      }
+    },
+    {
+      "name": "fork",
+      "cases": 26,
+      "native": {
+        "passed": 26
+      },
+      "trames": {
+        "passed": 26
+      }
+    },
+    {
+      "name": "fpsig_fork",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "fpsig_mut",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "fpsig_nested",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "fpstate_stop",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "sync_file_range",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "fsync",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "futex",
+      "cases": 67,
+      "native": {
+        "passed": 67
+      },
+      "trames": {
+        "passed": 67
+      }
+    },
+    {
+      "name": "getdents",
+      "cases": 38,
+      "native": {
+        "passed": 38
+      },
+      "trames": {
+        "passed": 38
+      }
+    },
+    {
+      "name": "getrandom",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "inotify",
+      "cases": 80,
+      "native": {
+        "skipped": 1,
+        "passed": 79
+      },
+      "trames": {
+        "skipped": 1,
+        "passed": 79
+      }
+    },
+    {
+      "name": "ioctl",
+      "cases": 42,
+      "native": {
+        "passed": 42
+      },
+      "trames": {
+        "passed": 41,
+        "failed": 1
+      }
+    },
+    {
+      "name": "iouring",
+      "cases": 26,
+      "native": {
+        "passed": 22,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 22,
+        "skipped": 4
+      }
+    },
+    {
+      "name": "iptables",
+      "cases": 38,
+      "native": {
+        "passed": 35,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 36,
+        "skipped": 2
+      }
+    },
+    {
+      "name": "ip6tables",
+      "cases": 22,
+      "native": {
+        "failed": 21,
+        "passed": 1
+      },
+      "trames": {
+        "passed": 22
+      }
+    },
+    {
+      "name": "itimer",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "kcov",
+      "cases": 6,
+      "native": {
+        "skipped": 6
+      },
+      "trames": {
+        "skipped": 6
+      }
+    },
+    {
+      "name": "keys",
+      "cases": 31,
+      "native": {
+        "passed": 31
+      },
+      "trames": {
+        "passed": 31
+      }
+    },
+    {
+      "name": "kill",
+      "cases": 12,
+      "native": {
+        "passed": 11,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 11,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "landlock_v1",
+      "cases": 23,
+      "native": {
+        "passed": 23
+      },
+      "trames": {
+        "passed": 23
+      }
+    },
+    {
+      "name": "landlock_v2",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "landlock_v3",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "landlock_v4",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "landlock_v5",
+      "cases": 2,
+      "native": {
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "landlock_v6",
+      "cases": 4,
+      "native": {
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "link",
+      "cases": 23,
+      "native": {
+        "passed": 20,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 20,
+        "skipped": 3
+      }
+    },
+    {
+      "name": "lseek",
+      "cases": 15,
+      "native": {
+        "passed": 15
+      },
+      "trames": {
+        "passed": 15
+      }
+    },
+    {
+      "name": "madvise",
+      "cases": 18,
+      "native": {
+        "passed": 18
+      },
+      "trames": {
+        "passed": 18
+      }
+    },
+    {
+      "name": "membarrier",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "mempolicy",
+      "cases": 9,
+      "native": {
+        "passed": 9
+      },
+      "trames": {
+        "passed": 9
+      }
+    },
+    {
+      "name": "mincore",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "mkdir",
+      "cases": 7,
+      "native": {
+        "passed": 7
+      },
+      "trames": {
+        "passed": 7
+      }
+    },
+    {
+      "name": "mknod",
+      "cases": 9,
+      "native": {
+        "passed": 7,
+        "failed": 2
+      },
+      "trames": {
+        "passed": 9
+      }
+    },
+    {
+      "name": "fifo",
+      "cases": 7,
+      "native": {
+        "passed": 7
+      },
+      "trames": {
+        "passed": 7
+      }
+    },
+    {
+      "name": "mlock",
+      "cases": 20,
+      "native": {
+        "passed": 20
+      },
+      "trames": {
+        "passed": 20
+      }
+    },
+    {
+      "name": "mmap_eternal",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "timeout": 1
+      }
+    },
+    {
+      "name": "mmap",
+      "cases": 119,
+      "native": {
+        "passed": 119
+      },
+      "trames": {
+        "passed": 118,
+        "failed": 1
+      }
+    },
+    {
+      "name": "mount",
+      "cases": 117,
+      "native": {
+        "passed": 113,
+        "skipped": 3,
+        "failed": 1
+      },
+      "trames": {
+        "passed": 117
+      }
+    },
+    {
+      "name": "mount_fd",
+      "cases": 41,
+      "native": {
+        "passed": 32,
+        "skipped": 5,
+        "failed": 4
+      },
+      "trames": {
+        "passed": 36,
+        "skipped": 5
+      }
+    },
+    {
+      "name": "mremap",
+      "cases": 34,
+      "native": {
+        "passed": 34
+      },
+      "trames": {
+        "passed": 34
+      }
+    },
+    {
+      "name": "msync",
+      "cases": 110,
+      "native": {
+        "passed": 110
+      },
+      "trames": {
+        "passed": 110
+      }
+    },
+    {
+      "name": "munmap",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "open",
+      "cases": 41,
+      "native": {
+        "passed": 41
+      },
+      "trames": {
+        "passed": 41
+      }
+    },
+    {
+      "name": "open_create",
+      "cases": 16,
+      "native": {
+        "passed": 16
+      },
+      "trames": {
+        "passed": 16
+      }
+    },
+    {
+      "name": "openat2",
+      "cases": 50,
+      "native": {
+        "passed": 49,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 49,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "overlay",
+      "cases": 74,
+      "native": {
+        "passed": 67,
+        "skipped": 7
+      },
+      "trames": {
+        "passed": 68,
+        "skipped": 6
+      }
+    },
+    {
+      "name": "packet_socket_dgram",
+      "cases": 15,
+      "native": {
+        "timeout": 1,
+        "passed": 10,
+        "skipped": 4
+      },
+      "trames": {
+        "timeout": 1,
+        "passed": 10,
+        "skipped": 4
+      }
+    },
+    {
+      "name": "packet_socket_raw",
+      "cases": 34,
+      "native": {
+        "passed": 32,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 32,
+        "skipped": 2
+      }
+    },
+    {
+      "name": "packet_socket",
+      "cases": 21,
+      "native": {
+        "passed": 21
+      },
+      "trames": {
+        "passed": 21
+      }
+    },
+    {
+      "name": "packet_mmap",
+      "cases": 13,
+      "native": {
+        "passed": 12,
+        "timeout": 1
+      },
+      "trames": {
+        "passed": 12,
+        "timeout": 1
+      }
+    },
+    {
+      "name": "pty",
+      "cases": 125,
+      "native": {
+        "passed": 123,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 123,
+        "skipped": 2
+      }
+    },
+    {
+      "name": "pty_root",
+      "cases": 1,
+      "native": {
+        "no_result": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "partial_bad_buffer",
+      "cases": 20,
+      "native": {
+        "passed": 20
+      },
+      "trames": {
+        "passed": 20
+      }
+    },
+    {
+      "name": "pause",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "personality",
+      "cases": 10,
+      "native": {
+        "passed": 9,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 9,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "ping_socket",
+      "cases": 37,
+      "native": {
+        "skipped": 37
+      },
+      "trames": {
+        "failed": 1,
+        "passed": 36
+      }
+    },
+    {
+      "name": "pipe",
+      "cases": 160,
+      "native": {
+        "passed": 156,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 95,
+        "timeout": 7,
+        "failed": 42,
+        "invalid_result": 12,
+        "skipped": 4
+      }
+    },
+    {
+      "name": "poll",
+      "cases": 25,
+      "native": {
+        "passed": 25
+      },
+      "trames": {
+        "passed": 25
+      }
+    },
+    {
+      "name": "ppoll",
+      "cases": 9,
+      "native": {
+        "passed": 9
+      },
+      "trames": {
+        "passed": 9
+      }
+    },
+    {
+      "name": "arch_prctl",
+      "cases": 15,
+      "native": {
+        "passed": 1,
+        "skipped": 14
+      },
+      "trames": {
+        "passed": 1,
+        "skipped": 14
+      }
+    },
+    {
+      "name": "prctl_setuid",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "pread64",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "preadv",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "preadv2",
+      "cases": 10,
+      "native": {
+        "passed": 10
+      },
+      "trames": {
+        "passed": 10
+      }
+    },
+    {
+      "name": "priority",
+      "cases": 19,
+      "native": {
+        "passed": 14,
+        "failed": 5
+      },
+      "trames": {
+        "passed": 19
+      }
+    },
+    {
+      "name": "proc",
+      "cases": 159,
+      "native": {
+        "passed": 156,
+        "skipped": 2,
+        "failed": 1
+      },
+      "trames": {
+        "passed": 155,
+        "skipped": 2,
+        "failed": 2
+      }
+    },
+    {
+      "name": "proc_isolated",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "proc_keys",
+      "cases": 3,
+      "native": {
+        "passed": 1,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "proc_net",
+      "cases": 26,
+      "native": {
+        "passed": 25,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 25,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "proc_pid_coredump",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "proc_pid_oomscore",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "proc_pid_smaps",
+      "cases": 4,
+      "native": {
+        "passed": 3,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 3,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "proc_pid_uid_gid_map",
+      "cases": 22,
+      "native": {
+        "passed": 18,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 22
+      }
+    },
+    {
+      "name": "pselect",
+      "cases": 11,
+      "native": {
+        "passed": 11
+      },
+      "trames": {
+        "passed": 11
+      }
+    },
+    {
+      "name": "ptrace",
+      "cases": 43,
+      "native": {
+        "passed": 42,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 36,
+        "failed": 6,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "pwrite64",
+      "cases": 11,
+      "native": {
+        "passed": 11
+      },
+      "trames": {
+        "passed": 11
+      }
+    },
+    {
+      "name": "pwritev2",
+      "cases": 11,
+      "native": {
+        "passed": 11
+      },
+      "trames": {
+        "passed": 11
+      }
+    },
+    {
+      "name": "raw_socket_hdrincl",
+      "cases": 15,
+      "native": {
+        "passed": 15
+      },
+      "trames": {
+        "passed": 15
+      }
+    },
+    {
+      "name": "raw_socket",
+      "cases": 155,
+      "native": {
+        "passed": 155
+      },
+      "trames": {
+        "passed": 155
+      }
+    },
+    {
+      "name": "raw_socket_icmp",
+      "cases": 20,
+      "native": {
+        "passed": 17,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 17,
+        "skipped": 3
+      }
+    },
+    {
+      "name": "read",
+      "cases": 8,
+      "native": {
+        "passed": 8
+      },
+      "trames": {
+        "passed": 8
+      }
+    },
+    {
+      "name": "readahead",
+      "cases": 8,
+      "native": {
+        "passed": 6,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 6,
+        "skipped": 2
+      }
+    },
+    {
+      "name": "readv",
+      "cases": 32,
+      "native": {
+        "passed": 32
+      },
+      "trames": {
+        "passed": 31,
+        "timeout": 1
+      }
+    },
+    {
+      "name": "readv_socket",
+      "cases": 23,
+      "native": {
+        "passed": 23
+      },
+      "trames": {
+        "passed": 23
+      }
+    },
+    {
+      "name": "rename",
+      "cases": 44,
+      "native": {
+        "passed": 44
+      },
+      "trames": {
+        "passed": 44
+      }
+    },
+    {
+      "name": "rlimits",
+      "cases": 7,
+      "native": {
+        "failed": 1,
+        "passed": 5,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 6,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "rseq",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 13,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "rtsignal",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "sched",
+      "cases": 14,
+      "native": {
+        "passed": 13,
+        "failed": 1
+      },
+      "trames": {
+        "passed": 14
+      }
+    },
+    {
+      "name": "sched_yield",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "passed": 1
+      }
+    },
+    {
+      "name": "seccomp",
+      "cases": 25,
+      "native": {
+        "passed": 21,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 19,
+        "skipped": 6
+      }
+    },
+    {
+      "name": "select",
+      "cases": 9,
+      "native": {
+        "passed": 9
+      },
+      "trames": {
+        "passed": 9
+      }
+    },
+    {
+      "name": "sendfile",
+      "cases": 22,
+      "native": {
+        "passed": 20,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 19,
+        "skipped": 2,
+        "failed": 1
+      }
+    },
+    {
+      "name": "sendfile_socket",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "setgid",
+      "cases": 21,
+      "native": {
+        "passed": 21
+      },
+      "trames": {
+        "passed": 21
+      }
+    },
+    {
+      "name": "setns",
+      "cases": 17,
+      "native": {
+        "passed": 17
+      },
+      "trames": {
+        "passed": 17
+      }
+    },
+    {
+      "name": "splice",
+      "cases": 29,
+      "native": {
+        "passed": 29
+      },
+      "trames": {
+        "passed": 25,
+        "failed": 4
+      }
+    },
+    {
+      "name": "sigaction",
+      "cases": 7,
+      "native": {
+        "passed": 7
+      },
+      "trames": {
+        "passed": 7
+      }
+    },
+    {
+      "name": "sigaltstack",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "sigreturn",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 1,
+        "invalid_result": 1
+      }
+    },
+    {
+      "name": "signalfd",
+      "cases": 19,
+      "native": {
+        "passed": 19
+      },
+      "trames": {
+        "passed": 19
+      }
+    },
+    {
+      "name": "sigprocmask",
+      "cases": 8,
+      "native": {
+        "passed": 8
+      },
+      "trames": {
+        "passed": 8
+      }
+    },
+    {
+      "name": "sigstop",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "sigtimedwait",
+      "cases": 11,
+      "native": {
+        "passed": 11
+      },
+      "trames": {
+        "passed": 11
+      }
+    },
+    {
+      "name": "socket_data_transfer_stress",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "timeout": 3
+      }
+    },
+    {
+      "name": "socket_stress",
+      "cases": 30,
+      "native": {
+        "passed": 30
+      },
+      "trames": {
+        "passed": 30
+      }
+    },
+    {
+      "name": "socket_abstract",
+      "cases": 1464,
+      "native": {
+        "passed": 1406,
+        "skipped": 58
+      },
+      "trames": {
+        "passed": 1406,
+        "skipped": 58
+      }
+    },
+    {
+      "name": "socket_abstract_non_blocking",
+      "cases": 18,
+      "native": {
+        "passed": 18
+      },
+      "trames": {
+        "passed": 18
+      }
+    },
+    {
+      "name": "socket_unix_dgram_local",
+      "cases": 648,
+      "native": {
+        "passed": 600,
+        "skipped": 48
+      },
+      "trames": {
+        "passed": 648
+      }
+    },
+    {
+      "name": "socket_unix_dgram_non_blocking",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "socket_unix_seqpacket_local",
+      "cases": 336,
+      "native": {
+        "passed": 312,
+        "skipped": 24
+      },
+      "trames": {
+        "passed": 336
+      }
+    },
+    {
+      "name": "socket_unix_stream",
+      "cases": 216,
+      "native": {
+        "passed": 216
+      },
+      "trames": {
+        "passed": 216
+      }
+    },
+    {
+      "name": "socket_unix_stream_listener_close",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "socket_ip_tcp_generic_loopback",
+      "cases": 805,
+      "native": {
+        "passed": 805
+      },
+      "trames": {
+        "passed": 793,
+        "failed": 12
+      }
+    },
+    {
+      "name": "socket_ip_tcp_udp_generic_loopback",
+      "cases": 24,
+      "native": {
+        "passed": 24
+      },
+      "trames": {
+        "passed": 24
+      }
+    },
+    {
+      "name": "socket_ip_tcp_loopback",
+      "cases": 318,
+      "native": {
+        "passed": 306,
+        "skipped": 12
+      },
+      "trames": {
+        "passed": 306,
+        "skipped": 12
+      }
+    },
+    {
+      "name": "socket_ip_tcp_loopback_non_blocking",
+      "cases": 24,
+      "native": {
+        "passed": 24
+      },
+      "trames": {
+        "passed": 24
+      }
+    },
+    {
+      "name": "socket_ip_udp_loopback",
+      "cases": 552,
+      "native": {
+        "passed": 536,
+        "skipped": 16
+      },
+      "trames": {
+        "passed": 536,
+        "skipped": 16
+      }
+    },
+    {
+      "name": "socket_ipv4_udp_unbound_external_networking",
+      "cases": 38,
+      "native": {
+        "passed": 38
+      },
+      "trames": {
+        "passed": 38
+      }
+    },
+    {
+      "name": "socket_ipv6_udp_unbound_external_networking",
+      "cases": 8,
+      "native": {
+        "failed": 4,
+        "passed": 4
+      },
+      "trames": {
+        "passed": 8
+      }
+    },
+    {
+      "name": "socket_bind_to_device",
+      "cases": 16,
+      "native": {
+        "passed": 16
+      },
+      "trames": {
+        "passed": 16
+      }
+    },
+    {
+      "name": "socket_bind_to_device_sequence",
+      "cases": 42,
+      "native": {
+        "passed": 42
+      },
+      "trames": {
+        "passed": 42
+      }
+    },
+    {
+      "name": "socket_bind_to_device_distribution",
+      "cases": 16,
+      "native": {
+        "passed": 16
+      },
+      "trames": {
+        "passed": 16
+      }
+    },
+    {
+      "name": "socket_ip_udp_loopback_non_blocking",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "socket_ipv4_udp_unbound_loopback",
+      "cases": 92,
+      "native": {
+        "passed": 88,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 88,
+        "skipped": 4
+      }
+    },
+    {
+      "name": "socket_ipv4_datagram_based_socket_unbound_loopback",
+      "cases": 96,
+      "native": {
+        "passed": 60,
+        "skipped": 36
+      },
+      "trames": {
+        "passed": 60,
+        "skipped": 36
+      }
+    },
+    {
+      "name": "socket_ipv6_unbound",
+      "cases": 16,
+      "native": {
+        "passed": 16
+      },
+      "trames": {
+        "passed": 16
+      }
+    },
+    {
+      "name": "socket_ipv6_udp_unbound_loopback",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "socket_ipv4_udp_unbound_loopback_nogotsan",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "socket_ipv4_udp_unbound_loopback_netlink",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "socket_ipv6_udp_unbound_loopback_netlink",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "socket_ip_unbound",
+      "cases": 84,
+      "native": {
+        "passed": 80,
+        "skipped": 4
+      },
+      "trames": {
+        "passed": 80,
+        "skipped": 4
+      }
+    },
+    {
+      "name": "socket_ip_unbound_netlink",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "socket_domain",
+      "cases": 636,
+      "native": {
+        "passed": 612,
+        "skipped": 24
+      },
+      "trames": {
+        "passed": 612,
+        "skipped": 24
+      }
+    },
+    {
+      "name": "socket_domain_non_blocking",
+      "cases": 18,
+      "native": {
+        "passed": 18
+      },
+      "trames": {
+        "passed": 18
+      }
+    },
+    {
+      "name": "socket_filesystem",
+      "cases": 1464,
+      "native": {
+        "passed": 1406,
+        "skipped": 58
+      },
+      "trames": {
+        "passed": 1406,
+        "skipped": 58
+      }
+    },
+    {
+      "name": "socket_filesystem_non_blocking",
+      "cases": 18,
+      "native": {
+        "passed": 18
+      },
+      "trames": {
+        "passed": 18
+      }
+    },
+    {
+      "name": "socket_inet_loopback",
+      "cases": 558,
+      "native": {
+        "passed": 555,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 555,
+        "skipped": 3
+      }
+    },
+    {
+      "name": "socket_inet_loopback_nogotsan",
+      "cases": 4,
+      "native": {
+        "passed": 2,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 2,
+        "skipped": 2
+      }
+    },
+    {
+      "name": "socket_inet_loopback_isolated",
+      "cases": 166,
+      "native": {
+        "passed": 166
+      },
+      "trames": {
+        "passed": 166
+      }
+    },
+    {
+      "name": "socket_netlink",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "socket_netlink_route",
+      "cases": 120,
+      "native": {
+        "passed": 111,
+        "skipped": 9
+      },
+      "trames": {
+        "passed": 111,
+        "skipped": 9
+      }
+    },
+    {
+      "name": "socket_netlink_netfilter",
+      "cases": 268,
+      "native": {
+        "passed": 263,
+        "skipped": 5
+      },
+      "trames": {
+        "passed": 261,
+        "skipped": 7
+      }
+    },
+    {
+      "name": "socket_netlink_uevent",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "socket_stream_local",
+      "cases": 84,
+      "native": {
+        "passed": 84
+      },
+      "trames": {
+        "passed": 84
+      }
+    },
+    {
+      "name": "socket_stream_blocking_local",
+      "cases": 30,
+      "native": {
+        "passed": 30
+      },
+      "trames": {
+        "passed": 30
+      }
+    },
+    {
+      "name": "socket_stream_blocking_tcp",
+      "cases": 60,
+      "native": {
+        "passed": 60
+      },
+      "trames": {
+        "passed": 60
+      }
+    },
+    {
+      "name": "socket_stream_nonblock_local",
+      "cases": 6,
+      "native": {
+        "passed": 6
+      },
+      "trames": {
+        "passed": 6
+      }
+    },
+    {
+      "name": "socket_unix_unbound_dgram",
+      "cases": 52,
+      "native": {
+        "passed": 52
+      },
+      "trames": {
+        "passed": 52
+      }
+    },
+    {
+      "name": "socket_unix_unbound_abstract",
+      "cases": 60,
+      "native": {
+        "passed": 58,
+        "skipped": 2
+      },
+      "trames": {
+        "passed": 58,
+        "skipped": 2
+      }
+    },
+    {
+      "name": "socket_unix_unbound_filesystem",
+      "cases": 18,
+      "native": {
+        "passed": 18
+      },
+      "trames": {
+        "passed": 18
+      }
+    },
+    {
+      "name": "socket_blocking_local",
+      "cases": 18,
+      "native": {
+        "passed": 18
+      },
+      "trames": {
+        "passed": 18
+      }
+    },
+    {
+      "name": "socket_blocking_ip",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "socket_non_stream_blocking_local",
+      "cases": 25,
+      "native": {
+        "passed": 25
+      },
+      "trames": {
+        "passed": 25
+      }
+    },
+    {
+      "name": "socket_non_stream_blocking_udp",
+      "cases": 8,
+      "native": {
+        "passed": 8
+      },
+      "trames": {
+        "passed": 8
+      }
+    },
+    {
+      "name": "socket_unix_pair",
+      "cases": 913,
+      "native": {
+        "passed": 819,
+        "skipped": 94
+      },
+      "trames": {
+        "timeout": 1,
+        "passed": 818,
+        "skipped": 94
+      }
+    },
+    {
+      "name": "socket_unix_unbound_seqpacket",
+      "cases": 16,
+      "native": {
+        "passed": 16
+      },
+      "trames": {
+        "passed": 16
+      }
+    },
+    {
+      "name": "socket_unix_unbound_stream",
+      "cases": 208,
+      "native": {
+        "passed": 196,
+        "skipped": 12
+      },
+      "trames": {
+        "passed": 196,
+        "skipped": 12
+      }
+    },
+    {
+      "name": "socket_netdevice",
+      "cases": 7,
+      "native": {
+        "passed": 7
+      },
+      "trames": {
+        "passed": 7
+      }
+    },
+    {
+      "name": "stat",
+      "cases": 59,
+      "native": {
+        "passed": 59
+      },
+      "trames": {
+        "passed": 59
+      }
+    },
+    {
+      "name": "stat_times",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "statfs",
+      "cases": 9,
+      "native": {
+        "passed": 8,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 6,
+        "failed": 2,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "symlink",
+      "cases": 33,
+      "native": {
+        "passed": 33
+      },
+      "trames": {
+        "passed": 33
+      }
+    },
+    {
+      "name": "sync",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "sysfs_cpu_topology",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 1,
+        "failed": 3
+      }
+    },
+    {
+      "name": "sysinfo",
+      "cases": 10,
+      "native": {
+        "passed": 10
+      },
+      "trames": {
+        "passed": 10
+      }
+    },
+    {
+      "name": "syslog",
+      "cases": 2,
+      "native": {
+        "failed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "sysret",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 1,
+        "invalid_result": 2
+      }
+    },
+    {
+      "name": "tcp_socket",
+      "cases": 190,
+      "native": {
+        "passed": 190
+      },
+      "trames": {
+        "passed": 190
+      }
+    },
+    {
+      "name": "tgkill",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "time",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "skipped": 3,
+        "passed": 1
+      }
+    },
+    {
+      "name": "timerfd",
+      "cases": 28,
+      "native": {
+        "passed": 25,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 25,
+        "skipped": 3
+      }
+    },
+    {
+      "name": "timers",
+      "cases": 15,
+      "native": {
+        "passed": 14,
+        "timeout": 1
+      },
+      "trames": {
+        "passed": 15
+      }
+    },
+    {
+      "name": "tkill",
+      "cases": 3,
+      "native": {
+        "passed": 3
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "truncate",
+      "cases": 11,
+      "native": {
+        "passed": 11
+      },
+      "trames": {
+        "passed": 10,
+        "failed": 1
+      }
+    },
+    {
+      "name": "tuntap",
+      "cases": 25,
+      "native": {
+        "passed": 22,
+        "failed": 2,
+        "timeout": 1
+      },
+      "trames": {
+        "passed": 22,
+        "failed": 2,
+        "timeout": 1
+      }
+    },
+    {
+      "name": "tuntap_hostinet",
+      "cases": 1,
+      "native": {
+        "skipped": 1
+      },
+      "trames": {
+        "skipped": 1
+      }
+    },
+    {
+      "name": "udp_socket",
+      "cases": 164,
+      "native": {
+        "passed": 164
+      },
+      "trames": {
+        "passed": 164
+      }
+    },
+    {
+      "name": "udp_raw_socket",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "udp_bind",
+      "cases": 12,
+      "native": {
+        "passed": 12
+      },
+      "trames": {
+        "passed": 12
+      }
+    },
+    {
+      "name": "uidgid",
+      "cases": 26,
+      "native": {
+        "passed": 26
+      },
+      "trames": {
+        "passed": 25,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "uname",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "unlink",
+      "cases": 23,
+      "native": {
+        "passed": 23
+      },
+      "trames": {
+        "passed": 23
+      }
+    },
+    {
+      "name": "unshare",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "utimes",
+      "cases": 16,
+      "native": {
+        "passed": 16
+      },
+      "trames": {
+        "passed": 16
+      }
+    },
+    {
+      "name": "vdso",
+      "cases": 1,
+      "native": {
+        "passed": 1
+      },
+      "trames": {
+        "skipped": 1
+      }
+    },
+    {
+      "name": "vfork",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "wait",
+      "cases": 64,
+      "native": {
+        "passed": 64
+      },
+      "trames": {
+        "passed": 64
+      }
+    },
+    {
+      "name": "write",
+      "cases": 36,
+      "native": {
+        "passed": 36
+      },
+      "trames": {
+        "passed": 36
+      }
+    },
+    {
+      "name": "memory_accounting",
+      "cases": 1,
+      "native": {
+        "skipped": 1
+      },
+      "trames": {
+        "skipped": 1
+      }
+    },
+    {
+      "name": "network_namespace",
+      "cases": 10,
+      "native": {
+        "passed": 8,
+        "skipped": 1,
+        "failed": 1
+      },
+      "trames": {
+        "passed": 9,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "mq",
+      "cases": 19,
+      "native": {
+        "passed": 19
+      },
+      "trames": {
+        "passed": 19
+      }
+    },
+    {
+      "name": "semaphore",
+      "cases": 30,
+      "native": {
+        "passed": 30
+      },
+      "trames": {
+        "passed": 30
+      }
+    },
+    {
+      "name": "shm",
+      "cases": 27,
+      "native": {
+        "passed": 26,
+        "skipped": 1
+      },
+      "trames": {
+        "passed": 26,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "msgqueue",
+      "cases": 36,
+      "native": {
+        "passed": 36
+      },
+      "trames": {
+        "passed": 36
+      }
+    },
+    {
+      "name": "fadvise64",
+      "cases": 4,
+      "native": {
+        "passed": 4
+      },
+      "trames": {
+        "passed": 4
+      }
+    },
+    {
+      "name": "vdso_clock_gettime",
+      "cases": 2,
+      "native": {
+        "passed": 2
+      },
+      "trames": {
+        "passed": 2
+      }
+    },
+    {
+      "name": "vsyscall",
+      "cases": 1,
+      "native": {
+        "skipped": 1
+      },
+      "trames": {
+        "skipped": 1
+      }
+    },
+    {
+      "name": "proc_net_unix",
+      "cases": 9,
+      "native": {
+        "passed": 9
+      },
+      "trames": {
+        "passed": 9
+      }
+    },
+    {
+      "name": "memfd",
+      "cases": 21,
+      "native": {
+        "passed": 21
+      },
+      "trames": {
+        "passed": 21
+      }
+    },
+    {
+      "name": "proc_net_tcp",
+      "cases": 10,
+      "native": {
+        "passed": 10
+      },
+      "trames": {
+        "passed": 10
+      }
+    },
+    {
+      "name": "proc_net_udp",
+      "cases": 7,
+      "native": {
+        "passed": 7
+      },
+      "trames": {
+        "passed": 7
+      }
+    },
+    {
+      "name": "processes",
+      "cases": 8,
+      "native": {
+        "passed": 8
+      },
+      "trames": {
+        "passed": 7,
+        "timeout": 1
+      }
+    },
+    {
+      "name": "xattr",
+      "cases": 47,
+      "native": {
+        "passed": 44,
+        "skipped": 3
+      },
+      "trames": {
+        "passed": 44,
+        "skipped": 2,
+        "failed": 1
+      }
+    },
+    {
+      "name": "posix_acl",
+      "cases": 111,
+      "native": {
+        "passed": 100,
+        "skipped": 10,
+        "failed": 1
+      },
+      "trames": {
+        "passed": 98,
+        "skipped": 13
+      }
+    },
+    {
+      "name": "cgroup",
+      "cases": 57,
+      "native": {
+        "skipped": 57
+      },
+      "trames": {
+        "skipped": 57
+      }
+    },
+    {
+      "name": "cgroup2",
+      "cases": 87,
+      "native": {
+        "skipped": 87
+      },
+      "trames": {
+        "skipped": 2,
+        "passed": 85
+      }
+    },
+    {
+      "name": "cgroup2_transfer",
+      "cases": 2,
+      "native": {
+        "failed": 2
+      },
+      "trames": {
+        "failed": 1,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "deleted",
+      "cases": 5,
+      "native": {
+        "passed": 5
+      },
+      "trames": {
+        "passed": 5
+      }
+    },
+    {
+      "name": "close_range",
+      "cases": 14,
+      "native": {
+        "passed": 14
+      },
+      "trames": {
+        "passed": 14
+      }
+    },
+    {
+      "name": "fuse",
+      "cases": 24,
+      "native": {
+        "skipped": 2,
+        "passed": 22
+      },
+      "trames": {
+        "passed": 23,
+        "skipped": 1
+      }
+    },
+    {
+      "name": "process_vm_read_write",
+      "cases": 51,
+      "native": {
+        "passed": 51
+      },
+      "trames": {
+        "passed": 51
+      }
+    },
+    {
+      "name": "host_pty",
+      "cases": 3,
+      "native": {
+        "failed": 1,
+        "passed": 2
+      },
+      "trames": {
+        "passed": 3
+      }
+    },
+    {
+      "name": "pidfd",
+      "cases": 34,
+      "native": {
+        "passed": 27,
+        "skipped": 7
+      },
+      "trames": {
+        "passed": 28,
+        "skipped": 6
+      }
+    }
+  ]
+}

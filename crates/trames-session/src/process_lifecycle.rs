@@ -542,10 +542,12 @@ impl<C: Cpu> Lifecycle<C> {
             // reevaluate it or replay a policy action during the custody handoff.
             job.seccomp_entry.take();
             p.signals.finish_io();
-            match self
-                .birth
-                .clone_entry(job.work.pid, p, p.cpu.x(8) as u32, args(&p.cpu))
-            {
+            match self.birth.clone_entry(
+                job.work.pid,
+                p,
+                crate::profile::number(&p.cpu),
+                args(&p.cpu),
+            ) {
                 Ok(child) => {
                     let id = child.id;
                     let value = child.value;
@@ -555,13 +557,13 @@ impl<C: Cpu> Lifecycle<C> {
                     child_custody.push(permit);
                     created.push((id, job.stats.worker));
                     if let Some(value) = value {
-                        p.cpu.set_x(0, value);
+                        p.cpu.set_syscall_result(value);
                     }
                 }
-                Err(error) => p.cpu.set_x(0, super::error(error)),
+                Err(error) => p.cpu.set_syscall_result(super::error(error)),
             }
             if !matches!(p.state, State::Completion(_)) {
-                job.work.trace.record(p.cpu.x(0));
+                job.work.trace.record(p.cpu.syscall_result());
             }
             if let State::Completion(release) = &p.state {
                 let wait = crate::run_queue::CompletionWait::new(release.clone());

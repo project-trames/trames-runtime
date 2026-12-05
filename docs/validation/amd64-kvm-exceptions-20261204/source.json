@@ -1,0 +1,23 @@
+{
+  "base": "6c30ba375d6380cde44c34cb00fbe2601b51464f",
+  "sha256": {
+    "Cargo.lock": "0f61c100331ae71c104e0271d5dcd082cb6934f3438a35df2a775c12b7e41a28",
+    "crates/trames-execution/src/syscall.rs": "a11c18514ce887a4388499fb6425a0c3829ee8ed04b5dc776f2a334e2111d6a0",
+    "crates/trames-kernel/Cargo.toml": "8445bc2a84a3956ed96f1add6ebf23fc32ba878b7b616ea55580a7e8e81097de",
+    "crates/trames-kernel/src/signal/fault.rs": "1a0f82f4bda8ec047c5705dd6c3bffe1e1aed143ea7adec15e538d0bcb06e311",
+    "crates/trames-kernel/src/signal/x86_64.rs": "7ebedd2bbd6085b771484e18a3cd582197d4e9fdff6235a7238be7176341adf7",
+    "crates/trames-kernel/src/signal/x86_64/tests.rs": "97f7816684cb83c95c05b5953628c14e7aa07639ae5465d39f3e6b6084f56bc9",
+    "crates/trames-linux/Cargo.toml": "31e9e74f74699e6d9bf71a915098a26c73f7d03825c6a01eb0632d11115a9f8d",
+    "tests/abi/amd64-kvm-exceptions.S": "ee9c48d89eab53e72060628d97527e2a34d663704034e495fcfaac641a0b700c",
+    "tests/abi/amd64-kvm-exceptions.rs": "fcabb005b98734342443c7e86b14cc2b1d35c70ac9d28ce6c51bd1722599ed61",
+    "tests/abi/amd64-kvm-runtime.rs": "be9fb666f38c5d9f34950025859e2104c5e99303a19e0ffa2c04afcf6352b021",
+    "tests/abi/amd64-kvm-smoke.S": "bcddda0df67df61ce8b5f4a3c1308f72fe07f1515aee5444f129ccb9b09c367d",
+    "tests/abi/amd64-runtime-entry.S": "7ce787f8d3465358db22f3c59286a1b73069c2af85a4a22ca96df95c87987557",
+    "tests/abi/amd64_kvm/transport.rs": "827251e009df8ba7ca940df96e5864f5fa641ec5c12e89d53fdba788dd7b10ce",
+    "tests/abi/amd64_kvm/transport/context.rs": "8294d0ffd11a0b97cfe3f0389508ff12e18034b8c325c15c02fa62c7157e4b1f",
+    "tests/abi/build-amd64-probes.py": "a53b5e98c73f4611558a25d9c2339255ac42bfcde52d19d19fe851559e359066",
+    "tests/abi/check-exception-codegen.py": "9d1771b46338eebe3b6198757886123bbf6b1d29c0ad847bfd4bcb4de0b5925b",
+    "tests/abi/task-aarch64-codegen.rs": "dcd24ef5dec2cf6dfdeced88a4ae997c17ff907938a30973922199cd8866fc57",
+    "tests/abi/x86_64-signal.c": "2f73c99dffaa77fc799c4324fa3ae3d2af51af6da8f79bfe58c51874c6bfb14d"
+  }
+}

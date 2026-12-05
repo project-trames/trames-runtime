@@ -1,0 +1,10 @@
+............interpreter 1 example chunk 1 {'passed'}
+interpreter 2 example chunk 1 {'passed'}
+interpreter 1 socket_stress chunk 1 {'passed'}
+interpreter 2 socket_stress chunk 1 {'passed'}
+..........................
+----------------------------------------------------------------------
+Ran 38 tests in 0.057s
+
+OK
+Enabled: 1 Upstream disabled: 0 Discovery failures: 0 Integrity errors: 3

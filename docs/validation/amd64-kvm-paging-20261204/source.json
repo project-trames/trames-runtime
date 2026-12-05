@@ -1,0 +1,24 @@
+{
+  "base": "962e77866545a8366f9c508c7c75e56343cab30c",
+  "sha256": {
+    "Cargo.lock": "7587a08fc8359599dff62c16d3f917553fae6d831ee6467b58bd6f1c82a46470",
+    "Cargo.toml": "f1dbc9e80d3fa7c7c9852e2350d542c4c9264822c79baab5c248ee9990a9d5b9",
+    "crates/trames-execution/Cargo.toml": "4e2747162cc1419ce446e00030cb74b66dd05d3758e5d00db4938e58f53a85cf",
+    "crates/trames-kernel/Cargo.toml": "c04495a98988a1edec965c6fe4e885496b5591634520cb244ae2e085ad2f5b09",
+    "crates/trames-linux/Cargo.toml": "32a245d08615c99e8fa61fa741ef11b699a38a77ee60fd30bc18233abf1be6c5",
+    "crates/trames-x86_64/Cargo.toml": "da1c5562ace8552a7d161a1db1bfae1e418d70c7a1c399a0c9566747de38762b",
+    "crates/trames-x86_64/README.md": "3ce9c136a26d58165fa5f2383b8064bf1d72b98eb632da1f8fafd35b4a58be9d",
+    "crates/trames-x86_64/build.rs": "9c0ee0e3c40c3c661839856fe927862ebf7797dc286727dca41aa286c71f6220",
+    "crates/trames-x86_64/src/layout.h": "10eaa76bcd31ba3cbee80a09a3c43cc5cae3287a1b1e99b06f5eee942749db3f",
+    "crates/trames-x86_64/src/lib.rs": "7256b7758150643cf759787477a582f6a884c0e2c682f7394a9e95da5f8f968d",
+    "crates/trames-x86_64/src/monitor.S": "8567d2841253baa19224ce8bc05038e0c935e73ef9aff34d6a0e1ac56956f7cd",
+    "crates/trames-x86_64/src/paging.rs": "a70a9a003bfaa187732f76f12b295014cbebf5ef77ebab2de555e2a5bec0aa56",
+    "crates/trames-x86_64/src/paging/tests.rs": "e7395c546217b4f9d5c450e6f1b59ddb63d109fa6608c4922303174ab1b75db2",
+    "tests/abi/amd64-kvm-runtime.rs": "525a25b01b151c3994892a72b7e57be31acd9c473fc2a1d5536643bb1c73f268",
+    "tests/abi/amd64-kvm-smoke.S": "cc1528c8aa50f4e60088ee4d758b375f07d261b301b7a57a8d9e7df7721d81e7",
+    "tests/abi/amd64-runtime-entry.S": "5c116f36a43c717a596d9da60e89a9963be195f2644c49da9c02078e343a57cb",
+    "tests/abi/amd64-runtime-entry.ld": "3f74a2ae4ffcd136e4f0c0f04ae24ac369ef7747e8663294f29c3985d0fa4b2a",
+    "tests/abi/amd64_kvm/transport.rs": "694510dda86971901903b8553aa67048890ac7962ddc5e418593e2ddc37179e2",
+    "tests/abi/amd64_kvm/transport/context.rs": "12e8558acb080143e04f3999ee1e5845d58574930de3c117e2fa674df5166f21"
+  }
+}

@@ -37,7 +37,7 @@ enum Parts {
     },
     Stat {
         address: u64,
-        bytes: [u8; 128],
+        bytes: crate::stat_abi::Bytes,
         copied: usize,
     },
 }
@@ -81,7 +81,11 @@ impl Parts {
 }
 pub(in crate::direct) struct FileCopyout {
     parts: Parts,
-    directory: Option<(u64, trames_vfs::fuse::DirectoryReply)>,
+    directory: Option<(
+        u64,
+        trames_vfs::fuse::DirectoryReply,
+        crate::path_queries::DirentLayout,
+    )>,
     outcome: Result<u64, Errno>,
     finished: Option<Result<u64, Errno>>,
     pub signal_owner: bool,
@@ -177,10 +181,10 @@ impl FileCopyout {
                 copy.outcome = Ok(count);
             }
             Value::Directory(reply) => {
-                let FileOutput::Directory(address) = output else {
+                let FileOutput::Directory(address, layout) = output else {
                     unreachable!("accepted directory output")
                 };
-                copy.directory = Some((*address, reply));
+                copy.directory = Some((*address, reply, *layout));
             }
             Value::Bytes(mut bytes) => {
                 let count = bytes.len();
@@ -274,7 +278,7 @@ impl FileCopyout {
     fn push_stat(&mut self, address: u64, bytes: [u8; 128]) {
         self.parts = Parts::Stat {
             address,
-            bytes,
+            bytes: crate::stat_abi::encode(bytes),
             copied: 0,
         };
     }
@@ -304,7 +308,7 @@ impl FileCopyout {
     fn failed_result(&self, error: Errno) -> Result<u64, Errno> {
         let prefix = self.directory.as_ref().map_or_else(
             || if self.partial_read { self.copied } else { 0 },
-            |(_, reply)| reply.copied(),
+            |(_, reply, _)| reply.copied(),
         );
         if prefix != 0 {
             Ok(prefix as u64)
@@ -360,9 +364,10 @@ impl FileCopyout {
         }
         loop {
             if self.parts.is_empty() {
-                if let Some((address, reply)) = &self.directory {
+                if let Some((address, reply, layout)) = &self.directory {
                     match reply.next_entry() {
-                        Ok(Some(bytes)) => {
+                        Ok(Some(mut bytes)) => {
+                            layout.encode(&mut bytes);
                             let Some(at) = address.checked_add(reply.copied() as u64) else {
                                 return self.failed(Errno(14));
                             };
@@ -402,7 +407,7 @@ impl FileCopyout {
                     }
                     if part.copied == part.range.len() {
                         self.parts.pop_front();
-                        if let Some((_, reply)) = &mut self.directory {
+                        if let Some((_, reply, _)) = &mut self.directory {
                             reply.commit_entry();
                         }
                     }

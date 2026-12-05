@@ -19,7 +19,7 @@ fn memory(words: &[u32]) -> Memory {
     m.write(DATA, &[0; 16384]).unwrap();
     m
 }
-trait BenchCpu: Backend {
+trait BenchCpu: trames_engine::Aarch64Cpu {
     fn slice(
         &mut self,
         engine: &mut Self::Engine,

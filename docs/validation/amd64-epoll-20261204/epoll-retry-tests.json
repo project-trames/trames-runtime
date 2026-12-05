@@ -1,0 +1,16 @@
+[
+  "direct::console_tests::all_fd_observations_and_epoll_creation_match_solo_without_compatibility_service",
+  "direct::event_copy_tests::caller_epoll_handoff_retains_nested_provider_and_the_accepted_event_across_output_faults",
+  "direct::event_copy_tests::cancelling_epoll_copy_keeps_uncopied_events_and_releases_its_original_mutex",
+  "direct::event_copy_tests::empty_epoll_checks_user_range_without_faulting_unused_pages_and_uses_native_int_arguments",
+  "direct::event_copy_tests::epoll_control_waits_for_the_original_copy_and_keeps_both_ofds_and_parameters_across_reuse",
+  "direct::event_copy_tests::epoll_failed_event_copy_commits_only_full_records_and_preserves_padding_and_uncopied_oneshots",
+  "direct::event_tests::generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_lifetime",
+  "direct::file::copyout_tests::epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_copy",
+  "direct::file::copyout_tests::epoll_output_page_wait_keeps_original_events_across_oneshot_and_epoll_fd_reuse",
+  "direct::file::tests::fd_control_and_epoll_errors_complete_after_their_original_parameter_preludes",
+  "direct::tests::epoll_deadline_preflight_event_layout_and_mask_validation",
+  "direct::tests::epoll_wait_retains_original_epoll_after_close_reuse_and_new_epoch",
+  "direct::tests::native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close",
+  "direct::uring::owned_tests::asynchronous::cq_ppoll_and_epoll_drive_pending_bytes_and_wait_on_original_resource"
+]

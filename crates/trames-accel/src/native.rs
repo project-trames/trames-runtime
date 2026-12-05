@@ -13,6 +13,8 @@ pub const FEATURES_AUXV_KEY: u64 = 0x5452_0002;
 pub const FUNCTION_COUNT: usize = 32;
 pub const FEATURES: u64 = (1 << FUNCTION_COUNT) - 1;
 pub const PROFILE: u64 = 0x0001_0001; // protocol 1, pure module 1
+#[cfg(feature = "guest-amd64")]
+pub use trames_x86_64::native::INSTRUCTION as AMD64_INSTRUCTION;
 pub const INSTRUCTION: u32 = 0xd44a8a40; // HLT #0x5452, opt-in virtual encoding
 pub const VULKAN_PROFILE: u64 = 0x0001_0006;
 pub const AUDIO_PROFILE: u64 = 0x0001_0008;
@@ -333,24 +335,52 @@ impl Registry {
         if !allowed || pc < 12 {
             return Ok(false);
         }
+        self.valid_stub::<0>(memory, pc, module, function, |start| {
+            let words = [
+                0xd2800010 | ((module as u32 & 0xffff) << 5),
+                0xf2a00030,
+                0xd2800011 | (function as u32) << 5,
+                INSTRUCTION,
+                0xd65f03c0,
+            ];
+            words
+                .into_iter()
+                .enumerate()
+                .all(|(i, word)| memory.fetch_u32(start + i as u64 * 4) == Ok(word))
+        })
+    }
+    /// Layout is selected by a statically dispatched closure. ARM uses cache
+    /// tag zero, so its key layout and lookup arithmetic remain unchanged.
+    fn valid_stub<const CACHE_TAG: u64>(
+        &mut self,
+        memory: &impl NativeMemory,
+        pc: u64,
+        module: u64,
+        function: u64,
+        matches: impl FnOnce(u64) -> bool,
+    ) -> Result<bool, Error> {
         let start = pc - 12;
         let Some(end) = pc.checked_add(4) else {
             return Ok(false);
         };
-        let Ok(first) = memory.instruction_page_identity(start) else {
+        // amd64 bytes may start/end inside an aligned fetch word. Both
+        // addresses still identify the same original executable pages.
+        let first_at = if CACHE_TAG == 0 { start } else { start & !3 };
+        let last_at = if CACHE_TAG == 0 { end } else { end & !3 };
+        let Ok(first) = memory.instruction_page_identity(first_at) else {
             return Ok(false);
         };
         let last = if start / PAGE_SIZE == end / PAGE_SIZE {
             first
         } else {
-            let Ok(last) = memory.instruction_page_identity(end) else {
+            let Ok(last) = memory.instruction_page_identity(last_at) else {
                 return Ok(false);
             };
             last
         };
         let key = CheckedStub {
             pc,
-            module,
+            module: module | CACHE_TAG,
             function,
             first,
             last,
@@ -362,22 +392,12 @@ impl Registry {
             return Ok(true);
         }
         self.metrics.validation_misses = self.metrics.validation_misses.saturating_add(1);
-        let words = [
-            0xd2800010 | ((module as u32 & 0xffff) << 5),
-            0xf2a00030,
-            0xd2800011 | (function as u32) << 5,
-            INSTRUCTION,
-            0xd65f03c0,
-        ];
-        let valid = words
-            .into_iter()
-            .enumerate()
-            .all(|(i, word)| memory.fetch_u32(start + i as u64 * 4) == Ok(word));
+        let valid = matches(start);
         // Read-through backing versions may change during a fetch. Store only
         // a coherent observation; the next entry still checks the live tokens.
-        if memory.instruction_page_identity(start) != Ok(first)
+        if memory.instruction_page_identity(first_at) != Ok(first)
             || (start / PAGE_SIZE != end / PAGE_SIZE
-                && memory.instruction_page_identity(end) != Ok(last))
+                && memory.instruction_page_identity(last_at) != Ok(last))
         {
             return Err(Error::Checkpoint);
         }
@@ -398,6 +418,34 @@ impl Registry {
         if !matches!(module, VULKAN_PROFILE | VIDEO_PROFILE | AUDIO_PROFILE)
             || function != 1
             || !self.valid(memory, pc, module, function)?
+        {
+            self.metrics.rejected = self.metrics.rejected.saturating_add(1);
+            return Err(Error::InvalidEntry);
+        }
+        self.metrics.calls = self.metrics.calls.saturating_add(1);
+        Ok(())
+    }
+    /// amd64 stateful entry only. Pure-native ARM catalogs keep their original
+    /// admission, and their cache hits cannot authorize an x86 stub (or vice versa).
+    #[cfg(feature = "guest-amd64")]
+    pub fn authorize_stateful_amd64(
+        &mut self,
+        memory: &impl NativeMemory,
+        pc: u64,
+        module: u64,
+        function: u64,
+    ) -> Result<(), Error> {
+        let allowed = matches!(module, VULKAN_PROFILE | VIDEO_PROFILE | AUDIO_PROFILE)
+            && function == 1
+            && (12..(1u64 << 47) - 4).contains(&pc);
+        if !allowed
+            || !self.valid_stub::<{ 1 << 63 }>(memory, pc, module, function, |start| {
+                trames_x86_64::native::matches_bytes(
+                    start,
+                    &trames_x86_64::native::stub(module as u32, function as u32),
+                    |at| memory.fetch_u32(at),
+                )
+            })?
         {
             self.metrics.rejected = self.metrics.rejected.saturating_add(1);
             return Err(Error::InvalidEntry);
@@ -1332,3 +1380,6 @@ mod tests {
         assert_eq!(r.metrics.buffered_bytes_read, 0);
     }
 }
+
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_entry_tests;

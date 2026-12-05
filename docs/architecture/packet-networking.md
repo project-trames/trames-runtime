@@ -53,7 +53,7 @@ before flow lookup; large native UDP replies are fragmented for Ethernet MTU.
 | `ip neigh` | IPv4/IPv6 dumps and explicit add/change/replace/delete, plus traffic-learned ARP/NDP cache |
 | AF_PACKET | RAW/DGRAM, actual frame capture/injection, protocol/interface binding, outgoing suppression, promiscuous/all-multicast/multicast membership, peek/truncation and poll/epoll |
 | Classic socket BPF | Verified `SO_ATTACH_FILTER`, detach/lock, actual Ethernet-byte loads and snap lengths |
-| `/dev/net/tun` | Single-queue nonpersistent TUN and TAP, optional PI, ioctl configuration, interface reporting, read/write, poll/epoll and final-close cleanup |
+| `/dev/net/tun` | Single-queue TUN and TAP, persistence toggle, optional PI, ioctl configuration, interface reporting, read/write, poll/epoll and nonpersistent final-close cleanup |
 
 Mutating controls require the existing guest capabilities. Manual link/FDB/
 neighbor updates notify the existing rtnetlink subscription groups. Dynamic
@@ -64,9 +64,10 @@ an implementation.
 
 With PI enabled, TUN/TAP has the four-byte Linux `tun_pi` header. TUN carries IP;
 TAP carries the complete Ethernet frame and preserves its outer EtherType.
-Final close removes the interface and routes; dup/fork retain the original open
-file and namespace. Persistent interfaces, owner/group delegation, multiqueue,
-vnet headers and checksum/GSO offloads are not advertised.
+Final close removes nonpersistent interfaces and their routes; dup/fork retain
+the original open file and namespace. `TUNSETPERSIST` controls persistence.
+Owner/group delegation, multiqueue, vnet headers and checksum/GSO offloads are
+not advertised.
 
 ## Ownership, wakeups and isolation
 

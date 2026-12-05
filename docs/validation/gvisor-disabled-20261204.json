@@ -1,0 +1,206 @@
+{
+  "upstream_revision": "89cacadae21eca4270a8f7c79281d0426d33ac5f",
+  "source_sha256": {
+    "socket_inet_loopback_nogotsan.cc": "984c2477d1d8b4e68ac0f6d0dbdcb07019e6416ba05e65fc7062937b7bd7de5a",
+    "socket_inet_loopback.cc": "59937c34dadb6cdc2124cc612827d278afe65d9a86664cdab7925177d20c7412"
+  },
+  "cases": [
+    {
+      "suite": "socket_inet_loopback",
+      "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedLoopbackOnlyReservesV4/TCP",
+      "upstream_reason": "TODO b/298680322: failures on newer kernel versions",
+      "diagnostic_profile": "isolated dual-stack binding",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback",
+      "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedLoopbackOnlyReservesV4/UDP",
+      "upstream_reason": "TODO b/298680322: failures on newer kernel versions",
+      "diagnostic_profile": "isolated dual-stack binding",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback",
+      "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedAnyOnlyReservesV4/TCP",
+      "upstream_reason": "TODO b/298680322: failures on newer kernel versions",
+      "diagnostic_profile": "isolated dual-stack binding",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback",
+      "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedAnyOnlyReservesV4/UDP",
+      "upstream_reason": "TODO b/298680322: failures on newer kernel versions",
+      "diagnostic_profile": "isolated dual-stack binding",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback",
+      "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedEphemeralPortReserved/TCP",
+      "upstream_reason": "TODO b/298680322: failures on newer kernel versions",
+      "diagnostic_profile": "isolated dual-stack binding",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback",
+      "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedEphemeralPortReserved/UDP",
+      "upstream_reason": "TODO b/298680322: failures on newer kernel versions",
+      "diagnostic_profile": "isolated dual-stack binding",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4MappedAny",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4MappedLoopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Loopback_ConnectV4Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Loopback_ConnectV4Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Loopback_ConnectV4MappedLoopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4MappedAny",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4MappedLoopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedLoopback_ConnectV4Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedLoopback_ConnectV4Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedLoopback_ConnectV4MappedLoopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4MappedAny",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4MappedLoopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV6Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV6Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Loopback_ConnectV6Any",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    },
+    {
+      "suite": "socket_inet_loopback_nogotsan",
+      "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Loopback_ConnectV6Loopback",
+      "upstream_reason": "FIXME b/162475855: test failing reliably; up to 65536 clients",
+      "diagnostic_profile": "isolated resource stress",
+      "default_enabled": false
+    }
+  ],
+  "executed_in_this_batch": false
+}

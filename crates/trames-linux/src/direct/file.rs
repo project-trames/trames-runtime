@@ -168,7 +168,7 @@ impl FileResult {
 pub enum FileOutput {
     SocketPath(Box<RetainedSocket>),
     LocalMessage(Box<RetainedByte>),
-    Directory(u64),
+    Directory(u64, crate::path_queries::DirentLayout),
     Readlink(u64, u64),
     FuseStat(u32, [u64; 6]),
     None,
@@ -986,7 +986,7 @@ impl DirectSyscalls {
                     return IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Owner {
                         work,
                         output,
-                    }))
+                    }));
                 }
                 trames_vfs::FileOutcome::Layout(work) => {
                     let pending = FilePending::new(Arc::default(), output, work.target().cloned());
@@ -1328,49 +1328,50 @@ impl DirectSyscalls {
             let input = match input {
                 super::file_input::Accepted::File(input) => input,
                 super::file_input::Accepted::Path(input) => {
-                    return self.resume_path_input(input, number, args, memory, signal.pid, target)
+                    return self.resume_path_input(input, number, args, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::Byte(file) => {
-                    return self.start_retained_byte(file, number, args, memory, signal.pid, target)
+                    return self
+                        .start_retained_byte(file, number, args, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::Socket(call) => {
-                    return self.start_retained_socket(call, memory, signal.pid, target)
+                    return self.start_retained_socket(call, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::EventWait(call) => {
-                    return self.start_retained_poll(call, args, memory, signal.pid, target, None)
+                    return self.start_retained_poll(call, args, memory, signal.pid, target, None);
                 }
                 super::file_input::Accepted::WaitInput(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::EpollControl(bytes) => {
-                    return self.resume_epoll_control(bytes, args, memory, signal.pid, target)
+                    return self.resume_epoll_control(bytes, args, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::EpollControlWait(call) => {
-                    return self.start_retained_epoll_control(call, args, signal.pid, target)
+                    return self.start_retained_epoll_control(call, args, signal.pid, target);
                 }
                 super::file_input::Accepted::Registration(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::UringEnter(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::AioLookup(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::AioSetup(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::Uts(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::TimerFd(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::MmControl(call) => {
                     return call.resume(self, signal.pid, target);
                 }
                 super::file_input::Accepted::Ioctl(call) => {
-                    return call.resume(self, memory, signal.pid, target)
+                    return call.resume(self, memory, signal.pid, target);
                 }
                 super::file_input::Accepted::UringSetup(mut call) => {
                     return match call.progress(memory) {
@@ -1386,7 +1387,7 @@ impl DirectSyscalls {
                             signal.pid,
                             target,
                         ),
-                    }
+                    };
                 }
                 super::file_input::Accepted::Pair(mut pair) => {
                     return match pair.progress(memory) {
@@ -1399,7 +1400,7 @@ impl DirectSyscalls {
                             signal.pid,
                             target,
                         ),
-                    }
+                    };
                 }
             };
             let (result, fault) = input.read(number, args, memory, &mut self.scratch.borrow_mut());

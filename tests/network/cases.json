@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "scope": "initial TCP/UDP/IP TUN integration; excludes offloads, option-layout and exact window matching",
+  "cases": [
+    {
+      "name": "udp-send-ipv4",
+      "script": "udp-send.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 0,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "udp-receive-ipv4",
+      "script": "udp-receive.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-passive-ipv4",
+      "script": "tcp-passive.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 4,
+      "min_observed": 3,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-active-ipv4",
+      "script": "tcp-active.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 2,
+      "min_observed": 4,
+      "kind": "protocol"
+    },
+    {
+      "name": "udp-send-ipv6",
+      "script": "udp-send.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 0,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "udp-receive-ipv6",
+      "script": "udp-receive.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-passive-ipv6",
+      "script": "tcp-passive.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 4,
+      "min_observed": 3,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-active-ipv6",
+      "script": "tcp-active.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 2,
+      "min_observed": 4,
+      "kind": "protocol"
+    },
+    {
+      "name": "udp-zero-ipv4",
+      "script": "udp-zero.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-refused-ipv4",
+      "script": "tcp-refused.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-reset-ipv4",
+      "script": "tcp-reset.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 3,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "udp-zero-ipv6",
+      "script": "udp-zero.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-refused-ipv6",
+      "script": "tcp-refused.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 1,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "tcp-reset-ipv6",
+      "script": "tcp-reset.pkt",
+      "ip_version": "ipv6",
+      "min_inject": 3,
+      "min_observed": 1,
+      "kind": "protocol"
+    },
+    {
+      "name": "control-udp-length-ipv4",
+      "script": "control-udp-length.pkt",
+      "ip_version": "ipv4",
+      "min_inject": 0,
+      "min_observed": 1,
+      "kind": "negative_control",
+      "expected_error": "error handling packet: (Timed out waiting for packet|.*(?:udp_len|length))",
+      "observed_udp_payload_bytes": 4,
+      "rejected_udp_payload_bytes": 5
+    }
+  ]
+}

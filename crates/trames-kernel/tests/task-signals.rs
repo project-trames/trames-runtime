@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(not(feature = "guest-amd64"))]
 use trames_execution::Aarch64State;
-use trames_kernel::signal::{Action, AltStack, Info, Signals, SS_AUTODISARM, SS_DISABLE};
+#[cfg(not(feature = "guest-amd64"))]
+use trames_kernel::signal::Action;
+use trames_kernel::signal::{AltStack, Info, Signals, SS_AUTODISARM, SS_DISABLE};
+#[cfg(not(feature = "guest-amd64"))]
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
+#[cfg(not(feature = "guest-amd64"))]
 use trames_vfs::Errno;
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn nonlocal_stack_unwinds_do_not_limit_later_signal_delivery() {
     let mut memory = Memory::default();
@@ -63,6 +69,7 @@ fn fork_and_exec_preserve_task_ownership_without_copying_pending_signals() {
     assert_eq!(parent.frames, 2);
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn failed_frame_claims_the_one_shot_action_and_malformed_return_keeps_restored_scalars() {
     let mut memory = Memory::default();

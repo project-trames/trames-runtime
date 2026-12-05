@@ -1,0 +1,11 @@
+{
+  "command": [
+    "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/cxx"
+  ],
+  "version": "Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /Library/Developer/CommandLineTools/usr/bin\n",
+  "description_sha256": "3bec4bbe38a02910b7eea3ac17d8ba4167a7bd943af3b6104155f8e588a932e1",
+  "toolchain_sha256": "72180f50c24038a49018899aafd7790d6c6e7327897da01373972f1c09f697a1",
+  "compiler_wrapper_sha256": "0b322a7b905b379f8ef354407a89a9caa879f9312a671bae9f9b8d4efcebf0b8",
+  "toolchain": "set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR x86_64)\nset(CMAKE_CXX_COMPILER \"/Users/main/dev/trames/target/amd64-research/gvisor-amd64/cxx\")\nset(CMAKE_ASM_COMPILER \"/Users/main/dev/trames/target/amd64-research/gvisor-amd64/cxx\")\nset(CMAKE_AR \"/Users/main/dev/trames/target/android-host/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar\")\nset(CMAKE_RANLIB \"/Users/main/dev/trames/target/android-host/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ranlib\")\nset(CMAKE_CXX_FLAGS_INIT \"-Wno-deprecated-declarations\")\nset(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)\n",
+  "compiler_wrapper": "#!/bin/sh\nexec /usr/bin/clang++ -Wno-unused-command-line-argument --target=x86_64-linux-gnu --sysroot=/Users/main/dev/trames/target/amd64-research/alsa-sysroot --gcc-toolchain=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr --ld-path=/Users/main/dev/trames/target/amd64-research/alsa-ld \"$@\"\n"
+}

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::frame_copy_tests::Faults;
 use super::*;
-use trames_memory::{Memory, Permissions, PAGE_SIZE};
+#[cfg(not(feature = "guest-amd64"))]
+use trames_memory::Permissions;
+use trames_memory::{Memory, PAGE_SIZE};
 
 fn call(signals: &Signals, number: u32, args: [u64; 6], sp: u64) -> ControlCall {
     ControlCall::new(
@@ -278,6 +280,7 @@ fn cancelling_control_keeps_accepted_effects_and_never_resumes_output_into_a_new
     assert_eq!(other.actions.get(10).handler, 0);
 }
 
+#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn sigreturn_ignores_stack_validation_errors_and_restores_the_original_cpu_and_mask() {
     use trames_execution::Aarch64State;

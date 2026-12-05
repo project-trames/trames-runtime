@@ -12,7 +12,7 @@ use std::{
 use trames_vfs::{AsyncOwner, AsyncOwners, IoSignal, PidNamespace};
 #[path = "io_guest.rs"]
 mod guest;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "guest-amd64")))]
 #[path = "mask_tests.rs"]
 mod mask_tests;
 pub use guest::SendCall;
@@ -467,6 +467,9 @@ impl IoTask {
         } else {
             self.mask()
         };
+        // Capture tracing before the lifecycle/action locks; ptrace controls
+        // also publish child status and must not invert that object-lock order.
+        let traced = self.is_traced();
         self.lifecycle().generate(sig, || {
             let policy = self.policy.read().unwrap();
             let Some(policy) = policy.as_ref() else {
@@ -476,7 +479,7 @@ impl IoTask {
                 let masked = mask & (1u64 << (sig - 1)) != 0;
                 let init = policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
                 if init && action.handler <= 1 && !masked && !(matches!(sig, 9 | 19) && forced)
-                    || action.handler == 1 && !masked
+                    || action.handler == 1 && !masked && !traced
                 {
                     ignored()
                 } else {

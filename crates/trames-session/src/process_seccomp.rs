@@ -8,7 +8,7 @@ const ALLOW: u32 = 0x7fff_0000;
 // LOG executes the syscall; this runtime has no Linux audit subsystem.
 const LOG: u32 = 0x7ffc_0000;
 const KILL_PROCESS: u32 = 0x8000_0000;
-const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+const ARCH: u32 = <crate::profile::GuestAbi as trames_execution::SyscallAbi>::AUDIT_ARCH;
 const MAX_INSNS: usize = 4096;
 const MAX_PATH: usize = 32768;
 
@@ -91,6 +91,13 @@ impl Default for Seccomp {
     }
 }
 impl Seccomp {
+    pub(crate) fn entry_cpu<C: crate::profile::Cpu>(&self, cpu: &C) -> EntryDecision {
+        self.entry_decision(
+            cpu.syscall_number() as u32,
+            cpu.program_counter(),
+            cpu.syscall_arguments(),
+        )
+    }
     fn from_version(version: Version) -> Self {
         let mut version = Box::new(version);
         let current = std::sync::atomic::AtomicPtr::new(&mut *version);
@@ -127,11 +134,15 @@ impl Seccomp {
         }
         (policy, entry)
     }
-    pub(super) fn restore_entry<C: trames_engine::Cpu>(&mut self, entry: &EntryDecision, cpu: &C) {
+    pub(super) fn restore_entry<C: crate::profile::Cpu>(&mut self, entry: &EntryDecision, cpu: &C) {
         assert!(Arc::ptr_eq(&entry.policy, &self.original));
         assert_eq!(
             (entry.number, entry.pc, entry.args),
-            (cpu.x(8) as u32, cpu.pc(), std::array::from_fn(|i| cpu.x(i)))
+            (
+                cpu.syscall_number() as u32,
+                cpu.program_counter(),
+                std::array::from_fn(|i| cpu.syscall_argument(i))
+            )
         );
         self.capture_entry();
         self.entry_value = Some(entry.value);
@@ -389,7 +400,7 @@ impl Seccomp {
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if version.strict {
-            return if matches!(number, 63 | 64 | 93 | 139) {
+            return if crate::profile::strict_allows(number) {
                 ALLOW
             } else {
                 0
@@ -797,12 +808,15 @@ impl<C: Cpu> Kernel<C> {
             .take()
             .filter(|entry| {
                 entry
-                    .value_for(&p.seccomp, number, p.cpu.pc(), args)
+                    .value_for(&p.seccomp, number, p.cpu.program_counter(), args)
                     .is_some()
             })
-            .unwrap_or_else(|| p.seccomp.entry_decision(number, p.cpu.pc(), args));
+            .unwrap_or_else(|| {
+                p.seccomp
+                    .entry_decision(number, p.cpu.program_counter(), args)
+            });
         let decision = entry
-            .value_for(&p.seccomp, number, p.cpu.pc(), args)
+            .value_for(&p.seccomp, number, p.cpu.program_counter(), args)
             .expect("same accepted syscall entry");
         match decision & 0xffff_0000 {
             ALLOW | LOG => {
@@ -810,11 +824,12 @@ impl<C: Cpu> Kernel<C> {
                 return false;
             }
             0x0005_0000 => {
-                p.cpu.set_x(0, error(Errno((decision & 0xffff).min(4095))));
+                p.cpu
+                    .set_syscall_result(error(Errno((decision & 0xffff).min(4095))));
                 p.state = State::Ready;
             }
             0x7ff0_0000 | 0x7fc0_0000 => {
-                p.cpu.set_x(0, error(Errno(38)));
+                p.cpu.set_syscall_result(error(Errno(38)));
                 p.state = State::Ready;
             }
             0x0003_0000 => {
@@ -839,7 +854,7 @@ impl<C: Cpu> Kernel<C> {
                         status: number as i32,
                         code: 1,
                         timer: None,
-                        fault: Some(p.cpu.pc()),
+                        fault: Some(p.cpu.program_counter()),
                         poll: None,
                     },
                 );

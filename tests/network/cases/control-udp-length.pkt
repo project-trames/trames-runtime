@@ -1,0 +1,4 @@
+// Deliberately wrong expected wire length. Never counted as a protocol pass.
+0 socket(..., SOCK_DGRAM, IPPROTO_UDP) = 3
++.020 sendto(3, ..., 4, 0, ..., ...) = 4
++0 > udp (5)

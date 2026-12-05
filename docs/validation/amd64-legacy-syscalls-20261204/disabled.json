@@ -1,0 +1,118 @@
+[
+  {
+    "suite": "fpsig_mut",
+    "case": "FPSigTest.DISABLED_XFeaturesInFrame"
+  },
+  {
+    "suite": "socket_inet_loopback",
+    "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedLoopbackOnlyReservesV4/TCP"
+  },
+  {
+    "suite": "socket_inet_loopback",
+    "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedLoopbackOnlyReservesV4/UDP"
+  },
+  {
+    "suite": "socket_inet_loopback",
+    "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedAnyOnlyReservesV4/TCP"
+  },
+  {
+    "suite": "socket_inet_loopback",
+    "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedAnyOnlyReservesV4/UDP"
+  },
+  {
+    "suite": "socket_inet_loopback",
+    "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedEphemeralPortReserved/TCP"
+  },
+  {
+    "suite": "socket_inet_loopback",
+    "case": "AllFamilies/SocketMultiProtocolInetLoopbackTest.DISABLED_V4MappedEphemeralPortReserved/UDP"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4Loopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4MappedAny"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Any_ConnectV4MappedLoopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Loopback_ConnectV4Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Loopback_ConnectV4Loopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4Loopback_ConnectV4MappedLoopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4Loopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4MappedAny"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedAny_ConnectV4MappedLoopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedLoopback_ConnectV4Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedLoopback_ConnectV4Loopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV4MappedLoopback_ConnectV4MappedLoopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4Loopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4MappedAny"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV4MappedLoopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV6Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Any_ConnectV6Loopback"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Loopback_ConnectV6Any"
+  },
+  {
+    "suite": "socket_inet_loopback_nogotsan",
+    "case": "All/SocketInetLoopbackTest.DISABLED_TestTCPPortExhaustion/ListenV6Loopback_ConnectV6Loopback"
+  }
+]

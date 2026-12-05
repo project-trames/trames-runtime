@@ -14,6 +14,29 @@ use trames_vfs::{
     DirectFd, DirectFds, DirectPoll, Errno, IoSignal, IoSubscription, OfdIdentity, Vfs,
 };
 
+// Internal timeout representation on the shared poll operation, never a guest
+// architecture tag. ARM's ppoll path compiles without this legacy-mode check.
+#[inline(always)]
+fn select_timeval(number: u32, args: [u64; 6]) -> bool {
+    #[cfg(feature = "guest-amd64")]
+    {
+        number == 72 && args[0] & (1 << 63) != 0
+    }
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        let _ = (number, args);
+        false
+    }
+}
+pub(crate) const POLL_MILLISECONDS: u64 = 1;
+#[cfg(feature = "guest-amd64")]
+pub(crate) fn poll_milliseconds(args: [u64; 6]) -> Option<Option<Duration>> {
+    (args[5] == POLL_MILLISECONDS).then(|| {
+        let milliseconds = args[2] as i32;
+        (milliseconds >= 0).then(|| Duration::from_millis(milliseconds as u64))
+    })
+}
+
 #[derive(Clone)]
 enum Sources {
     Poll(RetainedPoll),
@@ -109,17 +132,37 @@ impl RetainedWait {
         if saved.is_some() {
             return Ok((saved, Self::remaining(number, args) != 0));
         }
+        #[cfg(feature = "guest-amd64")]
+        if number == 73 {
+            if let Some(duration) = poll_milliseconds(args) {
+                return Ok((
+                    duration
+                        .map(|d| clock.now().checked_add(d).ok_or(Errno(22)))
+                        .transpose()?,
+                    false,
+                ));
+            }
+        }
         let remaining = Self::remaining(number, args);
         let duration = if matches!(number, 22 | 441) {
             direct::epoll_timeout(memory, number, args)?
         } else if remaining != 0 {
             let bytes = memory.read_array::<16>(remaining).map_err(|_| Errno(14))?;
-            let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+            let mut sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let mut fraction = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+            let scale = if select_timeval(number, args) {
+                // kern_select normalizes whole microsecond seconds before
+                // validating. Unlike utimes, tv_usec may exceed a million.
+                sec = sec.wrapping_add(fraction / 1_000_000);
+                fraction %= 1_000_000;
+                1000
+            } else {
+                1
+            };
+            if sec < 0 || !(0..1_000_000_000 / scale).contains(&fraction) {
                 return Err(Errno(22));
             }
-            Some(Duration::new(sec, ns as u32))
+            Some(Duration::new(sec as u64, (fraction * scale) as u32))
         } else {
             None
         };
@@ -135,6 +178,8 @@ impl RetainedWait {
     pub(crate) fn remaining(number: u32, args: [u64; 6]) -> u64 {
         match number {
             72 => args[4],
+            #[cfg(feature = "guest-amd64")]
+            73 if poll_milliseconds(args).is_some() => 0,
             73 => args[2],
             _ => 0,
         }
@@ -378,9 +423,12 @@ impl RetainedWait {
                 }
                 let mut outputs = Vec::with_capacity(delivery.len() * 2);
                 for (i, (events, data)) in delivery.events().enumerate() {
-                    let address = self.args[1] + i as u64 * 16;
+                    let address = self.args[1] + i as u64 * crate::epoll_abi::SIZE;
                     outputs.push((address, events.to_le_bytes().to_vec()));
-                    outputs.push((address + 8, data.to_le_bytes().to_vec()));
+                    outputs.push((
+                        address + crate::epoll_abi::DATA,
+                        data.to_le_bytes().to_vec(),
+                    ));
                 }
                 Ok((delivery.len() as u64, outputs))
             }
@@ -509,7 +557,12 @@ impl RetainedWait {
                     let d = deadline.saturating_duration_since(self.clock.now());
                     let mut timeout = crate::copy_replay::Replay::default();
                     timeout.capture(self.remaining, &d.as_secs().to_le_bytes());
-                    timeout.capture(self.remaining + 8, &(d.subsec_nanos() as u64).to_le_bytes());
+                    let fraction = if select_timeval(self.number, self.args) {
+                        d.subsec_micros()
+                    } else {
+                        d.subsec_nanos()
+                    };
+                    timeout.capture(self.remaining + 8, &u64::from(fraction).to_le_bytes());
                     copy.timeout = Some(timeout);
                 }
                 let timeout = copy.timeout.as_mut().unwrap();

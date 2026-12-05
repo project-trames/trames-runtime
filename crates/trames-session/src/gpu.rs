@@ -116,7 +116,22 @@ impl Pending {
             self.signal = Some(IoSignal::new(pid, target.clone()));
         }
     }
+    /// The user ABI covers records, nested pointers and parked-job completion.
+    /// ARM's selected view is the original provider, with no runtime ISA branch.
     pub fn progress(
+        self,
+        authority: &Authority,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+        stats: &mut crate::workers::GpuStats,
+        peer: u64,
+    ) -> Attempt {
+        crate::profile::user(memory, |memory| {
+            self.progress_user(authority, memory, pid, target, stats, peer)
+        })
+    }
+    fn progress_user(
         mut self,
         authority: &Authority,
         memory: &mut impl CpuMemory,
@@ -206,7 +221,7 @@ impl Pending {
                     return Attempt::Complete(Ok(Return {
                         value,
                         fallback: false,
-                    }))
+                    }));
                 }
                 Err(e) => return Attempt::Complete(Err(Error::Memory(e))),
                 Ok(Invocation::Pending(job)) => {

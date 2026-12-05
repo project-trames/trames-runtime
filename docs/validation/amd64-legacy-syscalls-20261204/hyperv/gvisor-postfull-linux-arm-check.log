@@ -1,0 +1,248 @@
+    Checking cfg-if v1.0.5
+    Checking bitflags v2.13.2
+    Checking linux-raw-sys v0.12.1
+    Checking smallvec v1.16.3
+    Checking scopeguard v1.2.0
+   Compiling libc v0.2.190
+   Compiling rustix v1.1.5
+   Compiling parking_lot_core v0.9.12
+   Compiling generic-array v0.14.7
+    Checking typenum v1.20.1
+   Compiling trames-memory v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-memory)
+   Compiling wayland-sys v0.31.11
+    Checking trames-execution v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-execution)
+   Compiling serde_core v1.0.229
+   Compiling zerocopy v0.8.63
+   Compiling wayland-backend v0.3.17 (/Users/main/dev/trames/target/amd64-research/runtime/vendor/wayland-backend)
+   Compiling encoding_rs v0.8.42
+    Checking simdutf8 v0.1.5
+    Checking byteorder v1.5.0
+    Checking lock_api v0.4.14
+    Checking downcast-rs v1.2.1
+   Compiling xim-parser v0.2.2
+   Compiling zmij v1.0.23
+   Compiling heapless v0.8.0
+   Compiling ahash v0.8.12
+    Checking const-random v0.1.18
+    Checking x11rb-protocol v0.13.2
+    Checking stable_deref_trait v1.2.1
+    Checking hash32 v0.3.1
+    Checking once_cell v1.21.4
+   Compiling smoltcp v0.12.0 (/Users/main/dev/trames/target/amd64-research/runtime/vendor/smoltcp)
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.151
+   Compiling getrandom v0.3.4
+   Compiling trames-graphics v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-graphics)
+   Compiling nix v0.31.3
+    Checking memchr v2.8.3
+    Checking managed v0.8.0
+    Checking hashbrown v0.16.1
+    Checking itoa v1.0.18
+    Checking log v0.4.34
+    Checking bitflags v1.3.2
+   Compiling trames-net v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-net)
+    Checking xim-ctext v0.4.1
+    Checking cpufeatures v0.2.17
+    Checking socket2 v0.6.1
+    Checking parking_lot v0.12.5
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+warning: unused variable: `source_hardware_addr`
+  --> vendor/smoltcp/src/iface/interface/ipv4.rs:89:9
+   |
+89 |         source_hardware_addr: HardwareAddress,
+   |         ^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_source_hardware_addr`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+    Checking digest v0.10.7
+warning: variable does not need to be mutable
+   --> vendor/smoltcp/src/iface/interface/ipv4.rs:480:35
+    |
+480 |         tx_token.consume(tx_len, |mut tx_buffer| {
+    |                                   ----^^^^^^^^^
+    |                                   |
+    |                                   help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> vendor/smoltcp/src/iface/interface/ipv4.rs:457:13
+    |
+457 |         let mut tx_len = ip_len;
+    |             ----^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `source_hardware_addr`
+   --> vendor/smoltcp/src/iface/interface/ipv6.rs:191:9
+    |
+191 |         source_hardware_addr: HardwareAddress,
+    |         ^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_source_hardware_addr`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1459:51
+     |
+1459 |                         tx_token.consume(tx_len, |mut tx_buffer| {
+     |                                                   ----^^^^^^^^^
+     |                                                   |
+     |                                                   help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1484:50
+     |
+1484 |                     tx_token.consume(total_len, |mut tx_buffer| {
+     |                                                  ----^^^^^^^^^
+     |                                                  |
+     |                                                  help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1498:61
+     |
+1498 |             IpRepr::Ipv6(_) => tx_token.consume(total_len, |mut tx_buffer| {
+     |                                                             ----^^^^^^^^^
+     |                                                             |
+     |                                                             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1331:13
+     |
+1331 |         let mut total_len = ip_repr.buffer_len();
+     |             ----^^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+    Checking sha2 v0.10.9
+warning: field `hardware_addr` is never read
+   --> vendor/smoltcp/src/iface/interface/mod.rs:224:5
+    |
+210 | pub struct InterfaceInner {
+    |            -------------- field in this struct
+...
+224 |     hardware_addr: HardwareAddress,
+    |     ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variants `NoRoute` and `NeighborPending` are never constructed
+    --> vendor/smoltcp/src/iface/interface/mod.rs:1530:5
+     |
+1525 | enum DispatchError {
+     |      ------------- variants in this enum
+...
+1530 |     NoRoute,
+     |     ^^^^^^^
+...
+1534 |     NeighborPending,
+     |     ^^^^^^^^^^^^^^^
+     |
+     = note: `DispatchError` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: methods `link_local_ipv6_address` and `mldv2_report_packet` are never used
+   --> vendor/smoltcp/src/iface/interface/ipv6.rs:171:8
+    |
+ 21 | impl InterfaceInner {
+    | ------------------- methods in this implementation
+...
+171 |     fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+...
+563 |     pub(super) fn mldv2_report_packet<'any>(
+    |                   ^^^^^^^^^^^^^^^^^^^
+
+warning: variant `HopByHopIcmpv6` is never constructed
+   --> vendor/smoltcp/src/iface/packet.rs:263:5
+    |
+255 | pub(crate) enum IpPayload<'p> {
+    |                 --------- variant in this enum
+...
+263 |     HopByHopIcmpv6(Ipv6HopByHopRepr<'p>, Icmpv6Repr<'p>),
+    |     ^^^^^^^^^^^^^^
+    |
+    = note: `IpPayload` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: type alias `Rest` is never used
+  --> vendor/smoltcp/src/wire/mod.rs:75:14
+   |
+75 |     pub type Rest = ::core::ops::RangeFrom<usize>;
+   |              ^^^^
+
+warning: constant `CUR_HOP_LIMIT` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:220:15
+    |
+220 |     pub const CUR_HOP_LIMIT: usize = 4;
+    |               ^^^^^^^^^^^^^
+
+warning: constant `ROUTER_FLAGS` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:221:15
+    |
+221 |     pub const ROUTER_FLAGS: usize = 5;
+    |               ^^^^^^^^^^^^
+
+warning: constant `ROUTER_LT` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:222:15
+    |
+222 |     pub const ROUTER_LT: Field = 6..8;
+    |               ^^^^^^^^^
+
+warning: constant `REACHABLE_TM` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:223:15
+    |
+223 |     pub const REACHABLE_TM: Field = 8..12;
+    |               ^^^^^^^^^^^^
+
+warning: constant `NEIGH_FLAGS` is never used
+   --> vendor/smoltcp/src/wire/icmpv6.rs:230:15
+    |
+230 |     pub const NEIGH_FLAGS: usize = 4;
+    |               ^^^^^^^^^^^
+
+warning: methods `solicited_node` and `is_solicited_node_multicast` are never used
+   --> vendor/smoltcp/src/wire/ipv6.rs:121:8
+    |
+ 79 | pub(crate) trait AddressExt {
+    |                  ---------- methods in this trait
+...
+121 |     fn solicited_node(&self) -> Address;
+    |        ^^^^^^^^^^^^^^
+...
+131 |     fn is_solicited_node_multicast(&self) -> bool;
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `emit_header` is never used
+   --> vendor/smoltcp/src/wire/udp.rs:264:19
+    |
+221 | impl Repr {
+    | --------- method in this implementation
+...
+264 |     pub(crate) fn emit_header<T>(&self, packet: &mut Packet<&mut T>, payload_len: usize)
+    |                   ^^^^^^^^^^^
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/smoltcp/src/storage/assembler.rs:330:22
+    |
+330 |     pub fn iter_data(&self, first_offset: usize) -> AssemblerIter {
+    |                      ^^^^^                          ^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                      |
+    |                      the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+330 |     pub fn iter_data(&self, first_offset: usize) -> AssemblerIter<'_> {
+    |                                                                  ++++
+
+warning: `smoltcp` (lib) generated 21 warnings (run `cargo fix --lib -p smoltcp` to apply 9 suggestions)
+    Checking trames-shared v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-shared)
+    Checking gethostname v1.1.0
+    Checking trames-bridge v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-bridge)
+    Checking wayland-server v0.31.14
+    Checking wayland-protocols v0.32.13
+    Checking x11rb v0.13.2
+    Checking trames-elf v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-elf)
+    Checking xim v0.5.0
+    Checking trames-wayland v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-wayland)
+    Checking trames-vfs v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-vfs)
+    Checking trames-linux v1.3.0 (/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-linux)
+    Finished `dev` profile [unoptimized] target(s) in 49.16s

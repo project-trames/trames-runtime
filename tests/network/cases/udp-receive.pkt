@@ -1,0 +1,9 @@
+// Calibrate packetdrill's live UDP tuple with an outbound packet, then inject a reply.
+0 socket(..., SOCK_DGRAM, IPPROTO_UDP) = 3
++.020 bind(3, ..., ...) = 0
++.020 connect(3, ..., ...) = 0
++.020 sendto(3, ..., 4, 0, ..., ...) = 4
++0 > udp (4)
++.020 < udp (4)
++.020 recvfrom(3, ..., 4, MSG_DONTWAIT, ..., ...) = 4
++.020 close(3) = 0

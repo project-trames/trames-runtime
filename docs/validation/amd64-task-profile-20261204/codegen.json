@@ -1,0 +1,24 @@
+{
+  "arm": {
+    "file": "kernel_task_profile_codegen-c7c8ada577b6ae72.ll",
+    "sha256": "9512b41d8c37b69ee25d383e40335bf7d432b447c47d2569502c456fdc059539",
+    "opposite_state_absent": true,
+    "arguments_same_as_direct_registers": true,
+    "layout": {
+      "state": 816,
+      "commit": 896,
+      "progress": 928
+    }
+  },
+  "amd64": {
+    "file": "kernel_task_profile_codegen-3241cb52cc57d097.ll",
+    "sha256": "deb897d3dbb049c032316ab664ed50a338d8d2e48ed08feaafd7a905b9a7a38d",
+    "opposite_state_absent": true,
+    "arguments_same_as_direct_registers": true,
+    "layout": {
+      "state": 720,
+      "commit": 784,
+      "progress": 816
+    }
+  }
+}

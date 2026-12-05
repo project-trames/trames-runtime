@@ -1,0 +1,10 @@
+{
+  "target": "x86_64-unknown-linux-musl",
+  "built_on": "aarch64-apple-darwin",
+  "guest_profile": "amd64",
+  "native_oracle_traces": "owned stopped child only",
+  "sha256": {
+    "kernel-tests": "803987d4318d23a230c8ca6aad5120d5d349b9c660f79a47551752baaeb22299",
+    "run-tests.sh": "2a775315732875a30910dc2e2b2715be1eb6f224d5e886493168ad76aee524b8"
+  }
+}

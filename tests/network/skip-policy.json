@@ -1,0 +1,326 @@
+{
+  "schema_version": 1,
+  "scope": "reviewed pinned upstream skip sites; drift must fail the audit",
+  "sites": [
+    {
+      "path": "test/syscalls/linux/iptables.cc",
+      "line": 236,
+      "source_sha256": "fd941fd1f30b0dd0c3f8b1439082ec8b14f93b0ca92ed777285d9ba7f1da9624",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "initial_state_fixture",
+      "review_note": "Checks a clean initial ruleset. Can be calibrated only in a fresh namespace, not against arbitrary host state."
+    },
+    {
+      "path": "test/syscalls/linux/iptables.cc",
+      "line": 442,
+      "source_sha256": "fd941fd1f30b0dd0c3f8b1439082ec8b14f93b0ca92ed777285d9ba7f1da9624",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "initial_state_fixture",
+      "review_note": "Checks a clean initial ruleset. Can be calibrated only in a fresh namespace, not against arbitrary host state."
+    },
+    {
+      "path": "test/syscalls/linux/packet_socket_dgram.cc",
+      "line": 394,
+      "source_sha256": "959685457cbdba22a9b4bf391298272659d4a9f60ff726d997c10a91ecc60db6",
+      "gate": "",
+      "decision": "upstream_unconditional_skip",
+      "review_note": "Body contains unconditional GTEST_SKIP for upstream flakiness b/379932042; requires a separately labelled diagnostic variant."
+    },
+    {
+      "path": "test/syscalls/linux/packet_socket_dgram.cc",
+      "line": 454,
+      "source_sha256": "959685457cbdba22a9b4bf391298272659d4a9f60ff726d997c10a91ecc60db6",
+      "gate": "",
+      "decision": "upstream_unconditional_skip",
+      "review_note": "Body contains unconditional GTEST_SKIP for upstream flakiness b/379932042; requires a separately labelled diagnostic variant."
+    },
+    {
+      "path": "test/syscalls/linux/packet_socket_raw.cc",
+      "line": 325,
+      "source_sha256": "4325ada770f85cb895a7044ce766122b037387e6543d0f2b3e9471bc6792f4c7",
+      "gate": "",
+      "decision": "upstream_unconditional_skip",
+      "review_note": "Body contains unconditional GTEST_SKIP for upstream flakiness b/379932042; requires a separately labelled diagnostic variant."
+    },
+    {
+      "path": "test/syscalls/linux/socket_generic_test_cases.cc",
+      "line": 356,
+      "source_sha256": "644d71cfad15ff7d7075f6ab659279ae5d093ab9f5a96c13cef9a0aac17b6da8",
+      "gate": "GvisorPlatform() == Platform::kNative || IsRunningWithHostinet()",
+      "decision": "gvisor_specific_semantics",
+      "review_note": "Tests gVisor defaults or behavior explicitly different from Linux (recvmmsg first-message timeout, OOBINLINE default, Unix TIOCINQ/TIOCOUTQ). Do not treat as Linux conformance requirements."
+    },
+    {
+      "path": "test/syscalls/linux/socket_generic_test_cases.cc",
+      "line": 976,
+      "source_sha256": "644d71cfad15ff7d7075f6ab659279ae5d093ab9f5a96c13cef9a0aac17b6da8",
+      "gate": "!IsRunningOnGvisor() || IsRunningWithHostinet()",
+      "decision": "gvisor_specific_semantics",
+      "review_note": "Tests gVisor defaults or behavior explicitly different from Linux (recvmmsg first-message timeout, OOBINLINE default, Unix TIOCINQ/TIOCOUTQ). Do not treat as Linux conformance requirements."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix.cc",
+      "line": 170,
+      "source_sha256": "9ed0c7836c9d9704a4ec06a6404026d19c7a290725007810f093035e243a262e",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "gvisor_specific_semantics",
+      "review_note": "Tests gVisor defaults or behavior explicitly different from Linux (recvmmsg first-message timeout, OOBINLINE default, Unix TIOCINQ/TIOCOUTQ). Do not treat as Linux conformance requirements."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix.cc",
+      "line": 196,
+      "source_sha256": "9ed0c7836c9d9704a4ec06a6404026d19c7a290725007810f093035e243a262e",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "gvisor_specific_semantics",
+      "review_note": "Tests gVisor defaults or behavior explicitly different from Linux (recvmmsg first-message timeout, OOBINLINE default, Unix TIOCINQ/TIOCOUTQ). Do not treat as Linux conformance requirements."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_cmsg.cc",
+      "line": 754,
+      "source_sha256": "8c6773c38f183618204b56f249d1e7cd89ad59019446c46f6bb885ea0cd4a8bb",
+      "gate": "GetParam().type != SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_ip_udp_generic.cc",
+      "line": 502,
+      "source_sha256": "f658567ccc67eef7299d73c29bb31085857df089aca21ef44eecaeffc5199083",
+      "gate": "GetParam().domain != AF_INET",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_ipv4_udp_unbound.cc",
+      "line": 96,
+      "source_sha256": "d9b36eb54e3f112b397e8d019c4f7c8cbdaeb0599d3b6529798a08a7c4bd3e38",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "upstream_native_fixture_or_semantics",
+      "review_note": "Upstream declares native behavior inconsistent or TODO-fix-for-native; requires a fresh isolated Linux oracle, not blind enabling."
+    },
+    {
+      "path": "test/syscalls/linux/socket_ipv4_udp_unbound.cc",
+      "line": 136,
+      "source_sha256": "d9b36eb54e3f112b397e8d019c4f7c8cbdaeb0599d3b6529798a08a7c4bd3e38",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "upstream_native_fixture_or_semantics",
+      "review_note": "Upstream declares native behavior inconsistent or TODO-fix-for-native; requires a fresh isolated Linux oracle, not blind enabling."
+    },
+    {
+      "path": "test/syscalls/linux/socket_ipv4_datagram_based_socket_unbound.cc",
+      "line": 49,
+      "source_sha256": "ee678bab82aaaaca9917280e82d27a3cc649cd46ffd0c3d55b866859b53ea2e5",
+      "gate": "GvisorPlatform() == Platform::kNative || IsRunningWithHostinet() || ASSERT_NO_ERRNO_AND_VALUE(HaveRawIPSocketCapability( GetParam().domain, GetParam().protocol))",
+      "decision": "mixed_platform_capability_gate",
+      "review_note": "ICMP setup combines native-mode and a positive raw-capability condition; changing only test mode may still skip. Validate fixture/permissions and the upstream condition first."
+    },
+    {
+      "path": "test/syscalls/linux/socket_ipv4_datagram_based_socket_unbound.cc",
+      "line": 280,
+      "source_sha256": "ee678bab82aaaaca9917280e82d27a3cc649cd46ffd0c3d55b866859b53ea2e5",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "upstream_native_fixture_or_semantics",
+      "review_note": "Upstream declares native behavior inconsistent or TODO-fix-for-native; requires a fresh isolated Linux oracle, not blind enabling."
+    },
+    {
+      "path": "test/syscalls/linux/socket_ip_unbound.cc",
+      "line": 224,
+      "source_sha256": "0b007b88c833aee752e40bbd307907905b9bc4097ec566ce1b64f797df5b0fd1",
+      "gate": "GvisorPlatform() == Platform::kNative || IsRunningWithHostinet()",
+      "decision": "upstream_native_fixture_or_semantics",
+      "review_note": "Upstream declares native behavior inconsistent or TODO-fix-for-native; requires a fresh isolated Linux oracle, not blind enabling."
+    },
+    {
+      "path": "test/syscalls/linux/socket_inet_loopback.cc",
+      "line": 2241,
+      "source_sha256": "59937c34dadb6cdc2124cc612827d278afe65d9a86664cdab7925177d20c7412",
+      "gate": "(param.type & SOCK_STREAM) == 0",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_inet_loopback.cc",
+      "line": 2284,
+      "source_sha256": "59937c34dadb6cdc2124cc612827d278afe65d9a86664cdab7925177d20c7412",
+      "gate": "(param.type & SOCK_STREAM) == 0",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_inet_loopback.cc",
+      "line": 2715,
+      "source_sha256": "59937c34dadb6cdc2124cc612827d278afe65d9a86664cdab7925177d20c7412",
+      "gate": "param.type != SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_inet_loopback_nogotsan.cc",
+      "line": 114,
+      "source_sha256": "984c2477d1d8b4e68ac0f6d0dbdcb07019e6416ba05e65fc7062937b7bd7de5a",
+      "gate": "param.type != SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_inet_loopback_nogotsan.cc",
+      "line": 170,
+      "source_sha256": "984c2477d1d8b4e68ac0f6d0dbdcb07019e6416ba05e65fc7062937b7bd7de5a",
+      "gate": "param.type != SOCK_DGRAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_route.cc",
+      "line": 3964,
+      "source_sha256": "093df2982488813c333f06af1bebea6edd5afa61d75ea03cbaac6a078a8c5dfc",
+      "gate": "version.major < 7",
+      "decision": "new_kernel_behavior_review",
+      "review_note": "Version-gated Linux 7.0 peer-netns ownership rule; source/semantic review and explicit compatibility-mode diagnostic needed."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_route.cc",
+      "line": 400,
+      "source_sha256": "093df2982488813c333f06af1bebea6edd5afa61d75ea03cbaac6a078a8c5dfc",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "enable_candidate_with_linux_oracle",
+      "review_note": "Link or route control assertions in a fresh namespace; candidate for explicit userspace-mode/native calibration, not an assumed missing implementation."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_route.cc",
+      "line": 524,
+      "source_sha256": "093df2982488813c333f06af1bebea6edd5afa61d75ea03cbaac6a078a8c5dfc",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "enable_candidate_with_linux_oracle",
+      "review_note": "Link or route control assertions in a fresh namespace; candidate for explicit userspace-mode/native calibration, not an assumed missing implementation."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_route.cc",
+      "line": 1736,
+      "source_sha256": "093df2982488813c333f06af1bebea6edd5afa61d75ea03cbaac6a078a8c5dfc",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "enable_candidate_with_linux_oracle",
+      "review_note": "Link or route control assertions in a fresh namespace; candidate for explicit userspace-mode/native calibration, not an assumed missing implementation."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_route.cc",
+      "line": 1833,
+      "source_sha256": "093df2982488813c333f06af1bebea6edd5afa61d75ea03cbaac6a078a8c5dfc",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "enable_candidate_with_linux_oracle",
+      "review_note": "Link or route control assertions in a fresh namespace; candidate for explicit userspace-mode/native calibration, not an assumed missing implementation."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_netfilter.cc",
+      "line": 1555,
+      "source_sha256": "9433b9d712bb938b2ae2f7f9c8c0f9c251cb55cd20db8ac8382d3d6a7a7b2ed4",
+      "gate": "GvisorPlatform() == Platform::kNative",
+      "decision": "upstream_native_fixture_or_semantics",
+      "review_note": "Upstream declares native behavior inconsistent or TODO-fix-for-native; requires a fresh isolated Linux oracle, not blind enabling."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_netfilter.cc",
+      "line": 1644,
+      "source_sha256": "9433b9d712bb938b2ae2f7f9c8c0f9c251cb55cd20db8ac8382d3d6a7a7b2ed4",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "gvisor_unsupported_feature_expectation",
+      "review_note": "Asserts a gVisor-specific unsupported hook/flag behavior; compare Linux support and the declared Runtime subset before importing the expected rejection."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_netfilter.cc",
+      "line": 1690,
+      "source_sha256": "9433b9d712bb938b2ae2f7f9c8c0f9c251cb55cd20db8ac8382d3d6a7a7b2ed4",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "gvisor_unsupported_feature_expectation",
+      "review_note": "Asserts a gVisor-specific unsupported hook/flag behavior; compare Linux support and the declared Runtime subset before importing the expected rejection."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_netfilter.cc",
+      "line": 2071,
+      "source_sha256": "9433b9d712bb938b2ae2f7f9c8c0f9c251cb55cd20db8ac8382d3d6a7a7b2ed4",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "gvisor_unsupported_feature_expectation",
+      "review_note": "Asserts a gVisor-specific unsupported hook/flag behavior; compare Linux support and the declared Runtime subset before importing the expected rejection."
+    },
+    {
+      "path": "test/syscalls/linux/socket_netlink_netfilter.cc",
+      "line": 5986,
+      "source_sha256": "9433b9d712bb938b2ae2f7f9c8c0f9c251cb55cd20db8ac8382d3d6a7a7b2ed4",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "gvisor_unsupported_feature_expectation",
+      "review_note": "Asserts a gVisor-specific unsupported hook/flag behavior; compare Linux support and the declared Runtime subset before importing the expected rejection."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_unbound_abstract.cc",
+      "line": 192,
+      "source_sha256": "9e27dcd551ee46a8b0ee15669ca1fabb822814beff5f18eb4e128310fa323538",
+      "gate": "(GetParam().type & SOCK_DGRAM) != 0",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_peercred.cc",
+      "line": 79,
+      "source_sha256": "fb9f872528e6aa62446b4339a254032d884207ffdc1c99cb79f59fbb9a22801f",
+      "gate": "Test requires SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_peercred.cc",
+      "line": 95,
+      "source_sha256": "fb9f872528e6aa62446b4339a254032d884207ffdc1c99cb79f59fbb9a22801f",
+      "gate": "Test requires SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_peercred.cc",
+      "line": 115,
+      "source_sha256": "fb9f872528e6aa62446b4339a254032d884207ffdc1c99cb79f59fbb9a22801f",
+      "gate": "Test requires SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_peercred.cc",
+      "line": 147,
+      "source_sha256": "fb9f872528e6aa62446b4339a254032d884207ffdc1c99cb79f59fbb9a22801f",
+      "gate": "Test requires SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_peercred.cc",
+      "line": 213,
+      "source_sha256": "fb9f872528e6aa62446b4339a254032d884207ffdc1c99cb79f59fbb9a22801f",
+      "gate": "Test requires SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_peercred.cc",
+      "line": 307,
+      "source_sha256": "fb9f872528e6aa62446b4339a254032d884207ffdc1c99cb79f59fbb9a22801f",
+      "gate": "Test requires SOCK_STREAM",
+      "decision": "parameter_not_applicable",
+      "review_note": "This parameter does not describe the stream/family behavior under test; do not force it on."
+    },
+    {
+      "path": "test/syscalls/linux/socket_unix_unbound_stream.cc",
+      "line": 282,
+      "source_sha256": "3d61f59c5465cb075ef2e64c001d775cb67f339ba0c186517d208822b6a638c3",
+      "gate": "version.major > 4 || (version.major == 4 && version.minor >= 3)",
+      "decision": "legacy_kernel_behavior",
+      "review_note": "Targets Linux 3.11 peek behavior and explicitly skips Linux >=4.3; not a modern Linux capability gap."
+    },
+    {
+      "path": "test/syscalls/linux/tuntap_hostinet.cc",
+      "line": 31,
+      "source_sha256": "4f831dd27155b4209eb7e61f930946402970d698fd0c8dd5100d11576b9fe3f5",
+      "gate": "!IsRunningOnGvisor()",
+      "decision": "native_host_backend_not_selected",
+      "review_note": "Expects hostinet to hide /dev/net/tun. Current virtual-packet backend deliberately exposes it, so this test is not applicable."
+    }
+  ]
+}

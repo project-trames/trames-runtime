@@ -1,0 +1,1422 @@
+{
+  "scope": "full_baseline_plus_exact_case_reruns_not_a_second_full_run",
+  "prior_overlay": "docs/validation/amd64-legacy-syscalls-20261204/hyperv/repair-overlay.json",
+  "native_passed": 13764,
+  "prior_counts": {
+    "passed": 13723,
+    "not_applicable_guest_abi": 4,
+    "failed": 10,
+    "invalid_result": 6,
+    "skipped": 14,
+    "timeout": 7
+  },
+  "latest_verified_counts": {
+    "passed": 13745,
+    "not_applicable_guest_abi": 4,
+    "skipped": 14,
+    "failed": 1
+  },
+  "strict_pass_fraction": 0.9986195873292647,
+  "runs": [
+    {
+      "run": "differences-rerun",
+      "selected": 255,
+      "counts": {
+        "passed": 247,
+        "skipped": 6,
+        "failed": 1,
+        "timeout": 1
+      },
+      "audit": {
+        "xml_validated_cases": 254,
+        "abnormal_retained": 1
+      },
+      "native_passing_changes": 15,
+      "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+      "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+      "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862"
+    },
+    {
+      "run": "timeouts-release-rerun",
+      "selected": 956,
+      "counts": {
+        "passed": 862,
+        "skipped": 94
+      },
+      "audit": {
+        "xml_validated_cases": 956
+      },
+      "native_passing_changes": 6,
+      "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+      "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+      "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862"
+    },
+    {
+      "run": "eternal-release-rerun",
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "audit": {
+        "xml_validated_cases": 1
+      },
+      "native_passing_changes": 1,
+      "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+      "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+      "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862"
+    },
+    {
+      "run": "differences-final-rerun",
+      "selected": 284,
+      "counts": {
+        "passed": 278,
+        "skipped": 5,
+        "timeout": 1
+      },
+      "audit": {
+        "xml_validated_cases": 283,
+        "abnormal_retained": 1
+      },
+      "native_passing_changes": 0,
+      "runtime": "6cfbf0c754935724c5fb0e0b2e7f935a160e6d1b",
+      "product_revision": "406b27f6a4cbea2a31588b541a893d497c8ae4b7",
+      "runner_sha256": "bd966cc33cc7cdd2206a2f5d807dc9be3bb9f7dd8e81ab78e5c3ed1354ab6874"
+    },
+    {
+      "run": "ptrace85-v4",
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "audit": {
+        "xml_validated_cases": 1
+      },
+      "native_passing_changes": 1,
+      "runtime": "eeaf437bb4b2e03b223f035e8ce07071ad9db921",
+      "product_revision": "93346f59a69408ff7f7b3305b59c416c0b70d5ca",
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+    },
+    {
+      "run": "signal-v4",
+      "selected": 313,
+      "counts": {
+        "passed": 307,
+        "skipped": 6
+      },
+      "audit": {
+        "xml_validated_cases": 313
+      },
+      "native_passing_changes": 0,
+      "runtime": "eeaf437bb4b2e03b223f035e8ce07071ad9db921",
+      "product_revision": "93346f59a69408ff7f7b3305b59c416c0b70d5ca",
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4"
+    }
+  ],
+  "changes": [
+    {
+      "suite": "copy_file_range",
+      "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+      "before": {
+        "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/copy_file_range.cc:201\nValue of: CopyFileRange(inf.get(), &in_off, outf.get(), &out_off, 4, 0)\nExpected: is equal to 4\n  Actual: -1 (of type long), with errno PosixError(errno=22 Invalid argument)\n",
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/copy_file_range.cc:205\nExpected equality of these values:\n  got.size()\n    Which is: 0\n  12\n"
+        ],
+        "seconds": 0.007,
+        "suite": "copy_file_range",
+        "code": 1,
+        "log_stem": "case-000045",
+        "process_seconds": 1.3650366729998495,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "CopyFileRangeTest.OutputOffsetBeyondEOFExtendsFile",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.002,
+        "suite": "copy_file_range",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 0.5008653730001242,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "e3e7071c691e61d695b38ce27396a75d139570fedb5d22d8ba475a9f30db507a",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "copy_file_range",
+      "case": "CopyFileRangeTest.Resumable",
+      "before": {
+        "case": "CopyFileRangeTest.Resumable",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/copy_file_range.cc:219\nValue of: n\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=22 Invalid argument)\n"
+        ],
+        "seconds": 0.006,
+        "suite": "copy_file_range",
+        "code": 1,
+        "log_stem": "case-000045",
+        "process_seconds": 1.3650366729998495,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "CopyFileRangeTest.Resumable",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.002,
+        "suite": "copy_file_range",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 0.5008653730001242,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "e3e7071c691e61d695b38ce27396a75d139570fedb5d22d8ba475a9f30db507a",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.X87DivideByZeroUnmasked",
+      "before": {
+        "suite": "exceptions",
+        "case": "ExceptionTest.X87DivideByZeroUnmasked",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.614578272000017,
+        "log_stem": "case-000054",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "ExceptionTest.X87DivideByZeroUnmasked",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.003,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.31431924299977254,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "3401157332772edd1e4c28f7c45a780cc20bd99ba7e076f7bcc2b12c8c80957f",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.X87StatusClobber",
+      "before": {
+        "suite": "exceptions",
+        "case": "ExceptionTest.X87StatusClobber",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.6146934540001894,
+        "log_stem": "case-000058",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "ExceptionTest.X87StatusClobber",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.003,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.31431924299977254,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "3401157332772edd1e4c28f7c45a780cc20bd99ba7e076f7bcc2b12c8c80957f",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+      "before": {
+        "suite": "exceptions",
+        "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.6143612119999489,
+        "log_stem": "case-000061",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "ExceptionTest.SSEDivideByZeroUnmasked",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.002,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.31431924299977254,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "3401157332772edd1e4c28f7c45a780cc20bd99ba7e076f7bcc2b12c8c80957f",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "mmap",
+      "case": "MMapNoFixtureTest.Map32Bit",
+      "before": {
+        "case": "MMapNoFixtureTest.Map32Bit",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/mmap.cc:1883\nValue of: _expr_result\nExpected: is OK\n  Actual: PosixError(errno=22 Invalid argument) mmap((nil), 4096, 0, 62, -1, 0)\n"
+        ],
+        "seconds": 0.002,
+        "suite": "mmap",
+        "code": 1,
+        "log_stem": "case-000116",
+        "process_seconds": 1.5329917649996787,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "MMapNoFixtureTest.Map32Bit",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "mmap",
+        "code": 0,
+        "log_stem": "case-000004",
+        "process_seconds": 0.5080377529993712,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "d04aab6f65fd15b732fe1ffa9eed053f8e20929e0ac2e1938552ab6985dd69a3",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.ChangeRegSetInOptSyscall",
+      "before": {
+        "case": "PtraceTest.ChangeRegSetInOptSyscall",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1697\nValue of: ptrace(PTRACE_SYSEMU, child_pid, 0, 0)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.007,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "PtraceTest.ChangeRegSetInOptSyscall",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.002,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-000007",
+        "process_seconds": 2.623220796998794,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+      "before": {
+        "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2203\nValue of: ptrace(PTRACE_PEEKUSER, child_pid, __builtin_offsetof(struct user_regs_struct, orig_rax), 0)\nExpected: is equal to 61\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 2.036,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone",
+        "status": "passed",
+        "messages": [],
+        "seconds": 2.02,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-000007",
+        "process_seconds": 2.623220796998794,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.Sysemu_PokeUser",
+      "before": {
+        "case": "PtraceTest.Sysemu_PokeUser",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2321\nValue of: ptrace(kPtraceSysemu, child_pid, 0, 0)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.006,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "PtraceTest.Sysemu_PokeUser",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.004,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-000007",
+        "process_seconds": 2.623220796998794,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.85",
+      "before": {
+        "case": "PtraceTest.85",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:2399\nValue of: ptrace(PTRACE_GETREGS, child_pid, 0, &regs)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.008,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "kvm-full"
+      },
+      "after": {
+        "suite": "ptrace",
+        "case": "PtraceTest.85",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.314330052000514,
+        "log_stem": "case-000008",
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+      "before": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1993\nValue of: ptrace(PTRACE_PEEKUSER, leader_tid, __builtin_offsetof(struct user_regs_struct, cs), 0)\nExpected: is equal to 51\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n",
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1996\nValue of: ptrace(PTRACE_GETREGS, leader_tid, 0, &regs)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.105,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.035,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-000009",
+        "process_seconds": 1.4656028190001962,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+      "before": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1993\nValue of: ptrace(PTRACE_PEEKUSER, leader_tid, __builtin_offsetof(struct user_regs_struct, cs), 0)\nExpected: is equal to 51\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n",
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/ptrace.cc:1996\nValue of: ptrace(PTRACE_GETREGS, leader_tid, 0, &regs)\nExpected: not -1 (success)\n  Actual: -1 (of type long), with errno PosixError(errno=95 Operation not supported)\n"
+        ],
+        "seconds": 0.105,
+        "suite": "ptrace",
+        "code": 1,
+        "log_stem": "case-000232",
+        "process_seconds": 6.020994047000386,
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.033,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-000009",
+        "process_seconds": 1.4656028190001962,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "sigreturn",
+      "case": "SigIretTest.BadHandler",
+      "before": {
+        "suite": "sigreturn",
+        "case": "SigIretTest.BadHandler",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.6144678640002894,
+        "log_stem": "case-000264",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "SigIretTest.BadHandler",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "sigreturn",
+        "code": 0,
+        "log_stem": "case-000010",
+        "process_seconds": 0.7540047010006674,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "9611dc89b6c08acf1997d048cedcc2f6e43355faf310ed40bba32db07f71ed63",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "sysret",
+      "case": "SysretTest.BadRip",
+      "before": {
+        "suite": "sysret",
+        "case": "SysretTest.BadRip",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.5642239419994439,
+        "log_stem": "case-000715",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "SysretTest.BadRip",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "sysret",
+        "code": 0,
+        "log_stem": "case-000011",
+        "process_seconds": 0.2536840739994659,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "e0c57740881e5e240347cab29b30a56ebdfbc72918f5206cda8c980ebbbc7bf8",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "sysret",
+      "case": "SysretTest.BadRsp",
+      "before": {
+        "suite": "sysret",
+        "case": "SysretTest.BadRsp",
+        "status": "invalid_result",
+        "messages": [],
+        "code": 2,
+        "seconds": 0.5642688520001684,
+        "log_stem": "case-000716",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "SysretTest.BadRsp",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.001,
+        "suite": "sysret",
+        "code": 0,
+        "log_stem": "case-000011",
+        "process_seconds": 0.2536840739994659,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "e0c57740881e5e240347cab29b30a56ebdfbc72918f5206cda8c980ebbbc7bf8",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "readv",
+      "case": "ReadvTestNoFixture.TruncatedAtMax",
+      "before": {
+        "suite": "readv",
+        "case": "ReadvTestNoFixture.TruncatedAtMax",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 21.165959915000712,
+        "log_stem": "case-000245",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "ReadvTestNoFixture.TruncatedAtMax",
+        "status": "passed",
+        "messages": [],
+        "seconds": 19.93,
+        "suite": "readv",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 20.267249591999644,
+        "source": "timeouts-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "a7157b13195b548828eabab14b803d63970a7ad4f253dba22f82274d6d223413",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "socket_data_transfer_stress",
+      "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/0",
+      "before": {
+        "suite": "socket_data_transfer_stress",
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/0",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.864939272999436,
+        "log_stem": "case-000270",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/0",
+        "status": "passed",
+        "messages": [],
+        "seconds": 3.361,
+        "suite": "socket_data_transfer_stress",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 12.173155921998841,
+        "source": "timeouts-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "6677dbea99a40cf21ea326e02798956a11a7decb169daf266d51acd613482059",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "socket_data_transfer_stress",
+      "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/1",
+      "before": {
+        "suite": "socket_data_transfer_stress",
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/1",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.864885727,
+        "log_stem": "case-000272",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/1",
+        "status": "passed",
+        "messages": [],
+        "seconds": 4.278,
+        "suite": "socket_data_transfer_stress",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 12.173155921998841,
+        "source": "timeouts-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "6677dbea99a40cf21ea326e02798956a11a7decb169daf266d51acd613482059",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "socket_data_transfer_stress",
+      "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/2",
+      "before": {
+        "suite": "socket_data_transfer_stress",
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/2",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.864754813999753,
+        "log_stem": "case-000273",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/2",
+        "status": "passed",
+        "messages": [],
+        "seconds": 4.2,
+        "suite": "socket_data_transfer_stress",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 12.173155921998841,
+        "source": "timeouts-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "6677dbea99a40cf21ea326e02798956a11a7decb169daf266d51acd613482059",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "socket_unix_pair",
+      "case": "UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap",
+      "before": {
+        "suite": "socket_unix_pair",
+        "case": "UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.865151799998785,
+        "log_stem": "case-000673",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap",
+        "status": "passed",
+        "messages": [],
+        "seconds": 12.555,
+        "suite": "socket_unix_pair",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 12.873928199000147,
+        "source": "timeouts-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "27547bc2fad513b03a320973163e4b7a468440e67bc50ac038ad595519b981a4",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "processes",
+      "case": "Processes.ThousandsOfThreads",
+      "before": {
+        "suite": "processes",
+        "case": "Processes.ThousandsOfThreads",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.965213735998987,
+        "log_stem": "case-000786",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "Processes.ThousandsOfThreads",
+        "status": "passed",
+        "messages": [],
+        "seconds": 8.434,
+        "suite": "processes",
+        "code": 0,
+        "log_stem": "case-000021",
+        "process_seconds": 8.921373481000046,
+        "source": "timeouts-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "adf3fab20ff5c863ab14ccaf410df63442bedbd38b7f82efa5025aa611751e39",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "mmap_eternal",
+      "case": "MmapEternalTest.PageTableLeak",
+      "before": {
+        "suite": "mmap_eternal",
+        "case": "MmapEternalTest.PageTableLeak",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 1800.814611793,
+        "log_stem": "case-000114",
+        "source": "kvm-full"
+      },
+      "after": {
+        "case": "MmapEternalTest.PageTableLeak",
+        "status": "passed",
+        "messages": [],
+        "seconds": 294.293,
+        "suite": "mmap_eternal",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 294.5833962479992,
+        "source": "eternal-release-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "a62e094eda1619a7fe47a2f7c9bc57cd8ba4a863badc59ea19d29214e9689adf",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "ptrace",
+      "case": "PtraceTest.85",
+      "before": {
+        "suite": "ptrace",
+        "case": "PtraceTest.85",
+        "status": "timeout",
+        "messages": [],
+        "code": 143,
+        "seconds": 20.365287781000006,
+        "log_stem": "case-000010",
+        "source": "differences-final-rerun",
+        "runner_sha256": "bd966cc33cc7cdd2206a2f5d807dc9be3bb9f7dd8e81ab78e5c3ed1354ab6874",
+        "runtime": "6cfbf0c754935724c5fb0e0b2e7f935a160e6d1b",
+        "product_revision": "406b27f6a4cbea2a31588b541a893d497c8ae4b7",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 3072
+      },
+      "after": {
+        "case": "PtraceTest.85",
+        "status": "passed",
+        "messages": [],
+        "seconds": 1.01,
+        "suite": "ptrace",
+        "code": 0,
+        "log_stem": "case-000000",
+        "process_seconds": 1.2845878810003342,
+        "source": "ptrace85-v4",
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+        "runtime": "eeaf437bb4b2e03b223f035e8ce07071ad9db921",
+        "product_revision": "93346f59a69408ff7f7b3305b59c416c0b70d5ca",
+        "profile": "release",
+        "elf_sha256": "1776f6389eec0e446f4382a0fb84a95a7eaa9a0b50593fcb375efa24ad7d0d6d",
+        "cpus": 6,
+        "memory_mib": 3072
+      }
+    }
+  ],
+  "remaining": [
+    {
+      "suite": "32bit",
+      "case": "Syscall32Bit.Int80",
+      "native": {
+        "case": "Syscall32Bit.Int80",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000014",
+        "process_seconds": 0.06480572200001689
+      },
+      "trames": {
+        "case": "Syscall32Bit.Int80",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "32bit",
+      "case": "Syscall32Bit.Sysenter",
+      "native": {
+        "case": "Syscall32Bit.Sysenter",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000015",
+        "process_seconds": 0.0318286919999764
+      },
+      "trames": {
+        "case": "Syscall32Bit.Sysenter",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "32bit",
+      "case": "Syscall32Bit.Syscall",
+      "native": {
+        "case": "Syscall32Bit.Syscall",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.069,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000016",
+        "process_seconds": 0.1138279830000215
+      },
+      "trames": {
+        "case": "Syscall32Bit.Syscall",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "32bit",
+      "case": "Call32Bit.Disallowed",
+      "native": {
+        "case": "Call32Bit.Disallowed",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000017",
+        "process_seconds": 0.031713453999998364
+      },
+      "trames": {
+        "case": "Call32Bit.Disallowed",
+        "status": "not_applicable_guest_abi",
+        "messages": [
+          "LP64-only guest: upstream 32BIT:FALSE branch executes no assertion."
+        ],
+        "seconds": 0.0,
+        "raw_status": "passed",
+        "suite": "32bit",
+        "code": 0,
+        "log_stem": "case-000001",
+        "process_seconds": 0.6142942050000784,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "exceptions",
+      "case": "ExceptionTest.AlignmentCheck",
+      "native": {
+        "case": "ExceptionTest.AlignmentCheck",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.07,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000719",
+        "process_seconds": 0.1139673800000196
+      },
+      "trames": {
+        "case": "ExceptionTest.AlignmentCheck",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exceptions.cc:340\nPlatformSupportAlignmentCheck() != PlatformSupport::Allowed\n"
+        ],
+        "seconds": 0.0,
+        "suite": "exceptions",
+        "code": 0,
+        "log_stem": "case-000002",
+        "process_seconds": 0.3140210630008369,
+        "source": "signal-v4",
+        "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+        "runtime": "eeaf437bb4b2e03b223f035e8ce07071ad9db921",
+        "product_revision": "93346f59a69408ff7f7b3305b59c416c0b70d5ca",
+        "profile": "release",
+        "elf_sha256": "3401157332772edd1e4c28f7c45a780cc20bd99ba7e076f7bcc2b12c8c80957f",
+        "cpus": 6,
+        "memory_mib": 3072
+      }
+    },
+    {
+      "suite": "exec_binary",
+      "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+      "native": {
+        "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "exec_binary",
+        "code": 0,
+        "log_stem": "case-000753",
+        "process_seconds": 0.031624511999950755
+      },
+      "trames": {
+        "case": "ElfTest.ProcessVMReadExecuteOnlyBinary",
+        "status": "failed",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/exec_binary.cc:1483\nExpected equality of these values:\n  read_after_exec(readable.path())\n    Which is: -22\n  8\n"
+        ],
+        "seconds": 0.01,
+        "suite": "exec_binary",
+        "code": 1,
+        "log_stem": "case-000002",
+        "process_seconds": 0.5321905259988853,
+        "source": "differences-rerun",
+        "runner_sha256": "fe65fb71deb04608704516ed43861e9e6c467412b5c8cf6f340bf4afb9c53862",
+        "runtime": "ba15e642d04c3450bafaa0a3dafaf7a0561d251c",
+        "product_revision": "3d43a40d6830745524cbc178567a756e1c9826f2",
+        "profile": "release",
+        "elf_sha256": "837ca9c3601a54b8c5d09baab3ae32fdac460456106aff4170ef0f8bd288c2a4",
+        "cpus": 6,
+        "memory_mib": 6144
+      }
+    },
+    {
+      "suite": "rseq",
+      "case": "RseqTest.MembarrierResetsCpuIdStart",
+      "native": {
+        "case": "RseqTest.MembarrierResetsCpuIdStart",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "rseq",
+        "code": 0,
+        "log_stem": "case-003338",
+        "process_seconds": 0.031694014000095194
+      },
+      "trames": {
+        "case": "RseqTest.MembarrierResetsCpuIdStart",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/rseq.cc:204\n(cmds & MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ) == 0\n"
+        ],
+        "seconds": 0.001,
+        "suite": "rseq",
+        "code": 0,
+        "log_stem": "case-000249",
+        "process_seconds": 0.7823345599999811,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "seccomp",
+      "case": "SeccompTest.SeccompAppliesToVsyscall",
+      "native": {
+        "case": "SeccompTest.SeccompAppliesToVsyscall",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-003362",
+        "process_seconds": 0.03169680600012725
+      },
+      "trames": {
+        "case": "SeccompTest.SeccompAppliesToVsyscall",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/seccomp.cc:330\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.007,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-000253",
+        "process_seconds": 0.9658288199998424,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "seccomp",
+      "case": "SeccompTest.RetKillVsyscallCausesDeathBySIGSYS",
+      "native": {
+        "case": "SeccompTest.RetKillVsyscallCausesDeathBySIGSYS",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.068,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-003363",
+        "process_seconds": 0.1139084300000377
+      },
+      "trames": {
+        "case": "SeccompTest.RetKillVsyscallCausesDeathBySIGSYS",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/seccomp.cc:361\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.005,
+        "suite": "seccomp",
+        "code": 0,
+        "log_stem": "case-000253",
+        "process_seconds": 0.9658288199998424,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "socket_netlink_netfilter",
+      "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+      "native": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-011439",
+        "process_seconds": 0.03175227499968969
+      },
+      "trames": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentTable",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/socket_netlink_netfilter.cc:923\nversion.major < 6 || (version.major == 6 && version.minor < 5)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000646",
+        "process_seconds": 0.7145083870000235,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "socket_netlink_netfilter",
+      "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+      "native": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.01,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-011471",
+        "process_seconds": 0.06384404500022356
+      },
+      "trames": {
+        "case": "NetlinkNetfilterTest.DestroyNonexistentChain",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/socket_netlink_netfilter.cc:3127\nversion.major < 6 || (version.major == 6 && version.minor < 5)\n"
+        ],
+        "seconds": 0.0,
+        "suite": "socket_netlink_netfilter",
+        "code": 0,
+        "log_stem": "case-000646",
+        "process_seconds": 0.7145083870000235,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "time",
+      "case": "TimeTest.VsyscallTime_Succeeds",
+      "native": {
+        "case": "TimeTest.VsyscallTime_Succeeds",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-013542",
+        "process_seconds": 0.03187806699997964
+      },
+      "trames": {
+        "case": "TimeTest.VsyscallTime_Succeeds",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/time.cc:44\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.008,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-000722",
+        "process_seconds": 0.6142788619999919,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "time",
+      "case": "TimeTest.VsyscallGettimeofday_Succeeds",
+      "native": {
+        "case": "TimeTest.VsyscallGettimeofday_Succeeds",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-013544",
+        "process_seconds": 0.03211525200003962
+      },
+      "trames": {
+        "case": "TimeTest.VsyscallGettimeofday_Succeeds",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/time.cc:81\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.005,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-000722",
+        "process_seconds": 0.6142788619999919,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "time",
+      "case": "TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV",
+      "native": {
+        "case": "TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.073,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-013545",
+        "process_seconds": 0.11402535400020497
+      },
+      "trames": {
+        "case": "TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/time.cc:103\n!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())\n"
+        ],
+        "seconds": 0.005,
+        "suite": "time",
+        "code": 0,
+        "log_stem": "case-000722",
+        "process_seconds": 0.6142788619999919,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "uidgid",
+      "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+      "native": {
+        "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "uidgid",
+        "code": 0,
+        "log_stem": "case-013828",
+        "process_seconds": 0.031781812999724934
+      },
+      "trames": {
+        "case": "UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/uidgid.cc:550\nversion.major < 6 || (version.major == 6 && version.minor < 3)\n"
+        ],
+        "seconds": 0.001,
+        "suite": "uidgid",
+        "code": 0,
+        "log_stem": "case-000759",
+        "process_seconds": 0.7145699060001789,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "vdso",
+      "case": "VvarTest.WriteVvar",
+      "native": {
+        "case": "VvarTest.WriteVvar",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "vdso",
+        "code": 0,
+        "log_stem": "case-013881",
+        "process_seconds": 0.03173767199996291
+      },
+      "trames": {
+        "case": "VvarTest.WriteVvar",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/vdso.cc:41\nit == maps.end()\n"
+        ],
+        "seconds": 0.006,
+        "suite": "vdso",
+        "code": 0,
+        "log_stem": "case-000764",
+        "process_seconds": 0.6144479820013657,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+      "native": {
+        "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-014293",
+        "process_seconds": 0.03192154799990021
+      },
+      "trames": {
+        "case": "All/PosixACLTest.SetACLEmpty/Tmpfs",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.008,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+      "native": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-014294",
+        "process_seconds": 0.03179644699957862
+      },
+      "trames": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayUpper",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.012,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "kvm-full"
+      }
+    },
+    {
+      "suite": "posix_acl",
+      "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+      "native": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+        "status": "passed",
+        "messages": [],
+        "seconds": 0.0,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-014295",
+        "process_seconds": 0.03181029300003502
+      },
+      "trames": {
+        "case": "All/PosixACLTest.SetACLEmpty/OverlayLower",
+        "status": "skipped",
+        "messages": [
+          "/Users/main/dev/trames/target/amd64-research/gvisor-amd64/source/test/syscalls/linux/posix_acl.cc:974\nversion.major < 6 || (version.major == 6 && version.minor < 2)\n"
+        ],
+        "seconds": 0.011,
+        "suite": "posix_acl",
+        "code": 0,
+        "log_stem": "case-000790",
+        "process_seconds": 1.4153014200001053,
+        "source": "kvm-full"
+      }
+    }
+  ]
+}

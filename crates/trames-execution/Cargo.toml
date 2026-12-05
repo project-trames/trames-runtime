@@ -7,3 +7,21 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+trames-x86_64 = { path = "../trames-x86_64" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+libc = "=0.2.190"
+
+[[example]]
+name = "amd64-kvm-smoke"
+path = "../../tests/abi/amd64-kvm-smoke.rs"
+
+[[example]]
+name = "amd64-kvm-context"
+path = "../../tests/abi/amd64-kvm-context.rs"
+
+[[example]]
+name = "amd64-kvm-interrupt"
+path = "../../tests/abi/amd64-kvm-interrupt.rs"

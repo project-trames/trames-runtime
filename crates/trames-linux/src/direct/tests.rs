@@ -981,7 +981,7 @@ fn epoll_wait_retains_original_epoll_after_close_reuse_and_new_epoch() {
     assert!(wait.signal.ready());
     let fresh = DirectSyscalls::new(v.direct_descriptors());
     assert_eq!(complete(fresh.resume(wait, &mut m)), Ok(1));
-    assert_eq!(m.read_u64(0x1108).unwrap(), 42);
+    assert_eq!(m.read_u64(0x1100 + crate::epoll_abi::DATA).unwrap(), 42);
     assert_eq!(
         v.epoll_wait(replacement, 1, |_, _| Ok(None)).unwrap(),
         vec![(1, 999)]
@@ -1460,7 +1460,8 @@ fn native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close() {
             m.write_array(0x1100, (fd as u64 | (1u64 << 32)).to_le_bytes())
                 .unwrap();
             m.write_array(0x1200, 2u64.to_le_bytes()).unwrap();
-            m.write_array(0x1208, 0u64.to_le_bytes()).unwrap();
+            m.write_array(0x1200 + crate::epoll_abi::DATA, 0u64.to_le_bytes())
+                .unwrap();
             (73, [0x1100, 1, 0x1200, 0, 0, 0])
         };
         let hub = trames_vfs::HostEvents::new().unwrap();
@@ -1483,7 +1484,7 @@ fn native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close() {
         assert!(wait.signal.ready());
         assert_eq!(complete(direct.resume(wait, &mut m)), Ok(1));
         if epoll {
-            assert_eq!(m.read_u64(0x1108).unwrap(), 42);
+            assert_eq!(m.read_u64(0x1100 + crate::epoll_abi::DATA).unwrap(), 42);
         } else {
             assert_eq!(m.read_array::<2>(0x1106).unwrap(), 1u16.to_le_bytes());
         }
@@ -1532,7 +1533,8 @@ fn worker_epoll_control_matches_owner_event_layout_flags_and_fault_order() {
             linux.vfs.epoll_ctl(ep, 1, event, 1, 7).unwrap();
             let mut m = memory();
             m.write_array(0x1200, events.to_le_bytes()).unwrap();
-            m.write_array(0x1208, 99u64.to_le_bytes()).unwrap();
+            m.write_array(0x1200 + crate::epoll_abi::DATA, 99u64.to_le_bytes())
+                .unwrap();
             let args = [ep as u64, op, event as u64, address, 0, 0];
             let result = if worker {
                 DirectSyscalls::new(linux.vfs.direct_descriptors())
@@ -2026,10 +2028,11 @@ fn epoll_deadline_preflight_event_layout_and_mask_validation() {
         ),
         Ok(1)
     );
-    assert_eq!(
-        m.read_array::<16>(0x1100).unwrap(),
-        [1, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12]
-    );
+    let mut expected = [0u8; 16];
+    expected[0] = 1;
+    let data = crate::epoll_abi::DATA as usize;
+    expected[data..data + 8].copy_from_slice(&0x123456789abcdef0u64.to_le_bytes());
+    assert_eq!(m.read_array::<16>(0x1100).unwrap(), expected);
     let mut args = args;
     args[3] = 0;
     assert_eq!(

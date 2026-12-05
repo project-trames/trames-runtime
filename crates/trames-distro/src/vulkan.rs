@@ -11,25 +11,36 @@ const GALLIUM_LIMIT: usize = 64 * 1024 * 1024;
 const LIBRARY: &[u8] = b"/usr/lib/libtrames_vulkan_icd.so";
 const MANIFEST: &[u8] = b"/usr/share/vulkan/icd.d/trames.json";
 const JSON: &[u8] = br#"{"file_format_version":"1.0.0","ICD":{"api_version":"1.1.0","library_path":"/usr/lib/libtrames_vulkan_icd.so"}}"#;
-const ALSA_PLUGIN_MUSL: &[u8] = b"/usr/lib/alsa-lib/libasound_module_pcm_trames.so";
-const ALSA_PLUGIN_GLIBC: &[u8] =
+pub(crate) const ALSA_PLUGIN_MUSL: &[u8] = b"/usr/lib/alsa-lib/libasound_module_pcm_trames.so";
+#[cfg(not(feature = "guest-amd64"))]
+pub(crate) const ALSA_PLUGIN_GLIBC: &[u8] =
     b"/usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_trames.so";
+#[cfg(feature = "guest-amd64")]
+pub(crate) const ALSA_PLUGIN_GLIBC: &[u8] =
+    b"/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_trames.so";
 const ALSA_CONF: &[u8] = b"/etc/asound.conf";
 // Omit </usr/share/alsa/alsa.conf> because standard ALSA already loads /etc/asound.conf.
 const ALSA_SYSTEM_CONF: &[u8] = b"# Expose the Trames native PCM plugin as the default ALSA device.\npcm.trames {\n    type trames\n    hint { show on description \"Trames host audio\" }\n}\npcm.!default {\n    type plug\n    slave.pcm trames\n    hint { show on description \"Trames host audio\" }\n}\n";
 
+/// Prepare `<ISA>/<glibc|musl>/libtrames_vulkan_icd.so` before named guest startup.
+/// Missing bundle entries may reuse the installed ICD through the same validator.
+pub fn prepare_vulkan_icd(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Error> {
+    crate::guest_assets::prepare(
+        bundle,
+        vfs,
+        "libtrames_vulkan_icd.so",
+        [LIBRARY, LIBRARY],
+        "Vulkan ICD",
+        |reader, vfs, _| install_vulkan_icd(reader, vfs),
+    )
+}
+
 /// Validate before changing the namespace, keep identical inodes, and replace
 /// updated files with a synced sibling + atomic rename before guest startup.
 pub fn install_vulkan_icd(reader: &mut impl Read, vfs: &mut Vfs) -> Result<bool, Error> {
-    let mut bytes = Vec::new();
-    reader.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > LIMIT
-        || bytes.get(..6) != Some(b"\x7fELF\x02\x01")
-        || bytes.get(18..20) != Some(&183u16.to_le_bytes())
-    {
-        return Err(Error::Invalid("invalid bundled AArch64 Vulkan ICD"));
-    }
-    let library = replace(vfs, LIBRARY, &bytes)?;
+    use trames_elf::GuestAbi;
+    let library =
+        install_library_for::<{ crate::SelectedAbi::ELF_MACHINE }>(reader, vfs, LIBRARY, LIMIT)?;
     let manifest = replace(vfs, MANIFEST, JSON)?;
     Ok(library || manifest)
 }
@@ -90,7 +101,13 @@ pub fn install_alsa_plugin(
     } else {
         ALSA_PLUGIN_MUSL
     };
-    let plugin = install_library(reader, vfs, plugin_path, LIMIT)?;
+    use trames_elf::GuestAbi;
+    let plugin = install_library_for::<{ crate::SelectedAbi::ELF_MACHINE }>(
+        reader,
+        vfs,
+        plugin_path,
+        LIMIT,
+    )?;
     let conf = match vfs.stat_at(AT_FDCWD, ALSA_CONF) {
         Ok(_) => false,
         Err(Errno(2)) => replace(vfs, ALSA_CONF, ALSA_SYSTEM_CONF)?,
@@ -104,13 +121,23 @@ fn install_library(
     path: &[u8],
     limit: usize,
 ) -> Result<bool, Error> {
+    install_library_for::<183>(reader, vfs, path, limit)
+}
+fn install_library_for<const MACHINE: u16>(
+    reader: &mut impl Read,
+    vfs: &mut Vfs,
+    path: &[u8],
+    limit: usize,
+) -> Result<bool, Error> {
     let mut bytes = Vec::new();
     reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit
         || bytes.get(..6) != Some(b"\x7fELF\x02\x01")
-        || bytes.get(18..20) != Some(&183u16.to_le_bytes())
+        || bytes.get(18..20) != Some(&MACHINE.to_le_bytes())
     {
-        return Err(Error::Invalid("invalid bundled AArch64 guest library"));
+        return Err(Error::Invalid(
+            "bundled guest library does not match its target ABI",
+        ));
     }
     replace(vfs, path, &bytes)
 }
@@ -223,6 +250,12 @@ mod tests {
         bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
         bytes
     }
+    fn vulkan_library() -> Vec<u8> {
+        use trames_elf::GuestAbi;
+        let mut bytes = library();
+        bytes[18..20].copy_from_slice(&crate::SelectedAbi::ELF_MACHINE.to_le_bytes());
+        bytes
+    }
     fn read(vfs: &mut Vfs, path: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         vfs.export_writer(path, &mut bytes).unwrap();
@@ -251,7 +284,7 @@ mod tests {
         vfs.mount_host(b"/guest", &root.0, false).unwrap();
         vfs.chroot(b"/guest").unwrap();
         vfs.chdir(b"/").unwrap();
-        let bytes = library();
+        let bytes = vulkan_library();
         assert!(install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap());
         let path = root.0.join("assets/lib/libtrames_vulkan_icd.so");
         let inode = std::fs::metadata(&path).unwrap().ino();
@@ -262,6 +295,7 @@ mod tests {
         );
         assert!(!install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        let bytes = library();
         assert!(install_zink_egl(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert!(install_vaapi_driver(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert!(install_video_codec(&mut bytes.as_slice(), &mut vfs, "libavcodec.so.61").unwrap());
@@ -285,7 +319,7 @@ mod tests {
     #[test]
     fn refreshes_old_instance_manifest_without_replacing_identical_library() {
         let mut vfs = Vfs::default();
-        let bytes = library();
+        let bytes = vulkan_library();
         vfs.import_file(LIBRARY, bytes.clone()).unwrap();
         vfs.import_file(
             MANIFEST,
@@ -309,7 +343,7 @@ mod tests {
         let mut vfs = Vfs::default();
         vfs.import_file(b"/root/user-data", b"keep".to_vec())
             .unwrap();
-        let mut bytes = library();
+        let mut bytes = vulkan_library();
         assert!(install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap());
         let before = vfs.stat_at(AT_FDCWD, LIBRARY).unwrap();
         let manifest = vfs.stat_at(AT_FDCWD, MANIFEST).unwrap();
@@ -337,6 +371,23 @@ mod tests {
         assert_eq!(read(&mut vfs, LIBRARY), bytes);
         assert!(install_vulkan_icd(&mut b"bad".as_slice(), &mut vfs).is_err());
         assert_eq!(read(&mut vfs, LIBRARY), bytes);
+    }
+    #[test]
+    fn wrong_architecture_vulkan_icd_preserves_installed_library_and_manifest() {
+        use trames_elf::GuestAbi;
+        let mut vfs = Vfs::default();
+        let bytes = vulkan_library();
+        install_vulkan_icd(&mut bytes.as_slice(), &mut vfs).unwrap();
+        let mut wrong = bytes.clone();
+        let other: u16 = if crate::SelectedAbi::ELF_MACHINE == 183 {
+            62
+        } else {
+            183
+        };
+        wrong[18..20].copy_from_slice(&other.to_le_bytes());
+        assert!(install_vulkan_icd(&mut wrong.as_slice(), &mut vfs).is_err());
+        assert_eq!(read(&mut vfs, LIBRARY), bytes);
+        assert_eq!(read(&mut vfs, MANIFEST), JSON);
     }
     #[test]
     fn egl_adapter_install_is_atomic_and_keeps_apk_owned_mesa() {
@@ -375,8 +426,10 @@ mod tests {
     }
     #[test]
     fn alsa_plugin_installs_for_musl_and_glibc_and_preserves_custom_asound_conf() {
+        use trames_elf::GuestAbi;
         let mut vfs = Vfs::default();
-        let bytes = library();
+        let mut bytes = library();
+        bytes[18..20].copy_from_slice(&crate::SelectedAbi::ELF_MACHINE.to_le_bytes());
         assert!(install_alsa_plugin(&mut bytes.as_slice(), &mut vfs, false).unwrap());
         assert_eq!(read(&mut vfs, ALSA_PLUGIN_MUSL), bytes);
         assert_eq!(read(&mut vfs, ALSA_CONF), ALSA_SYSTEM_CONF);
@@ -388,5 +441,18 @@ mod tests {
         assert!(install_alsa_plugin(&mut bytes.as_slice(), &mut glibc_vfs, true).unwrap());
         assert_eq!(read(&mut glibc_vfs, ALSA_PLUGIN_GLIBC), bytes);
         assert_eq!(read(&mut glibc_vfs, ALSA_CONF), custom);
+        let mut wrong = bytes.clone();
+        let other: u16 = if crate::SelectedAbi::ELF_MACHINE == 183 {
+            62
+        } else {
+            183
+        };
+        wrong[18..20].copy_from_slice(&other.to_le_bytes());
+        assert!(install_alsa_plugin(&mut wrong.as_slice(), &mut glibc_vfs, true).is_err());
+        assert_eq!(read(&mut glibc_vfs, ALSA_PLUGIN_GLIBC), bytes);
+        assert_eq!(read(&mut glibc_vfs, ALSA_CONF), custom);
     }
 }
+
+#[cfg(test)]
+mod assets_tests;

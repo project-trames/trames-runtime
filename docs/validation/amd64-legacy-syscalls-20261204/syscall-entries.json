@@ -1,0 +1,5835 @@
+{
+  "schema_version": 1,
+  "scope": "source_entry_presence_not_semantic_completeness",
+  "source_revision": "e748789e3cb5929ce905309d758174e358f506a5",
+  "source_sha256": {
+    "crates/trames-linux/src/state.rs": "76370c219d77ee541257efdd1931e5f09cb1e08cb0d5484a58d6e5ea7ddaaa31",
+    "crates/trames-session/src/process.rs": "262961063059287e456c288b939e83dafb1c040c54027822aaf3c07984d2df80",
+    "crates/trames-session/src/worker_syscalls.rs": "a40cb4127505855dd928367cfb77a93226c46b1c636e0c26c3b4931de461c22c",
+    "crates/trames-linux/src/credentials.rs": "2831682917e529b4cb593fb7a113c9ad6df24ae8bddc01495c0df008e24409c3",
+    "crates/trames-kernel/src/scheduling.rs": "99cb0fadc6d41a178732bcc83803b396bb8c5145a303fba96e166356a3b229f6",
+    "crates/trames-linux/src/direct/aio.rs": "019daadb77865908ba6a27582dd3c53d6bbf83198b91c4192334ac22bf04798e",
+    "crates/trames-session/src/syscall_dispatch.rs": "fba7ab58ce0f2e248ad27944c097a366ea16087df77198de53d479595eb55a40",
+    "crates/trames-vfs/src/syscall_names.rs": "3fa0cb4f8a3cc71f32f37dcfff68b70fb1da60ec36b9a005024559a3bcb363bc",
+    "crates/trames-linux/src/abi.rs": "7ed031c22460f0e5fdcedb4aadc7d0f297970794f40fea61dda4d6d6074603b8",
+    "crates/trames-linux/src/abi/session.rs": "0f2ce9a45ae95529945b9d39bd4b8818ba235f379f5463d361c3c8c43a7cc7af"
+  },
+  "aarch64": {
+    "inventory": "pinned Linux v6.12 AArch64 names",
+    "total": 318,
+    "entries": 278,
+    "syscalls": [
+      {
+        "number": 0,
+        "name": "io_setup",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/direct/aio.rs:469"
+        ]
+      },
+      {
+        "number": 1,
+        "name": "io_destroy",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/direct/aio.rs:469"
+        ]
+      },
+      {
+        "number": 2,
+        "name": "io_submit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/direct/aio.rs:469"
+        ]
+      },
+      {
+        "number": 3,
+        "name": "io_cancel",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/direct/aio.rs:469"
+        ]
+      },
+      {
+        "number": 4,
+        "name": "io_getevents",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/direct/aio.rs:469"
+        ]
+      },
+      {
+        "number": 5,
+        "name": "setxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 6,
+        "name": "lsetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 7,
+        "name": "fsetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 8,
+        "name": "getxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 9,
+        "name": "lgetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 10,
+        "name": "fgetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 11,
+        "name": "listxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 12,
+        "name": "llistxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 13,
+        "name": "flistxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 14,
+        "name": "removexattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 15,
+        "name": "lremovexattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 16,
+        "name": "fremovexattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 17,
+        "name": "getcwd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 18,
+        "name": "lookup_dcookie",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 19,
+        "name": "eventfd2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1979",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 20,
+        "name": "epoll_create1",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1987",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 21,
+        "name": "epoll_ctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1988"
+        ]
+      },
+      {
+        "number": 22,
+        "name": "epoll_pwait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2688"
+        ]
+      },
+      {
+        "number": 23,
+        "name": "dup",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2033"
+        ]
+      },
+      {
+        "number": 24,
+        "name": "dup3",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2034"
+        ]
+      },
+      {
+        "number": 25,
+        "name": "fcntl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2056",
+          "crates/trames-linux/src/state.rs:2057",
+          "crates/trames-session/src/process.rs:2477",
+          "crates/trames-session/src/process.rs:2778",
+          "crates/trames-session/src/worker_syscalls.rs:1475",
+          "crates/trames-session/src/worker_syscalls.rs:1587",
+          "crates/trames-session/src/worker_syscalls.rs:1615"
+        ]
+      },
+      {
+        "number": 26,
+        "name": "inotify_init1",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1979",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 27,
+        "name": "inotify_add_watch",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1994"
+        ]
+      },
+      {
+        "number": 28,
+        "name": "inotify_rm_watch",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1998"
+        ]
+      },
+      {
+        "number": 29,
+        "name": "ioctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2088",
+          "crates/trames-session/src/process.rs:2477",
+          "crates/trames-session/src/process.rs:2799",
+          "crates/trames-session/src/worker_syscalls.rs:1487",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 30,
+        "name": "ioprio_set",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 31,
+        "name": "ioprio_get",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 32,
+        "name": "flock",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2002",
+          "crates/trames-session/src/process.rs:2509"
+        ]
+      },
+      {
+        "number": 33,
+        "name": "mknodat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 34,
+        "name": "mkdirat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 35,
+        "name": "unlinkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 36,
+        "name": "symlinkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 37,
+        "name": "linkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 38,
+        "name": "renameat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 39,
+        "name": "umount2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 40,
+        "name": "mount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 41,
+        "name": "pivot_root",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 42,
+        "name": "nfsservctl",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 43,
+        "name": "statfs",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 44,
+        "name": "fstatfs",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 45,
+        "name": "truncate",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2011"
+        ]
+      },
+      {
+        "number": 46,
+        "name": "ftruncate",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2016"
+        ]
+      },
+      {
+        "number": 47,
+        "name": "fallocate",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2020"
+        ]
+      },
+      {
+        "number": 48,
+        "name": "faccessat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2089"
+        ]
+      },
+      {
+        "number": 49,
+        "name": "chdir",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 50,
+        "name": "fchdir",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 51,
+        "name": "chroot",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 52,
+        "name": "fchmod",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 53,
+        "name": "fchmodat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 54,
+        "name": "fchownat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 55,
+        "name": "fchown",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 56,
+        "name": "openat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2038"
+        ]
+      },
+      {
+        "number": 57,
+        "name": "close",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2045"
+        ]
+      },
+      {
+        "number": 58,
+        "name": "vhangup",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 59,
+        "name": "pipe2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1979",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 60,
+        "name": "quotactl",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 61,
+        "name": "getdents64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2050"
+        ]
+      },
+      {
+        "number": 62,
+        "name": "lseek",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2049",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 63,
+        "name": "read",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2035",
+          "crates/trames-session/src/process.rs:2799",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 64,
+        "name": "write",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2036",
+          "crates/trames-session/src/process.rs:2799",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 65,
+        "name": "readv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2010",
+          "crates/trames-session/src/process.rs:2799",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 66,
+        "name": "writev",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2037",
+          "crates/trames-session/src/process.rs:2799",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 67,
+        "name": "pread64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2024",
+          "crates/trames-session/src/process.rs:2491"
+        ]
+      },
+      {
+        "number": 68,
+        "name": "pwrite64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2024",
+          "crates/trames-session/src/process.rs:2491"
+        ]
+      },
+      {
+        "number": 69,
+        "name": "preadv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1971",
+          "crates/trames-session/src/process.rs:2500"
+        ]
+      },
+      {
+        "number": 70,
+        "name": "pwritev",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1971",
+          "crates/trames-session/src/process.rs:2500"
+        ]
+      },
+      {
+        "number": 71,
+        "name": "sendfile",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 72,
+        "name": "pselect6",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2687"
+        ]
+      },
+      {
+        "number": 73,
+        "name": "ppoll",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2687",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 74,
+        "name": "signalfd4",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1986",
+          "crates/trames-session/src/process.rs:2689",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 75,
+        "name": "vmsplice",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 76,
+        "name": "splice",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 77,
+        "name": "tee",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 78,
+        "name": "readlinkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2108"
+        ]
+      },
+      {
+        "number": 79,
+        "name": "newfstatat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2051"
+        ]
+      },
+      {
+        "number": 80,
+        "name": "fstat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2055"
+        ]
+      },
+      {
+        "number": 81,
+        "name": "sync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2029"
+        ]
+      },
+      {
+        "number": 82,
+        "name": "fsync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2025"
+        ]
+      },
+      {
+        "number": 83,
+        "name": "fdatasync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2025"
+        ]
+      },
+      {
+        "number": 84,
+        "name": "sync_file_range",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 85,
+        "name": "timerfd_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2690",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 86,
+        "name": "timerfd_settime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2690",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 87,
+        "name": "timerfd_gettime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2690",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 88,
+        "name": "utimensat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 89,
+        "name": "acct",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 90,
+        "name": "capget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 91,
+        "name": "capset",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 92,
+        "name": "personality",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1939",
+          "crates/trames-session/src/worker_syscalls.rs:1432"
+        ]
+      },
+      {
+        "number": 93,
+        "name": "exit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2551"
+        ]
+      },
+      {
+        "number": 94,
+        "name": "exit_group",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2551"
+        ]
+      },
+      {
+        "number": 95,
+        "name": "waitid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2665"
+        ]
+      },
+      {
+        "number": 96,
+        "name": "set_tid_address",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2119",
+          "crates/trames-session/src/process.rs:2635",
+          "crates/trames-session/src/worker_syscalls.rs:1433"
+        ]
+      },
+      {
+        "number": 97,
+        "name": "unshare",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2559"
+        ]
+      },
+      {
+        "number": 98,
+        "name": "futex",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2124",
+          "crates/trames-session/src/process.rs:2663",
+          "crates/trames-session/src/worker_syscalls.rs:1542",
+          "crates/trames-session/src/worker_syscalls.rs:1574"
+        ]
+      },
+      {
+        "number": 99,
+        "name": "set_robust_list",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2737",
+          "crates/trames-session/src/worker_syscalls.rs:1703"
+        ]
+      },
+      {
+        "number": 100,
+        "name": "get_robust_list",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2548",
+          "crates/trames-session/src/worker_syscalls.rs:1703"
+        ]
+      },
+      {
+        "number": 101,
+        "name": "nanosleep",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2729"
+        ]
+      },
+      {
+        "number": 102,
+        "name": "getitimer",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 103,
+        "name": "setitimer",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 104,
+        "name": "kexec_load",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 105,
+        "name": "init_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 106,
+        "name": "delete_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 107,
+        "name": "timer_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 108,
+        "name": "timer_gettime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 109,
+        "name": "timer_getoverrun",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 110,
+        "name": "timer_settime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 111,
+        "name": "timer_delete",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 112,
+        "name": "clock_settime",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 113,
+        "name": "clock_gettime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2738",
+          "crates/trames-session/src/worker_syscalls.rs:1709"
+        ]
+      },
+      {
+        "number": 114,
+        "name": "clock_getres",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2738",
+          "crates/trames-session/src/worker_syscalls.rs:1709"
+        ]
+      },
+      {
+        "number": 115,
+        "name": "clock_nanosleep",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2729"
+        ]
+      },
+      {
+        "number": 116,
+        "name": "syslog",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1978",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 117,
+        "name": "ptrace",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2602",
+          "crates/trames-session/src/process.rs:2710",
+          "crates/trames-session/src/worker_syscalls.rs:1388",
+          "crates/trames-session/src/worker_syscalls.rs:1389"
+        ]
+      },
+      {
+        "number": 118,
+        "name": "sched_setparam",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 119,
+        "name": "sched_setscheduler",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 120,
+        "name": "sched_getscheduler",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 121,
+        "name": "sched_getparam",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 122,
+        "name": "sched_setaffinity",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 123,
+        "name": "sched_getaffinity",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 124,
+        "name": "sched_yield",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2763"
+        ]
+      },
+      {
+        "number": 125,
+        "name": "sched_get_priority_max",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2143",
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 126,
+        "name": "sched_get_priority_min",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2143",
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 127,
+        "name": "sched_rr_get_interval",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 128,
+        "name": "restart_syscall",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/syscall_dispatch.rs:137"
+        ]
+      },
+      {
+        "number": 129,
+        "name": "kill",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2699",
+          "crates/trames-session/src/worker_syscalls.rs:1470"
+        ]
+      },
+      {
+        "number": 130,
+        "name": "tkill",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2700",
+          "crates/trames-session/src/worker_syscalls.rs:1470"
+        ]
+      },
+      {
+        "number": 131,
+        "name": "tgkill",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2703",
+          "crates/trames-session/src/worker_syscalls.rs:1470"
+        ]
+      },
+      {
+        "number": 132,
+        "name": "sigaltstack",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691",
+          "crates/trames-session/src/worker_syscalls.rs:1638"
+        ]
+      },
+      {
+        "number": 133,
+        "name": "rt_sigsuspend",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691"
+        ]
+      },
+      {
+        "number": 134,
+        "name": "rt_sigaction",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691",
+          "crates/trames-session/src/worker_syscalls.rs:1643"
+        ]
+      },
+      {
+        "number": 135,
+        "name": "rt_sigprocmask",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691",
+          "crates/trames-session/src/worker_syscalls.rs:1658"
+        ]
+      },
+      {
+        "number": 136,
+        "name": "rt_sigpending",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691",
+          "crates/trames-session/src/worker_syscalls.rs:1662"
+        ]
+      },
+      {
+        "number": 137,
+        "name": "rt_sigtimedwait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691"
+        ]
+      },
+      {
+        "number": 138,
+        "name": "rt_sigqueueinfo",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1464"
+        ]
+      },
+      {
+        "number": 139,
+        "name": "rt_sigreturn",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2695"
+        ]
+      },
+      {
+        "number": 140,
+        "name": "setpriority",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 141,
+        "name": "getpriority",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 142,
+        "name": "reboot",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2550"
+        ]
+      },
+      {
+        "number": 143,
+        "name": "setregid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 144,
+        "name": "setgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 145,
+        "name": "setreuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 146,
+        "name": "setuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 147,
+        "name": "setresuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 148,
+        "name": "getresuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 149,
+        "name": "setresgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 150,
+        "name": "getresgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 151,
+        "name": "setfsuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 152,
+        "name": "setfsgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 153,
+        "name": "times",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2548",
+          "crates/trames-session/src/worker_syscalls.rs:1406"
+        ]
+      },
+      {
+        "number": 154,
+        "name": "setpgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2710",
+          "crates/trames-session/src/worker_syscalls.rs:1394"
+        ]
+      },
+      {
+        "number": 155,
+        "name": "getpgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2710",
+          "crates/trames-session/src/worker_syscalls.rs:1394"
+        ]
+      },
+      {
+        "number": 156,
+        "name": "getsid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2710",
+          "crates/trames-session/src/worker_syscalls.rs:1394"
+        ]
+      },
+      {
+        "number": 157,
+        "name": "setsid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2710",
+          "crates/trames-session/src/worker_syscalls.rs:1394"
+        ]
+      },
+      {
+        "number": 158,
+        "name": "getgroups",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 159,
+        "name": "setgroups",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 160,
+        "name": "uname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1965",
+          "crates/trames-session/src/process.rs:2739",
+          "crates/trames-session/src/worker_syscalls.rs:1666"
+        ]
+      },
+      {
+        "number": 161,
+        "name": "sethostname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1965",
+          "crates/trames-session/src/process.rs:2739",
+          "crates/trames-session/src/worker_syscalls.rs:1666"
+        ]
+      },
+      {
+        "number": 162,
+        "name": "setdomainname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1965",
+          "crates/trames-session/src/process.rs:2739",
+          "crates/trames-session/src/worker_syscalls.rs:1666"
+        ]
+      },
+      {
+        "number": 163,
+        "name": "getrlimit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2762",
+          "crates/trames-session/src/worker_syscalls.rs:1673"
+        ]
+      },
+      {
+        "number": 164,
+        "name": "setrlimit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2762",
+          "crates/trames-session/src/worker_syscalls.rs:1673"
+        ]
+      },
+      {
+        "number": 165,
+        "name": "getrusage",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2548",
+          "crates/trames-session/src/worker_syscalls.rs:1413"
+        ]
+      },
+      {
+        "number": 166,
+        "name": "umask",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2186",
+          "crates/trames-session/src/worker_syscalls.rs:1682"
+        ]
+      },
+      {
+        "number": 167,
+        "name": "prctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2169",
+          "crates/trames-linux/src/state.rs:2170",
+          "crates/trames-session/src/process.rs:2537",
+          "crates/trames-session/src/process.rs:2538",
+          "crates/trames-session/src/process.rs:2670",
+          "crates/trames-session/src/process.rs:2675",
+          "crates/trames-session/src/process.rs:2684",
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 168,
+        "name": "getcpu",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2154",
+          "crates/trames-session/src/process.rs:2738",
+          "crates/trames-session/src/worker_syscalls.rs:1718"
+        ]
+      },
+      {
+        "number": 169,
+        "name": "gettimeofday",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2171",
+          "crates/trames-session/src/process.rs:2738",
+          "crates/trames-session/src/worker_syscalls.rs:1695"
+        ]
+      },
+      {
+        "number": 170,
+        "name": "settimeofday",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 171,
+        "name": "adjtimex",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 172,
+        "name": "getpid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2167",
+          "crates/trames-session/src/process.rs:2632",
+          "crates/trames-session/src/worker_syscalls.rs:1694"
+        ]
+      },
+      {
+        "number": 173,
+        "name": "getppid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2168",
+          "crates/trames-session/src/process.rs:2634",
+          "crates/trames-session/src/worker_syscalls.rs:1684",
+          "crates/trames-session/src/worker_syscalls.rs:1694"
+        ]
+      },
+      {
+        "number": 174,
+        "name": "getuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1690",
+          "crates/trames-session/src/worker_syscalls.rs:1694",
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 175,
+        "name": "geteuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1690",
+          "crates/trames-session/src/worker_syscalls.rs:1694",
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 176,
+        "name": "getgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1690",
+          "crates/trames-session/src/worker_syscalls.rs:1694",
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 177,
+        "name": "getegid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1690",
+          "crates/trames-session/src/worker_syscalls.rs:1694",
+          "crates/trames-linux/src/credentials.rs:8"
+        ]
+      },
+      {
+        "number": 178,
+        "name": "gettid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2633",
+          "crates/trames-session/src/worker_syscalls.rs:1694"
+        ]
+      },
+      {
+        "number": 179,
+        "name": "sysinfo",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2740"
+        ]
+      },
+      {
+        "number": 180,
+        "name": "mq_open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 181,
+        "name": "mq_unlink",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 182,
+        "name": "mq_timedsend",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 183,
+        "name": "mq_timedreceive",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 184,
+        "name": "mq_notify",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 185,
+        "name": "mq_getsetattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 186,
+        "name": "msgget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 187,
+        "name": "msgctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 188,
+        "name": "msgrcv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 189,
+        "name": "msgsnd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 190,
+        "name": "semget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 191,
+        "name": "semctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 192,
+        "name": "semtimedop",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 193,
+        "name": "semop",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1963"
+        ]
+      },
+      {
+        "number": 194,
+        "name": "shmget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1951"
+        ]
+      },
+      {
+        "number": 195,
+        "name": "shmctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1951"
+        ]
+      },
+      {
+        "number": 196,
+        "name": "shmat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1954"
+        ]
+      },
+      {
+        "number": 197,
+        "name": "shmdt",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1955"
+        ]
+      },
+      {
+        "number": 198,
+        "name": "socket",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 199,
+        "name": "socketpair",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 200,
+        "name": "bind",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 201,
+        "name": "listen",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 202,
+        "name": "accept",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 203,
+        "name": "connect",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/process.rs:2764"
+        ]
+      },
+      {
+        "number": 204,
+        "name": "getsockname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 205,
+        "name": "getpeername",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 206,
+        "name": "sendto",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 207,
+        "name": "recvfrom",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 208,
+        "name": "setsockopt",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 209,
+        "name": "getsockopt",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 210,
+        "name": "shutdown",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 211,
+        "name": "sendmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 212,
+        "name": "recvmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007",
+          "crates/trames-session/src/worker_syscalls.rs:1518"
+        ]
+      },
+      {
+        "number": 213,
+        "name": "readahead",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 214,
+        "name": "brk",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2220",
+          "crates/trames-session/src/worker_syscalls.rs:1683"
+        ]
+      },
+      {
+        "number": 215,
+        "name": "munmap",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2228"
+        ]
+      },
+      {
+        "number": 216,
+        "name": "mremap",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2190"
+        ]
+      },
+      {
+        "number": 217,
+        "name": "add_key",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 218,
+        "name": "request_key",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 219,
+        "name": "keyctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1938",
+          "crates/trames-session/src/process.rs:2666",
+          "crates/trames-session/src/worker_syscalls.rs:1420"
+        ]
+      },
+      {
+        "number": 220,
+        "name": "clone",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2639"
+        ]
+      },
+      {
+        "number": 221,
+        "name": "execve",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2645"
+        ]
+      },
+      {
+        "number": 222,
+        "name": "mmap",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2227"
+        ]
+      },
+      {
+        "number": 223,
+        "name": "fadvise64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 224,
+        "name": "swapon",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 225,
+        "name": "swapoff",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 226,
+        "name": "mprotect",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2228"
+        ]
+      },
+      {
+        "number": 227,
+        "name": "msync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2191"
+        ]
+      },
+      {
+        "number": 228,
+        "name": "mlock",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2229"
+        ]
+      },
+      {
+        "number": 229,
+        "name": "munlock",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2229"
+        ]
+      },
+      {
+        "number": 230,
+        "name": "mlockall",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2229"
+        ]
+      },
+      {
+        "number": 231,
+        "name": "munlockall",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2229"
+        ]
+      },
+      {
+        "number": 232,
+        "name": "mincore",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2200"
+        ]
+      },
+      {
+        "number": 233,
+        "name": "madvise",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2201"
+        ]
+      },
+      {
+        "number": 234,
+        "name": "remap_file_pages",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 235,
+        "name": "mbind",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2196"
+        ]
+      },
+      {
+        "number": 236,
+        "name": "get_mempolicy",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2197",
+          "crates/trames-session/src/process.rs:2549"
+        ]
+      },
+      {
+        "number": 237,
+        "name": "set_mempolicy",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2198"
+        ]
+      },
+      {
+        "number": 238,
+        "name": "migrate_pages",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 239,
+        "name": "move_pages",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 240,
+        "name": "rt_tgsigqueueinfo",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1464"
+        ]
+      },
+      {
+        "number": 241,
+        "name": "perf_event_open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2465",
+          "crates/trames-session/src/worker_syscalls.rs:1445"
+        ]
+      },
+      {
+        "number": 242,
+        "name": "accept4",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2007"
+        ]
+      },
+      {
+        "number": 243,
+        "name": "recvmmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2008"
+        ]
+      },
+      {
+        "number": 260,
+        "name": "wait4",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2664"
+        ]
+      },
+      {
+        "number": 261,
+        "name": "prlimit64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2762",
+          "crates/trames-session/src/worker_syscalls.rs:1673"
+        ]
+      },
+      {
+        "number": 262,
+        "name": "fanotify_init",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 263,
+        "name": "fanotify_mark",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 264,
+        "name": "name_to_handle_at",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 265,
+        "name": "open_by_handle_at",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 266,
+        "name": "clock_adjtime",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 267,
+        "name": "syncfs",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 268,
+        "name": "setns",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2559"
+        ]
+      },
+      {
+        "number": 269,
+        "name": "sendmmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2009"
+        ]
+      },
+      {
+        "number": 270,
+        "name": "process_vm_readv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2602",
+          "crates/trames-session/src/worker_syscalls.rs:1379"
+        ]
+      },
+      {
+        "number": 271,
+        "name": "process_vm_writev",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2602",
+          "crates/trames-session/src/worker_syscalls.rs:1379"
+        ]
+      },
+      {
+        "number": 272,
+        "name": "kcmp",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 273,
+        "name": "finit_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 274,
+        "name": "sched_setattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 275,
+        "name": "sched_getattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-kernel/src/scheduling.rs:144"
+        ]
+      },
+      {
+        "number": 276,
+        "name": "renameat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 277,
+        "name": "seccomp",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2536"
+        ]
+      },
+      {
+        "number": 278,
+        "name": "getrandom",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2006",
+          "crates/trames-session/src/process.rs:2739",
+          "crates/trames-session/src/worker_syscalls.rs:1678"
+        ]
+      },
+      {
+        "number": 279,
+        "name": "memfd_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 280,
+        "name": "bpf",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1964",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 281,
+        "name": "execveat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2645"
+        ]
+      },
+      {
+        "number": 282,
+        "name": "userfaultfd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2221"
+        ]
+      },
+      {
+        "number": 283,
+        "name": "membarrier",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2761"
+        ]
+      },
+      {
+        "number": 284,
+        "name": "mlock2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2229"
+        ]
+      },
+      {
+        "number": 285,
+        "name": "copy_file_range",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 286,
+        "name": "preadv2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 287,
+        "name": "pwritev2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 288,
+        "name": "pkey_mprotect",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 289,
+        "name": "pkey_alloc",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 290,
+        "name": "pkey_free",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 291,
+        "name": "statx",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1972"
+        ]
+      },
+      {
+        "number": 292,
+        "name": "io_pgetevents",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/direct/aio.rs:469"
+        ]
+      },
+      {
+        "number": 293,
+        "name": "rseq",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2691",
+          "crates/trames-session/src/worker_syscalls.rs:1525"
+        ]
+      },
+      {
+        "number": 294,
+        "name": "kexec_file_load",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 424,
+        "name": "pidfd_send_signal",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1458"
+        ]
+      },
+      {
+        "number": 425,
+        "name": "io_uring_setup",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1940",
+          "crates/trames-session/src/worker_syscalls.rs:1505"
+        ]
+      },
+      {
+        "number": 426,
+        "name": "io_uring_enter",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1941",
+          "crates/trames-session/src/process.rs:2535"
+        ]
+      },
+      {
+        "number": 427,
+        "name": "io_uring_register",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1950"
+        ]
+      },
+      {
+        "number": 428,
+        "name": "open_tree",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 429,
+        "name": "move_mount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 430,
+        "name": "fsopen",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 431,
+        "name": "fsconfig",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 432,
+        "name": "fsmount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 433,
+        "name": "fspick",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 434,
+        "name": "pidfd_open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1453"
+        ]
+      },
+      {
+        "number": 435,
+        "name": "clone3",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2639"
+        ]
+      },
+      {
+        "number": 436,
+        "name": "close_range",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1973",
+          "crates/trames-session/src/process.rs:2559",
+          "crates/trames-session/src/worker_syscalls.rs:1621"
+        ]
+      },
+      {
+        "number": 437,
+        "name": "openat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1968"
+        ]
+      },
+      {
+        "number": 438,
+        "name": "pidfd_getfd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/worker_syscalls.rs:1439"
+        ]
+      },
+      {
+        "number": 439,
+        "name": "faccessat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2089"
+        ]
+      },
+      {
+        "number": 440,
+        "name": "process_madvise",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 441,
+        "name": "epoll_pwait2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2688"
+        ]
+      },
+      {
+        "number": 442,
+        "name": "mount_setattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 443,
+        "name": "quotactl_fd",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 444,
+        "name": "landlock_create_ruleset",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2172",
+          "crates/trames-session/src/process.rs:2470"
+        ]
+      },
+      {
+        "number": 445,
+        "name": "landlock_add_rule",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2172",
+          "crates/trames-session/src/process.rs:2470"
+        ]
+      },
+      {
+        "number": 446,
+        "name": "landlock_restrict_self",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2172",
+          "crates/trames-session/src/process.rs:2470"
+        ]
+      },
+      {
+        "number": 447,
+        "name": "memfd_secret",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 448,
+        "name": "process_mrelease",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2602"
+        ]
+      },
+      {
+        "number": 449,
+        "name": "futex_waitv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 450,
+        "name": "set_mempolicy_home_node",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:2199"
+        ]
+      },
+      {
+        "number": 451,
+        "name": "cachestat",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 452,
+        "name": "fchmodat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 453,
+        "name": "map_shadow_stack",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 454,
+        "name": "futex_wake",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663",
+          "crates/trames-session/src/worker_syscalls.rs:1529"
+        ]
+      },
+      {
+        "number": 455,
+        "name": "futex_wait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663"
+        ]
+      },
+      {
+        "number": 456,
+        "name": "futex_requeue",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-session/src/process.rs:2663",
+          "crates/trames-session/src/worker_syscalls.rs:1529"
+        ]
+      },
+      {
+        "number": 457,
+        "name": "statmount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 458,
+        "name": "listmount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/state.rs:1935"
+        ]
+      },
+      {
+        "number": 459,
+        "name": "lsm_get_self_attr",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 460,
+        "name": "lsm_set_self_attr",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 461,
+        "name": "lsm_list_modules",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 462,
+        "name": "mseal",
+        "entry_found": false,
+        "evidence": []
+      }
+    ]
+  },
+  "limitations": [
+    "An entry includes partial implementations, argument restrictions and conditional paths.",
+    "This is a reviewed textual source audit, not compiler reachability or runtime conformance proof.",
+    "Known numeric dispatchers, dynamic predicates and retained restart are covered; new dispatcher forms require audit review.",
+    "No complete/partial/fixed-return semantic split is inferred from an entry or a successful test."
+  ],
+  "amd64": {
+    "entries": 314,
+    "numbers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      135,
+      137,
+      138,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      155,
+      157,
+      158,
+      160,
+      161,
+      162,
+      165,
+      166,
+      169,
+      170,
+      171,
+      186,
+      187,
+      188,
+      189,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      198,
+      199,
+      200,
+      201,
+      202,
+      203,
+      204,
+      206,
+      207,
+      208,
+      209,
+      210,
+      213,
+      217,
+      218,
+      219,
+      220,
+      221,
+      222,
+      223,
+      224,
+      225,
+      226,
+      228,
+      229,
+      230,
+      231,
+      232,
+      233,
+      234,
+      235,
+      237,
+      238,
+      239,
+      240,
+      241,
+      242,
+      243,
+      245,
+      247,
+      250,
+      251,
+      252,
+      253,
+      254,
+      255,
+      257,
+      258,
+      259,
+      260,
+      261,
+      262,
+      263,
+      264,
+      265,
+      266,
+      267,
+      268,
+      269,
+      270,
+      271,
+      272,
+      273,
+      274,
+      275,
+      276,
+      277,
+      280,
+      281,
+      282,
+      283,
+      284,
+      285,
+      286,
+      287,
+      288,
+      289,
+      290,
+      291,
+      292,
+      293,
+      294,
+      295,
+      296,
+      297,
+      298,
+      299,
+      302,
+      306,
+      307,
+      308,
+      309,
+      310,
+      311,
+      314,
+      315,
+      316,
+      317,
+      318,
+      319,
+      321,
+      322,
+      323,
+      324,
+      325,
+      326,
+      327,
+      328,
+      332,
+      333,
+      334,
+      424,
+      425,
+      426,
+      427,
+      428,
+      429,
+      430,
+      431,
+      432,
+      433,
+      434,
+      435,
+      436,
+      437,
+      438,
+      439,
+      441,
+      442,
+      444,
+      445,
+      446,
+      448,
+      449,
+      450,
+      452,
+      454,
+      455,
+      456,
+      457,
+      458
+    ],
+    "inventory": "../alsa-sysroot/usr/include/x86_64-linux-gnu/asm/unistd_64.h",
+    "inventory_sha256": "019a4aeb7b12789500d666d356189874ae8e4edc4d0e2b11b03491bbd7d01821",
+    "total": 375,
+    "syscalls": [
+      {
+        "number": 0,
+        "name": "read",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:220"
+        ]
+      },
+      {
+        "number": 1,
+        "name": "write",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:221"
+        ]
+      },
+      {
+        "number": 2,
+        "name": "open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:222"
+        ]
+      },
+      {
+        "number": 3,
+        "name": "close",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:239"
+        ]
+      },
+      {
+        "number": 4,
+        "name": "stat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:240",
+          "crates/trames-linux/src/abi/session.rs:181"
+        ]
+      },
+      {
+        "number": 5,
+        "name": "fstat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:250",
+          "crates/trames-linux/src/abi/session.rs:196"
+        ]
+      },
+      {
+        "number": 6,
+        "name": "lstat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:240",
+          "crates/trames-linux/src/abi/session.rs:181"
+        ]
+      },
+      {
+        "number": 7,
+        "name": "poll",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:53"
+        ]
+      },
+      {
+        "number": 8,
+        "name": "lseek",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:251"
+        ]
+      },
+      {
+        "number": 9,
+        "name": "mmap",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:252"
+        ]
+      },
+      {
+        "number": 10,
+        "name": "mprotect",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:253"
+        ]
+      },
+      {
+        "number": 11,
+        "name": "munmap",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:254"
+        ]
+      },
+      {
+        "number": 12,
+        "name": "brk",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:255"
+        ]
+      },
+      {
+        "number": 13,
+        "name": "rt_sigaction",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:227"
+        ]
+      },
+      {
+        "number": 14,
+        "name": "rt_sigprocmask",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:228"
+        ]
+      },
+      {
+        "number": 15,
+        "name": "rt_sigreturn",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:229"
+        ]
+      },
+      {
+        "number": 16,
+        "name": "ioctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:230"
+        ]
+      },
+      {
+        "number": 17,
+        "name": "pread64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:265"
+        ]
+      },
+      {
+        "number": 18,
+        "name": "pwrite64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:266"
+        ]
+      },
+      {
+        "number": 19,
+        "name": "readv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:267"
+        ]
+      },
+      {
+        "number": 20,
+        "name": "writev",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:268"
+        ]
+      },
+      {
+        "number": 21,
+        "name": "access",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:269",
+          "crates/trames-linux/src/abi/session.rs:107"
+        ]
+      },
+      {
+        "number": 22,
+        "name": "pipe",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:273"
+        ]
+      },
+      {
+        "number": 23,
+        "name": "select",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:66"
+        ]
+      },
+      {
+        "number": 24,
+        "name": "sched_yield",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:231"
+        ]
+      },
+      {
+        "number": 25,
+        "name": "mremap",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:256"
+        ]
+      },
+      {
+        "number": 26,
+        "name": "msync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:257"
+        ]
+      },
+      {
+        "number": 27,
+        "name": "mincore",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:263",
+          "crates/trames-linux/src/abi/session.rs:232"
+        ]
+      },
+      {
+        "number": 28,
+        "name": "madvise",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:264",
+          "crates/trames-linux/src/abi/session.rs:233"
+        ]
+      },
+      {
+        "number": 29,
+        "name": "shmget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:372"
+        ]
+      },
+      {
+        "number": 30,
+        "name": "shmat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:373"
+        ]
+      },
+      {
+        "number": 31,
+        "name": "shmctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:374"
+        ]
+      },
+      {
+        "number": 32,
+        "name": "dup",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:277"
+        ]
+      },
+      {
+        "number": 33,
+        "name": "dup2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:278"
+        ]
+      },
+      {
+        "number": 34,
+        "name": "pause",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:71"
+        ]
+      },
+      {
+        "number": 35,
+        "name": "nanosleep",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:234"
+        ]
+      },
+      {
+        "number": 36,
+        "name": "getitimer",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:235"
+        ]
+      },
+      {
+        "number": 37,
+        "name": "alarm",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:236"
+        ]
+      },
+      {
+        "number": 38,
+        "name": "setitimer",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:237"
+        ]
+      },
+      {
+        "number": 39,
+        "name": "getpid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:238"
+        ]
+      },
+      {
+        "number": 40,
+        "name": "sendfile",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:239"
+        ]
+      },
+      {
+        "number": 41,
+        "name": "socket",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:240"
+        ]
+      },
+      {
+        "number": 42,
+        "name": "connect",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:241"
+        ]
+      },
+      {
+        "number": 43,
+        "name": "accept",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:242"
+        ]
+      },
+      {
+        "number": 44,
+        "name": "sendto",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:243"
+        ]
+      },
+      {
+        "number": 45,
+        "name": "recvfrom",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:244"
+        ]
+      },
+      {
+        "number": 46,
+        "name": "sendmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:245"
+        ]
+      },
+      {
+        "number": 47,
+        "name": "recvmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:246"
+        ]
+      },
+      {
+        "number": 48,
+        "name": "shutdown",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:247"
+        ]
+      },
+      {
+        "number": 49,
+        "name": "bind",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:248"
+        ]
+      },
+      {
+        "number": 50,
+        "name": "listen",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:249"
+        ]
+      },
+      {
+        "number": 51,
+        "name": "getsockname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:250"
+        ]
+      },
+      {
+        "number": 52,
+        "name": "getpeername",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:251"
+        ]
+      },
+      {
+        "number": 53,
+        "name": "socketpair",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:252"
+        ]
+      },
+      {
+        "number": 54,
+        "name": "setsockopt",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:253"
+        ]
+      },
+      {
+        "number": 55,
+        "name": "getsockopt",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:254"
+        ]
+      },
+      {
+        "number": 56,
+        "name": "clone",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:201"
+        ]
+      },
+      {
+        "number": 57,
+        "name": "fork",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:205"
+        ]
+      },
+      {
+        "number": 58,
+        "name": "vfork",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:205"
+        ]
+      },
+      {
+        "number": 59,
+        "name": "execve",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:255"
+        ]
+      },
+      {
+        "number": 60,
+        "name": "exit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:279"
+        ]
+      },
+      {
+        "number": 61,
+        "name": "wait4",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:256"
+        ]
+      },
+      {
+        "number": 62,
+        "name": "kill",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:257"
+        ]
+      },
+      {
+        "number": 63,
+        "name": "uname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:258"
+        ]
+      },
+      {
+        "number": 64,
+        "name": "semget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:375"
+        ]
+      },
+      {
+        "number": 65,
+        "name": "semop",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:376"
+        ]
+      },
+      {
+        "number": 66,
+        "name": "semctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:377"
+        ]
+      },
+      {
+        "number": 67,
+        "name": "shmdt",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:378"
+        ]
+      },
+      {
+        "number": 68,
+        "name": "msgget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:379"
+        ]
+      },
+      {
+        "number": 69,
+        "name": "msgsnd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:380"
+        ]
+      },
+      {
+        "number": 70,
+        "name": "msgrcv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:381"
+        ]
+      },
+      {
+        "number": 71,
+        "name": "msgctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:382"
+        ]
+      },
+      {
+        "number": 72,
+        "name": "fcntl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:280",
+          "crates/trames-linux/src/abi/session.rs:220"
+        ]
+      },
+      {
+        "number": 73,
+        "name": "flock",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:259"
+        ]
+      },
+      {
+        "number": 74,
+        "name": "fsync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:281"
+        ]
+      },
+      {
+        "number": 75,
+        "name": "fdatasync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:282"
+        ]
+      },
+      {
+        "number": 76,
+        "name": "truncate",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:283"
+        ]
+      },
+      {
+        "number": 77,
+        "name": "ftruncate",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:284"
+        ]
+      },
+      {
+        "number": 78,
+        "name": "getdents",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:75"
+        ]
+      },
+      {
+        "number": 79,
+        "name": "getcwd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:260"
+        ]
+      },
+      {
+        "number": 80,
+        "name": "chdir",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:261"
+        ]
+      },
+      {
+        "number": 81,
+        "name": "fchdir",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:262"
+        ]
+      },
+      {
+        "number": 82,
+        "name": "rename",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:131"
+        ]
+      },
+      {
+        "number": 83,
+        "name": "mkdir",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:107"
+        ]
+      },
+      {
+        "number": 84,
+        "name": "rmdir",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:107"
+        ]
+      },
+      {
+        "number": 85,
+        "name": "creat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:222"
+        ]
+      },
+      {
+        "number": 86,
+        "name": "link",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:131"
+        ]
+      },
+      {
+        "number": 87,
+        "name": "unlink",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:107"
+        ]
+      },
+      {
+        "number": 88,
+        "name": "symlink",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:146"
+        ]
+      },
+      {
+        "number": 89,
+        "name": "readlink",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:285",
+          "crates/trames-linux/src/abi/session.rs:107"
+        ]
+      },
+      {
+        "number": 90,
+        "name": "chmod",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:107"
+        ]
+      },
+      {
+        "number": 91,
+        "name": "fchmod",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:263"
+        ]
+      },
+      {
+        "number": 92,
+        "name": "chown",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:157"
+        ]
+      },
+      {
+        "number": 93,
+        "name": "fchown",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:264"
+        ]
+      },
+      {
+        "number": 94,
+        "name": "lchown",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:157"
+        ]
+      },
+      {
+        "number": 95,
+        "name": "umask",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:289"
+        ]
+      },
+      {
+        "number": 96,
+        "name": "gettimeofday",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:290"
+        ]
+      },
+      {
+        "number": 97,
+        "name": "getrlimit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:265"
+        ]
+      },
+      {
+        "number": 98,
+        "name": "getrusage",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:266"
+        ]
+      },
+      {
+        "number": 99,
+        "name": "sysinfo",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:267"
+        ]
+      },
+      {
+        "number": 100,
+        "name": "times",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:383"
+        ]
+      },
+      {
+        "number": 101,
+        "name": "ptrace",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:268"
+        ]
+      },
+      {
+        "number": 102,
+        "name": "getuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:269"
+        ]
+      },
+      {
+        "number": 103,
+        "name": "syslog",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:384"
+        ]
+      },
+      {
+        "number": 104,
+        "name": "getgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:270"
+        ]
+      },
+      {
+        "number": 105,
+        "name": "setuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:271"
+        ]
+      },
+      {
+        "number": 106,
+        "name": "setgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:272"
+        ]
+      },
+      {
+        "number": 107,
+        "name": "geteuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:273"
+        ]
+      },
+      {
+        "number": 108,
+        "name": "getegid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:274"
+        ]
+      },
+      {
+        "number": 109,
+        "name": "setpgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:172"
+        ]
+      },
+      {
+        "number": 110,
+        "name": "getppid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:275"
+        ]
+      },
+      {
+        "number": 111,
+        "name": "getpgrp",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:173"
+        ]
+      },
+      {
+        "number": 112,
+        "name": "setsid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:177"
+        ]
+      },
+      {
+        "number": 113,
+        "name": "setreuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:276"
+        ]
+      },
+      {
+        "number": 114,
+        "name": "setregid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:277"
+        ]
+      },
+      {
+        "number": 115,
+        "name": "getgroups",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:278"
+        ]
+      },
+      {
+        "number": 116,
+        "name": "setgroups",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:279"
+        ]
+      },
+      {
+        "number": 117,
+        "name": "setresuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:280"
+        ]
+      },
+      {
+        "number": 118,
+        "name": "getresuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:281"
+        ]
+      },
+      {
+        "number": 119,
+        "name": "setresgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:282"
+        ]
+      },
+      {
+        "number": 120,
+        "name": "getresgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:283"
+        ]
+      },
+      {
+        "number": 121,
+        "name": "getpgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:178"
+        ]
+      },
+      {
+        "number": 122,
+        "name": "setfsuid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:284"
+        ]
+      },
+      {
+        "number": 123,
+        "name": "setfsgid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:285"
+        ]
+      },
+      {
+        "number": 124,
+        "name": "getsid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:179"
+        ]
+      },
+      {
+        "number": 125,
+        "name": "capget",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:291"
+        ]
+      },
+      {
+        "number": 126,
+        "name": "capset",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:292"
+        ]
+      },
+      {
+        "number": 127,
+        "name": "rt_sigpending",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:286"
+        ]
+      },
+      {
+        "number": 128,
+        "name": "rt_sigtimedwait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:287"
+        ]
+      },
+      {
+        "number": 129,
+        "name": "rt_sigqueueinfo",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:288"
+        ]
+      },
+      {
+        "number": 130,
+        "name": "rt_sigsuspend",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:289"
+        ]
+      },
+      {
+        "number": 131,
+        "name": "sigaltstack",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:293"
+        ]
+      },
+      {
+        "number": 132,
+        "name": "utime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:83"
+        ]
+      },
+      {
+        "number": 133,
+        "name": "mknod",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:293"
+        ]
+      },
+      {
+        "number": 134,
+        "name": "uselib",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 135,
+        "name": "personality",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:304"
+        ]
+      },
+      {
+        "number": 136,
+        "name": "ustat",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 137,
+        "name": "statfs",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:311"
+        ]
+      },
+      {
+        "number": 138,
+        "name": "fstatfs",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:312"
+        ]
+      },
+      {
+        "number": 139,
+        "name": "sysfs",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 140,
+        "name": "getpriority",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:385"
+        ]
+      },
+      {
+        "number": 141,
+        "name": "setpriority",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:386"
+        ]
+      },
+      {
+        "number": 142,
+        "name": "sched_setparam",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:387"
+        ]
+      },
+      {
+        "number": 143,
+        "name": "sched_getparam",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:388"
+        ]
+      },
+      {
+        "number": 144,
+        "name": "sched_setscheduler",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:389"
+        ]
+      },
+      {
+        "number": 145,
+        "name": "sched_getscheduler",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:390"
+        ]
+      },
+      {
+        "number": 146,
+        "name": "sched_get_priority_max",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:391"
+        ]
+      },
+      {
+        "number": 147,
+        "name": "sched_get_priority_min",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:392"
+        ]
+      },
+      {
+        "number": 148,
+        "name": "sched_rr_get_interval",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:393"
+        ]
+      },
+      {
+        "number": 149,
+        "name": "mlock",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:294"
+        ]
+      },
+      {
+        "number": 150,
+        "name": "munlock",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:295"
+        ]
+      },
+      {
+        "number": 151,
+        "name": "mlockall",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:296"
+        ]
+      },
+      {
+        "number": 152,
+        "name": "munlockall",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:297"
+        ]
+      },
+      {
+        "number": 153,
+        "name": "vhangup",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 154,
+        "name": "modify_ldt",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 155,
+        "name": "pivot_root",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:394"
+        ]
+      },
+      {
+        "number": 156,
+        "name": "_sysctl",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 157,
+        "name": "prctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:298"
+        ]
+      },
+      {
+        "number": 158,
+        "name": "arch_prctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:226"
+        ]
+      },
+      {
+        "number": 159,
+        "name": "adjtimex",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 160,
+        "name": "setrlimit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:299"
+        ]
+      },
+      {
+        "number": 161,
+        "name": "chroot",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:395"
+        ]
+      },
+      {
+        "number": 162,
+        "name": "sync",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:396"
+        ]
+      },
+      {
+        "number": 163,
+        "name": "acct",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 164,
+        "name": "settimeofday",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 165,
+        "name": "mount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:305"
+        ]
+      },
+      {
+        "number": 166,
+        "name": "umount2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:306"
+        ]
+      },
+      {
+        "number": 167,
+        "name": "swapon",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 168,
+        "name": "swapoff",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 169,
+        "name": "reboot",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:300"
+        ]
+      },
+      {
+        "number": 170,
+        "name": "sethostname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:313",
+          "crates/trames-linux/src/abi/session.rs:301"
+        ]
+      },
+      {
+        "number": 171,
+        "name": "setdomainname",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:314",
+          "crates/trames-linux/src/abi/session.rs:302"
+        ]
+      },
+      {
+        "number": 172,
+        "name": "iopl",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 173,
+        "name": "ioperm",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 174,
+        "name": "create_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 175,
+        "name": "init_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 176,
+        "name": "delete_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 177,
+        "name": "get_kernel_syms",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 178,
+        "name": "query_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 179,
+        "name": "quotactl",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 180,
+        "name": "nfsservctl",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 181,
+        "name": "getpmsg",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 182,
+        "name": "putpmsg",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 183,
+        "name": "afs_syscall",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 184,
+        "name": "tuxcall",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 185,
+        "name": "security",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 186,
+        "name": "gettid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:303"
+        ]
+      },
+      {
+        "number": 187,
+        "name": "readahead",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:397"
+        ]
+      },
+      {
+        "number": 188,
+        "name": "setxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:315"
+        ]
+      },
+      {
+        "number": 189,
+        "name": "lsetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:315"
+        ]
+      },
+      {
+        "number": 190,
+        "name": "fsetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:315"
+        ]
+      },
+      {
+        "number": 191,
+        "name": "getxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 192,
+        "name": "lgetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 193,
+        "name": "fgetxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 194,
+        "name": "listxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 195,
+        "name": "llistxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 196,
+        "name": "flistxattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 197,
+        "name": "removexattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 198,
+        "name": "lremovexattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 199,
+        "name": "fremovexattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:322"
+        ]
+      },
+      {
+        "number": 200,
+        "name": "tkill",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:304"
+        ]
+      },
+      {
+        "number": 201,
+        "name": "time",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:323"
+        ]
+      },
+      {
+        "number": 202,
+        "name": "futex",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:305"
+        ]
+      },
+      {
+        "number": 203,
+        "name": "sched_setaffinity",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:306"
+        ]
+      },
+      {
+        "number": 204,
+        "name": "sched_getaffinity",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:307"
+        ]
+      },
+      {
+        "number": 205,
+        "name": "set_thread_area",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 206,
+        "name": "io_setup",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:398"
+        ]
+      },
+      {
+        "number": 207,
+        "name": "io_destroy",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:399"
+        ]
+      },
+      {
+        "number": 208,
+        "name": "io_getevents",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:400"
+        ]
+      },
+      {
+        "number": 209,
+        "name": "io_submit",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:401"
+        ]
+      },
+      {
+        "number": 210,
+        "name": "io_cancel",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:402"
+        ]
+      },
+      {
+        "number": 211,
+        "name": "get_thread_area",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 212,
+        "name": "lookup_dcookie",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 213,
+        "name": "epoll_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:325"
+        ]
+      },
+      {
+        "number": 214,
+        "name": "epoll_ctl_old",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 215,
+        "name": "epoll_wait_old",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 216,
+        "name": "remap_file_pages",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 217,
+        "name": "getdents64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:349",
+          "crates/trames-linux/src/abi/session.rs:79"
+        ]
+      },
+      {
+        "number": 218,
+        "name": "set_tid_address",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:308"
+        ]
+      },
+      {
+        "number": 219,
+        "name": "restart_syscall",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:309"
+        ]
+      },
+      {
+        "number": 220,
+        "name": "semtimedop",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:403"
+        ]
+      },
+      {
+        "number": 221,
+        "name": "fadvise64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:404"
+        ]
+      },
+      {
+        "number": 222,
+        "name": "timer_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:310"
+        ]
+      },
+      {
+        "number": 223,
+        "name": "timer_settime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:311"
+        ]
+      },
+      {
+        "number": 224,
+        "name": "timer_gettime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:312"
+        ]
+      },
+      {
+        "number": 225,
+        "name": "timer_getoverrun",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:313"
+        ]
+      },
+      {
+        "number": 226,
+        "name": "timer_delete",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:314"
+        ]
+      },
+      {
+        "number": 227,
+        "name": "clock_settime",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 228,
+        "name": "clock_gettime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:347"
+        ]
+      },
+      {
+        "number": 229,
+        "name": "clock_getres",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:348"
+        ]
+      },
+      {
+        "number": 230,
+        "name": "clock_nanosleep",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:315"
+        ]
+      },
+      {
+        "number": 231,
+        "name": "exit_group",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:350"
+        ]
+      },
+      {
+        "number": 232,
+        "name": "epoll_wait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:333"
+        ]
+      },
+      {
+        "number": 233,
+        "name": "epoll_ctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:340"
+        ]
+      },
+      {
+        "number": 234,
+        "name": "tgkill",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:316"
+        ]
+      },
+      {
+        "number": 235,
+        "name": "utimes",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:83"
+        ]
+      },
+      {
+        "number": 236,
+        "name": "vserver",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 237,
+        "name": "mbind",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:405"
+        ]
+      },
+      {
+        "number": 238,
+        "name": "set_mempolicy",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:406"
+        ]
+      },
+      {
+        "number": 239,
+        "name": "get_mempolicy",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:407"
+        ]
+      },
+      {
+        "number": 240,
+        "name": "mq_open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:408"
+        ]
+      },
+      {
+        "number": 241,
+        "name": "mq_unlink",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:412"
+        ]
+      },
+      {
+        "number": 242,
+        "name": "mq_timedsend",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:413"
+        ]
+      },
+      {
+        "number": 243,
+        "name": "mq_timedreceive",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:414"
+        ]
+      },
+      {
+        "number": 244,
+        "name": "mq_notify",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 245,
+        "name": "mq_getsetattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:415"
+        ]
+      },
+      {
+        "number": 246,
+        "name": "kexec_load",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 247,
+        "name": "waitid",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:317"
+        ]
+      },
+      {
+        "number": 248,
+        "name": "add_key",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 249,
+        "name": "request_key",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 250,
+        "name": "keyctl",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:416"
+        ]
+      },
+      {
+        "number": 251,
+        "name": "ioprio_set",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:417"
+        ]
+      },
+      {
+        "number": 252,
+        "name": "ioprio_get",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:418"
+        ]
+      },
+      {
+        "number": 253,
+        "name": "inotify_init",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:351"
+        ]
+      },
+      {
+        "number": 254,
+        "name": "inotify_add_watch",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:355"
+        ]
+      },
+      {
+        "number": 255,
+        "name": "inotify_rm_watch",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:356"
+        ]
+      },
+      {
+        "number": 256,
+        "name": "migrate_pages",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 257,
+        "name": "openat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:358"
+        ]
+      },
+      {
+        "number": 258,
+        "name": "mkdirat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:318"
+        ]
+      },
+      {
+        "number": 259,
+        "name": "mknodat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:362"
+        ]
+      },
+      {
+        "number": 260,
+        "name": "fchownat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:319"
+        ]
+      },
+      {
+        "number": 261,
+        "name": "futimesat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:83"
+        ]
+      },
+      {
+        "number": 262,
+        "name": "newfstatat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:367",
+          "crates/trames-linux/src/abi/session.rs:197"
+        ]
+      },
+      {
+        "number": 263,
+        "name": "unlinkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:320"
+        ]
+      },
+      {
+        "number": 264,
+        "name": "renameat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:321"
+        ]
+      },
+      {
+        "number": 265,
+        "name": "linkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:322"
+        ]
+      },
+      {
+        "number": 266,
+        "name": "symlinkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:323"
+        ]
+      },
+      {
+        "number": 267,
+        "name": "readlinkat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:368",
+          "crates/trames-linux/src/abi/session.rs:180"
+        ]
+      },
+      {
+        "number": 268,
+        "name": "fchmodat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:324"
+        ]
+      },
+      {
+        "number": 269,
+        "name": "faccessat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:369"
+        ]
+      },
+      {
+        "number": 270,
+        "name": "pselect6",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:325"
+        ]
+      },
+      {
+        "number": 271,
+        "name": "ppoll",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:329"
+        ]
+      },
+      {
+        "number": 272,
+        "name": "unshare",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:334"
+        ]
+      },
+      {
+        "number": 273,
+        "name": "set_robust_list",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:335"
+        ]
+      },
+      {
+        "number": 274,
+        "name": "get_robust_list",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:336"
+        ]
+      },
+      {
+        "number": 275,
+        "name": "splice",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:373"
+        ]
+      },
+      {
+        "number": 276,
+        "name": "tee",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:377"
+        ]
+      },
+      {
+        "number": 277,
+        "name": "sync_file_range",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:419"
+        ]
+      },
+      {
+        "number": 278,
+        "name": "vmsplice",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 279,
+        "name": "move_pages",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 280,
+        "name": "utimensat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:337"
+        ]
+      },
+      {
+        "number": 281,
+        "name": "epoll_pwait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:342"
+        ]
+      },
+      {
+        "number": 282,
+        "name": "signalfd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:99"
+        ]
+      },
+      {
+        "number": 283,
+        "name": "timerfd_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:341"
+        ]
+      },
+      {
+        "number": 284,
+        "name": "eventfd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:103"
+        ]
+      },
+      {
+        "number": 285,
+        "name": "fallocate",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:381"
+        ]
+      },
+      {
+        "number": 286,
+        "name": "timerfd_settime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:342"
+        ]
+      },
+      {
+        "number": 287,
+        "name": "timerfd_gettime",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:343"
+        ]
+      },
+      {
+        "number": 288,
+        "name": "accept4",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:344"
+        ]
+      },
+      {
+        "number": 289,
+        "name": "signalfd4",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:345"
+        ]
+      },
+      {
+        "number": 290,
+        "name": "eventfd2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:346"
+        ]
+      },
+      {
+        "number": 291,
+        "name": "epoll_create1",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:344"
+        ]
+      },
+      {
+        "number": 292,
+        "name": "dup3",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:385"
+        ]
+      },
+      {
+        "number": 293,
+        "name": "pipe2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:386"
+        ]
+      },
+      {
+        "number": 294,
+        "name": "inotify_init1",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:357"
+        ]
+      },
+      {
+        "number": 295,
+        "name": "preadv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:420"
+        ]
+      },
+      {
+        "number": 296,
+        "name": "pwritev",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:421"
+        ]
+      },
+      {
+        "number": 297,
+        "name": "rt_tgsigqueueinfo",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:347"
+        ]
+      },
+      {
+        "number": 298,
+        "name": "perf_event_open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:422"
+        ]
+      },
+      {
+        "number": 299,
+        "name": "recvmmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:348"
+        ]
+      },
+      {
+        "number": 300,
+        "name": "fanotify_init",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 301,
+        "name": "fanotify_mark",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 302,
+        "name": "prlimit64",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:349"
+        ]
+      },
+      {
+        "number": 303,
+        "name": "name_to_handle_at",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 304,
+        "name": "open_by_handle_at",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 305,
+        "name": "clock_adjtime",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 306,
+        "name": "syncfs",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:423"
+        ]
+      },
+      {
+        "number": 307,
+        "name": "sendmmsg",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:350"
+        ]
+      },
+      {
+        "number": 308,
+        "name": "setns",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:424"
+        ]
+      },
+      {
+        "number": 309,
+        "name": "getcpu",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:351"
+        ]
+      },
+      {
+        "number": 310,
+        "name": "process_vm_readv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:425"
+        ]
+      },
+      {
+        "number": 311,
+        "name": "process_vm_writev",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:426"
+        ]
+      },
+      {
+        "number": 312,
+        "name": "kcmp",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 313,
+        "name": "finit_module",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 314,
+        "name": "sched_setattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:427"
+        ]
+      },
+      {
+        "number": 315,
+        "name": "sched_getattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:428"
+        ]
+      },
+      {
+        "number": 316,
+        "name": "renameat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:352"
+        ]
+      },
+      {
+        "number": 317,
+        "name": "seccomp",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:353"
+        ]
+      },
+      {
+        "number": 318,
+        "name": "getrandom",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:390"
+        ]
+      },
+      {
+        "number": 319,
+        "name": "memfd_create",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:354"
+        ]
+      },
+      {
+        "number": 320,
+        "name": "kexec_file_load",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 321,
+        "name": "bpf",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:429"
+        ]
+      },
+      {
+        "number": 322,
+        "name": "execveat",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:355"
+        ]
+      },
+      {
+        "number": 323,
+        "name": "userfaultfd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:430"
+        ]
+      },
+      {
+        "number": 324,
+        "name": "membarrier",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:356"
+        ]
+      },
+      {
+        "number": 325,
+        "name": "mlock2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:431"
+        ]
+      },
+      {
+        "number": 326,
+        "name": "copy_file_range",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:357"
+        ]
+      },
+      {
+        "number": 327,
+        "name": "preadv2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:432"
+        ]
+      },
+      {
+        "number": 328,
+        "name": "pwritev2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:432"
+        ]
+      },
+      {
+        "number": 329,
+        "name": "pkey_mprotect",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 330,
+        "name": "pkey_alloc",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 331,
+        "name": "pkey_free",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 332,
+        "name": "statx",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:358"
+        ]
+      },
+      {
+        "number": 333,
+        "name": "io_pgetevents",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:440"
+        ]
+      },
+      {
+        "number": 334,
+        "name": "rseq",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:359"
+        ]
+      },
+      {
+        "number": 335,
+        "name": "uretprobe",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 424,
+        "name": "pidfd_send_signal",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:360"
+        ]
+      },
+      {
+        "number": 425,
+        "name": "io_uring_setup",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:392"
+        ]
+      },
+      {
+        "number": 426,
+        "name": "io_uring_enter",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:392"
+        ]
+      },
+      {
+        "number": 427,
+        "name": "io_uring_register",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:392"
+        ]
+      },
+      {
+        "number": 428,
+        "name": "open_tree",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:441"
+        ]
+      },
+      {
+        "number": 429,
+        "name": "move_mount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:442"
+        ]
+      },
+      {
+        "number": 430,
+        "name": "fsopen",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:443"
+        ]
+      },
+      {
+        "number": 431,
+        "name": "fsconfig",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:444"
+        ]
+      },
+      {
+        "number": 432,
+        "name": "fsmount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:445"
+        ]
+      },
+      {
+        "number": 433,
+        "name": "fspick",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:446"
+        ]
+      },
+      {
+        "number": 434,
+        "name": "pidfd_open",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:361"
+        ]
+      },
+      {
+        "number": 435,
+        "name": "clone3",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:362"
+        ]
+      },
+      {
+        "number": 436,
+        "name": "close_range",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:363"
+        ]
+      },
+      {
+        "number": 437,
+        "name": "openat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:447"
+        ]
+      },
+      {
+        "number": 438,
+        "name": "pidfd_getfd",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:364"
+        ]
+      },
+      {
+        "number": 439,
+        "name": "faccessat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:393"
+        ]
+      },
+      {
+        "number": 440,
+        "name": "process_madvise",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 441,
+        "name": "epoll_pwait2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi.rs:346"
+        ]
+      },
+      {
+        "number": 442,
+        "name": "mount_setattr",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:448"
+        ]
+      },
+      {
+        "number": 443,
+        "name": "quotactl_fd",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 444,
+        "name": "landlock_create_ruleset",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:449"
+        ]
+      },
+      {
+        "number": 445,
+        "name": "landlock_add_rule",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:450"
+        ]
+      },
+      {
+        "number": 446,
+        "name": "landlock_restrict_self",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:451"
+        ]
+      },
+      {
+        "number": 447,
+        "name": "memfd_secret",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 448,
+        "name": "process_mrelease",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:452"
+        ]
+      },
+      {
+        "number": 449,
+        "name": "futex_waitv",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:365"
+        ]
+      },
+      {
+        "number": 450,
+        "name": "set_mempolicy_home_node",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:453"
+        ]
+      },
+      {
+        "number": 451,
+        "name": "cachestat",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 452,
+        "name": "fchmodat2",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:366"
+        ]
+      },
+      {
+        "number": 453,
+        "name": "map_shadow_stack",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 454,
+        "name": "futex_wake",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:367"
+        ]
+      },
+      {
+        "number": 455,
+        "name": "futex_wait",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:368"
+        ]
+      },
+      {
+        "number": 456,
+        "name": "futex_requeue",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:369"
+        ]
+      },
+      {
+        "number": 457,
+        "name": "statmount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:454"
+        ]
+      },
+      {
+        "number": 458,
+        "name": "listmount",
+        "entry_found": true,
+        "evidence": [
+          "crates/trames-linux/src/abi/session.rs:455"
+        ]
+      },
+      {
+        "number": 459,
+        "name": "lsm_get_self_attr",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 460,
+        "name": "lsm_set_self_attr",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 461,
+        "name": "lsm_list_modules",
+        "entry_found": false,
+        "evidence": []
+      },
+      {
+        "number": 462,
+        "name": "mseal",
+        "entry_found": false,
+        "evidence": []
+      }
+    ]
+  }
+}

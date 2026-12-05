@@ -1,0 +1,34 @@
+{
+  "upstream": {
+    "repository": "https://github.com/google/packetdrill",
+    "revision": "165814187bf73e6ae8450f9adad1b5b50b2d9483",
+    "license": "GPL-2.0-or-later",
+    "mode": "local TUN; explicit software-only adapter; no GSO/offload coverage"
+  },
+  "target": "amd64",
+  "compiler_command": [
+    "/usr/bin/clang",
+    "--target=x86_64-linux-gnu",
+    "--sysroot=/Users/main/dev/trames/target/amd64-research/alsa-sysroot",
+    "--gcc-toolchain=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr",
+    "--ld-path=/Users/main/dev/trames/target/amd64-research/alsa-ld",
+    "-static",
+    "-Wno-unused-command-line-argument"
+  ],
+  "build_command": [
+    "make",
+    "-f",
+    "Makefile.Linux",
+    "CC=/Users/main/dev/trames/target/amd64-research/packetdrill-software/cc",
+    "CFLAGS=-O2 -g0 -Wall",
+    "-j6",
+    "packetdrill"
+  ],
+  "source_sha256": "c5c1fb74b36c24a2721377cbccbcce3dde150591bf3419bfaee78e7c808dd4b6",
+  "adapter_sha256": "8f8147dfb90c8e18a2fd1f1a20d10ef0ce69fe1eded445f7419df74337a47563",
+  "patch_sha256": "6cbd04836104270b637aab65f5a16be5ca9639151b929f5ce9fc3ca466b49e00",
+  "binary_sha256": "3e68c4945de283a82c2fa54d0f3c0b2f7c37d09a89a4b97e46e90217656696f4",
+  "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /Library/Developer/CommandLineTools/usr/bin\n",
+  "adapter_enabled_by": "PD_SOFTWARE_TUN=1",
+  "offload_coverage": false
+}

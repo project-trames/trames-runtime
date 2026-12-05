@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CPU-only lookup loops; validation and canonical state checks stay outside timing.
 use std::{hint::black_box, time::Instant};
-use trames_engine::{Cpu as Backend, SliceOutcome};
+use trames_engine::SliceOutcome;
 use trames_execution::Aarch64State;
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 const TRIPS: u64 = 65536;
-fn run<C: Backend>(cpu: &mut C, engine: &mut C::Engine, m: &mut Memory) -> u64 {
+fn run<C: trames_engine::Aarch64Cpu>(cpu: &mut C, engine: &mut C::Engine, m: &mut Memory) -> u64 {
     let mut retired = 0;
     loop {
         match cpu.run(engine, m, 1_048_576) {
@@ -15,7 +15,12 @@ fn run<C: Backend>(cpu: &mut C, engine: &mut C::Engine, m: &mut Memory) -> u64 {
         }
     }
 }
-fn measure<C: Backend>(name: &str, backend: &str, word: u32, stats: fn(&C::Engine) -> (u64, u64)) {
+fn measure<C: trames_engine::Aarch64Cpu>(
+    name: &str,
+    backend: &str,
+    word: u32,
+    stats: fn(&C::Engine) -> (u64, u64),
+) {
     let words = [word, 0xf1000463, 0x54ffffc1, 0xd4000001]; // LUT; SUBS x3,x3,#1; B.NE -8; SVC
     let mut m = Memory::default();
     m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();

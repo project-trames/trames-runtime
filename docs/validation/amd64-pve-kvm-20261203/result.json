@@ -1,0 +1,41 @@
+{
+  "hardware_executed": true,
+  "vcpu_count": 1,
+  "ram_bytes": 2097152,
+  "syscall_round_trips": 2,
+  "iretq_return": true,
+  "registers_preserved": true,
+  "supervisor_page_fault": true,
+  "pending_io_completed": true,
+  "production_backend": false,
+  "native_test_counts": [
+    5,
+    14,
+    227,
+    27,
+    4,
+    1,
+    1
+  ],
+  "native_tests_passed": 279,
+  "resource_limit": {
+    "cpu_quota": "100%",
+    "memory_max_mib": 896,
+    "swap_max": 0,
+    "tasks_max": 128,
+    "runtime_max_seconds": 60
+  },
+  "observed_peak_mib": 4.9,
+  "remote_directory": "/var/tmp/trames-amd64-20261203.9dOAfa",
+  "base_commit": "6c70323651126dc00faa911592d4650f58e5456c",
+  "source_sha256": {
+    "crates/trames-execution/Cargo.toml": "78f597a18fe4c1c98af71964fc2bc1bc400091cf5eb905de04c8290a6a2ea9c1",
+    "tests/abi/amd64-kvm-smoke.rs": "f2e4ad5b672d6d81137a58b39e239042e18076ce55497a48c8e1536298999c9b",
+    "tests/abi/amd64-kvm-smoke.S": "2fda39993c92af376c94fab812772cb98ea9ebe6e8c8340b9ff00ed3c17ea9c0",
+    "tests/abi/x86_64-kvm.c": "8dac0eab01e993f19fcb052aa5afbc9343dc6365686048f06ea9c106dc3048b3",
+    "tests/abi/build-amd64-probes.py": "1ade740fc7526358ae065611c6bccdf79a5797e3cb225c797ef6efc93f5fb438",
+    "Cargo.lock": "952071c0c6a33934d8946b4fbc876aefae438c423360dc28c4ddb2fef29643d7",
+    "rust-toolchain.toml": "afa3f4f9d68bb775d4e994e98c21b73f14fa67464833cfe7c07c42ffb07c5640"
+  },
+  "uapi_object_sha256": "7ece0c23e1fb7ba4943cad93b16be446f7a4374364ed0d0e647b2f117ed7b624"
+}

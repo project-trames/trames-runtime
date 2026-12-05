@@ -1,0 +1,11 @@
+{
+  "verified": {
+    "fixture-only-rerun": 67,
+    "fcntl-fixed-rerun": 1191,
+    "fcntl-dev-rerun": 1113,
+    "proc-fixed-rerun": 163
+  },
+  "archive_sha256": "ad8c91ec2855a56997f7826da13c0587257dcd9e4d69059a2e95a4c2fb9b58dc",
+  "archive_bytes": 215679,
+  "errors": []
+}

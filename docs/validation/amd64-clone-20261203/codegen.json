@@ -1,0 +1,19 @@
+{
+  "aarch64": {
+    "file": "task_aarch64_codegen-f821e58ea265ee10.ll",
+    "sha256": "c74535dbb1259ad37536c2b117df716b407cf456f4bd40208ed448ba131de277",
+    "opposite_abi_absent": true,
+    "tls_argument_index": 3,
+    "tls_accessor_ir": "define noundef i64 @clone_tls_aarch64(ptr noalias nofree noundef readonly align 8 captures(none) dead_on_return dereferenceable(48) %args) unnamed_addr #3 !guid !112 {\nstart:\n  %0 = getelementptr inbounds nuw i8, ptr %args, i64 24\n  %_13.i = load i64, ptr %0, align 8, !alias.scope !113, !noalias !116, !noundef !7\n  ret i64 %_13.i\n}",
+    "same_as_direct_register_edits": true,
+    "alias_ir": "@child_start_aarch64 = unnamed_addr alias void (ptr, i64, i64, i64), ptr @baseline_child_start_aarch64"
+  },
+  "amd64": {
+    "file": "task_amd64_codegen-d7adf510fc3b1bc9.ll",
+    "sha256": "90377820da5f31bfe21448d7361a643afc2919604c7718b76a8abf4d6bc6c290",
+    "opposite_abi_absent": true,
+    "tls_argument_index": 4,
+    "tls_accessor_ir": "define noundef i64 @clone_tls_amd64(ptr noalias nofree noundef readonly align 8 captures(none) dead_on_return dereferenceable(48) %args) unnamed_addr #3 !guid !127 {\nstart:\n  %0 = getelementptr inbounds nuw i8, ptr %args, i64 32\n  %_16.i = load i64, ptr %0, align 8, !alias.scope !128, !noalias !131, !noundef !7\n  ret i64 %_16.i\n}",
+    "tls_range_check_inlined": true
+  }
+}

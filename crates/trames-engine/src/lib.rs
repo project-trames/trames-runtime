@@ -2,7 +2,9 @@
 //! Cold task/executor interface. Ordinary guest instructions and accesses stay
 //! inside each engine, with static dispatch and its existing memory model.
 use std::fmt;
-use trames_execution::{Aarch64State, Features, Registers, SmeConfig, SmeState};
+use trames_execution::{
+    Aarch64Abi, ArchitecturalException, ExecutionArchitecture, Registers, SmeConfig, SmeState,
+};
 use trames_memory::{parallel::View, Memory, MemoryError};
 mod native;
 pub use native::{DeferredNative, NativeCall, NativeHandler, NativeReturn};
@@ -15,7 +17,7 @@ pub struct DecodeStats {
 }
 
 #[derive(Debug)]
-pub enum CpuFault {
+pub enum CpuFault<A: ExecutionArchitecture = Aarch64Abi> {
     /// Host transport failure; never converted to a guest signal.
     Host(String),
     Memory {
@@ -32,8 +34,20 @@ pub enum CpuFault {
         signal: u32,
         code: i32,
     },
+    /// Only the selected ISA's exception payload is present. ARM's payload
+    /// is uninhabited, preserving its existing fault and slice return layouts.
+    Exception(A::Exception),
 }
-impl CpuFault {
+impl<A: ExecutionArchitecture> CpuFault<A> {
+    pub fn is_single_step(&self) -> bool {
+        match self {
+            Self::Trap {
+                signal: 5, code: 2, ..
+            } => true,
+            Self::Exception(exception) => exception.is_single_step(),
+            _ => false,
+        }
+    }
     pub fn pending_page(&self) -> Option<&trames_memory::PageFault> {
         match self {
             Self::Memory {
@@ -44,10 +58,11 @@ impl CpuFault {
         }
     }
 }
-impl fmt::Display for CpuFault {
+impl<A: ExecutionArchitecture> fmt::Display for CpuFault<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Host(error) => write!(f, "execution backend: {error}"),
+            Self::Exception(exception) => fmt::Display::fmt(exception, f),
             Self::Memory { pc, error } => write!(f, "CPU fault at PC {pc:#x}: {error}"),
             Self::Trap {
                 pc,
@@ -65,10 +80,10 @@ impl fmt::Display for CpuFault {
         }
     }
 }
-impl std::error::Error for CpuFault {}
+impl<A: ExecutionArchitecture> std::error::Error for CpuFault<A> {}
 
 #[derive(Debug)]
-pub enum SliceOutcome {
+pub enum SliceOutcome<A: ExecutionArchitecture = Aarch64Abi> {
     Syscall {
         instructions: u64,
     },
@@ -82,7 +97,7 @@ pub enum SliceOutcome {
     Yield {
         instructions: u64,
     },
-    Fault(CpuFault),
+    Fault(CpuFault<A>),
 }
 
 /// A backend counter with the same domain as the guest's CNTVCT_EL0.
@@ -138,7 +153,17 @@ impl Default for ExecutionOptions {
 /// Movable task state is separate from the host-thread-affine execution engine.
 /// Engines are created on the thread that executes them and never sent to a
 /// worker. Interpreter states retain their decoder and deferred flags in place.
-pub trait Cpu: Registers + Default + Clone + Send + 'static {
+/// The architecture is a compile-time parameter, defaulting to the existing
+/// AArch64 API. Hardware implementations select the matching host ISA with cfg;
+/// this interface does not introduce cross-ISA guest execution.
+/// ```compile_fail
+/// use trames_engine::Cpu;
+/// use trames_execution::{Aarch64State, X86_64Abi};
+/// fn restore<C: Cpu<X86_64Abi>>(cpu: &mut C) {
+///     cpu.restore_architectural_state(&Aarch64State::default());
+/// }
+/// ```
+pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + 'static {
     type Engine: Default;
     /// Whether execution can alias retained native allocations without a file
     /// descriptor. Backends needing a second revocable file alias opt out at
@@ -159,7 +184,7 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// entry of an assignment. Software engines use their existing local poll.
     fn execution_interrupt(
         _: &mut Self::Engine,
-    ) -> Result<Option<std::sync::Arc<dyn ExecutionInterrupt>>, CpuFault> {
+    ) -> Result<Option<std::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
         Ok(None)
     }
     /// Begin one worker assignment before binding its interrupt. A backend may
@@ -167,7 +192,7 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     /// and quiesced CPU calls retain their existing per-call lifetime.
     fn begin_execution(
         engine: &mut Self::Engine,
-    ) -> Result<Option<std::sync::Arc<dyn ExecutionInterrupt>>, CpuFault> {
+    ) -> Result<Option<std::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
         Self::execution_interrupt(engine)
     }
     /// Release assignment-local host resources on the original worker before
@@ -176,11 +201,11 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     fn finish_execution(_: &mut Self::Engine) {}
     /// Bound this CPU entry with its existing timer; no auxiliary timer actor.
     fn set_execution_deadline(_: &mut Self::Engine, _: Option<std::time::Instant>) {}
-    const FEATURES: Features;
+    const FEATURES: A::Features;
     const FEATURE_NAMES: &'static str;
     /// A backend may query its actual execution configuration once at runtime.
     /// Static interpreter profiles keep the existing constants by default.
-    fn features() -> Features {
+    fn features() -> A::Features {
         Self::FEATURES
     }
     fn feature_names() -> &'static str {
@@ -192,8 +217,8 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     fn set_sp(&mut self, value: u64);
     fn set_pc(&mut self, value: u64);
     fn set_tls(&mut self, value: u64);
-    fn architectural_state(&self) -> Aarch64State;
-    fn restore_architectural_state(&mut self, state: &Aarch64State);
+    fn architectural_state(&self) -> A::State;
+    fn restore_architectural_state(&mut self, state: &A::State);
     /// Optional Linux SME ABI; interpreters incur no extra register storage.
     fn sme_config(&self) -> Option<SmeConfig> {
         None
@@ -234,7 +259,12 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
     fn clear_exclusive(&mut self);
     fn fault_retired(&self) -> u64;
     fn decode_stats(&self) -> DecodeStats;
-    fn run(&mut self, engine: &mut Self::Engine, memory: &mut Memory, budget: u64) -> SliceOutcome;
+    fn run(
+        &mut self,
+        engine: &mut Self::Engine,
+        memory: &mut Memory,
+        budget: u64,
+    ) -> SliceOutcome<A>;
     /// Optional bounded CPU run while the caller already exclusively owns
     /// this mm at a mapping checkpoint. No native operation is executed here;
     /// an exit is returned to the ordinary worker dispatch. Software engines
@@ -247,7 +277,7 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
         _: &mut Memory,
         _: &mut trames_memory::parallel::Registry,
         _: std::time::Duration,
-    ) -> Option<SliceOutcome> {
+    ) -> Option<SliceOutcome<A>> {
         None
     }
     fn prepare_hardware_memory(
@@ -269,7 +299,7 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
         engine: &mut Self::Engine,
         memory: &mut View,
         budget: u64,
-    ) -> SliceOutcome;
+    ) -> SliceOutcome<A>;
     /// Scheduling credit in an unbounded session may end at a whole-block
     /// boundary. Finite limits and debugger stepping always request precision.
     fn run_scheduled(
@@ -278,7 +308,7 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
         memory: &mut View,
         budget: u64,
         _precise: bool,
-    ) -> SliceOutcome {
+    ) -> SliceOutcome<A> {
         self.run_parallel(engine, memory, budget)
     }
     /// Execute synchronous native calls inside the existing CPU entry. A
@@ -290,7 +320,31 @@ pub trait Cpu: Registers + Default + Clone + Send + 'static {
         budget: u64,
         precise: bool,
         _handler: &mut H,
-    ) -> SliceOutcome {
+    ) -> SliceOutcome<A> {
         self.run_scheduled(engine, memory, budget, precise)
     }
 }
+
+/// Existing ARM-only session/native-call paths state their dependency explicitly.
+/// This marker adds no state or forwarding call. New x86 engines implement
+/// `Cpu<X86_64Abi>` directly and never implement `Registers::x()`.
+pub trait Aarch64Cpu:
+    Cpu<Aarch64Abi> + Registers + trames_execution::SyscallRegisters<Aarch64Abi>
+{
+}
+impl<C: Cpu<Aarch64Abi> + Registers> Aarch64Cpu for C {}
+
+/// Hardware LP64 task boundary, with x86 syscall roles and no ARM register API.
+pub trait X86_64Cpu:
+    Cpu<trames_execution::X86_64Abi> + trames_execution::SyscallRegisters<trames_execution::X86_64Abi>
+{
+}
+impl<
+        C: Cpu<trames_execution::X86_64Abi>
+            + trames_execution::SyscallRegisters<trames_execution::X86_64Abi>,
+    > X86_64Cpu for C
+{
+}
+
+#[cfg(test)]
+mod architecture_tests;

@@ -1,0 +1,37 @@
+[package]
+name = "trames-amd64-task-conformance"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[workspace]
+[lib]
+path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-session/src/lib.rs"
+[dependencies]
+parking_lot = { version = "=0.12.5", features = ["arc_lock"] }
+trames-shared = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-shared" }
+trames-execution = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-execution" }
+trames-kernel = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-kernel" }
+trames-accel = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-accel" }
+trames-engine = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-engine" }
+trames-elf = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-elf" }
+trames-memory = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-memory" }
+trames-linux = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-linux" }
+trames-vfs = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-vfs" }
+trames-net = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-net" }
+trames-vulkan = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-vulkan" }
+trames-audio = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-audio" }
+trames-video = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-video" }
+trames-graphics = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-graphics" }
+
+
+trames-wayland = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-wayland" }
+
+# Process conformance is compiled with the real interpreter by trames-core's
+# kernel-conformance target; this workspace never depends on an executor.
+
+trames-cpu = { package = "trames-interpreter", path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-interpreter" }
+trames-bridge = { path = "/Users/main/dev/trames/target/amd64-research/runtime/crates/trames-bridge" }
+serde_json = "1.0"
+[patch.crates-io]
+smoltcp = { path = "/Users/main/dev/trames/target/amd64-research/runtime/vendor/smoltcp" }
+wayland-backend = { path = "/Users/main/dev/trames/target/amd64-research/runtime/vendor/wayland-backend" }

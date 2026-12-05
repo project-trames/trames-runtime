@@ -871,6 +871,7 @@ dependencies = [
  "trames-bridge",
  "trames-memory",
  "trames-native",
+ "trames-x86_64",
  "zstd-sys",
 ]
 
@@ -928,6 +929,7 @@ dependencies = [
 name = "trames-elf"
 version = "1.3.0"
 dependencies = [
+ "trames-execution",
  "trames-memory",
  "trames-shared",
 ]
@@ -943,6 +945,10 @@ dependencies = [
 [[package]]
 name = "trames-execution"
 version = "1.3.0"
+dependencies = [
+ "libc",
+ "trames-x86_64",
+]
 
 [[package]]
 name = "trames-graphics"
@@ -997,10 +1003,12 @@ dependencies = [
 name = "trames-kernel"
 version = "1.3.0"
 dependencies = [
+ "libc",
  "trames-execution",
  "trames-memory",
  "trames-shared",
  "trames-vfs",
+ "trames-x86_64",
 ]
 
 [[package]]
@@ -1008,12 +1016,15 @@ name = "trames-linux"
 version = "1.3.0"
 dependencies = [
  "getrandom 0.3.4",
+ "parking_lot",
  "trames-elf",
  "trames-execution",
+ "trames-kernel",
  "trames-memory",
  "trames-net",
  "trames-shared",
  "trames-vfs",
+ "trames-x86_64",
 ]
 
 [[package]]
@@ -1022,6 +1033,7 @@ version = "1.3.0"
 dependencies = [
  "libc",
  "parking_lot",
+ "trames-execution",
  "trames-shared",
 ]
 
@@ -1126,6 +1138,13 @@ dependencies = [
  "wayland-server",
  "x11rb",
  "xim",
+]
+
+[[package]]
+name = "trames-x86_64"
+version = "1.3.0"
+dependencies = [
+ "trames-execution",
 ]
 
 [[package]]

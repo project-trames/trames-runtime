@@ -6,7 +6,9 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     Mutex,
 };
-use trames_memory::{CpuMemory, ADDRESS_LIMIT};
+use trames_execution::GuestAbi;
+use trames_memory::CpuMemory;
+const ADDRESS_LIMIT: u64 = crate::GuestAbi::ADDRESS_LIMIT;
 use trames_vfs::Errno;
 
 pub const FEATURE_SIZE: u64 = 28;
@@ -77,7 +79,7 @@ impl Rseq {
         }
         // Like access_ok, registration validates the address range, not page
         // presence. A later notify-resume fault is a synchronous SIGSEGV.
-        let untagged = address & 0x00ff_ffff_ffff_ffff;
+        let untagged = address & crate::GuestAbi::FAULT_ADDRESS_MASK;
         if untagged
             .checked_add(u64::from(length))
             .is_none_or(|end| end > ADDRESS_LIMIT)
@@ -223,6 +225,25 @@ impl Rseq {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "guest-amd64")]
+    #[test]
+    fn amd64_registration_rejects_arm_tags_and_above_47_bit_addresses() {
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(0x1000, 4096, trames_memory::Permissions::RW)
+            .unwrap();
+        let rseq = Rseq::default();
+        for address in [0xab00_0000_0000_1000, 0x0000_8000_0000_1000] {
+            assert_eq!(
+                rseq.call(&mut memory, [address, 32, 0, 0x5305_3053, 0, 0]),
+                Err(Errno(14))
+            );
+        }
+        assert_eq!(
+            rseq.call(&mut memory, [0x1000, 32, 0, 0x5305_3053, 0, 0]),
+            Ok(0)
+        );
+    }
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
     const TLS: u64 = 0x1000;
     const DESCRIPTOR: u64 = 0x1100;

@@ -3,6 +3,13 @@
 //! Only their affected mm takes custody; the waiting host has no dispatch role.
 use super::*;
 use trames_linux::{FileBoundary, IoAttempt, OutputFd};
+use trames_memory::{UserAbi, UserMemoryAccess};
+
+struct UserTask<'a, M> {
+    memory: &'a mut M,
+    linux: &'a mut trames_linux::Linux,
+    signals: &'a trames_kernel::signal::Signals,
+}
 
 impl<C: Cpu> Lifecycle<C> {
     pub(super) fn dispatch_calls(
@@ -41,11 +48,14 @@ impl<C: Cpu> Lifecycle<C> {
             }
             if job.maintenance_scope {
                 if let Some(background) = &mut job.uring {
-                    background
-                        .progress_original(&mut p.linux, &mut p.memory)
-                        .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+                    crate::profile::user(&mut p.memory, |memory| {
+                        background.progress_original(&mut p.linux, memory)
+                    })
+                    .map_err(|e| RuntimeError::Backend(e.to_string()))?;
                 } else {
-                    p.linux.progress_uring(&mut p.memory, job.work.pid);
+                    crate::profile::user(&mut p.memory, |memory| {
+                        p.linux.progress_uring(memory, job.work.pid)
+                    });
                 }
                 job.maintenance_scope = false;
                 if !matches!(
@@ -69,8 +79,8 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let number = job.work.cpu.x(8) as u32;
-            let args = std::array::from_fn(|i| job.work.cpu.x(i));
+            let number = crate::profile::number(&job.work.cpu);
+            let args = std::array::from_fn(|i| crate::profile::argument(&job.work.cpu, i));
             let result = self.dispatch_call(epoch, job, p, number, args)?;
             let elapsed = began.elapsed();
             job.stats.elapsed += elapsed;
@@ -143,6 +153,35 @@ impl<C: Cpu> Lifecycle<C> {
                 return Ok(None);
             }
         }
+        let Process {
+            memory,
+            linux,
+            signals,
+            ..
+        } = p;
+        crate::profile::GuestAbi::with_owner(memory, |memory| {
+            self.dispatch_resources(
+                epoch,
+                job,
+                &mut UserTask {
+                    memory,
+                    linux,
+                    signals,
+                },
+                number,
+                args,
+            )
+        })
+    }
+
+    fn dispatch_resources<M: UserMemoryAccess>(
+        &self,
+        epoch: &Epoch<C>,
+        job: &mut Box<Job<C>>,
+        p: &mut UserTask<'_, M>,
+        number: u32,
+        args: [u64; 6],
+    ) -> Result<Option<crate::worker_syscalls::Exit>, RuntimeError> {
         let snapshot = job
             .work
             .syscalls
@@ -155,13 +194,13 @@ impl<C: Cpu> Lifecycle<C> {
         let socket = retry.as_ref().and_then(|call| call.retained_socket.clone());
         let attempt = if let Some(call) = retry {
             if let Some(file) = call.file_checkpoint {
-                Some(self.file_boundary(epoch, job, p, file, number, args))
+                Some(self.file_boundary_user(epoch, job, p, file, number, args))
             } else if let Some(file) = call.file {
                 Some(snapshot.direct.start_retained_file(
                     file,
                     number,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -169,7 +208,7 @@ impl<C: Cpu> Lifecycle<C> {
                 Some(snapshot.direct.retry_owned_socket_vfs(
                     socket,
                     &mut p.linux.vfs,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -180,7 +219,7 @@ impl<C: Cpu> Lifecycle<C> {
                         number,
                         args,
                         &p.linux.vfs,
-                        &mut p.memory,
+                        &mut *p.memory,
                         job.work.pid,
                         &epoch.io_target,
                     )
@@ -192,7 +231,7 @@ impl<C: Cpu> Lifecycle<C> {
                                 Some(file),
                                 number,
                                 args,
-                                &mut p.memory,
+                                &mut *p.memory,
                                 job.work.pid,
                                 &epoch.io_target,
                             )
@@ -203,7 +242,7 @@ impl<C: Cpu> Lifecycle<C> {
                 Some(snapshot.direct.start_retained_poll(
                     wait,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                     call.deadline,
@@ -211,21 +250,21 @@ impl<C: Cpu> Lifecycle<C> {
             } else if let Some(message) = call.message {
                 Some(snapshot.direct.start_retained_message(
                     message,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
             } else if let Some(binder) = call.binder {
                 Some(snapshot.direct.start_retained_binder(
                     binder,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
             } else if let Some(aio) = call.aio {
                 Some(snapshot.direct.start_retained_aio(
                     aio,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -233,7 +272,7 @@ impl<C: Cpu> Lifecycle<C> {
                 Some(snapshot.direct.start_retained_uring(
                     uring,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -241,7 +280,7 @@ impl<C: Cpu> Lifecycle<C> {
                 Some(snapshot.direct.start_flock(
                     flock,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -249,7 +288,7 @@ impl<C: Cpu> Lifecycle<C> {
                 Some(snapshot.direct.start_record_wait(
                     record,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -257,7 +296,7 @@ impl<C: Cpu> Lifecycle<C> {
                 snapshot.direct.start(
                     number,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                     call.deadline,
@@ -270,7 +309,7 @@ impl<C: Cpu> Lifecycle<C> {
                     &mut p.linux.vfs,
                     number,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 )
@@ -278,7 +317,7 @@ impl<C: Cpu> Lifecycle<C> {
                     snapshot.direct.start(
                         number,
                         args,
-                        &mut p.memory,
+                        &mut *p.memory,
                         job.work.pid,
                         &epoch.io_target,
                         None,
@@ -288,7 +327,7 @@ impl<C: Cpu> Lifecycle<C> {
                     snapshot.start_process_vm(
                         number,
                         args,
-                        &mut p.memory,
+                        &mut *p.memory,
                         job.work.pid,
                         &epoch.io_target,
                     )
@@ -299,7 +338,7 @@ impl<C: Cpu> Lifecycle<C> {
         // boundary. Layout work continues on the existing file pool.
         attempt = match attempt {
             Some(IoAttempt::FileCheckpoint(file)) => {
-                Some(self.file_boundary(epoch, job, p, file, number, args))
+                Some(self.file_boundary_user(epoch, job, p, file, number, args))
             }
             other => other,
         };
@@ -308,7 +347,7 @@ impl<C: Cpu> Lifecycle<C> {
                 Some(snapshot.direct.retry_owned_socket_vfs(
                     call,
                     &mut p.linux.vfs,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ))
@@ -332,8 +371,8 @@ impl<C: Cpu> Lifecycle<C> {
             Some(IoAttempt::WaitCheckpoint(wait)) => {
                 let attempt = snapshot.direct.start_original_poll(
                     wait,
-                    &mut p.linux,
-                    &mut p.memory,
+                    p.linux,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 );
@@ -363,8 +402,8 @@ impl<C: Cpu> Lifecycle<C> {
                     file,
                     number,
                     args,
-                    &mut p.linux,
-                    &mut p.memory,
+                    p.linux,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 );
@@ -396,12 +435,12 @@ impl<C: Cpu> Lifecycle<C> {
                 ));
             }
             None => {
-                if let Some(value) = snapshot.invoke(&job.work.cpu, &mut p.memory) {
+                if let Some(value) = snapshot.invoke(&job.work.cpu, &mut *p.memory) {
                     Ok(value)
                 } else if let Some(attempt) = snapshot.direct.start_metadata_copy(
                     number,
                     args,
-                    &mut p.memory,
+                    &mut *p.memory,
                     job.work.pid,
                     &epoch.io_target,
                 ) {
@@ -414,7 +453,7 @@ impl<C: Cpu> Lifecycle<C> {
                             return Ok(None);
                         }
                         IoAttempt::FileCheckpoint(file) => {
-                            match self.file_boundary(epoch, job, p, file, number, args) {
+                            match self.file_boundary_user(epoch, job, p, file, number, args) {
                                 IoAttempt::Complete(value) => value,
                                 IoAttempt::Blocked(wait) => {
                                     job.io = Some(wait);
@@ -455,9 +494,13 @@ impl<C: Cpu> Lifecycle<C> {
                     let mut output = Console(std::array::from_fn(|fd| {
                         p.linux.vfs.bound_console(fd as u32)
                     }));
-                    p.linux
-                        .dispatch_untraced(&mut job.work.cpu, &mut p.memory, &mut output);
-                    Ok(job.work.cpu.x(0))
+                    crate::profile::dispatch_untraced(
+                        p.linux,
+                        &mut job.work.cpu,
+                        p.memory.owner_mut(),
+                        &mut output,
+                    );
+                    Ok(job.work.cpu.syscall_result())
                 }
             }
         };
@@ -497,11 +540,42 @@ impl<C: Cpu> Lifecycle<C> {
         number: u32,
         args: [u64; 6],
     ) -> IoAttempt {
+        let Process {
+            memory,
+            linux,
+            signals,
+            ..
+        } = p;
+        crate::profile::GuestAbi::with_owner(memory, |memory| {
+            self.file_boundary_user(
+                epoch,
+                job,
+                &mut UserTask {
+                    memory,
+                    linux,
+                    signals,
+                },
+                file,
+                number,
+                args,
+            )
+        })
+    }
+
+    fn file_boundary_user<M: UserMemoryAccess>(
+        &self,
+        epoch: &Epoch<C>,
+        job: &Job<C>,
+        p: &mut UserTask<'_, M>,
+        file: trames_linux::FileCheckpoint,
+        number: u32,
+        args: [u64; 6],
+    ) -> IoAttempt {
         match file.take() {
             FileBoundary::WaitInput(call) => call.resume_joined(
                 &job.work.syscalls.as_ref().unwrap().direct,
-                &mut p.linux,
-                &mut p.memory,
+                p.linux,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
@@ -532,13 +606,13 @@ impl<C: Cpu> Lifecycle<C> {
             }
             FileBoundary::Registration(call) => call.resume(
                 &job.work.syscalls.as_ref().unwrap().direct,
-                &mut p.memory,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
             FileBoundary::UringEnter(call) => call.resume(
                 &job.work.syscalls.as_ref().unwrap().direct,
-                &mut p.memory,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
@@ -548,30 +622,30 @@ impl<C: Cpu> Lifecycle<C> {
                 .as_ref()
                 .unwrap()
                 .direct
-                .start_retained_aio(call, &mut p.memory, job.work.pid, &epoch.io_target),
+                .start_retained_aio(call, &mut *p.memory, job.work.pid, &epoch.io_target),
             FileBoundary::AioLookup(call) => call.resume(
                 &job.work.syscalls.as_ref().unwrap().direct,
-                &mut p.memory,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
             FileBoundary::AioSetup(call) => call.resume(
                 &job.work.syscalls.as_ref().unwrap().direct,
-                &mut p.memory,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
             FileBoundary::TimerFd(call) => call.resume_joined(
                 &job.work.syscalls.as_ref().unwrap().direct,
                 &p.linux.vfs,
-                &mut p.memory,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
             FileBoundary::Ioctl(call) => call.resume_joined(
                 &job.work.syscalls.as_ref().unwrap().direct,
                 &p.linux.vfs,
-                &mut p.memory,
+                &mut *p.memory,
                 job.work.pid,
                 &epoch.io_target,
             ),
@@ -589,7 +663,7 @@ impl<C: Cpu> Lifecycle<C> {
                         pending,
                         number,
                         args,
-                        &mut p.memory,
+                        &mut *p.memory,
                         job.work.pid,
                         &epoch.io_target,
                     )
@@ -614,7 +688,7 @@ impl<C: Cpu> Lifecycle<C> {
                         pending,
                         number,
                         args,
-                        &mut p.memory,
+                        &mut *p.memory,
                         job.work.pid,
                         &epoch.io_target,
                     )

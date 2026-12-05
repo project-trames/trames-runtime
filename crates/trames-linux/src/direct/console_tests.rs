@@ -93,8 +93,11 @@ fn all_fd_observations_and_epoll_creation_match_solo_without_compatibility_servi
             let worker = d
                 .invoke_path(number, args, &mut m)
                 .expect("FD observations cannot request owner service");
-            let bytes = m.read_array::<128>(0x1400).unwrap();
-            m.write(0x1400, &[0; 128]).unwrap();
+            let bytes = m
+                .read_array::<{ std::mem::size_of::<crate::stat_abi::Bytes>() }>(0x1400)
+                .unwrap();
+            m.write(0x1400, &[0; std::mem::size_of::<crate::stat_abi::Bytes>()])
+                .unwrap();
             let solo = linux.syscall(
                 number as u64,
                 args,
@@ -103,7 +106,10 @@ fn all_fd_observations_and_epoll_creation_match_solo_without_compatibility_servi
             );
             assert_eq!(worker, solo, "number={number} fd={fd}");
             if number == 80 && worker.is_ok() {
-                assert_eq!(m.read_array::<128>(0x1400).unwrap(), bytes);
+                assert_eq!(
+                    crate::stat_abi::encode(m.read_array::<128>(0x1400).unwrap()),
+                    bytes
+                );
             }
         }
     }

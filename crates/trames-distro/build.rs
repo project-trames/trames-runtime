@@ -6,7 +6,19 @@ use std::{
 };
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
-    let dir = root.join("target/guest-cli");
+    let (target, machine, dir) = if cfg!(feature = "guest-amd64") {
+        (
+            "x86_64-unknown-linux-musl",
+            62u16,
+            root.join("target/guest-cli/amd64"),
+        )
+    } else {
+        (
+            "aarch64-unknown-linux-musl",
+            183u16,
+            root.join("target/guest-cli"),
+        )
+    };
     let record = dir.join("manifest.json");
     let binary = dir.join("trames");
     println!("cargo:rerun-if-changed={}", record.display());
@@ -52,20 +64,35 @@ fn main() {
             hash.update(fs::read(p).unwrap());
         }
     }
-    let raw=fs::read(&record).unwrap_or_else(|_|panic!("Missing guest CLI artifact. Run python3 scripts/build-guest-cli.py in the runtime before Cargo."));
+    let producer = if cfg!(feature = "guest-amd64") {
+        "python3 scripts/build-guest-cli.py --arch amd64"
+    } else {
+        "python3 scripts/build-guest-cli.py"
+    };
+    let raw = fs::read(&record).unwrap_or_else(|_| {
+        panic!("Missing guest CLI artifact. Run {producer} in the runtime before Cargo.")
+    });
     let value: serde_json::Value =
         serde_json::from_slice(&raw).expect("invalid guest CLI manifest");
     assert_eq!(
+        value["target"], target,
+        "Guest CLI target does not match the selected guest ABI"
+    );
+    let bytes = fs::read(&binary).expect("missing guest CLI binary");
+    assert!(
+        bytes.len() >= 64
+            && bytes[..7] == *b"\x7fELF\x02\x01\x01"
+            && bytes[18..20] == machine.to_le_bytes(),
+        "Guest CLI must be an ELF for the selected guest ABI"
+    );
+    assert_eq!(
         value["source_sha256"],
         format!("{:x}", hash.finalize()),
-        "Guest CLI sources changed: run python3 scripts/build-guest-cli.py"
+        "Guest CLI sources changed: run {producer}"
     );
     assert_eq!(
         value["binary_sha256"],
-        format!(
-            "{:x}",
-            Sha256::digest(fs::read(&binary).expect("missing guest CLI binary"))
-        ),
+        format!("{:x}", Sha256::digest(&bytes)),
         "Guest CLI artifact hash mismatch"
     );
     let binary = fs::canonicalize(binary).unwrap();

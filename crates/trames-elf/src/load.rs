@@ -3,34 +3,36 @@
 use super::*;
 use std::sync::Arc;
 
-pub struct Loader {
+pub struct LoaderFor<A: GuestAbi> {
+    abi: PhantomData<A>,
     bytes: Vec<u8>,
     file: Option<MappingFileInfo>,
     interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
     memory: Option<Memory>,
-    work: Option<ImageWork>,
+    work: Option<ImageWork<A>>,
     main: Option<Image>,
     wait: Option<Arc<trames_memory::PageWait>>,
     resources: trames_memory::CgroupMemoryContext,
 }
-impl Loader {
+impl<A: GuestAbi> LoaderFor<A> {
     pub fn new(
         bytes: Vec<u8>,
         memory_limit: usize,
         file: Option<MappingFileInfo>,
         interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
     ) -> Result<Self, ElfError> {
-        let header = Header::parse(&bytes, 0x4000_0000)?;
+        let header = Header::parse::<A>(&bytes, 0x4000_0000)?;
         if header.interpreter.is_some() != interpreter.is_some() {
             return Err(ElfError::Interpreter(2));
         }
         // Resolve and validate PT_INTERP before the first main segment effect.
         if let Some((bytes, _)) = &interpreter {
-            loader_header(bytes)?;
+            loader_header::<A>(bytes)?;
         }
         let memory = Memory::new(memory_limit);
-        let work = Some(ImageWork::new(&bytes, &memory, header)?);
+        let work = Some(ImageWork::<A>::new(&bytes, &memory, header)?);
         Ok(Self {
+            abi: PhantomData,
             bytes,
             file,
             interpreter,
@@ -44,7 +46,7 @@ impl Loader {
     pub fn wait(&self) -> Option<&Arc<trames_memory::PageWait>> {
         self.wait.as_ref()
     }
-    pub fn run(&mut self) -> Result<Option<LoadedElf>, ElfError> {
+    pub fn run(&mut self) -> Result<Option<LoadedElfFor<A>>, ElfError> {
         assert!(self.memory.is_some(), "completed ELF load");
         if self.wait.as_ref().is_some_and(|wait| !wait.ready()) {
             return Ok(None);
@@ -69,7 +71,11 @@ impl Loader {
         let (start_entry, interpreter_base) = if let Some((bytes, file)) = &self.interpreter {
             let memory = self.memory.as_mut().unwrap();
             if self.work.is_none() {
-                self.work = Some(ImageWork::new(bytes, memory, loader_header(bytes)?)?);
+                self.work = Some(ImageWork::<A>::new(
+                    bytes,
+                    memory,
+                    loader_header::<A>(bytes)?,
+                )?);
             }
             match self
                 .work
@@ -90,7 +96,8 @@ impl Loader {
             (self.main.as_ref().unwrap().entry, 0)
         };
         let main = self.main.take().unwrap();
-        Ok(Some(LoadedElf {
+        Ok(Some(LoadedElfFor {
+            abi: PhantomData,
             memory: self.memory.take().unwrap(),
             entry: main.entry,
             phdr: main.phdr,
@@ -103,8 +110,8 @@ impl Loader {
         }))
     }
 }
-fn loader_header(bytes: &[u8]) -> Result<Header<'_>, ElfError> {
-    let header = Header::parse(bytes, INTERPRETER_BASE).map_err(|error| match error {
+fn loader_header<A: GuestAbi>(bytes: &[u8]) -> Result<Header<'_>, ElfError> {
+    let header = Header::parse::<A>(bytes, INTERPRETER_BASE).map_err(|error| match error {
         ElfError::Invalid(_) | ElfError::Unsupported(_) => ElfError::Interpreter(80),
         error => error,
     })?;

@@ -1,0 +1,6 @@
+{
+  "crates/trames-linux/src/abi/session.rs": "84dd6826d798f6990fe30bd2164536cf011f3106b5dbc49552e22cf96d66bbe5",
+  "crates/trames-linux/src/file_calls.rs": "947d72ce16b52758cf8e6247e6f62fa46736d8fa92ae6363131937923a95a326",
+  "crates/trames-linux/src/state.rs": "44caa33aa32073efc51ad76d88072dafd3936997251aa1396f0dae337d6e212c",
+  "crates/trames-linux/tests/session_abi.rs": "efdf1dcb59afc919c52101a83900d16a30c60491bcdabd216549b3893bea5868"
+}

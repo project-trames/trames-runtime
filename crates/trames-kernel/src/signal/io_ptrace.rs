@@ -2,6 +2,16 @@
 //! Guest tasks stop on their own execution workers. Debuggers consume normal
 //! wait events; register changes return to the same worker before execution.
 use super::*;
+use trames_execution::{ArchitecturalState, SyscallAbi, SyscallRegisters};
+use trames_memory::UserAbi;
+#[cfg(not(feature = "guest-amd64"))]
+#[path = "ptrace_registers/aarch64.rs"]
+mod registers;
+#[cfg(feature = "guest-amd64")]
+#[path = "ptrace_registers/x86_64.rs"]
+mod registers;
+#[cfg(all(test, not(feature = "guest-amd64")))]
+use registers::write_regset;
 
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_KILL: u64 = 8;
@@ -59,6 +69,7 @@ enum StopOrigin<'a> {
     Normal,
     Control,
     Step,
+    #[cfg(not(feature = "guest-amd64"))]
     SyscallStep,
     Fork(u32),
     Clone(u32),
@@ -75,10 +86,12 @@ enum ControlStop {
 pub(super) struct TraceSlot {
     relationship: Option<Relationship>,
     retirement: Weak<ExecPeerExit>,
-    resume: Option<trames_execution::Aarch64State>,
+    resume: Option<crate::GuestState>,
+    #[cfg(feature = "guest-amd64")]
+    skip_syscall: bool,
 }
 struct Relationship {
-    cpu_override: Option<trames_execution::Aarch64State>,
+    cpu_override: Option<crate::GuestState>,
     signal_override: Option<RetainedInfo>,
     retiring: bool,
     mode: Mode,
@@ -92,15 +105,20 @@ struct Relationship {
     stop: Option<Arc<TraceStop>>,
     options: u64,
     trace_syscalls: bool,
+    #[cfg(feature = "guest-amd64")]
+    sysemu: bool,
+    #[cfg(not(feature = "guest-amd64"))]
     step_pending: bool,
     exit_reported: bool,
     former_tid: Option<u32>,
 }
 struct TraceStop {
-    cpu: trames_execution::Aarch64State,
+    cpu: crate::GuestState,
     status: u32,
     signal: Option<RetainedInfo>,
     syscall: Option<SyscallStop>,
+    #[cfg(feature = "guest-amd64")]
+    skip_syscall: bool,
     exit_status: Option<i32>,
     acknowledgement: Option<Arc<crate::completion::Completion>>,
     group_stop: bool,
@@ -162,28 +180,28 @@ impl Drop for ExecPeerExit {
 impl TraceStop {
     fn read_syscall_info(
         &self,
-        cpu: &trames_execution::Aarch64State,
+        cpu: &crate::GuestState,
         len: u64,
         output: u64,
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64, Errno> {
-        // ARM64 ptrace_syscall_info uses the last meaningful byte, excluding tail padding.
+        // ptrace_syscall_info uses the last meaningful byte, excluding tail padding.
         let mut bytes = [0; 80];
-        bytes[4..8].copy_from_slice(&0xc00000b7u32.to_le_bytes());
-        bytes[8..16].copy_from_slice(&cpu.pc.to_le_bytes());
-        bytes[16..24].copy_from_slice(&cpu.sp.to_le_bytes());
+        bytes[4..8].copy_from_slice(&crate::GuestAbi::AUDIT_ARCH.to_le_bytes());
+        bytes[8..16].copy_from_slice(&ArchitecturalState::program_counter(cpu).to_le_bytes());
+        bytes[16..24].copy_from_slice(&cpu.stack_pointer().to_le_bytes());
         let available = match self.syscall {
             Some(SyscallStop::Entry) if self.status & 0x80 != 0 => {
                 bytes[0] = 1;
-                bytes[24..32].copy_from_slice(&cpu.registers[8].to_le_bytes());
-                for (dst, value) in bytes[32..].chunks_exact_mut(8).zip(&cpu.registers[..6]) {
+                bytes[24..32].copy_from_slice(&cpu.syscall_number().to_le_bytes());
+                for (dst, value) in bytes[32..].chunks_exact_mut(8).zip(cpu.syscall_arguments()) {
                     dst.copy_from_slice(&value.to_le_bytes());
                 }
                 80
             }
             Some(SyscallStop::Exit) if self.status & 0x80 != 0 => {
                 bytes[0] = 2;
-                let value = cpu.registers[0];
+                let value = cpu.syscall_result();
                 bytes[24..32].copy_from_slice(&value.to_le_bytes());
                 bytes[32] = u8::from((-4095..0).contains(&(value as i64)));
                 33
@@ -199,134 +217,13 @@ impl TraceStop {
 
     fn read_regset(
         &self,
-        cpu: &trames_execution::Aarch64State,
+        cpu: &crate::GuestState,
         kind: u64,
         iov: u64,
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64, Errno> {
-        let (width, size) = match kind {
-            1 => (8, 272),   // NT_PRSTATUS
-            0x401 => (8, 8), // NT_ARM_TLS
-            2 => (4, 528),   // NT_FPREGSET, including the ABI tail padding
-            _ => return Err(Errno(22)),
-        };
-        let desc = memory.read_array::<16>(iov).map_err(|_| Errno(14))?;
-        let base = u64::from_le_bytes(desc[..8].try_into().unwrap());
-        let requested = u64::from_le_bytes(desc[8..].try_into().unwrap());
-        if requested % width != 0 {
-            return Err(Errno(22));
-        }
-        let len = requested.min(size) as usize;
-        let out = iov.checked_add(8).ok_or(Errno(14))?;
-        let mut bytes = [0; 528];
-        if kind == 1 {
-            let words = cpu
-                .registers
-                .iter()
-                .copied()
-                .chain([cpu.sp, cpu.pc, cpu.nzcv as u64]);
-            for (dst, word) in bytes.chunks_exact_mut(8).zip(words) {
-                dst.copy_from_slice(&word.to_le_bytes());
-            }
-        } else if kind == 0x401 {
-            bytes[..8].copy_from_slice(&cpu.tpidr_el0.to_le_bytes());
-        } else {
-            for (dst, vector) in bytes.chunks_exact_mut(16).zip(cpu.vectors.iter()) {
-                dst.copy_from_slice(&vector.to_le_bytes());
-            }
-            bytes[512..516].copy_from_slice(&cpu.fpsr.to_le_bytes());
-            bytes[516..520].copy_from_slice(&cpu.fpcr.to_le_bytes());
-        }
-        if len != 0 {
-            memory.write(base, &bytes[..len]).map_err(|_| Errno(14))?;
-        }
-        memory
-            .write_array(out, (len as u64).to_le_bytes())
-            .map_err(|_| Errno(14))?;
-        Ok(0)
+        registers::read_regset(cpu, kind, iov, memory)
     }
-}
-
-fn write_regset(
-    cpu: &trames_execution::Aarch64State,
-    kind: u64,
-    iov: u64,
-    memory: &mut impl trames_memory::CpuMemory,
-) -> Result<trames_execution::Aarch64State, Errno> {
-    let (width, size) = match kind {
-        1 => (8, 272),
-        2 => (4, 528),
-        0x401 => (8, 8),
-        _ => return Err(Errno(22)),
-    };
-    let desc = memory.read_array::<16>(iov).map_err(|_| Errno(14))?;
-    let base = u64::from_le_bytes(desc[..8].try_into().unwrap());
-    let requested = u64::from_le_bytes(desc[8..].try_into().unwrap());
-    if requested % width != 0 {
-        return Err(Errno(22));
-    }
-    let len = requested.min(size) as usize;
-    let mut state = cpu.clone();
-    let mut bytes = [0; 528];
-    // Partial regsets preserve the bytes beyond the supplied prefix.
-    if kind == 1 {
-        for (dst, word) in bytes
-            .chunks_exact_mut(8)
-            .zip(
-                cpu.registers
-                    .iter()
-                    .copied()
-                    .chain([cpu.sp, cpu.pc, cpu.nzcv as u64]),
-            )
-        {
-            dst.copy_from_slice(&word.to_le_bytes());
-        }
-    } else if kind == 0x401 {
-        bytes[..8].copy_from_slice(&cpu.tpidr_el0.to_le_bytes());
-    } else {
-        for (dst, vector) in bytes.chunks_exact_mut(16).zip(cpu.vectors) {
-            dst.copy_from_slice(&vector.to_le_bytes());
-        }
-        bytes[512..516].copy_from_slice(&cpu.fpsr.to_le_bytes());
-        bytes[516..520].copy_from_slice(&cpu.fpcr.to_le_bytes());
-    }
-    if len != 0 {
-        memory
-            .read(base, &mut bytes[..len])
-            .map_err(|_| Errno(14))?;
-    }
-    if kind == 1 {
-        for (value, src) in state
-            .registers
-            .iter_mut()
-            .chain([&mut state.sp, &mut state.pc])
-            .zip(bytes.chunks_exact(8))
-        {
-            *value = u64::from_le_bytes(src.try_into().unwrap());
-        }
-        let pstate = u64::from_le_bytes(bytes[264..272].try_into().unwrap());
-        // Only EL0t is a valid user mode; privileged execution bits never reach a backend.
-        if pstate & 0x1f != 0 {
-            return Err(Errno(22));
-        }
-        state.nzcv = (pstate as u32) & 0xf0000000;
-    } else if kind == 0x401 {
-        state.tpidr_el0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    } else {
-        for (value, src) in state.vectors.iter_mut().zip(bytes.chunks_exact(16)) {
-            *value = u128::from_le_bytes(src.try_into().unwrap());
-        }
-        // Match Linux's complete FPSIMD user regset, including newer FP controls.
-        state.fpsr = u32::from_le_bytes(bytes[512..516].try_into().unwrap());
-        state.fpcr = u32::from_le_bytes(bytes[516..520].try_into().unwrap());
-    }
-    memory
-        .write_array(
-            iov.checked_add(8).ok_or(Errno(14))?,
-            (len as u64).to_le_bytes(),
-        )
-        .map_err(|_| Errno(14))?;
-    Ok(state)
 }
 
 #[derive(Default)]
@@ -416,7 +313,7 @@ impl IoTask {
         self.trace_stop.load(Ordering::Acquire) != 0
     }
 
-    pub fn take_trace_update(&self) -> Option<trames_execution::Aarch64State> {
+    pub fn take_trace_update(&self) -> Option<crate::GuestState> {
         let slot = self.trace.get()?;
         if !self.trace_update.load(Ordering::Acquire) {
             return None;
@@ -424,6 +321,13 @@ impl IoTask {
         let mut slot = slot.lock().unwrap();
         self.trace_update.store(false, Ordering::Relaxed);
         slot.resume.take()
+    }
+
+    #[cfg(feature = "guest-amd64")]
+    pub fn take_trace_syscall_skip(&self) -> bool {
+        self.trace
+            .get()
+            .is_some_and(|slot| std::mem::take(&mut slot.lock().unwrap().skip_syscall))
     }
 
     pub fn tracer_tid(&self) -> u32 {
@@ -438,25 +342,18 @@ impl IoTask {
     pub fn trace_single_step(&self) -> bool {
         self.trace.get().is_some() && self.trace_step.load(Ordering::Relaxed)
     }
-    pub fn trace_step_stop(
-        &self,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
-    ) -> bool {
+    pub fn trace_step_stop(&self, registers: impl FnOnce() -> crate::GuestState) -> bool {
         self.publish_trace_stop(5, None, None, None, StopOrigin::Step, registers)
     }
-    pub fn trace_syscall_step_stop(
-        &self,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
-    ) -> bool {
+    #[cfg(not(feature = "guest-amd64"))]
+    pub fn trace_syscall_step_stop(&self, registers: impl FnOnce() -> crate::GuestState) -> bool {
         self.publish_trace_stop(5, None, None, None, StopOrigin::SyscallStep, registers)
     }
     /// After syscall completion arm64 has one pending debug exception before
     /// the next user instruction. Deliver it on the original worker for every
     /// execution backend; no instruction budget or extra execution is charged.
-    pub fn trace_pending_step_stop(
-        &self,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
-    ) -> bool {
+    #[cfg(not(feature = "guest-amd64"))]
+    pub fn trace_pending_step_stop(&self, registers: impl FnOnce() -> crate::GuestState) -> bool {
         let pending = self.trace.get().is_some_and(|slot| {
             let mut slot = slot.lock().unwrap();
             slot.relationship
@@ -469,10 +366,7 @@ impl IoTask {
     pub fn trace_control_pending(&self) -> bool {
         self.trace_control.load(Ordering::Acquire)
     }
-    pub fn trace_control_point(
-        &self,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
-    ) -> bool {
+    pub fn trace_control_point(&self, registers: impl FnOnce() -> crate::GuestState) -> bool {
         self.trace_control_pending()
             && self.publish_trace_stop(5, None, None, None, StopOrigin::Control, registers)
     }
@@ -677,7 +571,7 @@ impl IoTask {
         &self,
         sig: u32,
         shared: Option<bool>,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) -> bool {
         self.publish_trace_stop(sig, shared, None, None, StopOrigin::Normal, registers)
     }
@@ -686,7 +580,7 @@ impl IoTask {
     pub fn trace_syscall_stop(
         &self,
         entering: bool,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) -> bool {
         if self.trace.get().is_none() {
             return false;
@@ -711,7 +605,7 @@ impl IoTask {
         child: &Arc<IoTask>,
         vfork: bool,
         exit_signal: u32,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) {
         let Some(slot) = self.trace.get() else { return };
         let option = if vfork {
@@ -792,6 +686,9 @@ impl IoTask {
             stop: None,
             options,
             trace_syscalls: false,
+            #[cfg(feature = "guest-amd64")]
+            sysemu: false,
+            #[cfg(not(feature = "guest-amd64"))]
             step_pending: false,
             exit_reported: false,
             former_tid: None,
@@ -818,7 +715,7 @@ impl IoTask {
     pub fn trace_vfork_done(
         &self,
         release: &crate::completion::Completion,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) -> bool {
         self.trace.get().is_some()
             && release.vfork_child().is_some_and(|id| {
@@ -828,7 +725,7 @@ impl IoTask {
 
     pub fn trace_exec_peer_exit(
         self: &Arc<Self>,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) -> Option<Arc<ExecPeerExit>> {
         // Group admission serializes image replacements. Competing nonleader
         // execs must still await the same retiring leader after releasing custody.
@@ -879,7 +776,7 @@ impl IoTask {
     pub fn trace_exit_stop(
         &self,
         status: i32,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) -> bool {
         self.publish_trace_stop(5, None, None, Some(status), StopOrigin::Normal, registers)
     }
@@ -908,7 +805,7 @@ impl IoTask {
         syscall: Option<SyscallStop>,
         exit_status: Option<i32>,
         origin: StopOrigin<'_>,
-        registers: impl FnOnce() -> trames_execution::Aarch64State,
+        registers: impl FnOnce() -> crate::GuestState,
     ) -> bool {
         let Some(slot) = self.trace.get() else {
             return false;
@@ -983,6 +880,19 @@ impl IoTask {
             });
         }
         let cpu = registers();
+        #[cfg(feature = "guest-amd64")]
+        let (cpu, skip_syscall) = {
+            let skip = rel.sysemu && matches!(syscall, Some(SyscallStop::Entry));
+            if rel.sysemu && matches!(syscall, Some(SyscallStop::Exit)) {
+                return false;
+            }
+            let mut cpu = cpu;
+            if matches!(syscall, Some(SyscallStop::Entry)) {
+                cpu.regs.rax = 0u64.wrapping_sub(38);
+            }
+            (cpu, skip)
+        };
+        #[cfg(not(feature = "guest-amd64"))]
         if matches!(origin, StopOrigin::SyscallStep) {
             rel.step_pending = true;
         }
@@ -995,11 +905,12 @@ impl IoTask {
             },
             None if matches!(origin, StopOrigin::Step) => Some(RetainedInfo::debugger(Info {
                 code: 2,
-                fault: Some(cpu.pc),
+                fault: Some(ArchitecturalState::program_counter(&cpu)),
                 ..Default::default()
             })),
             // Native arm64 syscall-completion stepping uses plain SIGTRAP,
             // distinct from an architectural instruction's TRAP_TRACE.
+            #[cfg(not(feature = "guest-amd64"))]
             None if matches!(origin, StopOrigin::SyscallStep) => {
                 Some(RetainedInfo::debugger(Info::default()))
             }
@@ -1057,6 +968,8 @@ impl IoTask {
                 vfork_child
             },
             syscall,
+            #[cfg(feature = "guest-amd64")]
+            skip_syscall,
             exit_status,
             status,
             signal,
@@ -1184,6 +1097,9 @@ impl IoRoutes {
             stop: None,
             options,
             trace_syscalls: false,
+            #[cfg(feature = "guest-amd64")]
+            sysemu: false,
+            #[cfg(not(feature = "guest-amd64"))]
             step_pending: false,
             exit_reported: false,
             former_tid: None,
@@ -1240,6 +1156,14 @@ impl IoRoutes {
         args: [u64; 6],
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64, Errno> {
+        crate::GuestAbi::with_user(memory, |memory| self.ptrace_user(caller, args, memory))
+    }
+    fn ptrace_user(
+        &self,
+        caller: &IoTask,
+        args: [u64; 6],
+        memory: &mut impl trames_memory::CpuMemory,
+    ) -> Result<u64, Errno> {
         let [request, pid, addr, options, ..] = args;
         if request == PTRACE_TRACEME {
             return self.trace_me(caller);
@@ -1279,7 +1203,12 @@ impl IoRoutes {
                 let stop = rel.stop.as_ref().ok_or(Errno(3))?;
                 let stop = stop.clone();
                 match request {
-                    PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL | PTRACE_DETACH => {
+                    request
+                        if matches!(
+                            request,
+                            PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL | PTRACE_DETACH
+                        ) || cfg!(feature = "guest-amd64") && request == 31 =>
+                    {
                         if options > 64 {
                             return Err(Errno(5));
                         }
@@ -1315,7 +1244,13 @@ impl IoRoutes {
                         } else {
                             rel.child.trace_event(None)
                         };
-                        rel.trace_syscalls = request == PTRACE_SYSCALL;
+                        rel.trace_syscalls = request == PTRACE_SYSCALL
+                            || cfg!(feature = "guest-amd64") && request == 31;
+                        #[cfg(feature = "guest-amd64")]
+                        {
+                            rel.sysemu = request == 31;
+                        }
+                        #[cfg(not(feature = "guest-amd64"))]
                         if request != PTRACE_SINGLESTEP {
                             rel.step_pending = false;
                         }
@@ -1325,7 +1260,19 @@ impl IoRoutes {
                         rel.continued_while_stopped = false;
                         let released = rel.stop.take();
                         let changed = rel.cpu_override.take();
+                        #[cfg(feature = "guest-amd64")]
+                        let changed = {
+                            if stop.skip_syscall {
+                                Some(changed.unwrap_or_else(|| stop.cpu.clone()))
+                            } else {
+                                changed
+                            }
+                        };
                         rel.signal_override = None;
+                        #[cfg(feature = "guest-amd64")]
+                        {
+                            slot.skip_syscall = stop.skip_syscall;
+                        }
                         slot.resume = changed;
                         target
                             .trace_update
@@ -1360,9 +1307,38 @@ impl IoRoutes {
                         drop(slot);
                         return stop.read_syscall_info(&cpu, addr, options, memory);
                     }
+                    #[cfg(feature = "guest-amd64")]
+                    3 | 12 => {
+                        let cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
+                        drop(slot);
+                        return registers::legacy_read(&cpu, request, addr, options, memory);
+                    }
+                    #[cfg(feature = "guest-amd64")]
+                    6 | 13 => {
+                        let mut cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
+                        let result =
+                            registers::legacy_write(&mut cpu, request, addr, options, memory);
+                        rel.cpu_override = Some(cpu);
+                        result?;
+                        return Ok(0);
+                    }
                     PTRACE_SETREGSET => {
                         let cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu);
-                        rel.cpu_override = Some(write_regset(cpu, addr, options, memory)?);
+                        #[cfg(not(feature = "guest-amd64"))]
+                        {
+                            rel.cpu_override =
+                                Some(registers::write_regset(cpu, addr, options, memory)?);
+                        }
+                        #[cfg(feature = "guest-amd64")]
+                        {
+                            let mut changed = cpu.clone();
+                            let result =
+                                registers::write_regset(&mut changed, addr, options, memory);
+                            // Native x86 genregs_set retains earlier words on a
+                            // later invalid register or input/output copy fault.
+                            rel.cpu_override = Some(changed);
+                            result?;
+                        }
                         return Ok(0);
                     }
                     PTRACE_GETREGSET => {
@@ -1730,6 +1706,7 @@ mod tests {
             .is_none());
     }
 
+    #[cfg(not(feature = "guest-amd64"))]
     #[test]
     fn regset_prefix_preserves_tls_and_rejects_privileged_state() {
         use trames_memory::{Memory, Permissions, PAGE_SIZE};
@@ -1738,7 +1715,7 @@ mod tests {
         memory.write_array(0x1000, 0x1100u64.to_le_bytes()).unwrap();
         memory.write_array(0x1008, 8u64.to_le_bytes()).unwrap();
         memory.write_array(0x1100, 123u64.to_le_bytes()).unwrap();
-        let mut cpu = trames_execution::Aarch64State {
+        let mut cpu = crate::GuestState {
             tpidr_el0: 0xabc,
             sp: 0x2000,
             pc: 0x3000,
@@ -1816,15 +1793,19 @@ mod tests {
             status: 0x85,
             signal: None,
             syscall: Some(SyscallStop::Entry),
+            #[cfg(feature = "guest-amd64")]
+            skip_syscall: false,
             exit_status: None,
             group_stop: false,
             acknowledgement: None,
             event_pid: None,
         };
-        stop.cpu.registers[..6].copy_from_slice(&[10, 11, 12, 13, 14, 15]);
-        stop.cpu.registers[8] = 57;
-        stop.cpu.pc = 0x1234;
-        stop.cpu.sp = 0x9876;
+        for (i, arg) in [10, 11, 12, 13, 14, 15].into_iter().enumerate() {
+            stop.cpu.set_syscall_argument(i, arg);
+        }
+        stop.cpu.set_syscall_number(57);
+        stop.cpu.set_program_counter(0x1234);
+        stop.cpu.set_stack_pointer(0x9876);
         assert_eq!(
             stop.read_syscall_info(&stop.cpu, 0, u64::MAX, &mut memory),
             Ok(80)
@@ -1840,14 +1821,14 @@ mod tests {
         );
         assert_eq!(
             memory.read_array::<8>(0x1000).unwrap(),
-            [1, 0, 0, 0, 0xb7, 0, 0, 0xdd]
+            [1, 0, 0, 0, crate::GuestAbi::AUDIT_ARCH as u8, 0, 0, 0xdd]
         );
         assert_eq!(
             stop.read_syscall_info(&stop.cpu, 100, 0x1000, &mut memory),
             Ok(80)
         );
         let bytes = memory.read_array::<81>(0x1000).unwrap();
-        assert_eq!(&bytes[4..8], &0xc00000b7u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &crate::GuestAbi::AUDIT_ARCH.to_le_bytes());
         let words: Vec<_> = bytes[8..80]
             .chunks_exact(8)
             .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
@@ -1856,7 +1837,7 @@ mod tests {
         assert_eq!(bytes[80], 0xdd);
         stop.syscall = Some(SyscallStop::Exit);
         for (result, error) in [(0i64, 0), (-1, 1), (-4095, 1), (-4096, 0)] {
-            stop.cpu.registers[0] = result as u64;
+            SyscallRegisters::set_syscall_result(&mut stop.cpu, result as u64);
             assert_eq!(
                 stop.read_syscall_info(&stop.cpu, 80, 0x1000, &mut memory),
                 Ok(33)

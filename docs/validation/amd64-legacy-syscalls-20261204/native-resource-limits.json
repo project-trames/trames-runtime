@@ -1,0 +1,18 @@
+{
+  "case": {
+    "suite": "readv",
+    "case": "ReadvTestNoFixture.TruncatedAtMax",
+    "status": "no_result",
+    "messages": [],
+    "code": 137,
+    "seconds": 1.9698561858385801,
+    "log_stem": "case-003251"
+  },
+  "evidence": [
+    "2026-12-04T23:23:41+08:00 srv kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=trames-gvisor-full-v2-20261204.service,mems_allowed=0,oom_memcg=/system.slice/trames-gvisor-full-v2-20261204.service,task_memcg=/system.slice/trames-gvisor-full-v2-20261204.service,task=readv_test,pid=1826229,uid=1000000",
+    "2026-12-04T23:23:41+08:00 srv kernel: Memory cgroup out of memory: Killed process 1826229 (readv_test) total-vm:2100556kB, anon-rss:726400kB, file-rss:72kB, shmem-rss:0kB, UID:1000000 pgtables:1476kB oom_score_adj:0"
+  ],
+  "classification": "native_cgroup_memory_limit",
+  "memory_max_bytes": 805306368,
+  "service_swap_max_bytes": 0
+}

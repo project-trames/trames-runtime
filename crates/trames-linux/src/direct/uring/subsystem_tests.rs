@@ -124,7 +124,8 @@ fn mqueue_uring_paths_and_accepted_directory_fds_do_not_require_owner_maintenanc
         m.write(0x2100, b"/mq\0").unwrap();
         m.write(0x2200, b".\0").unwrap();
         let mut open = scalar(18, (-100i32) as u32, 0x2100, 0, 1);
-        open[28..32].copy_from_slice(&trames_vfs::O_DIRECTORY.to_le_bytes());
+        open[28..32]
+            .copy_from_slice(&crate::uring::open_flags(trames_vfs::O_DIRECTORY).to_le_bytes());
         let dir = submit(&d, &mut m, fd, &ring, open, &t);
         assert!(dir >= 0, "source open returned {dir}");
         let old = l.vfs.stat_fd(dir as u32).unwrap();

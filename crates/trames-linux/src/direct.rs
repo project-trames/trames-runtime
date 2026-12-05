@@ -25,6 +25,10 @@ pub use aio::{Aio, RetainedAio};
 pub use binder::RetainedBinder;
 pub use event_input::WaitInput;
 pub use uring::Registration;
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_epoll_tests;
+#[cfg(all(test, feature = "guest-amd64"))]
+mod amd64_mmsg_tests;
 #[cfg(test)]
 mod console_tests;
 #[cfg(test)]
@@ -426,14 +430,17 @@ pub(crate) fn epoll_timeout(
 }
 pub(crate) fn epoll_count(a: [u64; 6]) -> Result<usize, Errno> {
     let count = a[2] as u32 as i32;
-    if count <= 0 || count > i32::MAX / 16 {
+    if count <= 0 || count > i32::MAX / crate::epoll_abi::SIZE as i32 {
         return Err(Errno(22));
     }
     Ok(count as usize)
 }
-pub(crate) fn epoll_buffer(_memory: &impl CpuMemory, a: [u64; 6]) -> Result<(), Errno> {
-    let count = epoll_count(a)? as u64 * 16;
-    let address = a[1] & 0x00ff_ffff_ffff_ffff;
+pub(crate) fn epoll_buffer(memory: &impl CpuMemory, a: [u64; 6]) -> Result<(), Errno> {
+    let count = epoll_count(a)? as u64 * crate::epoll_abi::SIZE;
+    memory
+        .check_user_range(a[1], count as usize)
+        .map_err(|_| Errno(14))?;
+    let address = memory.user_pointer(a[1]);
     if address >= trames_memory::ADDRESS_LIMIT || count > trames_memory::ADDRESS_LIMIT - address {
         return Err(Errno(14));
     }
@@ -444,16 +451,22 @@ pub fn epoll_scatter(
     address: u64,
     events: &[(u32, u64)],
 ) -> Result<u64, Errno> {
-    // Normalize the data top byte once, as epoll_buffer does at admission.
+    // Apply the selected memory view's pointer rule, as at admission.
     // A valid events slice is bounded by isize::MAX / size_of::<(u32,u64)>(),
     // so these stride additions cannot wrap u64 even for a public caller.
-    let address = address & 0x00ff_ffff_ffff_ffff;
+    let address = memory.user_pointer(address);
     for (i, (events, data)) in events.iter().enumerate() {
         memory
-            .write_array(address + i as u64 * 16, events.to_le_bytes())
+            .write_array(
+                address + i as u64 * crate::epoll_abi::SIZE,
+                events.to_le_bytes(),
+            )
             .map_err(|_| Errno(14))?;
         memory
-            .write_array(address + i as u64 * 16 + 8, data.to_le_bytes())
+            .write_array(
+                address + i as u64 * crate::epoll_abi::SIZE + crate::epoll_abi::DATA,
+                data.to_le_bytes(),
+            )
             .map_err(|_| Errno(14))?;
     }
     Ok(events.len() as u64)
@@ -1068,7 +1081,10 @@ impl DirectSyscalls {
                         a,
                         work,
                         if number == 61 {
-                            FileOutput::Directory(a[1])
+                            FileOutput::Directory(
+                                a[1],
+                                crate::path_queries::DirentLayout::from_args(a),
+                            )
                         } else {
                             FileOutput::None
                         },
@@ -1119,7 +1135,7 @@ impl DirectSyscalls {
                                 a,
                                 paths.take_open_work()?,
                                 memory,
-                            )
+                            );
                         }
                     }
                 }
@@ -1141,7 +1157,7 @@ impl DirectSyscalls {
                             FileOutput::FuseStat(number, a)
                         },
                         memory,
-                    )
+                    );
                 }
                 None => return None,
             }
@@ -1627,7 +1643,7 @@ impl DirectSyscalls {
                     return match self.transfer_tcp(&fd, number, args, memory) {
                         Err(Errno(11)) => IoAttempt::HostError(error),
                         result => self.complete_tcp(self.pipe_signal(number, args, result)),
-                    }
+                    };
                 }
             };
         self.resume(
@@ -2167,7 +2183,7 @@ impl DirectSyscalls {
                         number,
                         args,
                         self.pipe_signal(number, args, result),
-                    ))
+                    ));
                 }
             }
             if number == 116 {
@@ -2198,7 +2214,7 @@ impl DirectSyscalls {
                         return Some(match self.transfer_tcp(&fd, number, args, memory) {
                             Err(Errno(11)) => IoAttempt::HostError(error),
                             result => self.complete_tcp(self.pipe_signal(number, args, result)),
-                        })
+                        });
                     }
                 };
             host_subscription = Some(subscription);
@@ -2413,7 +2429,7 @@ impl DirectSyscalls {
         &self,
         wait: Arc<crate::RetainedWait>,
         linux: &mut Linux,
-        memory: &mut trames_memory::Memory,
+        memory: &mut impl trames_memory::UserMemoryAccess,
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
@@ -2684,7 +2700,7 @@ impl DirectSyscalls {
         }
         match result {
             Some(Err(Errno(11))) if file.datagram_path_failed() => {
-                return self.complete_byte(&file, Err(Errno(11)))
+                return self.complete_byte(&file, Err(Errno(11)));
             }
             Some(Err(Errno(11)))
                 if self.terminal_stop.get()
@@ -2946,7 +2962,7 @@ impl DirectSyscalls {
                     return pending
                         .retained_poll
                         .clone()
-                        .map_or(IoAttempt::Checkpoint, IoAttempt::WaitCheckpoint)
+                        .map_or(IoAttempt::Checkpoint, IoAttempt::WaitCheckpoint);
                 }
                 Err(error) => {
                     host_error.get_or_insert(error);
@@ -3211,7 +3227,7 @@ impl DirectSyscalls {
             };
         }
         if number == 73 {
-            let result = match poll_deadline(memory, args[2], None) {
+            let result = match poll_deadline(memory, args, None) {
                 Ok(deadline) => {
                     let poll = crate::poll::Poll::prepare(&self.descriptors, memory, args)?;
                     if poll.as_ref().is_ok_and(|p| !p.poll_resources().is_empty()) {
@@ -3240,9 +3256,19 @@ impl DirectSyscalls {
 
 fn poll_deadline(
     memory: &impl CpuMemory,
-    address: u64,
+    args: [u64; 6],
     saved: Option<Instant>,
 ) -> Result<Option<Instant>, Errno> {
+    #[cfg(feature = "guest-amd64")]
+    if let Some(duration) = crate::event_wait::poll_milliseconds(args) {
+        if saved.is_some() {
+            return Ok(saved);
+        }
+        return duration
+            .map(|d| Instant::now().checked_add(d).ok_or(Errno(22)))
+            .transpose();
+    }
+    let address = args[2];
     if address == 0 {
         return Ok(saved);
     }

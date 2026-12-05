@@ -38,6 +38,7 @@ impl IoTask {
             let _ = self.job_signal(signal, false, info, true);
             return;
         }
+        let traced = self.is_traced();
         let queued = {
             let policy = self.policy.read().unwrap();
             let enqueue = || self.inbox.enqueue_quiet(signal, info);
@@ -46,7 +47,7 @@ impl IoTask {
                     let masked = self.mask() & (1 << (signal - 1)) != 0;
                     let init =
                         policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
-                    if !masked && (action.handler == 1 || init && action.handler <= 1) {
+                    if !masked && (action.handler == 1 && !traced || init && action.handler <= 1) {
                         Ok(false)
                     } else {
                         enqueue()
@@ -66,6 +67,7 @@ impl IoTask {
             let _ = self.job_signal(signal, true, info, self.ancestor_sender(info.sender));
             return;
         }
+        let traced = self.is_traced();
         let queued = {
             let policy = self.policy.read().unwrap();
             let enqueue = || self.process().enqueue_quiet(signal, info);
@@ -74,7 +76,7 @@ impl IoTask {
                     let masked = self.mask() & (1 << (signal - 1)) != 0;
                     let init =
                         policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
-                    if !masked && (action.handler == 1 || init && action.handler <= 1) {
+                    if !masked && (action.handler == 1 && !traced || init && action.handler <= 1) {
                         return Ok(false);
                     }
                     enqueue()
@@ -548,6 +550,7 @@ impl IoRoutes {
             } else {
                 target.process().as_ref()
             };
+            let traced = live.iter().any(|task| task.is_traced());
             let queued = {
                 let policy = target.policy.read().unwrap();
                 let policy = policy.as_ref().expect("published target policy");
@@ -559,7 +562,7 @@ impl IoRoutes {
                         && action.handler <= 1
                         && !masked
                         && !(sig == 9 && policy.namespace.local(source.tgid()) == 0)
-                        || action.handler == 1 && !masked
+                        || action.handler == 1 && !masked && !traced
                     {
                         return Ok(false);
                     }

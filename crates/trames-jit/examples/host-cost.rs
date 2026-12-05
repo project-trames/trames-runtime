@@ -192,7 +192,7 @@ fn native(work: &Work) {
     }
     emit("native", "direct", work, samples, (0, 0, 0), false);
 }
-trait Bench: Backend {
+trait Bench: trames_engine::Aarch64Cpu {
     fn configure(_: &mut Self) {}
     fn execute(
         cpu: &mut Self,

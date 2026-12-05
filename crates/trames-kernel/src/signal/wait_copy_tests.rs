@@ -112,3 +112,22 @@ fn suspend_mask_import_waits_for_its_original_input_and_keeps_the_baseline_for_t
     drop(call);
     assert_eq!(signals.io.mask(), 1 << 10);
 }
+
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn pause_preserves_mask_and_leaves_signal_for_normal_handler_delivery() {
+    let mut memory = Faults::new(0x2000);
+    let mut signals = Signals::default();
+    signals.set_mask(1 << 2);
+    signals.begin_io();
+    let namespace = trames_vfs::Vfs::default().pid_namespace().clone();
+    let mut call = WaitCall::new(133, [0, 8, 0, 0, 0, 1]);
+    assert_eq!(call.check(&signals.io, &mut memory, &namespace), None);
+    assert_eq!(signals.io.mask(), 1 << 2);
+    assert_eq!(signals.io.context.lock().unwrap().wait_mask, None);
+    assert!(call.interruptible());
+    assert!(call.deadline().is_none());
+    signals.io.inbox.enqueue(10, Info::default()).unwrap();
+    assert_eq!(call.check(&signals.io, &mut memory, &namespace), None);
+    assert_eq!(signals.io.pending_bits() & (1 << 9), 1 << 9);
+}

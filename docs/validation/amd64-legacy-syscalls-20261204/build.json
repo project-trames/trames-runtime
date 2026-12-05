@@ -1,0 +1,27 @@
+{
+  "runtime": "e748789e3cb5929ce905309d758174e358f506a5",
+  "cargo_command": [
+    "cargo",
+    "build",
+    "-p",
+    "trames-kvm",
+    "--example",
+    "amd64-legacy-syscalls",
+    "--features",
+    "guest-amd64",
+    "--locked",
+    "--offline",
+    "--target",
+    "x86_64-unknown-linux-musl",
+    "--message-format=json-render-diagnostics"
+  ],
+  "sources": {
+    "crates/trames-kvm/tests/amd64-legacy-syscalls.c": "5a8ed4cdbd5117bef7c56b7e5e07771aede5a9c7893e854e466340c89b069e84",
+    "crates/trames-kvm/examples/amd64-legacy-syscalls.rs": "5499f174253c5e98b3f70cb92c0cc418bafea711da80c9faadc351645a903086",
+    "scripts/build-amd64-legacy-syscalls.py": "1b2a4890e05028d73a2fa6a3032760370cfa1ac760bf873dc0c5bca06b9726d0"
+  },
+  "binaries": {
+    "legacy.elf": "25a7411e270c194549e09ced30fd9a7a055943a91405c92f06669c693298f5ca",
+    "amd64-legacy-syscalls": "d81bbffd7ae17904ed131e867351787d01f0b4309c260f7d815b767576070396"
+  }
+}

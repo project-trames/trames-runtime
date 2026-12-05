@@ -1,0 +1,15 @@
+{
+  "archives": [
+    {
+      "path": "raw-evidence-initial.tgz",
+      "bytes": 99995,
+      "sha256": "30c7dc3df58bc63c7efad8bfc5f12cc353ea0f0a020034663c3ad2b13fa1909f"
+    },
+    {
+      "path": "raw-evidence-final.tgz",
+      "bytes": 25007,
+      "sha256": "748c6a8d885aa60757c7d21037f4979f37ec49544a26ccc05c45d71b0aafe4b7"
+    }
+  ],
+  "contains": "Original harness plans, case rows, summaries, stdout/stderr and GTest XML for all six focused runs."
+}

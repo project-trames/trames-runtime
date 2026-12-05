@@ -2,7 +2,7 @@
 //! One Linux ABI classification for original task/mm execution. Admission,
 //! source custody, image replacement and bounded batching share these variants.
 //! Guest registers are preserved; only ABI-defined integer selectors truncate.
-use trames_engine::Cpu;
+use crate::profile::Cpu;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
@@ -63,7 +63,7 @@ impl Call {
         })
     }
     pub fn from_cpu<C: Cpu>(cpu: &C) -> Option<Self> {
-        Self::decode(cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)))
+        Self::decode(crate::profile::number(cpu), crate::profile::arguments(cpu))
     }
     pub fn memory(self) -> Option<Memory> {
         match self {

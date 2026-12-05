@@ -1,0 +1,21 @@
+{
+  "source": "tests/gvisor/peer-fixture.c",
+  "source_sha256": "beedd3d83c1f7b8b202344db019a0ebdcdd770116df5a22355cf626a4209a6be",
+  "tested_elf_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1",
+  "cmake_elf_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1",
+  "command": [
+    "../gvisor-amd64/cxx",
+    "-x",
+    "c",
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-static",
+    "tests/gvisor/peer-fixture.c",
+    "-o",
+    "../gvisor-peer-fixture.elf"
+  ],
+  "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /Library/Developer/CommandLineTools/usr/bin\n",
+  "cross_compiler_wrapper": "#!/bin/sh\nexec /usr/bin/clang++ -Wno-unused-command-line-argument --target=x86_64-linux-gnu --sysroot=/Users/main/dev/trames/target/amd64-research/alsa-sysroot --gcc-toolchain=/Users/main/dev/trames/target/amd64-research/alsa-sysroot/usr --ld-path=/Users/main/dev/trames/target/amd64-research/alsa-ld \"$@\"\n"
+}

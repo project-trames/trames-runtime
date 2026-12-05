@@ -43,6 +43,9 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
+    // Slots below this cursor are occupied. Removal retracts it to the freed
+    // handle, preserving lowest-hole reuse without rescanning a full prefix.
+    next_free: usize,
 }
 
 impl<'a> SocketSet<'a> {
@@ -52,7 +55,7 @@ impl<'a> SocketSet<'a> {
         SocketsT: Into<ManagedSlice<'a, SocketStorage<'a>>>,
     {
         let sockets = sockets.into();
-        SocketSet { sockets }
+        SocketSet { sockets, next_free: 0 }
     }
 
     /// Add a socket to the set, and return its handle.
@@ -73,8 +76,9 @@ impl<'a> SocketSet<'a> {
 
         let socket = socket.upcast();
 
-        for (index, slot) in self.sockets.iter_mut().enumerate() {
+        for (index, slot) in self.sockets.iter_mut().enumerate().skip(self.next_free) {
             if slot.inner.is_none() {
+                self.next_free = index + 1;
                 return put(index, slot, socket);
             }
         }
@@ -85,6 +89,7 @@ impl<'a> SocketSet<'a> {
             ManagedSlice::Owned(sockets) => {
                 sockets.push(SocketStorage { inner: None });
                 let index = sockets.len() - 1;
+                self.next_free = index + 1;
                 put(index, &mut sockets[index], socket)
             }
         }
@@ -124,7 +129,10 @@ impl<'a> SocketSet<'a> {
     pub fn remove(&mut self, handle: SocketHandle) -> Socket<'a> {
         net_trace!("[{}]: removing", handle.0);
         match self.sockets[handle.0].inner.take() {
-            Some(item) => item.socket,
+            Some(item) => {
+                self.next_free = self.next_free.min(handle.0);
+                item.socket
+            }
             None => panic!("handle does not refer to a valid socket"),
         }
     }

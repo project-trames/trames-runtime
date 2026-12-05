@@ -1,0 +1,323 @@
+Dec 05 03:38:23 trames-test-amd64 systemd[1]: Started trames-gvisor-peers-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; for platform in native kvm; do python3 \"\$b/tools-peers/linux.py\" \"\$platform\" --runner \"\$b/diff-v4/trames\" --binaries \"\$b/bin\" --inventory \"\$b/inventory.json\" --rootfs \"\$b/rootfs\" --output \"\$b/peers-\$platform\" --suites bind_external,connect_external,pipe_external,ping_socket --timeout 90 --cpus 6 --memory-mib 6144; done".
+Dec 05 03:38:23 trames-test-amd64 sh[712328]: Traceback (most recent call last):
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:   File "/var/tmp/trames-gvisor-20261205/tools-peers/linux.py", line 200, in <module>
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:     if __name__ == '__main__': raise SystemExit(main())
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:                                                 ^^^^^^
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:   File "/var/tmp/trames-gvisor-20261205/tools-peers/linux.py", line 191, in main
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:     else: attempt(name,chunk)
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:           ^^^^^^^^^^^^^^^^^^^
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:   File "/var/tmp/trames-gvisor-20261205/tools-peers/linux.py", line 148, in attempt
+Dec 05 03:38:23 trames-test-amd64 sh[712328]:     raise RuntimeError('Native sandbox failed before test execution: '+str(stderr))
+Dec 05 03:38:23 trames-test-amd64 sh[712328]: RuntimeError: Native sandbox failed before test execution: /var/tmp/trames-gvisor-20261205/peers-native/logs/case-000000.stderr
+Dec 05 03:38:23 trames-test-amd64 systemd[1]: trames-gvisor-peers-20261205.service: Main process exited, code=exited, status=1/FAILURE
+Dec 05 03:38:23 trames-test-amd64 systemd[1]: trames-gvisor-peers-20261205.service: Failed with result 'exit-code'.
+Dec 05 03:42:16 trames-test-amd64 systemd[1]: Started trames-gvisor-peers-v2-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; python3 \"\$b/tools-peers/linux.py\" native --runner \"\$b/diff-v4/trames\" --binaries \"\$b/bin\" --inventory \"\$b/inventory.json\" --rootfs \"\$b/rootfs-native\" --output \"\$b/peers-native-v2\" --suites bind_external,connect_external,pipe_external,ping_socket --timeout 90 --cpus 6 --memory-mib 6144; python3 \"\$b/tools-peers/linux.py\" kvm --runner \"\$b/diff-v4/trames\" --binaries \"\$b/bin\" --inventory \"\$b/inventory.json\" --rootfs \"\$b/rootfs\" --output \"\$b/peers-kvm-v2\" --suites bind_external,connect_external,pipe_external,ping_socket --timeout 90 --cpus 6 --memory-mib 6144".
+Dec 05 03:42:17 trames-test-amd64 sh[712586]: native 1 bind_external 1 {'passed': 1}
+Dec 05 03:42:17 trames-test-amd64 sh[712586]: native 2 bind_external 1 {'passed': 1}
+Dec 05 03:42:17 trames-test-amd64 sh[712586]: native 3 bind_external 1 {'passed': 1}
+Dec 05 03:42:17 trames-test-amd64 sh[712586]: native 4 bind_external 1 {'passed': 1}
+Dec 05 03:42:17 trames-test-amd64 sh[712586]: native 5 bind_external 1 {'passed': 1}
+Dec 05 03:42:17 trames-test-amd64 sh[712586]: native 6 bind_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 7 bind_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 8 bind_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 9 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 10 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 11 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 12 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 13 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 14 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 15 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 16 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 17 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 18 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 19 connect_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 20 pipe_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 21 pipe_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 22 pipe_external 1 {'passed': 1}
+Dec 05 03:42:18 trames-test-amd64 sh[712586]: native 23 pipe_external 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 24 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 25 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 26 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 27 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 28 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 29 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 30 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 31 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 32 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 33 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 34 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 35 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 36 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 37 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 38 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 39 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 40 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 41 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 42 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 43 ping_socket 1 {'passed': 1}
+Dec 05 03:42:22 trames-test-amd64 sh[712586]: native 44 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 45 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 46 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 47 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 48 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 49 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 50 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 51 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 52 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 53 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 54 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 55 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 56 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 57 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 58 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 59 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: native 60 ping_socket 1 {'passed': 1}
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: {
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:   "platform": "native",
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:   "completed": 60,
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:   "selected": 60,
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:   "counts": {
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:     "passed": 60
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:   },
+Dec 05 03:42:23 trames-test-amd64 sh[712586]:   "complete": true
+Dec 05 03:42:23 trames-test-amd64 sh[712586]: }
+Dec 05 03:42:24 trames-test-amd64 sh[715181]: kvm 8 bind_external 8 {'passed': 8}
+Dec 05 03:42:24 trames-test-amd64 sh[715181]: kvm 19 connect_external 11 {'passed': 11}
+Dec 05 03:42:25 trames-test-amd64 sh[715181]: kvm 23 pipe_external 4 {'passed': 4}
+Dec 05 03:42:25 trames-test-amd64 sh[715181]: kvm 60 ping_socket 37 {'failed': 1, 'passed': 36}
+Dec 05 03:42:25 trames-test-amd64 sh[715181]: {
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:   "platform": "kvm",
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:   "completed": 60,
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:   "selected": 60,
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:   "counts": {
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:     "passed": 59,
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:     "failed": 1
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:   },
+Dec 05 03:42:25 trames-test-amd64 sh[715181]:   "complete": true
+Dec 05 03:42:25 trames-test-amd64 sh[715181]: }
+Dec 05 03:42:25 trames-test-amd64 systemd[1]: trames-gvisor-peers-v2-20261205.service: Deactivated successfully.
+Dec 05 03:42:25 trames-test-amd64 systemd[1]: trames-gvisor-peers-v2-20261205.service: Consumed 7.909s CPU time.
+Dec 05 03:44:51 trames-test-amd64 systemd[1]: Started trames-gvisor-gates-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; python3 \"\$b/tools-gates/linux.py\" kvm --runner \"\$b/diff-v4/trames\" --binaries \"\$b/bin\" --inventory \"\$b/inventory.json\" --rootfs \"\$b/rootfs\" --output \"\$b/gates-kvm\" --suites posix_acl,uidgid,socket_netlink_netfilter --case-filter \"*SetACLEmpty*:*SetresuidNoopKeepsFilesystemIDs:*DestroyNonexistent*\" --test-on-gvisor --cpus 6 --memory-mib 3072; for platform in native kvm; do root=\"\$b/rootfs\"; test \"\$platform\" != native || root=\"\$b/rootfs-native\"; python3 \"\$b/tools-gates/linux.py\" \"\$platform\" --runner \"\$b/diff-v4/trames\" --binaries \"\$b/bin\" --inventory \"\$b/inventory.json\" --rootfs \"\$root\" --output \"\$b/wrongtype-\$platform\" --suites packet_socket_dgram --case-filter BasicCookedPacketTest.WrongType --cpus 6 --memory-mib 3072; done".
+Dec 05 03:44:52 trames-test-amd64 sh[715502]: kvm 2 socket_netlink_netfilter 2 {'passed': 2}
+Dec 05 03:44:52 trames-test-amd64 sh[715502]: kvm 3 uidgid 1 {'passed': 1}
+Dec 05 03:44:53 trames-test-amd64 sh[715502]: kvm 9 posix_acl 6 {'passed': 6}
+Dec 05 03:44:53 trames-test-amd64 sh[715502]: {
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:   "platform": "kvm",
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:   "completed": 9,
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:   "selected": 9,
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:   "counts": {
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:     "passed": 9
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:   },
+Dec 05 03:44:53 trames-test-amd64 sh[715502]:   "complete": true
+Dec 05 03:44:53 trames-test-amd64 sh[715502]: }
+Dec 05 03:45:53 trames-test-amd64 sh[715531]: native 1 packet_socket_dgram 1 {'passed': 1}
+Dec 05 03:45:53 trames-test-amd64 sh[715531]: {
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:   "platform": "native",
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:   "completed": 1,
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:   "selected": 1,
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:   "counts": {
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:     "passed": 1
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:   },
+Dec 05 03:45:53 trames-test-amd64 sh[715531]:   "complete": true
+Dec 05 03:45:53 trames-test-amd64 sh[715531]: }
+Dec 05 03:46:55 trames-test-amd64 sh[715585]: kvm 1 packet_socket_dgram 1 {'passed': 1}
+Dec 05 03:46:55 trames-test-amd64 sh[715585]: {
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:   "platform": "kvm",
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:   "completed": 1,
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:   "selected": 1,
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:   "counts": {
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:     "passed": 1
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:   },
+Dec 05 03:46:55 trames-test-amd64 sh[715585]:   "complete": true
+Dec 05 03:46:55 trames-test-amd64 sh[715585]: }
+Dec 05 03:46:55 trames-test-amd64 systemd[1]: trames-gvisor-gates-20261205.service: Deactivated successfully.
+Dec 05 03:46:55 trames-test-amd64 systemd[1]: trames-gvisor-gates-20261205.service: Consumed 4.906s CPU time.
+Dec 05 03:53:13 trames-test-amd64 systemd[1]: Started trames-gvisor-ping-fixed-20261205.service - /usr/bin/python3 /var/tmp/trames-gvisor-20261205/tools-diagnostics/linux.py kvm --runner /var/tmp/trames-gvisor-20261205/peers-fixed/trames --binaries /var/tmp/trames-gvisor-20261205/bin --inventory /var/tmp/trames-gvisor-20261205/inventory.json --rootfs /var/tmp/trames-gvisor-20261205/rootfs --output /var/tmp/trames-gvisor-20261205/ping-fixed --suites ping_socket --case-filter PingSocket.ICMPPortExhaustion --timeout 600 --cpus 6 --memory-mib 3072.
+Dec 05 03:53:13 trames-test-amd64 systemd[1]: Started trames-gvisor-diagnostics-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; for platform in native kvm; do root=\"\$b/rootfs\"; test \"\$platform\" != native || root=\"\$b/rootfs-native\"; python3 \"\$b/tools-diagnostics/linux.py\" \"\$platform\" --runner \"\$b/diff-v4/trames\" --binaries \"\$b/diagnostics-v1/bin\" --inventory \"\$b/diagnostics-v1/inventory.json\" --rootfs \"\$root\" --output \"\$b/diagnostics-\$platform\" --suites exec_binary,packet_mmap,tuntap,fault --case-filter \"ElfTest.*:*MmapCopy:*TUNNoPacketInfo:*InRange\" --timeout 90 --cpus 2 --memory-mib 1024; done".
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 1 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 2 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 3 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 4 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 5 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 6 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 7 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 8 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 9 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 10 exec_binary 1 {'passed': 1}
+Dec 05 03:53:14 trames-test-amd64 sh[715935]: native 11 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 12 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 13 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 14 exec_binary 1 {'skipped': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 15 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 16 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 17 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 18 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 19 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 20 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 21 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 22 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 23 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 24 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 25 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 26 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 27 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 28 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 29 exec_binary 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 30 fault 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 31 packet_mmap 1 {'passed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: native 32 tuntap 1 {'failed': 1}
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: {
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:   "platform": "native",
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:   "completed": 32,
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:   "selected": 32,
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:   "counts": {
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:     "passed": 30,
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:     "skipped": 1,
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:     "failed": 1
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:   },
+Dec 05 03:53:15 trames-test-amd64 sh[715935]:   "complete": true
+Dec 05 03:53:15 trames-test-amd64 sh[715935]: }
+Dec 05 03:53:16 trames-test-amd64 sh[717305]: kvm 29 exec_binary 29 {'passed': 28, 'skipped': 1}
+Dec 05 03:53:17 trames-test-amd64 sh[717305]: kvm 30 fault 1 {'passed': 1}
+Dec 05 03:53:17 trames-test-amd64 sh[717305]: kvm 31 packet_mmap 1 {'passed': 1}
+Dec 05 03:53:17 trames-test-amd64 sh[717305]: kvm 32 tuntap 1 {'passed': 1}
+Dec 05 03:53:17 trames-test-amd64 sh[717305]: {
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:   "platform": "kvm",
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:   "completed": 32,
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:   "selected": 32,
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:   "counts": {
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:     "passed": 31,
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:     "skipped": 1
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:   },
+Dec 05 03:53:17 trames-test-amd64 sh[717305]:   "complete": true
+Dec 05 03:53:17 trames-test-amd64 sh[717305]: }
+Dec 05 03:53:17 trames-test-amd64 systemd[1]: trames-gvisor-diagnostics-20261205.service: Deactivated successfully.
+Dec 05 03:53:17 trames-test-amd64 systemd[1]: trames-gvisor-diagnostics-20261205.service: Consumed 2.971s CPU time.
+Dec 05 03:57:19 trames-test-amd64 python3[715932]: kvm 1 ping_socket 1 {'failed': 1}
+Dec 05 03:57:19 trames-test-amd64 python3[715932]: {
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:   "platform": "kvm",
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:   "completed": 1,
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:   "selected": 1,
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:   "counts": {
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:     "failed": 1
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:   },
+Dec 05 03:57:19 trames-test-amd64 python3[715932]:   "complete": true
+Dec 05 03:57:19 trames-test-amd64 python3[715932]: }
+Dec 05 03:57:19 trames-test-amd64 systemd[1]: trames-gvisor-ping-fixed-20261205.service: Deactivated successfully.
+Dec 05 03:57:19 trames-test-amd64 systemd[1]: trames-gvisor-ping-fixed-20261205.service: Consumed 4min 13.539s CPU time, 1.4G memory peak, 0B memory swap peak.
+Dec 05 04:04:26 trames-test-amd64 systemd[1]: Started trames-gvisor-tun-diagnostic-v2-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; for platform in native kvm; do root=\"\$b/rootfs\"; test \"\$platform\" != native || root=\"\$b/rootfs-native\"; python3 \"\$b/tools-diagnostics/linux.py\" \"\$platform\" --runner \"\$b/diff-v4/trames\" --binaries \"\$b/diagnostics-tun-v2/bin\" --inventory \"\$b/diagnostics-tun-v2/inventory.json\" --rootfs \"\$root\" --output \"\$b/tun-diagnostic-v2-\$platform\" --suites tuntap --case-filter TuntapTest.TUNNoPacketInfo --timeout 90 --cpus 4 --memory-mib 2048; done".
+Dec 05 04:04:27 trames-test-amd64 sh[717774]: native 1 tuntap 1 {'passed': 1}
+Dec 05 04:04:27 trames-test-amd64 sh[717774]: {
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:   "platform": "native",
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:   "completed": 1,
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:   "selected": 1,
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:   "counts": {
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:     "passed": 1
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:   },
+Dec 05 04:04:27 trames-test-amd64 sh[717774]:   "complete": true
+Dec 05 04:04:27 trames-test-amd64 sh[717774]: }
+Dec 05 04:04:28 trames-test-amd64 sh[717816]: kvm 1 tuntap 1 {'passed': 1}
+Dec 05 04:04:28 trames-test-amd64 sh[717816]: {
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:   "platform": "kvm",
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:   "completed": 1,
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:   "selected": 1,
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:   "counts": {
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:     "passed": 1
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:   },
+Dec 05 04:04:28 trames-test-amd64 sh[717816]:   "complete": true
+Dec 05 04:04:28 trames-test-amd64 sh[717816]: }
+Dec 05 04:04:28 trames-test-amd64 systemd[1]: trames-gvisor-tun-diagnostic-v2-20261205.service: Deactivated successfully.
+Dec 05 04:04:28 trames-test-amd64 systemd[1]: trames-gvisor-tun-diagnostic-v2-20261205.service: Consumed 1.397s CPU time.
+Dec 05 04:07:26 trames-test-amd64 systemd[1]: Started trames-gvisor-peers-final-20261205.service - /usr/bin/python3 /var/tmp/trames-gvisor-20261205/tools-final/linux.py kvm --runner /var/tmp/trames-gvisor-20261205/peers-final/trames --binaries /var/tmp/trames-gvisor-20261205/bin --inventory /var/tmp/trames-gvisor-20261205/inventory.json --rootfs /var/tmp/trames-gvisor-20261205/rootfs --output /var/tmp/trames-gvisor-20261205/peers-kvm-final --suites bind_external,connect_external,pipe_external,ping_socket,socket,socket_capability,socket_stream_nonblock_local,socket_blocking_ip --timeout 90 --cpus 6 --memory-mib 3072.
+Dec 05 04:07:26 trames-test-amd64 systemd[1]: Started trames-gvisor-exec-diagnostic-final-20261205.service - /bin/sh -ec "b=/var/tmp/trames-gvisor-20261205; for platform in native kvm; do root=\"\$b/rootfs\"; test \"\$platform\" != native || root=\"\$b/rootfs-native\"; python3 \"\$b/tools-final/linux.py\" \"\$platform\" --runner \"\$b/peers-final/trames\" --binaries \"\$b/diagnostics-v1/bin\" --inventory \"\$b/diagnostics-v1/inventory.json\" --rootfs \"\$root\" --output \"\$b/exec-diagnostic-final-\$platform\" --suites exec_binary --timeout 90 --cpus 2 --memory-mib 1024; done".
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 1 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 2 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 3 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 4 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 5 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 6 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 7 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 8 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 9 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 10 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 11 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 12 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 13 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 python3[718000]: kvm 10 socket 10 {'passed': 10}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 14 exec_binary 1 {'skipped': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 15 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 16 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 17 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 18 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 19 exec_binary 1 {'passed': 1}
+Dec 05 04:07:27 trames-test-amd64 sh[718003]: native 20 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 21 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 22 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 23 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 python3[718000]: kvm 12 socket_capability 2 {'passed': 2}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 24 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 25 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 26 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 27 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 28 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 29 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 30 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 31 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 32 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 33 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 34 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 python3[718000]: kvm 20 bind_external 8 {'passed': 8}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 35 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 36 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 37 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 38 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 39 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 40 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 41 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 42 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 43 exec_binary 1 {'skipped': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 44 exec_binary 1 {'skipped': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 45 exec_binary 1 {'skipped': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 46 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 python3[718000]: kvm 31 connect_external 11 {'passed': 11}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 47 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 48 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: native 49 exec_binary 1 {'passed': 1}
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: {
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:   "platform": "native",
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:   "completed": 49,
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:   "selected": 49,
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:   "counts": {
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:     "passed": 45,
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:     "skipped": 4
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:   },
+Dec 05 04:07:28 trames-test-amd64 sh[718003]:   "complete": true
+Dec 05 04:07:28 trames-test-amd64 sh[718003]: }
+Dec 05 04:07:29 trames-test-amd64 python3[718000]: kvm 35 pipe_external 4 {'passed': 4}
+Dec 05 04:07:30 trames-test-amd64 sh[720119]: kvm 49 exec_binary 49 {'passed': 45, 'skipped': 4}
+Dec 05 04:07:30 trames-test-amd64 sh[720119]: {
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:   "platform": "kvm",
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:   "completed": 49,
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:   "selected": 49,
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:   "counts": {
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:     "passed": 45,
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:     "skipped": 4
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:   },
+Dec 05 04:07:30 trames-test-amd64 sh[720119]:   "complete": true
+Dec 05 04:07:30 trames-test-amd64 sh[720119]: }
+Dec 05 04:07:30 trames-test-amd64 systemd[1]: trames-gvisor-exec-diagnostic-final-20261205.service: Deactivated successfully.
+Dec 05 04:07:30 trames-test-amd64 systemd[1]: trames-gvisor-exec-diagnostic-final-20261205.service: Consumed 3.220s CPU time.
+Dec 05 04:11:37 trames-test-amd64 python3[718000]: kvm 72 ping_socket 37 {'passed': 37}
+Dec 05 04:11:37 trames-test-amd64 python3[718000]: kvm 78 socket_stream_nonblock_local 6 {'passed': 6}
+Dec 05 04:11:40 trames-test-amd64 python3[718000]: kvm 90 socket_blocking_ip 12 {'passed': 12}
+Dec 05 04:11:40 trames-test-amd64 python3[718000]: {
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:   "platform": "kvm",
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:   "completed": 90,
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:   "selected": 90,
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:   "counts": {
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:     "passed": 90
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:   },
+Dec 05 04:11:40 trames-test-amd64 python3[718000]:   "complete": true
+Dec 05 04:11:40 trames-test-amd64 python3[718000]: }
+Dec 05 04:11:40 trames-test-amd64 systemd[1]: trames-gvisor-peers-final-20261205.service: Deactivated successfully.
+Dec 05 04:11:40 trames-test-amd64 systemd[1]: trames-gvisor-peers-final-20261205.service: Consumed 4min 18.366s CPU time, 1.3G memory peak, 0B memory swap peak.

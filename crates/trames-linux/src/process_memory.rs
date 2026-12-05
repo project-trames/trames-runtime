@@ -140,6 +140,7 @@ mod tests {
         m.write_array(0x1018, 1u64.to_le_bytes()).unwrap();
         for (args, expected) in [
             ([99, 1, 1, 0, 0, 1], Err(Errno(22))),
+            ([99, 0, 0, 0, 0, 0x400000000000], Err(Errno(22))),
             ([99, 0x1000, 1, 1, 1025, 0], Ok(0)),
             ([99, 1, 1, 0, 0, 0], Err(Errno(14))),
             ([99, 0x1010, 1, 0x1000, 1, 0], Ok(0)),

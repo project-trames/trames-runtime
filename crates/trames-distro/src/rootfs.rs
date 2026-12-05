@@ -404,6 +404,9 @@ fn import_tar(input: &mut File, vfs: &mut Vfs) -> Result<()> {
 /// Validate only the selected entrypoint, not every image binary. Execution
 /// still uses the common ELF loader and normal guest permissions.
 pub fn validate_command(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
+    validate_command_for::<crate::SelectedAbi>(vfs, argv)
+}
+pub fn validate_command_for<A: trames_elf::GuestAbi>(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
     let mut path = argv
         .first()
         .ok_or("missing Linux command")?
@@ -425,14 +428,11 @@ pub fn validate_command(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
         if bytes.get(..4) == Some(b"\x7fELF")
             && bytes.get(4..6) == Some(&[2, 1])
             && matches!(bytes.get(7), Some(0 | 3))
-            && bytes.get(18..20) == Some(&183u16.to_le_bytes())
+            && bytes.get(18..20) == Some(&A::ELF_MACHINE.to_le_bytes())
         {
             return Ok(());
         }
-        return Err(
-            "rootfs command must be a Linux ARM64 ELF or script (x86 and Mach-O are not supported)"
-                .into(),
-        );
+        return Err(format!("rootfs command must be a Linux {} ELF or script", A::NAME).into());
     }
     Err("rootfs command interpreter loop".into())
 }
@@ -440,6 +440,35 @@ pub fn validate_command(vfs: &mut Vfs, argv: &[String]) -> Result<()> {
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+    #[test]
+    fn entry_validation_uses_the_selected_elf_architecture_through_scripts() {
+        let mut vfs = Vfs::default();
+        for (path, machine) in [(b"/arm".as_slice(), 183u16), (b"/amd".as_slice(), 62u16)] {
+            let mut elf = vec![0; 64];
+            elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            elf[18..20].copy_from_slice(&machine.to_le_bytes());
+            vfs.import_executable(path, elf).unwrap();
+        }
+        vfs.import_executable(b"/script", b"#!/amd\n".to_vec())
+            .unwrap();
+        assert_eq!(
+            validate_command(&mut vfs, &["/arm".into()]).is_ok(),
+            !cfg!(feature = "guest-amd64")
+        );
+        assert_eq!(
+            validate_command(&mut vfs, &["/amd".into()]).is_ok(),
+            cfg!(feature = "guest-amd64")
+        );
+        assert!(validate_command_for::<trames_elf::X86_64Abi>(&mut vfs, &["/amd".into()]).is_ok());
+        assert!(validate_command_for::<trames_elf::X86_64Abi>(&mut vfs, &["/arm".into()]).is_err());
+        assert!(
+            validate_command_for::<trames_elf::X86_64Abi>(&mut vfs, &["/script".into()]).is_ok()
+        );
+        assert_eq!(
+            validate_command(&mut vfs, &["/script".into()]).is_ok(),
+            cfg!(feature = "guest-amd64")
+        );
+    }
     #[test]
     fn private_import_directory_is_required_and_does_not_change_process_tmpdir() {
         let base = std::env::temp_dir().join(format!(

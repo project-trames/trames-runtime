@@ -1,0 +1,219 @@
+{
+  "mismatches": 0,
+  "runs": [
+    {
+      "name": "peers-native-v2",
+      "platform": "native",
+      "test_on_gvisor": false,
+      "variant": false,
+      "selected": 60,
+      "counts": {
+        "passed": 60
+      },
+      "checks": {
+        "xml_validated": 60
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1",
+      "peer_scope": "independent_native_processes"
+    },
+    {
+      "name": "peers-kvm-v2",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": false,
+      "selected": 60,
+      "counts": {
+        "passed": 59,
+        "failed": 1
+      },
+      "checks": {
+        "xml_validated": 60
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1",
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "gates-kvm",
+      "platform": "kvm",
+      "test_on_gvisor": true,
+      "variant": false,
+      "selected": 9,
+      "counts": {
+        "passed": 9
+      },
+      "checks": {
+        "xml_validated": 9
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "wrongtype-native",
+      "platform": "native",
+      "test_on_gvisor": false,
+      "variant": false,
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "checks": {
+        "xml_validated": 1
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_native_processes"
+    },
+    {
+      "name": "wrongtype-kvm",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": false,
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "checks": {
+        "xml_validated": 1
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "diagnostics-native",
+      "platform": "native",
+      "test_on_gvisor": false,
+      "variant": true,
+      "selected": 32,
+      "counts": {
+        "passed": 30,
+        "skipped": 1,
+        "failed": 1
+      },
+      "checks": {
+        "xml_validated": 32
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_native_processes"
+    },
+    {
+      "name": "diagnostics-kvm",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": true,
+      "selected": 32,
+      "counts": {
+        "passed": 31,
+        "skipped": 1
+      },
+      "checks": {
+        "xml_validated": 32
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "ping-fixed",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": false,
+      "selected": 1,
+      "counts": {
+        "failed": 1
+      },
+      "checks": {
+        "xml_validated": 1
+      },
+      "runner_sha256": "b9f05d5f61bea00e0d8ba6c760cf5c3e67ecb448134e1181a0c98ceaa8fe516f",
+      "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1",
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "tun-diagnostic-v2-native",
+      "platform": "native",
+      "test_on_gvisor": false,
+      "variant": true,
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "checks": {
+        "xml_validated": 1
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_native_processes"
+    },
+    {
+      "name": "tun-diagnostic-v2-kvm",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": true,
+      "selected": 1,
+      "counts": {
+        "passed": 1
+      },
+      "checks": {
+        "xml_validated": 1
+      },
+      "runner_sha256": "0d66081ce9617f2cfca841f9d6e301d3ba2f5edbf2256ac4772fa79a97487bd4",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "exec-diagnostic-final-native",
+      "platform": "native",
+      "test_on_gvisor": false,
+      "variant": true,
+      "selected": 49,
+      "counts": {
+        "passed": 45,
+        "skipped": 4
+      },
+      "checks": {
+        "xml_validated": 49
+      },
+      "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_native_processes"
+    },
+    {
+      "name": "exec-diagnostic-final-kvm",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": true,
+      "selected": 49,
+      "counts": {
+        "passed": 45,
+        "skipped": 4
+      },
+      "checks": {
+        "xml_validated": 49
+      },
+      "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+      "peer_fixture_sha256": null,
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    },
+    {
+      "name": "peers-kvm-final",
+      "platform": "kvm",
+      "test_on_gvisor": false,
+      "variant": false,
+      "selected": 90,
+      "counts": {
+        "passed": 90
+      },
+      "checks": {
+        "xml_validated": 90
+      },
+      "runner_sha256": "1bf9ad1cbaff6609318bd563fcfd524e084046448101acb9f24d4fdb8f5a08e2",
+      "peer_fixture_sha256": "89592d1e63ef526312904860b97d0e3fc9338142464be37ec050e0994f8d1ad1",
+      "peer_scope": "independent_guest_processes_no_host_passthrough"
+    }
+  ]
+}

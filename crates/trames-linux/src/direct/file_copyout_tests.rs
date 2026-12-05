@@ -295,6 +295,7 @@ fn a_fault_before_any_read_bytes_still_returns_efault() {
 #[test]
 fn stat_output_keeps_its_inline_body_and_copied_prefix_across_a_page_wait() {
     let (mut memory, page, address) = destination();
+    let expected = crate::stat_abi::encode([42; 128]);
     let mut copy = FileCopyout::new(
         &FileOutput::Stat(address),
         Ok(trames_vfs::FileValue::Stat([42; 128])),
@@ -303,9 +304,63 @@ fn stat_output_keeps_its_inline_body_and_copied_prefix_across_a_page_wait() {
     memory.write(address, b"XY").unwrap();
     page.finish();
     assert_eq!(copy.progress(&mut memory), Ok(Ok(0)));
-    let bytes = memory.read_array::<128>(address).unwrap();
+    let bytes = memory
+        .read_array::<{ std::mem::size_of::<crate::stat_abi::Bytes>() }>(address)
+        .unwrap();
     assert_eq!(&bytes[..2], b"XY");
-    assert!(bytes[2..].iter().all(|&byte| byte == 42));
+    assert_eq!(bytes[2..], expected[2..]);
+}
+
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn native_fstat_retains_144_byte_snapshot_across_page_wait_and_fd_reuse() {
+    use trames_execution::X86_64Abi;
+    use trames_memory::UserAbi;
+    struct Target;
+    impl IoWake for Target {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let target: Arc<dyn IoWake> = Arc::new(Target);
+    let mut vfs = trames_vfs::Vfs::default();
+    vfs.import_file(b"/original", b"original".to_vec()).unwrap();
+    vfs.import_file(b"/replacement", b"x".to_vec()).unwrap();
+    let fd = vfs.open_at(-100, b"/original", 0, 0).unwrap();
+    let original = vfs.stat_fd(fd).unwrap();
+    let source = DirectSyscalls::new(vfs.direct_descriptors())
+        .with_resources(vfs.descriptor_factory())
+        .with_paths(vfs.path_queries());
+    let (mut memory, page, address) = destination();
+    let args = [fd as u64, address, 0, 0, 0, 0];
+    X86_64Abi::with_user(&mut memory, |memory| {
+        assert_eq!(source.invoke_file(80, args, memory), None);
+    });
+    let wait = X86_64Abi::with_user(&mut memory, |memory| {
+        let Some(IoAttempt::Blocked(wait)) =
+            source.start(80, args, memory, 1, &Arc::downgrade(&target), None)
+        else {
+            panic!("native stat copy must retain its page wait")
+        };
+        wait
+    });
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.open_at(-100, b"/replacement", 0, 0).unwrap(), fd);
+    memory.write(address, b"XY").unwrap();
+    page.finish();
+    memory.write(address + 144, &[0xcc; 16]).unwrap();
+    X86_64Abi::with_user(&mut memory, |memory| {
+        assert!(matches!(
+            source.resume(wait, memory),
+            IoAttempt::Complete(Ok(0))
+        ));
+    });
+    let bytes = memory.read_array::<144>(address).unwrap();
+    assert_eq!(&bytes[..2], b"XY");
+    assert_eq!(&bytes[8..16], &original[8..16]);
+    assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 1);
+    assert_eq!(&bytes[24..28], &original[16..20]);
+    assert_eq!(u64::from_le_bytes(bytes[48..56].try_into().unwrap()), 8);
+    assert_eq!(&bytes[120..], &[0; 24]);
+    assert_eq!(memory.read_array::<16>(address + 144).unwrap(), [0xcc; 16]);
 }
 #[test]
 fn accepted_file_result_survives_page_wait_fd_reuse_and_source_rebinding_once() {
@@ -573,7 +628,9 @@ fn epoll_output_page_wait_keeps_original_events_across_oneshot_and_epoll_fd_reus
     ));
     assert_eq!(memory.read_array::<2>(0x10ffe).unwrap(), *b"XY");
     assert_eq!(
-        memory.read_array::<8>(0x11006).unwrap(),
+        memory
+            .read_array::<8>(0x10ffe + crate::epoll_abi::DATA)
+            .unwrap(),
         55u64.to_le_bytes()
     );
     assert_eq!(
@@ -646,7 +703,9 @@ fn epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_
         let duplicate = v.dup(epoll, 0, false).unwrap();
         let mut memory = Memory::default();
         memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
-        memory.write_array(0x10ff8, 1u32.to_le_bytes()).unwrap();
+        memory
+            .write_array(0x11000 - crate::epoll_abi::DATA, 1u32.to_le_bytes())
+            .unwrap();
         let page = install(&mut memory, 0x11000);
         let direct = DirectSyscalls::new(v.direct_descriptors()).with_membership(v.shared_files());
         let args = [
@@ -657,7 +716,7 @@ fn epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_
             },
             1,
             event as u64,
-            0x10ff8,
+            0x11000 - crate::epoll_abi::DATA,
             0,
             0,
         ];
@@ -672,7 +731,9 @@ fn epoll_control_import_retains_read_fragments_and_resolves_fds_after_the_input_
         else {
             panic!("original epoll_ctl import waits for its reached input page");
         };
-        memory.write_array(0x10ff8, 4u32.to_le_bytes()).unwrap();
+        memory
+            .write_array(0x11000 - crate::epoll_abi::DATA, 4u32.to_le_bytes())
+            .unwrap();
         v.shared_files().close_range(epoll, epoll, 0, 1).unwrap();
         assert_eq!(v.epoll_create(0).unwrap(), epoll);
         page.finish();

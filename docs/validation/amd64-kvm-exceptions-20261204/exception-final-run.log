@@ -1,0 +1,25 @@
+Running as unit: trames-amd64-exception-20261204-002.service
+amd64-kvm-context: OK
+amd64-kvm-exceptions: OK
+amd64-kvm-runtime: OK
+amd64-kvm-smoke: OK
+context.bin: OK
+exceptions.bin: OK
+run-tests.sh: OK
+runtime-user.elf: OK
+smoke.bin: OK
+{"hardware_executed":true,"vcpu_count":1,"ram_bytes":2097152,"syscall_round_trips":2,"iretq_return":true,"registers_preserved":true,"supervisor_page_fault":true,"pending_io_completed":true,"production_backend":false}
+{"hardware_executed":true,"vcpu_count":1,"host_xsave_bytes":4096,"task_contexts":2,"syscall_checkpoints":8,"gpr_preserved":true,"x87_arithmetic":true,"all_xmm_preserved":true,"sse2_arithmetic":true,"fp_controls_preserved":true,"fs_gs_preserved":true,"pending_io_rejected":true,"production_backend":false}
+{"hardware_executed":true,"native_linux_oracles":9,"complete_exception_contexts":9,"resumed_syscalls":9,"gpr_fp_tls_preserved":true,"fault_and_trap_pcs":true,"kernel_fault_is_host_error":true,"original_memory_fault_policy":true,"production_backend":false}
+{"hardware_executed":true,"canonical_memory":true,"real_linux_syscalls":14,"rt_sigreturns":2,"signal_handler_executed":true,"signal_restored_gpr_fp":true,"full_user_checkpoints":true,"elf_loaded":true,"file_round_trip":true,"stdout":"hello","dirty_publication":true,"conservative_read_only_dirty":1,"read_only_bytes_unchanged":true,"mprotect_fault":true,"cow_isolated":true,"memory_survives_worker":true,"production_session":false}
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 226ms
+CPU time consumed: 190ms
+Memory peak: 3.1M (swap: 0B)
+               total        used        free      shared  buff/cache   available
+Mem:            7774        6537         198          85        1391        1236
+Swap:           7771         692        7079
+some avg10=0.00 avg60=0.00 avg300=0.00 total=4608800
+full avg10=0.00 avg60=0.00 avg300=0.00 total=4041557
+running

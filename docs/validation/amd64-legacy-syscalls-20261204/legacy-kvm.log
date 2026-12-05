@@ -1,0 +1,12 @@
+[{'suite': 'socketopt', 'error': 'No gtest cases listed: /var/tmp/trames-amd64-gvisor-20261204/bin/socketopt_test'}]
+['eventfd', 'getdents', 'pause', 'select', 'signalfd', 'utimes']
+d81bbffd7ae17904ed131e867351787d01f0b4309c260f7d815b767576070396  /var/tmp/trames-amd64-legacy-20261204/amd64-legacy-syscalls
+3fa3cad635e425bf8eb5b6ca6af6b6e7223e1a0e4cd300e19c9d3b57b4cc39a0  /var/tmp/trames-amd64-gvisor-20261204/trames
+Running as unit: trames-legacy-kvm-final-20261204.service; invocation ID: 313c1fbaf0804d65820427c7cf5291b2
+exit=Exit { code: 0, instructions: 0 } syscalls=58 stdout=legacy-syscalls: 8/8 entries exercised
+ stderr=
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 131ms
+CPU time consumed: 71ms
+Memory peak: 4.4M (swap: 0B)

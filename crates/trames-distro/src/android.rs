@@ -13,7 +13,9 @@ pub fn command() -> Vec<String> {
 /// Validate a cold Android image before publishing an environment. Ordinary
 /// syscalls, buffer access and frame presentation never consult this metadata.
 pub fn validate_image(vfs: &mut Vfs) -> Result<()> {
-    crate::rootfs::validate_command(vfs, &command())?;
+    // The existing Waydroid package contract is explicitly ARM64, independent
+    // of the selected Linux distribution profile used by a cold image manager.
+    crate::rootfs::validate_command_for::<trames_elf::Aarch64Abi>(vfs, &command())?;
     for path in [
         b"/system/bin/init".as_slice(),
         b"/system/bin/bootstrap/linker64",
@@ -503,7 +505,7 @@ mod tests {
         assert!(validate_image(&mut foreign)
             .unwrap_err()
             .to_string()
-            .contains("ARM64"));
+            .contains("aarch64"));
     }
     #[test]
     fn arm64_audio_launcher_preserves_original_service_policy_and_other_sections() {

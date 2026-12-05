@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest cgroup device filters only. No program is handed to the host kernel.
-use super::{Access, Linux, Memory};
+#[cfg(test)]
+use super::Memory;
+use super::{Access, Linux};
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
 impl Linux {
-    pub(super) fn bpf_syscall(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64, Errno> {
+    pub(super) fn bpf_syscall(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl CpuMemory,
+    ) -> Result<u64, Errno> {
         call(&self.vfs.descriptor_factory(), a, memory)
     }
 }

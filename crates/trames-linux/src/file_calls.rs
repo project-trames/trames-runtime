@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::state::Linux;
 use crate::MAX_WRITE;
-use trames_memory::{Access, CpuMemory, Memory};
+#[cfg(test)]
+use trames_memory::Memory;
+use trames_memory::{Access, CpuMemory};
 use trames_vfs::{Errno, Vfs};
 type Result<T> = std::result::Result<T, Errno>;
 /// Shared transfer prelude. It accepts the caller's actual VFS bindings and
@@ -148,6 +150,14 @@ impl Linux {
         address: u64,
         size: u64,
     ) -> Result<(u32, u32, u64)> {
+        Self::decode_open_how_with(memory, address, size, crate::uring::open_flags)
+    }
+    pub(crate) fn decode_open_how_with(
+        memory: &impl CpuMemory,
+        address: u64,
+        size: u64,
+        normalize_flags: impl FnOnce(u32) -> u32,
+    ) -> Result<(u32, u32, u64)> {
         if size < 24 {
             return Err(Errno(22));
         }
@@ -172,6 +182,7 @@ impl Linux {
         {
             return Err(Errno(22));
         }
+        let flags = u64::from(normalize_flags(flags as u32));
         if flags & trames_vfs::O_PATH as u64 != 0
             && flags
                 & !((trames_vfs::O_PATH
@@ -189,7 +200,7 @@ impl Linux {
         &mut self,
         number: u64,
         a: [u64; 6],
-        memory: &mut Memory,
+        memory: &mut impl CpuMemory,
         io: &mut impl crate::execution_io::Output,
     ) -> Result<u64> {
         match number {

@@ -1,0 +1,8 @@
+Filesystem            Size  Used Avail Use% Mounted on
+/dev/mapper/pve-root   39G  6.3G   31G  17% /
+124M	/var/tmp/trames-amd64-20261203.9dOAfa
+53M	/var/tmp/trames-amd64-context-20261204.vOitPY
+52M	/var/tmp/trames-amd64-cpu-20261204.sPDbeI
+59M	/var/tmp/trames-amd64-exception-20261204.YMATpP
+52M	/var/tmp/trames-amd64-integration-20261203.xybsvH
+60M	/var/tmp/trames-amd64-paging-20261204.H0MJb8

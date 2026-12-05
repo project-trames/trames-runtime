@@ -370,6 +370,14 @@ impl Socket {
         let free = n
             .registry
             .iter()
+            .take(if self.kind == 3 { 0 } else { usize::MAX })
+            .chain(
+                n.icmp_identifiers
+                    .get(&address.port())
+                    .into_iter()
+                    .flatten()
+                    .take(if self.kind == 3 { usize::MAX } else { 0 }),
+            )
             .filter_map(Weak::upgrade)
             .filter(|s| !std::ptr::eq(s.as_ref(), self.meta.as_ref()) && s.kind == self.kind)
             .all(|s| {
@@ -454,7 +462,13 @@ impl Socket {
         // peer's TIME_WAIT even after our local endpoint has fully closed.
         // The namespace binding lock already serializes port selection.
         let cursor = self.network.0.ephemeral_port.get();
-        let [low, high] = self.network.port_range();
+        // Ping identifiers use their full nonzero 16-bit space, independently
+        // of the TCP/UDP ip_local_port_range sysctl.
+        let [low, high] = if self.kind == 3 {
+            [1, u16::MAX]
+        } else {
+            self.network.port_range()
+        };
         let span = u32::from(high) - u32::from(low) + 1;
         let first = if (low..=high).contains(&cursor) {
             u32::from(cursor - low)
@@ -535,6 +549,13 @@ impl Socket {
             .requested_bind
             .unwrap_or_else(|| self.wildcard());
         self.bind_locked(self.presented(requested), false)
+            .map_err(|error| {
+                if self.kind == 3 && error == NetError(98) {
+                    NetError(11)
+                } else {
+                    error
+                }
+            })
     }
     pub(super) fn open_raw(&self) -> Result<()> {
         let mut i = self.network.0.fabric.0.borrow_mut();
@@ -670,6 +691,18 @@ impl Socket {
             state.requested_bind = Some(requested);
         }
         state.bound = Some(a);
+        drop(state);
+        if self.kind == 3 {
+            let mut fabric = self.network.0.fabric.0.borrow_mut();
+            let n = fabric
+                .nodes
+                .get_mut(&self.network.0.key)
+                .ok_or(NetError(100))?;
+            n.icmp_identifiers
+                .entry(a.port())
+                .or_default()
+                .push(Arc::downgrade(&self.meta));
+        }
         Ok(())
     }
     pub(crate) fn preflight_listen(&self, _backlog: u32) -> Result<()> {

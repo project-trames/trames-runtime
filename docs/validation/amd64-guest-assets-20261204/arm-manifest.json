@@ -1,0 +1,5 @@
+{
+  "target": "aarch64-unknown-linux-musl",
+  "source_sha256": "422616c011b2a7dcb7885195a63a8d209e31405acdfc4e04e5489c16cae14b80",
+  "binary_sha256": "a4b9b27406c93d524a3bbebfe3ec5c50caf5ef3f6dc2003979d3e915eba5da8e"
+}

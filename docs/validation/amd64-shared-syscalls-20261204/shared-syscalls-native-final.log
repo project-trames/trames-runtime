@@ -1,0 +1,12 @@
+Running as unit: trames-amd64-shared-native-final-20261204.service
+files ok
+ipc ok
+aio ok
+scheduling ok
+memory ok
+shared-syscalls: 49/75 entries exercised (native subset)
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 49ms
+CPU time consumed: 16ms
+Memory peak: 2M (swap: 0B)

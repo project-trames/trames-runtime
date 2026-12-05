@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional diagnostics travel with the original accepted syscall. Recording a
 //! completion never writes host output; queue/resource locks can only record.
-use trames_engine::Cpu;
+use crate::profile::Cpu;
 
 #[derive(Default)]
 pub(crate) struct Trace(Option<Box<State>>);
 #[derive(Default)]
 struct State {
     enabled: bool,
+    #[cfg(feature = "guest-amd64")]
+    pause_restart: bool,
     observation: Observation,
     call: Option<Call>,
     line: String,
@@ -34,6 +36,25 @@ enum Outcome {
     Trapped,
 }
 impl Trace {
+    #[cfg(feature = "guest-amd64")]
+    pub fn mark_pause_restart(&mut self) {
+        self.0.get_or_insert_with(Default::default).pause_restart = true;
+    }
+    #[cfg(feature = "guest-amd64")]
+    pub fn resolve_pause_restart<C: Cpu>(&mut self, cpu: &mut C, caught: bool) {
+        if self
+            .0
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.pause_restart))
+            && cpu.syscall_result() == 0u64.wrapping_sub(514)
+        {
+            if caught {
+                cpu.set_syscall_result(0u64.wrapping_sub(4));
+            } else {
+                crate::profile::restart(cpu);
+            }
+        }
+    }
     pub fn enable(&mut self, enabled: bool) {
         if let Some(state) = &mut self.0 {
             state.enabled = enabled;
@@ -76,7 +97,7 @@ impl Trace {
     }
     pub fn begin_cpu<C: Cpu>(&mut self, pid: u32, cpu: &C) {
         if self.0.is_some() {
-            self.begin(pid, cpu.x(8) as u32, std::array::from_fn(|i| cpu.x(i)));
+            self.begin(pid, cpu.syscall_number() as u32, cpu.syscall_arguments());
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -114,7 +135,7 @@ impl Trace {
         self.outcome(Outcome::Trapped);
     }
     pub fn finish<C: Cpu>(&mut self, cpu: &mut C, value: u64) {
-        cpu.set_x(0, value);
+        cpu.set_syscall_result(value);
         self.record(value);
     }
     /// Host logging is deliberately deferred until the execution thread owns

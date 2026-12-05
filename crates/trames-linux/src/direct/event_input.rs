@@ -198,7 +198,7 @@ impl WaitInput {
         mut self: Box<Self>,
         source: &DirectSyscalls,
         linux: &mut Linux,
-        memory: &mut trames_memory::Memory,
+        memory: &mut impl trames_memory::UserMemoryAccess,
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {

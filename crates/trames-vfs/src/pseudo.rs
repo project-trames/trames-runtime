@@ -969,6 +969,17 @@ impl ProcessInfo {
         out.into_bytes()
     }
 }
+#[inline(always)]
+fn proc_open_flags(flags: u32) -> u32 {
+    #[cfg(feature = "guest-amd64")]
+    {
+        (flags & !0x3c000) | ((flags & 0xc000) << 2) | ((flags & 0x30000) >> 2)
+    }
+    #[cfg(not(feature = "guest-amd64"))]
+    {
+        flags
+    }
+}
 impl RuntimeInfo {
     fn cpuinfo(&self) -> Vec<u8> {
         use std::fmt::Write;
@@ -978,16 +989,26 @@ impl RuntimeInfo {
         let mut text = String::new();
         for cpu in 0..self.cpu_count.max(1) {
             writeln!(text, "processor\t: {cpu}").unwrap();
-            writeln!(text, "model name\t: Trames AArch64").unwrap();
-            writeln!(
-                text,
-                "BogoMIPS\t: {}.{:02}",
-                hundredths / 100,
-                hundredths % 100
-            )
-            .unwrap();
-            writeln!(text, "Features\t: {}", self.cpu_features).unwrap();
-            text.push_str("CPU implementer\t: 0x00\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n");
+            #[cfg(feature = "guest-amd64")]
+            {
+                // Virtual topology/counter values describe the guest, not the
+                // physical host. ISA selection is compiled into this crate.
+                writeln!(text, "vendor_id\t: TramesVMMCPU\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Trames AMD64\nstepping\t: 0\ncpu MHz\t\t: 0.000\ncache size\t: 0 KB\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {cpu}\ncpu cores\t: {}\napicid\t\t: {cpu}\ninitial apicid\t: {cpu}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 0\nwp\t\t: yes", self.cpu_count.max(1), self.cpu_count.max(1)).unwrap();
+                writeln!(text, "flags\t\t: {}\nbogomips\t: {}.{:02}\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 47 bits virtual\npower management:\n", self.cpu_features, hundredths / 100, hundredths % 100).unwrap();
+            }
+            #[cfg(not(feature = "guest-amd64"))]
+            {
+                writeln!(text, "model name\t: Trames AArch64").unwrap();
+                writeln!(
+                    text,
+                    "BogoMIPS\t: {}.{:02}",
+                    hundredths / 100,
+                    hundredths % 100
+                )
+                .unwrap();
+                writeln!(text, "Features\t: {}", self.cpu_features).unwrap();
+                text.push_str("CPU implementer\t: 0x00\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n");
+            }
         }
         text.into_bytes()
     }
@@ -2596,7 +2617,11 @@ impl Vfs {
                     return Ok(regular(
                         format!(
                             "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n{}",
-                            fd.position, fd.flags, fd.mount_id, fd.inode, extra
+                            fd.position,
+                            proc_open_flags(fd.flags),
+                            fd.mount_id,
+                            fd.inode,
+                            extra
                         )
                         .into_bytes(),
                     ));
@@ -3629,5 +3654,31 @@ mod proc_probe_tests {
         v.chdir(b"/proc").unwrap();
         assert!(v.accesses_proc(AT_FDCWD, b"12345/status"));
         assert!(!v.accesses_proc(AT_FDCWD, b"/work/file"));
+    }
+}
+
+#[cfg(test)]
+mod guest_proc_abi_tests {
+    use super::*;
+    #[test]
+    fn proc_cpu_text_and_fd_flags_follow_the_compiled_guest_abi() {
+        let info = RuntimeInfo {
+            cpu_count: 2,
+            ..Default::default()
+        };
+        let text = String::from_utf8(info.cpuinfo()).unwrap();
+        assert!(text.contains("processor\t: 1"));
+        #[cfg(feature = "guest-amd64")]
+        {
+            assert!(text.contains("model name\t: Trames AMD64"));
+            assert!(text.contains("vendor_id"));
+            assert!(!text.contains("CPU architecture: 8"));
+            assert_eq!(proc_open_flags(0x20000 | 0x4000 | 2), 0x8000 | 0x10000 | 2);
+        }
+        #[cfg(not(feature = "guest-amd64"))]
+        {
+            assert!(text.contains("CPU architecture: 8"));
+            assert_eq!(proc_open_flags(0x20000 | 0x4000 | 2), 0x20000 | 0x4000 | 2);
+        }
     }
 }

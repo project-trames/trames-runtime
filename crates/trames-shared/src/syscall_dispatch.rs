@@ -6,11 +6,19 @@
 #[macro_export]
 macro_rules! syscall_dispatch {
     (number $number:ident, args $args:ident;
+     $(#[$attr:meta])* $vis:vis fn $name:ident<$arch:ident : $bound:path> $params:tt -> $result:ty;
+     $known_vis:vis fn $known:ident;
+     { $($arms:tt)* }) => {
+        $crate::syscall_dispatch!(@collect
+            [$number $args] [$(#[$attr])* $vis fn $name [<$arch : $bound>] $params -> $result] [$known_vis fn $known]
+            [] [] [] ; $($arms)*);
+    };
+    (number $number:ident, args $args:ident;
      $(#[$attr:meta])* $vis:vis fn $name:ident $params:tt -> $result:ty;
      $known_vis:vis fn $known:ident;
      { $($arms:tt)* }) => {
         $crate::syscall_dispatch!(@collect
-            [$number $args] [$(#[$attr])* $vis fn $name $params -> $result] [$known_vis fn $known]
+            [$number $args] [$(#[$attr])* $vis fn $name [] $params -> $result] [$known_vis fn $known]
             [] [] [] ; $($arms)*);
     };
     (@collect $ids:tt $function:tt $known:tt
@@ -34,11 +42,11 @@ macro_rules! syscall_dispatch {
             [$($patterns,)* $pattern,] [$($tests,)*] ; $($rest)*);
     };
     (@emit [$number:ident $args:ident]
-     [$(#[$attr:meta])* $vis:vis fn $name:ident $params:tt -> $result:ty]
+     [$(#[$attr:meta])* $vis:vis fn $name:ident [$($generics:tt)*] $params:tt -> $result:ty]
      [$known_vis:vis fn $known:ident]
      [$($body:tt)*] [$($patterns:pat,)*] [$($tests:expr,)*]) => {
         $(#[$attr])*
-        $vis fn $name $params -> $result {
+        $vis fn $name $($generics)* $params -> $result {
             match $number { $($body)* }
         }
         // Numeric guards are deliberately conservative. Repeated guarded arms
@@ -66,6 +74,40 @@ mod tests {
                 @fallback => 38,
             }
         }
+    }
+    trait Profile {
+        const BASE: u64;
+    }
+    struct First;
+    struct Second;
+    impl Profile for First {
+        const BASE: u64 = 10;
+    }
+    impl Profile for Second {
+        const BASE: u64 = 20;
+    }
+    impl Dispatcher {
+        syscall_dispatch! {
+            number number, args args;
+            fn typed<P: Profile>(&self,number:u32,args:[u64;6])->u64;
+            fn typed_recognizes;
+            {
+                1 if args[0]!=0 => P::BASE + args[0],
+                2 => P::BASE,
+                @fallback => 38,
+            }
+        }
+    }
+    #[test]
+    fn static_profile_selects_the_handler_while_recognition_remains_shared() {
+        let dispatcher = Dispatcher;
+        assert_eq!(dispatcher.typed::<First>(1, [3; 6]), 13);
+        assert_eq!(dispatcher.typed::<Second>(1, [3; 6]), 23);
+        assert_eq!(dispatcher.typed::<First>(1, [0; 6]), 38);
+        assert_eq!(dispatcher.typed::<Second>(2, [0; 6]), 20);
+        assert!(Dispatcher::typed_recognizes(1, [0; 6]));
+        assert!(Dispatcher::typed_recognizes(2, [0; 6]));
+        assert!(!Dispatcher::typed_recognizes(3, [0; 6]));
     }
     #[test]
     fn guarded_numeric_and_dynamic_entries_are_generated_with_the_actual_dispatch() {

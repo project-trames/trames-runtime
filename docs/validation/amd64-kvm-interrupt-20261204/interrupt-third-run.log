@@ -1,0 +1,7 @@
+Running as unit: trames-amd64-interrupt-20261204-003.service
+{"hardware_executed":true,"precise_monitor_stops":115,"finished_partial_saves":69,"timed_user_yields":8,"explicit_kick":true,"pre_entry_exit":true,"two_task_fp_tls":true,"resume_without_user_loss":true,"timer_and_kick_elapsed_ns":30683337,"production_session":false}
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 82ms
+CPU time consumed: 67ms
+Memory peak: 1.7M (swap: 0B)

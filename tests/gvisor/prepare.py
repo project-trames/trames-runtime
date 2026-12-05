@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Prepare pinned, unmodified C++ syscall sources; optionally build on ARM64 Linux."""
+"""Prepare pinned, unmodified C++ syscall sources; optionally cross-build for ARM64 or AMD64 Linux."""
 import argparse
 import hashlib
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import shutil
 import struct
@@ -72,6 +74,33 @@ def build_complete(record):
     return (record['build_exit_code'] == 0 and bool(record['binaries'])
             and not record['unavailable'] and not record['missing_runfiles'])
 
+def static_elf(binary, architecture):
+    data=binary.read_bytes()
+    if data[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',data,18)[0]!={'arm64':183,'amd64':62}[architecture]:
+        raise RuntimeError('ELF architecture differs from selection: '+str(binary))
+    phoff=struct.unpack_from('<Q',data,32)[0];size,count=struct.unpack_from('<HH',data,54)
+    if any(struct.unpack_from('<I',data,phoff+i*size)[0]==3 for i in range(count)):
+        raise RuntimeError('Test/helper must be statically linked: '+str(binary))
+    return data
+
+
+def compiler_record(build):
+    # The host's c++ may differ from the configured cross compiler. CMake's
+    # generated compiler description records the tool actually used.
+    descriptions = list((build/'CMakeFiles').glob('*/CMakeCXXCompiler.cmake'))
+    if len(descriptions) != 1:
+        raise RuntimeError('Expected one configured CMake C++ compiler description')
+    text = descriptions[0].read_text()
+    def field(name):
+        match = re.search(r'^set\('+name+r' "([^"\n]*)"\)', text, re.M)
+        return match[1] if match else ''
+    command = [field('CMAKE_CXX_COMPILER')]
+    if not command[0]: raise RuntimeError('CMake compiler path missing')
+    command += shlex.split(field('CMAKE_CXX_COMPILER_ARG1'))
+    return dict(command=command, version=subprocess.check_output([*command,'--version'],text=True),
+                description_sha256=sha(descriptions[0]))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
@@ -79,7 +108,9 @@ def main():
     p.add_argument('--build',action='store_true')
     p.add_argument('--jobs',type=int,default=4)
     p.add_argument('--export',type=Path)
-    p.add_argument('--expanded',action='store_true',help='Resolve all ARM64 C++ syscall targets and record build blockers')
+    p.add_argument('--expanded',action='store_true',help='Resolve all selected-architecture C++ syscall targets and record build blockers')
+    p.add_argument('--architecture', choices=['arm64','amd64'], default='arm64')
+    p.add_argument('--toolchain', type=Path)
     a=p.parse_args()
     if a.jobs<1:p.error('jobs must be positive')
     root=a.output.resolve();root.mkdir(parents=True,exist_ok=True)
@@ -104,21 +135,23 @@ def main():
     args=['cmake','-S',str(HERE),'-B',str(root/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',
           '-DGVISOR_SOURCE='+str(root/'source'),'-DABSL_SOURCE='+str(names['abseil']),
           '-DGTEST_SOURCE='+str(names['googletest']),'-DBENCHMARK_SOURCE='+str(names['benchmark'])]
+    if a.toolchain: args.append("-DCMAKE_TOOLCHAIN_FILE="+str(a.toolchain.resolve()))
+    args.append("-DGVISOR_ARCHITECTURE="+a.architecture)
     manifest = None
     if a.expanded:
         from build_graph import generate
-        manifest = generate(root/'source', root/'graph')
+        manifest = generate(root/'source', root/'graph', a.architecture)
         args.append('-DGVISOR_EXPANDED_GRAPH='+str(root/'graph/expanded.cmake'))
     subprocess.run(args,check=True)
     from run import SUITES
     build_exit_code = 0
     if manifest:
         targets=[s['target'] for s in manifest['suites']]+[s.get('build_target',s['target']) for s in manifest['runfiles'] if 'target' in s]
-        result=subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target',*targets,'--','-k','0'])
+        result=subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target',*targets,'gvisor_peer_fixture','--','-k','0'])
         build_exit_code = result.returncode
         suites=[s['name'] for s in manifest['suites']]
     else:
-        subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target']+[s+'_test' for s in SUITES],check=True)
+        subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target']+[s+'_test' for s in SUITES]+['gvisor_peer_fixture'],check=True)
         suites=SUITES
     records=[]
     if a.export:a.export.mkdir(parents=True,exist_ok=True)
@@ -127,24 +160,27 @@ def main():
         binary=root/'build'/(suite+'_test')
         if not binary.is_file():
             unavailable.append(suite);continue
-        data=binary.read_bytes()
-        if data[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',data,18)[0]!=183:raise RuntimeError('Expected little-endian ARM64 ELF')
-        phoff=struct.unpack_from('<Q',data,32)[0];size,count=struct.unpack_from('<HH',data,54)
-        if any(struct.unpack_from('<I',data,phoff+i*size)[0]==3 for i in range(count)):raise RuntimeError('Test must be statically linked')
+        data=static_elf(binary,a.architecture)
         records.append(dict(suite=suite,sha256=sha(binary),bytes=len(data)))
         if a.export:shutil.copy2(binary,a.export/binary.name)
+    peer = root/'build/peer-fixture'
+    if not peer.is_file(): raise RuntimeError('Peer fixture build missing')
+    static_elf(peer,a.architecture)
+    peer_record = dict(sha256=sha(peer), source_sha256=sha(HERE/'peer-fixture.c'), bytes=peer.stat().st_size)
+    if a.export: shutil.copy2(peer,a.export/'peer-fixture')
     runfiles, missing_runfiles = collect_runfiles(root, manifest, a.export)
-    record=dict(schema_version=2, architecture='arm64', selected_suites=list(suites),
-                build_exit_code=build_exit_code, unavailable=unavailable,
+    record=dict(schema_version=2, architecture=a.architecture, selected_suites=list(suites),
+                build_exit_code=build_exit_code, unavailable=unavailable, peer_fixture=peer_record,
                 runfiles=runfiles, missing_runfiles=missing_runfiles,
-                expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=subprocess.check_output(['c++','--version'],text=True),binaries=records)
+                expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=compiler_record(root/'build'),binaries=records)
+    if a.toolchain: record['toolchain_sha256'] = sha(a.toolchain.resolve())
     record['selection_complete'] = build_complete(record)
     (root/'build-record.json').write_text(json.dumps(record,indent=2)+'\n')
     if a.export:
         shutil.copy2(root/'build-record.json',a.export.parent/'build-record.json')
         if manifest:
             shutil.copy2(root/'graph/expanded.json',a.export.parent/'expanded.json')
-    print('Built',len(records),'static ARM64 syscall binaries')
+    print('Built',len(records),'static '+a.architecture+' syscall binaries')
     if not record['selection_complete']:
         print('Incomplete build; see build-record.json for exit status, missing tests and runfiles')
         return 1

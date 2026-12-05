@@ -24,6 +24,7 @@ class EvidenceTests(unittest.TestCase):
         path=self.root/'result.xml';path.write_text('<testsuites><testsuite>'+body+'</testsuite></testsuites>');return path
     def test_watchdog_allows_intentional_wait_and_preserves_suite_override(self):
         args = argparse.Namespace(timeout=20, suite_timeouts={})
+        self.assertEqual(watchdog(args, 'packet_socket_dgram', 'BasicCookedPacketTest.WrongType'), 90)
         self.assertEqual(watchdog(args, 'ppoll', 'PpollTest.SignalMaskBlocksSignal'), 45)
         self.assertEqual(watchdog(args, 'ppoll', 'PpollTest.SignalMaskAllowsSignal'), 20)
         self.assertEqual(watchdog(args, 'vfork', 'VforkTest.ParentStopsUntilChildExecves'), 40)

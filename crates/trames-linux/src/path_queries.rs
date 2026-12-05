@@ -50,7 +50,11 @@ pub(super) fn prepare_output(
                 Err(error) => return Some(Err(error)),
             };
             let stat = if path.is_empty() && a[3] & 0x1000 != 0 {
-                q.stat_fd(a[0] as u32)
+                if a[0] as i32 == AT_FDCWD {
+                    q.stat_at(AT_FDCWD, b".", false)
+                } else {
+                    q.stat_fd(a[0] as u32)
+                }
             } else {
                 q.stat_at(a[0] as i32, &path, a[3] & 0x100 != 0)
             };
@@ -100,12 +104,53 @@ pub(super) fn dirent_count(raw: u64) -> usize {
         count.min(crate::MAX_WRITE)
     }
 }
+/// Both LP64 layouts have align8(20 + strlen(name)) bytes per entry. Keep
+/// cookies and record lengths intact, converting before the OFD commits.
+#[derive(Clone, Copy)]
+pub enum DirentLayout {
+    Native,
+    #[cfg(feature = "guest-amd64")]
+    Legacy,
+}
+impl DirentLayout {
+    pub(crate) fn from_args(a: [u64; 6]) -> Self {
+        #[cfg(feature = "guest-amd64")]
+        if a[3] == 1 {
+            return Self::Legacy;
+        }
+        let _ = a;
+        Self::Native
+    }
+    pub(crate) fn encode(self, bytes: &mut [u8]) {
+        #[cfg(feature = "guest-amd64")]
+        if matches!(self, Self::Legacy) {
+            let mut start = 0;
+            while start < bytes.len() {
+                let len =
+                    u16::from_le_bytes(bytes[start + 16..start + 18].try_into().unwrap()) as usize;
+                let kind = bytes[start + 18];
+                bytes.copy_within(start + 19..start + len, start + 18);
+                bytes[start + len - 1] = kind;
+                start += len;
+            }
+        }
+        let _ = bytes;
+    }
+}
 pub(super) fn copy_dirents(
     memory: &mut impl CpuMemory,
     base: u64,
+    layout: DirentLayout,
 ) -> impl FnMut(usize, &[u8]) -> Result<()> + '_ {
     move |offset, bytes| {
         let address = base.checked_add(offset as u64).ok_or(Errno(14))?;
+        #[cfg(feature = "guest-amd64")]
+        if matches!(layout, DirentLayout::Legacy) {
+            let mut bytes = bytes.to_vec();
+            layout.encode(&mut bytes);
+            return memory.write(address, &bytes).map_err(|_| Errno(14));
+        }
+        let _ = layout;
         memory.write(address, bytes).map_err(|_| Errno(14))
     }
 }
@@ -117,8 +162,12 @@ pub(super) fn call(
 ) -> Option<Result<u64>> {
     match number {
         61 => Some(
-            q.getdents_to(a[0] as u32, dirent_count(a[2]), copy_dirents(memory, a[1]))?
-                .map(|bytes| bytes.len() as u64),
+            q.getdents_to(
+                a[0] as u32,
+                dirent_count(a[2]),
+                copy_dirents(memory, a[1], DirentLayout::from_args(a)),
+            )?
+            .map(|bytes| bytes.len() as u64),
         ),
         62 => Some(q.seek_fd(a[0] as u32, a[1] as i64, a[2] as u32)),
         27 => {

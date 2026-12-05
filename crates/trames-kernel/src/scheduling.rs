@@ -5,6 +5,10 @@ use std::sync::{
     Arc,
 };
 
+/// Existing fair ready-queue handoff interval. This is a cooperative quantum,
+/// not a host real-time deadline; the syscall and executor share its value.
+pub const FAIR_QUANTUM_NS: u64 = 250_000;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Authority {
     pub uid: u32,

@@ -1,0 +1,31 @@
+--- original/fault.cc
++++ diagnostic/fault.cc
+@@ -65,7 +65,7 @@
+     if (exit_file != nullptr) {
+       ASSERT_THAT(unlink(exit_file), SyscallSucceeds());
+     }
+-    exit(0);
++    exit(::testing::Test::HasFailure() ? 1 : 0);
+   }
+ }
+ 
+@@ -84,6 +84,9 @@
+ #endif
+ 
+ TEST(FaultTest, InRange) {
++  // Let the parent finish the original case and emit complete GTest XML.
++  // The child's original handler assertions determine its exit status.
++  ASSERT_EXIT({
+   // Reset the signal handler to do nothing so that it doesn't freak out
+   // the test runner when we fire an alarm.
+   struct sigaction sa = {};
+@@ -93,6 +96,9 @@
+   ASSERT_THAT(sigaction(SIGSEGV, &sa, nullptr), SyscallSucceeds());
+ 
+   Fault();
++
++    _exit(126);  // Fault must reach the original handler, never return.
++  }, ::testing::ExitedWithCode(0), "");
+ }
+ 
+ }  // namespace

@@ -28,16 +28,20 @@ fn install(
     if bytes.len() > limit {
         return Err(Error::Invalid("Xwayland executable too large"));
     }
-    trames_elf::load_with_interpreter(&bytes, trames_memory::DEFAULT_MEMORY_LIMIT, |path| {
-        if path != MUSL_LOADER {
-            return Err(trames_elf::ElfError::Invalid(
-                "unexpected Xwayland interpreter",
-            ));
-        }
-        vfs.executable(path)
-            .map_err(|e| trames_elf::ElfError::Interpreter(e.0))
-    })
-    .map_err(|_| Error::Invalid("invalid AArch64 Xwayland executable"))?;
+    trames_elf::load_with_interpreter_for::<crate::SelectedAbi>(
+        &bytes,
+        trames_memory::DEFAULT_MEMORY_LIMIT,
+        |path| {
+            if path != MUSL_LOADER {
+                return Err(trames_elf::ElfError::Invalid(
+                    "unexpected Xwayland interpreter",
+                ));
+            }
+            vfs.executable(path)
+                .map_err(|e| trames_elf::ElfError::Interpreter(e.0))
+        },
+    )
+    .map_err(|_| Error::Invalid("invalid Xwayland executable for selected guest ABI"))?;
     crate::vulkan::replace_mode(vfs, path, &bytes, 0o755)
 }
 
@@ -45,9 +49,16 @@ fn install(
 mod tests {
     use super::*;
     fn executable() -> Vec<u8> {
+        use trames_elf::GuestAbi;
         let mut b = vec![0u8; 132];
         b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-        for (at, n) in [(16, 2u16), (18, 183), (52, 64), (54, 56), (56, 1)] {
+        for (at, n) in [
+            (16, 2u16),
+            (18, crate::SelectedAbi::ELF_MACHINE),
+            (52, 64),
+            (54, 56),
+            (56, 1),
+        ] {
             b[at..at + 2].copy_from_slice(&n.to_le_bytes());
         }
         for (at, n) in [(20, 1u32), (64, 1), (68, 5), (128, 0xd65f03c0)] {
@@ -113,5 +124,29 @@ mod tests {
         assert!(!install_xwayland_launcher(&mut bytes.as_slice(), &mut vfs).unwrap());
         assert_eq!(vfs.executable(b"/usr/bin/trames-xwayland").unwrap(), bytes);
         assert!(install_xwayland_native(&mut bytes.as_slice(), &mut vfs).unwrap());
+    }
+
+    #[test]
+    fn xwayland_installers_reject_other_guest_isa_without_replacing_files() {
+        use trames_elf::GuestAbi;
+        let mut vfs = Vfs::default();
+        let bytes = executable();
+        install_xwayland_launcher(&mut bytes.as_slice(), &mut vfs).unwrap();
+        install_xwayland_native(&mut bytes.as_slice(), &mut vfs).unwrap();
+        let mut other = bytes.clone();
+        let machine = if crate::SelectedAbi::ELF_MACHINE == 62 {
+            183u16
+        } else {
+            62u16
+        };
+        other[18..20].copy_from_slice(&machine.to_le_bytes());
+        assert!(install_xwayland_launcher(&mut other.as_slice(), &mut vfs).is_err());
+        assert!(install_xwayland_native(&mut other.as_slice(), &mut vfs).is_err());
+        for path in [
+            b"/usr/bin/trames-xwayland".as_slice(),
+            b"/usr/libexec/trames/Xwayland-native",
+        ] {
+            assert_eq!(vfs.executable(path).unwrap(), bytes);
+        }
     }
 }

@@ -1080,6 +1080,7 @@ impl Socket {
         match &self.backend {
             SocketBackend::Virtual(s) => s.last_packet_ns(),
             SocketBackend::Hybrid(s) => s.last_packet_ns(),
+            SocketBackend::Packet(s) => s.last_packet_ns(),
             _ => Err(NetError(25)),
         }
     }

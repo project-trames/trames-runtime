@@ -285,6 +285,7 @@ impl Dispatch {
         );
         job.pending_cpu = p.pending_cpu.take();
         job.futex2 = p.futex2.take();
+        job.context_calls = std::mem::take(&mut p.context_calls);
         job.pending_accounted = job.pending_cpu.is_some();
         if matches!(job.pending_cpu, Some(SliceOutcome::Syscall { .. })) {
             if let Some(entry) = p.seccomp_entry.take() {
@@ -322,9 +323,9 @@ impl Dispatch {
         if let State::Blocked(number, args) = p.state {
             if crate::structural::Call::decode(number, args).is_some() && job.pending_cpu.is_none()
             {
-                job.work.cpu.set_x(8, number as u64);
+                crate::profile::restore_number(&mut job.work.cpu, number as u64);
                 for (i, value) in args.iter().enumerate() {
-                    job.work.cpu.set_x(i, *value);
+                    crate::profile::restore_argument(&mut job.work.cpu, i, *value);
                 }
                 job.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
                 job.pending_accounted = true;

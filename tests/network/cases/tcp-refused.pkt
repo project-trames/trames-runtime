@@ -1,0 +1,6 @@
+// A matching RST during connect must report refusal, rather than success/timeout.
+0 socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++.020...0.040 connect(3, ..., ...) = -1 ECONNREFUSED (Connection refused)
++0 > S 0:0(0) <...>
++.020 < R. 0:0(0) ack 1 win 0
++.020 close(3) = 0

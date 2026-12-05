@@ -40,6 +40,15 @@ impl<'a, M: CpuMemory> Reader<'a, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for Reader<'_, M> {
+    #[inline(always)]
+    fn user_pointer(&self, address: u64) -> u64 {
+        self.memory.user_pointer(address)
+    }
+    #[inline(always)]
+    fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
+        self.memory.check_user_range(address, len)
+    }
+
     fn async_faults_possible(&self) -> bool {
         self.memory.async_faults_possible()
     }
@@ -135,6 +144,15 @@ impl<M: CpuMemory> RegistrationMemory<'_, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for RegistrationMemory<'_, M> {
+    #[inline(always)]
+    fn user_pointer(&self, address: u64) -> u64 {
+        self.memory.user_pointer(address)
+    }
+    #[inline(always)]
+    fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
+        self.memory.check_user_range(address, len)
+    }
+
     fn async_faults_possible(&self) -> bool {
         self.memory.async_faults_possible()
     }
@@ -187,6 +205,15 @@ impl<M: CpuMemory> CpuMemory for RegistrationMemory<'_, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for Capture<'_, M> {
+    #[inline(always)]
+    fn user_pointer(&self, address: u64) -> u64 {
+        self.reader.user_pointer(address)
+    }
+    #[inline(always)]
+    fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
+        self.reader.check_user_range(address, len)
+    }
+
     fn async_faults_possible(&self) -> bool {
         self.reader.async_faults_possible()
     }
@@ -583,5 +610,29 @@ impl Input {
         let reader = Reader::new(memory, &self.bytes);
         let result = file::import(number, args, &reader, scratch, self.regular, self.unsigned);
         (result, reader.fault())
+    }
+}
+
+#[cfg(test)]
+mod user_abi_tests {
+    use super::*;
+    use trames_memory::{Memory, Permissions, X86_64UserMemory};
+    #[test]
+    fn retained_reader_keeps_the_user_pointer_abi_for_strings_and_range_admission() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x1000, b"/must-not-alias\0").unwrap();
+        let user = X86_64UserMemory::new(&mut memory);
+        let bytes = Bytes::default();
+        let reader = Reader::new(&user, &bytes);
+        assert_eq!(
+            crate::Linux::path(&reader, 0x1000),
+            Ok(b"/must-not-alias".to_vec())
+        );
+        assert_eq!(
+            crate::Linux::path(&reader, 0xab00_0000_0000_1000),
+            Err(Errno(14))
+        );
+        assert!(reader.check_user_range(1 << 47, 1).is_err());
     }
 }

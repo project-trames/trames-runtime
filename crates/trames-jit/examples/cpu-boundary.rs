@@ -2,7 +2,7 @@
 //! CPU-only microbenchmarks. SVC measures backend exits and simulated returns,
 //! not Linux syscall handlers, Android/JNI, end-to-end apps or device latency.
 use std::{hint::black_box, time::Instant};
-use trames_engine::{Cpu as Backend, SliceOutcome};
+use trames_engine::SliceOutcome;
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
 fn memory(words: &[u32]) -> Memory {
@@ -16,7 +16,11 @@ fn memory(words: &[u32]) -> Memory {
     memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
     memory
 }
-fn measure<C: Backend>(words: &[u32], syscalls: bool, continuation: bool) -> (u128, u64) {
+fn measure<C: trames_engine::Aarch64Cpu>(
+    words: &[u32],
+    syscalls: bool,
+    continuation: bool,
+) -> (u128, u64) {
     let mut memory = memory(words);
     let mut cpu = C::new(if continuation { 0x1008 } else { 0x1000 }, 0);
     let mut engine = C::Engine::default();
@@ -52,7 +56,7 @@ fn measure<C: Backend>(words: &[u32], syscalls: bool, continuation: bool) -> (u1
     samples.sort_unstable();
     (samples[samples.len() / 2], black_box(checksum))
 }
-fn countdown<C: Backend>(flags: bool) -> (u128, u64, C::Engine) {
+fn countdown<C: trames_engine::Aarch64Cpu>(flags: bool) -> (u128, u64, C::Engine) {
     let mut words = vec![0x91000400; 31];
     words.extend_from_slice(if flags {
         &[0xf1000421, 0x54fffc01, 0xd4000001]
@@ -86,7 +90,7 @@ fn countdown<C: Backend>(flags: bool) -> (u128, u64, C::Engine) {
     (samples[samples.len() / 2], black_box(cpu.x(0)), engine)
 }
 
-fn memory_loop<C: Backend>(mut engine: C::Engine) -> (u128, u64, C::Engine) {
+fn memory_loop<C: trames_engine::Aarch64Cpu>(mut engine: C::Engine) -> (u128, u64, C::Engine) {
     let mut memory = memory(&[
         0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0xd4000001,
     ]);

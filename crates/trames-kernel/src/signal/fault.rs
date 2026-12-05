@@ -11,7 +11,16 @@ pub struct Fault {
 impl Fault {
     /// The original thread inbox owns precise synchronous fault information.
     /// Keep the same forced-fault policy for solo and source executors.
+    #[inline]
     pub fn queue(self, actions: &Actions, mask: u64, inbox: &Inbox) -> bool {
+        self.queue_for::<crate::GuestAbi>(actions, mask, inbox)
+    }
+    pub fn queue_for<A: trames_execution::GuestAbi>(
+        self,
+        actions: &Actions,
+        mask: u64,
+        inbox: &Inbox,
+    ) -> bool {
         let Self {
             signal,
             code,
@@ -25,7 +34,7 @@ impl Fault {
             signal,
             Info {
                 code,
-                fault: Some(address & 0x00ffffffffffffff),
+                fault: Some(address & A::FAULT_ADDRESS_MASK),
                 ..Default::default()
             },
         );
@@ -68,6 +77,9 @@ impl Signals {
     /// asynchronous signal of the same number, as the existing runtime does.
     pub fn force_fault(&mut self, fault: Fault) -> bool {
         fault.queue(&self.actions, self.mask, &self.io.inbox)
+    }
+    pub fn force_fault_for<A: trames_execution::GuestAbi>(&mut self, fault: Fault) -> bool {
+        fault.queue_for::<A>(&self.actions, self.mask, &self.io.inbox)
     }
     pub fn select(&self, stopped: bool, defer_handlers: bool) -> Option<(u32, bool)> {
         if self.pending_bits() & (1 << 8) != 0 {
@@ -128,7 +140,11 @@ mod tests {
         .queue(&actions, 0, &task.inbox));
         assert_eq!(task.next_delivery(u64::MAX), Some((11, false)));
         let info = task.inbox.peek(11).unwrap();
-        assert_eq!((info.code, info.fault), (2, Some(0x3456)));
+        #[cfg(not(feature = "guest-amd64"))]
+        let expected_address = 0x3456;
+        #[cfg(feature = "guest-amd64")]
+        let expected_address = 0xab00000000003456;
+        assert_eq!((info.code, info.fault), (2, Some(expected_address)));
         assert_eq!(task.process().peek(11).unwrap().code, 77);
         task.process().enqueue(9, Info::default()).unwrap();
         assert_eq!(task.next_delivery(u64::MAX), Some((9, true)));

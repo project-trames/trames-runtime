@@ -1,0 +1,18 @@
+Running as unit: trames-signalfd-exec-long-20261204.service
+Note: Google Test filter = Signalfd.ReadDuringExecveInOtherProcess
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from Signalfd
+[ RUN      ] Signalfd.ReadDuringExecveInOtherProcess
+[       OK ] Signalfd.ReadDuringExecveInOtherProcess (20007 ms)
+[----------] 1 test from Signalfd (20017 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (20031 ms total)
+[  PASSED  ] 1 test.
+Failed to match any benchmarks against regex: .
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+Service runtime: 20.399s
+CPU time consumed: 40.242s
+Memory peak: 44.7M (swap: 0B)
