@@ -1367,7 +1367,12 @@ impl CpuMemory for View {
         // A View has normalized even file-backed sources into complete page
         // storage; read_fragment cannot fault or invoke another backing read.
         let (frame, offset) = self.reached(address, 4, Access::Execute)?;
-        let count = if frame.permissions.write || self.hardware_mode || self.userfaults_active() {
+        let hardware_bytes = self.hardware_mode
+            && frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| !page.owns_private_storage());
+        let count = if frame.permissions.write || hardware_bytes || self.userfaults_active() {
             1
         } else {
             words.len().min((PAGE_SIZE as usize - offset) / 4)
@@ -1392,7 +1397,7 @@ impl CpuMemory for View {
         ]))
     }
     fn instruction_sharing_identity(&self, address: u64) -> Option<(u64, u64, u64)> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.userfaults_active() {
             return None;
         }
         let frame = self.frame(address, Access::Execute).ok()?;
@@ -1403,6 +1408,9 @@ impl CpuMemory for View {
             (frame.bytes.identity, 0)
         } else {
             let page = frame.bytes.mutable()?;
+            // Hardware mode describes the View, not every physical page. Code
+            // still in ordinary storage retains its original byte observer;
+            // actual hardware/external storage remains ineligible below.
             if !page.owns_private_storage() {
                 return None;
             }

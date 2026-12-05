@@ -193,10 +193,14 @@ fn run_inner(
                 } else {
                     let batch =
                         compile_batch_mode(&engine.native.cache, memory, pc, &words, linked, fast);
-                    // Publishing may rotate the pool. Clear private pointers
-                    // before any old generation can be released.
-                    engine.native.ibtc.clear();
-                    engine.native.cache.publish_batch(batch)
+                    // Pin the old generation through publication (including
+                    // failure), then discard IBTC pointers only if it rotated.
+                    let old = engine.native.cache.generation();
+                    let result = engine.native.cache.publish_batch(batch);
+                    if !Arc::ptr_eq(&old, &engine.native.cache.generation()) {
+                        engine.native.ibtc.clear();
+                    }
+                    result
                 }
             }
         };
@@ -496,6 +500,7 @@ mod tests {
                     translated: 0,
                     links: vec![],
                     body: 0,
+                    loop_entry: None,
                 },
             }])
             .unwrap();

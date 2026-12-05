@@ -13,6 +13,7 @@ pub struct Link {
     pub target: u64,
     pub call: bool,
     pub miss: usize,
+    pub condition: Option<(u32, u32)>,
 }
 struct Cold {
     at: usize,
@@ -125,6 +126,7 @@ fn slot(a: &mut Assembler, flow: &mut Flow, target: u64, call: bool) {
         target,
         call,
         miss: 0,
+        condition: None,
     });
 }
 fn call(a: &mut Assembler, flow: &mut Flow, target: u64, next: u64) {
@@ -195,11 +197,31 @@ pub fn control(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, retired: 
             }
         };
         let target = pc.wrapping_add((sign((word >> 5) & ((1 << bits) - 1), bits) * 4) as u64);
-        let branch = a.position();
-        a.emit(0);
-        direct(a, flow, next, false);
-        a.patch_branch(branch, a.position(), template, bits, 5);
-        direct(a, flow, target, target <= pc);
+        if flow.fast {
+            // Poll before the guest condition, preserving its NZCV and PC on
+            // interruption. A local target becomes one native conditional jump.
+            if target <= pc {
+                safepoint(a, flow, Some(pc));
+            }
+            let load = a.position();
+            a.emit(0);
+            a.emit(0);
+            a.emit(0);
+            flow.links.push(Link {
+                load,
+                target,
+                call: false,
+                miss: 0,
+                condition: Some((template, bits)),
+            });
+            direct(a, flow, next, false);
+        } else {
+            let branch = a.position();
+            a.emit(0);
+            direct(a, flow, next, false);
+            a.patch_branch(branch, a.position(), template, bits, 5);
+            direct(a, flow, target, target <= pc);
+        }
     } else if matches!(word & 0xfffffc1f, 0xd61f0000 | 0xd63f0000 | 0xd65f0000) {
         account(a, retired + 1);
         let rn = read(a, ((word >> 5) & 31) as u8, false, 16);

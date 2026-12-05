@@ -786,8 +786,8 @@ fn resident_hardware_pages_survive_calls_fallbacks_and_unrelated_host_borrows() 
     if trames_memory::host_mapping_granule() != 4096 {
         return;
     }
-    // Two hot pages, an ordinary unsupported UMULH, then one syscall.
-    let words = [0xf9400002, 0x9bc47c63, 0xf9400025, 0xd4000001];
+    // Two hot pages, an unsupported NZCV read, then one syscall.
+    let words = [0xf9400002, 0xd53b4203, 0xf9400025, 0xd4000001];
     let mut m = memory(&words);
     m.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
     m.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
@@ -989,4 +989,107 @@ fn present_dynamic_code_epoch_keeps_links_and_invalidates_on_rewrite() {
             engine.stats
         );
     }
+}
+
+#[test]
+fn zero_blocks_long_multiply_and_vector_initialization_match_reference() {
+    for rn in [0, 12, 18, 31] {
+        for address in [0x2401, 0x2fff, 0x4000, 0x400000000] {
+            let mut state = initial();
+            if rn != 31 {
+                state.registers[rn] = address;
+            }
+            compare_with_data(&[0xd50b7420 | rn as u32, 0xd4000001], &state, 100, true);
+        }
+    }
+    for word in [
+        0xd53b00e0, 0x4f00041f, 0x0f00040c, 0x4e010c20, 0x4e080d9f, 0x9b217c00, 0x9bab7c04,
+        0x9bba7f85, 0x9bce7c41, 0x9b40b5ae,
+    ] {
+        compare(&[word, 0xd4000001], &initial(), 100);
+    }
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn cooperative_direct_edges_and_carried_memory_base_preserve_full_state() {
+    let cases = [
+        vec![
+            0xf9400022, 0x91000442, 0xf9000022, 0xf1000400, 0x54ffff81, 0xd4000001,
+        ],
+        vec![0xf100058c, 0xb5ffffec, 0xd4000001],
+        vec![0xf100058c, 0x3707ffec, 0xd4000001],
+        // Unresolved AL/NV must not be inverted into a fallthrough edge.
+        vec![0x5404000e, 0xd4000001],
+        vec![0x5404000f, 0xd4000001],
+    ];
+    for words in cases {
+        let mut a = memory(&words);
+        let mut b = memory(&words);
+        a.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+        b.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+        let mut state = initial();
+        state.registers[0] = 8;
+        state.registers[1] = 0x2000;
+        state.registers[12] = 4;
+        let mut cpu = Cpu::default();
+        cpu.restore_architectural_state(&state);
+        let mut reference = trames_interpreter::Cpu::default();
+        reference.restore_architectural_state(&state);
+        let actual = cpu.run_cooperative(&mut Engine::default(), &mut a, u64::MAX);
+        let expected = reference.run_slice(&mut b, 1000);
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected),
+            "{words:x?}"
+        );
+        assert_eq!(
+            cpu.architectural_state(),
+            reference.architectural_state(),
+            "{words:x?}"
+        );
+        assert_eq!(a.read_array::<8>(0x2000), b.read_array::<8>(0x2000));
+    }
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn hardware_view_retains_ordinary_code_proofs_and_rejects_actual_hardware_bytes() {
+    use trames_memory::{Access, CpuMemory, FastmemAllocator};
+    let mut memory = memory(&[0x91000400, 0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    view.fetch_u32(0x1000).unwrap();
+    assert!(view.instruction_sharing_identity(0x1000).is_some());
+    let mut words = [0; 2];
+    assert_eq!(view.fetch_instruction_words(0x1000, &mut words).unwrap(), 2);
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    let mut engine = Engine::default();
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    assert_eq!(cpu.x(0), 1);
+    let allocation = FastmemAllocator::default().allocate(0).unwrap();
+    let (storage, _) = unsafe {
+        view.export_hardware_page(0x1000, Access::Read, |bytes| Ok(allocation.page(0, bytes)))
+    }
+    .unwrap();
+    assert!(view.instruction_sharing_identity(0x1000).is_none());
+    assert_eq!(view.fetch_instruction_words(0x1000, &mut words).unwrap(), 1);
+    storage.begin_host_access();
+    unsafe {
+        storage.pointer().cast::<u32>().write(0x91000800);
+    }
+    storage.end_host_access();
+    cpu.set_pc(0x1000);
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    assert_eq!(cpu.x(0), 3);
 }

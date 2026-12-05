@@ -1,0 +1,7 @@
+{
+  "Cargo.toml": "51b4d8dfb149c260afa798ed76e1553eeb0a58c38e53fa7e6242f66bc6638cb0",
+  "Cargo.lock": "725c9dd78eaaa27348a658f45e0db6dc04b06b6e91370b08fa1f02043982f0c5",
+  "examples/host-cost-app.rs": "2c583ee0f2e034bebc970029be6dba97a9ac154af78c4c6940e1caa582adc699",
+  "src/lib.rs": "639601cc9606d140ca7d95a5a8fc769d17d350298eefa79973c5fe39daf1c188",
+  "src/application.rs": "98106a4574b50e2853b50475ba04424415c4d9e71cd08848e3bf56e66b2d8a1f"
+}

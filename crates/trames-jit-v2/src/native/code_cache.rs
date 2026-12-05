@@ -76,7 +76,7 @@ struct Publication {
     _owner: Arc<Chunk>,
 }
 #[derive(Default)]
-struct Generation {
+pub(super) struct Generation {
     publications: Mutex<Vec<Arc<Publication>>>,
 }
 pub struct Block {
@@ -121,6 +121,9 @@ pub fn aligned_bytes(words: &[u32]) -> usize {
 impl Cache {
     pub fn reset(&self) {
         *self.pool.lock().unwrap() = Pool::default();
+    }
+    pub fn generation(&self) -> Arc<Generation> {
+        self.pool.lock().unwrap().generation.clone()
     }
     pub fn active(&self, pc: u64) -> Option<Arc<Block>> {
         self.pool.lock().unwrap().active.get(&pc).cloned()
@@ -226,17 +229,77 @@ impl Cache {
         let mut entries = Vec::with_capacity(compiled.len());
         let mut faults = Vec::new();
         let mut links = Vec::new();
+        let mut local = HashMap::new();
+        let mut at = 0;
+        for block in &compiled {
+            let start = target as usize + at;
+            local.insert(block.pc, (start + block.translation.body, start));
+            at += aligned_bytes(&block.translation.words);
+        }
         for block in compiled {
             let mut translation = block.translation;
             for link in &translation.links {
+                let instruction = target as usize + cursor + link.load * 4;
+                let resolved = local.get(&link.target).copied().or_else(|| {
+                    pool.active
+                        .get(&link.target)
+                        .map(|b| (b.entry, b.call_entry))
+                });
+                if let Some((entry, call_entry)) = resolved {
+                    let entry = if link.target == block.pc && !link.call {
+                        translation
+                            .loop_entry
+                            .map_or(entry, |hot| target as usize + cursor + hot)
+                    } else {
+                        entry
+                    };
+                    let (from, to, bits, template) = if let Some((template, bits)) = link.condition
+                    {
+                        (instruction, entry, bits, template)
+                    } else if link.call {
+                        (instruction + 4, call_entry, 26, 0x94000000)
+                    } else {
+                        (instruction, entry, 26, 0x14000000)
+                    };
+                    let delta = to as i64 - from as i64;
+                    if delta % 4 == 0
+                        && (-(1i64 << (bits + 1))..(1i64 << (bits + 1))).contains(&delta)
+                    {
+                        let count = if link.condition.is_some() { 3 } else { 2 };
+                        translation.words[link.load..link.load + count].fill(0xd503201f);
+                        translation.words[link.load + usize::from(link.call)] = template
+                            | (((delta / 4) as u32 & ((1 << bits) - 1))
+                                << if bits == 26 { 0 } else { 5 });
+                        continue;
+                    }
+                }
                 let slot = unsafe { chunk.base.as_ptr().add(CODE + pool.link_used) } as usize;
                 pool.link_used += 8;
-                let instruction = target as usize + cursor + link.load * 4;
+                let load = link.load + usize::from(link.condition.is_some());
+                if let Some((template, _)) = link.condition {
+                    // Unresolved/out-of-range conditional edge: invert the
+                    // original condition over its LDR/BR pair. CB/TB use bit24.
+                    let inverse = template
+                        ^ if template & 0xff000010 == 0x54000000 {
+                            1
+                        } else {
+                            1 << 24
+                        };
+                    translation.words[link.load] = if template & 0xff00001e == 0x5400000e {
+                        0xd503201f // AL and NV both mean always, not inverse predicates.
+                    } else {
+                        inverse | (3 << 5)
+                    };
+                    translation.words[load + 1] = 0xd61f0220;
+                }
                 let mut relocation = super::asm::Assembler::new();
-                relocation.literal(super::asm::reg(17), slot as i64 - instruction as i64);
-                translation.words[link.load] = relocation.words[0];
-                // SAFETY: fresh aligned RW slot, exclusively initialized before
-                // this code publication. No RX byte is patched after exposure.
+                relocation.literal(
+                    super::asm::reg(17),
+                    slot as i64 - (target as usize + cursor + load * 4) as i64,
+                );
+                translation.words[load] = relocation.words[0];
+                // Fresh slots and all immediate relocations are written before
+                // RX publication. No executable byte is patched afterwards.
                 unsafe {
                     (slot as *mut AtomicUsize)
                         .write(AtomicUsize::new(target as usize + cursor + link.miss));
@@ -244,6 +307,23 @@ impl Cache {
                 links.push((link.target, slot, link.call));
             }
             let block_bytes = std::mem::size_of_val(translation.words.as_slice());
+            #[cfg(feature = "profile-fallbacks")]
+            {
+                use std::io::Write;
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(format!("/tmp/perf-{}.map", std::process::id()))
+                    .and_then(|mut file| {
+                        writeln!(
+                            file,
+                            "{:x} {:x} jit2_{:x}",
+                            target as usize + cursor,
+                            block_bytes,
+                            block.pc
+                        )
+                    });
+            }
             // All relocations are block-relative or Context-relative. Moving
             // the intact block changes neither branch nor constant semantics.
             unsafe {
@@ -375,6 +455,60 @@ unsafe fn invalidate_instruction(start: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn appending_preserves_generation_but_pool_rotation_replaces_it() {
+        let cache = Cache::default();
+        cache.publish_batch(vec![sample(1, false)]).unwrap();
+        let old = cache.generation();
+        cache.publish_batch(vec![sample(2, false)]).unwrap();
+        assert!(Arc::ptr_eq(&old, &cache.generation()));
+        {
+            let mut pool = cache.pool.lock().unwrap();
+            pool.chunks = LIMIT / CHUNK;
+            pool.used = CODE;
+        }
+        cache.publish_batch(vec![sample(3, false)]).unwrap();
+        assert!(!Arc::ptr_eq(&old, &cache.generation()));
+    }
+    #[test]
+    fn self_edge_is_immediate_and_memory_loop_skips_only_its_proved_preheader() {
+        let source = vec![0xf9400022, 0x91000442, 0xf9000022, 0xf1000400, 0x54ffff81];
+        let translation = super::super::emit::compile_execution(0x1000, &source, true, true);
+        let hot = translation.loop_entry.expect("carried x1 base");
+        let body = translation.body;
+        let branch = translation
+            .links
+            .iter()
+            .find(|l| l.target == 0x1000)
+            .unwrap()
+            .load;
+        let cache = Cache::default();
+        let block = cache
+            .publish_batch(vec![Compiled {
+                pc: 0x1000,
+                source,
+                translation,
+            }])
+            .unwrap();
+        let start = block.entry - body;
+        let word = unsafe { *((start + branch * 4) as *const u32) };
+        assert_eq!(word & 0xff00001f, 0x54000001);
+        let delta = super::super::emit::sign((word >> 5) & 0x7ffff, 19) * 4;
+        assert_eq!(
+            (start + branch * 4).wrapping_add_signed(delta as isize),
+            start + hot
+        );
+        let pointer = super::super::emit::compile_execution(
+            0x2000,
+            &[0xf9400000, 0xf1000421, 0x54ffffc1],
+            true,
+            true,
+        );
+        assert!(
+            pointer.loop_entry.is_none(),
+            "loaded pointer changes its own base"
+        );
+    }
     fn sample(id: u64, fault: bool) -> Compiled {
         let value = (id & 65535) as u32;
         let words = if fault {
@@ -406,6 +540,7 @@ mod tests {
                 translated: 1,
                 links: vec![],
                 body: 0,
+                loop_entry: None,
             },
         }
     }

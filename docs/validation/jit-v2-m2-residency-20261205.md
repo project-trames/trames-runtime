@@ -2,6 +2,9 @@
 
 2026-12-05 (Asia/Hong_Kong), following runtime `2fc87cd3`.
 
+Follow-up: [slab ownership, immediate links and profiled hot paths](jit-v2-m2-hotpaths-20261205.md).
+The measurements below remain this historical checkpoint.
+
 The 3,677,216-byte gzip workload now takes **233.957 ms / 1.869× native**, down
 from the prior checkpoint's 5,201.117 ms / 42.076×. Outputs remain identical.
 This fixes the Arena lifecycle regression; it does **not** pass the full M2

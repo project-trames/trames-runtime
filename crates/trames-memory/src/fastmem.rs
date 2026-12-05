@@ -8,7 +8,7 @@ use std::{
 
 #[path = "fastmem_storage.rs"]
 mod storage;
-pub use storage::{FastmemAllocation, FastmemMapping, FastmemStorage};
+pub use storage::{FastmemAllocation, FastmemAllocator, FastmemMapping, FastmemStorage};
 
 const GUARD: usize = 65536;
 const BUDGET: usize = 128 * 1024 * 1024 * 1024;

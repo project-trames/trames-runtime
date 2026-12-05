@@ -8,6 +8,10 @@ pub fn step(
     memory: &mut impl CpuMemory,
     retired: &mut u64,
 ) -> Option<SliceOutcome> {
+    #[cfg(feature = "profile-fallbacks")]
+    if let Ok(word) = memory.fetch_u32(cpu.inner.pc) {
+        *engine.fallbacks.entry((cpu.inner.pc, word)).or_default() += 1;
+    }
     match cpu.inner.step(memory) {
         Ok(trames_interpreter::Event::Continue) => {
             *retired += 1;

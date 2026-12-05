@@ -3,7 +3,7 @@
 //! borrow gate. Other CpuMemory providers retain their original entry loans.
 //! Ordinary generated loads/stores perform no lock, copy or metadata update.
 use std::{collections::HashMap, sync::Arc};
-use trames_memory::{Access, FastmemAllocation, FastmemMapping, FastmemStorage, HardwarePageInfo};
+use trames_memory::{Access, FastmemAllocator, FastmemMapping, FastmemStorage, HardwarePageInfo};
 struct Resident {
     mapping: Arc<FastmemMapping>,
     info: Vec<HardwarePageInfo>,
@@ -18,6 +18,7 @@ pub struct Arena {
     writers: Vec<PageWriter>,
     resident: HashMap<u64, Resident>,
     version: Option<(u64, u64, u64)>,
+    allocator: FastmemAllocator,
 }
 impl Arena {
     pub fn new() -> std::io::Result<Self> {
@@ -27,6 +28,7 @@ impl Arena {
             writers: Vec::new(),
             resident: HashMap::new(),
             version: None,
+            allocator: FastmemAllocator::default(),
         })
     }
     pub fn base(&self) -> Option<usize> {
@@ -109,6 +111,7 @@ impl Arena {
     }
     pub fn leave_view(&mut self) {
         self.resident.clear();
+        self.allocator.clear();
         self.version = None;
     }
     pub fn sync(&mut self, view: &mut trames_memory::parallel::View) {
@@ -120,6 +123,7 @@ impl Arena {
         if let Some(old) = self.version {
             if old.0 != now.0 {
                 self.resident.clear();
+                self.allocator.clear();
             } else {
                 let ranges = view
                     .hardware_mapping_ranges(old.1)
@@ -175,7 +179,7 @@ impl Arena {
                 view.export_hardware_page_with_mapping(
                     guest + offset as u64,
                     access,
-                    |bytes| match allocation.get_or_init(FastmemAllocation::new) {
+                    |bytes| match allocation.get_or_init(|| self.allocator.allocate(guest)) {
                         Ok(allocation) => Ok(allocation.page(offset, bytes)),
                         Err(error) => Err(error.clone()),
                     },

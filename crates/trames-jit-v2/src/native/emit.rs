@@ -38,9 +38,11 @@ pub struct Translation {
     pub translated: usize,
     pub links: Vec<super::flow::Link>,
     pub body: usize,
+    pub loop_entry: Option<usize>,
 }
 struct MemorySite {
     instruction: usize,
+    instruction_count: usize,
     bounds: Option<(usize, u8)>,
     split: Option<usize>,
     pc: u64,
@@ -55,6 +57,34 @@ pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation 
     compile_execution(pc, source_words, linked, false)
 }
 pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool) -> Translation {
+    let mut uses = [0usize; 32];
+    if linked
+        && fast
+        && source_words.last().is_some_and(|&word| {
+            control_successors(word, pc.wrapping_add((source_words.len() as u64 - 1) * 4))
+                .contains(&pc)
+        })
+    {
+        for &word in source_words {
+            if let Some(op) = MemoryOp::decode(word) {
+                if !op.vector && !op.pair && !op.zero && !op.register && !op.writeback {
+                    uses[op.rn] += 1;
+                }
+            }
+        }
+    }
+    let base = (0..32)
+        .max_by_key(|&rn| uses[rn])
+        .filter(|&rn| uses[rn] != 0);
+    compile_loop(pc, source_words, linked, fast, base)
+}
+fn compile_loop(
+    pc: u64,
+    source_words: &[u32],
+    linked: bool,
+    fast: bool,
+    base: Option<usize>,
+) -> Translation {
     let mut a = Assembler::new();
     a.counted = !fast;
     if linked {
@@ -69,6 +99,26 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
     let mut sites = Vec::new();
     let mut terminated = false;
     let mut base_cache = BaseCache::default();
+    let mut preheader_bounds = None;
+    if let Some(base) = base {
+        let rn = read(&mut a, base as u8, true, 30);
+        a.extract(
+            reg(16),
+            reg(rn),
+            super::fastmem::ARENA_BITS,
+            56 - super::fastmem::ARENA_BITS,
+        );
+        preheader_bounds = Some(a.position());
+        a.emit(0);
+        a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
+        a.add(reg(30), reg(27), reg(16));
+        base_cache = BaseCache {
+            base: Some(base),
+            arena_prefix: true,
+        };
+    }
+    let hot = a.position() * 4;
+    let mut loop_entry = None;
     let mut fp_loaded = false;
     let mut successors = Vec::new();
     let mut translated = 0;
@@ -79,6 +129,12 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
         } else {
             control(&mut a, word, here, retired)
         } {
+            // The normal entry establishes x30 once. Only a self-backedge
+            // whose emitted body still carries that exact base proof may skip
+            // it; all incoming edges and fault resumes use the normal entry.
+            if base.is_some() && base_cache.base == base {
+                loop_entry = Some(hot);
+            }
             translated += 1;
             successors = control_successors(word, here);
             terminated = true;
@@ -111,7 +167,24 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
             } else if base_cache.base == Some((word & 31) as usize) {
                 base_cache.base = None;
             }
-            if vector_baseline(word) {
+            if word & 0xbfe0fc00 == 0x0e000c00
+                && (word >> 16) & 31 != 0
+                && ((word >> 16) & 31).trailing_zeros() <= 3
+                && (word & (1 << 30) != 0 || ((word >> 16) & 31).trailing_zeros() != 3)
+            {
+                if !fp_loaded {
+                    ensure_fp(&mut a);
+                    fp_loaded = true;
+                }
+                // DUP GPR: only Rn is an integer register. Normalize ignored
+                // imm5 high bits to its canonical element-size encoding.
+                let size = 1 << ((word >> 16) & 31).trailing_zeros();
+                rewrite(
+                    &mut a,
+                    (word & !0x001f0000) | (size << 16),
+                    &[source(5, false)],
+                );
+            } else if vector_baseline(word) {
                 if !fp_loaded {
                     ensure_fp(&mut a);
                     fp_loaded = true;
@@ -135,12 +208,21 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
         }
         successors.push(pc.wrapping_add(retired * 4));
     }
+    if base.is_some() && loop_entry.is_none() {
+        return compile_loop(pc, source_words, linked, fast, None);
+    }
     let mut faults = Vec::new();
+    if let Some(bounds) = preheader_bounds {
+        a.patch_branch(bounds, a.position(), 0xb5000010, 19, 5);
+        exit(&mut a, pc, abi::BAIL, 0);
+    }
     for site in sites {
-        faults.push(trames_memory::FastmemFault {
-            instruction: (site.instruction * 4) as u32,
-            recovery: (a.position() * 4) as u32,
-        });
+        for instruction in site.instruction..site.instruction + site.instruction_count {
+            faults.push(trames_memory::FastmemFault {
+                instruction: (instruction * 4) as u32,
+                recovery: (a.position() * 4) as u32,
+            });
+        }
         a.landing();
         a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
         exit(&mut a, site.pc, abi::MEMORY, site.retired);
@@ -161,6 +243,7 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
         translated,
         links: links.links,
         body,
+        loop_entry,
     }
 }
 
@@ -182,9 +265,25 @@ pub struct MemoryOp {
     pair: bool,
     vector: bool,
     structure: bool,
+    zero: bool,
 }
 impl MemoryOp {
     pub fn decode(word: u32) -> Option<Self> {
+        if word & !31 == 0xd50b7420 {
+            return Some(Self {
+                word,
+                write: true,
+                rn: (word & 31) as usize,
+                offset: 0,
+                register: false,
+                writeback: false,
+                post: false,
+                pair: false,
+                vector: false,
+                structure: false,
+                zero: true,
+            });
+        }
         if word & 0xbf200000 == 0x0c000000 {
             let vectors = match (word >> 12) & 15 {
                 7 => 1,
@@ -214,6 +313,7 @@ impl MemoryOp {
                 pair: false,
                 vector: true,
                 structure: true,
+                zero: false,
             });
         }
         let vector = word & (1 << 26) != 0;
@@ -250,6 +350,7 @@ impl MemoryOp {
                 pair: true,
                 vector,
                 structure: false,
+                zero: false,
             });
         }
         let mut size = word >> 30;
@@ -297,9 +398,13 @@ impl MemoryOp {
             pair: false,
             vector,
             structure: false,
+            zero: false,
         })
     }
     pub fn address(self, cpu: &trames_interpreter::Cpu) -> u64 {
+        if self.zero {
+            return cpu.x(self.rn) & 0x00ff_ffff_ffff_ffc0;
+        }
         let base = if self.rn == 31 {
             cpu.sp()
         } else {
@@ -326,6 +431,9 @@ impl MemoryOp {
         base.wrapping_add(offset) & 0x00ff_ffff_ffff_ffff
     }
     fn emit(self, a: &mut Assembler, pc: u64, retired: u64, cache: &mut BaseCache) -> MemorySite {
+        if self.zero {
+            return self.emit_zero(a, pc, retired, cache);
+        }
         if self.structure {
             return self.emit_structure(a, pc, retired, cache);
         }
@@ -382,6 +490,7 @@ impl MemoryOp {
         }
         MemorySite {
             instruction,
+            instruction_count: 1,
             bounds,
             split: None,
             pc,
@@ -457,6 +566,7 @@ impl MemoryOp {
         }
         MemorySite {
             instruction,
+            instruction_count: 1,
             bounds: Some((bounds, 30)),
             split: None,
             pc,
@@ -479,6 +589,40 @@ impl MemoryOp {
             4
         } else {
             self.word >> 30
+        }
+    }
+    fn emit_zero(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+    ) -> MemorySite {
+        *cache = BaseCache::default();
+        let rn = read(a, self.rn as u8, false, 30);
+        a.extract(
+            reg(16),
+            reg(rn),
+            super::fastmem::ARENA_BITS,
+            56 - super::fastmem::ARENA_BITS,
+        );
+        let bounds = a.position();
+        a.emit(0);
+        a.extract(reg(16), reg(rn), 6, super::fastmem::ARENA_BITS - 6);
+        a.emit(0x8b000000 | (16 << 16) | (6 << 10) | (27 << 5) | 30);
+        // Guest DCZID is fixed at 64 bytes. Alignment keeps all four stores
+        // inside one guest page; every store has its own registered recovery.
+        let instruction = a.position();
+        for pair in 0..4 {
+            a.emit(0xa9007fdf | ((pair * 2) << 15));
+        }
+        MemorySite {
+            instruction,
+            instruction_count: 4,
+            bounds: Some((bounds, 16)),
+            split: None,
+            pc,
+            retired,
         }
     }
     fn emit_structure(
@@ -521,6 +665,7 @@ impl MemoryOp {
         }
         MemorySite {
             instruction,
+            instruction_count: 1,
             bounds: Some((bounds, 16)),
             split: Some(split),
             pc,
@@ -603,6 +748,7 @@ impl MemoryOp {
         }
         MemorySite {
             instruction,
+            instruction_count: 1,
             bounds: Some((bounds, 16)),
             split: Some(split),
             pc,
@@ -853,19 +999,31 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
         && (sf != 0 || (word >> 10) & 63 != 3)
     {
         rewrite(a, word, &[dest(false), source(5, false)]);
-    } else if word & 0x7fe00000 == 0x1b000000 {
-        // This mask fixes op54=0 AND op31=0. Both o0 values are the baseline
-        // MADD/MSUB forms for W/X; long/high multiplies remain interpreter work.
-        rewrite(
-            a,
-            word,
-            &[
-                dest(false),
-                source(5, false),
-                source(16, false),
-                source(10, false),
-            ],
-        );
+    } else if word & 0x7f000000 == 0x1b000000 {
+        let op = (word >> 21) & 7;
+        if op == 0 || sf != 0 && matches!(op, 1 | 5) {
+            rewrite(
+                a,
+                word,
+                &[
+                    dest(false),
+                    source(5, false),
+                    source(16, false),
+                    source(10, false),
+                ],
+            );
+        } else if sf != 0 && matches!(op, 2 | 6) && word & (1 << 15) == 0 {
+            // High multiply ignores Ra. Canonicalize it before host execution.
+            rewrite(
+                a,
+                word | (31 << 10),
+                &[dest(false), source(5, false), source(16, false)],
+            );
+        } else {
+            return false;
+        }
+    } else if word & !31 == 0xd53b00e0 {
+        constant_destination(a, (word & 31) as u8, 4); // guest DCZID_EL0
     } else if matches!(
         word & !31,
         0xd53bd040 | 0xd53bd0a0 | 0xd51bd040 | 0xd51bd0a0
@@ -951,10 +1109,11 @@ fn vector_baseline(word: u32) -> bool {
     matches!(
         word & 0xffa0fc00,
         0x1e200800 | 0x1e201800 | 0x1e202800 | 0x1e203800
-    ) || matches!(
-        word & 0xbfe0fc00,
-        0x0e208400 | 0x2e208400 | 0x0e201c00 | 0x0ea01c00 | 0x2e201c00
-    )
+    ) || matches!(word & !31, 0x4f000400 | 0x0f000400)
+        || matches!(
+            word & 0xbfe0fc00,
+            0x0e208400 | 0x2e208400 | 0x0e201c00 | 0x0ea01c00 | 0x2e201c00
+        )
 }
 
 #[cfg(test)]
@@ -984,7 +1143,7 @@ mod tests {
         }
     }
     #[test]
-    fn multiply_selector_matrix_only_admits_baseline_madd_msub() {
+    fn multiply_selector_matrix_rejects_reserved_size_op_and_sub_combinations() {
         for sf in 0..2 {
             for op54 in 0..4 {
                 for op31 in 0..8 {
@@ -1001,7 +1160,15 @@ mod tests {
                                 | 15;
                             let mut a = Assembler::new();
                             let admitted = plain(&mut a, word, 0x1000);
-                            assert_eq!(admitted, op54 == 0 && op31 == 0, "{word:08x}");
+                            assert_eq!(
+                                admitted,
+                                op54 == 0
+                                    && (op31 == 0
+                                        || sf == 1
+                                            && (matches!(op31, 1 | 5)
+                                                || matches!(op31, 2 | 6) && o0 == 0)),
+                                "{word:08x}"
+                            );
                             if !admitted {
                                 assert!(a.words.is_empty());
                             }

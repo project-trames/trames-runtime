@@ -8,6 +8,8 @@ repository.workspace = true
 
 [features]
 default = []
+# Diagnostic builds only; no histogram or extra fetch in ordinary execution.
+profile-fallbacks = []
 # Android production / matching-ISA Linux development only. Apple and x86
 # compile the interpreter adapter even when a workspace enables this feature.
 native-aarch64 = ["trames-memory/native-code"]

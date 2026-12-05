@@ -38,6 +38,8 @@ pub struct Engine {
     interrupt: Option<Arc<Stop>>,
     deadline: Option<std::time::Instant>,
     statistics: bool,
+    #[cfg(feature = "profile-fallbacks")]
+    fallbacks: std::collections::HashMap<(u64, u32), u64>,
     pub stats: Stats,
     #[cfg(all(
         feature = "native-aarch64",
@@ -298,6 +300,15 @@ impl Backend for Cpu {
             self.run_parallel(engine, memory, budget)
         } else {
             self.run_cooperative(engine, memory, u64::MAX)
+        }
+    }
+}
+
+#[cfg(feature = "profile-fallbacks")]
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for (&(pc, word), &count) in &self.fallbacks {
+            eprintln!("JIT2_FALLBACK {pc:x} {word:08x} {count}");
         }
     }
 }

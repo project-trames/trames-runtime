@@ -1,0 +1,52 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 1K of event 'cpu-clock:u'
+# Event count (approx.): 1598598597
+#
+# Overhead  Symbol  Shared Object  IPC  [IPC Coverage]
+# ........  .................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................  .................  ....................
+#
+  8.20%  [.] jit2_4006ff70  [JIT] tid 2171323  -  -  
+  7.26%  [.] jit2_4006ffa0  [JIT] tid 2171323  -  -  
+  5.51%  [.] <std::hash::random::DefaultHasher as core::hash::Hasher>::write  host-cost-app  -  -  
+  5.39%  [.] <trames_memory::parallel::page::MutablePage>::copy_read  host-cost-app  -  -  
+  5.13%  [.] <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&u64>  host-cost-app  -  -  
+  5.07%  [.] <trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>  host-cost-app  -  -  
+  4.76%  [.] <trames_memory::parallel::View>::reached  host-cost-app  -  -  
+  4.76%  [.] jit2_4006ff80  [JIT] tid 2171323  -  -  
+  2.82%  [.] <trames_memory::parallel::View>::read_fragment  host-cost-app  -  -  
+  2.44%  [.] <trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop  host-cost-app  -  -  
+  2.38%  [.] <trames_memory::parallel::page::MutablePage>::raw_lock  host-cost-app  -  -  
+  2.25%  [.] jit2_4006fddc  [JIT] tid 2171323  -  -  
+  2.07%  [.] <trames_memory::parallel::ConcurrentPage>::load  host-cost-app  -  -  
+  1.94%  [.] __aarch64_ldclr8_rel  host-cost-app  -  -  
+  1.88%  [.] jit2_4006fe80  [JIT] tid 2171323  -  -  
+  1.63%  [.] jit2_4006fe98  [JIT] tid 2171323  -  -  
+  1.25%  [.] jit2_4006f4b8  [JIT] tid 2171323  -  -  
+  1.13%  [.] jit2_4006fe70  [JIT] tid 2171323  -  -  
+  1.13%  [.] trames_memory::mmu::fault::handle  host-cost-app  -  -  
+  1.06%  [.] jit2_4006fe70  [JIT] tid 2171323  -  -  
+  1.06%  [.] jit2_4006ff98  [JIT] tid 2171323  -  -  
+  0.94%  [.] jit2_4006f6ec  [JIT] tid 2171323  -  -  
+  0.94%  [.] jit2_4006fe90  [JIT] tid 2171323  -  -  
+  0.88%  [.] jit2_4006fe70  [JIT] tid 2171323  -  -  
+  0.81%  [.] jit2_4006ffec  [JIT] tid 2171323  -  -  
+  0.75%  [.] __aarch64_ldset8_acq  host-cost-app  -  -  
+  0.75%  [.] jit2_4006fdac  [JIT] tid 2171323  -  -  
+  0.69%  [.] miniz_oxide::inflate::core::decompress_fast  host-cost-app  -  -  
+  0.63%  [.] jit2_4006fe90  [JIT] tid 2171323  -  -  
+  0.63%  [.] jit2_4006ff68  [JIT] tid 2171323  -  -  
+  0.56%  [.] <trames_memory::parallel::View>::frame_slow  host-cost-app  -  -  
+  0.56%  [.] jit2_4006f4d8  [JIT] tid 2171323  -  -  
+  0.56%  [.] jit2_4006fddc  [JIT] tid 2171323  -  -  
+  0.56%  [.] jit2_4007039c  [JIT] tid 2171323  -  -  
+  0.56%  [.] sha2::sha256::compress256  host-cost-app  -  -  
+  0.50%  [.] jit2_20006903c  [JIT] tid 2171323  -  -  
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#
