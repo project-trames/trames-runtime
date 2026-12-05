@@ -39,6 +39,15 @@ add_compile_definitions(_GNU_SOURCE)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/include/tools/cpp/runfiles")
 configure_file("${GVISOR_SOURCE}/tools/cpp/runfiles/runfiles_src.h" "${CMAKE_CURRENT_BINARY_DIR}/include/tools/cpp/runfiles/runfiles.h" COPYONLY)
 include_directories("${CMAKE_CURRENT_BINARY_DIR}/include" "${GVISOR_SOURCE}" "${ABSL_SOURCE}" "${GTEST_SOURCE}/googletest/include" "${GTEST_SOURCE}/googlemock/include" "${BENCHMARK_SOURCE}/include")
+# A fixture peer is separate from every original test ELF. Use the configured
+# cross compiler in C mode; no build-host helper binary enters the guest.
+separate_arguments(PEER_COMPILER_FLAGS NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/peer-fixture"
+  COMMAND "${CMAKE_CXX_COMPILER}" ${PEER_COMPILER_FLAGS} -x c -std=c11 -O2 -static
+          "${CMAKE_CURRENT_SOURCE_DIR}/peer-fixture.c" -o "${CMAKE_CURRENT_BINARY_DIR}/peer-fixture"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/peer-fixture.c" VERBATIM)
+add_custom_target(gvisor_peer_fixture DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/peer-fixture")
+
 if(GVISOR_EXPANDED_GRAPH)
   include("${GVISOR_EXPANDED_GRAPH}")
   return()

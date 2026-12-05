@@ -78,11 +78,16 @@ def suite_flags(suite):
     # fixture otherwise skips all setgid cases on a single-group rootfs.
     return ['--groups=0,1'] if suite == 'setgid' else []
 
+PEER_SUITES = {'bind_external', 'connect_external', 'pipe_external', 'ping_socket'}
+
+def fixture_binary(suite):
+    return ['/opt/gvisor/peer-fixture', suite] if suite in PEER_SUITES else []
+
 def guest_binary(suite):
     # The TUN/TAP fixtures own 10.0.0.1/24 and use .2 as the remote peer.
     # Run in an empty netns, matching the native harness, to avoid eth0's subnet.
     prefix = ['/usr/bin/unshare', '-n'] if suite == 'tuntap' else []
-    return [*prefix, '/opt/gvisor/' + suite + '_test']
+    return [*prefix, *fixture_binary(suite), '/opt/gvisor/' + suite + '_test']
 
 def guest_test_work(suite):
     if suite == 'memfd':
@@ -302,6 +307,8 @@ def reuse_rows(args, plan):
 # These upstream cases include a deliberate wait. Allow it to finish and
 # leave time for guest startup and XML export.
 UPSTREAM_WAIT_TIMEOUTS = {
+    # Original negative-readiness assertion deliberately polls for 60 seconds.
+    'packet_socket_dgram': {'BasicCookedPacketTest.WrongType': 90},
     # Thirty execs race four readers; this exceeds 20s on the bounded AMD64 host.
     'signalfd': {'Signalfd.ReadDuringExecveInOtherProcess': 90},
     # These native alarm tests deliberately wait 20s; Restart closes its pipe

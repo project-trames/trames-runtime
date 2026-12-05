@@ -137,11 +137,11 @@ def main():
     build_exit_code = 0
     if manifest:
         targets=[s['target'] for s in manifest['suites']]+[s.get('build_target',s['target']) for s in manifest['runfiles'] if 'target' in s]
-        result=subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target',*targets,'--','-k','0'])
+        result=subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target',*targets,'gvisor_peer_fixture','--','-k','0'])
         build_exit_code = result.returncode
         suites=[s['name'] for s in manifest['suites']]
     else:
-        subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target']+[s+'_test' for s in SUITES],check=True)
+        subprocess.run(['cmake','--build',str(root/'build'),'--parallel',str(a.jobs),'--target']+[s+'_test' for s in SUITES]+['gvisor_peer_fixture'],check=True)
         suites=SUITES
     records=[]
     if a.export:a.export.mkdir(parents=True,exist_ok=True)
@@ -156,9 +156,13 @@ def main():
         if any(struct.unpack_from('<I',data,phoff+i*size)[0]==3 for i in range(count)):raise RuntimeError('Test must be statically linked')
         records.append(dict(suite=suite,sha256=sha(binary),bytes=len(data)))
         if a.export:shutil.copy2(binary,a.export/binary.name)
+    peer = root/'build/peer-fixture'
+    if not peer.is_file(): raise RuntimeError('Peer fixture build missing')
+    peer_record = dict(sha256=sha(peer), source_sha256=sha(HERE/'peer-fixture.c'), bytes=peer.stat().st_size)
+    if a.export: shutil.copy2(peer,a.export/'peer-fixture')
     runfiles, missing_runfiles = collect_runfiles(root, manifest, a.export)
     record=dict(schema_version=2, architecture=a.architecture, selected_suites=list(suites),
-                build_exit_code=build_exit_code, unavailable=unavailable,
+                build_exit_code=build_exit_code, unavailable=unavailable, peer_fixture=peer_record,
                 runfiles=runfiles, missing_runfiles=missing_runfiles,
                 expanded=bool(manifest), inputs=spec,kernel=os.uname().release,compiler=compiler_record(root/'build'),binaries=records)
     if a.toolchain: record['toolchain_sha256'] = sha(a.toolchain.resolve())

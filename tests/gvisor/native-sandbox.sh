@@ -41,6 +41,10 @@ if test "$suite" = socket_ipv4_udp_unbound_external_networking || test "$suite" 
     ip -6 route add default dev eth0
     ip -6 route add ff00::/8 dev lo metric 16
 fi
+if test "$suite" = ping_socket; then
+    # This procfs and sysctl belong only to the fresh test network namespace.
+    echo '0 65535' > "$root/proc/sys/net/ipv4/ping_group_range"
+fi
 # An outer chroot makes Linux reject CLONE_NEWUSER in otherwise valid tests.
 # Change the mount root instead, then detach the inherited host tree before
 # executing any test code. All operations remain in the mapped user namespace.
@@ -53,6 +57,9 @@ exec /bin/sh -ec '/bin/busybox umount -l /.old-root; /bin/busybox rmdir /.old-ro
     unset TEST_ON_GVISOR GVISOR_SAVE_TEST
     export GVISOR_PLATFORM_SUPPORT=32BIT:TRUE,ALIGNMENT_CHECK:TRUE,INT3:TRUE,VSYSCALL:TRUE,MULTIPROCESS:TRUE
     if test "$1" = concurrency; then export GVISOR_PLATFORM_SUPPORT=MULTIPROCESS:TRUE; fi
-    shift
+    suite=$1; shift
+    case "$suite" in
+        bind_external|connect_external|pipe_external|ping_socket) exec /opt/gvisor/peer-fixture "$suite" "$@" ;;
+    esac
     exec "$@"
 ' native-gvisor "$suite" "$@"

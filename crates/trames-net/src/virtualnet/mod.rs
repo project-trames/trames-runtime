@@ -200,6 +200,7 @@ struct Node {
     filter_rx: Port,
     gateway_rx: Port,
     registry: Vec<Weak<SocketMeta>>,
+    icmp_identifiers: BTreeMap<u16, Vec<Weak<SocketMeta>>>,
     detached: Vec<DetachedTcp>,
     links: [LinkStats; 2],
     configuration_revision: u64,
@@ -654,6 +655,7 @@ fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
         filter_rx: Port::default(),
         gateway_rx: Port::default(),
         registry: Vec::new(),
+        icmp_identifiers: BTreeMap::new(),
         detached: Vec::new(),
         links: [LinkStats::default(); 2],
         configuration_revision: u64::MAX,
@@ -2107,6 +2109,14 @@ impl Drop for Socket {
             n.dirty = true;
             let mut state = self.state.borrow_mut();
             state.release_tcp_bind(&mut n.tcp_binds);
+            if self.kind == 3 {
+                if let Some(bound) = state.bound {
+                    if let Some(owners) = n.icmp_identifiers.get_mut(&bound.port()) {
+                        owners.retain(|owner| owner.as_ptr() != Arc::as_ptr(&self.meta));
+                        if owners.is_empty() { n.icmp_identifiers.remove(&bound.port()); }
+                    }
+                }
+            }
             if state.udp_readable.is_some() {
                 n.udp_readers.remove(&state.udp_bind_order);
             }
@@ -2757,6 +2767,34 @@ mod shared_lifetime_tests {
             assert_eq!(group[0].shutdown(0), Err(NetError(107)));
             assert!(readers[0].0.ready());
         }
+    }
+
+    #[test]
+    fn ping_identifiers_ignore_udp_range_wrap_and_retire_the_original_binding() {
+        let fabric = Fabric::new().unwrap();
+        let net = fabric.environment(2, NetworkMode::Full).unwrap();
+        net.set_port_range(65534, 65535);
+        net.0.ephemeral_port.set(65535);
+        let first = net.socket(2, 2, 1).unwrap();
+        first.ensure_bound().unwrap();
+        assert_eq!(first.local_addr().unwrap().port(), 65535);
+        let second = net.socket(2, 2, 1).unwrap();
+        second.ensure_bound().unwrap();
+        assert_eq!(second.local_addr().unwrap().port(), 1);
+        net.0.ephemeral_port.set(1);
+        let third = net.socket(2, 2, 1).unwrap();
+        third.ensure_bound().unwrap();
+        assert_eq!(third.local_addr().unwrap().port(), 2);
+        let replacement = net.socket(2, 2, 1).unwrap();
+        assert_eq!(replacement.bind("0.0.0.0:1".parse().unwrap()), Err(NetError(98)));
+        drop(second);
+        replacement.bind("0.0.0.0:1".parse().unwrap()).unwrap();
+        let v6 = net.socket(10, 2, 58).unwrap();
+        v6.bind("[::]:1".parse().unwrap()).unwrap();
+        drop((first, third, replacement, v6));
+        assert!(fabric.0.borrow().nodes[&net.0.key].icmp_identifiers.is_empty());
+        let sockets: Vec<_> = (0..1025).map(|_| net.socket(2, 2, 1).unwrap()).collect();
+        assert_eq!(sockets.len(), 1025);
     }
 
     #[test]

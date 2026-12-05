@@ -69,14 +69,17 @@ fn complete_network_graph_is_shared_and_concurrent_creation_has_one_quota() {
     shared::<Socket>();
     shared::<Fabric>();
     let fabric = Fabric::new().unwrap();
-    let network = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+    let mut network = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+    const LIMIT: usize = 128;
+    Arc::get_mut(&mut network.1).expect("unpublished namespace").socket_count =
+        Arc::new(crate::socket_quota::Quota::with_limit(LIMIT));
     let ready = Barrier::new(9);
     let release = Barrier::new(9);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             let (network, ready, release) = (&network, &ready, &release);
             scope.spawn(move || {
-                let sockets: Vec<_> = (0..crate::GUEST_SOCKET_LIMIT / 8 + 1)
+                let sockets: Vec<_> = (0..LIMIT / 8 + 1)
                     .filter_map(|_| match network.socket(2, 2, 0) {
                         Ok(s) => Some(s),
                         Err(e) => {
@@ -94,7 +97,7 @@ fn complete_network_graph_is_shared_and_concurrent_creation_has_one_quota() {
         let live = network.live_sockets();
         let saturated = matches!(network.socket(2, 2, 0), Err(NetError(24)));
         release.wait();
-        assert_eq!(live, crate::GUEST_SOCKET_LIMIT);
+        assert_eq!(live, LIMIT);
         assert!(saturated);
     });
     assert_eq!(network.live_sockets(), 0);

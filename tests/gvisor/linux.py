@@ -20,7 +20,7 @@ import time
 
 from chunks import Progress, xml_rows
 from integrity import audit
-from run import (SINGLE_CASE_SUITES, TRACEE_WAIT, UPSTREAM_WAIT_TIMEOUTS, classify,
+from run import (PEER_SUITES, SINGLE_CASE_SUITES, TRACEE_WAIT, UPSTREAM_WAIT_TIMEOUTS, classify,
                  digest, execute, guest_binary, guest_wrapper, save, suite_flags)
 
 HERE = Path(__file__).resolve().parent
@@ -56,7 +56,7 @@ def main():
     p.add_argument('--memory-mib', type=int, default=512)
     p.add_argument('--resume', action='store_true')
     p.add_argument('--test-on-gvisor', action='store_true')
-    p.add_argument('--case-filter')
+    p.add_argument('--case-filter', help='Colon-separated fnmatch patterns for explicit diagnostic selection')
     p.add_argument('--retry-failed-from', type=Path, help='Retry only nonpassing/non-skipped cases from a complete matching run')
     a = p.parse_args()
     if a.platform == 'kvm' and not a.runner: p.error('KVM requires --runner')
@@ -68,7 +68,7 @@ def main():
     out.mkdir(parents=True, exist_ok=a.resume)
     logs = out/'logs'; logs.mkdir(exist_ok=a.resume); logs.chmod(0o777)
     selected = set(a.suites.split(',')) if a.suites else None
-    suites = [dict(name=g['suite'], sha256=g['sha256'], cases=[c for c in g['enabled'] if not a.case_filter or fnmatch.fnmatchcase(c,a.case_filter)])
+    suites = [dict(name=g['suite'], sha256=g['sha256'], cases=[c for c in g['enabled'] if not a.case_filter or any(fnmatch.fnmatchcase(c,pattern) for pattern in a.case_filter.split(':'))])
               for g in inventory['groups'] if g['enabled'] and (selected is None or g['suite'] in selected)]
     if not suites or selected and selected != {s['name'] for s in suites}: raise ValueError('Invalid/empty selection')
     if a.retry_failed_from:
@@ -90,6 +90,8 @@ def main():
                 native_isolation='user uid/gid 0..65535 -> host 1000000..1065535; private root; fresh mount,pid,net,ipc,uts',
                 chunk_size=1 if a.platform == 'native' else a.chunk_size,
                 blocked_targets=integrity['blocked_targets'],
+                peer_fixture_sha256=digest(binaries/'peer-fixture') if any(s['name'] in PEER_SUITES for s in suites) else None,
+                peer_scope='independent_guest_processes_no_host_passthrough' if a.platform=='kvm' else 'independent_native_processes',
                 runner_sha256=digest(a.runner.resolve()) if a.runner else None)
     if a.resume and json.loads((out/'plan.json').read_text()) != plan: raise ValueError('Resume plan differs')
     save(out/'plan.json', plan)
@@ -110,6 +112,7 @@ def main():
             shutil.copytree(rootfs, fixture, symlinks=True)
             (fixture/'opt/gvisor').mkdir(parents=True)
             shutil.copytree(binaries/'runfiles', fixture/'opt/gvisor/runfiles', symlinks=True)
+            if any(s['name'] in PEER_SUITES for s in suites): shutil.copy2(binaries/'peer-fixture',fixture/'opt/gvisor/peer-fixture')
         def attempt(suite, cases):
             nonlocal serial
             if not cases: return

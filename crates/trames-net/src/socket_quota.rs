@@ -8,7 +8,10 @@ use std::sync::{
 type Result<T> = std::result::Result<T, NetError>;
 
 /// Packet-stack endpoints are allocated on demand and do not reserve BSD descriptors.
-pub const GUEST_SOCKET_LIMIT: usize = 1024;
+// Guest packet endpoints consume guest resource state, not scarce host BSD
+// descriptors. Keep the namespace ceiling aligned with the default guest FD
+// budget so protocol exhaustion can occur before an unrelated 1,024 cap.
+pub const GUEST_SOCKET_LIMIT: usize = 1 << 20;
 pub(crate) struct Quota<const LIMIT: usize = MAX_SOCKETS> {
     live: AtomicUsize,
     limit: usize,

@@ -67,6 +67,8 @@ def audit(binaries, inventory=None):
             errors.append('Missing/unreadable artifact: ' + identity + ': ' + str(error))
     for entry in record['binaries']:
         check(binaries/(entry['suite']+'_test'), entry['suite'], entry['sha256'])
+    if 'peer_fixture' in record:
+        check(binaries/'peer-fixture','peer-fixture',record['peer_fixture']['sha256'])
     helpers = {row['path']: row for row in record.get('runfiles', [])}
     names(record.get('runfiles', []), 'path', 'Runfile record')
     required = names(graph['runfiles'], 'path', 'Graph runfiles') if graph else set(helpers)
