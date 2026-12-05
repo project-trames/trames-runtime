@@ -138,5 +138,77 @@
         "multi_core": 4582
       }
     }
+  },
+  "single_structures": {
+    "runtime": "402c51b33a20b150b128df3716f4694b558e89c2",
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19562936",
+    "single_core": 1260,
+    "multi_core": 2187,
+    "workloads": {
+      "File Compression": {
+        "single_core": 1067,
+        "multi_core": 1672
+      },
+      "Navigation": {
+        "single_core": 1404,
+        "multi_core": 2144
+      },
+      "HTML5 Browser": {
+        "single_core": 1373,
+        "multi_core": 4066
+      },
+      "PDF Renderer": {
+        "single_core": 1165,
+        "multi_core": 570
+      },
+      "Photo Library": {
+        "single_core": 1509,
+        "multi_core": 1545
+      },
+      "Clang": {
+        "single_core": 1145,
+        "multi_core": 3948
+      },
+      "Text Processing": {
+        "single_core": 889,
+        "multi_core": 684
+      },
+      "Asset Compression": {
+        "single_core": 1637,
+        "multi_core": 6074
+      },
+      "Object Detection": {
+        "single_core": 1668,
+        "multi_core": 3787
+      },
+      "Background Blur": {
+        "single_core": 1688,
+        "multi_core": 2563
+      },
+      "Horizon Detection": {
+        "single_core": 1779,
+        "multi_core": 5596
+      },
+      "Object Remover": {
+        "single_core": 828,
+        "multi_core": 1055
+      },
+      "HDR": {
+        "single_core": 1761,
+        "multi_core": 4573
+      },
+      "Photo Filter": {
+        "single_core": 1212,
+        "multi_core": 952
+      },
+      "Ray Tracer": {
+        "single_core": 474,
+        "multi_core": 1359
+      },
+      "Structure from Motion": {
+        "single_core": 1448,
+        "multi_core": 4511
+      }
+    }
   }
 }

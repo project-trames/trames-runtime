@@ -17,10 +17,10 @@
   "host": "Lima/VZ AArch64 Linux, six vCPUs, 4 KiB host pages, 8 GiB VM RAM",
   "guest": "Debian 13, six guest CPUs, 4096 MiB memory profile",
   "final_score": {
-    "runtime": "e5d92b8d",
-    "single_core": 644,
-    "multi_core": 823,
-    "browser_url": "https://browser.geekbench.com/v6/cpu/19562870"
+    "runtime": "402c51b33a20b150b128df3716f4694b558e89c2",
+    "single_core": 1260,
+    "multi_core": 2187,
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19562936"
   },
   "final_build_profile_fallbacks": false,
   "final_build_syscall_trace": false,
@@ -160,7 +160,10 @@
     "profile_fallbacks": false,
     "syscall_trace": false,
     "code_pool_limit_bytes": 268435456,
-    "score": null,
+    "score": {
+      "single_core": 644,
+      "multi_core": 823
+    },
     "runtime": "e5d92b8d9e79965e0cec3aed7e069e1fa75410b7",
     "outcome": "completed successfully; all workloads and upload, marker 0",
     "single_core": 644,
@@ -184,8 +187,28 @@
     "apple_differential_pass": 37,
     "profile_fallbacks": false,
     "syscall_trace": false,
-    "score": null,
+    "score": {
+      "runtime": "402c51b33a20b150b128df3716f4694b558e89c2",
+      "single_core": 1260,
+      "multi_core": 2187,
+      "browser_url": "https://browser.geekbench.com/v6/cpu/19562936"
+    },
     "binary_sha256": "7d8cec52823ccdba0c670093e0924c01f2b93385d9d66f45e852d6a82ff17c77",
-    "outcome": "validated; complete unprofiled rerun pending"
+    "outcome": "completed all 32 workloads, uploaded successfully, terminal marker 0 and completed true",
+    "runtime": "402c51b33a20b150b128df3716f4694b558e89c2",
+    "product_pin": "f130406b",
+    "wall_seconds": 624.803,
+    "user_seconds": 641.933,
+    "system_seconds": 255.448,
+    "single_core_observed_seconds": 257.295,
+    "single_core_asset_observed_seconds": 18.081,
+    "multi_core_asset_observed_seconds": 10.037,
+    "observed_workloads": 32,
+    "concurrent_builds": false,
+    "perf_recording": false,
+    "debugger_attached": false,
+    "result_readback": "official result page visible through in-app browser",
+    "completed": true,
+    "guest_exit_code": 0
   }
 }

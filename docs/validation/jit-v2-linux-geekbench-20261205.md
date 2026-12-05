@@ -3,7 +3,7 @@
 Started 2026-12-05, Asia/Hong_Kong. The owner requested moving Geekbench
 debugging from Android to the existing matching-ISA AArch64 Linux VM, then
 migrating the complete audited FP/SIMD tables instead of adding individual hot
-opcodes. The first complete JIT result is **644 single-core / 823 multi-core** after the cache repairs; the same-VM native reference is **3963 / 14324**. Remaining NEON single-structure memory fallbacks are being repaired separately. These scores precede that repair.
+opcodes. The final ordinary-release JIT result is **1260 single-core / 2187 multi-core** after complete NEON single-structure admission, up from **644 / 823** after the cache repairs. Full wall time falls from **28m58.681s to 10m24.803s**. The same-VM native reference is **3963 / 14324**; the performance gates remain unmet.
 
 ## Execution and inputs
 
@@ -418,6 +418,49 @@ scoped Clippy on both platforms and Android native/profile check. Its allocation
 audit covers **3072 selector combinations**; **9792 differential cases** cover
 lanes, replication, GPR/writeback aliases, register wrap and precise faults.
 
+## Complete single-structure result — 2026-12-06
+
+Runtime **402c51b3** (product pin **f130406b**), ordinary release SHA256
+`7d8cec52823ccdba0c670093e0924c01f2b93385d9d66f45e852d6a82ff17c77`,
+completes all **32 workloads**, uploads successfully and exits with
+`LINUX_GEEKBENCH_DONE:0`; harness `completed` is true. Both `profile-fallbacks`
+and syscall tracing are disabled. There are **no concurrent builds, perf
+recordings or debugger attachments** during this run. The pristine inputs,
+CLI options, guest profile and VM are unchanged from the first complete run.
+
+The [official final result](https://browser.geekbench.com/v6/cpu/19562936),
+visibly verified through the in-app browser, reports **1260 single-core /
+2187 multi-core**. The entire 16-workload score breakdown for native and both
+JIT runs is retained in `scores.json`.
+
+| Result | Single-core | Multi-core | Wall time |
+| --- | ---: | ---: | ---: |
+| Before single structures, e5d92b8d | 644 | 823 | 28m58.681s |
+| Complete single structures, 402c51b3 | 1260 | 2187 | 10m24.803s |
+| Same-VM native reference | 3963 | 14324 | 3m53.956s |
+
+Against the first complete run, scores improve **1.96× / 2.66×** and wall time
+falls **64.1%**. Aggregate process time is **10m41.933s user + 4m15.448s
+system**, versus **29m56.803s + 42m05.142s** previously. This is one completed
+run per version, with the earlier 0.209-second diagnostic pause disclosed above;
+it is not a repeated-median acceptance measurement.
+
+The Asset Compression score changes from **60 / 48 to 1637 / 6074**
+(**27.3× / 126.5×**). Its throughput is **50.7 / 188.2 MB/s**, versus the
+native reference's **112.4 / 527.7 MB/s**. Externally observed stage duration
+falls from **363.588 to 18.081 seconds** single-core and **458.626 to 10.037
+seconds** multi-core. These stage durations include setup and benchmark
+scheduling; the official scores/throughput are the performance measures.
+Single-core total stage duration changes from **698.190 to 257.295 seconds**.
+
+The final scores remain only **31.8% / 15.3%** of native, with differing native
+and guest OS/library/memory profiles as described above. PDF Renderer, Text
+Processing and Photo Filter still scale poorly with multiple cores; the score
+table identifies follow-up targets but does not establish their causes.
+The generic instruction-family repair is validated, and full benchmark completion
+is established; **near-native performance is not achieved**. No workload address,
+ELF symbol, benchmark input or microbenchmark-specific lowering is used.
+
 ## Validation and evidence
 
 - AArch64 Linux: **43 native unit tests**, **44 differential tests**, and
@@ -446,4 +489,4 @@ histograms and the disposable Linux harness sources. Diagnostic builds enable
 `profile-fallbacks`; the final complete run disables both that feature and
 syscall tracing. The retained db55b24f retry includes a five-second perf sample and concurrent validation of the subsequent cache repair; it is diagnostic, not a clean throughput comparison. Cooperative
 `native_instructions` remains zero by design, and must not be read as an exact
-retirement count. The first full result is recorded above; the unprofiled single-structure follow-up remains pending.
+retirement count. Both complete runs and the final official scores are recorded above; all retained transcripts have result-claim credentials removed.
