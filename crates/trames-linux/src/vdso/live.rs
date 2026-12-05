@@ -124,6 +124,17 @@ impl PageBacking for Clock {
     fn parallel_versioned(&self) -> bool {
         true
     }
+    fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
+        // Fork aliases retain one fixed allocation. Atomic clock/entropy words
+        // change live bytes without changing its mapping schema or permissions.
+        Some((self.identity, 0))
+    }
+    fn parallel_commit_isolated(&self) -> bool {
+        // Unmapping/replacing this page edits only the caller's mm. The host
+        // clock writer retains its original allocation and seqlock protocol;
+        // unrelated fork peers need no mapping checkpoint or snapshot rebuild.
+        true
+    }
 }
 
 pub fn bind(
@@ -164,6 +175,56 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forked_clock_aliases_keep_independent_mapping_commit_scopes() {
+        use trames_memory::{parallel::Registry, CpuMemory};
+        let mut parent = Memory::default();
+        let base = install(&mut parent).unwrap();
+        let wall = Arc::new(AtomicU64::new(17));
+        let source = wall.clone();
+        let clock = bind(
+            &mut parent,
+            base,
+            Arc::new(move || TimeBase {
+                realtime_seconds: source.load(Ordering::Relaxed),
+                ..TimeBase::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        let mut child = parent.clone();
+        let mut registry = Registry::default();
+        let parent_view = parent.parallel_view(&mut registry).unwrap();
+        let child_view = child.parallel_view(&mut registry).unwrap();
+        assert!(
+            parent_view.commit_domains().is_empty(),
+            "a fixed read-only clock must not couple fork peers' VM operations"
+        );
+        assert!(child_view.commit_domains().is_empty());
+        wall.store(29, Ordering::Relaxed);
+        clock.refresh();
+        for view in [&parent_view, &child_view] {
+            assert_eq!(
+                view.read_array::<8>(base + DATA + 48),
+                Ok(29u64.to_le_bytes())
+            );
+            assert!(view
+                .check(base + DATA, 1, trames_memory::Access::Write)
+                .is_err());
+        }
+        drop(parent_view);
+        parent.commit_parallel().unwrap();
+        parent.unmap(base + DATA, PAGE_SIZE).unwrap();
+        parent.map(base + DATA, PAGE_SIZE, Permissions::RW).unwrap();
+        parent.write(base + DATA, &[0xa7; 64]).unwrap();
+        wall.store(31, Ordering::Relaxed);
+        clock.refresh();
+        assert_eq!(
+            child_view.read_array::<8>(base + DATA + 48),
+            Ok(31u64.to_le_bytes())
+        );
+        assert_eq!(parent.read_array::<64>(base + DATA), Ok([0xa7; 64]));
+    }
     #[test]
     fn fork_aliases_observe_refresh_without_writable_guest_pages_or_rebinding() {
         let mut memory = Memory::default();
