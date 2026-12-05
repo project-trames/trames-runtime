@@ -34,6 +34,8 @@ fn dest(sp: bool) -> Operand {
 pub struct Translation {
     pub words: Vec<u32>,
     pub faults: Vec<trames_memory::FastmemFault>,
+    pub successors: Vec<u64>,
+    pub translated: usize,
 }
 struct MemorySite {
     instruction: usize,
@@ -43,14 +45,19 @@ struct MemorySite {
 }
 pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
     let mut a = Assembler::new();
+    a.landing();
     let mut retired = 0;
     let mut sites = Vec::new();
     let mut terminated = false;
     let mut base_cache = None;
     let mut fp_loaded = false;
+    let mut successors = Vec::new();
+    let mut translated = 0;
     for (i, &word) in source_words.iter().enumerate() {
         let here = pc.wrapping_add(i as u64 * 4);
         if control(&mut a, word, here, retired) {
+            translated += 1;
+            successors = control_successors(word, here);
             terminated = true;
             break;
         }
@@ -71,9 +78,11 @@ pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
             }
         }
         retired += 1;
+        translated += 1;
     }
     if !terminated {
         exit(&mut a, pc.wrapping_add(retired * 4), abi::NEXT, retired);
+        successors.push(pc.wrapping_add(retired * 4));
     }
     let mut faults = Vec::new();
     for site in sites {
@@ -81,6 +90,7 @@ pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
             instruction: (site.instruction * 4) as u32,
             recovery: (a.position() * 4) as u32,
         });
+        a.landing();
         a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
         exit(&mut a, site.pc, abi::MEMORY, site.retired);
         if let Some(bounds) = site.bounds {
@@ -91,6 +101,8 @@ pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
     Translation {
         words: a.words,
         faults,
+        successors,
+        translated,
     }
 }
 
@@ -190,6 +202,32 @@ pub fn ends_block(word: u32) -> bool {
         || word & 0x7e000000 == 0x36000000
         || matches!(word & 0xfffffc1f, 0xd61f0000 | 0xd63f0000 | 0xd65f0000)
         || word & 0xff000000 == 0xd4000000
+}
+
+fn control_successors(word: u32, pc: u64) -> Vec<u64> {
+    let next = pc.wrapping_add(4);
+    if word & 0x7c000000 == 0x14000000 {
+        let target = pc.wrapping_add((sign(word & 0x03ffffff, 26) * 4) as u64);
+        if word >> 31 != 0 {
+            vec![target, next]
+        } else {
+            vec![target]
+        }
+    } else if word & 0xff000010 == 0x54000000 || word & 0x7e000000 == 0x34000000 {
+        vec![
+            next,
+            pc.wrapping_add((sign((word >> 5) & 0x7ffff, 19) * 4) as u64),
+        ]
+    } else if word & 0x7e000000 == 0x36000000 {
+        vec![
+            next,
+            pc.wrapping_add((sign((word >> 5) & 0x3fff, 14) * 4) as u64),
+        ]
+    } else if word == 0xd4000001 {
+        vec![next]
+    } else {
+        Vec::new()
+    }
 }
 
 fn exit(a: &mut Assembler, pc: u64, reason: u64, retired: u64) {
@@ -330,6 +368,7 @@ fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
         d.read = (word >> 29) & 3 == 3; // MOVK preserves other halfwords.
         rewrite(a, word, &[d]);
     } else if word & 0x1f800000 == 0x11000000 {
+        // Bit 23 is fixed zero: never forward UNALLOCATED or ADDG/SUBG here.
         rewrite(a, word, &[dest(word & (1 << 29) == 0), source(5, true)]);
     } else if word & 0x1f800000 == 0x12000000 && logical_valid(word) {
         rewrite(
@@ -363,6 +402,8 @@ fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
     {
         rewrite(a, word, &[dest(false), source(5, false)]);
     } else if word & 0x7fe00000 == 0x1b000000 {
+        // This mask fixes op54=0 AND op31=0. Both o0 values are the baseline
+        // MADD/MSUB forms for W/X; long/high multiplies remain interpreter work.
         rewrite(
             a,
             word,
@@ -475,6 +516,47 @@ mod tests {
             let mut a = Assembler::new();
             assert!(!plain(&mut a, word, 0x1000), "{word:08x}");
             assert!(a.words.is_empty());
+        }
+    }
+    #[test]
+    fn immediate_bit23_is_rejected_for_every_size_op_shift_and_immediate() {
+        for control in 0..16 {
+            for imm in 0..4096 {
+                let word =
+                    0x11000000 | ((control & 7) << 29) | ((control >> 3) << 22) | (imm << 10);
+                assert!(plain(&mut Assembler::new(), word, 0x1000));
+                let mut a = Assembler::new();
+                assert!(!plain(&mut a, word | (1 << 23), 0x1000), "{word:08x}");
+                assert!(a.words.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn multiply_selector_matrix_only_admits_baseline_madd_msub() {
+        for sf in 0..2 {
+            for op54 in 0..4 {
+                for op31 in 0..8 {
+                    for o0 in 0..2 {
+                        for ra in [0, 12, 31] {
+                            let word = 0x1b000000
+                                | (sf << 31)
+                                | (op54 << 29)
+                                | (op31 << 21)
+                                | (14 << 16)
+                                | (o0 << 15)
+                                | (ra << 10)
+                                | (13 << 5)
+                                | 15;
+                            let mut a = Assembler::new();
+                            let admitted = plain(&mut a, word, 0x1000);
+                            assert_eq!(admitted, op54 == 0 && op31 == 0, "{word:08x}");
+                            if !admitted {
+                                assert!(a.words.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

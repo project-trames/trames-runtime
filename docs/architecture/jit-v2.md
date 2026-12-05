@@ -54,7 +54,7 @@ flowchart TD
     Sess -->|"precise=false (生产调度)"| JitCpu["trames_jit_v2::Cpu (impl trames_engine::Cpu)"]
 
     JitCpu --> Tramp["trampoline.S (唯一进出跳板 & 哨兵栈底)"]
-    Tramp --> CodeCache["VM 共享 CodeCache (成对 RX 代码 + RW LinkSlot / IBTC)"]
+    Tramp --> CodeCache["VM 共享 CodeCache (RX 代码 + RW LinkSlot)；worker 私有 IBTC"]
     CodeCache -->|"Fastmem 硬件直访 (x27 + gva)"| Arena["Arc<FastmemArena> (Android 16/8 GiB PROT_NONE + 按需投影)"]
 
     Arena -->|"SIGSEGV (缺页/COW/SMC/Revoke)"| Fault["fastmem::handle_fault"]
@@ -78,7 +78,7 @@ flowchart TD
 | `src/abi.rs` | ~300 | 唯一 `Context` 布局定义（`#[repr(C, align(64))]`）、25 常驻 / 7 冷寄存器静态映射表、编译期字段偏移断言。 |
 | `src/trampoline.S` | ~220 | 唯一进出跳板（`enter`/`leave`）、FP/NEON 懒加载桩、Rust helper 桥、RAS 栈底哨兵 `ibtc_trampoline`、精确 CFI unwind 信息。 |
 | `src/fastmem.rs` | ~1,100 | `FastmemArena` 生命周期管理、前后 guard page 保留、按需缺页投影（复用 `trames-memory` 的 `clone_alias`）、`SIGSEGV` 恢复表、SMC 只读代码页与 revoke 协议。 |
-| `src/code_cache.rs` | ~950 | VM 共享 Code Arena（面向 Android SELinux W^X 的成对 `[RX 代码区 \| RW LinkSlot 区]`，已发布 RX 页永不回写）、无锁原子链接、4096-slot 扁平 IBTC、页级块索引与失效回收。 |
+| `src/code_cache.rs` | ~950 | VM 共享 Code Arena（面向 Android SELinux W^X 的成对 `[RX 代码区 \| RW LinkSlot 区]`，已发布 RX 页永不回写）、无锁原子链接、worker 私有 4096-slot IBTC、页级块索引与失效回收。 |
 | `src/emit.rs` | ~1,600 | AArch64 同构直通翻译器：通用寄存器重映射表、Fastmem 访存模板、块内基址复用缓存、PC 相对/控制流/RAS/高频系统寄存器/`SVC`/`HLT` 发射。 |
 | `src/fallback.rs` | ~450 | Arena 越界指令、不可投影页单条执行、极冷门指令的解释器 bail-out 桥接。 |
 
@@ -125,8 +125,9 @@ flowchart TD
    - **紧凑多进程 VA 预算（`ArenaPool`）**：39-bit Android 下全局 Arena 总预算默认封顶 **128 GiB**（例如最多同时驻留 8 个活跃 16 GiB VM 或 16 个 8 GiB VM，绝不挤占 ART 与 GPU 空间）。仅**活跃调度中的 VM** 持有 Arena；后台休眠子进程超过预算时直接 `munmap` 回收其 Arena VA（物理页完好保存在 `trames-memory` 中），再次调度时按需缺页重建。
    - **启动期 `SYS_mremap` 自检**：虽然 Android Linux 内核 UAPI 支持 `SYS_mremap(old_size=0)` 原地克隆物理页（见 `trames-memory/src/mmu/host.rs`），为防个别厂商定制 seccomp 策略拦截，初始化时做一次单页自检；若被拦截则自动退回精简 Soft-TLB 模式，确保永不崩溃。
 2. **前后 64 KiB Guard Padding**：
-   - AArch64 单条访存指令的最大立即数偏移范围为 `[-256, +32760]`（含 `ldp`/`stp`、`ldr` 无符号 12-bit 缩放偏移）。
-   - 前后各留 64 KiB `PROT_NONE` 保护区后，翻译器**只需校验基址寄存器 `Rn ∈ [0, ARENA_SIZE)`**，无需先将 `#imm` 加到 `Rn` 再检查；即使 `Rn + #imm` 向下下溢至负偏移或向上越过 `ARENA_SIZE`，也会 100% 命中 `PROT_NONE` 保护页并触发 `SIGSEGV`，绝不会越界访问宿主其他内存。
+   - 无符号缩放立即数的标量 8-byte 访存最大偏移为 32,760；**16-byte 向量 `ldr/str q, [rn, #65520]` 的最大偏移为 65,520**。成对 Q 访存的有符号偏移范围为 `[-1024, +1008]`，总宽度 32；普通 unscaled 的最小偏移为 -256。
+   - 以清除 TBI 后的基址 `b ∈ [0, A)`（`A = ARENA_SIZE`）和半开字节区间 `[b + offset, b + offset + width)` 证明：所有这些立即数形式的下界至少为 `-1024`；最大 `offset + width = 65520 + 16 = 65536`，因此上界至多为 `(A - 1) + 65536 = A + 65535`，落在保留范围 `[-65536, A + 65536)` 内。**64 KiB 前后 guard 已足够**，无需为普通立即数访存另加范围检查或增加到 128 KiB。
+   - 这只证明访问不会逸出保留区；跨 guard、不可投影页或权限边界的访问由 fault 慢路径处理。寄存器偏移必须先形成有效 guest 地址再验证；变长 MOPS 不适用此固定宽度证明。以后新增访存形式必须复核 `offset` 和**整个 operand 宽度**，不能只检查起始字节。
 3. **与 Guest VA 分配器协同**：
    - JIT 模式下，新 `exec` 进程的 `STACK_TOP` 设为 `ARENA_SIZE - 1 MiB`（如 32 GiB 模式为 `0x7_fff0_0000`），`mmap` 默认分配在 `[0x0010_0000, STACK_TOP - RLIMIT_STACK)` 内。
    - 所有合规 Linux AArch64 二进制（glibc、musl、Bionic、Rust、Go、V8/Node.js、Python）均兼容 32 GiB / 16 GiB 用户空间（与内核 `CONFIG_ARM64_VA_BITS` 缩减语义一致）。
@@ -256,7 +257,7 @@ pub struct Context {
     // Cache line 1 (offset 64..128): 寄存器与系统状态
     pub tpidr_el0: u64,             // MRS/MSR TPIDR_EL0 单条 ldr/str 直访
     pub tpidr2_el0: u64,
-    pub ibtc: *const IbtcEntry,     // 4096-slot 扁平间接跳转表指针
+    pub ibtc: *const IbtcEntry,     // 当前 worker 独占的 4096-slot 表
     pub sp_guard_min: usize,        // 宿主栈 RAS 递归防爆下界
     pub pc: u64,                    // 退出/helper 时的 guest PC
     pub nzcv: u64,                  // 保存的 guest NZCV
@@ -274,6 +275,7 @@ pub struct Context {
     pub host_fp_saved: u64,
 
     // Cache line 3+: 冷边界与 helper 指针
+    pub ras_base: usize,            // 入口哨兵帧，用于 mismatch/触底重置
     pub helper_link: usize,         // Direct Patching 链接器入口
     pub helper_ibtc_miss: usize,    // IBTC miss 查找/编译入口
     pub helper_fastmem_fault: usize,// Fastmem SIGSEGV 缺页/回退处理入口
@@ -287,7 +289,7 @@ pub struct Context {
 ```
 
 **`trampoline.S` 约束**：
-- 进入时保存 AAPCS64 callee-saved（`x19..x30`、`d8..d15`），记录当前宿主栈下界 `sp_guard_min = sp - MAX_RAS_STACK_BYTES`（例如 128 KiB），在栈顶压入哨兵返回地址 `trames_jit2_ibtc_trampoline`，随后加载 25 个 guest GPR 与 `nzcv`，`br entry_pc`。
+- 进入时保存 AAPCS64 callee-saved（`x19..x30`、`d8..d15`），在真实宿主栈可用范围内设置 `sp_guard_min`（另受例如 128 KiB RAS 预算限制），分配含哨兵返回地址的 16B 栈帧并记录 `ras_base`，随后加载 25 个 guest GPR 与 `nzcv`，`br entry_pc`。每个嵌套调用的返回地址必须保存到栈帧，不能依赖可被 scratch 使用覆盖的 `x30`；详见 §5.3。
 - 所有进入 Rust 的 helper 桥先保存 guest GPR（及若 `fp_active != 0` 则保存向量与恢复宿主 `fpcr`/`fpsr`），并在退出 helper 时恢复；**纯整数切片永不触碰 `q0..q31` 与 `fpcr`/`fpsr`**。
 
 ### 4.3 Safepoint 抢占与精确模式分离
@@ -325,11 +327,11 @@ Android `untrusted_app` 的 SELinux 策略通常**禁止 `memfd` 映射为 `PROT
        +---- PC-relative `ldr x16, [pc, #delta]` -----+  (100% 覆盖全 Chunk！)
 ```
 
-1. **新块发布零竞态（单页隔离提交）**：
-   - 编译块完全在**无锁**堆缓冲 `Vec<u32>` 中完成；
-   - 每个 `CodeChunk` 内部按独立发布页（例如 16 KiB 或 64 KiB，对齐宿主 `granule`）追加：仅**当前未公开的尾部新页**处于 `PROT_READ | PROT_WRITE`；
-   - 写入本批新块（或单块立即提交时，为减少 `mprotect` 次数也可采用小页 16 KiB 粒度，只有未暴露给其他线程的页才可写；一旦页内任一块对外发布，即对该页执行 `dc cvau + dsb ish + mprotect(PROT_READ | PROT_EXEC) + ic ivau + isb`，此后**该页永久只读 RX，绝不再切回可写**！）。
-   - 若同一时刻仅有少数冷块需要立即发布且不想浪费整页：优先在线程私有小编译窗口攒满或直接用 16 KiB 最小页提交（或如果当前宿主支持 `memfd` RW+RX 双映射则可按 64 字节粒度追加而不浪费页尾部）。
+1. **新块发布零竞态（按页打包提交）**：
+   - 在锁外把一批块编译到私有 `Vec<u32>`，以 16B 对齐顺序打包到**尚未公开**的页，所有块写完后统一进行 D-cache clean、`mprotect(RX)`、I-cache invalidate 和屏障。一旦发布，整页永不回写；运行中的线程持有整批发布对象的生命周期引用。
+   - 同页多个块共用一份紧凑 `FastmemCode` 表；fault/recovery offset 在发布时加上块在页内的偏移。恢复索引按**实际宿主页**登记，且只登记有 fault site 的页，16 KiB 宿主页不再按 4 KiB 拆成四个槽。
+   - 当前冷路径沿静态后继做有界预编译（至多 32 块、512 个 guest words，装入首块所需的发布页容量），未到达的取指错误不对 guest 报错。不为等待填页引入后台线程；无可打包后继时允许部分填充页提交，大块可独占多页。不能承诺任意随机 PC 工作集都达到满页利用率。
+   - `enter` / FP helper 入口使用 `bti c`，`leave` 使用 `bti j`，生成块入口使用 `bti jc`，兼容普通 BR 分发和未来 BLR 链接。支持 `HWCAP2_BTI` 的 Linux/Android 宿主在发布 RX 页时同时设置 `PROT_BTI`。BTI 是否强制检查由受保护映射决定，不能仅由处理器型号推断。参见 [Arm BTI 说明](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Providing%20protection%20for%20complex%20software.pdf) 与 [Linux arm64 UAPI](https://github.com/torvalds/linux/blob/master/arch/arm64/include/uapi/asm/mman.h)。
 2. **无锁并发链接（PC-relative Link Slot）**：
    - 每个静态块出口（`B`, `B.cond`, `CBZ/CBNZ`, `TBZ/TBNZ`, `BL`）都在同 Chunk 的 **RW LinkSlot 区**分配一个 8 字节原子槽位，初始值直接写入对应的 **Link Stub 地址**（永远非空，**无需 `cbz` 空检查**）。
    - 由于 RX 代码区与 RW LinkSlot 区同在 1 MiB 连续映射内，任意代码位置到任意槽位都在 `LDR (literal)` 的 ±1 MiB 寻址范围内，跳转指令只需 **2 条指令**：
@@ -348,41 +350,51 @@ Android `untrusted_app` 的 SELinux 策略通常**禁止 `memfd` 映射为 `PROT
 
 ### 5.3 哨兵栈底 + 硬件 RAS 借用（`BL` / `RET` 优化，零 `mprotect`）
 
-函数调用密集型负载（编译器、解释器、数据库、系统工具）中，`ret` 的分支预测命中率直接决定性能。ARM64 的 **`blr x16`** 与 `bl` 一样会向 CPU 硬件 Return Address Stack (RAS) 压入返回地址 `pc + 4`，因此可以与 §5.1 的 RW LinkSlot 完美结合，**零 `mprotect` 实现完整硬件 RAS 加速**：
+`BLR` 写入宿主 `x30` 并向硬件 RAS 提交返回预测，但**不会自动把 LR 压入内存栈**。x30 同时是本 ABI 的 scratch，不能依赖其值跨普通块、FP helper 或 IBTC 查找存活。采用以下单一帧协议，既保留预测机会又保证嵌套和不匹配返回的正确性（命中率需实测）。
 
-1. **哨兵栈底**：`trampoline.S` 进入 JIT 代码前，先将 `trames_jit2_ibtc_trampoline` 的地址作为返回地址压入宿主栈，保证最底层非配对 `ret` 必落入 `ibtc_trampoline`。
-2. **Guest `BL target`（`next_pc = pc + 4`）翻译**：
+1. **入口哨兵**：分配 16B 帧，`[sp] = trames_jit2_ibtc_trampoline`，记 `ctx.ras_base = sp`。当前激活的返回地址始终存在 `[sp]`；guest SP 仍在 x29，和宿主栈独立。
+2. **Guest BL / BLR**：读取 guest 目标后再写 guest LR=x15；检查 `sp - 16 >= sp_guard_min`，成功则分配下一层 16B 帧，通过 RW slot `blr` 到目标块的 **call-entry veneer**。每个可调用块提供两个入口：
    ```asm
-   // 1. 更新 guest x30 (常驻在宿主 x15) = next_pc
-   movz/movk x15, #next_pc
-   // 2. 宿主栈深度防爆检查（全程不破坏 guest NZCV！）
+   .Lcall_entry:
+       bti c
+       str x30, [sp]                // 在任何 scratch 使用之前保存新 LR
+       b .Lbody
+   .Lbody:
+       bti jc                       // 普通 BR 直接进入这里，不覆盖 [sp]
+       // 块代码；x30 可自由用作 scratch
+   ```
+   外层 LR 已在上一层帧保存，所以内层 `blr` 覆盖 x30 不会丢失外层返回地址。BL/BLR 的链接槽指向 call-entry，普通 B/BR/IBTC 命中指向 body；间接调用解析也必须区分两类入口。
+   ```asm
    ldr  x16, [x28, #sp_guard_min]
-   sub  x16, sp, x16
-   tbnz x16, #63, .Lno_ras_jump    // 栈快满时退化为无栈跳转，绝不溢出宿主栈
-   // 3. 经 RW LinkSlot 硬件 BLR 跳入目标块（初始指 Link Stub，原子写入后直跳目标块！）
-   ldr  x16, [pc, #link_slot_off]
-   blr  x16                        // 向 CPU 硬件 RAS 压入下一条着陆点地址！
-   // 4. 着陆点（被调函数执行宿主 ret 会 100% 命中 RAS 回到此处！）
-   //    此时 x16 携带实际返回的 guest 目标 PC；用 eor+cbnz 校验，不破坏 NZCV！
-   ldr  x17, .Lconst_next_pc
-   eor  x17, x16, x17
-   cbnz x17, trames_jit2_ibtc_lookup
-   // 5. 命中！直接 fallthrough 继续执行下一条 guest 指令！
+   sub  x17, sp, #16
+   sub  x17, x17, x16
+   tbnz x17, #63, .Lreset_ras_and_jump_body
+   sub  sp, sp, #16
+   ldr  x16, [pc, #call_link_slot]
+   blr  x16
+   .Llanding:
+       ldr x17, .Lconst_next_pc
+       eor x17, x16, x17             // x16 是实际 guest RET 目标
+       cbnz x17, .Lreset_ras_and_lookup
+       // 匹配后继续 guest next_pc
    ```
-3. **Guest `RET Rn`（最常见 `ret x30`）翻译**：
+3. **Guest RET Rn**：先把实际 guest 目标放入 x16，再弹出本层 LR；操作均不修改 NZCV：
    ```asm
-   mov  x16, Rn                    // 若 Rn = x30 则为 mov x16, x15
-   ret                             // 直接执行宿主硬件 ret，命中硬件 RAS！
+   mov x16, Rn                      // RET x30 读取 guest LR，即宿主 x15
+   ldr x30, [sp], #16
+   ret
    ```
-   - **配对返回（99%+）**：宿主 `ret` 命中硬件 RAS 回到着陆点，`eor + cbnz` 通过后直接继续执行；
-   - **非配对返回（`longjmp`、协程切换、尾调、异常栈展开）**：着陆点 `cbnz` 失败或触底落入哨兵 `trames_jit2_ibtc_trampoline`，自动转 `ibtc_lookup`；
-   - **安全退出保障**：从深层 `blr` 链遇到 `SVC` / `HLT` / `Yield` / `Fault` 时，退出桩直接恢复 `trampoline.S` 保存的入口 `sp`，不残留任何宿主栈帧。
+   这样读出的 LR 才能和硬件 RAS 的预测对应，不能对 scratch x30 直接执行 RET。
+4. **不匹配 / 溢出 / 触底**：返回验证失败或栈预算不足时，恢复 `sp = ctx.ras_base`、重建哨兵并转到实际 guest 目标的 body/IBTC。触底哨兵自身也重建该帧，防止连续非配对 RET 读到宿主保存区。栈预算不足时不保留无法对应的新层，也不消费外层帧来假装配对。
+5. **退出**：SVC/HLT/Yield/Fault 直接恢复最初保存的宿主 SP 和 callee-saved 状态；所有尚存 RAS 帧一次丢弃。CFI 必须覆盖 veneer/helper/landing 的真实栈状态。
 
-### 5.4 扁平 4096-Slot IBTC
+### 5.4 Worker 私有的扁平 4096-Slot IBTC
 
 用于 `BR`、`BLR`、虚表派发、switch 跳转表以及 RAS 校验失败时的间接跳转：
-- 每条目 16 字节：`struct IbtcEntry { guest_pc: u64, host_target: usize }`，总大小 64 KiB（恰好装入 L1/L2 cache）。
-- 内联查找序列（6 条指令，不破坏 NZCV）：
+- **每个 worker 独占一张表**，不随 Cpu task 在 worker 间传递；共享的是 RX CodeCache。仅当前 worker 在退出生成代码后的冷路径更新自己的 tag/target；信号处理器和其他 worker 不写此表。因此 `ldp` 不需要跨字段原子性，也无需在 IBTC 查询上增加原子、锁或间接描述符加载。
+- 换 VM、代码代际/SMC epoch 变化、代码回收时，在重新进入 JIT 前由所有者清空本表；当前执行期保留被引用代码代际。共享失效通知仍由既有 epoch/stop/safepoint 协议处理，不能从其他线程直接清除本 worker 的表，也不能把 worker 私有表当成无需失效协议的缓存。未命中项使用不可匹配的无效 tag 和常驻 miss stub，不能允许零地址命中后跳空指针。
+- 每条目 16 字节：`struct IbtcEntry { guest_pc: u64, host_target: usize }`，总大小 64 KiB；私有表避免并发写入和跨核争用，实际 L1/L2 驻留依宿主缓存容量测量。
+- 内联查找序列（7 条指令，不破坏 NZCV）：
   ```asm
   ldr  x17, [x28, #ibtc]
   ubfx x30, x16, #2, #12          // slot = (guest_pc >> 2) & 4095
@@ -460,7 +472,7 @@ Bail-Out 路径将全部 guest 状态刷回 `Aarch64State`，调用 `trames_inte
 | **多线程共享页并发访问** | 多核通过 Fastmem 执行原生 ARM 读写/原子；内核/native 仅使用 raw/atomic 拷贝或在 `arena.revoke()` 后借用 Rust slice。 | AArch64 宿主硬件保证单指令原子性与弱内存序；`mprotect` 触发内核跨核 TLB shootdown。 | 仅允许真机 ARM 允许的 guest 竞态结果；宿主边界与元数据绝不损坏。 |
 | **信号恢复修改 `ucontext.pc`** | 仅当 `fault_addr ∈ ActiveArenas` 且 `pc ∈ ActiveCodeArenas` 且精确命中块 `FaultTable` 时才改写 PC 到预生成 cold stub；handler 内零锁、零分配、零 unwind。 | Linux / Android AArch64 `ucontext_t` ABI 稳定；`SA_SIGINFO \| SA_ONSTACK`。 | 非本引擎触发的宿主段错误原样转发给前序信号处理器或默认终止，绝不吞掉宿主 bug。 |
 | **成对 `[RX 代码区 \| RW LinkSlot 区]`** | 已切为 RX 的代码页永不切回可写；仅 RW LinkSlot 区执行 64-bit 原子目标更新；旧代 `CodeCache` 需待所有 worker 离开当前切片后才 `munmap`。 | 严格遵守 Android SELinux W^X（永无 RWX，不依赖可执行 `memfd`）；新页在暴露给其他线程前完成 `dc cvau` + `mprotect(RX)` + `ic ivau` + `isb`。 | 不存在多线程运行期 `mprotect` 竞态、未初始化代码执行或悬空代码页执行。 |
-| **宿主栈 RAS 哨兵与栈下界** | 每次 `blr` 前检查 `sp >= sp_guard_min`，超界退化为无栈跳转；退出 JIT 时由 `trampoline.S` 直接恢复入口保存的 `sp`。 | AAPCS64 16B 栈对齐；哨兵地址常驻可执行段且永不释放。 | 即使恶意 guest 构造无限递归或篡改 `x30`，也不会发生宿主栈溢出或跳入非法地址。 |
+| **宿主栈 RAS 哨兵与栈下界** | 每次 `blr` 前检查 `sp - 16 >= sp_guard_min`，call-entry 保存 LR 到本层 16B 帧，RET 弹出；超界/不匹配先重建哨兵再转 body；退出 JIT 时由 `trampoline.S` 直接恢复入口保存的 `sp`。 | AAPCS64 16B 栈对齐；哨兵地址常驻可执行段且永不释放。 | 即使恶意 guest 构造无限递归或篡改 `x30`，也不会发生宿主栈溢出或跳入非法地址。 |
 | **可选原地分支修补（仅双映射环境）** | 仅对 4 字节对齐的单条 `B`/`BL`/`B.cond`/`NOP` 执行 32-bit 原子写，随后执行 `dc cvau` + `dsb ish` + `ic ivau` + `isb`。 | ARMv8-A B2.2.5 规范明确保证上述分支指令并发修改安全。 | 其他核只可能执行旧桩或新目标，语义等价。 |
 
 ### 7.2 平台与构建兼容性矩阵
@@ -489,7 +501,7 @@ Bail-Out 路径将全部 guest 状态刷回 `Aarch64State`，调用 `trames_inte
 
 ### Milestone 2：单线程性能打穿（预计 3–5 天）
 - **交付物**：
-  - 接入成对 `[RX 代码区 | RW LinkSlot 区]` 无锁链接、哨兵栈底硬件 RAS（`blr`/`ret`）、4096-slot 扁平 IBTC；
+  - 接入成对 `[RX 代码区 | RW LinkSlot 区]` 无锁链接、哨兵栈底硬件 RAS（`blr`/`ret`）、worker 私有 4096-slot 扁平 IBTC；
   - 接入块内基址复用缓存与 `stop_flag` 回边 Safepoint；
   - 对接 `trames-linux` / `trames-memory` 的 JIT `va_limit` 配置（按 Android 39-bit 16 GiB 默认测试）。
 - **验收标准**：

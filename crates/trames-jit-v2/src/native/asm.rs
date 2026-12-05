@@ -22,6 +22,9 @@ impl Assembler {
     pub fn position(&self) -> usize {
         self.words.len()
     }
+    pub fn landing(&mut self) {
+        self.emit(0xd50324df); // BTI jc: both BR dispatch and future BLR links.
+    }
     pub fn constant(&mut self, rd: Reg, value: u64) {
         self.emit(0xd2800000 | ((value as u32 & 0xffff) << 5) | rd.0);
         for half in 1..4 {

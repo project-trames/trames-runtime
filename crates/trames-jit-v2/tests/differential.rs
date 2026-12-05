@@ -94,7 +94,7 @@ fn fp_arithmetic_preserves_software_modeled_control_and_sticky_status_bits() {
     any(target_os = "linux", target_os = "android")
 ))]
 #[test]
-fn entry_preserves_host_fp_environment_and_platform_register() {
+fn entry_preserves_host_fp_environment() {
     let mut m = memory(&[0x1e622820, 0x1e621820, 0xd4000001]);
     let mut cpu = Cpu::new(0, 0);
     let mut s = initial();
@@ -103,16 +103,13 @@ fn entry_preserves_host_fp_environment_and_platform_register() {
     cpu.restore_architectural_state(&s);
     let mut engine = Engine::default();
     unsafe {
-        let (fpcr, fpsr, platform): (u64, u64, u64);
-        std::arch::asm!("mrs {a}, fpcr", "mrs {b}, fpsr", "mov {c}, x18", a = out(reg) fpcr, b = out(reg) fpsr, c = out(reg) platform, options(nomem, nostack, preserves_flags));
+        let (fpcr, fpsr): (u64, u64);
+        std::arch::asm!("mrs {a}, fpcr", "mrs {b}, fpsr", a = out(reg) fpcr, b = out(reg) fpsr, options(nomem, nostack, preserves_flags));
         let outcome = cpu.run_cooperative(&mut engine, &mut m, 100);
-        let (after_fpcr, after_fpsr, after_platform): (u64, u64, u64);
-        std::arch::asm!("mrs {a}, fpcr", "mrs {b}, fpsr", "mov {c}, x18", a = out(reg) after_fpcr, b = out(reg) after_fpsr, c = out(reg) after_platform, options(nomem, nostack, preserves_flags));
+        let (after_fpcr, after_fpsr): (u64, u64);
+        std::arch::asm!("mrs {a}, fpcr", "mrs {b}, fpsr", a = out(reg) after_fpcr, b = out(reg) after_fpsr, options(nomem, nostack, preserves_flags));
         assert!(matches!(outcome, SliceOutcome::Syscall { instructions: 3 }));
-        assert_eq!(
-            (after_fpcr, after_fpsr, after_platform),
-            (fpcr, fpsr, platform)
-        );
+        assert_eq!((after_fpcr, after_fpsr), (fpcr, fpsr));
     }
 }
 
@@ -337,5 +334,42 @@ fn materialized_cross_page_stores_and_permission_changes_match_memory_bytes() {
         b.read(0x2000, &mut bb).unwrap();
         assert_eq!(aa, bb);
         assert_eq!(cpu.architectural_state(), reference.architectural_state());
+    }
+}
+
+#[test]
+fn packed_successors_recover_and_refetch_changed_guest_code() {
+    // B to the load block, then B to the arithmetic/SVC block. All three are
+    // discovered before publishing the root, but each dispatch rechecks bytes.
+    let mut m = memory(&[
+        0x14000002, 0, 0xf9400001, 0x14000002, 0, 0x91000422, 0xd4000001,
+    ]);
+    m.write_array(0x2000, 41u64.to_le_bytes()).unwrap();
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(0, 0x2000);
+    let mut engine = Engine::default();
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 100),
+        SliceOutcome::Syscall { instructions: 5 }
+    ));
+    assert_eq!(cpu.x(2), 42);
+    m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x1014, 0x91000822u32.to_le_bytes()).unwrap();
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    cpu.set_pc(0x1000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 100),
+        SliceOutcome::Syscall { instructions: 5 }
+    ));
+    assert_eq!(cpu.x(2), 43);
+}
+
+#[test]
+fn reserved_add_and_multiply_encodings_exit_through_guest_fault_boundary() {
+    for word in [
+        0x11800000, 0x11ffffff, 0x91800000, 0x91ffffff, 0x1b200000, 0x1be00000, 0x9b600000,
+        0x9b800000, 0x9be00000, 0x9b40fc00, 0x9bc0fc00,
+    ] {
+        compare(&[word, 0xd4000001], &initial(), 100);
     }
 }

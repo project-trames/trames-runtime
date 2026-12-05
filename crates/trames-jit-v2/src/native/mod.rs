@@ -74,30 +74,18 @@ pub fn run(
         // Until page-index invalidation/linking is installed, validate source
         // at every dispatch, including code written through a retained alias.
         // Fetching ahead never reports an unreached fault to the guest.
-        let mut words = Vec::with_capacity(64);
-        for i in 0..64 {
-            match memory.fetch_u32(pc.wrapping_add(i * 4)) {
-                Ok(word) => {
-                    words.push(word);
-                    if emit::ends_block(word) {
-                        break;
-                    }
-                }
-                Err(error) if i == 0 => {
-                    cpu.fault_retired = retired;
-                    return SliceOutcome::Fault(CpuFault::Memory { pc, error });
-                }
-                Err(_) => break,
+        let words = match fetch_words(memory, pc) {
+            Ok(words) => words,
+            Err(error) => {
+                cpu.fault_retired = retired;
+                return SliceOutcome::Fault(CpuFault::Memory { pc, error });
             }
-        }
+        };
         let block = if let Some(block) = engine.native.cache.get(pc, &words) {
             Ok(block)
         } else {
-            let translation = emit::compile(pc, &words);
-            engine
-                .native
-                .cache
-                .publish(pc, words.clone(), &translation.words, &translation.faults)
+            let batch = compile_batch(&engine.native.cache, memory, pc, &words);
+            engine.native.cache.publish_batch(batch)
         };
         let block = match block {
             Ok(block) => block,
@@ -174,7 +162,7 @@ pub fn run(
                         engine.stats.fastmem_faults += 1;
                     }
                     if prepared.is_none_or(|(site, _, _)| site != context.pc) {
-                        let index = ((context.pc - pc) / 4) as usize;
+                        let index = fault_source_index(context.pc, pc);
                         let op =
                             emit::MemoryOp::decode(words[index]).expect("registered memory site");
                         pending = Some((context.pc, op.address(&cpu.inner), op.write));
@@ -191,5 +179,185 @@ pub fn run(
     }
     SliceOutcome::Yield {
         instructions: retired,
+    }
+}
+
+fn fault_source_index(pc: u64, block_start: u64) -> usize {
+    (pc.wrapping_sub(block_start) / 4) as usize
+}
+
+fn fetch_words(memory: &impl CpuMemory, pc: u64) -> Result<Vec<u32>, trames_memory::MemoryError> {
+    let mut words = Vec::with_capacity(64);
+    for i in 0..64 {
+        match memory.fetch_u32(pc.wrapping_add(i * 4)) {
+            Ok(word) => {
+                words.push(word);
+                if emit::ends_block(word) {
+                    break;
+                }
+            }
+            Err(error) if i == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(words)
+}
+
+fn compile_batch(
+    cache: &code_cache::Cache,
+    memory: &impl CpuMemory,
+    pc: u64,
+    words: &[u32],
+) -> Vec<code_cache::Compiled> {
+    use std::collections::{HashSet, VecDeque};
+    let translation = emit::compile(pc, words);
+    let limit = cache.publication_size(&translation.words);
+    let mut used = code_cache::aligned_bytes(&translation.words);
+    let mut pending: VecDeque<_> = translation.successors.iter().copied().collect();
+    let mut seen = HashSet::from([pc]);
+    let mut fetched = words.len();
+    let mut batch = vec![code_cache::Compiled {
+        pc,
+        source: words.to_vec(),
+        translation,
+    }];
+    // Bounded synchronous lookahead, with no compiler/service thread and no
+    // code execution before publication. Unreached fetch faults are discarded.
+    // Never precompile an unbounded run of zero/UDF/padding after a real block.
+    while batch.len() < 32 && fetched <= 512 - 64 {
+        let Some(pc) = pending.pop_front() else {
+            break;
+        };
+        if !seen.insert(pc) {
+            continue;
+        }
+        let Ok(source) = fetch_words(memory, pc) else {
+            continue;
+        };
+        fetched += source.len();
+        if cache.get(pc, &source).is_some() {
+            continue;
+        }
+        let translation = emit::compile(pc, &source);
+        if translation.translated == 0 {
+            continue;
+        }
+        let bytes = code_cache::aligned_bytes(&translation.words);
+        if used + bytes > limit {
+            continue;
+        }
+        used += bytes;
+        pending.extend(translation.successors.iter().copied());
+        batch.push(code_cache::Compiled {
+            pc,
+            source,
+            translation,
+        });
+    }
+    batch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Linux permits ordinary Rust callees to use x18. Check the actual assembly
+    // entry, with no compiler-generated Rust between the two observations.
+    // Android must retain the real SCS pointer even in this test wrapper.
+    std::arch::global_asm!(r#"
+        .text
+        .p2align 4
+        .global trames_jit2_test_x18
+        .hidden trames_jit2_test_x18
+        .type trames_jit2_test_x18, %function
+    trames_jit2_test_x18:
+        hint #34
+        stp x18, x30, [sp, #-32]!
+        .if {linux}
+        mov x18, #0x6818
+        .endif
+        str x18, [sp, #16]
+        bl trames_jit2_enter
+        ldr x1, [sp, #16]
+        eor x0, x18, x1
+        ldp x18, x30, [sp], #32
+        ret
+        .size trames_jit2_test_x18, .-trames_jit2_test_x18
+    "#, linux = const cfg!(target_os = "linux") as u32);
+    unsafe extern "C" {
+        fn trames_jit2_test_x18(context: *mut Context, entry: usize) -> u64;
+    }
+    #[test]
+    fn static_successors_share_one_published_page() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        // B +8; padding; ADD x0,x0,#1; B +4; SVC.
+        for (i, word) in [0x14000002u32, 0, 0x91000400, 0x14000001, 0xd4000001]
+            .into_iter()
+            .enumerate()
+        {
+            memory
+                .write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let cache = code_cache::Cache::default();
+        let first = fetch_words(&memory, 0x1000).unwrap();
+        let batch = compile_batch(&cache, &memory, 0x1000, &first);
+        assert_eq!(
+            batch.iter().map(|b| b.pc).collect::<Vec<_>>(),
+            [0x1000, 0x1008, 0x1010]
+        );
+        let block = cache.publish_batch(batch).unwrap();
+        let granule = trames_memory::host_mapping_granule();
+        for pc in [0x1008, 0x1010] {
+            let successor = cache.get(pc, &fetch_words(&memory, pc).unwrap()).unwrap();
+            assert_eq!(block.entry / granule, successor.entry / granule);
+        }
+    }
+    #[test]
+    fn assembly_entry_preserves_platform_x18_with_cold_guest_x18_and_fp() {
+        let source = vec![0x91000652, 0x1e622820, 0xd4000001];
+        let cache = code_cache::Cache::default();
+        let block = cache
+            .publish_batch(vec![code_cache::Compiled {
+                pc: 0x1000,
+                translation: emit::compile(0x1000, &source),
+                source,
+            }])
+            .unwrap();
+        let mut state = Aarch64State::default();
+        let mut context = Context {
+            gpr: state.registers.as_mut_ptr(),
+            vectors: state.vectors.as_mut_ptr(),
+            leave: trames_jit2_leave as *const () as usize,
+            ensure_fp: trames_jit2_ensure_fp as *const () as usize,
+            ..Context::default()
+        };
+        assert_eq!(
+            unsafe { trames_jit2_test_x18(&mut context, block.entry) },
+            0
+        );
+        assert_eq!(state.registers[18], 1);
+        assert_eq!(context.fp_active, 1);
+    }
+    #[test]
+    fn static_indirect_entries_have_bti_landing_pads() {
+        for (entry, expected) in [
+            (trames_jit2_enter as *const (), 0xd503245fu32),
+            (trames_jit2_ensure_fp as *const (), 0xd503245f),
+            (trames_jit2_leave as *const (), 0xd503249f),
+        ] {
+            // Linked assembly symbols point at live, aligned instruction words.
+            assert_eq!(unsafe { entry.cast::<u32>().read() }, expected);
+        }
+    }
+    #[test]
+    fn fault_source_index_wraps_with_guest_pc() {
+        let first = u64::MAX - 7;
+        assert_eq!(fault_source_index(0, first), 2);
+        let translated = emit::compile(first, &[0xd503201f, 0xd503201f, 0xf9400000]);
+        assert_eq!(translated.faults.len(), 1);
+        assert_eq!(translated.successors, [4]);
     }
 }

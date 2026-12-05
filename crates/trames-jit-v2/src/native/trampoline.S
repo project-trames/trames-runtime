@@ -5,6 +5,7 @@
 .hidden trames_jit2_enter
 .type trames_jit2_enter, %function
 trames_jit2_enter:
+    hint #34 // bti c
     .cfi_startproc
     sub sp, sp, #176
     .cfi_def_cfa_offset 176
@@ -78,6 +79,7 @@ trames_jit2_enter:
 .global trames_jit2_leave
 .hidden trames_jit2_leave
 trames_jit2_leave:
+    hint #36 // bti j
     mrs x17, nzcv
     str x17, [x28, #{nzcv}]
     str x29, [x28, #{sp_guest}]
@@ -185,6 +187,7 @@ trames_jit2_leave:
 .hidden trames_jit2_ensure_fp
 .type trames_jit2_ensure_fp, %function
 trames_jit2_ensure_fp:
+    hint #34 // bti c
     .cfi_startproc
     ldr x17, [x28, #{host_sp}]
     stp d8, d9, [x17, #96]

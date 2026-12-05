@@ -119,7 +119,8 @@ impl Drop for FastmemReservation {
     }
 }
 
-/// Both offsets are relative to the immutable block's RX start.
+/// Both offsets are relative to the immutable publication's RX start. One
+/// publication may pack many blocks into each host page.
 #[derive(Clone, Copy)]
 pub struct FastmemFault {
     pub instruction: u32,
@@ -142,8 +143,11 @@ static TABLES: [Slot; SLOTS] = [const {
     }
 }; SLOTS];
 static PROBE: AtomicUsize = AtomicUsize::new(0);
-fn bucket(page: usize) -> usize {
-    (page >> 12).wrapping_mul(0x9e3779b97f4a7c15) & (SLOTS - 1)
+// Written before publishing any table; the host granule is process-invariant.
+// The signal handler must not call sysconf or initialize a lazy runtime value.
+static CODE_GRANULE: AtomicUsize = AtomicUsize::new(4096);
+fn bucket(page: usize, granule: usize) -> usize {
+    (page / granule).wrapping_mul(0x9e3779b97f4a7c15) & (SLOTS - 1)
 }
 
 pub struct FastmemCode {
@@ -157,15 +161,21 @@ unsafe impl Sync for FastmemCode {}
 impl FastmemCode {
     /// # Safety
     /// Sites are exact faulting memory instructions and recovery stubs in this
-    /// live immutable code range. Every thread executing it retains this token
-    /// (typically via Arc<Block>). No other code may enter the registered range.
+    /// live immutable, whole-host-page code range. All blocks sharing a page
+    /// have one publication owner and this one token; no overlapping table may
+    /// be registered. Every executing thread retains that owner (Arc<Block>).
     /// Drop only after all executions return, before unmapping or reusing RX VA.
     pub unsafe fn register(
         start: usize,
         length: usize,
         sites: &[FastmemFault],
     ) -> std::io::Result<Self> {
-        if length == 0
+        let granule = crate::host_mapping_granule();
+        if start < granule
+            || !start.is_multiple_of(granule)
+            || length == 0
+            || !length.is_multiple_of(granule)
+            || length > u32::MAX as usize
             || start.checked_add(length).is_none()
             || sites.iter().any(|s| {
                 s.instruction as usize >= length
@@ -188,8 +198,17 @@ impl FastmemCode {
             }),
         };
         let table = &mut *result._table as *mut Table;
-        for page in (start & !4095..=(start + length - 1) & !4095).step_by(4096) {
-            let first = bucket(page);
+        CODE_GRANULE.store(granule, Ordering::Relaxed);
+        let mut previous = None;
+        // Register only pages containing fault sites, once per real host page;
+        // a 16KiB page no longer consumes four slots, nor one table per block.
+        for site in sites {
+            let page = (start + site.instruction as usize) & !(granule - 1);
+            if previous == Some(page) {
+                continue;
+            }
+            previous = Some(page);
+            let first = bucket(page, granule);
             let Some((probe, slot)) =
                 (0..SLOTS)
                     .map(|n| (n, (first + n) & (SLOTS - 1)))
@@ -219,8 +238,9 @@ impl Drop for FastmemCode {
 }
 
 pub(crate) fn recovery(pc: usize) -> Option<usize> {
-    let page = pc & !4095;
-    let first = bucket(page);
+    let granule = CODE_GRANULE.load(Ordering::Relaxed);
+    let page = pc & !(granule - 1);
+    let first = bucket(page, granule);
     for probe in 0..PROBE.load(Ordering::Acquire).min(SLOTS) {
         let slot = &TABLES[(first + probe) & (SLOTS - 1)];
         if slot.page.load(Ordering::Acquire) != page {
@@ -229,7 +249,7 @@ pub(crate) fn recovery(pc: usize) -> Option<usize> {
         // SAFETY: an interrupted generated-code entry retains the owning Block,
         // so its exact PC page cannot retire/recycle while this handler runs.
         // Unrelated PCs cannot dereference these tables. Allocation/publication
-        // gives each registered 4KiB code page one owner, no overlapping blocks.
+        // gives every host page one publication owner, even with many blocks.
         let table = unsafe { &*slot.table.load(Ordering::Relaxed) };
         let offset = pc.wrapping_sub(table.start);
         if offset >= table.length {
@@ -249,10 +269,11 @@ mod tests {
     use super::*;
     #[test]
     fn compact_recovery_requires_exact_instruction_and_retires() {
+        let granule = crate::host_mapping_granule();
         let page = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                4096,
+                granule * 3,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -264,20 +285,39 @@ mod tests {
         let token = unsafe {
             FastmemCode::register(
                 start,
-                4096,
-                &[FastmemFault {
-                    instruction: 12,
-                    recovery: 64,
-                }],
+                granule * 3,
+                &[
+                    FastmemFault {
+                        instruction: 12,
+                        recovery: 64,
+                    },
+                    FastmemFault {
+                        instruction: 128,
+                        recovery: 192,
+                    },
+                    FastmemFault {
+                        instruction: (granule * 2 + 12) as u32,
+                        recovery: (granule * 2 + 64) as u32,
+                    },
+                ],
             )
         }
         .unwrap();
+        // Same-page blocks share a slot, and the middle page has no fault site.
+        assert_eq!(token.slots.len(), 2);
         assert_eq!(recovery(start + 12), Some(start + 64));
+        assert_eq!(recovery(start + 128), Some(start + 192));
+        assert_eq!(recovery(start + granule + 12), None);
+        assert_eq!(
+            recovery(start + granule * 2 + 12),
+            Some(start + granule * 2 + 64)
+        );
         assert_eq!(recovery(start + 16), None);
         drop(token);
         assert_eq!(recovery(start + 12), None);
+        assert_eq!(recovery(start + granule * 2 + 12), None);
         unsafe {
-            libc::munmap(page, 4096);
+            libc::munmap(page, granule * 3);
         }
     }
 }

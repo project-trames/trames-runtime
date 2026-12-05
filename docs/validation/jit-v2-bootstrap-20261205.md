@@ -127,12 +127,15 @@ Matching-ISA execution: existing Lima ARM64 Linux VM, kernel
 - RAS implementation must save host LR in a bounded, aligned host frame at
   nested calls and restore/pop it on return. `blr` overwrites LR; the draft's
   bare `blr/ret` sequence plus an unused stack sentinel is not sufficient.
-- A shared IBTC must publish a coherent tag/target binding. `ldp` of two fields
-  cannot by itself pair concurrent tag/target updates. Use immutable entry
-  descriptors published through one atomic pointer, or an explicitly proven
-  versioned/atomic publication protocol.
+- `ldp` of two fields cannot by itself pair concurrent tag/target updates.
+  The revised RFC selects a worker-private 64KiB IBTC, updated only by its
+  owner outside generated execution, avoiding shared-table synchronization.
 - Fastmem immediate guard sizing must include 16-byte vector offsets (up to
   65,520 bytes), not only the scalar maximum cited in the draft. The existing
   64KiB guard has room for that operand, but native vector memory remains pending.
 
 M4 product cutover and removal of the old backend must wait for these gates.
+
+The subsequent [review follow-up](jit-v2-review-20261205.md) adds BTI enforcement,
+packed page publication and host-page recovery indexing; the measurements above
+describe the original bootstrap, not that follow-up.

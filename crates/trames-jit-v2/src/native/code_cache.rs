@@ -20,11 +20,11 @@ struct Chunk {
 unsafe impl Send for Chunk {}
 unsafe impl Sync for Chunk {}
 impl Chunk {
-    fn new() -> std::io::Result<Self> {
+    fn new(granule: usize) -> std::io::Result<Self> {
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                CHUNK,
+                CHUNK + granule,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -34,8 +34,18 @@ impl Chunk {
         if raw == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        // Explicit alignment also permits testing 16KiB publication geometry
+        // on a 4KiB development kernel without claiming a 16KiB MMU test.
+        let address = (raw as usize).next_multiple_of(granule);
+        let prefix = address - raw as usize;
+        unsafe {
+            if prefix != 0 {
+                libc::munmap(raw, prefix);
+            }
+            libc::munmap((address + CHUNK) as *mut _, granule - prefix);
+        }
         let chunk = Self {
-            base: NonNull::new(raw.cast()).expect("non-null mmap"),
+            base: NonNull::new(address as *mut u8).expect("non-null mmap"),
         };
         chunk.protect(CODE, CHUNK - CODE, libc::PROT_READ | libc::PROT_WRITE)?;
         Ok(chunk)
@@ -56,10 +66,20 @@ impl Drop for Chunk {
     }
 }
 
-pub struct Block {
+// Every block in one publication pins the same immutable recovery table and
+// RX range. Drop the table before releasing the containing code chunk.
+struct Publication {
     _fixups: Option<trames_memory::FastmemCode>,
     _owner: Arc<Chunk>,
+}
+pub struct Block {
+    _publication: Arc<Publication>,
     pub entry: usize,
+}
+pub struct Compiled {
+    pub pc: u64,
+    pub source: Vec<u32>,
+    pub translation: super::emit::Translation,
 }
 #[derive(Default)]
 struct Pool {
@@ -68,75 +88,140 @@ struct Pool {
     used: usize,
     chunks: usize,
 }
-#[derive(Default)]
-pub struct Cache(Mutex<Pool>);
+pub struct Cache {
+    pool: Mutex<Pool>,
+    granule: usize,
+}
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            pool: Mutex::default(),
+            granule: trames_memory::host_mapping_granule(),
+        }
+    }
+}
+pub fn aligned_bytes(words: &[u32]) -> usize {
+    std::mem::size_of_val(words).div_ceil(16) * 16
+}
 impl Cache {
+    pub fn publication_size(&self, first: &[u32]) -> usize {
+        aligned_bytes(first).div_ceil(self.granule) * self.granule
+    }
     pub fn get(&self, pc: u64, source: &[u32]) -> Option<Arc<Block>> {
-        self.0
+        self.pool
             .lock()
             .unwrap()
             .blocks
             .get(&(pc, source.to_vec()))
             .cloned()
     }
-    pub fn publish(
-        &self,
-        pc: u64,
-        source: Vec<u32>,
-        words: &[u32],
-        faults: &[trames_memory::FastmemFault],
-    ) -> std::io::Result<Arc<Block>> {
-        let granule = trames_memory::host_mapping_granule();
-        let bytes = std::mem::size_of_val(words);
-        let len = bytes.div_ceil(granule) * granule;
-        if len == 0 || len > CODE {
-            return Err(std::io::Error::other("JIT block exceeds code area"));
-        }
-        let mut pool = self.0.lock().unwrap();
-        if let Some(block) = pool.blocks.get(&(pc, source.clone())) {
+    /// Compile outside the lock, pack the entire cold batch while unpublished,
+    /// then expose all entries together. Never append to a published RX page.
+    pub fn publish_batch(&self, compiled: Vec<Compiled>) -> std::io::Result<Arc<Block>> {
+        let first = compiled
+            .first()
+            .ok_or_else(|| std::io::Error::other("empty JIT batch"))?;
+        let first_key = (first.pc, first.source.clone());
+        let mut pool = self.pool.lock().unwrap();
+        if let Some(block) = pool.blocks.get(&first_key) {
             return Ok(block.clone());
+        }
+        let compiled: Vec<_> = compiled
+            .into_iter()
+            .filter(|b| !pool.blocks.contains_key(&(b.pc, b.source.clone())))
+            .collect();
+        let bytes = compiled
+            .iter()
+            .map(|b| aligned_bytes(&b.translation.words))
+            .sum::<usize>();
+        let len = bytes.div_ceil(self.granule) * self.granule;
+        if len == 0 || len > CODE {
+            return Err(std::io::Error::other("JIT batch exceeds code area"));
         }
         if pool.tail.is_none() || pool.used + len > CODE {
             if pool.chunks * CHUNK >= LIMIT {
-                // Readers retain old pages until their native entry ends.
+                // Active entries still pin their old publication/epoch.
                 *pool = Pool::default();
             }
-            pool.tail = Some(Arc::new(Chunk::new()?));
+            pool.tail = Some(Arc::new(Chunk::new(self.granule)?));
             pool.used = 0;
             pool.chunks += 1;
         }
         let chunk = pool.tail.as_ref().unwrap().clone();
         let offset = pool.used;
-        // Consume this unpublished page even on publication failure. It is
-        // never reused underneath a retained or partially initialized block.
         pool.used += len;
         chunk.protect(offset, len, libc::PROT_READ | libc::PROT_WRITE)?;
         let target = unsafe { chunk.base.as_ptr().add(offset) };
-        unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), target, bytes);
+        let mut cursor = 0;
+        let mut entries = Vec::with_capacity(compiled.len());
+        let mut faults = Vec::new();
+        for block in compiled {
+            let translation = block.translation;
+            let block_bytes = std::mem::size_of_val(translation.words.as_slice());
+            // All relocations are block-relative or Context-relative. Moving
+            // the intact block changes neither branch nor constant semantics.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    translation.words.as_ptr().cast::<u8>(),
+                    target.add(cursor),
+                    block_bytes,
+                );
+            }
+            for site in translation.faults {
+                faults.push(trames_memory::FastmemFault {
+                    instruction: site.instruction + cursor as u32,
+                    recovery: site.recovery + cursor as u32,
+                });
+            }
+            entries.push(((block.pc, block.source), target as usize + cursor));
+            cursor += aligned_bytes(&translation.words);
         }
         unsafe {
             clean_data(target as usize, bytes);
         }
-        chunk.protect(offset, len, libc::PROT_READ | libc::PROT_EXEC)?;
+        chunk.protect(
+            offset,
+            len,
+            libc::PROT_READ | libc::PROT_EXEC | bti_protection(),
+        )?;
         unsafe {
             invalidate_instruction(target as usize, bytes);
         }
         let fixups = if faults.is_empty() {
             None
         } else {
-            // SAFETY: a whole previously unused page belongs only to this
-            // block. Every execution retains its Arc; token drops before RX.
-            Some(unsafe { trames_memory::FastmemCode::register(target as usize, len, faults) }?)
+            // SAFETY: the whole publication owns disjoint host pages. Every
+            // native entry pins Publication, including all same-page blocks.
+            Some(unsafe { trames_memory::FastmemCode::register(target as usize, len, &faults) }?)
         };
-        let block = Arc::new(Block {
+        let publication = Arc::new(Publication {
             _fixups: fixups,
             _owner: chunk,
-            entry: target as usize,
         });
-        pool.blocks.insert((pc, source), block.clone());
-        Ok(block)
+        for (key, entry) in entries {
+            pool.blocks.insert(
+                key,
+                Arc::new(Block {
+                    _publication: publication.clone(),
+                    entry,
+                }),
+            );
+        }
+        Ok(pool.blocks[&first_key].clone())
     }
+}
+fn bti_protection() -> i32 {
+    // Linux/Android arm64 UAPI: HWCAP2_BTI=1<<17, PROT_BTI=0x10.
+    // libc's musl declarations do not expose both constants. This process-wide
+    // capability query never appears in generated code or ordinary accesses.
+    static PROTECTION: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PROTECTION.get_or_init(|| {
+        if unsafe { libc::getauxval(libc::AT_HWCAP2) } & (1 << 17) != 0 {
+            0x10
+        } else {
+            0
+        }
+    })
 }
 
 // Cache geometry is read from CTR_EL0, not assumed to be 64B. Barriers are
@@ -169,5 +254,145 @@ unsafe fn invalidate_instruction(start: usize, len: usize) {
     }
     unsafe {
         std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample(id: u64, fault: bool) -> Compiled {
+        let value = (id & 65535) as u32;
+        let words = if fault {
+            // BTI jc; LDR x0,[x0]; RET; fault recovery: MOVZ x0,#value; RET.
+            vec![
+                0xd50324df,
+                0xf9400000,
+                0xd65f03c0,
+                0xd2800000 | (value << 5),
+                0xd65f03c0,
+            ]
+        } else {
+            vec![0xd50324df, 0xd2800000 | (value << 5), 0xd65f03c0]
+        };
+        Compiled {
+            pc: id * 4,
+            source: vec![value],
+            translation: super::super::emit::Translation {
+                words,
+                faults: if fault {
+                    vec![trames_memory::FastmemFault {
+                        instruction: 4,
+                        recovery: 12,
+                    }]
+                } else {
+                    vec![]
+                },
+                successors: vec![],
+                translated: 1,
+            },
+        }
+    }
+    fn assert_rx(entry: usize) {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let row = maps
+            .lines()
+            .find(|line| {
+                let range = line.split_whitespace().next().unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                (usize::from_str_radix(start, 16).unwrap()..usize::from_str_radix(end, 16).unwrap())
+                    .contains(&entry)
+            })
+            .unwrap();
+        assert_eq!(row.split_whitespace().nth(1), Some("r-xp"), "{row}");
+    }
+    #[test]
+    fn packed_sixteen_k_publications_exceed_old_capacity_and_keep_live_pages_rx() {
+        let cache = Cache {
+            pool: Mutex::default(),
+            granule: 16384,
+        };
+        let mut retained = Vec::new();
+        // 4,352 memory-bearing blocks exceed both old 1,536-block cache and
+        // old 4,096-block recovery ceilings. Each 16KiB publication packs 128.
+        for batch in 0..34 {
+            let first = batch * 128 + 1;
+            retained.push(
+                cache
+                    .publish_batch((first..first + 128).map(|id| sample(id, true)).collect())
+                    .unwrap(),
+            );
+        }
+        let pool = cache.pool.lock().unwrap();
+        assert_eq!(pool.blocks.len(), 4352);
+        assert_eq!(pool.chunks, 1);
+        assert_eq!(pool.used, 34 * 16384);
+        drop(pool);
+        assert_rx(retained[0].entry);
+        // Epoch/cache retirement cannot unmap code still pinned by a caller.
+        *cache.pool.lock().unwrap() = Pool::default();
+        let arena = trames_memory::FastmemReservation::new(33).unwrap();
+        for (batch, block) in retained.iter().enumerate() {
+            let call: unsafe extern "C" fn(usize) -> u64 =
+                unsafe { std::mem::transmute(block.entry) };
+            let value = unsafe { call(arena.base()) };
+            assert_eq!(value, (batch * 128 + 1) as u64);
+            assert_rx(block.entry);
+        }
+    }
+    #[test]
+    fn every_same_page_block_recovers_to_its_own_stub() {
+        let cache = Cache::default();
+        let first = cache
+            .publish_batch((1..=32).map(|id| sample(id, true)).collect())
+            .unwrap();
+        let arena = trames_memory::FastmemReservation::new(33).unwrap();
+        for id in 1..=32 {
+            let block = cache.get(id * 4, &[id as u32]).unwrap();
+            assert!(Arc::ptr_eq(&first._publication, &block._publication));
+            let call: unsafe extern "C" fn(usize) -> u64 =
+                unsafe { std::mem::transmute(block.entry) };
+            assert_eq!(unsafe { call(arena.base()) }, id);
+        }
+    }
+    #[test]
+    fn bti_rejects_nonlanding_child() {
+        if std::env::var_os("TRAMES_JIT2_BTI_NEGATIVE").is_none() {
+            return;
+        }
+        unsafe {
+            libc::setrlimit(
+                libc::RLIMIT_CORE,
+                &libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                },
+            );
+        }
+        let cache = Cache::default();
+        let mut compiled = sample(17, false);
+        compiled.translation.words[0] = 0xd503201f; // deliberately omit BTI
+        let block = cache.publish_batch(vec![compiled]).unwrap();
+        let call: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(block.entry) };
+        unsafe {
+            call();
+        }
+        panic!("guarded indirect entry accepted a missing BTI pad");
+    }
+    #[test]
+    fn guarded_code_rejects_a_missing_bti_pad_when_supported() {
+        if bti_protection() == 0 {
+            eprintln!("host does not advertise BTI; enforcement test skipped");
+            return;
+        }
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::code_cache::tests::bti_rejects_nonlanding_child",
+            ])
+            .env("TRAMES_JIT2_BTI_NEGATIVE", "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGILL));
     }
 }
