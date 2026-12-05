@@ -82,11 +82,13 @@ trames_jit2_enter:
     str x16, [x28, #{ras_base}]
     adr x30, trames_jit2_ras_miss
     str x30, [sp]
+    clrex // Rust/helper execution never supplies a guest reservation.
     br x17
 .global trames_jit2_leave
 .hidden trames_jit2_leave
 trames_jit2_leave:
     hint #36 // bti j
+    clrex
     mrs x17, nzcv
     str x17, [x28, #{nzcv}]
     str x29, [x28, #{sp_guest}]

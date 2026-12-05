@@ -1093,3 +1093,34 @@ fn hardware_view_retains_ordinary_code_proofs_and_rejects_actual_hardware_bytes(
     cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
     assert_eq!(cpu.x(0), 3);
 }
+
+#[test]
+fn acquire_release_and_lse_preserve_cold_operands_and_aliases() {
+    for size in 0..4 {
+        for rn in [0, 12, 18, 31] {
+            for rt in [1, 13, 18, 31] {
+                let mut s = initial();
+                if rn == 31 {
+                    s.sp = 0x2000;
+                } else {
+                    s.registers[rn] = 0x2000;
+                }
+                let words = [
+                    0x089ffc00 | (size << 30) | ((rn as u32) << 5) | rt,
+                    0x08dffc00 | (size << 30) | ((rn as u32) << 5) | rt,
+                    0xd4000001,
+                ];
+                compare(&words, &s, 100);
+                for rs in [2, 14, 18, 31] {
+                    for op in [0x08a07c00, 0x08e0fc00, 0x38200000, 0x38e08000] {
+                        let words = [
+                            op | (size << 30) | (rs << 16) | ((rn as u32) << 5) | rt,
+                            0xd4000001,
+                        ];
+                        compare(&words, &s, 100);
+                    }
+                }
+            }
+        }
+    }
+}

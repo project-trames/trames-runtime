@@ -300,6 +300,11 @@ impl Cpu {
     pub fn clear_exclusive(&mut self) {
         self.exclusive.size = 0;
     }
+    /// A checked reservation cannot be transferred to another execution
+    /// backend's host exclusive monitor.
+    pub fn has_exclusive(&self) -> bool {
+        self.exclusive.size != 0
+    }
     #[inline]
     fn reg(&self, index: usize, sp: bool) -> u64 {
         if sp && index == 31 {

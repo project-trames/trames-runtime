@@ -68,6 +68,7 @@ pub struct Context {
     pub budget: u64,
     pub deadline: u64,
     pub ras_base: usize,
+    pub fault_instruction: u64,
 }
 
 pub const NEXT: u64 = 0;

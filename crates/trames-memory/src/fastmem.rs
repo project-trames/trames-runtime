@@ -20,6 +20,10 @@ pub struct FastmemReservation {
     granule: usize,
     _registration: crate::mmu::NativeDataRange,
 }
+// SAFETY: ownership of the reserved VA and registration may move between
+// threads. Mutations still require &mut self; access to projected bytes follows
+// the retained HardwareStorage protocol, not Rust references to this object.
+unsafe impl Send for FastmemReservation {}
 impl FastmemReservation {
     /// Reserve inaccessible VA only. Standard Android starts at 16GiB; callers
     /// may request 8GiB or 32GiB. The shared budget includes both guard regions.

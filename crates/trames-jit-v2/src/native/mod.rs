@@ -6,9 +6,13 @@ mod emit;
 mod fallback;
 mod fastmem;
 mod flow;
+mod shared;
+#[cfg(test)]
+mod shared_tests;
 use super::*;
 use abi::Context;
 use std::mem::offset_of;
+use std::sync::Mutex;
 
 std::arch::global_asm!(include_str!("trampoline.S"),
     host_sp = const offset_of!(Context, host_sp),
@@ -36,12 +40,20 @@ unsafe extern "C" {
 
 #[derive(Default)]
 pub struct Engine {
-    cache: code_cache::Cache,
-    arena: Option<fastmem::Arena>,
+    cache: Arc<code_cache::Cache>,
+    arena: Option<Arc<Mutex<fastmem::Arena>>>,
+    shared: Option<(u64, Arc<shared::Vm>)>,
+    generation: Option<Arc<code_cache::Generation>>,
+    wait: Option<Arc<trames_memory::HardwareWait>>,
     arena_attempted: bool,
     linked: bool,
     fast: bool,
     ibtc: Ibtc,
+}
+impl Engine {
+    pub fn take_wait(&mut self) -> Option<Arc<trames_memory::HardwareWait>> {
+        self.wait.take()
+    }
 }
 
 struct Ibtc(Box<[[u64; 2]]>);
@@ -66,31 +78,50 @@ pub fn run(
     memory: &mut impl CpuMemory,
     budget: u64,
 ) -> SliceOutcome {
-    if !engine.native.arena_attempted {
-        engine.native.arena_attempted = true;
-        engine.native.arena = fastmem::Arena::new().ok();
+    let persistent = memory.fastmem_view().is_some();
+    let vm = memory.instruction_identity().0;
+    let fast = budget == u64::MAX && engine.deadline.is_none();
+    if persistent {
+        if engine
+            .native
+            .shared
+            .as_ref()
+            .is_none_or(|(old, _)| *old != vm)
+        {
+            engine.native.ibtc.clear();
+            engine.native.generation = None;
+            let shared = shared::acquire(vm);
+            engine.native.arena = shared.arena.clone();
+            engine.native.shared = Some((vm, shared));
+        }
+        let shared = &engine.native.shared.as_ref().unwrap().1;
+        engine.native.cache = shared.caches[fast as usize].clone();
+    } else if engine.native.shared.take().is_some() {
+        engine.native.ibtc.clear();
+        engine.native.generation = None;
+        engine.native.cache = Arc::default();
+        engine.native.arena = None;
+        engine.native.arena_attempted = false;
     }
-    // Custom CpuMemory providers still expose entry-scoped page loans. View's
-    // HardwareStorage bindings instead retain their canonical physical owners.
-    struct Loans(*mut Option<fastmem::Arena>);
+    if !persistent && !engine.native.arena_attempted {
+        engine.native.arena_attempted = true;
+        engine.native.arena = fastmem::Arena::new().ok().map(|a| Arc::new(Mutex::new(a)));
+    }
+    // Only custom CpuMemory providers retain entry-scoped loans. A shared VM
+    // owns persistent hardware bindings; this guard never clears those aliases.
+    struct Loans(Option<Arc<Mutex<fastmem::Arena>>>);
     impl Drop for Loans {
         fn drop(&mut self) {
-            // SAFETY: Engine remains borrowed and unmoved for this run; the
-            // guard runs after all inner references and generated entries end.
-            if let Some(arena) = unsafe { &mut *self.0 } {
-                arena.clear();
+            if let Some(arena) = &self.0 {
+                arena.lock().unwrap().clear();
             }
         }
     }
-    let persistent = memory.fastmem_view().is_some();
-    if let Some(view) = memory.fastmem_view() {
-        if let Some(arena) = &mut engine.native.arena {
-            arena.sync(view);
-        }
-    } else if let Some(arena) = &mut engine.native.arena {
-        arena.leave_view();
+    if let (Some(view), Some(arena)) = (memory.fastmem_view(), &engine.native.arena) {
+        arena.lock().unwrap().sync(view);
     }
-    let _loans = (!persistent).then(|| Loans(&mut engine.native.arena));
+    let _loans = Loans((!persistent).then(|| engine.native.arena.clone()).flatten());
+    engine.native.wait = None;
     let mut result = run_inner(cpu, engine, memory, budget);
     if budget == u64::MAX && engine.deadline.is_none() {
         // Cooperative execution has no retirement counter, including fallback
@@ -117,16 +148,18 @@ fn run_inner(
     let mut pending: Option<(u64, u64, bool)> = None;
     let fast = budget == u64::MAX && engine.deadline.is_none();
     let token = engine.interrupt.clone().unwrap_or_default();
+    let _execution = engine
+        .native
+        .shared
+        .as_ref()
+        .map(|(_, vm)| vm.enter(&token));
     let guard = stack_guard();
     let mut validate = true;
     let mut identity = None;
     let persistent = memory.fastmem_view().is_some();
     let mut epochs = None;
     while retired < budget {
-        if engine
-            .interrupt
-            .as_ref()
-            .is_some_and(|stop| stop.flag.load(Ordering::Acquire) != 0)
+        if token.flag.load(Ordering::Acquire) != 0
             || engine
                 .deadline
                 .is_some_and(|d| std::time::Instant::now() >= d)
@@ -134,11 +167,20 @@ fn run_inner(
             break;
         }
         let pc = cpu.inner.pc;
+        // An exceptional unprojectable page uses the original software monitor
+        // through its SC/CLREX. Do not mix that reservation with host LL/SC.
+        if cpu.inner.has_exclusive() {
+            validate = true;
+            if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
+                return outcome;
+            }
+            continue;
+        }
         if engine
             .native
             .arena
             .as_ref()
-            .and_then(fastmem::Arena::base)
+            .and_then(|a| a.lock().unwrap().base())
             .is_none()
         {
             if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
@@ -157,8 +199,8 @@ fn run_inner(
                     .map(|epoch| epoch.map(|e| e.load(Ordering::Acquire)))
             });
             let current = memory.instruction_identity();
-            if fast != engine.native.fast
-                || linked != engine.native.linked
+            if (!persistent && fast != engine.native.fast)
+                || (!persistent && linked != engine.native.linked)
                 || identity.is_some_and(|old| old != current)
                 || epochs.is_some_and(|old| Some(old) != current_epochs)
                 || identity.is_none() && !engine.native.cache.validate(memory)
@@ -181,6 +223,7 @@ fn run_inner(
         let block = match block {
             Some(block) => Ok(block),
             None => {
+                let old = engine.native.cache.generation();
                 let words = match fetch_words(memory, pc) {
                     Ok(words) => words,
                     Err(error) => {
@@ -195,8 +238,7 @@ fn run_inner(
                         compile_batch_mode(&engine.native.cache, memory, pc, &words, linked, fast);
                     // Pin the old generation through publication (including
                     // failure), then discard IBTC pointers only if it rotated.
-                    let old = engine.native.cache.generation();
-                    let result = engine.native.cache.publish_batch(batch);
+                    let result = engine.native.cache.publish_generation(batch, &old);
                     if !Arc::ptr_eq(&old, &engine.native.cache.generation()) {
                         engine.native.ibtc.clear();
                     }
@@ -206,6 +248,10 @@ fn run_inner(
         };
         let block = match block {
             Ok(block) => block,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                validate = true;
+                continue;
+            }
             Err(error) => {
                 cpu.fault_retired = retired;
                 return SliceOutcome::Fault(CpuFault::Host(format!(
@@ -213,18 +259,51 @@ fn run_inner(
                 )));
             }
         };
+        // The IBTC can retain entries after a run and another worker can rotate
+        // the pool meanwhile. Pin exactly the generation of the selected block.
+        if engine
+            .native
+            .generation
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &block.generation))
+        {
+            engine.native.ibtc.clear();
+            engine.native.generation = Some(block.generation.clone());
+        }
         engine.native.ibtc.insert(pc, block.entry);
         let prepared = pending.take();
         if let Some((_, address, write)) = prepared {
             if !engine
                 .native
                 .arena
-                .as_mut()
+                .as_ref()
+                .unwrap()
+                .lock()
                 .unwrap()
                 .project(memory, address, write)
             {
+                if persistent {
+                    engine.native.wait = engine
+                        .native
+                        .arena
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .wait_for_access(memory, address);
+                    if engine.native.wait.is_some() {
+                        break;
+                    }
+                }
                 if !persistent {
-                    engine.native.arena.as_mut().unwrap().clear();
+                    engine
+                        .native
+                        .arena
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .clear();
                 }
                 validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
@@ -237,7 +316,15 @@ fn run_inner(
             }
         }
         let prepared_context = Context {
-            membase: engine.native.arena.as_ref().unwrap().base().unwrap(),
+            membase: engine
+                .native
+                .arena
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .base()
+                .unwrap(),
             pc,
             nzcv: (cpu.inner.nzcv() as u64) << 28,
             sp_guest: cpu.inner.sp(),
@@ -265,7 +352,14 @@ fn run_inner(
             trames_jit2_enter(context, block.entry);
         }
         if !linked && !persistent {
-            engine.native.arena.as_mut().unwrap().clear();
+            engine
+                .native
+                .arena
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clear();
         }
         cpu.inner.pc = context.pc;
         cpu.inner.set_sp(context.sp_guest);
@@ -296,9 +390,15 @@ fn run_inner(
                     }
                     // A linked loop can fault at the same instruction on a
                     // different page. Compare the operand too, not only its PC.
-                    if let Ok(word) = memory.fetch_u32(context.pc) {
-                        let op = emit::MemoryOp::decode(word).expect("registered memory site");
-                        let request = (context.pc, op.address(&cpu.inner), op.write);
+                    {
+                        let word = context.fault_instruction as u32;
+                        let (address, write) = if let Some(op) = emit::MemoryOp::decode(word) {
+                            (op.address(&cpu.inner), op.write)
+                        } else {
+                            let op = emit::AtomicOp::decode(word).expect("registered memory site");
+                            (op.address(&cpu.inner), op.write())
+                        };
+                        let request = (context.pc, address, write);
                         if prepared != Some(request) {
                             pending = Some(request);
                             continue;
@@ -306,7 +406,14 @@ fn run_inner(
                     }
                 }
                 if !persistent {
-                    engine.native.arena.as_mut().unwrap().clear();
+                    engine
+                        .native
+                        .arena
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .clear();
                 }
                 validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
@@ -529,6 +636,7 @@ mod tests {
         }
         assert_eq!(context.exit, abi::MEMORY);
         assert_eq!(context.pc, 0x2004);
+        assert_eq!(context.fault_instruction, 0xf9400041);
         assert_eq!(context.retired, 2);
         assert_eq!(state.registers[0], 77);
     }

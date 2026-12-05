@@ -20,6 +20,8 @@ impl Drop for Allocation {
 struct Gate {
     borrows: usize,
     aliases: Vec<Arc<Alias>>,
+    waiters: Vec<Weak<crate::HardwareWait>>,
+    software_exclusive: bool,
 }
 impl Gate {
     fn begin_host_access(&mut self) {
@@ -166,6 +168,81 @@ impl FastmemAllocator {
     }
 }
 impl FastmemStorage {
+    /// Probe the exact non-executable alias/revoke operations once per host
+    /// process. A denied Android SYS_mremap leaves the executor on checked RAM.
+    pub fn available() -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let Ok(slab) = Slab::new() else {
+                return false;
+            };
+            let len = crate::host_mapping_granule();
+            let target = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if target == libc::MAP_FAILED {
+                return false;
+            }
+            let target = Allocation {
+                pointer: target as usize,
+                len,
+            };
+            if !unsafe {
+                crate::mmu::host::clone_alias(
+                    slab.allocation.pointer as *mut _,
+                    target.pointer as *mut _,
+                    len,
+                )
+            } {
+                return false;
+            }
+            unsafe {
+                let source = slab.allocation.pointer as *mut u64;
+                let alias = target.pointer as *mut u64;
+                source.write_volatile(0x12345678);
+                if alias.read_volatile() != 0x12345678 {
+                    return false;
+                }
+                alias.write_volatile(0xabcdef01);
+                source.read_volatile() == 0xabcdef01
+                    && libc::mprotect(target.pointer as *mut _, len, libc::PROT_NONE) == 0
+                    && libc::mprotect(
+                        target.pointer as *mut _,
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    ) == 0
+            }
+        })
+    }
+    /// A checked exclusive reservation must observe all stores, including other
+    /// VMs aliasing this physical storage. Retire native access for its lifetime;
+    /// the existing region monitor then owns this exceptional page.
+    pub fn use_software_exclusives(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        for alias in &gate.aliases {
+            assert!(alias.protect(false), "fastmem exclusive revocation failed");
+        }
+        gate.software_exclusive = true;
+    }
+    /// Register under the same gate as borrow completion: no lost wakeup and
+    /// one token per blocked task (HardwareWait has one scheduling subscriber).
+    pub fn wait_for_access(&self) -> Option<Arc<crate::HardwareWait>> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.borrows == 0 {
+            return None;
+        }
+        let wait = Arc::new(crate::HardwareWait::default());
+        gate.waiters.retain(|wait| wait.strong_count() != 0);
+        gate.waiters.push(Arc::downgrade(&wait));
+        Some(wait)
+    }
     pub fn same_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.gate, &other.gate)
     }
@@ -189,7 +266,7 @@ impl FastmemStorage {
         writable: bool,
     ) -> Option<Arc<FastmemMapping>> {
         let mut gate = self.gate.lock().unwrap();
-        if gate.borrows != 0 {
+        if gate.borrows != 0 || gate.software_exclusive {
             return None;
         }
         let len = crate::host_mapping_granule();
@@ -239,6 +316,16 @@ unsafe impl HardwareStorage for FastmemStorage {
             .borrows
             .checked_sub(1)
             .expect("balanced hardware borrow");
+        let waiters = if gate.borrows == 0 {
+            std::mem::take(&mut gate.waiters)
+        } else {
+            Vec::new()
+        };
+        drop(gate);
+        // Scheduler callbacks can immediately re-enter this storage.
+        for wait in waiters.into_iter().filter_map(|wait| wait.upgrade()) {
+            wait.fire();
+        }
     }
 }
 pub struct FastmemMapping {
@@ -285,9 +372,12 @@ impl Alias {
 }
 
 impl FastmemMapping {
+    pub fn wait_for_access(&self) -> Option<Arc<crate::HardwareWait>> {
+        self.owner.fastmem_storage().unwrap().wait_for_access()
+    }
     pub fn activate(&self) -> bool {
         let gate = self.owner.fastmem_storage().unwrap().gate.lock().unwrap();
-        gate.borrows == 0 && !self.alias.active.load(Ordering::Relaxed) && self.alias.protect(true)
+        gate.borrows == 0 && !gate.software_exclusive && self.alias.protect(true)
     }
 }
 impl Drop for FastmemMapping {
@@ -304,6 +394,40 @@ impl Drop for FastmemMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fastmem_wait_registration_races_completion_without_losing_wakeups() {
+        let allocation = FastmemAllocator::default().allocate(0).unwrap();
+        let owner = unsafe { allocation.page(0, None) };
+        for _ in 0..1000 {
+            owner.begin_host_access();
+            let peer = owner.clone();
+            let end = std::thread::spawn(move || peer.end_host_access());
+            let wait = owner.fastmem_storage().unwrap().wait_for_access();
+            end.join().unwrap();
+            if let Some(wait) = wait {
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let called = calls.clone();
+                wait.subscribe(move || {
+                    called.fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(wait.ready());
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+            }
+        }
+        owner.begin_host_access();
+        owner.begin_host_access();
+        let wait = owner.fastmem_storage().unwrap().wait_for_access().unwrap();
+        let cancelled = owner.fastmem_storage().unwrap().wait_for_access().unwrap();
+        drop(cancelled);
+        let peer = owner.clone();
+        wait.subscribe(move || {
+            assert!(peer.fastmem_storage().unwrap().wait_for_access().is_none())
+        });
+        owner.end_host_access();
+        assert!(!wait.ready());
+        owner.end_host_access();
+        assert!(wait.ready());
+    }
     fn map_count() -> usize {
         std::fs::read_to_string("/proc/self/maps")
             .unwrap()

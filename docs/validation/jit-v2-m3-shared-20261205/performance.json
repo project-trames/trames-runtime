@@ -1,0 +1,525 @@
+{
+  "method": "32 fresh processes per case; 4 pinned workers; first of 7 samples discarded; alternate native/JIT order",
+  "samples": {
+    "guarded": [
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176435331,
+        "jit_ns": 148958149,
+        "ratio": 0.8442648541861494
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176251957,
+        "jit_ns": 148694818,
+        "ratio": 0.8436491743464727
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175502623,
+        "jit_ns": 150114522,
+        "ratio": 0.8553406179006224
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 179043541,
+        "jit_ns": 149712775,
+        "ratio": 0.8361808203960845
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 178381792,
+        "jit_ns": 151723354,
+        "ratio": 0.8505540408518825
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 177743748,
+        "jit_ns": 151302693,
+        "ratio": 0.8512405904707264
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176965874,
+        "jit_ns": 149732649,
+        "ratio": 0.8461103014697625
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 179617039,
+        "jit_ns": 149930023,
+        "ratio": 0.8347204910776866
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 180258744,
+        "jit_ns": 150292398,
+        "ratio": 0.8337592655144651
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175603999,
+        "jit_ns": 148877113,
+        "ratio": 0.8478002428634897
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175313791,
+        "jit_ns": 148813777,
+        "ratio": 0.8488423879898872
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175008291,
+        "jit_ns": 148512734,
+        "ratio": 0.8486039898532579
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175227668,
+        "jit_ns": 148482482,
+        "ratio": 0.8473689326276944
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175240795,
+        "jit_ns": 148395611,
+        "ratio": 0.846809734000579
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175559208,
+        "jit_ns": 149856485,
+        "ratio": 0.8535951301397987
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176378211,
+        "jit_ns": 149380029,
+        "ratio": 0.8469301743853157
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175006000,
+        "jit_ns": 148187609,
+        "ratio": 0.8467573054638127
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176202123,
+        "jit_ns": 149109027,
+        "ratio": 0.8462385382269202
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 178266253,
+        "jit_ns": 150196814,
+        "ratio": 0.8425420486063618
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176380623,
+        "jit_ns": 149525147,
+        "ratio": 0.8477413474154698
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 186586367,
+        "jit_ns": 154663315,
+        "ratio": 0.8289100510757037
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 177620663,
+        "jit_ns": 149632274,
+        "ratio": 0.8424260526490659
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176719459,
+        "jit_ns": 150709567,
+        "ratio": 0.8528181777650191
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175094960,
+        "jit_ns": 148433361,
+        "ratio": 0.8477306314242283
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 175605165,
+        "jit_ns": 148633777,
+        "ratio": 0.8464089139974897
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176270252,
+        "jit_ns": 149504022,
+        "ratio": 0.8481523133012824
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 177006749,
+        "jit_ns": 149889277,
+        "ratio": 0.8467997850183667
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176206917,
+        "jit_ns": 148869695,
+        "ratio": 0.8448572708414165
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176412625,
+        "jit_ns": 149424898,
+        "ratio": 0.8470192992139877
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176730709,
+        "jit_ns": 150015984,
+        "ratio": 0.848839371769849
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176813667,
+        "jit_ns": 149517396,
+        "ratio": 0.8456212607139696
+      },
+      {
+        "case": "guarded",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 176255748,
+        "jit_ns": 149397025,
+        "ratio": 0.8476150519641493
+      }
+    ],
+    "readonly": [
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89723167,
+        "jit_ns": 90247665,
+        "ratio": 1.0058457365866276
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90180454,
+        "jit_ns": 90263621,
+        "ratio": 1.00092222866831
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90355831,
+        "jit_ns": 90612163,
+        "ratio": 1.0028369170773273
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89727460,
+        "jit_ns": 90423167,
+        "ratio": 1.0077535572722107
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 91080289,
+        "jit_ns": 93098665,
+        "ratio": 1.0221604039925696
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 91373412,
+        "jit_ns": 92409250,
+        "ratio": 1.0113363173961372
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89965123,
+        "jit_ns": 91038207,
+        "ratio": 1.0119277778345281
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90516416,
+        "jit_ns": 90724914,
+        "ratio": 1.0023034274799392
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90847207,
+        "jit_ns": 90807582,
+        "ratio": 0.9995638280877474
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89707083,
+        "jit_ns": 90406206,
+        "ratio": 1.007793397986199
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89546625,
+        "jit_ns": 90407832,
+        "ratio": 1.0096174143916647
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90630215,
+        "jit_ns": 90115455,
+        "ratio": 0.9943202164973348
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89868164,
+        "jit_ns": 89997667,
+        "ratio": 1.00144103311157
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89763085,
+        "jit_ns": 90344705,
+        "ratio": 1.006479501010911
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89941288,
+        "jit_ns": 90262663,
+        "ratio": 1.00357316430692
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90006999,
+        "jit_ns": 90858705,
+        "ratio": 1.0094626641201536
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90348663,
+        "jit_ns": 90930789,
+        "ratio": 1.0064431058597956
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90278163,
+        "jit_ns": 90899415,
+        "ratio": 1.0068815312513615
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90628496,
+        "jit_ns": 91033624,
+        "ratio": 1.0044702054859214
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89817914,
+        "jit_ns": 90752914,
+        "ratio": 1.0104099500685353
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 93270330,
+        "jit_ns": 92915457,
+        "ratio": 0.996195220923953
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89821248,
+        "jit_ns": 90535375,
+        "ratio": 1.0079505352675573
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90217706,
+        "jit_ns": 90856913,
+        "ratio": 1.0070851613096878
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90108082,
+        "jit_ns": 90379456,
+        "ratio": 1.0030116499427877
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89954957,
+        "jit_ns": 90202873,
+        "ratio": 1.0027560015397483
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89787747,
+        "jit_ns": 90201460,
+        "ratio": 1.0046076777046204
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89992707,
+        "jit_ns": 91245538,
+        "ratio": 1.0139214725477699
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90037872,
+        "jit_ns": 90096411,
+        "ratio": 1.0006501597461122
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90423166,
+        "jit_ns": 90805707,
+        "ratio": 1.0042305641012392
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90277245,
+        "jit_ns": 90738953,
+        "ratio": 1.0051143341824398
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 89844499,
+        "jit_ns": 91169581,
+        "ratio": 1.0147486158278873
+      },
+      {
+        "case": "readonly",
+        "workers": 4,
+        "iterations": 2000000,
+        "native_ns": 90266497,
+        "jit_ns": 91043956,
+        "ratio": 1.008612929778365
+      }
+    ]
+  },
+  "median_ratios": {
+    "guarded": 0.8468699541929474,
+    "readonly": 1.0061444212232116
+  }
+}

@@ -427,7 +427,10 @@ impl View {
                 (0, 0)
             },
             backing_version: frame.backing_version.load(Ordering::Relaxed),
-            exclusive: false,
+            exclusive: frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| page.has_reservations()),
             writable: frame.permissions.write
                 && frame.write_error.is_none()
                 && frame.charge.write_ready(),

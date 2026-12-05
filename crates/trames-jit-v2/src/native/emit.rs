@@ -48,6 +48,8 @@ struct MemorySite {
     pc: u64,
     retired: u64,
 }
+mod atomic;
+pub use atomic::AtomicOp;
 #[cfg(test)]
 pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
     compile_mode(pc, source_words, false)
@@ -140,13 +142,30 @@ fn compile_loop(
             terminated = true;
             break;
         }
-        if let Some(memory) = MemoryOp::decode(word) {
+        if let Some(atomic) = AtomicOp::decode(word) {
+            if atomic.load_exclusive()
+                && !exclusive_window(&source_words[i + 1..], here.wrapping_add(4))
+            {
+                // Rust/helper exits clear the physical reservation. Admit only
+                // a straight-line integer LL/SC window; otherwise the existing
+                // checked reservation owns execution through its matching SC.
+                // This prevents an unsupported instruction in a retry loop from
+                // causing every native SC to fail forever. No hot-side tracking.
+                exit(&mut a, here, abi::BAIL, retired);
+                terminated = true;
+                break;
+            }
+            base_cache = BaseCache::default();
+            sites.push((word, atomic.emit(&mut a, here, retired)));
+        } else if word & 0xfffff0ff == 0xd503305f {
+            a.emit(word); // CLREX, including its architecturally ignored imm4.
+        } else if let Some(memory) = MemoryOp::decode(word) {
             if memory.vector && !fp_loaded {
                 ensure_fp(&mut a);
                 fp_loaded = true;
                 base_cache = BaseCache::default();
             }
-            sites.push(memory.emit(&mut a, here, retired, &mut base_cache));
+            sites.push((word, memory.emit(&mut a, here, retired, &mut base_cache)));
         } else {
             // These resident-only arithmetic forms cannot allocate x30 as a
             // scratch. Keep its arena prefix, and the full address unless the
@@ -216,7 +235,7 @@ fn compile_loop(
         a.patch_branch(bounds, a.position(), 0xb5000010, 19, 5);
         exit(&mut a, pc, abi::BAIL, 0);
     }
-    for site in sites {
+    for (word, site) in sites {
         for instruction in site.instruction..site.instruction + site.instruction_count {
             faults.push(trames_memory::FastmemFault {
                 instruction: (instruction * 4) as u32,
@@ -225,6 +244,10 @@ fn compile_loop(
         }
         a.landing();
         a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
+        // A peer may have rewritten guest code while this old generation was
+        // executing. Recover the original operand, never decode the new bytes.
+        a.constant(reg(17), word as u64);
+        a.store(reg(17), reg(CTX), offset_of!(Context, fault_instruction));
         exit(&mut a, site.pc, abi::MEMORY, site.retired);
         if let Some(split) = site.split {
             a.patch_branch(split, a.position(), 0x37600010, 14, 5);
@@ -245,6 +268,19 @@ fn compile_loop(
         body,
         loop_entry,
     }
+}
+
+fn exclusive_window(words: &[u32], pc: u64) -> bool {
+    let mut proof = Assembler::new();
+    for (i, &word) in words.iter().enumerate() {
+        if AtomicOp::decode(word).is_some_and(AtomicOp::store_exclusive) {
+            return true;
+        }
+        if !plain(&mut proof, word, pc.wrapping_add(i as u64 * 4)) {
+            return false;
+        }
+    }
+    false
 }
 
 #[derive(Default)]

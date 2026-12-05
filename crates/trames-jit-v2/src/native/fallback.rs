@@ -12,7 +12,14 @@ pub fn step(
     if let Ok(word) = memory.fetch_u32(cpu.inner.pc) {
         *engine.fallbacks.entry((cpu.inner.pc, word)).or_default() += 1;
     }
-    match cpu.inner.step(memory) {
+    let before = memory.instruction_identity();
+    let result = cpu.inner.step(memory);
+    if memory.instruction_identity() != before {
+        if let Some((_, vm)) = &engine.native.shared {
+            vm.invalidate();
+        }
+    }
+    match result {
         Ok(trames_interpreter::Event::Continue) => {
             *retired += 1;
             if engine.statistics {

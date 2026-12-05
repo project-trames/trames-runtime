@@ -22,6 +22,9 @@ pub struct Arena {
 }
 impl Arena {
     pub fn new() -> std::io::Result<Self> {
+        if !FastmemStorage::available() {
+            return Err(std::io::Error::other("fastmem alias/revoke unavailable"));
+        }
         Ok(Self {
             reservation: Some(FastmemReservation::new(ARENA_BITS as u8)?),
             projected: HashMap::new(),
@@ -109,10 +112,19 @@ impl Arena {
             }
         }
     }
-    pub fn leave_view(&mut self) {
-        self.resident.clear();
-        self.allocator.clear();
-        self.version = None;
+    pub fn wait_for_access(
+        &self,
+        memory: &mut impl CpuMemory,
+        address: u64,
+    ) -> Option<Arc<trames_memory::HardwareWait>> {
+        let granule = trames_memory::host_mapping_granule() as u64;
+        if let Some(binding) = self.resident.get(&(address & !(granule - 1))) {
+            return binding.mapping.wait_for_access();
+        }
+        let (storage, _) = memory
+            .fastmem_view()?
+            .retained_hardware_page(address & !(PAGE_SIZE - 1))?;
+        storage.fastmem_storage()?.wait_for_access()
     }
     pub fn sync(&mut self, view: &mut trames_memory::parallel::View) {
         let (generation, writes) = view.hardware_view_version();
@@ -188,7 +200,10 @@ impl Arena {
             }) else {
                 return false;
             };
-            if !info.permissions.read || write && (!info.writable || info.permissions.execute) {
+            if info.exclusive
+                || !info.permissions.read
+                || write && (!info.writable || info.permissions.execute)
+            {
                 return false;
             }
             let Some(native) = storage.fastmem_storage() else {

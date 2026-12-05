@@ -226,7 +226,26 @@ impl Backend for Cpu {
         self.inner.inherit_exec(&parent.inner);
     }
     fn shared_raw_memory(&self) -> bool {
-        self.inner.shared_raw_memory()
+        NATIVE_COMPILED || self.inner.shared_raw_memory()
+    }
+    fn take_hardware_wait(engine: &mut Engine) -> Option<Arc<trames_memory::HardwareWait>> {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        {
+            engine.native.take_wait()
+        }
+        #[cfg(not(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        )))]
+        {
+            let _ = engine;
+            None
+        }
     }
     fn clear_exclusive(&mut self) {
         self.inner.clear_exclusive();

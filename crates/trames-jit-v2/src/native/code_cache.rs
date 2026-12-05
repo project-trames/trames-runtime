@@ -80,7 +80,7 @@ pub(super) struct Generation {
     publications: Mutex<Vec<Arc<Publication>>>,
 }
 pub struct Block {
-    _generation: Arc<Generation>,
+    pub generation: Arc<Generation>,
     _publication: Arc<Publication>,
     pub entry: usize,
     pub call_entry: usize,
@@ -179,12 +179,33 @@ impl Cache {
     }
     /// Compile outside the lock, pack the entire cold batch while unpublished,
     /// then expose all entries together. Never append to a published RX page.
+    #[cfg(test)]
     pub fn publish_batch(&self, compiled: Vec<Compiled>) -> std::io::Result<Arc<Block>> {
+        self.publish(compiled, None)
+    }
+    pub fn publish_generation(
+        &self,
+        compiled: Vec<Compiled>,
+        generation: &Arc<Generation>,
+    ) -> std::io::Result<Arc<Block>> {
+        self.publish(compiled, Some(generation))
+    }
+    fn publish(
+        &self,
+        compiled: Vec<Compiled>,
+        generation: Option<&Arc<Generation>>,
+    ) -> std::io::Result<Arc<Block>> {
         let first = compiled
             .first()
             .ok_or_else(|| std::io::Error::other("empty JIT batch"))?;
         let first_key = (first.pc, first.source.clone());
         let mut pool = self.pool.lock().unwrap();
+        if generation.is_some_and(|old| !Arc::ptr_eq(old, &pool.generation)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "JIT generation changed during compilation",
+            ));
+        }
         if let Some(block) = pool.blocks.get(&first_key) {
             return Ok(block.clone());
         }
@@ -375,7 +396,7 @@ impl Cache {
             .push(publication.clone());
         for (key, entry, call_entry) in entries {
             let block = Arc::new(Block {
-                _generation: pool.generation.clone(),
+                generation: pool.generation.clone(),
                 _publication: publication.clone(),
                 entry,
                 call_entry,

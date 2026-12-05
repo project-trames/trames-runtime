@@ -1381,6 +1381,18 @@ impl<'a> Guard<'a> {
             .as_ref()
             .map_or(0, |v| v.load(Ordering::Relaxed));
         let rows = self.page().reservations.get_or_init(|| {
+            #[cfg(all(
+                feature = "native-code",
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "android")
+            ))]
+            if let Bytes::Hardware(storage) = self.page().storage() {
+                if let Some(native) = storage.fastmem_storage() {
+                    // The region/host-borrow guard is still held. No native
+                    // alias may resume after this software monitor is installed.
+                    native.use_software_exclusives();
+                }
+            }
             // Same-region writers hold the same guard. They either finish
             // before this first reservation, or observe revocation after their
             // acquire. Disjoint initialization cannot monitor their bytes.
