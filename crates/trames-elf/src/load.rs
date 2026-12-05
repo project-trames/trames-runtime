@@ -21,15 +21,31 @@ impl<A: GuestAbi> LoaderFor<A> {
         file: Option<MappingFileInfo>,
         interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
     ) -> Result<Self, ElfError> {
+        Self::new_with_va_limit(
+            bytes,
+            memory_limit,
+            file,
+            interpreter,
+            trames_memory::ADDRESS_LIMIT,
+        )
+    }
+    pub fn new_with_va_limit(
+        bytes: Vec<u8>,
+        memory_limit: usize,
+        file: Option<MappingFileInfo>,
+        interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
+        va_limit: u64,
+    ) -> Result<Self, ElfError> {
+        let mut memory = Memory::new(memory_limit);
+        memory.set_va_limit(va_limit)?;
         let header = Header::parse::<A>(&bytes, 0x4000_0000)?;
         if header.interpreter.is_some() != interpreter.is_some() {
             return Err(ElfError::Interpreter(2));
         }
         // Resolve and validate PT_INTERP before the first main segment effect.
         if let Some((bytes, _)) = &interpreter {
-            loader_header::<A>(bytes)?;
+            loader_header::<A>(bytes, INTERPRETER_BASE.min(va_limit / 2))?;
         }
-        let memory = Memory::new(memory_limit);
         let work = Some(ImageWork::<A>::new(&bytes, &memory, header)?);
         Ok(Self {
             abi: PhantomData,
@@ -74,7 +90,7 @@ impl<A: GuestAbi> LoaderFor<A> {
                 self.work = Some(ImageWork::<A>::new(
                     bytes,
                     memory,
-                    loader_header::<A>(bytes)?,
+                    loader_header::<A>(bytes, INTERPRETER_BASE.min(memory.va_limit() / 2))?,
                 )?);
             }
             match self
@@ -110,8 +126,8 @@ impl<A: GuestAbi> LoaderFor<A> {
         }))
     }
 }
-fn loader_header<A: GuestAbi>(bytes: &[u8]) -> Result<Header<'_>, ElfError> {
-    let header = Header::parse::<A>(bytes, INTERPRETER_BASE).map_err(|error| match error {
+fn loader_header<A: GuestAbi>(bytes: &[u8], base: u64) -> Result<Header<'_>, ElfError> {
+    let header = Header::parse::<A>(bytes, base).map_err(|error| match error {
         ElfError::Invalid(_) | ElfError::Unsupported(_) => ElfError::Interpreter(80),
         error => error,
     })?;

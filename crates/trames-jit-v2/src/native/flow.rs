@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native control flow. RW slots are the only mutable branch targets; the
+//! worker owns its IBTC and pins the complete code generation during entry.
+use super::{
+    abi::{self, Context, CTX},
+    asm::{reg, Assembler},
+    emit::{account, exit, finish, read, sign},
+};
+use std::mem::offset_of;
+
+pub struct Link {
+    pub load: usize,
+    pub target: u64,
+    pub call: bool,
+    pub miss: usize,
+}
+struct Cold {
+    at: usize,
+    template: u32,
+    bits: u32,
+    pc: Option<u64>,
+    reason: u64,
+}
+#[derive(Default)]
+pub struct Flow {
+    pub links: Vec<Link>,
+    cold: Vec<Cold>,
+    pub cleanup: Vec<u32>,
+}
+impl Flow {
+    fn branch(
+        &mut self,
+        a: &mut Assembler,
+        template: u32,
+        bits: u32,
+        pc: Option<u64>,
+        reason: u64,
+    ) {
+        self.cold.push(Cold {
+            at: a.position(),
+            template,
+            bits,
+            pc,
+            reason,
+        });
+        a.emit(0);
+    }
+    pub fn finish(&mut self, a: &mut Assembler) {
+        for cold in self.cold.drain(..) {
+            a.patch_branch(cold.at, a.position(), cold.template, cold.bits, 5);
+            a.words.extend_from_slice(&self.cleanup);
+            if let Some(pc) = cold.pc {
+                exit(a, pc, cold.reason, 0);
+            } else {
+                a.store(reg(16), reg(CTX), offset_of!(Context, pc));
+                finish(a, cold.reason, 0);
+            }
+        }
+    }
+}
+fn safepoint(a: &mut Assembler, flow: &mut Flow, pc: Option<u64>) {
+    a.load(reg(17), reg(CTX), offset_of!(Context, stop));
+    a.emit(0xb9400231); // LDR w17,[x17]: assignment-owned atomic stop word.
+    flow.branch(a, 0x35000011, 19, pc, abi::YIELD);
+    a.load(reg(17), reg(CTX), offset_of!(Context, retired));
+    a.load(reg(30), reg(CTX), offset_of!(Context, budget));
+    a.sub(reg(30), reg(30), reg(17)); // budget is remaining credit minus one
+    flow.branch(a, 0xb7f8001e, 14, pc, abi::YIELD); // TBNZ x30,#63
+    a.load(reg(30), reg(CTX), offset_of!(Context, deadline));
+    let skip = a.position();
+    a.emit(0);
+    a.emit(0xd53be051); // MRS x17,CNTVCT_EL0
+    a.sub(reg(30), reg(30), reg(17));
+    flow.branch(a, 0xb7f8001e, 14, pc, abi::YIELD);
+    a.patch_branch(skip, a.position(), 0xb400001e, 19, 5);
+}
+/// x16 is the guest target on every indirect path, including RET mismatch.
+fn lookup(a: &mut Assembler, flow: &mut Flow) {
+    // Invalid tag u64::MAX must never masquerade as a dynamic call entry.
+    a.extract(reg(30), reg(16), 0, 2);
+    flow.branch(a, 0xb500001e, 19, None, abi::NEXT);
+    a.load(reg(17), reg(CTX), offset_of!(Context, ibtc));
+    a.extract(reg(30), reg(16), 2, 12);
+    a.emit(0x8b1e1231); // ADD x17,x17,x30,LSL #4
+    a.emit(0xa940463e); // LDP x30,x17,[x17]
+    a.xor(reg(30), reg(30), reg(16));
+    flow.branch(a, 0xb500001e, 19, None, abi::NEXT);
+    // x17 now names the normal body entry.
+}
+fn indirect(a: &mut Assembler, flow: &mut Flow) {
+    safepoint(a, flow, None);
+    lookup(a, flow);
+    a.br(reg(17));
+}
+pub fn promoted_loop(
+    a: &mut Assembler,
+    flow: &mut Flow,
+    branch: u32,
+    pc: u64,
+    next: u64,
+    retired: u64,
+    hot: usize,
+) {
+    account(a, retired);
+    let taken = a.position();
+    a.emit(0);
+    a.words.extend_from_slice(&flow.cleanup);
+    direct(a, flow, next, false);
+    a.patch_branch(taken, a.position(), branch & !0x00ffffe0, 19, 5);
+    safepoint(a, flow, Some(pc));
+    let back = a.position();
+    a.emit(0);
+    a.patch_branch(back, hot, 0x14000000, 26, 0);
+}
+pub fn direct(a: &mut Assembler, flow: &mut Flow, target: u64, poll: bool) {
+    if poll {
+        safepoint(a, flow, Some(target));
+    }
+    slot(a, flow, target, false);
+}
+fn slot(a: &mut Assembler, flow: &mut Flow, target: u64, call: bool) {
+    let load = a.position();
+    a.emit(0); // LDR literal x17, adjacent RW slot; relocated at publication.
+    if call {
+        a.blr(reg(17));
+    } else {
+        a.br(reg(17));
+    }
+    // Miss stubs are appended later, so a BLR return lands on its verifier.
+    flow.links.push(Link {
+        load,
+        target,
+        call,
+        miss: 0,
+    });
+}
+fn call(a: &mut Assembler, flow: &mut Flow, target: u64, next: u64) {
+    safepoint(a, flow, Some(target));
+    a.load(reg(17), reg(CTX), offset_of!(Context, sp_guard_min));
+    a.emit(0xd10043fe); // SUB x30,sp,#16
+    a.sub(reg(30), reg(30), reg(17));
+    flow.branch(a, 0xb7f8001e, 14, Some(target), abi::NEXT);
+    a.emit(0xd10043ff); // SUB sp,sp,#16
+    slot(a, flow, target, true);
+    return_landing(a, flow, next);
+}
+fn return_landing(a: &mut Assembler, flow: &mut Flow, next: u64) {
+    a.constant(reg(17), next);
+    a.xor(reg(17), reg(16), reg(17));
+    flow.branch(a, 0xb5000011, 19, None, abi::NEXT);
+    direct(a, flow, next, false);
+}
+fn dynamic_call(a: &mut Assembler, flow: &mut Flow, next: u64) {
+    safepoint(a, flow, None);
+    a.load(reg(17), reg(CTX), offset_of!(Context, sp_guard_min));
+    a.emit(0xd10043fe); // SUB x30,sp,#16
+    a.sub(reg(30), reg(30), reg(17));
+    flow.branch(a, 0xb7f8001e, 14, None, abi::NEXT);
+    lookup(a, flow);
+    // All admitted IBTC code entries have the 12-byte call veneer. A tag miss
+    // leaves before this subtraction; unaligned PCs also leave canonically.
+    a.emit(0xd1003231); // SUB x17,x17,#12
+    a.emit(0xd10043ff); // SUB sp,sp,#16
+    a.blr(reg(17));
+    return_landing(a, flow, next);
+}
+pub fn append_misses(a: &mut Assembler, flow: &mut Flow) {
+    for link in &mut flow.links {
+        link.miss = a.position() * 4;
+        a.landing();
+        exit(a, link.target, abi::NEXT, 0);
+    }
+    flow.finish(a);
+}
+pub fn control(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, retired: u64) -> bool {
+    let next = pc.wrapping_add(4);
+    if word == 0xd4000001 {
+        exit(a, next, abi::SYSCALL, retired + 1);
+    } else if word & 0x7c000000 == 0x14000000 {
+        account(a, retired + 1);
+        let target = pc.wrapping_add((sign(word & 0x03ffffff, 26) * 4) as u64);
+        if word >> 31 != 0 {
+            a.constant(reg(15), next);
+            call(a, flow, target, next);
+        } else {
+            direct(a, flow, target, target <= pc);
+        }
+    } else if word & 0xff000010 == 0x54000000
+        || word & 0x7e000000 == 0x34000000
+        || word & 0x7e000000 == 0x36000000
+    {
+        // Account before loading a cold CBZ/TBZ operand into a scratch register.
+        account(a, retired + 1);
+        let (template, bits) = if word & 0xff000010 == 0x54000000 {
+            (word & !0x00ffffe0, 19)
+        } else {
+            let rt = read(a, (word & 31) as u8, false, 16);
+            if word & 0x7e000000 == 0x34000000 {
+                ((word & !0x00ffffff) | rt as u32, 19)
+            } else {
+                ((word & !0x0007ffff) | rt as u32, 14)
+            }
+        };
+        let target = pc.wrapping_add((sign((word >> 5) & ((1 << bits) - 1), bits) * 4) as u64);
+        let branch = a.position();
+        a.emit(0);
+        direct(a, flow, next, false);
+        a.patch_branch(branch, a.position(), template, bits, 5);
+        direct(a, flow, target, target <= pc);
+    } else if matches!(word & 0xfffffc1f, 0xd61f0000 | 0xd63f0000 | 0xd65f0000) {
+        account(a, retired + 1);
+        let rn = read(a, ((word >> 5) & 31) as u8, false, 16);
+        a.mov(reg(16), reg(rn));
+        if word & 0xfffffc1f == 0xd63f0000 {
+            // Preserve source before writing guest LR (BLR x30).
+            a.constant(reg(15), next);
+            dynamic_call(a, flow, next);
+        } else if word & 0xfffffc1f == 0xd65f0000 {
+            safepoint(a, flow, None);
+            a.emit(0xf84107fe); // LDR x30,[sp],#16
+            a.emit(0xd65f03c0); // RET using the real saved host LR.
+        } else {
+            indirect(a, flow);
+        }
+    } else {
+        return false;
+    }
+    true
+}

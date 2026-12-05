@@ -1,8 +1,8 @@
 # `trames-jit-v2` 架构设计：面向 Android AArch64 的同构直通与 Fastmem 执行引擎
 
-> **状态**：设计草案（RFC）  
-> **实现进度**（2026-12-05）：独立 crate 已进入 M1 实现，原生执行与私有 Fastmem 最小闭环已验证；完整 M1 门禁、M2–M4 尚未完成。当前可执行范围、差分结果与设计修正见 [首批实现记录](../validation/jit-v2-bootstrap-20261205.md)。以下性能数字仍是目标，不能视作当前实现的测量结果。  
-> **目标目录**：`runtime/crates/trames-jit-v2`（验收后替换现有 `runtime/crates/trames-jit`）  
+> **状态**：设计草案（RFC）
+> **实现进度**（2026-12-05）：已实现 M2 的私有链接执行主干、RW LinkSlot、RAS、worker 私有 IBTC、回边 Safepoint 和 16 GiB 进程布局；性能门禁尚未全部通过，M3/M4 未完成。范围与实测见 [M2 实现记录](../validation/jit-v2-m2-20261205.md)，M1 基线见 [首批实现记录](../validation/jit-v2-bootstrap-20261205.md)。以下性能数字仍是目标，不能视作当前实现的测量结果。
+> **目标目录**：`runtime/crates/trames-jit-v2`（验收后替换现有 `runtime/crates/trames-jit`）
 > **定位与平台矩阵**：
 > - **唯一生产目标**：**Android AArch64**（无 root / 无 `/dev/kvm` 的标准 Android App 沙箱，兼容 4 KiB 与 Android 15+ 16 KiB 宿主页、39-bit / 48-bit VA、SELinux W^X 与 ART 信号链）。
 > - **开发与 CI 宿主机**：Linux AArch64（仅用于本地开发、差错测试、TSan 与基准验证；Linux AArch64 生产环境走 **KVM**）。
@@ -130,12 +130,16 @@ flowchart TD
    - 这只证明访问不会逸出保留区；跨 guard、不可投影页或权限边界的访问由 fault 慢路径处理。寄存器偏移必须先形成有效 guest 地址再验证；变长 MOPS 不适用此固定宽度证明。以后新增访存形式必须复核 `offset` 和**整个 operand 宽度**，不能只检查起始字节。
 3. **与 Guest VA 分配器协同**：
    - JIT 模式下，新 `exec` 进程的 `STACK_TOP` 设为 `ARENA_SIZE - 1 MiB`（如 32 GiB 模式为 `0x7_fff0_0000`），`mmap` 默认分配在 `[0x0010_0000, STACK_TOP - RLIMIT_STACK)` 内。
-   - 所有合规 Linux AArch64 二进制（glibc、musl、Bionic、Rust、Go、V8/Node.js、Python）均兼容 32 GiB / 16 GiB 用户空间（与内核 `CONFIG_ARM64_VA_BITS` 缩减语义一致）。
+   - 紧凑布局需要逐类验证实际二进制及其大 VA 预留需求；不能由 ELF 合规性推导所有运行库都能满足 16 GiB 自动分配上限。显式高地址映射仍保留原有语义并走慢路径。
    - 若 guest 显式使用 `MAP_FIXED` 在 `>= ARENA_SIZE` 的高地址映射，内核照常允许映射，JIT 访问该地址时自动走 `cbnz slow_path` 回退 `CpuMemory`，**功能 100% 兼容**。
+
+当前 M2 通过 backend 的 `Cpu::VA_LIMIT` 把 16 GiB 配置传到初次加载与后续 `exec`，包括 ELF interpreter、栈、signal trampoline、vDSO、自动 mmap 和 AIO ring。其他 backend 默认布局不变。配置约束自动放置而非 guest 指令地址范围，显式高位固定映射仍合法。
 
 ### 3.2 访存指令生成序列
 
 以 Android 默认 `ARENA_BITS = 34`（16 GiB，`x27 = membase`）为例（32 GiB 模式仅把位移常量 `#34`/`#22` 改为 `#35`/`#21`）：
+
+M2 的保留区将 `membase` 按 Arena 大小对齐。在 x30 已保有同一 Arena 的高位、且源寄存器为 resident GPR 时，低位提取与地址加法可合为 `bfxil x30, Rn, #0, #34`；第一次使用先 `mov x30, x27`。高位 `ubfx/cbnz` 检查仍保留，TBI 高字节不参与地址；只有不改写 x30 的已验证整数形式能延续该前缀证明。冷基址占用 x30 时沿用下面的提取/加法路径。为对齐而临时多保留的 VA 也计入 128 GiB 预算，裁剪后退还；预算不足仍使用既有回退。
 
 #### 情况 A：立即数偏移 `ldr/str Rt, [Rn, #imm]`
 ```asm

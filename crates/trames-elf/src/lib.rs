@@ -143,17 +143,33 @@ pub fn load_with_files_for<A: GuestAbi>(
     bytes: &[u8],
     memory_limit: usize,
     main_file: Option<&MappingFileInfo>,
+    resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
+) -> Result<LoadedElfFor<A>, ElfError> {
+    load_with_files_for_va_limit::<A>(
+        bytes,
+        memory_limit,
+        main_file,
+        resolve,
+        trames_memory::ADDRESS_LIMIT,
+    )
+}
+pub fn load_with_files_for_va_limit<A: GuestAbi>(
+    bytes: &[u8],
+    memory_limit: usize,
+    main_file: Option<&MappingFileInfo>,
     mut resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
+    va_limit: u64,
 ) -> Result<LoadedElfFor<A>, ElfError> {
     let header = Header::parse::<A>(bytes, 0x4000_0000)?;
     // Linux opens and validates PT_INTERP before begin_new_exec. A missing
     // loader must still return ENOENT even if a later PT_LOAD cannot map.
     let interpreter = header.interpreter.map(&mut resolve).transpose()?;
-    let mut load = LoaderFor::<A>::new(
+    let mut load = LoaderFor::<A>::new_with_va_limit(
         bytes.to_vec(),
         memory_limit,
         main_file.cloned(),
         interpreter,
+        va_limit,
     )?;
     let mut wait = None;
     loop {

@@ -23,15 +23,17 @@ impl FastmemReservation {
         if !(33..=35).contains(&bits) {
             return Err(std::io::Error::other("unsupported fastmem geometry"));
         }
-        let length = (1usize << bits) + 2 * GUARD;
+        let size = 1usize << bits;
+        let length = size + 2 * GUARD;
+        let reserved = length + size;
         USED.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            used.checked_add(length).filter(|&n| n <= BUDGET)
+            used.checked_add(reserved).filter(|&n| n <= BUDGET)
         })
         .map_err(|_| std::io::Error::other("fastmem VA budget"))?;
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                length,
+                reserved,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
@@ -39,9 +41,26 @@ impl FastmemReservation {
             )
         };
         if raw == libc::MAP_FAILED {
-            USED.fetch_sub(length, Ordering::Relaxed);
+            USED.fetch_sub(reserved, Ordering::Relaxed);
             return Err(std::io::Error::last_os_error());
         }
+        // Align membase to its full power-of-two extent. The low address bits
+        // can then be inserted into a known arena pointer with one BFXIL; upper
+        // guest bits are still checked before every new base is used.
+        let base = (raw as usize + GUARD).next_multiple_of(size);
+        let start = base - GUARD;
+        let prefix = start - raw as usize;
+        let suffix = reserved - prefix - length;
+        unsafe {
+            if prefix != 0 {
+                libc::munmap(raw, prefix);
+            }
+            if suffix != 0 {
+                libc::munmap((start + length) as *mut _, suffix);
+            }
+        }
+        USED.fetch_sub(size, Ordering::Relaxed);
+        let raw = start as *mut libc::c_void;
         let Some(registration) = crate::mmu::NativeDataRange::new(raw as usize, length) else {
             unsafe {
                 libc::munmap(raw, length);

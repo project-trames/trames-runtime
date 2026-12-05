@@ -2,19 +2,20 @@
 //! First-stage private entry loans. No stripe lock, byte slice, byte copy or
 //! extra permission test exists in generated ordinary loads/stores. Mapping
 //! preparation reuses CpuMemory's protected export and ends before fallback.
+use std::collections::HashMap;
 use trames_memory::{CpuMemory, FastmemReservation, PageWriter, PAGE_SIZE};
 
 pub const ARENA_BITS: u32 = 34;
 pub struct Arena {
     reservation: Option<FastmemReservation>,
-    projected: Option<u64>,
+    projected: HashMap<u64, bool>,
     writers: Vec<PageWriter>,
 }
 impl Arena {
     pub fn new() -> std::io::Result<Self> {
         Ok(Self {
             reservation: Some(FastmemReservation::new(ARENA_BITS as u8)?),
-            projected: None,
+            projected: HashMap::new(),
             writers: Vec::new(),
         })
     }
@@ -22,14 +23,21 @@ impl Arena {
         self.reservation.as_ref().map(FastmemReservation::base)
     }
     /// The caller has fetched/compiled the block before acquiring these loans.
-    /// Only native execution may follow, then clear before any CpuMemory call.
+    /// Further exports and immutable code fetches may follow; clear before
+    /// fallback, callbacks, mapping changes or leaving this CPU slice.
     pub fn project(&mut self, memory: &mut impl CpuMemory, address: u64, write: bool) -> bool {
-        assert!(self.projected.is_none() && self.writers.is_empty());
         let Some(reservation) = &self.reservation else {
             return false;
         };
         let granule = trames_memory::host_mapping_granule();
         let guest = address & !(granule as u64 - 1);
+        if self
+            .projected
+            .get(&guest)
+            .is_some_and(|&writable| writable || !write)
+        {
+            return false; // A repeat fault is not repaired by the same alias.
+        }
         if guest >= reservation.size() as u64 || !memory.cpu_native_available() {
             return false;
         }
@@ -61,7 +69,7 @@ impl Arena {
             }
             self.writers.push(page.writer);
         }
-        self.projected = Some(guest);
+        self.projected.insert(guest, write);
         let ok = unsafe {
             self.reservation
                 .as_mut()
@@ -74,7 +82,7 @@ impl Arena {
         ok
     }
     pub fn clear(&mut self) {
-        if let Some(guest) = self.projected.take() {
+        for (guest, _) in self.projected.drain() {
             if self.reservation.as_mut().is_some_and(|r| !r.revoke(guest)) {
                 // A failed reset cannot leave physical aliases beyond the
                 // original loan. Unmap the complete arena before releasing it.

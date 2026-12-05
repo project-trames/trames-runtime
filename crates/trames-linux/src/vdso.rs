@@ -239,7 +239,8 @@ impl<A: VdsoAbi> InstallFor<A> {
         // Keep the stack/signal trampoline independent and randomize the free slot.
         let mut entropy = [0; 2];
         crate::fill_entropy(&mut entropy).map_err(|e| MemoryError::BackingIo(e.0))?;
-        let start = 0x0000_7fff_fe00_0000 + ((u16::from_le_bytes(entropy) as u64 & 255) * 0x10000);
+        let start = 0x0000_7fff_fe00_0000.min(memory.va_limit() - 0x200_0000)
+            + ((u16::from_le_bytes(entropy) as u64 & 255) * 0x10000);
         let base = memory
             .find_free(start, A::PAGES * PAGE_SIZE)
             .ok_or(MemoryError::Limit)?;

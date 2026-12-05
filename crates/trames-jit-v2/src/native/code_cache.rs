@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     ptr::NonNull,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const CHUNK: usize = 1024 * 1024;
@@ -72,21 +75,33 @@ struct Publication {
     _fixups: Option<trames_memory::FastmemCode>,
     _owner: Arc<Chunk>,
 }
+#[derive(Default)]
+struct Generation {
+    publications: Mutex<Vec<Arc<Publication>>>,
+}
 pub struct Block {
+    _generation: Arc<Generation>,
     _publication: Arc<Publication>,
     pub entry: usize,
+    pub call_entry: usize,
 }
 pub struct Compiled {
     pub pc: u64,
     pub source: Vec<u32>,
     pub translation: super::emit::Translation,
 }
+type PageIdentity = ((u64, u64, u64), (u64, u64, u64));
 #[derive(Default)]
 struct Pool {
     blocks: HashMap<(u64, Vec<u32>), Arc<Block>>,
     tail: Option<Arc<Chunk>>,
     used: usize,
     chunks: usize,
+    link_used: usize,
+    active: HashMap<u64, Arc<Block>>,
+    incoming: HashMap<u64, Vec<(usize, bool)>>,
+    generation: Arc<Generation>,
+    code_pages: HashMap<u64, Option<PageIdentity>>,
 }
 pub struct Cache {
     pool: Mutex<Pool>,
@@ -104,6 +119,50 @@ pub fn aligned_bytes(words: &[u32]) -> usize {
     std::mem::size_of_val(words).div_ceil(16) * 16
 }
 impl Cache {
+    pub fn reset(&self) {
+        *self.pool.lock().unwrap() = Pool::default();
+    }
+    pub fn active(&self, pc: u64) -> Option<Arc<Block>> {
+        self.pool.lock().unwrap().active.get(&pc).cloned()
+    }
+    // Only called at a provider boundary after projections retire. An immutable
+    // instruction scope then keeps these bytes valid for the whole native chain.
+    pub fn validate(&self, memory: &impl trames_memory::CpuMemory) -> bool {
+        let mut pool = self.pool.lock().unwrap();
+        let observe = |page| {
+            memory
+                .instruction_page_identity(page)
+                .ok()
+                .zip(memory.instruction_sharing_identity(page))
+        };
+        for (&page, &old) in &pool.code_pages {
+            if let Some(old) = old {
+                if observe(page) != Some(old) {
+                    return false;
+                }
+            }
+        }
+        if pool.code_pages.values().all(Option::is_some) {
+            return true;
+        }
+        // A new page has no proof yet: compare its original bytes before
+        // recording an identity. Unknown/custom providers keep byte validation.
+        for (pc, words) in pool.blocks.keys() {
+            for (i, &word) in words.iter().enumerate() {
+                let at = pc.wrapping_add(i as u64 * 4);
+                let page = at & !(trames_memory::PAGE_SIZE - 1);
+                if pool.code_pages[&page].is_none() && memory.fetch_u32(at).ok() != Some(word) {
+                    return false;
+                }
+            }
+        }
+        for (&page, proof) in &mut pool.code_pages {
+            if proof.is_none() {
+                *proof = observe(page);
+            }
+        }
+        true
+    }
     pub fn publication_size(&self, first: &[u32]) -> usize {
         aligned_bytes(first).div_ceil(self.granule) * self.granule
     }
@@ -138,13 +197,24 @@ impl Cache {
         if len == 0 || len > CODE {
             return Err(std::io::Error::other("JIT batch exceeds code area"));
         }
-        if pool.tail.is_none() || pool.used + len > CODE {
+        let link_bytes = compiled
+            .iter()
+            .map(|b| b.translation.links.len() * 8)
+            .sum::<usize>();
+        if link_bytes > CHUNK - CODE {
+            return Err(std::io::Error::other("JIT batch exceeds link area"));
+        }
+        if pool.tail.is_none()
+            || pool.used + len > CODE
+            || pool.link_used + link_bytes > CHUNK - CODE
+        {
             if pool.chunks * CHUNK >= LIMIT {
                 // Active entries still pin their old publication/epoch.
                 *pool = Pool::default();
             }
             pool.tail = Some(Arc::new(Chunk::new(self.granule)?));
             pool.used = 0;
+            pool.link_used = 0;
             pool.chunks += 1;
         }
         let chunk = pool.tail.as_ref().unwrap().clone();
@@ -155,8 +225,24 @@ impl Cache {
         let mut cursor = 0;
         let mut entries = Vec::with_capacity(compiled.len());
         let mut faults = Vec::new();
+        let mut links = Vec::new();
         for block in compiled {
-            let translation = block.translation;
+            let mut translation = block.translation;
+            for link in &translation.links {
+                let slot = unsafe { chunk.base.as_ptr().add(CODE + pool.link_used) } as usize;
+                pool.link_used += 8;
+                let instruction = target as usize + cursor + link.load * 4;
+                let mut relocation = super::asm::Assembler::new();
+                relocation.literal(super::asm::reg(17), slot as i64 - instruction as i64);
+                translation.words[link.load] = relocation.words[0];
+                // SAFETY: fresh aligned RW slot, exclusively initialized before
+                // this code publication. No RX byte is patched after exposure.
+                unsafe {
+                    (slot as *mut AtomicUsize)
+                        .write(AtomicUsize::new(target as usize + cursor + link.miss));
+                }
+                links.push((link.target, slot, link.call));
+            }
             let block_bytes = std::mem::size_of_val(translation.words.as_slice());
             // All relocations are block-relative or Context-relative. Moving
             // the intact block changes neither branch nor constant semantics.
@@ -173,7 +259,11 @@ impl Cache {
                     recovery: site.recovery + cursor as u32,
                 });
             }
-            entries.push(((block.pc, block.source), target as usize + cursor));
+            entries.push((
+                (block.pc, block.source),
+                target as usize + cursor + translation.body,
+                target as usize + cursor,
+            ));
             cursor += aligned_bytes(&translation.words);
         }
         unsafe {
@@ -198,14 +288,39 @@ impl Cache {
             _fixups: fixups,
             _owner: chunk,
         });
-        for (key, entry) in entries {
-            pool.blocks.insert(
-                key,
-                Arc::new(Block {
-                    _publication: publication.clone(),
-                    entry,
-                }),
-            );
+        pool.generation
+            .publications
+            .lock()
+            .unwrap()
+            .push(publication.clone());
+        for (key, entry, call_entry) in entries {
+            let block = Arc::new(Block {
+                _generation: pool.generation.clone(),
+                _publication: publication.clone(),
+                entry,
+                call_entry,
+            });
+            for index in 0..key.1.len() {
+                let page = key.0.wrapping_add(index as u64 * 4) & !(trames_memory::PAGE_SIZE - 1);
+                pool.code_pages.entry(page).or_insert(None);
+            }
+            pool.active.insert(key.0, block.clone());
+            pool.blocks.insert(key, block);
+        }
+        for (pc, slot, call) in links {
+            pool.incoming.entry(pc).or_default().push((slot, call));
+        }
+        // M2 has a single owner. Release publication is retained for the future
+        // shared cache, with plain aligned loads in generated AArch64 code.
+        for (pc, incoming) in &pool.incoming {
+            if let Some(block) = pool.active.get(pc) {
+                for &(slot, call) in incoming {
+                    unsafe { &*(slot as *const AtomicUsize) }.store(
+                        if call { block.call_entry } else { block.entry },
+                        Ordering::Release,
+                    );
+                }
+            }
         }
         Ok(pool.blocks[&first_key].clone())
     }
@@ -289,8 +404,38 @@ mod tests {
                 },
                 successors: vec![],
                 translated: 1,
+                links: vec![],
+                body: 0,
             },
         }
+    }
+    #[test]
+    fn code_page_proofs_reject_rewrites_and_execute_permission_changes() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x1000, 0xd4000001u32.to_le_bytes())
+            .unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let cache = Cache::default();
+        cache
+            .publish_batch(vec![Compiled {
+                pc: 0x1000,
+                source: vec![0xd4000001],
+                translation: super::super::emit::compile_mode(0x1000, &[0xd4000001], true),
+            }])
+            .unwrap();
+        assert!(cache.validate(&memory)); // byte proof established
+        assert!(cache.validate(&memory)); // identity-only revalidation
+        memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+        assert!(!cache.validate(&memory));
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x1000, 0xd503201fu32.to_le_bytes())
+            .unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        assert!(!cache.validate(&memory));
     }
     fn assert_rx(entry: usize) {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();

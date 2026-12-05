@@ -36,35 +36,103 @@ pub struct Translation {
     pub faults: Vec<trames_memory::FastmemFault>,
     pub successors: Vec<u64>,
     pub translated: usize,
+    pub links: Vec<super::flow::Link>,
+    pub body: usize,
 }
 struct MemorySite {
     instruction: usize,
-    bounds: Option<usize>,
+    bounds: Option<(usize, u8)>,
     pc: u64,
     retired: u64,
 }
+#[cfg(test)]
 pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
+    compile_mode(pc, source_words, false)
+}
+pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation {
     let mut a = Assembler::new();
+    if linked {
+        a.emit(0xd503245f); // BTI c: call-entry stores LR before scratch use.
+        a.emit(0xf90003fe); // STR x30,[sp]
+        a.emit(0x14000001); // B body
+    }
+    let body = a.position() * 4;
     a.landing();
+    let mut links = super::flow::Flow::default();
+    let promotion = linked
+        .then(|| super::loop_registers::Plan::new(pc, source_words))
+        .flatten();
+    if let Some(plan) = &promotion {
+        plan.enter(&mut a);
+        let mut cleanup = Assembler::new();
+        plan.leave(&mut cleanup);
+        links.cleanup = cleanup.words;
+    }
+    let hot = a.position();
+    let source_words = promotion
+        .as_ref()
+        .map_or(source_words, |plan| plan.words.as_slice());
     let mut retired = 0;
     let mut sites = Vec::new();
     let mut terminated = false;
-    let mut base_cache = None;
+    let mut base_cache = BaseCache::default();
     let mut fp_loaded = false;
     let mut successors = Vec::new();
     let mut translated = 0;
     for (i, &word) in source_words.iter().enumerate() {
         let here = pc.wrapping_add(i as u64 * 4);
-        if control(&mut a, word, here, retired) {
+        if promotion.is_some() && i + 1 == source_words.len() {
+            super::flow::promoted_loop(
+                &mut a,
+                &mut links,
+                word,
+                pc,
+                here.wrapping_add(4),
+                retired + 1,
+                hot,
+            );
+            translated += 1;
+            successors = control_successors(word, here);
+            terminated = true;
+            break;
+        }
+        if if linked {
+            super::flow::control(&mut a, &mut links, word, here, retired)
+        } else {
+            control(&mut a, word, here, retired)
+        } {
             translated += 1;
             successors = control_successors(word, here);
             terminated = true;
             break;
         }
         if let Some(memory) = MemoryOp::decode(word) {
+            if memory.vector && !fp_loaded {
+                ensure_fp(&mut a);
+                fp_loaded = true;
+                base_cache = BaseCache::default();
+            }
             sites.push(memory.emit(&mut a, here, retired, &mut base_cache));
         } else {
-            base_cache = None;
+            // These resident-only arithmetic forms cannot allocate x30 as a
+            // scratch. Keep its arena prefix, and the full address unless the
+            // instruction writes the cached guest base.
+            let operands: &[u32] = if word & 0x1f800000 == 0x11000000 {
+                &[0, 5]
+            } else if word & 0x1f200000 == 0x0b000000 || word & 0x1f000000 == 0x0a000000 {
+                &[0, 5, 16]
+            } else {
+                &[]
+            };
+            if operands.is_empty()
+                || operands
+                    .iter()
+                    .any(|&shift| (12..=18).contains(&((word >> shift) & 31)))
+            {
+                base_cache = BaseCache::default();
+            } else if base_cache.base == Some((word & 31) as usize) {
+                base_cache.base = None;
+            }
             if vector_baseline(word) {
                 if !fp_loaded {
                     ensure_fp(&mut a);
@@ -81,7 +149,12 @@ pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
         translated += 1;
     }
     if !terminated {
-        exit(&mut a, pc.wrapping_add(retired * 4), abi::NEXT, retired);
+        if linked {
+            account(&mut a, retired);
+            super::flow::direct(&mut a, &mut links, pc.wrapping_add(retired * 4), true);
+        } else {
+            exit(&mut a, pc.wrapping_add(retired * 4), abi::NEXT, retired);
+        }
         successors.push(pc.wrapping_add(retired * 4));
     }
     let mut faults = Vec::new();
@@ -93,17 +166,26 @@ pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
         a.landing();
         a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
         exit(&mut a, site.pc, abi::MEMORY, site.retired);
-        if let Some(bounds) = site.bounds {
-            a.patch_branch(bounds, a.position(), 0xb5000010, 19, 5);
+        if let Some((bounds, register)) = site.bounds {
+            a.patch_branch(bounds, a.position(), 0xb5000000 | register as u32, 19, 5);
             exit(&mut a, site.pc, abi::BAIL, site.retired);
         }
     }
+    super::flow::append_misses(&mut a, &mut links);
     Translation {
         words: a.words,
         faults,
         successors,
         translated,
+        links: links.links,
+        body,
     }
+}
+
+#[derive(Default)]
+struct BaseCache {
+    base: Option<usize>,
+    arena_prefix: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -112,29 +194,89 @@ pub struct MemoryOp {
     pub write: bool,
     pub rn: usize,
     offset: i64,
+    register: bool,
+    writeback: bool,
+    post: bool,
+    pair: bool,
+    vector: bool,
 }
 impl MemoryOp {
     pub fn decode(word: u32) -> Option<Self> {
-        if word & (1 << 26) != 0 {
-            return None;
+        let vector = word & (1 << 26) != 0;
+        if word & 0x3a000000 == 0x28000000 {
+            if vector {
+                return None;
+            }
+            let op = word >> 30;
+            let write = word & (1 << 22) == 0;
+            let mode = (word >> 23) & 3;
+            let rn = ((word >> 5) & 31) as usize;
+            let rt = word & 31;
+            let rt2 = (word >> 10) & 31;
+            let writeback = mode == 1 || mode == 3;
+            if op == 3
+                || op == 1 && (write || mode == 0)
+                || !write && rt == rt2
+                || writeback && rn != 31 && (rn as u32 == rt || rn as u32 == rt2)
+            {
+                return None;
+            }
+            return Some(Self {
+                word,
+                write,
+                rn,
+                offset: sign((word >> 15) & 127, 7) * if op == 2 { 8 } else { 4 },
+                register: false,
+                writeback,
+                post: mode == 1,
+                pair: true,
+                vector: false,
+            });
         }
-        let size = word >> 30;
+        let mut size = word >> 30;
         let op = (word >> 22) & 3;
-        if op == 2 && size == 3 || op == 3 && size >= 2 {
+        if vector {
+            if op >= 2 {
+                if size != 0 {
+                    return None;
+                }
+                size = 4;
+            }
+        } else if op == 2 && size == 3 || op == 3 && size >= 2 {
             return None;
         }
+        let mut register = false;
+        let mut writeback = false;
+        let mut post = false;
         let offset = if word & 0x3b000000 == 0x39000000 {
             (((word >> 10) & 4095) << size) as i64
         } else if word & 0x3b200c00 == 0x38000000 {
+            sign((word >> 12) & 511, 9)
+        } else if word & 0x3b200c00 == 0x38200800 && word & (1 << 14) != 0 {
+            register = true; // UXTW, UXTX, SXTW or SXTX; no sub-word extensions.
+            0
+        } else if word & 0x3b200400 == 0x38000400 {
+            writeback = true;
+            post = word & (1 << 11) == 0;
+            // Constrained-unpredictable base/data overlap stays in the existing
+            // architectural implementation, never in host machine code.
+            if !vector && (word >> 5) & 31 == word & 31 && word & 31 != 31 {
+                return None;
+            }
             sign((word >> 12) & 511, 9)
         } else {
             return None;
         };
         Some(Self {
             word,
-            write: op == 0,
+            write: if vector { op & 1 == 0 } else { op == 0 },
             rn: ((word >> 5) & 31) as usize,
             offset,
+            register,
+            writeback,
+            post,
+            pair: false,
+            vector,
         })
     }
     pub fn address(self, cpu: &trames_interpreter::Cpu) -> u64 {
@@ -143,25 +285,43 @@ impl MemoryOp {
         } else {
             cpu.x(self.rn)
         };
-        base.wrapping_add(self.offset as u64) & 0x00ff_ffff_ffff_ffff
+        let offset = if self.register {
+            let rm = (self.word >> 16) & 31;
+            let value = if rm == 31 { 0 } else { cpu.x(rm as usize) };
+            let value = match (self.word >> 13) & 7 {
+                2 => value as u32 as u64,
+                6 => value as i32 as i64 as u64,
+                _ => value,
+            };
+            value.wrapping_shl(if self.word & (1 << 12) != 0 {
+                self.scale()
+            } else {
+                0
+            })
+        } else if self.post {
+            0
+        } else {
+            self.offset as u64
+        };
+        base.wrapping_add(offset) & 0x00ff_ffff_ffff_ffff
     }
-    fn emit(
-        self,
-        a: &mut Assembler,
-        pc: u64,
-        retired: u64,
-        cache: &mut Option<usize>,
-    ) -> MemorySite {
+    fn emit(self, a: &mut Assembler, pc: u64, retired: u64, cache: &mut BaseCache) -> MemorySite {
+        if self.pair {
+            return self.emit_pair(a, pc, retired, cache);
+        }
+        if self.register || self.writeback {
+            return self.emit_addressed(a, pc, retired, cache);
+        }
         let rt = (self.word & 31) as u8;
-        let host_rt = if rt == 31 {
-            31
+        let host_rt = if self.vector || rt == 31 {
+            rt
         } else {
             MAP[rt as usize].unwrap_or(17)
         };
-        if self.write && (12..=18).contains(&rt) {
+        if !self.vector && self.write && (12..=18).contains(&rt) {
             a.load(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
-        let bounds = if *cache == Some(self.rn) {
+        let bounds = if cache.base == Some(self.rn) {
             None
         } else {
             let rn = read(a, self.rn as u8, true, 30);
@@ -173,22 +333,192 @@ impl MemoryOp {
             );
             let bounds = a.position();
             a.emit(0);
-            a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
-            a.add(reg(30), reg(27), reg(16));
-            *cache = Some(self.rn);
-            Some(bounds)
+            if rn == 30 {
+                // A cold base was loaded into x30, replacing its arena prefix.
+                a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
+                a.add(reg(30), reg(27), reg(16));
+            } else {
+                if !cache.arena_prefix {
+                    a.mov(reg(30), reg(27));
+                }
+                a.emit(
+                    0xb3400000 | ((super::fastmem::ARENA_BITS - 1) << 10) | ((rn as u32) << 5) | 30,
+                ); // BFXIL x30,rn,#0,#34
+            }
+            cache.base = Some(self.rn);
+            cache.arena_prefix = true;
+            Some((bounds, 16))
         };
         let instruction = a.position();
         a.emit((self.word & !1023) | (30 << 5) | host_rt as u32);
-        if !self.write && rt as usize == self.rn && rt != 31 {
-            *cache = None;
+        if !self.vector && !self.write && rt as usize == self.rn && rt != 31 {
+            cache.base = None;
         }
-        if !self.write && (12..=18).contains(&rt) {
+        if !self.vector && !self.write && (12..=18).contains(&rt) {
             a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
         MemorySite {
             instruction,
             bounds,
+            pc,
+            retired,
+        }
+    }
+    fn emit_addressed(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+    ) -> MemorySite {
+        *cache = BaseCache::default();
+        let rn = read(a, self.rn as u8, true, 30);
+        if self.register {
+            let rm = read(a, ((self.word >> 16) & 31) as u8, false, 17);
+            let shift = if self.word & (1 << 12) != 0 {
+                self.scale()
+            } else {
+                0
+            };
+            a.emit(
+                0x8b200000
+                    | ((rm as u32) << 16)
+                    | (self.word & 0xe000)
+                    | (shift << 10)
+                    | ((rn as u32) << 5)
+                    | 16,
+            ); // ADD extended
+        } else {
+            a.mov(reg(16), reg(rn));
+            if !self.post {
+                self.adjust(a);
+            }
+        }
+        // Validate the complete effective guest address before translating it.
+        // The final scalar access is at offset zero, so only its width can spill
+        // into the reserved guard. Keep the tagged guest address in x16 for WB.
+        a.extract(
+            reg(30),
+            reg(16),
+            super::fastmem::ARENA_BITS,
+            56 - super::fastmem::ARENA_BITS,
+        );
+        let bounds = a.position();
+        a.emit(0);
+        a.extract(reg(30), reg(16), 0, super::fastmem::ARENA_BITS);
+        a.add(reg(30), reg(27), reg(30));
+        let rt = (self.word & 31) as u8;
+        let host = if self.vector || rt == 31 {
+            rt
+        } else {
+            MAP[rt as usize].unwrap_or(17)
+        };
+        if !self.vector && self.write && (12..=18).contains(&rt) {
+            a.load(reg(17), reg(CTX), (rt as usize - 12) * 8);
+        }
+        let instruction = a.position();
+        a.emit(0x39000000 | (self.word & 0xc4c00000) | (30 << 5) | host as u32);
+        if !self.vector && !self.write && (12..=18).contains(&rt) {
+            a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
+        }
+        if self.writeback {
+            if self.post {
+                self.adjust(a);
+            }
+            if let Some(host) = MAP[self.rn] {
+                a.mov(reg(host), reg(16));
+            } else {
+                a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
+            }
+        }
+        MemorySite {
+            instruction,
+            bounds: Some((bounds, 30)),
+            pc,
+            retired,
+        }
+    }
+    fn adjust(self, a: &mut Assembler) {
+        a.emit(
+            (if self.offset < 0 {
+                0xd1000000
+            } else {
+                0x91000000
+            }) | ((self.offset.unsigned_abs() as u32) << 10)
+                | (16 << 5)
+                | 16,
+        );
+    }
+    fn scale(self) -> u32 {
+        if self.vector && self.word & (1 << 23) != 0 {
+            4
+        } else {
+            self.word >> 30
+        }
+    }
+    fn emit_pair(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+    ) -> MemorySite {
+        *cache = BaseCache::default();
+        let rn = read(a, self.rn as u8, true, 30);
+        a.extract(
+            reg(16),
+            reg(rn),
+            super::fastmem::ARENA_BITS,
+            56 - super::fastmem::ARENA_BITS,
+        );
+        let bounds = a.position();
+        a.emit(0);
+        a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
+        a.add(reg(30), reg(27), reg(16));
+        let rt = (self.word & 31) as u8;
+        let rt2 = ((self.word >> 10) & 31) as u8;
+        let (first, second) = if self.write {
+            (read(a, rt, false, 16), read(a, rt2, false, 17))
+        } else {
+            // Both load results are scratch until the complete pair succeeds.
+            // A fault cannot expose a partially updated guest register bank.
+            (16, 17)
+        };
+        let mut word = (self.word & !0x01807fff)
+            | 0x01000000
+            | ((second as u32) << 10)
+            | (30 << 5)
+            | first as u32;
+        if self.post {
+            word &= !0x003f8000;
+        }
+        let instruction = a.position();
+        a.emit(word);
+        if !self.write {
+            for (guest, host) in [(rt, 16), (rt2, 17)] {
+                if guest == 31 {
+                    continue;
+                }
+                if let Some(target) = MAP[guest as usize] {
+                    a.mov(reg(target), reg(host));
+                } else {
+                    a.store(reg(host), reg(CTX), (guest as usize - 12) * 8);
+                }
+            }
+        }
+        if self.writeback {
+            let rn = read(a, self.rn as u8, true, 30);
+            a.mov(reg(16), reg(rn));
+            self.adjust(a);
+            if let Some(host) = MAP[self.rn] {
+                a.mov(reg(host), reg(16));
+            } else {
+                a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
+            }
+        }
+        MemorySite {
+            instruction,
+            bounds: Some((bounds, 16)),
             pc,
             retired,
         }
@@ -230,20 +560,26 @@ fn control_successors(word: u32, pc: u64) -> Vec<u64> {
     }
 }
 
-fn exit(a: &mut Assembler, pc: u64, reason: u64, retired: u64) {
+pub(super) fn exit(a: &mut Assembler, pc: u64, reason: u64, retired: u64) {
     a.constant(reg(16), pc);
     a.store(reg(16), reg(CTX), offset_of!(Context, pc));
     finish(a, reason, retired);
 }
-fn finish(a: &mut Assembler, reason: u64, retired: u64) {
+pub(super) fn finish(a: &mut Assembler, reason: u64, retired: u64) {
     a.constant(reg(16), reason);
     a.store(reg(16), reg(CTX), offset_of!(Context, exit));
-    a.constant(reg(16), retired);
-    a.store(reg(16), reg(CTX), offset_of!(Context, retired));
+    account(a, retired);
     a.load(reg(16), reg(CTX), offset_of!(Context, leave));
     a.br(reg(16));
 }
-fn sign(value: u32, bits: u32) -> i64 {
+pub(super) fn account(a: &mut Assembler, retired: u64) {
+    if retired != 0 {
+        a.load(reg(17), reg(CTX), offset_of!(Context, retired));
+        a.add_immediate(reg(17), reg(17), retired as u32);
+        a.store(reg(17), reg(CTX), offset_of!(Context, retired));
+    }
+}
+pub(super) fn sign(value: u32, bits: u32) -> i64 {
     ((value << (32 - bits)) as i32 >> (32 - bits)) as i64
 }
 
@@ -300,7 +636,7 @@ fn control(a: &mut Assembler, word: u32, pc: u64, retired: u64) -> bool {
     true
 }
 
-fn read(a: &mut Assembler, guest: u8, sp: bool, scratch: u8) -> u8 {
+pub(super) fn read(a: &mut Assembler, guest: u8, sp: bool, scratch: u8) -> u8 {
     if guest == 31 && !sp {
         return 31;
     }
@@ -350,7 +686,7 @@ fn rewrite(a: &mut Assembler, word: u32, operands: &[Operand]) {
     }
 }
 
-fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
+pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
     let sf = word >> 31;
     if word & 0x1f000000 == 0x10000000 {
         let imm = sign(((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3), 21);
@@ -384,6 +720,14 @@ fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
         let mut d = dest(false);
         d.read = (word >> 29) & 3 == 1; // BFM is read-modify-write.
         rewrite(a, word, &[d, source(5, false)]);
+    } else if word & 0x3fe00410 == 0x3a400000 {
+        // CCMP/CCMN have no GPR destination; low NZCV bits and immediate RHS
+        // must never be interpreted as register fields.
+        if word & (1 << 11) == 0 {
+            rewrite(a, word, &[source(5, false), source(16, false)]);
+        } else {
+            rewrite(a, word, &[source(5, false)]);
+        }
     } else if three_registers(word) {
         rewrite(a, word, &[dest(false), source(5, false), source(16, false)]);
     } else if word & 0x1fe00000 == 0x0b200000 && (word >> 10) & 7 <= 4 {

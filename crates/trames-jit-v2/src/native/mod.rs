@@ -5,12 +5,18 @@ mod code_cache;
 mod emit;
 mod fallback;
 mod fastmem;
+mod flow;
+mod loop_registers;
 use super::*;
 use abi::Context;
 use std::mem::offset_of;
 
 std::arch::global_asm!(include_str!("trampoline.S"),
     host_sp = const offset_of!(Context, host_sp),
+    ras_base = const offset_of!(Context, ras_base),
+    pc = const offset_of!(Context, pc),
+    exit = const offset_of!(Context, exit),
+    leave = const offset_of!(Context, leave),
     gpr = const offset_of!(Context, gpr),
     sp_guest = const offset_of!(Context, sp_guest),
     membase = const offset_of!(Context, membase),
@@ -25,6 +31,7 @@ std::arch::global_asm!(include_str!("trampoline.S"),
 unsafe extern "C" {
     fn trames_jit2_enter(context: *mut Context, entry: usize);
     fn trames_jit2_leave();
+    fn trames_jit2_ras_miss();
     fn trames_jit2_ensure_fp();
 }
 
@@ -33,6 +40,24 @@ pub struct Engine {
     cache: code_cache::Cache,
     arena: Option<fastmem::Arena>,
     arena_attempted: bool,
+    linked: bool,
+    ibtc: Ibtc,
+}
+
+struct Ibtc(Box<[[u64; 2]]>);
+impl Default for Ibtc {
+    fn default() -> Self {
+        Self(vec![[u64::MAX, trames_jit2_ras_miss as *const () as u64]; 4096].into_boxed_slice())
+    }
+}
+impl Ibtc {
+    fn clear(&mut self) {
+        self.0
+            .fill([u64::MAX, trames_jit2_ras_miss as *const () as u64]);
+    }
+    fn insert(&mut self, pc: u64, entry: usize) {
+        self.0[((pc >> 2) & 4095) as usize] = [pc, entry as u64];
+    }
 }
 
 pub fn run(
@@ -41,12 +66,36 @@ pub fn run(
     memory: &mut impl CpuMemory,
     budget: u64,
 ) -> SliceOutcome {
-    let mut retired = 0;
-    let mut pending: Option<(u64, u64, bool)> = None;
     if !engine.native.arena_attempted {
         engine.native.arena_attempted = true;
         engine.native.arena = fastmem::Arena::new().ok();
     }
+    // No raw alias survives the caller's CPU borrow, including unwinding.
+    struct Loans(*mut Option<fastmem::Arena>);
+    impl Drop for Loans {
+        fn drop(&mut self) {
+            // SAFETY: Engine remains borrowed and unmoved for this run; the
+            // guard runs after all inner references and generated entries end.
+            if let Some(arena) = unsafe { &mut *self.0 } {
+                arena.clear();
+            }
+        }
+    }
+    let _loans = Loans(&mut engine.native.arena);
+    run_inner(cpu, engine, memory, budget)
+}
+fn run_inner(
+    cpu: &mut Cpu,
+    engine: &mut super::Engine,
+    memory: &mut impl CpuMemory,
+    budget: u64,
+) -> SliceOutcome {
+    let mut retired = 0;
+    let mut pending: Option<(u64, u64, bool)> = None;
+    let zero_stop = AtomicU32::new(0);
+    let guard = stack_guard();
+    let mut validate = true;
+    let mut identity = None;
     while retired < budget {
         if engine
             .interrupt
@@ -71,21 +120,52 @@ pub fn run(
             }
             continue;
         }
-        // Until page-index invalidation/linking is installed, validate source
-        // at every dispatch, including code written through a retained alias.
-        // Fetching ahead never reports an unreached fault to the guest.
-        let words = match fetch_words(memory, pc) {
-            Ok(words) => words,
-            Err(error) => {
-                cpu.fault_retired = retired;
-                return SliceOutcome::Fault(CpuFault::Memory { pc, error });
+        if validate {
+            // No live external code writers in M2's single-thread chain.
+            // Other providers keep the original per-block source boundary.
+            let linked = memory.cpu_native_available()
+                && memory
+                    .instruction_epochs()
+                    .is_some_and(|epochs| epochs.0.iter().all(Option::is_none));
+            let current = memory.instruction_identity();
+            if linked != engine.native.linked
+                || identity.is_some_and(|old| old != current)
+                || identity.is_none() && !engine.native.cache.validate(memory)
+            {
+                engine.native.ibtc.clear();
+                engine.native.cache.reset();
             }
-        };
-        let block = if let Some(block) = engine.native.cache.get(pc, &words) {
-            Ok(block)
+            engine.native.linked = linked;
+            identity = Some(current);
+            validate = false;
+        }
+        let linked = engine.native.linked;
+        let block = if linked {
+            engine.native.cache.active(pc)
         } else {
-            let batch = compile_batch(&engine.native.cache, memory, pc, &words);
-            engine.native.cache.publish_batch(batch)
+            None
+        };
+        let block = match block {
+            Some(block) => Ok(block),
+            None => {
+                let words = match fetch_words(memory, pc) {
+                    Ok(words) => words,
+                    Err(error) => {
+                        cpu.fault_retired = retired;
+                        return SliceOutcome::Fault(CpuFault::Memory { pc, error });
+                    }
+                };
+                if let Some(block) = engine.native.cache.get(pc, &words) {
+                    Ok(block)
+                } else {
+                    let batch =
+                        compile_batch_mode(&engine.native.cache, memory, pc, &words, linked);
+                    // Publishing may rotate the pool. Clear private pointers
+                    // before any old generation can be released.
+                    engine.native.ibtc.clear();
+                    engine.native.cache.publish_batch(batch)
+                }
+            }
         };
         let block = match block {
             Ok(block) => block,
@@ -96,6 +176,7 @@ pub fn run(
                 )));
             }
         };
+        engine.native.ibtc.insert(pc, block.entry);
         let prepared = pending.take();
         if let Some((_, address, write)) = prepared {
             if !engine
@@ -105,6 +186,8 @@ pub fn run(
                 .unwrap()
                 .project(memory, address, write)
             {
+                engine.native.arena.as_mut().unwrap().clear();
+                validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                     return outcome;
                 }
@@ -125,16 +208,22 @@ pub fn run(
             fpsr: cpu.inner.fpsr as u64,
             leave: trames_jit2_leave as *const () as usize,
             ensure_fp: trames_jit2_ensure_fp as *const () as usize,
+            stop: engine.interrupt.as_ref().map_or(&zero_stop, |stop| &stop.0),
+            ibtc: engine.native.ibtc.0.as_ptr() as usize,
+            sp_guard_min: guard,
+            budget: (budget - retired).min(i64::MAX as u64) - 1,
+            deadline: deadline_counter(engine.deadline),
             ..Context::default()
         };
         (context.gpr, context.vectors) = cpu.inner.native_register_pointers();
-        // SAFETY: code is validated, immutable RX; Block pins its mapping. The
-        // unique CPU borrow stays suspended until assembly saves all registers.
-        // No Rust byte references or guest pointers enter generated arithmetic.
+        // SAFETY: the immutable entry pins every linked target/table in its
+        // generation; the private IBTC is untouched until assembly returns.
         unsafe {
             trames_jit2_enter(&mut context, block.entry);
         }
-        engine.native.arena.as_mut().unwrap().clear();
+        if !linked {
+            engine.native.arena.as_mut().unwrap().clear();
+        }
         cpu.inner.pc = context.pc;
         cpu.inner.set_sp(context.sp_guest);
         cpu.inner.set_nzcv((context.nzcv >> 28) as u32);
@@ -153,6 +242,7 @@ pub fn run(
                     instructions: retired,
                 }
             }
+            abi::YIELD => break,
             abi::MEMORY | abi::BAIL => {
                 if retired >= budget {
                     break;
@@ -161,14 +251,19 @@ pub fn run(
                     if engine.statistics {
                         engine.stats.fastmem_faults += 1;
                     }
-                    if prepared.is_none_or(|(site, _, _)| site != context.pc) {
-                        let index = fault_source_index(context.pc, pc);
-                        let op =
-                            emit::MemoryOp::decode(words[index]).expect("registered memory site");
-                        pending = Some((context.pc, op.address(&cpu.inner), op.write));
-                        continue;
+                    // A linked loop can fault at the same instruction on a
+                    // different page. Compare the operand too, not only its PC.
+                    if let Ok(word) = memory.fetch_u32(context.pc) {
+                        let op = emit::MemoryOp::decode(word).expect("registered memory site");
+                        let request = (context.pc, op.address(&cpu.inner), op.write);
+                        if prepared != Some(request) {
+                            pending = Some(request);
+                            continue;
+                        }
                     }
                 }
+                engine.native.arena.as_mut().unwrap().clear();
+                validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                     return outcome;
                 }
@@ -181,7 +276,49 @@ pub fn run(
         instructions: retired,
     }
 }
+fn deadline_counter(deadline: Option<std::time::Instant>) -> u64 {
+    let Some(deadline) = deadline else {
+        return 0;
+    };
+    let (now, frequency): (u64, u64);
+    unsafe {
+        std::arch::asm!("mrs {now}, cntvct_el0", "mrs {freq}, cntfrq_el0", now = out(reg) now, freq = out(reg) frequency, options(nomem, nostack, preserves_flags));
+    }
+    let ticks = (deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_nanos()
+        * frequency as u128
+        / 1_000_000_000)
+        .min(i64::MAX as u128) as u64;
+    now.wrapping_add(ticks).max(1)
+}
+fn stack_guard() -> usize {
+    let sp: usize;
+    unsafe {
+        std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    // Query the actual pthread mapping, then retain a guard margin for signal
+    // and cold helper frames. Failure disables recursive RAS allocation.
+    unsafe {
+        let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+            return sp;
+        }
+        let mut attr = attr.assume_init();
+        let mut base = std::ptr::null_mut();
+        let mut len = 0;
+        let result = libc::pthread_attr_getstack(&attr, &mut base, &mut len);
+        libc::pthread_attr_destroy(&mut attr);
+        if result != 0 {
+            return sp;
+        }
+        (base as usize)
+            .saturating_add(4096)
+            .max(sp.saturating_sub(128 * 1024))
+    }
+}
 
+#[cfg(test)]
 fn fault_source_index(pc: u64, block_start: u64) -> usize {
     (pc.wrapping_sub(block_start) / 4) as usize
 }
@@ -203,14 +340,24 @@ fn fetch_words(memory: &impl CpuMemory, pc: u64) -> Result<Vec<u32>, trames_memo
     Ok(words)
 }
 
+#[cfg(test)]
 fn compile_batch(
     cache: &code_cache::Cache,
     memory: &impl CpuMemory,
     pc: u64,
     words: &[u32],
 ) -> Vec<code_cache::Compiled> {
+    compile_batch_mode(cache, memory, pc, words, false)
+}
+fn compile_batch_mode(
+    cache: &code_cache::Cache,
+    memory: &impl CpuMemory,
+    pc: u64,
+    words: &[u32],
+    linked: bool,
+) -> Vec<code_cache::Compiled> {
     use std::collections::{HashSet, VecDeque};
-    let translation = emit::compile(pc, words);
+    let translation = emit::compile_mode(pc, words, linked);
     let limit = cache.publication_size(&translation.words);
     let mut used = code_cache::aligned_bytes(&translation.words);
     let mut pending: VecDeque<_> = translation.successors.iter().copied().collect();
@@ -238,7 +385,7 @@ fn compile_batch(
         if cache.get(pc, &source).is_some() {
             continue;
         }
-        let translation = emit::compile(pc, &source);
+        let translation = emit::compile_mode(pc, &source, linked);
         if translation.translated == 0 {
             continue;
         }
@@ -285,6 +432,58 @@ mod tests {
     "#, linux = const cfg!(target_os = "linux") as u32);
     unsafe extern "C" {
         fn trames_jit2_test_x18(context: *mut Context, entry: usize) -> u64;
+    }
+    #[test]
+    fn retained_entry_pins_linked_code_and_recovery_tables_across_chunks() {
+        let cache = code_cache::Cache::default();
+        let root = cache
+            .publish_batch(vec![code_cache::Compiled {
+                pc: 0x1000,
+                source: vec![0x14000400],
+                translation: emit::compile_mode(0x1000, &[0x14000400], true),
+            }])
+            .unwrap();
+        cache
+            .publish_batch(vec![code_cache::Compiled {
+                pc: 0x100000,
+                source: vec![0],
+                translation: emit::Translation {
+                    words: vec![0xd503201f; 768 * 1024 / 4],
+                    faults: vec![],
+                    successors: vec![],
+                    translated: 0,
+                    links: vec![],
+                    body: 0,
+                },
+            }])
+            .unwrap();
+        let source = vec![0xd28009a0, 0xf9400041, 0xd4000001];
+        cache
+            .publish_batch(vec![code_cache::Compiled {
+                pc: 0x2000,
+                translation: emit::compile_mode(0x2000, &source, true),
+                source,
+            }])
+            .unwrap();
+        cache.reset();
+        let reservation = trames_memory::FastmemReservation::new(34).unwrap();
+        assert_eq!(reservation.base() % reservation.size(), 0);
+        let mut state = Aarch64State::default();
+        let mut context = Context {
+            gpr: state.registers.as_mut_ptr(),
+            vectors: state.vectors.as_mut_ptr(),
+            membase: reservation.base(),
+            leave: trames_jit2_leave as *const () as usize,
+            ensure_fp: trames_jit2_ensure_fp as *const () as usize,
+            ..Context::default()
+        };
+        unsafe {
+            trames_jit2_enter(&mut context, root.entry);
+        }
+        assert_eq!(context.exit, abi::MEMORY);
+        assert_eq!(context.pc, 0x2004);
+        assert_eq!(context.retired, 2);
+        assert_eq!(state.registers[0], 77);
     }
     #[test]
     fn static_successors_share_one_published_page() {

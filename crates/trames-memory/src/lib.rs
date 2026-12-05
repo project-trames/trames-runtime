@@ -331,6 +331,9 @@ impl Translation {
 }
 
 pub struct Memory {
+    // Placement policy for automatically allocated guest mappings. Fixed guest
+    // addresses retain architectural validation and may use a checked backend.
+    va_limit: u64,
     userfaults: Option<Arc<userfault::Faults>>,
     mmu: mmu::Arena,
     // Ordered mappings serve mmap and procfs; stable frame indices serve the
@@ -476,6 +479,7 @@ impl Memory {
             frames.push(Some(page));
         }
         let mut cloned = Self {
+            va_limit: self.va_limit,
             userfaults: None,
             mmu: self.mmu.empty_like(),
             pages: if excluded.is_empty() {
@@ -705,6 +709,7 @@ impl Memory {
     pub fn new(limit: usize) -> Self {
         let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         Self {
+            va_limit: ADDRESS_LIMIT,
             userfaults: None,
             mmu: mmu::Arena::default(),
             pages: BTreeMap::new(),
@@ -1101,6 +1106,28 @@ impl Memory {
                 && !self.anonymous.overlaps(address, end)
         })
     }
+    /// Upper bound for automatic guest VA placement, independent of RAM quota.
+    pub fn va_limit(&self) -> u64 {
+        self.shared
+            .as_ref()
+            .map_or(self.va_limit, |shared| shared.borrow().va_limit())
+    }
+    /// Configure before loading the image/stack. Explicit fixed guest addresses
+    /// still use the architecture's address range; they can fall back outside a
+    /// JIT arena. Ordinary allocations never silently wrap around this bound.
+    pub fn set_va_limit(&mut self, limit: u64) -> Result<(), MemoryError> {
+        if let Some(shared) = &self.shared {
+            return shared.borrow_mut().set_va_limit(limit);
+        }
+        if !(1 << 32..=ADDRESS_LIMIT).contains(&limit)
+            || !limit.is_power_of_two()
+            || self.highest_mapped_end() > limit
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.va_limit = limit;
+        Ok(())
+    }
     pub fn find_free(&self, start: u64, len: u64) -> Option<u64> {
         if let Some(shared) = &self.shared {
             return shared.borrow().find_free(start, len);
@@ -1108,6 +1135,9 @@ impl Memory {
         let mut candidate = start.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
         loop {
             let end = Self::mapping_end(candidate, len).ok()?;
+            if end > self.va_limit {
+                return None;
+            }
             let reservation = self
                 .reservations
                 .range(candidate..end)

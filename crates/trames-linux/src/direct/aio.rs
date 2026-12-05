@@ -403,7 +403,7 @@ impl Aio {
         let pages = ((count as usize + 2) * 32).div_ceil(4096);
         let length = (pages * 4096) as u64;
         let id = memory
-            .find_free(0x7fff_fc00_0000, length)
+            .find_free(0x7fff_fc00_0000.min(memory.va_limit() - 0x400_0000), length)
             .ok_or(Errno(12))?;
         let backing = trames_memory::SharedAnonymousPages::fixed_mapping(pages);
         let ring: Vec<_> = backing.iter().map(|b| b.shared_page().unwrap()).collect();

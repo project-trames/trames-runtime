@@ -31,6 +31,8 @@ trames_jit2_enter:
     str x1, [sp, #160]
     mov x16, sp
     str x16, [x28, #{host_sp}]
+    // CFA = *(x28 + host_sp) + 176, independent of nested RAS frames.
+    .cfi_escape 0x0f, 0x07, 0x8c, 0xb8, 0x01, 0x06, 0x23, 0xb0, 0x01
     ldr x16, [x28, #{gpr}]
     ldr x0, [x16, #0]
     ldr x1, [x16, #8]
@@ -75,6 +77,11 @@ trames_jit2_enter:
     ldr x16, [x28, #{nzcv}]
     msr nzcv, x16
     ldr x17, [sp, #160]
+    sub sp, sp, #16
+    mov x16, sp
+    str x16, [x28, #{ras_base}]
+    adr x30, trames_jit2_ras_miss
+    str x30, [sp]
     br x17
 .global trames_jit2_leave
 .hidden trames_jit2_leave
@@ -124,6 +131,7 @@ trames_jit2_leave:
     str x17, [x16, #144]
     ldr x17, [x28, #{host_sp}]
     mov sp, x17
+    .cfi_def_cfa sp, 176
     ldr x17, [x28, #{fp_active}]
     cbz x17, .Lrestore_integer
     ldr x16, [x28, #{vectors}]
@@ -182,6 +190,17 @@ trames_jit2_leave:
     ret
     .cfi_endproc
 .size trames_jit2_enter, .-trames_jit2_enter
+.p2align 4
+.global trames_jit2_ras_miss
+.hidden trames_jit2_ras_miss
+.type trames_jit2_ras_miss, %function
+trames_jit2_ras_miss:
+    hint #38 // bti jc; RET reached the entry sentinel
+    str x16, [x28, #{pc}]
+    str xzr, [x28, #{exit}]
+    ldr x17, [x28, #{leave}]
+    br x17
+.size trames_jit2_ras_miss, .-trames_jit2_ras_miss
 .p2align 4
 .global trames_jit2_ensure_fp
 .hidden trames_jit2_ensure_fp

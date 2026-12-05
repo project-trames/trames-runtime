@@ -49,13 +49,25 @@ impl Assembler {
     pub fn add(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.emit(0x8b000000 | (rm.0 << 16) | (rn.0 << 5) | rd.0);
     }
+    pub fn add_immediate(&mut self, rd: Reg, rn: Reg, value: u32) {
+        assert!(value < 4096);
+        self.emit(0x91000000 | (value << 10) | (rn.0 << 5) | rd.0);
+    }
+    pub fn mov(&mut self, rd: Reg, rn: Reg) {
+        self.emit(0xaa0003e0 | (rn.0 << 16) | rd.0);
+    }
+    pub fn sub(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0xcb000000 | (rm.0 << 16) | (rn.0 << 5) | rd.0);
+    }
+    pub fn xor(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0xca000000 | (rm.0 << 16) | (rn.0 << 5) | rd.0);
+    }
     pub fn br(&mut self, rn: Reg) {
         self.emit(0xd61f0000 | (rn.0 << 5));
     }
     pub fn blr(&mut self, rn: Reg) {
         self.emit(0xd63f0000 | (rn.0 << 5));
     }
-    #[cfg(test)]
     pub fn literal(&mut self, rt: Reg, delta: i64) {
         self.emit(0x58000000 | (signed(delta, 19) << 5) | rt.0);
     }

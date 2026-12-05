@@ -18,6 +18,7 @@ pub trait LinuxMemoryAbi: GuestAbi + trames_memory::UserAbi {
     #[inline(always)]
     fn hint_available(memory: &Memory, address: u64, len: u64, flags: u64) -> bool {
         let (_, high) = Self::mmap_window(flags);
+        let high = high.min(memory.va_limit());
         address.checked_add(len).is_some_and(|end| end <= high) && memory.is_free(address, len)
     }
     #[inline(always)]
@@ -29,6 +30,7 @@ pub trait LinuxMemoryAbi: GuestAbi + trames_memory::UserAbi {
     }
     fn find_mapping(memory: &Memory, start: u64, len: u64, flags: u64) -> Option<u64> {
         let (low, high) = Self::mmap_window(flags);
+        let high = high.min(memory.va_limit());
         let start = if start >= high {
             low.max(0x1000_0000)
         } else {
@@ -73,10 +75,22 @@ impl LinuxMemoryAbi for Aarch64Abi {
     }
     #[inline(always)]
     fn hint_available(memory: &Memory, address: u64, len: u64, _: u64) -> bool {
-        memory.is_free(address, len)
+        address
+            .checked_add(len)
+            .is_some_and(|end| end <= memory.va_limit())
+            && memory.is_free(address, len)
     }
     // Retain the original ARM cursor/failure behavior, including no wraparound.
     fn find_mapping(memory: &Memory, start: u64, len: u64, _: u64) -> Option<u64> {
+        // Keep legacy placement unchanged unless the caller opted into a
+        // smaller JIT address space. Its reservation cursor lives in the upper
+        // half of that space, rather than at the legacy 64TiB hint.
+        let start =
+            if memory.va_limit() < trames_memory::ADDRESS_LIMIT && start >= memory.va_limit() {
+                memory.va_limit() / 2
+            } else {
+                start
+            };
         memory.find_free(start, len)
     }
 }

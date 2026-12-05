@@ -125,3 +125,59 @@ fn amd64_stack_has_native_platform_auxv_and_sigreturn_without_arm_features() {
         .check(0x7fff_ffd0_0000, 1, trames_memory::Access::Write)
         .is_err());
 }
+
+#[test]
+fn jit_va_limit_places_stack_trampoline_vdso_and_mmap_below_sixteen_gib() {
+    let limit = 1 << 34;
+    let mut elf = LoadedElf {
+        abi: PhantomData,
+        memory: Memory::default(),
+        entry: 0x1000,
+        phdr: None,
+        phnum: 0,
+        start_entry: 0x1000,
+        interpreter_base: 0,
+        code: (0x1000, 0x2000),
+        data: (0, 0),
+        brk_base: 0x2000,
+    };
+    elf.memory.set_va_limit(limit).unwrap();
+    let mut stack = InitialStack::new(
+        &elf,
+        &[b"jit-test".to_vec()],
+        &[b"A=B".to_vec()],
+        &Default::default(),
+        Features {
+            hwcap: 0,
+            hwcap2: 0,
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    let sp = stack.run(&mut elf.memory).unwrap();
+    assert!(sp < limit);
+    assert_eq!(elf.memory.read_u64(sp).unwrap(), 1);
+    assert_eq!(
+        elf.memory
+            .read_array::<8>(stack.trampoline_address)
+            .unwrap(),
+        Aarch64Abi::SIGRETURN[..8]
+    );
+    let mut vdso = crate::vdso::Install::new(&elf.memory).unwrap();
+    assert!(vdso.run(&mut elf.memory).unwrap() < limit);
+    use crate::memory_abi::LinuxMemoryAbi;
+    let reservation =
+        Aarch64Abi::find_mapping(&elf.memory, 0x4000_0000_0000, PAGE_SIZE, 0).unwrap();
+    assert!(reservation < limit);
+    assert!(!Aarch64Abi::hint_available(
+        &elf.memory,
+        limit,
+        PAGE_SIZE,
+        0
+    ));
+    assert_eq!(elf.memory.find_free(limit - PAGE_SIZE, PAGE_SIZE * 2), None);
+    assert!(elf.memory.highest_mapped_end() < limit);
+    let shared = elf.memory.share();
+    assert_eq!(shared.va_limit(), limit);
+}

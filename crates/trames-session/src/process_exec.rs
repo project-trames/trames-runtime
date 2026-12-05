@@ -1733,11 +1733,12 @@ impl Request {
                 )
             });
             input.mapping = Some(
-                crate::profile::ElfLoader::new(
+                crate::profile::ElfLoader::new_with_va_limit(
                     input.bytes.take().expect("original main image bytes"),
                     self.options.memory_limits.per_process,
                     Some(self.vfs.executable_mapping(self.file.as_ref().unwrap())),
                     interpreter,
+                    C::VA_LIMIT,
                 )
                 .map_err(|error| image_error(RuntimeError::Elf(error)))?,
             );

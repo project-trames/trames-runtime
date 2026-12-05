@@ -65,12 +65,17 @@ pub struct Context {
     pub membase: usize,
     pub retired: u64,
     pub fault_address: u64,
+    pub budget: u64,
+    pub deadline: u64,
+    pub ras_base: usize,
+    pub loop_saved: [u64; 7],
 }
 
 pub const NEXT: u64 = 0;
 pub const BAIL: u64 = 1;
 pub const SYSCALL: u64 = 2;
 pub const MEMORY: u64 = 3;
+pub const YIELD: u64 = 4;
 
 const _: () = {
     assert!(std::mem::offset_of!(Context, cold) == 0);

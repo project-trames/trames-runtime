@@ -155,3 +155,21 @@ fn amd64_elf_execute_and_write_pages_have_implicit_data_read_permission() {
         );
     }
 }
+
+#[test]
+fn jit_va_limit_places_dynamic_interpreter_inside_the_arena() {
+    let limit = 1 << 34;
+    let mut loader = Loader::new_with_va_limit(
+        image(1, false, true),
+        16 * PAGE_SIZE as usize,
+        None,
+        Some((image(1, true, false), None)),
+        limit,
+    )
+    .unwrap();
+    let loaded = loader.run().unwrap().unwrap();
+    assert_eq!(loaded.memory.va_limit(), limit);
+    assert_eq!(loaded.interpreter_base, limit / 2);
+    assert!(loaded.memory.highest_mapped_end() < limit);
+    assert_eq!(loaded.memory.clone().va_limit(), limit);
+}

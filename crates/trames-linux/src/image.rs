@@ -28,6 +28,7 @@ fn push_string(
     writes: &mut Vec<(u64, Vec<u8>)>,
     cursor: &mut u64,
     string: &[u8],
+    stack_top: u64,
 ) -> Result<u64, ImageError> {
     if string.len() >= EXEC_STRING_BYTES {
         return Err(ImageError::Arguments("argument string too long"));
@@ -41,7 +42,7 @@ fn push_string(
         .ok_or(ImageError::Arguments("string size"))?;
     *cursor = cursor
         .checked_sub(len as u64)
-        .filter(|&address| address >= STACK_TOP - STACK_SIZE)
+        .filter(|&address| address >= stack_top - STACK_SIZE)
         .ok_or(ImageError::Arguments("argument stack exhausted"))?;
     let mut bytes = string.to_vec();
     bytes.push(0);
@@ -148,6 +149,8 @@ pub struct InitialStackFor<A: ProcessAbi> {
     ranges: trames_memory::ImageRanges,
     resources: trames_memory::CgroupMemoryContext,
     sp: u64,
+    stack_top: u64,
+    trampoline_address: u64,
 }
 impl<A: ProcessAbi> InitialStackFor<A> {
     #[allow(clippy::too_many_arguments)]
@@ -170,21 +173,22 @@ impl<A: ProcessAbi> InitialStackFor<A> {
                 .ok_or(ImageError::Arguments("argument list too long"))?;
         }
         let mut writes = Vec::new();
-        let mut cursor = STACK_TOP;
+        let stack_top = STACK_TOP.min(elf.memory.va_limit() - 0x10_0000);
+        let mut cursor = stack_top;
         let mut arguments = Vec::new();
         let mut environment = Vec::new();
         let execfn = exec_filename
-            .map(|name| push_string(&mut writes, &mut cursor, name))
+            .map(|name| push_string(&mut writes, &mut cursor, name, stack_top))
             .transpose()?;
         // Linux places argv[0..] then envp[0..] in increasing address order.
         // libuv uses that contiguous region for process.title. Packing forwards
         // onto a descending stack reverses it and can underflow its area length.
         for value in envp.iter().rev() {
-            environment.push(push_string(&mut writes, &mut cursor, value)?);
+            environment.push(push_string(&mut writes, &mut cursor, value, stack_top)?);
         }
         environment.reverse();
         for value in argv.iter().rev() {
-            arguments.push(push_string(&mut writes, &mut cursor, value)?);
+            arguments.push(push_string(&mut writes, &mut cursor, value, stack_top)?);
         }
         arguments.reverse();
         // Keep the actual contiguous string spans on their original mm. Loaded
@@ -195,7 +199,7 @@ impl<A: ProcessAbi> InitialStackFor<A> {
         let env_end = environment
             .last()
             .map_or(arg_end, |last| last + envp.last().unwrap().len() as u64 + 1);
-        let platform = push_string(&mut writes, &mut cursor, A::NAME.as_bytes())?;
+        let platform = push_string(&mut writes, &mut cursor, A::NAME.as_bytes(), stack_top)?;
         cursor -= 16;
         let mut entropy = [0; 16];
         crate::fill_entropy(&mut entropy)
@@ -240,7 +244,7 @@ impl<A: ProcessAbi> InitialStackFor<A> {
         let sp = cursor
             .checked_sub(words.len() as u64 * 8)
             .map(|v| v & !15)
-            .filter(|&v| v >= STACK_TOP - STACK_SIZE)
+            .filter(|&v| v >= stack_top - STACK_SIZE)
             .ok_or(ImageError::Arguments("argument stack exhausted"))?;
         let ranges = trames_memory::ImageRanges {
             arguments: (arg_start, arg_end),
@@ -267,12 +271,14 @@ impl<A: ProcessAbi> InitialStackFor<A> {
             ranges,
             resources: trames_memory::CgroupMemoryContext::capture(),
             sp,
+            stack_top,
+            trampoline_address: 0x0000_7fff_ffd0_0000.min(elf.memory.va_limit() - 0x30_0000),
         })
     }
     pub fn run(&mut self, memory: &mut Memory) -> Result<u64, ImageError> {
         let _resources = self.resources.enter();
         if !self.mapped {
-            memory.map_initial_stack(STACK_TOP - STACK_SIZE, STACK_SIZE)?;
+            memory.map_initial_stack(self.stack_top - STACK_SIZE, STACK_SIZE)?;
             self.mapped = true;
         }
         while let Some((address, bytes)) = self.writes.get(self.index) {
@@ -285,7 +291,7 @@ impl<A: ProcessAbi> InitialStackFor<A> {
             self.index += 1;
             self.written = 0;
         }
-        let trampoline = 0x0000_7fff_ffd0_0000;
+        let trampoline = self.trampoline_address;
         if self.trampoline == 0 {
             memory.map(trampoline, PAGE_SIZE, Permissions::RW)?;
             self.trampoline = 1;

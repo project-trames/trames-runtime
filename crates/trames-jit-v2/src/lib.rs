@@ -16,6 +16,9 @@ use trames_memory::{parallel::View, CpuMemory, Memory};
 ))]
 mod native;
 
+/// Automatic guest placement for the initial Android 39-bit host profile.
+pub const VA_LIMIT: u64 = 1 << 34;
+
 pub const NATIVE_COMPILED: bool = cfg!(all(
     feature = "native-aarch64",
     target_arch = "aarch64",
@@ -136,6 +139,11 @@ impl Backend for Cpu {
     // Unsupported native extensions use the reference engine's software model.
     const FEATURES: Features = <trames_interpreter::Cpu as Backend>::FEATURES;
     const FEATURE_NAMES: &'static str = <trames_interpreter::Cpu as Backend>::FEATURE_NAMES;
+    const VA_LIMIT: u64 = if NATIVE_COMPILED {
+        VA_LIMIT
+    } else {
+        trames_memory::ADDRESS_LIMIT
+    };
     const EXACT_INSTRUCTIONS: bool = false;
     fn clock_sample() -> Option<trames_engine::ClockSample> {
         trames_interpreter::counter::sample()

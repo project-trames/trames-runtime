@@ -1,0 +1,37 @@
+{
+  "virtual_cpu_affinity": 2,
+  "native_discard_first_per_cohort": true,
+  "jit_discard_first_per_size": true,
+  "results": [
+    {
+      "copies": 1,
+      "input_bytes": 919304,
+      "output_bytes": 517581,
+      "output_sha256": "cd0171216d1797c63d08de4b2890b9a8a26ed8f57175c8ecf31d74cab22dfca1",
+      "jit_samples_ns": [
+        1354366580,
+        1344473631,
+        1369316490,
+        1380716337
+      ],
+      "jit_warm_median_ns": 1369316490,
+      "native_warm_median_ns": 31577219.0,
+      "ratio": 43.36406223739969
+    },
+    {
+      "copies": 4,
+      "input_bytes": 3677216,
+      "output_bytes": 2070447,
+      "output_sha256": "c75e9c8d27eff840f5a063e8b3b08af917c3053e0242e2317c9377c8afd3e004",
+      "jit_samples_ns": [
+        5272631083,
+        5205980473,
+        5201117138,
+        5141919396
+      ],
+      "jit_warm_median_ns": 5201117138,
+      "native_warm_median_ns": 123613687.5,
+      "ratio": 42.075576282764
+    }
+  ]
+}

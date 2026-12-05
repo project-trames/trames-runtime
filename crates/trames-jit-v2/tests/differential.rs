@@ -38,8 +38,21 @@ fn initial() -> Aarch64State {
     s
 }
 fn compare(words: &[u32], state: &Aarch64State, budget: u64) -> Engine {
+    compare_with_data(words, state, budget, false)
+}
+fn compare_with_data(
+    words: &[u32],
+    state: &Aarch64State,
+    budget: u64,
+    initialized: bool,
+) -> Engine {
     let mut a = memory(words);
     let mut b = memory(words);
+    if initialized {
+        let data: Vec<u8> = (0..PAGE_SIZE).map(|i| 0x80 | i as u8).collect();
+        a.write(0x2000, &data).unwrap();
+        b.write(0x2000, &data).unwrap();
+    }
     let mut cpu = Cpu::new(0, 0);
     let mut reference = trames_interpreter::Cpu::new(0, 0);
     cpu.restore_architectural_state(state);
@@ -210,6 +223,202 @@ fn mutable_code_is_refetched_and_old_interrupts_are_inert() {
 }
 
 #[test]
+fn vector_memory_widths_address_modes_and_guard_edge_preserve_full_state() {
+    for scale in 0..=4 {
+        for load in [0, 1] {
+            let format = if scale == 4 { 1 << 23 } else { scale << 30 } | (load << 22);
+            for (rn, rt) in [(0, 0), (12, 18), (31, 31)] {
+                for base in [0xab00_0000_0000_2400, 0x2ff8, 0x4000] {
+                    let mut s = initial();
+                    if rn == 31 {
+                        s.sp = base;
+                    } else {
+                        s.registers[rn as usize] = base;
+                    }
+                    s.registers[17] = 1;
+                    for address in [
+                        0x3d000000 | (3 << 10),
+                        0x3c200800 | (17 << 16) | (3 << 13) | (1 << 12),
+                        0x3c000000 | (511 << 12),
+                        0x3c000400 | (16 << 12),
+                        0x3c000c00 | (496 << 12),
+                    ] {
+                        compare_with_data(
+                            &[address | format | (rn << 5) | rt, 0xd4000001],
+                            &s,
+                            100,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut s = initial();
+    s.registers[0] = (1 << 34) - 16;
+    // The maximum Q immediate plus its 16-byte operand fits the 64KiB guard span.
+    compare_with_data(&[0x3dfffc00, 0xd4000001], &s, 100, true);
+    s.registers[0] = 0x2400;
+    let engine = compare_with_data(&[0x3d80001f, 0x3dc00000, 0xd4000001], &s, 100, true);
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.fallback_instructions, 0);
+    }
+}
+
+#[test]
+fn conditional_compare_preserves_immediate_rhs_and_both_flag_paths() {
+    for flags in 0..16 {
+        for condition in 0..16 {
+            for (rn, rm) in [(0, 1), (12, 18), (31, 31)] {
+                for template in [
+                    0x3a400000, 0x7a400000, 0xba400000, 0xfa400000, 0x3a400800, 0x7a400800,
+                    0xba400800, 0xfa400800,
+                ] {
+                    let mut s = initial();
+                    s.nzcv = flags << 28;
+                    let word = template | (rm << 16) | (condition << 12) | (rn << 5) | 9;
+                    let engine = compare(&[word, 0xd4000001], &s, 100);
+                    if NATIVE_COMPILED {
+                        assert_eq!(engine.stats.fallback_instructions, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_memory_commits_both_registers_and_writeback_only_after_success() {
+    for op in [0, 1, 2] {
+        for load in [0, 1] {
+            for mode in 0..4 {
+                if op == 1 && (load == 0 || mode == 0) {
+                    continue;
+                }
+                for (rn, rt, rt2) in [
+                    (1, 2, 3),
+                    (12, 13, 18),
+                    (31, 17, 14),
+                    (18, 31, 31),
+                    (2, 2, 3),
+                ] {
+                    for imm in [-64i32, -1, 0, 63] {
+                        for base in [0xab00_0000_0000_2400, 0x2ffc, 0x4000] {
+                            let mut s = initial();
+                            if rn == 31 {
+                                s.sp = base;
+                            } else {
+                                s.registers[rn as usize] = base;
+                            }
+                            let word = 0x28000000
+                                | (op << 30)
+                                | (load << 22)
+                                | (mode << 23)
+                                | (((imm as u32) & 127) << 15)
+                                | (rt2 << 10)
+                                | (rn << 5)
+                                | rt;
+                            compare_with_data(&[word, 0xd4000001], &s, 100, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut s = initial();
+    s.registers[0] = 0x2400;
+    let engine = compare_with_data(&[0xa9bf340c, 0xa8c1340c, 0xd4000001], &s, 100, true);
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.fallback_instructions, 0);
+    }
+}
+
+#[test]
+fn indexed_scalar_memory_preserves_extensions_aliases_writeback_and_fault_state() {
+    let compare =
+        |words: &[u32], state: &Aarch64State, budget| compare_with_data(words, state, budget, true);
+    for size in 0..4 {
+        for op in 0..4 {
+            if op == 2 && size == 3 || op == 3 && size >= 2 {
+                continue;
+            }
+            for (rn, rm, rt) in [
+                (1, 2, 3),
+                (12, 13, 14),
+                (18, 18, 18),
+                (31, 17, 31),
+                (2, 31, 12),
+            ] {
+                for option in [2, 3, 6, 7] {
+                    for shift in [0, 1] {
+                        let mut s = initial();
+                        if rn != 31 {
+                            s.registers[rn as usize] = 0xab00_0000_0000_2400;
+                        }
+                        s.sp = 0x2400;
+                        if rm != 31 && rm != rn {
+                            s.registers[rm as usize] = if option >= 6 { u64::MAX - 3 } else { 5 };
+                        }
+                        let word = 0x38200800
+                            | (size << 30)
+                            | (op << 22)
+                            | (rm << 16)
+                            | (option << 13)
+                            | (shift << 12)
+                            | (rn << 5)
+                            | rt;
+                        compare(&[word, 0xd4000001], &s, 100);
+                    }
+                }
+            }
+            for (rn, rt) in [(1, 2), (12, 18), (31, 13), (17, 31)] {
+                for mode in [1, 3] {
+                    for offset in [-256i32, -8, 0, 255] {
+                        for base in [0xab00_0000_0000_2400, 0x4000] {
+                            let mut s = initial();
+                            if rn == 31 {
+                                s.sp = base;
+                            } else {
+                                s.registers[rn as usize] = base;
+                            }
+                            let word = 0x38000000
+                                | (size << 30)
+                                | (op << 22)
+                                | (((offset as u32) & 511) << 12)
+                                | (mode << 10)
+                                | (rn << 5)
+                                | rt;
+                            compare(&[word, 0xd4000001], &s, 100);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Guest index crosses the 16GiB arena bound: never truncate it into a low page.
+    let mut s = initial();
+    s.registers[0] = 0x2400;
+    s.registers[1] = 1 << 34;
+    compare(&[0xf8616802, 0xd4000001], &s, 100);
+    s.registers[1] = 8;
+    let words = [0xf8616802, 0xf8008402, 0xd4000001];
+    compare(&words, &s, 100);
+    let mut m = memory(&words);
+    m.write_array(0x2408, 42u64.to_le_bytes()).unwrap();
+    let mut cpu = Cpu::new(0, 0);
+    cpu.restore_architectural_state(&s);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 100),
+        SliceOutcome::Syscall { instructions: 3 }
+    ));
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.fallback_instructions, 0);
+    }
+}
+
+#[test]
 fn fastmem_loads_stores_tags_cold_registers_and_guard_faults() {
     for base in [
         0x2000,
@@ -371,5 +580,187 @@ fn reserved_add_and_multiply_encodings_exit_through_guest_fault_boundary() {
         0x9b800000, 0x9be00000, 0x9b40fc00, 0x9bc0fc00,
     ] {
         compare(&[word, 0xd4000001], &initial(), 100);
+    }
+}
+
+#[test]
+fn linked_backedge_runs_without_rust_dispatch() {
+    let mut m = memory(&[0xd2807d00, 0x91000421, 0xf1000400, 0x54ffffc1, 0xd4000001]);
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 10_000),
+        SliceOutcome::Syscall { instructions: 3002 }
+    ));
+    assert_eq!(cpu.x(1), 1000);
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.native_entries, 1);
+    }
+}
+
+#[test]
+fn linked_nested_calls_preserve_stack_lr_across_cold_registers_and_fp() {
+    let words = [
+        0x94000002, 0xd4000001, 0xaa1e03f4, 0x94000004, 0xaa1403fe, 0xd65f03c0, 0xd503201f,
+        0x9100058c, 0x1e622820, 0xd65f03c0,
+    ];
+    let engine = compare(&words, &initial(), 100);
+    if NATIVE_COMPILED {
+        assert_eq!(engine.stats.native_entries, 1);
+    }
+}
+
+#[test]
+fn linked_memory_loop_retains_multiple_projections_until_slice_exit() {
+    // LDR; STR; ADD source; ADD dest; SUBS count; B.NE; SVC.
+    let words = [
+        0xf9400002, 0xf9000022, 0x91002000, 0x91002021, 0xf1000463, 0x54ffff61, 0xd4000001,
+    ];
+    let mut m = memory(&words);
+    m.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+    let bytes: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+    m.write(0x2000, &bytes).unwrap();
+    m.write(0x3000, &[0; 4096]).unwrap();
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(0, 0x2000);
+    cpu.set_x(1, 0x3000);
+    cpu.set_x(3, 512);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 10_000),
+        SliceOutcome::Syscall { instructions: 3073 }
+    ));
+    assert_eq!(m.read_array::<4096>(0x3000).unwrap().as_slice(), bytes);
+    if NATIVE_COMPILED && trames_memory::host_mapping_granule() == 4096 {
+        assert_eq!(engine.stats.fastmem_projections, 2);
+        assert!(engine.stats.native_entries < 10, "{:?}", engine.stats);
+    }
+    // Revoked aliases cannot retain old bytes across fork/protection changes.
+    m.protect(0x3000, PAGE_SIZE, Permissions::R).unwrap();
+    cpu.set_pc(0x1000);
+    cpu.set_x(0, 0x2000);
+    cpu.set_x(1, 0x3000);
+    cpu.set_x(3, 1);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 100),
+        SliceOutcome::Fault(_)
+    ));
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn linked_infinite_loop_honors_budget_interrupt_and_deadline() {
+    use std::time::{Duration, Instant};
+    let mut m = memory(&[0x14000000]);
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 1000),
+        SliceOutcome::Yield { instructions: 1000 }
+    ));
+    assert_eq!(engine.stats.native_entries, 1);
+    let interrupt = Cpu::begin_execution(&mut engine).unwrap().unwrap();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        interrupt.request_exit();
+    });
+    let start = Instant::now();
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, u64::MAX),
+        SliceOutcome::Yield { .. }
+    ));
+    worker.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    Cpu::finish_execution(&mut engine);
+    Cpu::set_execution_deadline(
+        &mut engine,
+        Some(Instant::now() + Duration::from_millis(10)),
+    );
+    let start = Instant::now();
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, u64::MAX),
+        SliceOutcome::Yield { .. }
+    ));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn linked_indirect_calls_warm_private_ibtc_and_return_through_ras() {
+    let words = [
+        0xd2807d00, 0xd63f0100, 0xf1000400, 0x54ffffc1, 0xd4000001, 0x91000421, 0xd65f03c0,
+    ];
+    let mut state = initial();
+    state.registers[8] = 0x1014;
+    state.registers[1] = 0;
+    let engine = compare(&words, &state, 10000);
+    if NATIVE_COMPILED {
+        assert!(engine.stats.native_entries < 12, "{:?}", engine.stats);
+    }
+}
+
+#[test]
+fn linked_ras_overflow_discards_frames_without_touching_guest_state() {
+    // Recursive BL until the counter expires; no guest stack is required.
+    let words = [0xd289c400, 0xf1000400, 0x54000040, 0x97fffffe, 0xd4000001];
+    let engine = compare(&words, &initial(), 100000);
+    if NATIVE_COMPILED {
+        assert!(engine.stats.native_entries < 12, "{:?}", engine.stats);
+    }
+}
+
+#[test]
+fn promoted_cold_loop_restores_borrowed_resident_registers_on_exit_and_yield() {
+    let words = [0x9100058c, 0x910005ad, 0xf1000400, 0x54ffffa1, 0xd4000001];
+    let mut state = initial();
+    state.registers[0] = 100;
+    for budget in [40, 1000] {
+        compare(&words, &state, budget);
+    }
+}
+
+#[test]
+fn repeated_fault_pc_with_new_operand_keeps_prior_projected_pages() {
+    let mut m = memory(&[0xf9400000, 0xf1000421, 0x54ffffc1, 0xd4000001]);
+    m.map(0x3000, PAGE_SIZE * 3, Permissions::RW).unwrap();
+    for page in 2..6 {
+        m.write_array(
+            page * PAGE_SIZE,
+            ((if page == 5 { 2 } else { page + 1 }) * PAGE_SIZE).to_le_bytes(),
+        )
+        .unwrap();
+    }
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(0, 0x2000);
+    cpu.set_x(1, 100);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut m, 1000),
+        SliceOutcome::Syscall { instructions: 301 }
+    ));
+    assert_eq!(cpu.x(0), 0x2000);
+    if NATIVE_COMPILED && trames_memory::host_mapping_granule() == 4096 {
+        assert_eq!(engine.stats.fastmem_projections, 4);
+        assert_eq!(engine.stats.fallback_instructions, 0);
+        assert!(engine.stats.native_entries < 10);
+    }
+}
+
+#[test]
+fn promoted_loop_remaps_all_register_fields_and_preserves_movk_upper_bits() {
+    let words = [
+        0x8b0e01ac, 0xca0e018d, 0xf2a2468e, 0xf1000400, 0x54ffff81, 0xd4000001,
+    ];
+    let mut state = initial();
+    state.registers[0] = 20;
+    for budget in [25, 1000] {
+        compare(&words, &state, budget);
     }
 }

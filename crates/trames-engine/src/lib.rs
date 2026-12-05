@@ -211,6 +211,9 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn feature_names() -> &'static str {
         Self::FEATURE_NAMES
     }
+    /// Automatic guest VA placement for this backend; fixed mappings retain
+    /// the guest architecture range. Queried only during image construction.
+    const VA_LIMIT: u64 = trames_memory::ADDRESS_LIMIT;
     const EXACT_INSTRUCTIONS: bool;
     fn new(pc: u64, sp: u64) -> Self;
     fn sp(&self) -> u64;

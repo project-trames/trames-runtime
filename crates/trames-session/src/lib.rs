@@ -622,11 +622,14 @@ impl<C: Cpu> Runtime<C> {
             vfs.enable_video_device();
         }
         let main_file = executable.map(|f| vfs.executable_mapping(f));
-        Ok(trames_elf::load_with_files_for::<crate::profile::GuestAbi>(
+        Ok(trames_elf::load_with_files_for_va_limit::<
+            crate::profile::GuestAbi,
+        >(
             bytes,
             options.memory_limits.per_process,
             main_file.as_ref(),
             resolve,
+            C::VA_LIMIT,
         )?)
     }
     fn start_image(
