@@ -35,9 +35,14 @@ fn publish_filter(base: usize, length: usize) {
 pub(super) static WATCH_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(super) static WATCH_FAULTS: AtomicUsize = AtomicUsize::new(0);
-static HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 static MAX_RANGE_PROBE: AtomicUsize = AtomicUsize::new(0);
 static LONG_RANGES: AtomicUsize = AtomicUsize::new(0);
+// Large ranges (including a 16 GiB Fastmem reservation) cannot use the two
+// chunk probes below. Index only their occupied registry slots, densely; the
+// normal hash table's high-water mark can be 32768 even with one live arena.
+static LONG_SLOTS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
+static LONG_INDEX: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
+static LONG_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 fn range_bucket(chunk: usize) -> usize {
     let mixed = chunk.wrapping_mul(0x9e3779b97f4a7c15usize);
     (mixed ^ (mixed >> 32)) & (MAX_WINDOWS - 1)
@@ -74,9 +79,17 @@ fn register_range(base: usize, length: usize) -> Option<usize> {
             );
             publish_filter(base, length);
             if length > WINDOW {
+                let position = LONG_SLOTS
+                    .iter()
+                    .position(|slot| {
+                        slot.compare_exchange(0, index + 1, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    })
+                    .expect("each long slot owns an occupied range registry slot");
+                LONG_INDEX[index].store(position, Ordering::Relaxed);
+                LONG_HIGH_WATER.fetch_max(position + 1, Ordering::Release);
                 LONG_RANGES.fetch_add(1, Ordering::Release);
             }
-            HIGH_WATER.fetch_max(index + 1, Ordering::Release);
             LENGTHS[index].store(length, Ordering::Relaxed);
             WINDOWS[index].store(base, Ordering::Release);
             true
@@ -99,10 +112,14 @@ impl Drop for NativeDataRange {
 }
 pub(super) fn unregister(slot: usize) {
     let length = LENGTHS[slot].load(Ordering::Relaxed);
-    WINDOWS[slot].store(0, Ordering::Release);
     if length > WINDOW {
+        let position = LONG_INDEX[slot].load(Ordering::Relaxed);
+        LONG_SLOTS[position].store(0, Ordering::Release);
         LONG_RANGES.fetch_sub(1, Ordering::Release);
     }
+    // Publish reuse only after removing the old long index. A new owner of this
+    // hash slot cannot have its metadata cleared by the former owner's Drop.
+    WINDOWS[slot].store(0, Ordering::Release);
 }
 pub(super) fn install() -> bool {
     *STARTED.get_or_init(|| {
@@ -168,7 +185,12 @@ pub(super) fn contains(address: usize) -> bool {
     // arbitrary chunks. Their old exact interval path stays available while
     // such an owner is live; ordinary CpuMapping hits never enter this scan.
     LONG_RANGES.load(Ordering::Acquire) != 0
-        && (0..HIGH_WATER.load(Ordering::Acquire)).any(|i| range_contains(i, address))
+        && LONG_SLOTS[..LONG_HIGH_WATER.load(Ordering::Acquire)]
+            .iter()
+            .any(|slot| {
+                let owner = slot.load(Ordering::Acquire);
+                owner != 0 && range_contains(owner - 1, address)
+            })
 }
 #[inline(always)]
 fn range_contains(i: usize, address: usize) -> bool {
@@ -514,5 +536,39 @@ mod hash_tests {
         assert!(contains(other + WINDOW - 1));
         unregister(second);
         assert!(!contains(other));
+    }
+}
+
+#[cfg(test)]
+mod long_index_tests {
+    use super::*;
+    #[test]
+    fn dense_long_ranges_survive_holes_and_hash_slot_reuse() {
+        let first = register_range(0x3700_0000, WINDOW * 16).unwrap();
+        let second = register_range(0x3900_0000, WINDOW * 16).unwrap();
+        let position = LONG_INDEX[first].load(Ordering::Relaxed);
+        assert_eq!(LONG_SLOTS[position].load(Ordering::Acquire), first + 1);
+        assert!(contains(0x37ff_ffff));
+        assert!(contains(0x39ff_ffff));
+        unregister(first);
+        assert!(!contains(0x37ff_ffff));
+        assert!(contains(0x39ff_ffff));
+        // Reuse this exact hash-table position as an ordinary short range. The
+        // former long record must not include it, nor erase a new long owner.
+        let short = register_range(0x3700_0000, WINDOW).unwrap();
+        assert_eq!(short, first);
+        assert!(contains(0x3700_0000));
+        assert!(!contains(0x37ff_ffff));
+        let third = register_range(0x3b00_0000, WINDOW * 16).unwrap();
+        let third_position = LONG_INDEX[third].load(Ordering::Relaxed);
+        assert_eq!(
+            LONG_SLOTS[third_position].load(Ordering::Acquire),
+            third + 1
+        );
+        unregister(short);
+        assert!(contains(0x3bff_ffff));
+        unregister(second);
+        unregister(third);
+        assert!(!contains(0x3bff_ffff));
     }
 }

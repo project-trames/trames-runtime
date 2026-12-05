@@ -1010,6 +1010,63 @@ fn zero_blocks_long_multiply_and_vector_initialization_match_reference() {
     }
 }
 
+#[test]
+fn simd_reversal_scalar_integer_and_gpr_bit_transfers_match_whole_state() {
+    let mut state = initial();
+    for (i, value) in state.vectors.iter_mut().enumerate() {
+        *value = 0xfedcba98765432100123456789abcdefu128.rotate_left(i as u32 * 7);
+    }
+    for rd in [0, 12, 18, 31] {
+        for rn in [0, 12, 18, 31] {
+            for template in [0x1e270000, 0x9e670000, 0x1e260000, 0x9e660000] {
+                let word = template | (rn << 5) | rd;
+                let engine = compare(&[word, 0xd4000001], &state, 100);
+                if NATIVE_COMPILED {
+                    assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+                }
+            }
+        }
+    }
+    for q in 0..2 {
+        for size in 0..3 {
+            let word = 0x0e200800 | (q << 30) | (size << 22) | (31 << 5) | 18;
+            let engine = compare(&[word, 0xd4000001], &state, 100);
+            if NATIVE_COMPILED {
+                assert_eq!(engine.stats.fallback_instructions, 0);
+            }
+        }
+    }
+    for template in [0x5ee08400, 0x7ee08400] {
+        let engine = compare(
+            &[template | (31 << 16) | (18 << 5) | 12, 0xd4000001],
+            &state,
+            100,
+        );
+        if NATIVE_COMPILED {
+            assert_eq!(engine.stats.fallback_instructions, 0);
+        }
+    }
+}
+
+#[test]
+fn aes_rounds_and_mix_columns_preserve_full_architectural_state() {
+    let mut state = initial();
+    for (i, value) in state.vectors.iter_mut().enumerate() {
+        *value = 0x0123456789abcdeffedcba9876543210u128.rotate_left(i as u32 * 11);
+    }
+    for template in [0x4e284800, 0x4e285800, 0x4e286800, 0x4e287800] {
+        for (rd, rn) in [(0, 31), (18, 12), (31, 31)] {
+            let word = template | (rn << 5) | rd;
+            let engine = compare(&[word, 0xd4000001], &state, 100);
+            #[cfg(target_arch = "aarch64")]
+            if NATIVE_COMPILED && std::arch::is_aarch64_feature_detected!("aes") {
+                assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+            }
+            let _ = engine;
+        }
+    }
+}
+
 #[cfg(all(
     feature = "native-aarch64",
     target_arch = "aarch64",

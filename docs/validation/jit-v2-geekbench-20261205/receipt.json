@@ -1,0 +1,31 @@
+{
+  "geekbench_version": "6.7.1 Linux ARM64 Preview",
+  "official_archive_sha256": "6e59acb83e6dea3671e2e295365fc37c40fdd280cdbddd50acf248910e14a0e3",
+  "original_inputs": {
+    "geekbench.plar": "892b4688411749dfabe9ef5290b643c7991365712501b894be9cfcb58429b527",
+    "geekbench6": "73ceafda276e6cd03709b333899742d8812dc05e2ee9c3a32591009b70cfc0ff",
+    "geekbench_aarch64": "2ab486aa545c2a62ad3debf53d6412d2eba0a189d6daf6dec213af2d89b247e5",
+    "geekbench-workload.plar": "41dfde1c9ea9b682e986608ba0bb7ad9e12ecbe5b957b76b978928b3415cede5"
+  },
+  "combined_fixture_bytes": 236805610,
+  "combined_fixture_sha256": "11fbb669976a5c86d88b67647fa66831996b5ee316a95ae2a1b33fc57545ea07",
+  "debian_sha256": "2b70e040f7d132c8d366ee0223462552686510fb372ea5a83822973c30f19e36",
+  "android_template_revision": "b697080c221af41a993166f92e7b97db9acd6c10",
+  "runtime_base": "0dc46dff288f5385d664e6d7d3d18796b4fd78e7",
+  "device": "moto X40 / SM8550 / ZY22GN27B2",
+  "host_page_bytes": 4096,
+  "package": "org.trames.android.jitv2validation",
+  "cpus": 6,
+  "memory_mib": 4096,
+  "score": null,
+  "profile_fallbacks_in_score_build": false,
+  "hashes": {
+    "target/jit-v2-device-app/app/build/outputs/apk/validation/app-validation.apk": "474e6e4d9105719061a60fac2fe9c90b4068ca2a068bc53bfaa99d47a389b364",
+    "target/jit-v2-device-app/app/build/outputs/apk/androidTest/validation/app-validation-androidTest.apk": "7a57ba4b6cf8e04ee1cb3a34ebafba43b343ca7212c2748bae60efa189cbde42",
+    "runtime/docs/validation/jit-v2-geekbench-20261205/validation-harness.tar.gz": "1ce455e4034db794088a842cd68c401c30b574cdf7cc8260207202eacbf0f697",
+    "runtime/crates/trames-memory/src/mmu/fault.rs": "5be011faa69401cfb0cf06ccaecbbf21d36c5a6139bc50d3fdbb96682196018a",
+    "runtime/crates/trames-memory/src/fastmem_storage.rs": "1f7abe136c6298c8882a741e4292b96ed201243ca21a7ea882e58f7f95a9ca5d",
+    "runtime/crates/trames-jit-v2/src/native/emit.rs": "267c3c17673a50739f7ac2b32bb9923342aa4749c0c8f5e30d1f3aaf074fdb85",
+    "runtime/crates/trames-jit-v2/tests/differential.rs": "afe16558317d57e4dfc6a3c39358d64a4814044151ff87caed8174fa02ccae29"
+  }
+}

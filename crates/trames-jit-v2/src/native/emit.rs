@@ -203,6 +203,21 @@ fn compile_loop(
                     (word & !0x001f0000) | (size << 16),
                     &[source(5, false)],
                 );
+            } else if matches!(
+                word & 0xfffffc00,
+                0x1e270000 | 0x9e670000 | 0x1e260000 | 0x9e660000
+            ) {
+                if !fp_loaded {
+                    ensure_fp(&mut a);
+                    fp_loaded = true;
+                }
+                // FMOV bit transfers: exactly one field names a GPR. FP16
+                // forms remain checked on hosts without that extension.
+                if word & (1 << 16) != 0 {
+                    rewrite(&mut a, word, &[source(5, false)]);
+                } else {
+                    rewrite(&mut a, word, &[dest(false)]);
+                }
             } else if vector_baseline(word) {
                 if !fp_loaded {
                     ensure_fp(&mut a);
@@ -1142,10 +1157,20 @@ fn ensure_fp(a: &mut Assembler) {
 fn vector_baseline(word: u32) -> bool {
     // Only baseline vector-only fields: never interpret a GPR field as a SIMD
     // register, nor forward optional FP16/SVE/PAC instructions on an old core.
-    matches!(
-        word & 0xffa0fc00,
-        0x1e200800 | 0x1e201800 | 0x1e202800 | 0x1e203800
-    ) || matches!(word & !31, 0x4f000400 | 0x0f000400)
+    let reverse = word & 0xbf3ffc00 == 0x0e200800 && (word >> 22) & 3 < 3;
+    let scalar_integer = matches!(word & 0xffe0fc00, 0x5ee08400 | 0x7ee08400);
+    let aes = matches!(
+        word & 0xfffffc00,
+        0x4e284800 | 0x4e285800 | 0x4e286800 | 0x4e287800
+    ) && std::arch::is_aarch64_feature_detected!("aes");
+    reverse
+        || scalar_integer
+        || aes
+        || matches!(
+            word & 0xffa0fc00,
+            0x1e200800 | 0x1e201800 | 0x1e202800 | 0x1e203800
+        )
+        || matches!(word & !31, 0x4f000400 | 0x0f000400)
         || matches!(
             word & 0xbfe0fc00,
             0x0e208400 | 0x2e208400 | 0x0e201c00 | 0x0ea01c00 | 0x2e201c00
@@ -1163,6 +1188,15 @@ mod tests {
             let mut a = Assembler::new();
             assert!(!plain(&mut a, word, 0x1000), "{word:08x}");
             assert!(a.words.is_empty());
+        }
+    }
+    #[test]
+    fn vector_reverse_rejects_reserved_64_bit_elements() {
+        for q in 0..2 {
+            for size in 0..4 {
+                let word = 0x0e200800 | (q << 30) | (size << 22) | (31 << 5) | 18;
+                assert_eq!(vector_baseline(word), size < 3, "{word:08x}");
+            }
         }
     }
     #[test]

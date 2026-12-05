@@ -367,7 +367,12 @@ impl Alias {
                 0,
             )
         };
-        assert_eq!(p as usize, self.target, "fastmem binding retirement failed");
+        assert_eq!(
+            p as usize,
+            self.target,
+            "fastmem binding retirement failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
