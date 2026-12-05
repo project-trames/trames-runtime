@@ -215,3 +215,60 @@ fn sigreturn_accepts_a_valid_user_frame_without_a_prior_internal_frame_count() {
     assert_eq!(cpu, original);
     assert_eq!(signals.frames, 0);
 }
+
+#[test]
+fn signal_restorer_follows_guest_layout_in_direct_and_pending_views() {
+    fn check(memory: &mut impl trames_memory::CpuMemory, pending: bool, explicit: bool) {
+        let mut signals = Signals::default();
+        let mut state = Aarch64State {
+            pc: 0x4000,
+            sp: 0x20000,
+            ..Default::default()
+        };
+        let action = Action {
+            handler: 0x5000,
+            flags: if explicit { 0x04000000 } else { 0 },
+            restorer: 0x6000,
+            ..Default::default()
+        };
+        if pending {
+            assert!(signals
+                .enter_sme_pending(&mut state, memory, 17, Info::default(), action, None)
+                .unwrap()
+                .is_none());
+        } else {
+            signals
+                .enter(&mut state, memory, 17, Info::default(), action)
+                .unwrap();
+        }
+        assert_eq!(
+            state.x(30),
+            if explicit {
+                0x6000
+            } else {
+                super::trampoline_address(memory.guest_va_limit())
+            }
+        );
+        assert_eq!(state.pc, 0x5000);
+        signals.restore(&mut state, memory).unwrap();
+        assert_eq!(state.pc, 0x4000);
+    }
+    for limit in [1u64 << 34, trames_memory::ADDRESS_LIMIT] {
+        for pending in [false, true] {
+            for explicit in [false, true] {
+                let mut memory = Memory::default();
+                memory.set_va_limit(limit).unwrap();
+                memory.map(0x10000, 0x10000, Permissions::RW).unwrap();
+                check(&mut memory, pending, explicit);
+                let mut registry = trames_memory::parallel::Registry::default();
+                let mut view = memory.parallel_view(&mut registry).unwrap();
+                assert_eq!(view.guest_va_limit(), limit);
+                check(&mut view, pending, explicit);
+                drop(view);
+                memory.set_va_limit(1 << 33).unwrap();
+                let view = memory.parallel_view(&mut registry).unwrap();
+                assert_eq!(view.guest_va_limit(), 1 << 33);
+            }
+        }
+    }
+}

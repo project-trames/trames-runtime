@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux task signal ownership and ABI. Execution engines supply architectural
 //! state only at delivery/return boundaries; ordinary execution is untouched.
+pub use trames_execution::signal_trampoline_address as trampoline_address;
 mod actions;
 mod alt_stack;
 mod control;

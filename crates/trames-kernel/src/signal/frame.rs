@@ -11,6 +11,7 @@ pub struct PreparedFrame {
     address: u64,
     bytes: Vec<u8>,
     copied: usize,
+    default_restorer: bool,
     pub clear_sme: bool,
 }
 impl PreparedFrame {
@@ -18,6 +19,10 @@ impl PreparedFrame {
         &mut self,
         memory: &mut impl CpuMemory,
     ) -> Result<(), trames_memory::MemoryError> {
+        if self.default_restorer {
+            self.state
+                .set_x(30, super::trampoline_address(memory.guest_va_limit()));
+        }
         while self.copied < self.bytes.len() {
             let address = self
                 .address
@@ -295,6 +300,7 @@ impl FrameState {
             address: sp,
             bytes: frame,
             copied: 0,
+            default_restorer: action.flags & 0x04000000 == 0,
             clear_sme: sme.is_some(),
         })
     }

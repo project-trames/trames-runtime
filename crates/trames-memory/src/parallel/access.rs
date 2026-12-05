@@ -665,6 +665,9 @@ impl View {
 }
 
 impl CpuMemory for View {
+    fn guest_va_limit(&self) -> u64 {
+        self.snapshot.va_limit
+    }
     fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
         if self.hardware_mode || self.userfaults_active() {
             return None;

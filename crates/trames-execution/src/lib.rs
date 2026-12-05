@@ -266,3 +266,9 @@ mod sme_tests {
 
 mod x86_64;
 pub use x86_64::{X86_64FpState, X86_64UserState};
+
+/// Shared process ABI placement for the loader's sigreturn trampoline and the
+/// signal handler's return register. The caller supplies its admitted VA bound.
+pub fn signal_trampoline_address(va_limit: u64) -> u64 {
+    0x7fff_ffd0_0000.min(va_limit - 0x30_0000)
+}

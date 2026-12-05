@@ -442,6 +442,7 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
 }
 
 pub(super) struct Snapshot {
+    va_limit: u64,
     userfaults: Option<Arc<userfault::Faults>>,
     account: Arc<Account>,
     locks: locking::Locks,

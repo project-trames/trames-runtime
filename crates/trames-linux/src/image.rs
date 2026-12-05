@@ -272,7 +272,7 @@ impl<A: ProcessAbi> InitialStackFor<A> {
             resources: trames_memory::CgroupMemoryContext::capture(),
             sp,
             stack_top,
-            trampoline_address: 0x0000_7fff_ffd0_0000.min(elf.memory.va_limit() - 0x30_0000),
+            trampoline_address: trames_execution::signal_trampoline_address(elf.memory.va_limit()),
         })
     }
     pub fn run(&mut self, memory: &mut Memory) -> Result<u64, ImageError> {

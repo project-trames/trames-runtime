@@ -443,6 +443,7 @@ impl Memory {
         // retain an earlier one while fork peers allocate duplicate snapshots.
         if self.parallel_cache.as_ref().is_some_and(|c| {
             c.snapshot.hardware != registry.hardware
+                || c.snapshot.va_limit != self.va_limit()
                 || !Arc::ptr_eq(&c.snapshot.code_epoch, &registry.code_epoch)
                 || c.source_fork_epoch != self.fork_epoch.get()
         }) {
@@ -591,6 +592,7 @@ impl Memory {
         );
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
+            va_limit: self.va_limit(),
             tlb_epoch: AtomicU64::new(0),
             tlbs: parking_lot::Mutex::new(Vec::new()),
             fast_reads: crate::acceleration::fast_paths(),

@@ -189,6 +189,11 @@ unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(
 }
 
 pub trait CpuMemory {
+    /// Automatic guest VA placement bound, used at cold ABI boundaries such as
+    /// signal return. Custom providers retain the full architectural layout.
+    fn guest_va_limit(&self) -> u64 {
+        crate::ADDRESS_LIMIT
+    }
     /// Pure ABI range admission before an operation may consume input. Legacy
     /// providers retain their existing range checks; typed user views refine it.
     #[inline(always)]
@@ -1029,6 +1034,9 @@ impl Memory {
 }
 
 impl CpuMemory for Memory {
+    fn guest_va_limit(&self) -> u64 {
+        self.va_limit()
+    }
     fn interpreter_available(&self) -> bool {
         self.shared.is_none() && !self.userfaults_active()
     }
