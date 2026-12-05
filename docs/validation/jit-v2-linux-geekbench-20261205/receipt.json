@@ -31,13 +31,14 @@
     "crates/trames-jit-v2/src/native/fastmem.rs": "d66549f850abd4b56eae9a939197d6583b9f7f35e5339467a18fed0ff9144884",
     "crates/trames-jit-v2/src/native/features.rs": "67ea582e99ff168c989e0e875cc05a836e83181bce9560ce4169db73c43bdb1d",
     "crates/trames-jit-v2/src/native/mod.rs": "0f58e86a709f113f1e1439a7ddc2c4b154c9bd57192e9be2b06389f86d274e14",
-    "crates/trames-jit-v2/src/native/shared_tests.rs": "f1e6367588a08dddb4aa39d3efb9178baeb648c3d30f3292c92bf9873a54fa67",
+    "crates/trames-jit-v2/src/native/shared_tests.rs": "789c0cb383292db7169bdbc5c5b389ac5fb7f1bca3461df1a0bfab4d1a7e91ac",
     "crates/trames-jit-v2/tests/differential.rs": "1d3fcd9264872f032aec27f7b897418b389b9f4b61d60df11b839d72d6939909",
     "crates/trames-linux/src/memory_abi.rs": "7728ff21ac45b9ab526b2262188d912016a3e782313b7eaad54b03477360c0a1",
     "crates/trames-linux/src/state.rs": "fc6b2e70823a8b62a8617467736f6c03d7f1e4e1dab9d60cba96bebc8feccd4f",
     "crates/trames-memory/src/fastmem_storage.rs": "ccfe7430134a25eab05d4653797785852fd1601986556b89889802201a2a9250",
     "crates/trames-memory/src/parallel/hardware.rs": "ab88e0ab7cb280e1854dc6713781115bbd8b21441523895cc5dd9b2acdf95d80",
-    "crates/trames-memory/src/parallel/page.rs": "052b5bf71feb3118274e486a7360539bb366fa4ebf2570ceee173413923fdb7d"
+    "crates/trames-memory/src/parallel/page.rs": "052b5bf71feb3118274e486a7360539bb366fa4ebf2570ceee173413923fdb7d",
+    "crates/trames-memory/src/hardware_shared.rs": "06b4fea3b93c367176fc2bdac9d1209486dbeefe7630c7147eb678b745653a61"
   },
   "native_guest_profile": "host HWCAP/HWCAP2 intersect reference ceiling; shared auxv/procfs profile",
   "final_run_timeout_seconds": 7200,
@@ -48,6 +49,19 @@
     "wall_seconds": 3052.752,
     "host_perf_samples": 489,
     "host_perf_seconds": 5,
+    "score": null
+  },
+  "bulk_publication_retry": {
+    "runtime": "07f644e0",
+    "outcome": "stopped after lost wake was diagnosed read-only",
+    "wall_seconds": 3219.31,
+    "single_core": "all workloads complete, approximately 22 minutes",
+    "last_stage": "Multi-Core / Photo Library",
+    "ready_jobs": 0,
+    "running_jobs": 0,
+    "parked_jobs": 9,
+    "unready_hardware_waits": 2,
+    "peer_futex_waits": 4,
     "score": null
   }
 }

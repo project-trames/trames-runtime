@@ -91,6 +91,13 @@ fn four_workers_share_arena_and_code_with_native_lse() {
 }
 #[test]
 fn host_borrow_parks_all_faulting_workers_and_wakes_each_once() {
+    host_borrow_waits(false);
+}
+#[test]
+fn wrapped_hardware_wait_keeps_original_borrow_wakeup() {
+    host_borrow_waits(true);
+}
+fn host_borrow_waits(wrapped: bool) {
     let mut memory = memory(&[0xf9400001, 0xd4000001]);
     let mut registry = trames_memory::parallel::Registry::default();
     Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
@@ -114,7 +121,11 @@ fn host_borrow_parks_all_faulting_workers_and_wakes_each_once() {
             let wait = Cpu::take_hardware_wait(engine)
                 .expect("revoke parks instead of interpreting blocked bytes");
             assert!(!wait.ready());
-            wait
+            if wrapped {
+                wait.retaining(())
+            } else {
+                wait
+            }
         })
         .collect();
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));

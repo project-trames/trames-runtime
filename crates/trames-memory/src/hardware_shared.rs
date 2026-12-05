@@ -320,7 +320,10 @@ impl HardwareWait {
     /// source retains only a weak wrapper, so cancellation releases the lease.
     pub fn retaining(self: &Arc<Self>, lease: impl Send + Sync + 'static) -> Arc<Self> {
         let wrapper = Arc::new(Self {
-            completion: Mutex::new(Some(Box::new(lease))),
+            // Resource registries may hold only Weak<HardwareWait>. The
+            // wrapper owns the source until firing/cancellation; the source's
+            // callback owns only Weak<HardwareWait>, so this creates no cycle.
+            completion: Mutex::new(Some(Box::new((self.clone(), lease)))),
             ..Self::default()
         });
         let weak = Arc::downgrade(&wrapper);
@@ -377,6 +380,23 @@ impl HardwareWait {
 mod tests {
     use super::*;
     use crate::{HardwareStorage, SharedPage, PAGE_SIZE};
+    #[test]
+    fn retained_hardware_wait_owns_its_weakly_registered_source() {
+        for fire in [false, true] {
+            let source = Arc::new(HardwareWait::default());
+            let weak = Arc::downgrade(&source);
+            let wrapper = source.retaining(());
+            drop(source);
+            assert!(weak.upgrade().is_some(), "resource owns only a Weak wait");
+            if fire {
+                weak.upgrade().unwrap().fire();
+                assert!(wrapper.ready());
+                assert!(weak.upgrade().is_none(), "completion releases the source");
+            }
+            drop(wrapper);
+            assert!(weak.upgrade().is_none(), "cancellation releases the source");
+        }
+    }
     use std::{
         cell::UnsafeCell,
         sync::{

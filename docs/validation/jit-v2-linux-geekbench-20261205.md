@@ -146,10 +146,47 @@ and memory/borrow permissions are unchanged. The existing 1000-cohort LL/SC,
 fork/protect/unmap and SMC tests, full differential suite and Clippy pass.
 Android native/profile cargo check passes; unchanged Apple results are reused.
 
+## Photo Library lost hardware wake
+
+The bulk-publication retry completed single-core in approximately 22 minutes,
+passed Multi-Core HTML5 Browser/PDF Renderer and then stopped making progress
+in Photo Library. It was terminated after 53m39s for a proven lifetime repair.
+The earlier process-wide `%CPU` readings were lifetime averages, not current
+CPU progress: consecutive `/proc/PID/stat` samples and per-thread wait channels
+show all six CPU workers parked. Those readings must not be cited as continued
+execution during the stall.
+
+Read-only GDB stacks show the workers waiting in `Epoch::take_with_engine` and
+the host control thread waiting for events. Offline type information was loaded
+from an object file, with the queue offset verified against the original
+executable's assembly. The queue has zero ready/running/completing jobs and
+nine parked jobs: three shell/child waits, two unready HardwareWait wrappers,
+and four futex waits. No inferior function call or process-memory write was used.
+
+`PressureTask::hardware_wait` wraps a Fastmem resource with `retaining(stall)`.
+The Fastmem gate registers only a Weak source wait. The wrapper formerly retained
+only the pressure lease, allowing its original source wait to be destroyed
+before the host borrow finished. The later release then had no live callback
+source to upgrade. The parked wrapper could never become ready.
+
+The completion lease now owns `(Arc<source wait>, pressure lease)`. The source's
+callback retains only a Weak wrapper, so cancellation releases both and no
+cycle forms. Firing releases the source/lease before dispatching the ready
+callback. This adds one Arc retention only at an actual resource wait, with
+no instruction-path or guest-futex semantic change.
+
+Before the repair, an Apple lifecycle regression fails because the Weak source
+cannot upgrade, and a Linux JIT two-worker host-borrow regression reports zero
+wakeups instead of two. Both pass after the repair. The new memory case checks
+both wake and cancellation ownership. Linux now passes **392 memory tests,
+36 native JIT unit tests and 43 differential tests**; Apple passes **383 memory
+tests**. Scoped Clippy passes on both, and Android native/profile check passes.
+The unchanged Apple JIT differential result is reused.
+
 ## Validation and evidence
 
-- AArch64 Linux: **35 native unit tests**, **43 differential tests**, and
-  **391 memory tests** pass; three memory tests and the separately invoked
+- AArch64 Linux: **36 native unit tests**, **43 differential tests**, and
+  **392 memory tests** pass; three memory tests and the separately invoked
   large alias teardown stress remain ignored in their normal suite.
 - The complete 524288-selector FP/SIMD classification audit passes. The frozen
   LLVM corpus has **10640 encodings + 7129 operand aliases**; full architectural
@@ -157,7 +194,7 @@ Android native/profile cargo check passes; unchanged Apple results are reused.
 - New tests cover all guest HINT values, prefetch families and rejected modes,
   FP control/status/flags, CRC widths/polynomials/aliases, private reentry and
   100 software/native monitor handoffs followed by 100 fault-free native reads.
-- Apple: **36 differential + 382 memory tests** pass. Native emission is cfg
+- Apple: **36 differential + 383 memory tests** pass. Native emission is cfg
   excluded there. Scoped memory/JIT/Linux Clippy passes on Apple and Linux.
 - Linux mmap group: **9 tests pass**; Apple explicitly passes the new constrained
   cursor case. Android AArch64 native/profile cargo check also passes.
@@ -166,7 +203,7 @@ Android native/profile cargo check passes; unchanged Apple results are reused.
   and unproved cross-page source validation. JIT tests run serially to avoid
   contending for the existing 128 GiB process-wide Fastmem VA budget; a default
   parallel invocation hit that budget and consequently failed native-entry
-  count assertions. The serial invocation passes all 35 + 43 tests.
+  count assertions. The serial invocation passes all 36 + 43 tests.
 
 The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated

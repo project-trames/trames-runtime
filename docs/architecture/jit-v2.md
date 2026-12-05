@@ -539,3 +539,7 @@ MOPS 等扩展。静态 FP/NEON/Crypto 编码表按宿主能力在编译时放�
 共享 Arena 的 joined dirty 交接按既有 `HardwareWriteFrame` 分类维护写入发布集合：
 私有常驻 RAM 每轮只发布一次 VM dirty 位，只有共享 provider 页保留逐页发布；
 仅映射/COW 版本变化才重新校验受影响 binding。不得在每个 dirty 轮次扫描整个私有堆。
+
+硬件资源等待被 pressure/统计 lease 包装时，包装后的等待须同时持有原始等待的 Arc，
+直到唤醒或取消；资源端可以只注册 Weak。原始回调只持有包装等待的 Weak，避免环。
+该生命周期规则仅位于实际阻塞边界，既不改变 guest futex 语义，也不增加热访存同步。
