@@ -15,7 +15,7 @@ pub(super) struct ProcFile {
     map_root: Option<trames_memory::MappingRoot>,
     payload: Option<Payload>,
     readers: Mutex<Readers>,
-    smaps: Mutex<SmapsStream>,
+    mapping_stream: Mutex<MappingStream>,
     renderer: Mutex<PathQueries>,
 }
 
@@ -46,7 +46,7 @@ struct Readers {
     pages: BTreeMap<u64, trames_memory::MemoryRead>,
 }
 #[derive(Default)]
-struct SmapsStream {
+struct MappingStream {
     pending: Option<Arc<trames_memory::SmapsRead>>,
     bytes: Option<Arc<[u8]>>,
 }
@@ -126,7 +126,7 @@ impl ProcFile {
         if count == 0 {
             return ProcRead::Complete(Ok(Vec::new()));
         }
-        let mut stream = self.smaps.lock().unwrap();
+        let mut stream = self.mapping_stream.lock().unwrap();
         if offset == 0 || stream.bytes.is_none() {
             let read = stream.pending.get_or_insert_with(|| {
                 mm.request_smaps_at_root(
@@ -314,6 +314,18 @@ impl ProcFile {
                 ProcRead::Complete(result) => result,
                 ProcRead::Waiting(_) => Err(Errno(11)),
             };
+        }
+        // maps is a byte stream. Re-rendering at each byte offset can splice
+        // different layouts in the middle of a line when another thread maps
+        // or unmaps memory. Keep one image until the reader starts at zero.
+        if self.path.ends_with(b"/maps") {
+            let mut stream = self.mapping_stream.lock().unwrap();
+            if offset == 0 || stream.bytes.is_none() {
+                stream.bytes = Some(self.text(caller)?.into());
+            }
+            let text = stream.bytes.as_ref().unwrap();
+            let start = offset.min(text.len() as u64) as usize;
+            return Ok(text[start..text.len().min(start.saturating_add(count))].to_vec());
         }
         let text = self.text(caller)?;
         let start = offset.min(text.len() as u64) as usize;
@@ -583,7 +595,7 @@ impl Vfs {
             memory_target: Default::default(),
             saved,
             payload,
-            smaps: Default::default(),
+            mapping_stream: Default::default(),
             readers: Default::default(),
             renderer: Mutex::new(PathQueries {
                 view: RefCell::new(view),
@@ -614,6 +626,68 @@ mod published_tests {
             )
             .run(),
         )
+    }
+    #[test]
+    fn maps_chunks_keep_one_layout_and_rewind_observes_mapping_changes() {
+        struct Task(trames_memory::MemoryReport);
+        impl ProcTask for Task {
+            fn identity(&self) -> u64 {
+                1
+            }
+            fn pid(&self) -> u32 {
+                1
+            }
+            fn observe(&self, _: ProcRefresh, _: Option<usize>) -> Option<ProcessInfo> {
+                Some(ProcessInfo {
+                    identity: 1,
+                    pid: 1,
+                    tgid: 1,
+                    ..Default::default()
+                })
+            }
+            fn memory_report(&self) -> Option<trames_memory::MemoryReport> {
+                Some(self.0.clone())
+            }
+        }
+        struct Source(Arc<Task>);
+        impl ProcSource for Source {
+            fn observe(&self, query: ProcQuery<'_>) -> RuntimeInfo {
+                RuntimeInfo {
+                    processes: self.0.observe(query.demand, None).into_iter().collect(),
+                    ..Default::default()
+                }
+            }
+            fn task(&self, pid: u32) -> Option<Arc<dyn ProcTask>> {
+                (pid == 1).then(|| self.0.clone() as Arc<dyn ProcTask>)
+            }
+        }
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(0x20000, 4096, trames_memory::Permissions::RW)
+            .unwrap();
+        let mut owner = Vfs::default();
+        owner.set_proc_source(Arc::new(Source(Arc::new(Task(memory.memory_report())))));
+        let fd = owner.open_at(AT_FDCWD, b"/proc/1/maps", 0, 0).unwrap();
+        let original = owner.pread(fd, 16384, 0).unwrap();
+        assert!(!original.is_empty());
+        let mut chunks = owner.pread(fd, 13, 0).unwrap();
+        memory
+            .map(0x10000, 4096, trames_memory::Permissions::R)
+            .unwrap();
+        memory.memory_report();
+        chunks.extend(owner.pread(fd, 16384, 13).unwrap());
+        assert_eq!(
+            chunks, original,
+            "mapping changes cannot splice a byte stream"
+        );
+        let refreshed = owner.pread(fd, 16384, 0).unwrap();
+        assert_ne!(
+            refreshed, original,
+            "rewinding must observe the current layout"
+        );
+        assert!(String::from_utf8(refreshed)
+            .unwrap()
+            .contains("00010000-00011000"));
     }
     #[test]
     fn global_proc_text_keeps_read_access_and_rejects_writes_after_open() {
