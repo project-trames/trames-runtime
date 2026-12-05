@@ -1,0 +1,28 @@
+[
+  {
+    "copies": 1,
+    "input_bytes": 919304,
+    "input_sha256": "da988cc7d4ab9d83f1798f6e92cf4aa0ba5b0b8fd2bae5f1c7bd3f882a569c81",
+    "output_bytes": 517581,
+    "output_sha256": "cd0171216d1797c63d08de4b2890b9a8a26ed8f57175c8ecf31d74cab22dfca1",
+    "samples_ns": [
+      35359587,
+      31544584,
+      31293955,
+      31318414
+    ]
+  },
+  {
+    "copies": 4,
+    "input_bytes": 3677216,
+    "input_sha256": "c10f440008c913046f3827ebf3f0c25f80c8fd300fc423dfc9b34ed277147aee",
+    "output_bytes": 2070447,
+    "output_sha256": "c75e9c8d27eff840f5a063e8b3b08af917c3053e0242e2317c9377c8afd3e004",
+    "samples_ns": [
+      124256686,
+      124969861,
+      125378533,
+      126555339
+    ]
+  }
+]

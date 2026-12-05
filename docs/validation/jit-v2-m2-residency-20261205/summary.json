@@ -1,0 +1,50 @@
+{
+  "host": {
+    "system": "Linux",
+    "node": "lima-linux",
+    "release": "7.0.0-44-generic",
+    "version": "#44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 21:06:24 UTC 2",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "host_page_size": 4096,
+  "virtual_cpu_affinity": 2,
+  "processes_per_case": 32,
+  "iterations": 2000000,
+  "binary_sha256": "81cee00a06cf120cbfb19899766a28f3c187c5403f450c629e75ec7fbc83a36e",
+  "runner_sha256": "60bce172d5c66b0f975d5fbc66fc4c47f739379688efcbdc59b23186bb1634db",
+  "summary": {
+    "scalar": {
+      "native_ns_median": 13680287.0,
+      "jit_ns_median": 13882766.0,
+      "ratio_of_medians": 1.0148007859776627,
+      "process_ratio_median": 1.0143439428875205,
+      "process_ratio_min": 0.9278899404120149,
+      "process_ratio_max": 1.033262642174976
+    },
+    "memory": {
+      "native_ns_median": 41680908.5,
+      "jit_ns_median": 33610397.0,
+      "ratio_of_medians": 0.8063739061733743,
+      "process_ratio_median": 0.8057581887482722,
+      "process_ratio_min": 0.7887330859899556,
+      "process_ratio_max": 0.8188129032239014
+    },
+    "cold": {
+      "native_ns_median": 13824017.5,
+      "jit_ns_median": 39182816.0,
+      "ratio_of_medians": 2.8344015044830493,
+      "process_ratio_median": 2.8513827134403353,
+      "process_ratio_min": 2.7668146580716915,
+      "process_ratio_max": 2.917959330500609
+    },
+    "pointer": {
+      "native_ns_median": 67118519.0,
+      "jit_ns_median": 134825320.0,
+      "ratio_of_medians": 2.0087648239079887,
+      "process_ratio_median": 2.009383783160919,
+      "process_ratio_min": 1.9259421749205243,
+      "process_ratio_max": 2.0318708155488645
+    }
+  }
+}

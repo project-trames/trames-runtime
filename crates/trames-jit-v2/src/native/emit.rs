@@ -42,6 +42,7 @@ pub struct Translation {
 struct MemorySite {
     instruction: usize,
     bounds: Option<(usize, u8)>,
+    split: Option<usize>,
     pc: u64,
     retired: u64,
 }
@@ -49,8 +50,13 @@ struct MemorySite {
 pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
     compile_mode(pc, source_words, false)
 }
+#[cfg(test)]
 pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation {
+    compile_execution(pc, source_words, linked, false)
+}
+pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool) -> Translation {
     let mut a = Assembler::new();
+    a.counted = !fast;
     if linked {
         a.emit(0xd503245f); // BTI c: call-entry stores LR before scratch use.
         a.emit(0xf90003fe); // STR x30,[sp]
@@ -58,20 +64,7 @@ pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation 
     }
     let body = a.position() * 4;
     a.landing();
-    let mut links = super::flow::Flow::default();
-    let promotion = linked
-        .then(|| super::loop_registers::Plan::new(pc, source_words))
-        .flatten();
-    if let Some(plan) = &promotion {
-        plan.enter(&mut a);
-        let mut cleanup = Assembler::new();
-        plan.leave(&mut cleanup);
-        links.cleanup = cleanup.words;
-    }
-    let hot = a.position();
-    let source_words = promotion
-        .as_ref()
-        .map_or(source_words, |plan| plan.words.as_slice());
+    let mut links = super::flow::Flow::new(fast);
     let mut retired = 0;
     let mut sites = Vec::new();
     let mut terminated = false;
@@ -81,21 +74,6 @@ pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation 
     let mut translated = 0;
     for (i, &word) in source_words.iter().enumerate() {
         let here = pc.wrapping_add(i as u64 * 4);
-        if promotion.is_some() && i + 1 == source_words.len() {
-            super::flow::promoted_loop(
-                &mut a,
-                &mut links,
-                word,
-                pc,
-                here.wrapping_add(4),
-                retired + 1,
-                hot,
-            );
-            translated += 1;
-            successors = control_successors(word, here);
-            terminated = true;
-            break;
-        }
         if if linked {
             super::flow::control(&mut a, &mut links, word, here, retired)
         } else {
@@ -166,6 +144,10 @@ pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation 
         a.landing();
         a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
         exit(&mut a, site.pc, abi::MEMORY, site.retired);
+        if let Some(split) = site.split {
+            a.patch_branch(split, a.position(), 0x37600010, 14, 5);
+            exit(&mut a, site.pc, abi::BAIL, site.retired);
+        }
         if let Some((bounds, register)) = site.bounds {
             a.patch_branch(bounds, a.position(), 0xb5000000 | register as u32, 19, 5);
             exit(&mut a, site.pc, abi::BAIL, site.retired);
@@ -199,14 +181,43 @@ pub struct MemoryOp {
     post: bool,
     pair: bool,
     vector: bool,
+    structure: bool,
 }
 impl MemoryOp {
     pub fn decode(word: u32) -> Option<Self> {
-        let vector = word & (1 << 26) != 0;
-        if word & 0x3a000000 == 0x28000000 {
-            if vector {
+        if word & 0xbf200000 == 0x0c000000 {
+            let vectors = match (word >> 12) & 15 {
+                7 => 1,
+                10 | 8 => 2,
+                6 | 4 => 3,
+                2 | 0 => 4,
+                _ => return None,
+            };
+            let post = word & (1 << 23) != 0;
+            if !post && (word >> 16) & 31 != 0 {
                 return None;
             }
+            if word & (1 << 30) == 0
+                && (word >> 10) & 3 == 3
+                && matches!((word >> 12) & 15, 0 | 4 | 8)
+            {
+                return None;
+            }
+            return Some(Self {
+                word,
+                write: word & (1 << 22) == 0,
+                rn: ((word >> 5) & 31) as usize,
+                offset: vectors * if word & (1 << 30) != 0 { 16 } else { 8 },
+                register: false,
+                writeback: post,
+                post: true,
+                pair: false,
+                vector: true,
+                structure: true,
+            });
+        }
+        let vector = word & (1 << 26) != 0;
+        if word & 0x3a000000 == 0x28000000 {
             let op = word >> 30;
             let write = word & (1 << 22) == 0;
             let mode = (word >> 23) & 3;
@@ -215,9 +226,9 @@ impl MemoryOp {
             let rt2 = (word >> 10) & 31;
             let writeback = mode == 1 || mode == 3;
             if op == 3
-                || op == 1 && (write || mode == 0)
+                || !vector && op == 1 && (write || mode == 0)
                 || !write && rt == rt2
-                || writeback && rn != 31 && (rn as u32 == rt || rn as u32 == rt2)
+                || !vector && writeback && rn != 31 && (rn as u32 == rt || rn as u32 == rt2)
             {
                 return None;
             }
@@ -225,12 +236,20 @@ impl MemoryOp {
                 word,
                 write,
                 rn,
-                offset: sign((word >> 15) & 127, 7) * if op == 2 { 8 } else { 4 },
+                offset: sign((word >> 15) & 127, 7)
+                    * if vector {
+                        4 << op
+                    } else if op == 2 {
+                        8
+                    } else {
+                        4
+                    },
                 register: false,
                 writeback,
                 post: mode == 1,
                 pair: true,
-                vector: false,
+                vector,
+                structure: false,
             });
         }
         let mut size = word >> 30;
@@ -277,6 +296,7 @@ impl MemoryOp {
             post,
             pair: false,
             vector,
+            structure: false,
         })
     }
     pub fn address(self, cpu: &trames_interpreter::Cpu) -> u64 {
@@ -306,6 +326,9 @@ impl MemoryOp {
         base.wrapping_add(offset) & 0x00ff_ffff_ffff_ffff
     }
     fn emit(self, a: &mut Assembler, pc: u64, retired: u64, cache: &mut BaseCache) -> MemorySite {
+        if self.structure {
+            return self.emit_structure(a, pc, retired, cache);
+        }
         if self.pair {
             return self.emit_pair(a, pc, retired, cache);
         }
@@ -360,6 +383,7 @@ impl MemoryOp {
         MemorySite {
             instruction,
             bounds,
+            split: None,
             pc,
             retired,
         }
@@ -434,6 +458,7 @@ impl MemoryOp {
         MemorySite {
             instruction,
             bounds: Some((bounds, 30)),
+            split: None,
             pc,
             retired,
         }
@@ -456,6 +481,52 @@ impl MemoryOp {
             self.word >> 30
         }
     }
+    fn emit_structure(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+    ) -> MemorySite {
+        *cache = BaseCache::default();
+        let rn = read(a, self.rn as u8, true, 30);
+        a.extract(
+            reg(16),
+            reg(rn),
+            super::fastmem::ARENA_BITS,
+            56 - super::fastmem::ARENA_BITS,
+        );
+        let bounds = a.position();
+        a.emit(0);
+        let split = pair_boundary(a, rn, 0, self.offset as u32);
+        a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
+        a.add(reg(30), reg(27), reg(16));
+        let instruction = a.position();
+        a.emit((self.word & !0x009f03e0) | (30 << 5)); // Native non-writeback structure transfer.
+        if self.writeback {
+            let rn = read(a, self.rn as u8, true, 16);
+            a.mov(reg(16), reg(rn));
+            let rm = ((self.word >> 16) & 31) as u8;
+            if rm == 31 {
+                self.adjust(a);
+            } else {
+                let rm = read(a, rm, false, 17);
+                a.add(reg(16), reg(16), reg(rm));
+            }
+            if let Some(host) = MAP[self.rn] {
+                a.mov(reg(host), reg(16));
+            } else {
+                a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
+            }
+        }
+        MemorySite {
+            instruction,
+            bounds: Some((bounds, 16)),
+            split: Some(split),
+            pc,
+            retired,
+        }
+    }
     fn emit_pair(
         self,
         a: &mut Assembler,
@@ -473,11 +544,25 @@ impl MemoryOp {
         );
         let bounds = a.position();
         a.emit(0);
+        let split = pair_boundary(
+            a,
+            rn,
+            if self.post { 0 } else { self.offset },
+            (if self.vector {
+                4 << (self.word >> 30)
+            } else if self.word >> 30 == 2 {
+                8
+            } else {
+                4
+            }) * 2,
+        );
         a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
         a.add(reg(30), reg(27), reg(16));
         let rt = (self.word & 31) as u8;
         let rt2 = ((self.word >> 10) & 31) as u8;
-        let (first, second) = if self.write {
+        let (first, second) = if self.vector {
+            (rt, rt2)
+        } else if self.write {
             (read(a, rt, false, 16), read(a, rt2, false, 17))
         } else {
             // Both load results are scratch until the complete pair succeeds.
@@ -494,7 +579,7 @@ impl MemoryOp {
         }
         let instruction = a.position();
         a.emit(word);
-        if !self.write {
+        if !self.write && !self.vector {
             for (guest, host) in [(rt, 16), (rt2, 17)] {
                 if guest == 31 {
                     continue;
@@ -519,10 +604,33 @@ impl MemoryOp {
         MemorySite {
             instruction,
             bounds: Some((bounds, 16)),
+            split: Some(split),
             pc,
             retired,
         }
     }
+}
+
+// Multi-transfer stores can commit an earlier element before a later-page
+// abort. Keep that actual partial-write case on the checked provider boundary.
+// The common page-contained transfer remains one native instruction.
+fn pair_boundary(a: &mut Assembler, rn: u8, offset: i64, width: u32) -> usize {
+    let source = if offset == 0 {
+        rn
+    } else {
+        a.emit(
+            (if offset < 0 { 0xd1000000 } else { 0x91000000 })
+                | ((offset.unsigned_abs() as u32) << 10)
+                | ((rn as u32) << 5)
+                | 16,
+        );
+        16
+    };
+    a.extract(reg(16), reg(source), 0, 12);
+    a.add_immediate(reg(16), reg(16), width - 1);
+    let split = a.position();
+    a.emit(0);
+    split
 }
 
 pub fn ends_block(word: u32) -> bool {
@@ -573,7 +681,7 @@ pub(super) fn finish(a: &mut Assembler, reason: u64, retired: u64) {
     a.br(reg(16));
 }
 pub(super) fn account(a: &mut Assembler, retired: u64) {
-    if retired != 0 {
+    if a.counted && retired != 0 {
         a.load(reg(17), reg(CTX), offset_of!(Context, retired));
         a.add_immediate(reg(17), reg(17), retired as u32);
         a.store(reg(17), reg(CTX), offset_of!(Context, retired));

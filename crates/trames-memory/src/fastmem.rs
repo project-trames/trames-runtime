@@ -6,6 +6,10 @@ use std::{
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 
+#[path = "fastmem_storage.rs"]
+mod storage;
+pub use storage::{FastmemAllocation, FastmemMapping, FastmemStorage};
+
 const GUARD: usize = 65536;
 const BUDGET: usize = 128 * 1024 * 1024 * 1024;
 static USED: AtomicUsize = AtomicUsize::new(0);

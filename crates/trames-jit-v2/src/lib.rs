@@ -63,10 +63,23 @@ impl Engine {
 }
 
 #[derive(Default)]
-struct Stop(AtomicU32);
+#[repr(C)]
+struct Stop {
+    #[cfg(all(
+        feature = "native-aarch64",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    context: std::cell::UnsafeCell<native::abi::Context>,
+    flag: AtomicU32,
+}
+// Only the execution owner accesses context. Other token owners touch flag
+// alone, which is a separate atomic field after the context allocation.
+unsafe impl Send for Stop {}
+unsafe impl Sync for Stop {}
 impl ExecutionInterrupt for Stop {
     fn request_exit(&self) {
-        self.0.store(1, Ordering::Release);
+        self.flag.store(1, Ordering::Release);
     }
 }
 
@@ -145,6 +158,20 @@ impl Backend for Cpu {
         trames_memory::ADDRESS_LIMIT
     };
     const EXACT_INSTRUCTIONS: bool = false;
+    fn prepare_hardware_memory(
+        _: &mut Memory,
+        registry: &mut trames_memory::parallel::Registry,
+    ) -> Result<(), trames_memory::MemoryError> {
+        if NATIVE_COMPILED {
+            registry.use_hardware();
+        }
+        Ok(())
+    }
+    fn prepare_hardware_view(view: &mut View) {
+        if NATIVE_COMPILED {
+            view.enable_hardware();
+        }
+    }
     fn clock_sample() -> Option<trames_engine::ClockSample> {
         trames_interpreter::counter::sample()
     }
@@ -270,7 +297,7 @@ impl Backend for Cpu {
         if precise || self.single_step {
             self.run_parallel(engine, memory, budget)
         } else {
-            self.run_cooperative(engine, memory, budget)
+            self.run_cooperative(engine, memory, u64::MAX)
         }
     }
 }

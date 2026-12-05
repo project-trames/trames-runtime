@@ -10,11 +10,15 @@ impl Reg {
     }
 }
 pub struct Assembler {
+    pub counted: bool,
     pub words: Vec<u32>,
 }
 impl Assembler {
     pub fn new() -> Self {
-        Self { words: Vec::new() }
+        Self {
+            words: Vec::new(),
+            counted: true,
+        }
     }
     pub fn emit(&mut self, word: u32) {
         self.words.push(word);

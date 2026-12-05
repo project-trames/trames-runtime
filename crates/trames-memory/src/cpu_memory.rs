@@ -344,6 +344,12 @@ pub trait CpuMemory {
     fn cpu_native_available(&self) -> bool {
         false
     }
+    /// A frozen hardware View whose page owners carry host-borrow revocation.
+    /// Persistent CPU aliases use its mapping journal, never entry-scoped loans.
+    #[cfg(feature = "native-code")]
+    fn fastmem_view(&mut self) -> Option<&mut crate::parallel::View> {
+        None
+    }
     /// Whether exported aliases/ownership survive further checked scalar
     /// reads/stores, further exports and metadata-only observations (including
     /// instruction identity) on this same frozen View. Never permits mapping operations,

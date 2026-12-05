@@ -919,6 +919,10 @@ impl CpuMemory for View {
             && !self.userfaults_active()
     }
     #[cfg(feature = "native-code")]
+    fn fastmem_view(&mut self) -> Option<&mut super::View> {
+        self.hardware_mode.then_some(self)
+    }
+    #[cfg(feature = "native-code")]
     fn cpu_native_stable(&self) -> bool {
         self.cpu_native_available() || self.shared_native_available()
     }

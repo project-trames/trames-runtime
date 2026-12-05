@@ -1,7 +1,7 @@
 # `trames-jit-v2` 架构设计：面向 Android AArch64 的同构直通与 Fastmem 执行引擎
 
 > **状态**：设计草案（RFC）
-> **实现进度**（2026-12-05）：已实现 M2 的私有链接执行主干、RW LinkSlot、RAS、worker 私有 IBTC、回边 Safepoint 和 16 GiB 进程布局；性能门禁尚未全部通过，M3/M4 未完成。范围与实测见 [M2 实现记录](../validation/jit-v2-m2-20261205.md)，M1 基线见 [首批实现记录](../validation/jit-v2-bootstrap-20261205.md)。以下性能数字仍是目标，不能视作当前实现的测量结果。
+> **实现进度**（2026-12-05）：已实现 M2 的私有链接执行主干、RW LinkSlot、RAS、worker 私有 IBTC、回边 Safepoint 和 16 GiB 进程布局；性能门禁尚未全部通过，M3/M4 未完成。持久 Fastmem、epoch 链接与无计数热回边的修复见 [M2 生命周期修复](../validation/jit-v2-m2-residency-20261205.md)，初始范围与实测见 [M2 实现记录](../validation/jit-v2-m2-20261205.md)，M1 基线见 [首批实现记录](../validation/jit-v2-bootstrap-20261205.md)。以下性能数字仍是目标，不能视作当前实现的测量结果。
 > **目标目录**：`runtime/crates/trames-jit-v2`（验收后替换现有 `runtime/crates/trames-jit`）
 > **定位与平台矩阵**：
 > - **唯一生产目标**：**Android AArch64**（无 root / 无 `/dev/kvm` 的标准 Android App 沙箱，兼容 4 KiB 与 Android 15+ 16 KiB 宿主页、39-bit / 48-bit VA、SELinux W^X 与 ART 信号链）。
@@ -300,13 +300,12 @@ pub struct Context {
 
 - **生产模式（`run_scheduled(..., precise = false)`）**：
   - 彻底移除每块扣减 `remaining` 的开销与寄存器占用。
-  - 仅在**静态向后跳转（循环回边，target ≤ pc）**和**间接跳转目标缺失/回退点**插入 2 条不碰 NZCV 的检查：
+  - 在**静态向后跳转（循环回边，target ≤ pc）**与间接控制流 safepoint 插入 2 条不碰 NZCV 的检查；长直线块也保留检查以限制中断延迟：
     ```asm
-    ldr  x16, [x28, #stop_flag_ptr]
-    ldr  w16, [x16]
-    cbnz w16, .Lyield_stub
+    ldr  w17, [x28, #stop_flag]
+    cbnz w17, .Lyield_stub
     ```
-    （若 `stop_flag` 直接内嵌于 worker 私有 `Context` 并由 `ExecutionInterrupt` 持有一个安全原子引用，更可缩减为 **2 条指令**：`ldr w16, [x28, #stop_flag]; cbnz w16, .Lyield_stub`。）
+    当前实现由同一个 `Arc<Stop>` 分配持有 worker 私有 `UnsafeCell<Context>` 与其后的 `AtomicU32`。x28 指向分配起点；异步 interrupt 只接触独立原子字段，绝不取得 Context 的可变引用。合作结果的 instruction count 为 0，不能当成精确退休数。有限预算/显式 deadline 的开发入口仍使用单独的计数编译模式；切换模式会清理代码缓存和 IBTC。
   - 外部 `ExecutionInterrupt` 触发中断、定时器到期或信号投递时，仅执行一次 `stop_flag.store(1, Ordering::Release)`（纳秒级，零系统调用，零跨核 IPI）。
 - **精确模式（`run()` / `run_scheduled(..., precise = true)` / `set_single_step(true)`）**：
   - 直接委托 `trames_jit_v2::Cpu` 内置的 `trames_interpreter::Cpu` 执行，保证与现有精确指令预算测试、ptrace 单步和 debugger 100% 兼容，同时让 JIT 编译器彻底摆脱精确计数分支的污染。

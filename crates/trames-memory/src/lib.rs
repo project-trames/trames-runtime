@@ -46,7 +46,10 @@ mod native_code;
     target_arch = "aarch64",
     any(target_os = "linux", target_os = "android")
 ))]
-pub use fastmem::{FastmemCode, FastmemFault, FastmemReservation};
+pub use fastmem::{
+    FastmemAllocation, FastmemCode, FastmemFault, FastmemMapping, FastmemReservation,
+    FastmemStorage,
+};
 use mmu::PageBytes;
 #[cfg(feature = "native-code")]
 pub use native_code::{

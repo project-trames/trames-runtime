@@ -72,7 +72,12 @@ fn compare_with_data(
     let mut bb = aa;
     a.read(0x2000, &mut aa).unwrap();
     b.read(0x2000, &mut bb).unwrap();
-    assert_eq!(aa, bb);
+    if let Some(at) = aa.iter().zip(&bb).position(|(a, b)| a != b) {
+        panic!(
+            "memory difference {words:x?} at {at:x}: {} != {}",
+            aa[at], bb[at]
+        );
+    }
     engine
 }
 
@@ -541,7 +546,12 @@ fn materialized_cross_page_stores_and_permission_changes_match_memory_bytes() {
         let mut bb = aa;
         a.read(0x2000, &mut aa).unwrap();
         b.read(0x2000, &mut bb).unwrap();
-        assert_eq!(aa, bb);
+        if let Some(at) = aa.iter().zip(&bb).position(|(a, b)| a != b) {
+            panic!(
+                "memory difference {words:x?} at {at:x}: {} != {}",
+                aa[at], bb[at]
+            );
+        }
         assert_eq!(cpu.architectural_state(), reference.architectural_state());
     }
 }
@@ -716,7 +726,7 @@ fn linked_ras_overflow_discards_frames_without_touching_guest_state() {
 }
 
 #[test]
-fn promoted_cold_loop_restores_borrowed_resident_registers_on_exit_and_yield() {
+fn cold_loop_preserves_all_registers_on_exit_and_yield() {
     let words = [0x9100058c, 0x910005ad, 0xf1000400, 0x54ffffa1, 0xd4000001];
     let mut state = initial();
     state.registers[0] = 100;
@@ -754,7 +764,7 @@ fn repeated_fault_pc_with_new_operand_keeps_prior_projected_pages() {
 }
 
 #[test]
-fn promoted_loop_remaps_all_register_fields_and_preserves_movk_upper_bits() {
+fn cold_loop_preserves_register_fields_and_movk_upper_bits() {
     let words = [
         0x8b0e01ac, 0xca0e018d, 0xf2a2468e, 0xf1000400, 0x54ffff81, 0xd4000001,
     ];
@@ -762,5 +772,221 @@ fn promoted_loop_remaps_all_register_fields_and_preserves_movk_upper_bits() {
     state.registers[0] = 20;
     for budget in [25, 1000] {
         compare(&words, &state, budget);
+    }
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn resident_hardware_pages_survive_calls_fallbacks_and_unrelated_host_borrows() {
+    use trames_memory::CpuMemory;
+    if trames_memory::host_mapping_granule() != 4096 {
+        return;
+    }
+    // Two hot pages, an ordinary unsupported UMULH, then one syscall.
+    let words = [0xf9400002, 0x9bc47c63, 0xf9400025, 0xd4000001];
+    let mut m = memory(&words);
+    m.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
+    m.write_array(0x3000, 9u64.to_le_bytes()).unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut m, &mut registry).unwrap();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(0, 0x2000);
+    cpu.set_x(1, 0x3000);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    for _ in 0..3 {
+        cpu.set_pc(0x1000);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, 100),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(cpu.x(2), 7);
+        assert_eq!(cpu.x(5), 9);
+    }
+    assert_eq!(engine.stats.fastmem_projections, 2, "{:?}", engine.stats);
+    view.write_array(0x2000, 42u64.to_le_bytes()).unwrap();
+    let (storage, _) = view.retained_hardware_page(0x2000).unwrap();
+    storage.begin_host_access();
+    unsafe {
+        std::slice::from_raw_parts_mut(storage.pointer(), 8).copy_from_slice(&42u64.to_le_bytes());
+    }
+    storage.end_host_access();
+    cpu.set_pc(0x1000);
+    cpu.run_cooperative(&mut engine, &mut view, 100);
+    assert_eq!(cpu.x(2), 42);
+    assert_eq!(
+        engine.stats.fastmem_projections, 3,
+        "one page rearmed, other page retained"
+    );
+    drop(view);
+    m.commit_parallel().unwrap();
+    m.protect(0x3000, PAGE_SIZE, Permissions::NONE).unwrap();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    cpu.set_pc(0x1000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, 100),
+        SliceOutcome::Fault(_)
+    ));
+}
+
+#[test]
+fn vector_pairs_and_structures_keep_faults_writeback_and_register_wrap_precise() {
+    for base in [0x2400, 0x2ff8, 0x4000] {
+        for rn in [0, 12, 31] {
+            for load in [0, 1] {
+                let mut s = initial();
+                s.registers[17] = 32;
+                if rn == 31 {
+                    s.sp = base;
+                } else {
+                    s.registers[rn as usize] = base;
+                }
+                for op in [0, 1, 2] {
+                    for mode in [0, 1, 2, 3] {
+                        for imm in [0, 127] {
+                            let word = 0x2c000000
+                                | (op << 30)
+                                | (load << 22)
+                                | (mode << 23)
+                                | (imm << 15)
+                                | (30 << 10)
+                                | (rn << 5)
+                                | 31;
+                            compare_with_data(&[word, 0xd4000001], &s, 100, true);
+                        }
+                    }
+                }
+                for q in [0, 1] {
+                    for opcode in [0, 2, 4, 6, 7, 8, 10] {
+                        for size in 0..4 {
+                            if q == 0 && size == 3 && matches!(opcode, 0 | 4 | 8) {
+                                continue;
+                            }
+                            for (post, rm) in [(0, 0), (1, 17), (1, 31)] {
+                                let word = 0x0c000000
+                                    | (q << 30)
+                                    | (post << 23)
+                                    | (load << 22)
+                                    | (rm << 16)
+                                    | (opcode << 12)
+                                    | (size << 10)
+                                    | (rn << 5)
+                                    | 31;
+                                compare_with_data(&[word, 0xd4000001], &s, 100, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn resident_bindings_follow_cow_and_engine_address_space_changes() {
+    if trames_memory::host_mapping_granule() != 4096 {
+        return;
+    }
+    let mut parent = memory(&[0xf9000001, 0xf9400002, 0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut parent, &mut registry).unwrap();
+    let mut engine = Engine::default();
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    let run = |cpu: &mut Cpu,
+               engine: &mut Engine,
+               m: &mut Memory,
+               registry: &mut trames_memory::parallel::Registry,
+               value| {
+        let mut view = m.parallel_view(registry).unwrap();
+        Cpu::prepare_hardware_view(&mut view);
+        cpu.set_pc(0x1000);
+        cpu.set_x(0, 0x2000);
+        cpu.set_x(1, value);
+        assert!(matches!(
+            cpu.run_cooperative(engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { instructions: 0 }
+        ));
+        assert_eq!(cpu.x(2), value);
+        drop(view);
+        m.commit_parallel().unwrap();
+    };
+    run(&mut cpu, &mut engine, &mut parent, &mut registry, 7);
+    let child = parent.clone();
+    run(&mut cpu, &mut engine, &mut parent, &mut registry, 9);
+    assert_eq!(u64::from_le_bytes(child.read_array(0x2000).unwrap()), 7);
+    // The same worker can execute a different mm with the same guest addresses.
+    let mut other = memory(&[0xf9400002, 0xd4000001]);
+    other.write_array(0x2000, 42u64.to_le_bytes()).unwrap();
+    cpu.set_pc(0x1000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut other, u64::MAX),
+        SliceOutcome::Syscall { instructions: 0 }
+    ));
+    assert_eq!(cpu.x(2), 42);
+    run(&mut cpu, &mut engine, &mut parent, &mut registry, 11);
+    assert_eq!(u64::from_le_bytes(child.read_array(0x2000).unwrap()), 7);
+}
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn present_dynamic_code_epoch_keeps_links_and_invalidates_on_rewrite() {
+    use trames_memory::CpuMemory;
+    let mut m = memory(&[0x91000421, 0xf1000400, 0x54ffffc1, 0xd4000001]);
+    m.protect(
+        0x1000,
+        PAGE_SIZE,
+        Permissions {
+            read: true,
+            write: true,
+            execute: true,
+        },
+    )
+    .unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut m, &mut registry).unwrap();
+    let mut view = m.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    assert!(view
+        .instruction_epochs()
+        .unwrap()
+        .0
+        .iter()
+        .any(Option::is_some));
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    for (word, expected) in [(0x91000421u32, 100), (0x91000821, 200)] {
+        view.write_array(0x1000, word.to_le_bytes()).unwrap();
+        cpu.set_pc(0x1000);
+        cpu.set_x(0, 100);
+        cpu.set_x(1, 0);
+        let before = engine.stats.native_entries;
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { instructions: 0 }
+        ));
+        assert_eq!(cpu.x(1), expected);
+        assert!(
+            engine.stats.native_entries - before < 4,
+            "{:?}",
+            engine.stats
+        );
     }
 }

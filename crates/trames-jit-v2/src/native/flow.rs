@@ -25,9 +25,15 @@ struct Cold {
 pub struct Flow {
     pub links: Vec<Link>,
     cold: Vec<Cold>,
-    pub cleanup: Vec<u32>,
+    pub fast: bool,
 }
 impl Flow {
+    pub fn new(fast: bool) -> Self {
+        Self {
+            fast,
+            ..Default::default()
+        }
+    }
     fn branch(
         &mut self,
         a: &mut Assembler,
@@ -48,7 +54,6 @@ impl Flow {
     pub fn finish(&mut self, a: &mut Assembler) {
         for cold in self.cold.drain(..) {
             a.patch_branch(cold.at, a.position(), cold.template, cold.bits, 5);
-            a.words.extend_from_slice(&self.cleanup);
             if let Some(pc) = cold.pc {
                 exit(a, pc, cold.reason, 0);
             } else {
@@ -59,6 +64,13 @@ impl Flow {
     }
 }
 fn safepoint(a: &mut Assembler, flow: &mut Flow, pc: Option<u64>) {
+    if flow.fast {
+        let stop = offset_of!(super::super::Stop, flag);
+        assert!(stop.is_multiple_of(4) && stop / 4 < 4096);
+        a.emit(0xb9400000 | ((stop as u32 / 4) << 10) | ((CTX as u32) << 5) | 17);
+        flow.branch(a, 0x35000011, 19, pc, abi::YIELD);
+        return;
+    }
     a.load(reg(17), reg(CTX), offset_of!(Context, stop));
     a.emit(0xb9400231); // LDR w17,[x17]: assignment-owned atomic stop word.
     flow.branch(a, 0x35000011, 19, pc, abi::YIELD);
@@ -74,6 +86,7 @@ fn safepoint(a: &mut Assembler, flow: &mut Flow, pc: Option<u64>) {
     flow.branch(a, 0xb7f8001e, 14, pc, abi::YIELD);
     a.patch_branch(skip, a.position(), 0xb400001e, 19, 5);
 }
+
 /// x16 is the guest target on every indirect path, including RET mismatch.
 fn lookup(a: &mut Assembler, flow: &mut Flow) {
     // Invalid tag u64::MAX must never masquerade as a dynamic call entry.
@@ -91,26 +104,6 @@ fn indirect(a: &mut Assembler, flow: &mut Flow) {
     safepoint(a, flow, None);
     lookup(a, flow);
     a.br(reg(17));
-}
-pub fn promoted_loop(
-    a: &mut Assembler,
-    flow: &mut Flow,
-    branch: u32,
-    pc: u64,
-    next: u64,
-    retired: u64,
-    hot: usize,
-) {
-    account(a, retired);
-    let taken = a.position();
-    a.emit(0);
-    a.words.extend_from_slice(&flow.cleanup);
-    direct(a, flow, next, false);
-    a.patch_branch(taken, a.position(), branch & !0x00ffffe0, 19, 5);
-    safepoint(a, flow, Some(pc));
-    let back = a.position();
-    a.emit(0);
-    a.patch_branch(back, hot, 0x14000000, 26, 0);
 }
 pub fn direct(a: &mut Assembler, flow: &mut Flow, target: u64, poll: bool) {
     if poll {
@@ -226,4 +219,19 @@ pub fn control(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, retired: 
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cooperative_safepoint_is_only_inline_stop_load_and_branch() {
+        assert_eq!(offset_of!(super::super::super::Stop, context), 0);
+        let mut a = Assembler::new();
+        let mut flow = Flow::new(true);
+        safepoint(&mut a, &mut flow, Some(0x1000));
+        assert_eq!(a.position(), 2);
+        assert_eq!(a.words[0] & 0xffc003ff, 0xb9400391);
+        assert_eq!(flow.cold[0].template, 0x35000011);
+    }
 }

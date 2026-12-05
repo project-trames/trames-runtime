@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-mod abi;
+pub(super) mod abi;
 mod asm;
 mod code_cache;
 mod emit;
 mod fallback;
 mod fastmem;
 mod flow;
-mod loop_registers;
 use super::*;
 use abi::Context;
 use std::mem::offset_of;
@@ -41,6 +40,7 @@ pub struct Engine {
     arena: Option<fastmem::Arena>,
     arena_attempted: bool,
     linked: bool,
+    fast: bool,
     ibtc: Ibtc,
 }
 
@@ -70,7 +70,8 @@ pub fn run(
         engine.native.arena_attempted = true;
         engine.native.arena = fastmem::Arena::new().ok();
     }
-    // No raw alias survives the caller's CPU borrow, including unwinding.
+    // Custom CpuMemory providers still expose entry-scoped page loans. View's
+    // HardwareStorage bindings instead retain their canonical physical owners.
     struct Loans(*mut Option<fastmem::Arena>);
     impl Drop for Loans {
         fn drop(&mut self) {
@@ -81,8 +82,30 @@ pub fn run(
             }
         }
     }
-    let _loans = Loans(&mut engine.native.arena);
-    run_inner(cpu, engine, memory, budget)
+    let persistent = memory.fastmem_view().is_some();
+    if let Some(view) = memory.fastmem_view() {
+        if let Some(arena) = &mut engine.native.arena {
+            arena.sync(view);
+        }
+    } else if let Some(arena) = &mut engine.native.arena {
+        arena.leave_view();
+    }
+    let _loans = (!persistent).then(|| Loans(&mut engine.native.arena));
+    let mut result = run_inner(cpu, engine, memory, budget);
+    if budget == u64::MAX && engine.deadline.is_none() {
+        // Cooperative execution has no retirement counter, including fallback
+        // instructions. Do not expose the latter as a misleading partial count.
+        cpu.fault_retired = 0;
+        match &mut result {
+            SliceOutcome::Syscall { instructions }
+            | SliceOutcome::NativeCall { instructions, .. }
+            | SliceOutcome::Yield { instructions } => {
+                *instructions = 0;
+            }
+            SliceOutcome::Fault(_) => (),
+        }
+    }
+    result
 }
 fn run_inner(
     cpu: &mut Cpu,
@@ -92,15 +115,18 @@ fn run_inner(
 ) -> SliceOutcome {
     let mut retired = 0;
     let mut pending: Option<(u64, u64, bool)> = None;
-    let zero_stop = AtomicU32::new(0);
+    let fast = budget == u64::MAX && engine.deadline.is_none();
+    let token = engine.interrupt.clone().unwrap_or_default();
     let guard = stack_guard();
     let mut validate = true;
     let mut identity = None;
+    let persistent = memory.fastmem_view().is_some();
+    let mut epochs = None;
     while retired < budget {
         if engine
             .interrupt
             .as_ref()
-            .is_some_and(|stop| stop.0.load(Ordering::Acquire) != 0)
+            .is_some_and(|stop| stop.flag.load(Ordering::Acquire) != 0)
             || engine
                 .deadline
                 .is_some_and(|d| std::time::Instant::now() >= d)
@@ -121,22 +147,29 @@ fn run_inner(
             continue;
         }
         if validate {
-            // No live external code writers in M2's single-thread chain.
-            // Other providers keep the original per-block source boundary.
-            let linked = memory.cpu_native_available()
-                && memory
-                    .instruction_epochs()
-                    .is_some_and(|epochs| epochs.0.iter().all(Option::is_none));
+            // A present epoch is a version to compare, not a reason to disable
+            // linking. Recheck on cold dispatch and after checked execution.
+            let linked = (persistent || memory.cpu_native_available())
+                && memory.instruction_epochs().is_some();
+            let current_epochs = memory.instruction_epochs().map(|epochs| {
+                epochs
+                    .0
+                    .map(|epoch| epoch.map(|e| e.load(Ordering::Acquire)))
+            });
             let current = memory.instruction_identity();
-            if linked != engine.native.linked
+            if fast != engine.native.fast
+                || linked != engine.native.linked
                 || identity.is_some_and(|old| old != current)
+                || epochs.is_some_and(|old| Some(old) != current_epochs)
                 || identity.is_none() && !engine.native.cache.validate(memory)
             {
                 engine.native.ibtc.clear();
                 engine.native.cache.reset();
             }
             engine.native.linked = linked;
+            engine.native.fast = fast;
             identity = Some(current);
+            epochs = current_epochs;
             validate = false;
         }
         let linked = engine.native.linked;
@@ -159,7 +192,7 @@ fn run_inner(
                     Ok(block)
                 } else {
                     let batch =
-                        compile_batch_mode(&engine.native.cache, memory, pc, &words, linked);
+                        compile_batch_mode(&engine.native.cache, memory, pc, &words, linked, fast);
                     // Publishing may rotate the pool. Clear private pointers
                     // before any old generation can be released.
                     engine.native.ibtc.clear();
@@ -186,7 +219,9 @@ fn run_inner(
                 .unwrap()
                 .project(memory, address, write)
             {
-                engine.native.arena.as_mut().unwrap().clear();
+                if !persistent {
+                    engine.native.arena.as_mut().unwrap().clear();
+                }
                 validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                     return outcome;
@@ -197,7 +232,7 @@ fn run_inner(
                 engine.stats.fastmem_projections += 1;
             }
         }
-        let mut context = Context {
+        let prepared_context = Context {
             membase: engine.native.arena.as_ref().unwrap().base().unwrap(),
             pc,
             nzcv: (cpu.inner.nzcv() as u64) << 28,
@@ -208,20 +243,24 @@ fn run_inner(
             fpsr: cpu.inner.fpsr as u64,
             leave: trames_jit2_leave as *const () as usize,
             ensure_fp: trames_jit2_ensure_fp as *const () as usize,
-            stop: engine.interrupt.as_ref().map_or(&zero_stop, |stop| &stop.0),
+            stop: &token.flag,
             ibtc: engine.native.ibtc.0.as_ptr() as usize,
             sp_guard_min: guard,
             budget: (budget - retired).min(i64::MAX as u64) - 1,
             deadline: deadline_counter(engine.deadline),
             ..Context::default()
         };
+        // Context is worker-owned; asynchronous tokens access only the atomic
+        // flag directly after it. No Rust mutable borrow overlaps that flag.
+        let context = unsafe { &mut *token.context.get() };
+        *context = prepared_context;
         (context.gpr, context.vectors) = cpu.inner.native_register_pointers();
         // SAFETY: the immutable entry pins every linked target/table in its
         // generation; the private IBTC is untouched until assembly returns.
         unsafe {
-            trames_jit2_enter(&mut context, block.entry);
+            trames_jit2_enter(context, block.entry);
         }
-        if !linked {
+        if !linked && !persistent {
             engine.native.arena.as_mut().unwrap().clear();
         }
         cpu.inner.pc = context.pc;
@@ -262,13 +301,15 @@ fn run_inner(
                         }
                     }
                 }
-                engine.native.arena.as_mut().unwrap().clear();
+                if !persistent {
+                    engine.native.arena.as_mut().unwrap().clear();
+                }
                 validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                     return outcome;
                 }
             }
-            abi::NEXT => (),
+            abi::NEXT => validate = true,
             _ => unreachable!("validated exit"),
         }
     }
@@ -347,7 +388,7 @@ fn compile_batch(
     pc: u64,
     words: &[u32],
 ) -> Vec<code_cache::Compiled> {
-    compile_batch_mode(cache, memory, pc, words, false)
+    compile_batch_mode(cache, memory, pc, words, false, false)
 }
 fn compile_batch_mode(
     cache: &code_cache::Cache,
@@ -355,9 +396,10 @@ fn compile_batch_mode(
     pc: u64,
     words: &[u32],
     linked: bool,
+    fast: bool,
 ) -> Vec<code_cache::Compiled> {
     use std::collections::{HashSet, VecDeque};
-    let translation = emit::compile_mode(pc, words, linked);
+    let translation = emit::compile_execution(pc, words, linked, fast);
     let limit = cache.publication_size(&translation.words);
     let mut used = code_cache::aligned_bytes(&translation.words);
     let mut pending: VecDeque<_> = translation.successors.iter().copied().collect();
@@ -385,7 +427,7 @@ fn compile_batch_mode(
         if cache.get(pc, &source).is_some() {
             continue;
         }
-        let translation = emit::compile_mode(pc, &source, linked);
+        let translation = emit::compile_execution(pc, &source, linked, fast);
         if translation.translated == 0 {
             continue;
         }

@@ -218,6 +218,14 @@ mod file;
 /// or execution Views retain this owner while hardware can run. A stopped
 /// table may retain weak aliases only if it invalidates them before reuse.
 pub unsafe trait HardwareStorage: Send + Sync {
+    #[cfg(all(
+        feature = "native-code",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    fn fastmem_storage(&self) -> Option<&crate::FastmemStorage> {
+        None
+    }
     /// Ordinary exported slots are accounted per page. A slice of demand-paged
     /// native RAM asks its physical owner even after leaving the sparse index.
     fn page_resident(&self) -> Result<u8, crate::MemoryError> {
