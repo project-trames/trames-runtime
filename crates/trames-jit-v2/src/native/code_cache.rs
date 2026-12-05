@@ -101,12 +101,38 @@ pub struct Compiled {
     pub translation: super::emit::Translation,
 }
 type PageIdentity = ((u64, u64, u64), (u64, u64, u64));
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CodePage {
-    proof: Option<PageIdentity>,
+    address: u64,
     // Sorted, unique source words. Unknown providers must still validate bytes,
     // but need neither a hash lookup per instruction nor overlapping rechecks.
     words: Vec<(u16, u32)>,
+}
+// Publication copies only this vector and the changed pages while workers pin
+// an older snapshot. Proofs belong to the worker's borrowed memory, never to a
+// shared validation lock. Stable page indices preserve proofs across appends.
+#[derive(Default)]
+pub(super) struct Validation {
+    pages: Arc<Vec<Arc<CodePage>>>,
+    proofs: Vec<Option<PageIdentity>>,
+}
+impl Validation {
+    fn snapshot(&mut self, pages: Arc<Vec<Arc<CodePage>>>) {
+        if Arc::ptr_eq(&self.pages, &pages) {
+            return;
+        }
+        self.proofs.resize(pages.len(), None);
+        for (index, page) in pages.iter().enumerate() {
+            if self
+                .pages
+                .get(index)
+                .is_none_or(|old| !Arc::ptr_eq(old, page))
+            {
+                self.proofs[index] = None;
+            }
+        }
+        self.pages = pages;
+    }
 }
 #[derive(Default)]
 struct Pool {
@@ -118,7 +144,8 @@ struct Pool {
     active: HashMap<u64, Arc<Block>>,
     incoming: HashMap<u64, Vec<(usize, bool)>>,
     generation: Arc<Generation>,
-    code_pages: HashMap<u64, CodePage>,
+    code_pages: Arc<Vec<Arc<CodePage>>>,
+    code_page_indices: HashMap<u64, usize>,
 }
 pub struct Cache {
     pool: Mutex<Pool>,
@@ -155,17 +182,26 @@ impl Cache {
     }
     // Only called at a provider boundary after projections retire. An immutable
     // instruction scope then keeps these bytes valid for the whole native chain.
-    pub fn validate(&self, memory: &impl trames_memory::CpuMemory) -> bool {
-        let mut pool = self.pool.lock().unwrap();
+    pub fn validate(
+        &self,
+        memory: &impl trames_memory::CpuMemory,
+        validation: &mut Validation,
+    ) -> bool {
+        // Do not hold the publication mutex across page lookup/host borrows.
+        // Peers may validate the same immutable source concurrently, and cache
+        // hits/publication need only their existing short metadata lock.
+        let pages = self.pool.lock().unwrap().code_pages.clone();
+        validation.snapshot(pages);
         let observe = |page| {
             memory
                 .instruction_page_identity(page)
                 .ok()
                 .zip(memory.instruction_sharing_identity(page))
         };
-        for (&page, code) in &mut pool.code_pages {
+        for (code, proof) in validation.pages.iter().zip(&mut validation.proofs) {
+            let page = code.address;
             let observed = observe(page);
-            if code.proof.is_some() && observed == code.proof {
+            if proof.is_some() && observed == *proof {
                 continue;
             }
             // A changed/lost optional identity is not itself changed code.
@@ -193,7 +229,7 @@ impl Cache {
                     return false;
                 }
             }
-            code.proof = observed;
+            *proof = observed;
         }
         true
     }
@@ -449,10 +485,22 @@ impl Cache {
             for (index, &word) in key.1.iter().enumerate() {
                 let at = key.0.wrapping_add(index as u64 * 4);
                 let page = at & !(trames_memory::PAGE_SIZE - 1);
-                let words = &mut pool.code_pages.entry(page).or_default().words;
+                let index = if let Some(&index) = pool.code_page_indices.get(&page) {
+                    index
+                } else {
+                    let index = pool.code_pages.len();
+                    pool.code_page_indices.insert(page, index);
+                    Arc::make_mut(&mut pool.code_pages).push(Arc::new(CodePage {
+                        address: page,
+                        words: Vec::new(),
+                    }));
+                    index
+                };
                 let source = ((at - page) as u16, word);
-                if let Err(index) = words.binary_search(&source) {
-                    words.insert(index, source);
+                if let Err(position) = pool.code_pages[index].words.binary_search(&source) {
+                    Arc::make_mut(&mut Arc::make_mut(&mut pool.code_pages)[index])
+                        .words
+                        .insert(position, source);
                 }
             }
             new_targets.push(key.0);
@@ -637,6 +685,7 @@ mod tests {
         memory.write_array(0x1ffc, nop.to_le_bytes()).unwrap();
         memory.write_array(0x2000, nop.to_le_bytes()).unwrap();
         let cache = Cache::default();
+        let mut validation = Validation::default();
         for (pc, source) in [(0x1ffc, vec![nop, nop]), (0x2000, vec![nop])] {
             cache
                 .publish_batch(vec![Compiled {
@@ -646,17 +695,20 @@ mod tests {
                 }])
                 .unwrap();
         }
-        assert!(cache.validate(&memory));
-        assert!(cache.validate(&memory));
+        assert!(cache.validate(&memory, &mut validation));
+        assert!(cache.validate(&memory, &mut validation));
         {
             let pool = cache.pool.lock().unwrap();
-            assert!(pool.code_pages.values().all(|p| p.proof.is_none()));
-            assert_eq!(pool.code_pages[&0x2000].words.len(), 1);
+            assert!(validation.proofs.iter().all(Option::is_none));
+            assert_eq!(
+                pool.code_pages[pool.code_page_indices[&0x2000]].words.len(),
+                1
+            );
         }
         memory
             .write_array(0x2000, 0xd4000001u32.to_le_bytes())
             .unwrap();
-        assert!(!cache.validate(&memory));
+        assert!(!cache.validate(&memory, &mut validation));
     }
     #[test]
     fn far_conditional_slots_link_old_and_new_targets_in_one_native_entry() {
@@ -737,6 +789,7 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let cache = Cache::default();
+        let mut validation = Validation::default();
         cache
             .publish_batch(vec![Compiled {
                 pc: 0x1000,
@@ -744,10 +797,8 @@ mod tests {
                 source,
             }])
             .unwrap();
-        assert!(cache.validate(&view));
-        assert!(cache.pool.lock().unwrap().code_pages[&0x1000]
-            .proof
-            .is_some());
+        assert!(cache.validate(&view, &mut validation));
+        assert!(validation.proofs[0].is_some());
         let allocation = FastmemAllocator::default().allocate(0).unwrap();
         let (storage, _) = unsafe {
             view.export_hardware_page(0x1000, Access::Read, |bytes| Ok(allocation.page(0, bytes)))
@@ -755,17 +806,17 @@ mod tests {
         .unwrap();
         assert!(view.instruction_sharing_identity(0x1000).is_none());
         assert!(
-            cache.validate(&view),
+            cache.validate(&view, &mut validation),
             "unchanged instructions survive proof loss"
         );
-        assert!(cache.validate(&view));
+        assert!(cache.validate(&view, &mut validation));
         storage.begin_host_access();
         unsafe {
             storage.pointer().cast::<u32>().write(0x91000800);
         }
         storage.end_host_access();
         assert!(
-            !cache.validate(&view),
+            !cache.validate(&view, &mut validation),
             "raw hardware storage still requires byte checks"
         );
     }
@@ -779,6 +830,7 @@ mod tests {
             .unwrap();
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         let cache = Cache::default();
+        let mut validation = Validation::default();
         cache
             .publish_batch(vec![Compiled {
                 pc: 0x1000,
@@ -786,16 +838,161 @@ mod tests {
                 translation: super::super::emit::compile_mode(0x1000, &[0xd4000001], true),
             }])
             .unwrap();
-        assert!(cache.validate(&memory)); // byte proof established
-        assert!(cache.validate(&memory)); // identity-only revalidation
+        assert!(cache.validate(&memory, &mut validation)); // byte proof established
+        assert!(cache.validate(&memory, &mut validation)); // identity-only revalidation
         memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
-        assert!(!cache.validate(&memory));
+        assert!(!cache.validate(&memory, &mut validation));
         memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         memory
             .write_array(0x1000, 0xd503201fu32.to_le_bytes())
             .unwrap();
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
-        assert!(!cache.validate(&memory));
+        assert!(!cache.validate(&memory, &mut validation));
+    }
+    #[test]
+    fn concurrent_validation_keeps_publication_and_peer_reads_unlocked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use trames_memory::{Access, CpuMemory, Memory, MemoryError, Permissions, PAGE_SIZE};
+        struct Paused {
+            memory: Memory,
+            entered: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl CpuMemory for Paused {
+            fn mapped_at_or_after(&self, a: u64) -> bool {
+                self.memory.mapped_at_or_after(a)
+            }
+            fn read(&self, a: u64, out: &mut [u8]) -> Result<(), MemoryError> {
+                self.memory.read(a, out)
+            }
+            fn write(&mut self, a: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                self.memory.write(a, bytes)
+            }
+            fn check(&self, a: u64, len: usize, access: Access) -> Result<(), MemoryError> {
+                self.memory.check(a, len, access)
+            }
+            fn check_translation(&self, a: u64) -> Result<(), MemoryError> {
+                self.memory.check_translation(a)
+            }
+            fn fetch_u32(&self, a: u64) -> Result<u32, MemoryError> {
+                self.memory.fetch_u32(a)
+            }
+            fn instruction_identity(&self) -> (u64, u64, u64) {
+                self.memory.instruction_identity()
+            }
+            fn instruction_page_identity(&self, a: u64) -> Result<(u64, u64, u64), MemoryError> {
+                self.memory.instruction_page_identity(a)
+            }
+            fn instruction_words_equal(&self, a: u64, words: &[u32]) -> Result<bool, MemoryError> {
+                self.entered.send(()).unwrap();
+                self.resume.recv().unwrap();
+                self.memory.instruction_words_equal(a, words)
+            }
+            fn atomic_update<T>(
+                &mut self,
+                a: u64,
+                len: usize,
+                update: impl FnOnce(&mut [u8]) -> (T, bool),
+            ) -> Result<T, MemoryError> {
+                self.memory.atomic_update(a, len, update)
+            }
+            fn exclusive_read(&mut self, a: u64, out: &mut [u8]) -> Result<u128, MemoryError> {
+                self.memory.exclusive_read(a, out)
+            }
+            fn exclusive_write(
+                &mut self,
+                a: u64,
+                bytes: &[u8],
+                token: Option<u128>,
+            ) -> Result<bool, MemoryError> {
+                self.memory.exclusive_write(a, bytes, token)
+            }
+        }
+        let cache = Cache::default();
+        cache.publish_batch(vec![sample(1024, false)]).unwrap();
+        std::thread::scope(|scope| {
+            let (entered, arrivals) = mpsc::channel();
+            let mut releases = Vec::new();
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let (release, resume) = mpsc::channel();
+                releases.push(release);
+                let entered = entered.clone();
+                let cache = &cache;
+                workers.push(scope.spawn(move || {
+                    let mut memory = Memory::default();
+                    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+                    memory.write_array(0x1000, 1024u32.to_le_bytes()).unwrap();
+                    memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+                    let memory = Paused {
+                        memory,
+                        entered,
+                        resume,
+                    };
+                    cache.validate(&memory, &mut Validation::default())
+                }));
+            }
+            let first = arrivals.recv_timeout(Duration::from_secs(2)).is_ok();
+            let second = arrivals.recv_timeout(Duration::from_secs(2)).is_ok();
+            let publication_unlocked = cache.pool.try_lock().is_ok();
+            if publication_unlocked {
+                // Both validators retain their old immutable page across an
+                // append to that same page and a complete generation reset.
+                cache.publish_batch(vec![sample(1025, false)]).unwrap();
+                cache.reset();
+            }
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            for worker in workers {
+                assert!(worker.join().unwrap());
+            }
+            assert!(
+                first && second,
+                "peer validation must progress independently"
+            );
+            assert!(
+                publication_unlocked,
+                "page reads must not own the pool lock"
+            );
+        });
+    }
+    #[test]
+    fn appended_source_rearms_only_its_changed_worker_page_proof() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+        for (address, word) in [(0x1000, 1024u32), (0x1004, 0), (0x2000, 2048)] {
+            memory.write_array(address, word.to_le_bytes()).unwrap();
+        }
+        memory
+            .protect(0x1000, PAGE_SIZE * 2, Permissions::RX)
+            .unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let cache = Cache::default();
+        cache
+            .publish_batch(vec![sample(1024, false), sample(2048, false)])
+            .unwrap();
+        let mut validation = Validation::default();
+        assert!(cache.validate(&view, &mut validation));
+        let pages = validation.pages.clone();
+        assert!(validation.proofs.iter().all(Option::is_some));
+        cache.publish_batch(vec![sample(1025, false)]).unwrap();
+        assert!(Arc::ptr_eq(&pages, &validation.pages));
+        // The page's optional identity still matches its earlier proof. Its
+        // newly compiled source differs, so reusing that proof would miss it.
+        assert!(!cache.validate(&view, &mut validation));
+        assert!(!Arc::ptr_eq(&pages[0], &validation.pages[0]));
+        assert!(Arc::ptr_eq(&pages[1], &validation.pages[1]));
+        assert!(validation.proofs[0].is_none());
+        assert!(validation.proofs[1].is_some());
+        cache.reset();
+        cache.publish_batch(vec![sample(2048, false)]).unwrap();
+        assert!(cache.validate(&view, &mut validation));
+        assert_eq!(validation.proofs.len(), 1);
+        assert_eq!(validation.pages[0].address, 0x2000);
     }
     fn assert_rx(entry: usize) {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();

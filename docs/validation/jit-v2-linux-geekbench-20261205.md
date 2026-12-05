@@ -222,9 +222,43 @@ tests**, **384 Apple memory tests**, Clippy on both platforms and Android
 native/profile check. Unchanged broader results are reused. No PC/workload
 specialization, polling service or per-instruction metadata is introduced.
 
+## Shared validation lock serializes Clang workers
+
+The `db55b24f` retry completes every single-core stage in approximately 13
+minutes, passes the previous multi-core stalls, and remains in Multi-Core
+Clang. This binary is retained through its full outcome while the next repair
+is validated; no final score or measured gain for that repair is claimed yet.
+
+A five-second sample collects 551 kernel-inclusive CPU samples, none lost.
+`Cache::validate` has **88.75% inclusive** CPU cost; kernel self costs include
+78.40% `try_to_wake_up` and 9.44% context-switch completion. The raw stacks
+place **446 samples at `Cache::validate + 0x333`**. Disassembly of the running
+original executable identifies this as the futex wake after releasing the
+code pool's publication Mutex. This is evidence of the whole-cache validation
+critical section serializing workers, rather than an assumed guest lock.
+
+Validation now briefly clones an immutable source-page snapshot under the
+existing publication lock, then checks it outside that lock. Optional proofs
+live in the worker's Engine. Stable page indices retain unchanged proofs across
+appends; new/extended pages clear their own proof before any early-returning
+comparison. Cold publication copies the source-page vector and only changed
+pages when an older snapshot is pinned. Already-recorded overlapping words
+retain their original page object. There is no new lock, counter or validation
+load in generated instructions, and no relaxation of byte/permission checks.
+
+The new concurrency regression pauses two independent validations inside their
+provider reads. Both must arrive before release, while append and reset can
+complete; both old snapshots remain valid. Another regression uses a real
+read-only View proof and appends mismatching source on the same page, verifying
+that unchanged optional identities cannot conceal the new bytes and that a
+separate unchanged page retains its proof. Linux passes **40 native unit +
+43 differential tests**, Clippy, and Android native/profile check. Apple passes
+its unchanged **36 differential tests** and scoped Clippy. Memory code is
+unchanged, so its previous passing results are reused.
+
 ## Validation and evidence
 
-- AArch64 Linux: **38 native unit tests**, **43 differential tests**, and
+- AArch64 Linux: **40 native unit tests**, **43 differential tests**, and
   **393 memory tests** pass; three memory tests and the separately invoked
   large alias teardown stress remain ignored in their normal suite.
 - The complete 524288-selector FP/SIMD classification audit passes. The frozen
@@ -242,12 +276,12 @@ specialization, polling service or per-instruction metadata is introduced.
   and unproved cross-page source validation. JIT tests run serially to avoid
   contending for the existing 128 GiB process-wide Fastmem VA budget; a default
   parallel invocation hit that budget and consequently failed native-entry
-  count assertions. The serial invocation passes all 38 + 43 tests.
+  count assertions. The serial invocation passes all 40 + 43 tests.
 
 The [artifact directory](jit-v2-linux-geekbench-20261205/receipt.json) contains
 compressed diagnostic transcripts, mmap trace, tests, source hashes, aggregated
 histograms and the disposable Linux harness sources. Diagnostic builds enable
 `profile-fallbacks`; the final complete run disables both that feature and
-syscall tracing. The complete scoring retry stops compilation and profiling during the run. Cooperative
+syscall tracing. The retained db55b24f retry includes a five-second perf sample and concurrent validation of the subsequent cache repair; it is diagnostic, not a clean throughput comparison. Cooperative
 `native_instructions` remains zero by design, and must not be read as an exact
 retirement count. Final score/outcome will be added when the full run ends.

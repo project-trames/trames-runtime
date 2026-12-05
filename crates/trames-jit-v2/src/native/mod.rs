@@ -46,6 +46,7 @@ pub struct Engine {
     shared: Option<(u64, Arc<shared::Vm>)>,
     generation: Option<Arc<code_cache::Generation>>,
     cache_epoch: usize,
+    validation: code_cache::Validation,
     wait: Option<Arc<trames_memory::HardwareWait>>,
     arena_attempted: bool,
     linked: bool,
@@ -224,7 +225,11 @@ fn run_inner(
                 || (!persistent && linked != engine.native.linked)
                 || identity.is_some_and(|old| old != current)
                 || epochs.is_some_and(|old| Some(old) != current_epochs)
-                || identity.is_none() && !engine.native.cache.validate(memory)
+                || identity.is_none()
+                    && !engine
+                        .native
+                        .cache
+                        .validate(memory, &mut engine.native.validation)
             {
                 engine.native.ibtc.clear();
                 engine.native.cache.reset();

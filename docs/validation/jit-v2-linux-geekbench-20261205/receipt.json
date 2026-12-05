@@ -21,7 +21,7 @@
   "final_build_syscall_trace": false,
   "source_hashes": {
     "crates/trames-jit-v2/src/lib.rs": "bac500035cc7047ab5ee200771cc3fe8d37081202059dd0898a5999a19e41515",
-    "crates/trames-jit-v2/src/native/code_cache.rs": "134e8e6f17ac4f78c70e5ed823f5266baac44568734eba0f5d4633a6f328b4fa",
+    "crates/trames-jit-v2/src/native/code_cache.rs": "eabfe6fa1567415fd002a465c50a3cbf3d2af50c225734dc5acf33574265e100",
     "crates/trames-jit-v2/src/native/emit.rs": "9bbc7e88d2226054ff98bc30f697981c3d4be784004fce1e9b267d1d4fb91d15",
     "crates/trames-jit-v2/src/native/emit/arithmetic_ops.rs": "0193d084ea5da0491122fb1ca0763889bfa3f3209e41c3a224457f508eb56829",
     "crates/trames-jit-v2/src/native/emit/atomic.rs": "63dddb3aeabc031446749a36d09abc04c53d1fd2525f4a4a6522ec7aa09aba54",
@@ -30,7 +30,7 @@
     "crates/trames-jit-v2/src/native/emit/vector_ops.rs": "9ab48dacebbde8f9e719e447454222541c98a9855d5eaac4e18cc60e07407bc8",
     "crates/trames-jit-v2/src/native/fastmem.rs": "d66549f850abd4b56eae9a939197d6583b9f7f35e5339467a18fed0ff9144884",
     "crates/trames-jit-v2/src/native/features.rs": "67ea582e99ff168c989e0e875cc05a836e83181bce9560ce4169db73c43bdb1d",
-    "crates/trames-jit-v2/src/native/mod.rs": "0f58e86a709f113f1e1439a7ddc2c4b154c9bd57192e9be2b06389f86d274e14",
+    "crates/trames-jit-v2/src/native/mod.rs": "ee076529f041fe2f43875df19860b55db8ef29351cf77f97da97034792b3b13a",
     "crates/trames-jit-v2/src/native/shared_tests.rs": "789c0cb383292db7169bdbc5c5b389ac5fb7f1bca3461df1a0bfab4d1a7e91ac",
     "crates/trames-jit-v2/tests/differential.rs": "382021d018fc0560efe89e25cfdfe24ca06e539eb74640168c033b76c52eb2d8",
     "crates/trames-linux/src/memory_abi.rs": "7728ff21ac45b9ab526b2262188d912016a3e782313b7eaad54b03477360c0a1",
@@ -75,6 +75,20 @@
     "last_stage": "Multi-Core / Clang",
     "host_user_perf_samples": 76,
     "host_kernel_inclusive_perf_samples": 536,
+    "score": null
+  },
+  "comparison_retry": {
+    "runtime": "db55b24f03c337c067b49a97c57090f0cff286a3",
+    "binary_sha256": "d94018601044d92e3f7b4024c2b98cbf15e4f8c73a2a3e853a0b5753d45c1ef1",
+    "outcome": "still running; retained while the next generic cache repair is validated",
+    "single_core": "all workloads complete in approximately 13 minutes",
+    "last_observed_stage": "Multi-Core / Clang",
+    "host_perf_seconds": 5,
+    "host_perf_samples": 551,
+    "cache_validation_inclusive_percent": 88.75,
+    "cache_validation_pool_unlock_stacks": 446,
+    "sampled_pool_unlock_offset": "Cache::validate + 0x333",
+    "concurrent_validation_work": true,
     "score": null
   }
 }
