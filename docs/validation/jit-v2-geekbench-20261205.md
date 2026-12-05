@@ -77,6 +77,13 @@ path. This is general instruction coverage, without workload/PC specialization.
 The rerun APK has `profile-fallbacks` disabled and contains no temporary logcat
 counter hook. Diagnostic runs are not scored benchmark results.
 
+An additional cold-dispatch change skips the trampoline when a cached block
+translates zero guest instructions. Cpu already holds the complete state at
+that point. The reference step still uses the original memory boundary; custom
+provider page loans retire first. A block with a translated prefix still enters
+native code and flushes that prefix before fallback. Linux and Android each
+pass **38 differential tests**, including a regression checking both cases.
+
 ## Regression and lifecycle observations
 
 - Android phone: **31 native unit tests + 37 differential tests passed**.
@@ -91,12 +98,27 @@ counter hook. Diagnostic runs are not scored benchmark results.
 - Android release APK, instrumentation APK and `lintValidation` build succeeds.
 
 Stopping an earlier pre-index slow attempt triggered a Rust assertion while
-retiring a Fastmem alias. The tombstone is retained. The retirement assertion
-now includes the actual mmap errno; VMA counts are logged by the test harness
-once per minute. Neither of the next two normal stops reproduced that failure.
-The index retry's VMA count ranged from about 2500 to 15000 and subsequently
-fell. **The earlier stop failure's cause is unresolved**; these observations do
-not establish map-count exhaustion or prove the failure fixed.
+retiring a Fastmem alias. The retirement assertion now includes the actual mmap
+errno; VMA counts are logged by the test harness once per minute. Two subsequent
+normal stops did not reproduce it, but stopping the SIMD/AES retry reproduced
+the same assertion with **ENOMEM**, after roughly ten minutes in the first
+workload. Its last periodic VMA count was 10456, not a measurement during Drop.
+
+The Arena's HashMap discarded adjacent bindings in random order. Replacing
+random individual granules of coalesced aliases by PROT_NONE can transiently
+create tens of thousands of VMAs, even if the original and final layouts are
+small. Bulk invalidation and destruction now sort only the retiring addresses,
+allowing adjacent PROT_NONE replacements to coalesce. The legacy loan path uses
+the same address ordering. Ordinary generated loads/stores remain unchanged.
+
+A new explicit pressure regression binds **512 MiB** of real, coalesced,
+demand-zero aliases, then retires them and checks that the VMA layout coalesces.
+It passes on AArch64 Linux (**0.48 s**) and this Android phone (**0.95 s**), along
+with the existing unrelated-page projection regression. It is ignored in normal
+test runs and invoked explicitly with `--ignored`; no large physical data
+buffer is filled. This supports the teardown fix, but the full Geekbench App
+run and its shutdown must still complete to close the observed application
+failure. The native mmap failure no longer has an unknown errno.
 
 ## Evidence
 

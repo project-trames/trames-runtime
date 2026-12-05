@@ -1067,6 +1067,23 @@ fn aes_rounds_and_mix_columns_preserve_full_architectural_state() {
     }
 }
 
+#[test]
+fn unsupported_first_instruction_skips_only_the_empty_native_entry() {
+    // CNT remains checked. A preceding ADD must still execute its native prefix.
+    for prefix in [false, true] {
+        let mut words = Vec::new();
+        if prefix {
+            words.push(0x91000400);
+        }
+        words.extend([0x4e205800, 0xd4000001]);
+        let engine = compare(&words, &initial(), 100);
+        if NATIVE_COMPILED {
+            assert_eq!(engine.stats.fallback_instructions, 1);
+            assert_eq!(engine.stats.native_entries, if prefix { 2 } else { 1 });
+        }
+    }
+}
+
 #[cfg(all(
     feature = "native-aarch64",
     target_arch = "aarch64",

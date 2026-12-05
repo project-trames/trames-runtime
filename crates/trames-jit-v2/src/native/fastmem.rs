@@ -134,26 +134,31 @@ impl Arena {
         }
         if let Some(old) = self.version {
             if old.0 != now.0 {
-                self.resident.clear();
+                self.clear_resident();
                 self.allocator.clear();
             } else {
                 let ranges = view
                     .hardware_mapping_ranges(old.1)
                     .map(|r| r.collect::<Vec<_>>());
-                self.resident.retain(|&page, binding| {
+                let mut revoked = Vec::new();
+                for (&page, binding) in &self.resident {
                     if ranges.as_ref().is_some_and(|ranges| {
                         !ranges.iter().any(|r| {
                             r.start < page + trames_memory::host_mapping_granule() as u64
                                 && r.end > page
                         })
                     }) {
-                        return true;
+                        continue;
                     }
-                    binding.info.iter().enumerate().all(|(i, expected)| {
+                    let same = binding.info.iter().enumerate().all(|(i, expected)| {
                         view.hardware_page_info(page + i as u64 * PAGE_SIZE)
                             .is_ok_and(|info| info == *expected)
-                    })
-                });
+                    });
+                    if !same {
+                        revoked.push(page);
+                    }
+                }
+                self.revoke_resident(revoked);
             }
         }
         for (&page, binding) in &self.resident {
@@ -241,7 +246,10 @@ impl Arena {
         true
     }
     pub fn clear(&mut self) {
-        for (guest, _) in self.projected.drain() {
+        let mut pages: Vec<_> = self.projected.keys().copied().collect();
+        self.projected.clear();
+        pages.sort_unstable();
+        for guest in pages {
             if self.reservation.as_mut().is_some_and(|r| !r.revoke(guest)) {
                 // A failed reset cannot leave physical aliases beyond the
                 // original loan. Unmap the complete arena before releasing it.
@@ -254,10 +262,23 @@ impl Arena {
             }
         }
     }
+    fn clear_resident(&mut self) {
+        self.revoke_resident(self.resident.keys().copied().collect());
+    }
+    fn revoke_resident(&mut self, mut pages: Vec<u64>) {
+        // Retiring random subpages of a coalesced mapping can transiently
+        // create O(number of pages) VMAs and make mmap fail during destruction.
+        // Address order lets each PROT_NONE replacement merge with its retired
+        // predecessor. Only the cold set of revoked pages is sorted.
+        pages.sort_unstable();
+        for page in pages {
+            self.resident.remove(&page);
+        }
+    }
 }
 impl Drop for Arena {
     fn drop(&mut self) {
-        self.resident.clear();
+        self.clear_resident();
         self.clear();
     }
 }
@@ -265,6 +286,47 @@ impl Drop for Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "large VMA teardown regression; run explicitly on Linux/Android"]
+    fn coalesced_half_gibibyte_aliases_retire_without_vma_explosion() {
+        let maps = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let before = maps();
+        let mut arena = Arena::new().unwrap();
+        let granule = trames_memory::host_mapping_granule();
+        let pages = (512 * 1024 * 1024) / granule;
+        // Demand-zero canonical slabs need no bulk data allocation. Bindings
+        // still exercise real kernel alias merging and per-granule retirement.
+        for page in 0..pages {
+            let guest = (page * granule) as u64;
+            let allocation = arena.allocator.allocate(guest).unwrap();
+            let owner = unsafe { allocation.page(0, None) };
+            let mapping = unsafe {
+                owner.fastmem_storage().unwrap().bind(
+                    owner.clone(),
+                    arena.base().unwrap() + guest as usize,
+                    false,
+                )
+            }
+            .unwrap();
+            arena.resident.insert(
+                guest,
+                Resident {
+                    mapping,
+                    info: Vec::new(),
+                    write: false,
+                },
+            );
+        }
+        assert!(maps() < before + 8192, "aliases must actually coalesce");
+        arena.clear_resident();
+        assert!(arena.resident.is_empty());
+        assert!(maps() < before + 1024, "retired aliases must coalesce too");
+    }
     #[test]
     fn failed_projection_does_not_revoke_other_granules() {
         let granule = trames_memory::host_mapping_granule() as u64;

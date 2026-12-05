@@ -27,5 +27,18 @@
     "runtime/crates/trames-memory/src/fastmem_storage.rs": "1f7abe136c6298c8882a741e4292b96ed201243ca21a7ea882e58f7f95a9ca5d",
     "runtime/crates/trames-jit-v2/src/native/emit.rs": "267c3c17673a50739f7ac2b32bb9923342aa4749c0c8f5e30d1f3aaf074fdb85",
     "runtime/crates/trames-jit-v2/tests/differential.rs": "afe16558317d57e4dfc6a3c39358d64a4814044151ff87caed8174fa02ccae29"
+  },
+  "rerun_after_c9c2801d": {
+    "changes": [
+      "zero-instruction native entry bypass",
+      "ordered batch alias retirement"
+    ],
+    "profile_fallbacks": false,
+    "apk_sha256": "8b2a814d3b87630f7aadbaf52382a9b7b3ead25f3b9a4421802d855366ff7003",
+    "source_hashes": {
+      "native/mod.rs": "15f5fcf6d91af8ad1e4b0a0809b362a334fe014ad76efee16d5e73374372a13e",
+      "native/code_cache.rs": "a5b666cfe443be139331ac5353036479d30c577430d651c6853c959c5eb589e0",
+      "native/fastmem.rs": "259d5c499f41f7f1f9b31db9bcea840986176ed559b83c1ffbdfafafafe781fe"
+    }
   }
 }

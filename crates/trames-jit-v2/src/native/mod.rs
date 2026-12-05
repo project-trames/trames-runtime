@@ -259,6 +259,26 @@ fn run_inner(
                 )));
             }
         };
+        if block.fallback {
+            // No guest instruction precedes this BAIL. The architectural state
+            // is already in Cpu, so avoid an empty trampoline round trip.
+            pending = None;
+            validate = true;
+            if !persistent {
+                engine
+                    .native
+                    .arena
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .clear();
+            }
+            if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
+                return outcome;
+            }
+            continue;
+        }
         // The IBTC can retain entries after a run and another worker can rotate
         // the pool meanwhile. Pin exactly the generation of the selected block.
         if engine

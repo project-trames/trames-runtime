@@ -84,6 +84,7 @@ pub struct Block {
     _publication: Arc<Publication>,
     pub entry: usize,
     pub call_entry: usize,
+    pub fallback: bool,
 }
 pub struct Compiled {
     pub pc: u64,
@@ -327,6 +328,7 @@ impl Cache {
                 }
                 links.push((link.target, slot, link.call));
             }
+            let fallback = translation.translated == 0;
             let block_bytes = std::mem::size_of_val(translation.words.as_slice());
             #[cfg(feature = "profile-fallbacks")]
             {
@@ -364,6 +366,7 @@ impl Cache {
                 (block.pc, block.source),
                 target as usize + cursor + translation.body,
                 target as usize + cursor,
+                fallback,
             ));
             cursor += aligned_bytes(&translation.words);
         }
@@ -394,12 +397,13 @@ impl Cache {
             .lock()
             .unwrap()
             .push(publication.clone());
-        for (key, entry, call_entry) in entries {
+        for (key, entry, call_entry, fallback) in entries {
             let block = Arc::new(Block {
                 generation: pool.generation.clone(),
                 _publication: publication.clone(),
                 entry,
                 call_entry,
+                fallback,
             });
             for index in 0..key.1.len() {
                 let page = key.0.wrapping_add(index as u64 * 4) & !(trames_memory::PAGE_SIZE - 1);
