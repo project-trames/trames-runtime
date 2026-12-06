@@ -6,9 +6,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
+#[cfg(unix)]
+use trames_platform::fs::OpenOptionsExt;
 use trames_vfs::{Vfs, AT_FDCWD, MAX_PATH};
 
 pub(super) fn temporary() -> Result<File> {
@@ -19,13 +20,16 @@ fn temporary_in(directory: &Path) -> Result<File> {
     for _ in 0..32 {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = directory.join(format!("trames-rootfs-{}-{id}", std::process::id()));
-        match fs::OpenOptions::new()
+        #[cfg(unix)]
+        let created = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)
-        {
+            .open(&path);
+        #[cfg(windows)]
+        let created = trames_platform::private_temporary_file(&path);
+        match created {
             Ok(file) => {
                 fs::remove_file(path)?;
                 return Ok(file);
@@ -153,8 +157,9 @@ fn snapshot_directory(source: &Path, file: &mut File, limit: u64) -> Result<()> 
             for child in children.into_iter().rev() {
                 pending.push((child.path(), guest.join(child.file_name())));
             }
-        } else if metadata.is_file() && metadata.nlink() > 1 {
-            if let Some(target) = files.get(&(metadata.dev(), metadata.ino())) {
+        } else if metadata.is_file() {
+            let (device, inode, links) = crate::host_fs::identity(&host, &metadata)?;
+            if let Some(target) = (links > 1).then(|| files.get(&(device, inode))).flatten() {
                 let mut header = tar::Header::new_gnu();
                 header.set_metadata(&metadata);
                 header.set_entry_type(tar::EntryType::Link);
@@ -162,7 +167,9 @@ fn snapshot_directory(source: &Path, file: &mut File, limit: u64) -> Result<()> 
                 builder.append_link(&mut header, &guest, target)?;
             } else {
                 builder.append_path_with_name(&host, &guest)?;
-                files.insert((metadata.dev(), metadata.ino()), guest);
+                if links > 1 {
+                    files.insert((device, inode), guest);
+                }
             }
         } else {
             builder.append_path_with_name(&host, &guest)?;

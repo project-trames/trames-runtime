@@ -2,7 +2,7 @@
 //! Shared cold environment declaration. Host grants are independent authority;
 //! parsing config never starts a worker, mutates the guest or grants native access.
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read};
+use std::collections::BTreeMap;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub const GUEST_CONFIG: &[u8] = b"/etc/trames/env.toml";
 pub const MAX_CONFIG: usize = 65536;
@@ -17,7 +17,7 @@ pub fn encode<T: Serialize>(value: &T) -> Result<String> {
 }
 pub fn uuid() -> Result<String> {
     let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    crate::host_fs::random_bytes(&mut bytes)?;
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
     let s = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -1115,7 +1115,7 @@ mod tests {
         auth.grant.shares.insert(
             "work".into(),
             Share {
-                host: "/work".into(),
+                host: if cfg!(windows) { "C:/work" } else { "/work" }.into(),
                 readonly: true,
             },
         );
@@ -1129,9 +1129,23 @@ mod tests {
         });
         assert!(auth.for_environment(&uuid).unwrap().mounts(&m).unwrap()[0].readonly);
         m.mounts[0].share = None;
-        m.mounts[0].host = Some("/work/../private".into());
+        m.mounts[0].host = Some(
+            if cfg!(windows) {
+                "C:/work/../private"
+            } else {
+                "/work/../private"
+            }
+            .into(),
+        );
         assert!(auth.grant.mounts(&m).is_err());
-        m.mounts[0].host = Some("/workspace".into());
+        m.mounts[0].host = Some(
+            if cfg!(windows) {
+                "C:/workspace"
+            } else {
+                "/workspace"
+            }
+            .into(),
+        );
         assert!(auth.grant.mounts(&m).is_err());
     }
     #[test]

@@ -4,6 +4,8 @@ pub use datagram::DatagramIo;
 pub mod dns;
 pub mod fd;
 pub mod fs;
+mod private_directory;
+pub use private_directory::{private_directory, private_temporary_file};
 pub mod icmp;
 pub mod local_net;
 pub mod local_record;

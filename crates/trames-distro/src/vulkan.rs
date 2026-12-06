@@ -261,6 +261,7 @@ mod tests {
         vfs.export_writer(path, &mut bytes).unwrap();
         bytes
     }
+    #[cfg(unix)]
     #[test]
     fn sdk_installers_follow_host_mount_chroot_and_directory_aliases() {
         use std::os::unix::fs::{symlink, MetadataExt};

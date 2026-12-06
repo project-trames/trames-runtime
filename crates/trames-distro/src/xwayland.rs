@@ -76,6 +76,7 @@ mod tests {
         }
         b
     }
+    #[cfg(unix)]
     #[test]
     fn xwayland_installers_follow_host_namespace_and_keep_identical_inodes() {
         use std::os::unix::fs::{symlink, MetadataExt};

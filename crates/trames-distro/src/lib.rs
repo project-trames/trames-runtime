@@ -8,6 +8,7 @@ pub mod boot;
 pub mod environment;
 pub mod glibc;
 mod guest_assets;
+mod host_fs;
 pub mod networks;
 pub mod packages;
 pub mod progress;

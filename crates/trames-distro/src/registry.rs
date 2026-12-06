@@ -3,12 +3,17 @@
 use crate::environment::{self as model, Manifest, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
+use trames_platform::fs::OpenOptionsExt;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instance {
@@ -46,6 +51,7 @@ pub fn name(n: &str) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 pub fn private_dir(p: &Path) -> Result<()> {
     match fs::symlink_metadata(p) {
         Ok(m) if !m.file_type().is_dir() => Err("management path must be a real directory".into()),
@@ -60,6 +66,11 @@ pub fn private_dir(p: &Path) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+#[cfg(windows)]
+pub fn private_dir(p: &Path) -> Result<()> {
+    trames_platform::private_directory(p)?;
+    Ok(())
+}
 pub fn atomic_write(p: &Path, data: &[u8]) -> Result<()> {
     let temp = p.with_extension(format!("tmp-{}", model::uuid()?));
     let result = (|| {
@@ -71,7 +82,7 @@ pub fn atomic_write(p: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         fs::rename(&temp, p)?;
-        File::open(p.parent().ok_or("missing metadata parent")?)?.sync_all()?;
+        crate::host_fs::sync_directory(p.parent().ok_or("missing metadata parent")?)?;
         Ok(())
     })();
     if result.is_err() {
@@ -79,7 +90,8 @@ pub fn atomic_write(p: &Path, data: &[u8]) -> Result<()> {
     }
     result
 }
-fn lock_file(p: &Path) -> Result<File> {
+#[cfg(unix)]
+pub(crate) fn lock_file(p: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
         .write(true)
@@ -88,6 +100,10 @@ fn lock_file(p: &Path) -> Result<File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(p)?)
+}
+#[cfg(windows)]
+pub(crate) fn lock_file(p: &Path) -> Result<File> {
+    Ok(trames_platform::local_record::open(p, true)?)
 }
 #[derive(Clone)]
 pub struct Registry {
@@ -209,12 +225,22 @@ impl Registry {
     }
     pub fn socket(&self, n: &str) -> Result<PathBuf> {
         let directory = self.require(n)?;
-        let tmp = PathBuf::from(format!("/tmp/trames-{}", unsafe { libc::geteuid() }));
-        private_dir(&tmp)?;
-        let m = fs::symlink_metadata(&tmp)?;
-        if m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
-            return Err("unsafe control socket directory permissions".into());
-        }
+        #[cfg(unix)]
+        let tmp = {
+            let tmp = PathBuf::from(format!("/tmp/trames-{}", unsafe { libc::geteuid() }));
+            private_dir(&tmp)?;
+            let m = fs::symlink_metadata(&tmp)?;
+            if m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
+                return Err("unsafe control socket directory permissions".into());
+            }
+            tmp
+        };
+        #[cfg(windows)]
+        let tmp = {
+            let tmp = std::env::temp_dir().join("trames");
+            private_dir(&tmp)?;
+            tmp
+        };
         let hash = format!(
             "{:x}",
             Sha256::digest(directory.as_os_str().as_encoded_bytes())
@@ -226,7 +252,10 @@ impl Registry {
             .root
             .join("environments")
             .join(format!(".staging-{}", model::uuid()?));
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&p)?;
+        #[cfg(windows)]
+        private_dir(&p)?;
         Ok(Stage(p))
     }
     pub fn publish(&self, stage: &Path, c: &Manifest) -> Result<PathBuf> {
@@ -240,7 +269,7 @@ impl Registry {
             return Err("environment UUID already exists".into());
         }
         fs::rename(stage, &destination)?;
-        File::open(destination.parent().unwrap())?.sync_all()?;
+        crate::host_fs::sync_directory(destination.parent().unwrap())?;
         Ok(destination)
     }
     pub fn register(&self, dir: &Path, c: &Manifest, explicit: bool) -> Result<()> {

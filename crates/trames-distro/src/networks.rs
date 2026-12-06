@@ -7,11 +7,12 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,14 +43,7 @@ impl Networks {
     }
     fn lock(&self) -> Result<File> {
         registry::private_dir(&self.registry.root.join("networks"))?;
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(self.registry.root.join("locks/networks"))?;
+        let f = registry::lock_file(&self.registry.root.join("locks/networks"))?;
         f.lock()?;
         Ok(f)
     }
@@ -81,20 +75,30 @@ impl Networks {
             "{:x}",
             Sha256::digest(format!("{}:{}", self.registry.root.display(), b.uuid))
         );
-        #[cfg(target_vendor = "apple")]
-        const TMP: &str = "/private/tmp";
-        #[cfg(not(target_vendor = "apple"))]
-        const TMP: &str = "/tmp";
-        let p = Path::new(TMP).join(format!(
-            "trames-net-{}-{}",
-            unsafe { libc::geteuid() },
-            &key[..24]
-        ));
-        registry::private_dir(&p)?;
-        let m = fs::symlink_metadata(&p)?;
-        if m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
-            return Err("unsafe Trames network directory".into());
-        }
+        #[cfg(unix)]
+        let p = {
+            #[cfg(target_vendor = "apple")]
+            const TMP: &str = "/private/tmp";
+            #[cfg(not(target_vendor = "apple"))]
+            const TMP: &str = "/tmp";
+            let p = Path::new(TMP).join(format!(
+                "trames-net-{}-{}",
+                unsafe { libc::geteuid() },
+                &key[..24]
+            ));
+            registry::private_dir(&p)?;
+            let m = fs::symlink_metadata(&p)?;
+            if m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
+                return Err("unsafe Trames network directory".into());
+            }
+            p
+        };
+        #[cfg(windows)]
+        let p = {
+            let p = std::env::temp_dir().join(format!("trames-net-{}", &key[..24]));
+            registry::private_dir(&p)?;
+            p
+        };
         Ok(p)
     }
     /// Caller retains the original environment owner lock through fabric teardown.
@@ -140,7 +144,7 @@ impl Networks {
         let dir = self.transport(&b)?;
         let endpoint = dir.join(format!("p{id}"));
         match fs::symlink_metadata(&endpoint) {
-            Ok(m) if m.file_type().is_socket() => fs::remove_file(&endpoint)?,
+            Ok(m) if crate::host_fs::is_socket(&endpoint, &m)? => fs::remove_file(&endpoint)?,
             Ok(_) => return Err("network endpoint is not a socket".into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
@@ -207,7 +211,7 @@ impl Networks {
                 }
                 let dir=self.transport(&b)?;
                 fs::remove_file(self.path(name)?)?;
-                fs::File::open(self.registry.root.join("networks"))?.sync_all()?;
+                crate::host_fs::sync_directory(&self.registry.root.join("networks"))?;
                 fs::remove_dir_all(dir)?;
             }
             _=>return Err("usage: network ls [--json] | create NAME [--internal] | inspect NAME | remove NAME".into()),

@@ -181,12 +181,11 @@ impl Monitor {
 /// A new registry entry is a clone, even when restored from a backup. Give it
 /// an independent machine identity without touching the source environment.
 pub fn renew_identity(vfs: &mut Vfs) -> Result<()> {
-    use std::io::Read;
     if vfs.stat_at(AT_FDCWD, b"/etc/machine-id").is_err() {
         return Ok(());
     }
     let mut random = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    crate::host_fs::random_bytes(&mut random)?;
     let identity = random
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -211,9 +210,8 @@ pub fn ensure_machine_identity(vfs: &mut Vfs) -> Result<()> {
         Err(trames_vfs::Errno(2)) => (),
         Err(error) => return Err(error.into()),
     }
-    use std::io::Read;
     let mut random = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    crate::host_fs::random_bytes(&mut random)?;
     let identity = random
         .iter()
         .map(|b| format!("{b:02x}"))

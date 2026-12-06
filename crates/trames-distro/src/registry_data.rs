@@ -8,9 +8,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+use trames_platform::fs::OpenOptionsExt;
 use trames_vfs::{DiskOptions, Vfs};
 pub fn backup(r: &Registry, n: &str, destination: &Path) -> Result<()> {
     let _lock = r.owner_lock(n)?;
@@ -57,6 +57,9 @@ pub fn backup(r: &Registry, n: &str, destination: &Path) -> Result<()> {
         }
         paths.sort();
         for rel in paths {
+            // Generated host paths are converted to portable archive names once;
+            // archive input still passes the original strict wire-path checker.
+            let rel = archive_name(&rel)?;
             if !backup_path(&rel) {
                 return Err("unexpected store object".into());
             }
@@ -77,18 +80,25 @@ pub fn backup(r: &Registry, n: &str, destination: &Path) -> Result<()> {
         file.sync_all()?;
         // A hard link publishes without replacing an existing destination.
         fs::hard_link(&temp, destination)?;
-        File::open(
+        crate::host_fs::sync_directory(
             destination
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        )?;
         Ok(())
     })();
     let _ = fs::remove_file(&temp);
     drop(vfs);
     result
+}
+fn archive_name(path: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        path.components()
+            .map(|c| c.as_os_str().to_str().ok_or("non-Unicode store path"))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join("/"),
+    ))
 }
 fn backup_path(p: &Path) -> bool {
     let Some(s) = p.to_str() else {
@@ -215,6 +225,7 @@ pub fn import_store(
         paths.push(PathBuf::from("store/objects").join(e?.file_name()));
     }
     for p in paths {
+        let p = archive_name(&p)?;
         if !backup_path(&p) {
             return Err("unexpected private-store object".into());
         }
@@ -224,7 +235,7 @@ pub fn import_store(
             return Err("store import refuses nonregular objects".into());
         }
         fs::copy(from, stage.0.join(&p))?;
-        File::open(stage.0.join(&p))?.sync_all()?;
+        crate::host_fs::sync_file(&stage.0.join(&p))?;
     }
     drop(original);
     let mut vfs = Vfs::open_disk(stage.0.join("store"), DiskOptions::default())?;
@@ -244,4 +255,66 @@ pub fn clone_environment(
 ) -> Result<()> {
     let _owner = r.owner_lock(n)?;
     import_store(r, new, &r.require(n)?.join("store"), check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn read(vfs: &Vfs, path: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        vfs.export_writer(path, &mut bytes).unwrap();
+        bytes
+    }
+    #[test]
+    fn native_registry_backup_restore_and_store_clone_reopen_independent_data_and_machine_ids() {
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("trames-store-roundtrip-{}", model::uuid().unwrap())),
+        );
+        let registry = Registry::open(&scratch.0).unwrap();
+        let stage = registry.stage().unwrap();
+        let mut config = Manifest::new("custom");
+        config.environment.name = "work".into();
+        config.environment.uuid = model::uuid().unwrap();
+        let original_id = {
+            let mut vfs = Vfs::open_disk(stage.0.join("store"), DiskOptions::default()).unwrap();
+            vfs.import_file(b"/user-data", vec![0x5a; 131089]).unwrap();
+            crate::systemd::ensure_machine_identity(&mut vfs).unwrap();
+            let identity = read(&vfs, b"/etc/machine-id");
+            vfs.sync().unwrap();
+            identity
+        };
+        registry.register(&stage.0, &config, true).unwrap();
+        let original = registry.publish(&stage.0, &config).unwrap();
+        let archive = scratch.0.join("portable.tar.gz");
+        backup(&registry, "work", &archive).unwrap();
+        let checksum = digest(&archive).unwrap();
+        assert!(backup(&registry, "work", &archive).is_err());
+        assert_eq!(digest(&archive).unwrap(), checksum);
+        restore(&registry, "restored", &archive, |_| Ok(())).unwrap();
+        clone_environment(&registry, "work", "copy", |_| Ok(())).unwrap();
+        for name in ["restored", "copy"] {
+            let directory = registry.require(name).unwrap();
+            assert_ne!(
+                load(&directory).unwrap().environment.uuid,
+                config.environment.uuid
+            );
+            let mut vfs = Vfs::open_disk(directory.join("store"), DiskOptions::default()).unwrap();
+            assert_eq!(read(&vfs, b"/user-data"), vec![0x5a; 131089]);
+            let identity = read(&vfs, b"/etc/machine-id");
+            assert_eq!(identity.len(), 33);
+            assert_ne!(identity, original_id);
+            vfs.import_reader_replace(b"/user-data", &mut b"independent".as_slice())
+                .unwrap();
+            vfs.sync().unwrap();
+        }
+        let vfs = Vfs::open_disk(original.join("store"), DiskOptions::default()).unwrap();
+        assert_eq!(read(&vfs, b"/user-data"), vec![0x5a; 131089]);
+        assert_eq!(read(&vfs, b"/etc/machine-id"), original_id);
+    }
 }
