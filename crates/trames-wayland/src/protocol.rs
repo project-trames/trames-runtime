@@ -24,6 +24,7 @@ impl State {
         self.ensure_output(handle, 1);
         crate::viewport::globals(handle);
         crate::shell::globals(handle);
+        crate::icon::globals(handle);
         crate::input::globals(handle);
         crate::selection::globals(handle);
         crate::text::globals(handle);
@@ -77,6 +78,7 @@ impl State {
             return;
         };
         let changed = pending.buffer.is_some()
+            || pending.icon.is_some()
             || pending.damaged
             || pending.scale != s.scale
             || pending.transform != s.transform
@@ -93,6 +95,9 @@ impl State {
             }
             s.current = attachment;
             s.gpu_pending.clear();
+        }
+        if let Some(icon) = pending.icon {
+            s.icon = icon;
         }
         s.scale = pending.scale;
         s.transform = pending.transform;
@@ -488,13 +493,16 @@ impl Dispatch<wl_shm_pool::WlShmPool, Mutex<Pool>> for State {
 }
 impl Dispatch<wl_buffer::WlBuffer, BufferData> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
-        _: &wl_buffer::WlBuffer,
-        _: wl_buffer::Request,
+        buffer: &wl_buffer::WlBuffer,
+        request: wl_buffer::Request,
         _: &BufferData,
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        if matches!(request, wl_buffer::Request::Destroy) {
+            state.icon_buffer_destroyed(buffer);
+        }
     }
 }

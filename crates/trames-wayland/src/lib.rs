@@ -5,7 +5,9 @@ use wayland_server::{backend::ClientData, Display, Resource};
 mod android;
 mod frame;
 mod gpu;
+mod icon;
 mod input;
+pub use icon::{IconBuffer, WindowIcon};
 mod monitors;
 mod output;
 pub use monitors::DesktopOutput;
@@ -68,6 +70,7 @@ struct State {
     xwayland: xwayland::Xwayland,
     wsi: wsi::Grants,
     surfaces: std::collections::BTreeMap<u64, scene::Surface>,
+    icons: Vec<icon::IconObject>,
     shm: shm::Imports,
 }
 impl Default for State {
@@ -86,6 +89,7 @@ impl Default for State {
             xwayland: Default::default(),
             wsi: Default::default(),
             surfaces: Default::default(),
+            icons: Vec::new(),
             shm: Default::default(),
         }
     }
@@ -107,6 +111,17 @@ impl Compositor {
     }
     pub fn windows(&self) -> Vec<WindowSnapshot> {
         scene::snapshot(&self.state.surfaces)
+    }
+    pub fn window_icons(&self) -> std::collections::BTreeMap<u64, Arc<WindowIcon>> {
+        self.state
+            .surfaces
+            .iter()
+            .filter_map(|(&id, surface)| {
+                (surface.is_toplevel() && surface.current.is_some())
+                    .then(|| surface.icon.as_ref().map(|icon| (id, icon.clone())))
+                    .flatten()
+            })
+            .collect()
     }
     /// Host logical points stay unchanged; only the preferred buffer density changes.
     pub fn output_scale(&mut self, window: u64, scale: i32) {

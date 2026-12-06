@@ -152,6 +152,7 @@ pub(crate) struct Subsurface {
 }
 pub(crate) struct CachedCommit {
     pub buffer: Option<Option<ImageBuffer>>,
+    pub icon: Option<Option<Arc<crate::WindowIcon>>>,
     pub damaged: bool,
     pub callbacks: Vec<WlCallback>,
     pub scale: i32,
@@ -165,6 +166,9 @@ impl CachedCommit {
     pub fn merge(&mut self, mut next: Self) {
         if next.buffer.is_some() {
             self.buffer = next.buffer;
+        }
+        if next.icon.is_some() {
+            self.icon = next.icon;
         }
         self.callbacks.append(&mut next.callbacks);
         self.damaged |= next.damaged;
@@ -233,6 +237,8 @@ pub(crate) struct Surface {
     pub cached: Option<CachedCommit>,
     pub title: String,
     pub app_id: String,
+    pub icon: Option<Arc<crate::WindowIcon>>,
+    pub pending_icon: Option<Option<Arc<crate::WindowIcon>>>,
     pub size: (u32, u32),
     pub mode: WindowMode,
     pub window_state: crate::WindowState,
@@ -301,6 +307,7 @@ impl Surface {
     }
     pub fn take_pending(&mut self) -> CachedCommit {
         CachedCommit {
+            icon: self.pending_icon.take(),
             damaged: std::mem::take(&mut self.pending_damage),
             buffer: self.pending_buffer.take().map(|b| {
                 b.and_then(|buffer| {
@@ -342,6 +349,8 @@ impl Surface {
             cached: None,
             title: String::new(),
             app_id: String::new(),
+            icon: None,
+            pending_icon: None,
             size: (640, 480),
             mode: WindowMode::Floating,
             window_state: crate::WindowState::default(),

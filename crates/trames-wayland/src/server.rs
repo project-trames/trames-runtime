@@ -17,6 +17,7 @@ pub struct Snapshot {
     pub revision: u64,
     pub text: Option<TextContext>,
     pub windows: Vec<WindowSnapshot>,
+    pub window_icons: BTreeMap<u64, Arc<WindowIcon>>,
     pub window_states: BTreeMap<u64, WindowState>,
     pub window_requests: BTreeMap<u64, WindowRequest>,
     pub fullscreen_outputs: BTreeMap<u64, u64>,
@@ -456,6 +457,7 @@ fn run(
                 })
                 .collect();
             let snapshot = Snapshot {
+                window_icons: compositor.window_icons(),
                 revision: compositor.state.revision,
                 windows: compositor.windows(),
                 window_states: compositor.window_states(),
