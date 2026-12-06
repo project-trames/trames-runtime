@@ -306,6 +306,9 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
     fn finish_host(&mut self) {
         self.inner.finish_host();
     }
+    fn abort_host(&mut self) {
+        self.inner.abort_host();
+    }
     fn flush_output(&mut self) -> io::Result<bool> {
         self.pump()?;
         let empty = self.terminal.as_ref().is_none_or(|pair| {

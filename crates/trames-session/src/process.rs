@@ -5495,7 +5495,28 @@ pub(super) fn run<C: Cpu>(
         pair.bind_signal_route(task);
     }
     kernel.processes.insert(1, Box::new(root));
-    let result = kernel.drive(io, limit);
+    struct HostScope<'a, I: GuestOutput> {
+        io: &'a mut I,
+        completed: bool,
+    }
+    impl<I: GuestOutput> Drop for HostScope<'_, I> {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.io.abort_host();
+            }
+        }
+    }
+    let result = {
+        // Drop this guard before the Kernel/I/O pool on every error/unwind.
+        // Native blocking transports can cancel their exact retained operation.
+        let mut host = HostScope {
+            io,
+            completed: false,
+        };
+        let result = kernel.drive(host.io, limit);
+        host.completed = result.is_ok();
+        result
+    };
     runtime.metrics = super::RuntimeMetrics {
         instructions: kernel.instructions,
         parallel_snapshots: kernel.parallel_memory.metrics,

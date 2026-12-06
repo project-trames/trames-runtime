@@ -285,6 +285,9 @@ pub trait GuestOutput {
     fn bind_host_wake(&mut self, _wake: std::sync::Arc<HostWake>) {}
     /// Source execution has closed; reject new embedding work before draining.
     fn finish_host(&mut self) {}
+    /// Cancel owned host work before teardown after an error or unwind.
+    /// Separate from normal output drain; embeddings may retain resumable state.
+    fn abort_host(&mut self) {}
     /// Complete accepted host output before normal session teardown.
     fn flush_output(&mut self) -> io::Result<bool> {
         Ok(true)
@@ -386,6 +389,9 @@ pub mod execution_io {
         fn bind_host_wake(&mut self, _wake: std::sync::Arc<HostWake>) {}
         /// Source execution has closed; reject new embedding work before draining.
         fn finish_host(&mut self) {}
+        /// Error teardown of original embedding work, before I/O workers join.
+        fn abort_host(&mut self) {}
+
         /// Complete accepted host output before normal session teardown.
         fn flush_output(&mut self) -> io::Result<bool> {
             Ok(true)
@@ -470,6 +476,10 @@ pub mod execution_io {
         fn finish_host(&mut self) {
             super::GuestOutput::finish_host(self)
         }
+        fn abort_host(&mut self) {
+            super::GuestOutput::abort_host(self)
+        }
+
         fn flush_output(&mut self) -> io::Result<bool> {
             super::GuestOutput::flush_output(self)
         }

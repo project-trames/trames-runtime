@@ -237,10 +237,8 @@ struct Worker<C: Cpu> {
     control: Option<Arc<Control>>,
     epoch: Option<Arc<crate::run_queue::Epoch<C>>>,
 }
-struct DiskWorker<C: Cpu> {
-    send: mpsc::Sender<DiskJob<C>>,
-    join: thread::JoinHandle<()>,
-}
+#[path = "workers/disk_queue.rs"]
+mod disk_queue;
 // Keep ordinary file jobs inline as before; only cold image requests allocate.
 #[allow(clippy::large_enum_variant)]
 enum DiskJob<C: Cpu> {
@@ -289,66 +287,24 @@ impl<C: Cpu> DiskJob<C> {
         }
     }
 }
-struct DiskPool<C: Cpu> {
-    workers: Mutex<Vec<DiskWorker<C>>>,
-    next: AtomicUsize,
-    limit: usize,
-    marker: std::marker::PhantomData<fn() -> C>,
-    closed: AtomicBool,
+impl<C: Cpu> disk_queue::Work for DiskJob<C> {
+    fn run(self) {
+        DiskJob::run(self);
+    }
+    fn fail(self) {
+        DiskJob::fail(self);
+    }
+    fn may_run_inline(&self) -> bool {
+        !matches!(self, DiskJob::Console(_) | DiskJob::Host(..))
+    }
 }
+struct DiskPool<C: Cpu>(disk_queue::Queue<DiskJob<C>>);
 impl<C: Cpu> DiskPool<C> {
     fn submit(&self, job: DiskJob<C>) {
-        let mut workers = self.workers.lock().unwrap();
-        if self.closed.load(Ordering::Relaxed) {
-            drop(workers);
-            job.fail();
-            return;
-        }
-        // The existing lazy pool keeps at most two host workers. Ordinary
-        // requests and bounded ring submissions share these same queues.
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.limit;
-        if index >= workers.len() {
-            let (send, receive) = mpsc::channel::<DiskJob<C>>();
-            if let Ok(join) = thread::Builder::new()
-                .name("trames-disk".into())
-                .spawn(move || {
-                    while let Ok(work) = receive.recv() {
-                        work.run();
-                    }
-                })
-            {
-                workers.push(DiskWorker { send, join });
-            }
-        }
-        let send = workers.get(index).map(|worker| worker.send.clone());
-        drop(workers);
-        let job = if let Some(send) = send {
-            match send.send(job) {
-                Ok(()) => return,
-                Err(error) => error.0,
-            }
-        } else {
-            job
-        };
-        // Thread resource failure preserves one execution and one completion.
-        // A host transport must not fall back to a blocking call on its poller.
-        if matches!(job, DiskJob::Console(_) | DiskJob::Host(..)) {
-            job.fail();
-        } else {
-            job.run();
-        }
+        self.0.submit(job);
     }
-
     fn shutdown(&self) {
-        let workers = {
-            let mut workers = self.workers.lock().unwrap();
-            self.closed.store(true, Ordering::Relaxed);
-            std::mem::take(&mut *workers)
-        };
-        for worker in workers {
-            drop(worker.send);
-            let _ = worker.join.join();
-        }
+        self.0.shutdown();
     }
 }
 impl<C: Cpu> trames_linux::FileExecutor for DiskPool<C> {
@@ -418,13 +374,15 @@ impl<C: Cpu> Pool<C> {
             streams: trames_accel::streams::Shared::default(),
             workers: Arc::new((0..count).map(|_| Mutex::new(None)).collect()),
             closed: Arc::new(AtomicBool::new(false)),
-            disk: Arc::new(DiskPool {
-                workers: Mutex::new(Vec::new()),
-                next: AtomicUsize::new(0),
-                limit: count.clamp(1, 2),
-                marker: std::marker::PhantomData,
-                closed: AtomicBool::new(false),
-            }),
+            // At most three synchronous Windows standard-handle operations
+            // can wait independently. Keep the original two file-work slots
+            // available in this same lazy pool; never create a console pump.
+            // Workers start only for actual outstanding operations.
+            disk: Arc::new(DiskPool(disk_queue::Queue::new(if cfg!(windows) {
+                5
+            } else {
+                count.clamp(1, 2)
+            }))),
             send,
             receive,
             active: Arc::new(AtomicUsize::new(0)),
