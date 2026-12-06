@@ -19,7 +19,9 @@ impl ImageFile {
     pub(super) fn image(&self) -> Arc<dyn Image> {
         self.image.clone()
     }
-    pub(super) fn export(&self) -> io::Result<(std::os::fd::OwnedFd, trames_shared::ExportLease)> {
+    pub(super) fn export(
+        &self,
+    ) -> io::Result<(trames_platform::fd::OwnedFd, trames_shared::ExportLease)> {
         if self.export.get().is_none() {
             let marker = trames_shared::SharedFile::anonymous()?;
             marker.attach(trames_graphics::ImageAttachment(self.image.clone()))?;

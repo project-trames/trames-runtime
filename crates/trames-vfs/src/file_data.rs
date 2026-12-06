@@ -2,12 +2,13 @@
 //! Plain file bytes are shared independently of namespace and mapping owners.
 use super::*;
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize},
     Mutex, RwLock,
 };
 use storage::{DiskObject, Timestamp};
+use trames_platform::fs::FileExt;
 mod projection_caps;
 pub(super) use projection_caps::{PreparedCaps, PublishedCaps};
 #[cfg(test)]
@@ -411,6 +412,16 @@ impl PlainFile {
                 None => std::fs::symlink_metadata(&backing.path),
             };
             return Ok(metadata.map_err(storage::host_errno)?.blocks());
+        }
+        #[cfg(windows)]
+        if let Some(backing) = &self.backing {
+            let file = match backing.cached_file() {
+                Some(file) => file,
+                None => backing.file(false)?,
+            };
+            return Ok(trames_platform::file_allocated_bytes(&file)
+                .map_err(storage::host_errno)?
+                .div_ceil(512));
         }
         if self.tmpfs {
             if let Bytes::Tmpfs(file) = &*self.bytes.read().unwrap() {
@@ -868,7 +879,7 @@ impl PlainFile {
     }
     pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
         if let Bytes::Disk(d) = &*self.bytes.read().unwrap() {
-            storage::sync_backing_range(d.open(false)?.as_ref(), offset, length, flags)?;
+            storage::sync_backing_range(d.open(cfg!(windows))?.as_ref(), offset, length, flags)?;
         }
         Ok(())
     }
@@ -955,15 +966,7 @@ impl Bytes {
                 let start = out.len();
                 out.try_reserve_exact(count).map_err(|_| Errno(12))?;
                 out.resize(start + count, 0);
-                #[cfg(unix)]
                 let result = file.read_at(&mut out[start..], offset);
-                #[cfg(not(unix))]
-                let result = (|| {
-                    use std::io::{Read, Seek};
-                    let mut file = file;
-                    file.seek(std::io::SeekFrom::Start(offset))?;
-                    file.read(&mut out[start..])
-                })();
                 match cgroup::complete_io(permit, result).map_err(storage::host_errno) {
                     Ok(n) => {
                         out.truncate(start + n);
@@ -1014,15 +1017,7 @@ impl Bytes {
                 } else {
                     None
                 };
-                #[cfg(unix)]
                 let result = file.write_at(bytes, offset);
-                #[cfg(not(unix))]
-                let result = (|| {
-                    use std::io::{Seek, Write};
-                    let mut file = file;
-                    file.seek(std::io::SeekFrom::Start(offset))?;
-                    file.write(bytes)
-                })();
                 let n = cgroup::complete_io(permit, result).map_err(storage::host_errno)?;
                 d.length = d.length.max(offset + n as u64);
                 Ok(n)

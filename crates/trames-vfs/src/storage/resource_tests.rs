@@ -308,7 +308,7 @@ fn a_capability_rollback_wait_retains_the_original_error_and_does_not_republish_
     std::fs::rename(saved, &manifest).unwrap();
     write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 wiops=max");
     write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 wiops=1");
-    assert_eq!(finish(work), Err(Errno(5)));
+    assert_eq!(finish(work), Err(Errno(if cfg!(windows) { 13 } else { 5 })));
     assert_eq!(
         v.get_xattr(fd as i32, None, true, file_caps::NAME).unwrap(),
         old

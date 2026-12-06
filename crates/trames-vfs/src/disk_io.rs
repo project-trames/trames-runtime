@@ -2,8 +2,7 @@
 //! Coordinator capabilities and Send-only host work are deliberately distinct.
 use super::*;
 use std::fs::File;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use trames_platform::fs::FileExt;
 
 /// Worker-local, bounded host handles. Weak identities neither retain an
 /// unlinked object nor keep a store locked after its last guest/job reference.
@@ -69,7 +68,7 @@ pub struct DiskSyncJob {
 }
 impl DiskSyncJob {
     pub fn run(self) -> Result<()> {
-        let file = self.backing.open(false)?;
+        let file = self.backing.open(cfg!(windows))?;
         if self.data_only {
             file.sync_data()
         } else {
@@ -96,18 +95,9 @@ impl DiskReadJob {
             .try_reserve_exact(self.count.saturating_sub(bytes.len()))
             .map_err(|_| Errno(12))?;
         bytes.resize(self.count, 0);
-        #[cfg(unix)]
         let count = file
             .read_at(&mut bytes, self.offset)
             .map_err(storage::host_errno)?;
-        #[cfg(not(unix))]
-        let count = {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = file;
-            file.seek(SeekFrom::Start(self.offset))
-                .map_err(storage::host_errno)?;
-            file.read(&mut bytes).map_err(storage::host_errno)?
-        };
         bytes.truncate(count);
         Ok(bytes)
     }

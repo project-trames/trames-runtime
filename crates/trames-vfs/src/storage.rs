@@ -187,11 +187,25 @@ pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Resul
         // SAFETY: F_PREALLOCATE takes a mutable fstore_t on this retained FD.
         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut request) }
     };
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    let result = {
-        let _ = (file, offset, end);
-        return Err(Errno(95));
-    };
+    #[cfg(windows)]
+    {
+        let _ = offset;
+        trames_platform::reserve_file(file, end).map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                Errno(95)
+            } else {
+                host_errno(error)
+            }
+        })?;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    )))]
+    return Err(Errno(95));
+    #[cfg(unix)]
     if result < 0 {
         return Err(host_errno(io::Error::last_os_error()));
     }
@@ -246,7 +260,7 @@ impl DiskObject {
         self.backing.file(write)
     }
     pub(super) fn sync_content(&self, data_only: bool) -> Result<()> {
-        let file = self.open(false)?;
+        let file = self.open(cfg!(windows))?;
         if data_only {
             file.sync_data()
         } else {
@@ -261,7 +275,11 @@ impl DiskObject {
 impl DiskBacking {
     pub(super) fn sync_caps(&self) -> Result<()> {
         if self.dirty.load(Ordering::Relaxed) & 2 != 0 {
-            match File::open(self.path.with_extension("cap")) {
+            match OpenOptions::new()
+                .read(true)
+                .write(cfg!(windows))
+                .open(self.path.with_extension("cap"))
+            {
                 Ok(file) => file.sync_all().map_err(host_errno)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(host_errno(error)),
@@ -347,6 +365,11 @@ impl DiskBacking {
         options.custom_flags(0x20000); // O_NOFOLLOW
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         options.custom_flags(0x100); // O_NOFOLLOW
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
         let file = options.open(&self.path).map_err(host_errno)?;
         if !file.metadata().map_err(host_errno)?.is_file() {
             return Err(Errno(22));
@@ -830,6 +853,14 @@ fn regular(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn sync_host_directory(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return trames_platform::fs::sync_directory(path).map_err(host_errno);
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(host_errno)
+}
 impl DiskStore {
     fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Arc<Self>> {
         let mut builder = fs::DirBuilder::new();
@@ -938,6 +969,8 @@ impl DiskStore {
             }
             Err(error) => return Err(host_errno(error)),
         };
+        #[cfg(windows)]
+        trames_platform::mark_sparse(&file).map_err(host_errno)?;
         let file = Arc::new(file);
         *self.newborn.lock().unwrap() = Some((inode, file.clone()));
         self.objects_generation.fetch_add(1, Ordering::Relaxed);
@@ -1002,9 +1035,7 @@ impl DiskStore {
         if self.objects_synced.load(Ordering::Relaxed) < generation {
             #[cfg(test)]
             self.sync_trace.lock().unwrap().push("objects");
-            File::open(self.root.join("objects"))
-                .and_then(|f| f.sync_all())
-                .map_err(host_errno)?;
+            sync_host_directory(&self.root.join("objects"))?;
             self.objects_synced.fetch_max(generation, Ordering::Relaxed);
         }
         Ok(())
@@ -1048,9 +1079,7 @@ impl DiskStore {
                 return Err(Errno(5));
             }
         }
-        File::open(&self.root)
-            .and_then(|f| f.sync_all())
-            .map_err(host_errno)?;
+        sync_host_directory(&self.root)?;
         self.directory_synced
             .fetch_max(generation, Ordering::Relaxed);
         Ok(())
@@ -1129,9 +1158,7 @@ impl DiskStore {
                 fs::remove_file(path).map_err(host_errno)?;
             }
             // Rollback may make old inode numbers available again.
-            File::open(self.root.join("objects"))
-                .and_then(|f| f.sync_all())
-                .map_err(host_errno)?;
+            sync_host_directory(&self.root.join("objects"))?;
         }
         let tmp = self.root.join("manifest.new");
         if tmp.try_exists().map_err(host_errno)? {

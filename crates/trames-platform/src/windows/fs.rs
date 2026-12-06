@@ -51,3 +51,16 @@ impl OpenOptionsExt for OpenOptions {
         self
     }
 }
+
+/// Windows requires a directory handle with write-data access for a real
+/// FlushFileBuffers barrier. Ordinary File::open rejects directories entirely.
+pub fn sync_directory(path: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .sync_all()
+}

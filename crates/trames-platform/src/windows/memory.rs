@@ -56,6 +56,76 @@ pub fn mark_sparse(file: &File) -> io::Result<()> {
     }
     Ok(())
 }
+pub fn file_allocated_bytes(file: &File) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+    let mut info = FILE_STANDARD_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    u64::try_from(info.AllocationSize).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+/// Reserve backing space without changing EOF or releasing an earlier extent.
+/// The caller holds the original file's byte/extent guard, as on Unix.
+pub fn reserve_file(file: &File, end: u64) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAllocationInfo, FileStandardInfo, GetFileInformationByHandleEx,
+        SetFileInformationByHandle, FILE_ALLOCATION_INFO, FILE_STANDARD_INFO,
+    };
+    let end = i64::try_from(end).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut attributes = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // NTFS accepts FileAllocationInfo on a sparse file without reserving any
+    // physical space. Never report a Linux KEEP_SIZE reservation for that no-op.
+    if attributes.dwFileAttributes
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE
+        != 0
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: retained writable file and exact initialized SDK buffers.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if info.AllocationSize >= end || info.EndOfFile >= end {
+        return Ok(());
+    }
+    let allocation = FILE_ALLOCATION_INFO {
+        AllocationSize: end,
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileAllocationInfo,
+            (&raw const allocation).cast(),
+            std::mem::size_of_val(&allocation) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 pub fn file_length(file: super::fd::BorrowedFd<'_>) -> io::Result<u64> {
     use super::fd::AsRawFd;
     let mut size = 0i64;

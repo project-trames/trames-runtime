@@ -43,6 +43,67 @@ fn original_file_identity_and_bytes_survive_handle_close_and_another_file() {
     std::fs::remove_file(other).unwrap();
 }
 #[test]
+fn reserve_backing_preserves_eof_bytes_and_larger_extents() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+    let (mut backing, path) = file();
+    backing.write_all(b"unchanged").unwrap();
+    reserve_file(&backing, 65536).unwrap();
+    let mut info = FILE_STANDARD_INFO::default();
+    assert_ne!(
+        unsafe {
+            GetFileInformationByHandleEx(
+                backing.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        },
+        0
+    );
+    assert!(info.AllocationSize >= 65536);
+    assert_eq!(info.EndOfFile, 9);
+    reserve_file(&backing, 4).unwrap();
+    let mut info_after = FILE_STANDARD_INFO::default();
+    assert_ne!(
+        unsafe {
+            GetFileInformationByHandleEx(
+                backing.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut info_after).cast(),
+                std::mem::size_of_val(&info_after) as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(info_after.AllocationSize, info.AllocationSize);
+    assert_eq!(backing.metadata().unwrap().len(), 9);
+    let mut bytes = [0; 9];
+    fs::FileExt::read_exact_at(&backing, &mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"unchanged");
+    assert_eq!(
+        reserve_file(&backing, u64::MAX).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    drop(backing);
+    std::fs::remove_file(path).unwrap();
+}
+#[test]
+fn sparse_file_reservation_rejects_native_noop_without_growing_eof() {
+    let (backing, path) = file();
+    mark_sparse(&backing).unwrap();
+    assert_eq!(
+        reserve_file(&backing, 65536).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(file_allocated_bytes(&backing).unwrap(), 0);
+    assert_eq!(backing.metadata().unwrap().len(), 0);
+    drop(backing);
+    std::fs::remove_file(path).unwrap();
+}
+#[test]
 fn mapped_original_files_alias_bytes_and_disjoint_placeholder_views() {
     let (left, path) = file();
     let (right, other) = file();

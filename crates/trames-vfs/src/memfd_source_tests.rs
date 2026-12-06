@@ -32,7 +32,7 @@ fn native_memfd_creation_reserves_original_inode_and_fd_without_holding_fs_lock(
                 if panic {
                     panic!("native allocation unwind");
                 }
-                Err(std::io::Error::from_raw_os_error(13))
+                Err(std::io::ErrorKind::PermissionDenied.into())
             })
         }));
         if panic {

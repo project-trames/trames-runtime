@@ -216,7 +216,7 @@ impl State {
             return;
         };
         if continuous < boot.deadline {
-            if continuous >= boot.armed {
+            if continuous >= boot.armed || boot.needs_rearm() {
                 boot.drain();
                 boot.arm(boot.deadline - continuous)
                     .expect("rearm original native boottime timer");
@@ -418,7 +418,7 @@ mod tests {
 #[cfg(test)]
 mod sleep_tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use trames_platform::fd::AsRawFd;
     #[test]
     fn sleep_elapsed_expires_boottime_and_preserves_periodic_phase_without_advancing_monotonic() {
         let now = Instant::now();
@@ -457,12 +457,26 @@ mod sleep_tests {
             Some(Instant::now() + Duration::from_millis(5)),
         )));
         let fd = timer.native_fds().pop().unwrap();
-        let mut poll = libc::pollfd {
+        let mut poll = trames_platform::pollfd {
             fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
+            events: trames_platform::POLLIN,
             revents: 0,
         };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
-        assert_eq!(timer.read(8).unwrap(), 1u64.to_le_bytes());
+        let end = Instant::now() + Duration::from_secs(1);
+        loop {
+            assert!(
+                Instant::now() < end,
+                "native timer never reached its precise target"
+            );
+            assert_eq!(unsafe { trames_platform::poll(&mut poll, 1, 1000) }, 1);
+            match timer.read(8) {
+                Ok(bytes) => {
+                    assert_eq!(bytes, 1u64.to_le_bytes());
+                    break;
+                }
+                Err(Errno(11)) => continue, // native timer can wake before its precise target
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

@@ -56,7 +56,16 @@ pub fn continuous() -> Duration {
         );
         Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    {
+        trames_platform::continuous_time()
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        windows
+    )))]
     {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         START.get_or_init(Instant::now).elapsed()

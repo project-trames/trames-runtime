@@ -2,10 +2,8 @@
 //! Event-driven shared adapters between guest AF_UNIX and native services.
 //! Native threads receive only bytes, owned host FDs and host resource leases.
 use super::*;
-use std::{
-    io::{self, Read, Write},
-    os::fd::OwnedFd,
-};
+use std::io::{self, Read, Write};
+use trames_platform::fd::OwnedFd;
 use trames_shared::{NativeSocket, SharedFile, MAX_BYTES_OUT, MAX_FDS_OUT};
 use trames_wayland::Server;
 
@@ -126,7 +124,7 @@ impl PipeRelay {
             guest: PipeEndpoint::anonymous(pipe.data, to_native, !to_native),
             _metadata: metadata,
             to_native,
-            interest: Interest { subscription: None },
+            interest: Interest::default(),
             subscription: None,
         }
     }
@@ -189,11 +187,16 @@ pub(crate) struct Services {
     server: Server,
     importer: Importer,
     log: Arc<kernel_log::KernelLog>,
+    #[cfg(unix)]
     events: Arc<HostEvents>,
+    #[cfg(windows)]
+    events: std::sync::Mutex<(Arc<HostEvents>, bool)>,
     signal: Arc<IoSignal>,
+    #[cfg(unix)]
     host_signal: Arc<IoSignal>,
     accepting: std::sync::Mutex<()>,
     registry: std::sync::Mutex<Registry>,
+    #[cfg(unix)]
     executor: std::sync::Mutex<Option<(Arc<HostEvents>, HostSubscription)>>,
 }
 #[derive(Clone)]
@@ -210,18 +213,26 @@ struct Bridge {
     _guest: IoSubscription,
     state: std::sync::Mutex<Option<Connection>>,
 }
+#[derive(Default)]
 struct Interest {
     subscription: Option<HostSubscription>,
+    #[cfg(windows)]
+    events: std::sync::Weak<HostEvents>,
 }
 impl Interest {
     fn update(
         &mut self,
         needed: bool,
-        fd: impl std::os::fd::AsFd,
+        fd: impl trames_platform::fd::AsFd,
         write: bool,
         events: &Arc<HostEvents>,
         signal: &Arc<IoSignal>,
     ) -> Result<()> {
+        #[cfg(windows)]
+        if !std::sync::Weak::ptr_eq(&self.events, &Arc::downgrade(events)) {
+            self.subscription = None;
+            self.events = Arc::downgrade(events);
+        }
         if !needed {
             self.subscription = None;
         } else if let Some(subscription) = &self.subscription {
@@ -304,11 +315,16 @@ impl Services {
                 ids: vfs.next_open.clone(),
             },
             log: vfs.kernel_log.clone(),
+            #[cfg(unix)]
             events,
+            #[cfg(windows)]
+            events: std::sync::Mutex::new((events, false)),
             signal: IoSignal::new(0, me.clone()),
+            #[cfg(unix)]
             host_signal: IoSignal::new(1, me.clone()),
             accepting: std::sync::Mutex::new(()),
             registry: std::sync::Mutex::default(),
+            #[cfg(unix)]
             executor: std::sync::Mutex::default(),
         }))
     }
@@ -386,7 +402,31 @@ impl Services {
         };
         drop(retired);
     }
+    fn events(&self) -> Arc<HostEvents> {
+        #[cfg(unix)]
+        {
+            self.events.clone()
+        }
+        #[cfg(windows)]
+        {
+            self.events.lock().unwrap().0.clone()
+        }
+    }
     fn dispatch(&self) {
+        #[cfg(windows)]
+        {
+            // The elected idle executor owns the attached IOCP wait. Before
+            // attachment, explicit callers can still drive the private queue.
+            let events = {
+                let events = self.events.lock().unwrap();
+                if events.1 {
+                    return;
+                }
+                events.0.clone()
+            };
+            let _ = events.wait(Some(std::time::Instant::now()));
+        }
+        #[cfg(unix)]
         let _ = self.events.wait(Some(std::time::Instant::now()));
     }
 }
@@ -396,7 +436,9 @@ impl IoWake for Services {
             if let Some(me) = self.me.upgrade() {
                 me.accept();
             }
-        } else {
+        }
+        #[cfg(unix)]
+        if !Arc::ptr_eq(signal, &self.signal) {
             self.host_signal.reset();
             self.dispatch();
             if let Some((_, subscription)) = self.executor.lock().unwrap().as_ref() {
@@ -406,6 +448,7 @@ impl IoWake for Services {
     }
 }
 impl trames_shared::ReadinessDriver for Services {
+    #[cfg(unix)]
     fn attach(&self, events: Arc<HostEvents>) -> io::Result<()> {
         let mut executor = self.executor.lock().unwrap();
         if executor
@@ -418,6 +461,24 @@ impl trames_shared::ReadinessDriver for Services {
         let previous = executor.replace((events, subscription));
         drop(executor);
         drop(previous);
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn attach(&self, events: Arc<HostEvents>) -> io::Result<()> {
+        {
+            let mut current = self.events.lock().unwrap();
+            if current.1 && Arc::ptr_eq(&current.0, &events) {
+                return Ok(());
+            }
+            *current = (events, true);
+        }
+        // IOCPs cannot be nested. Re-register actual resources directly in the
+        // existing executor. A concurrently pumping bridge observes the signal
+        // on its deciding retry, including subscriptions made during this swap.
+        let bridges = self.registry.lock().unwrap().connections.clone();
+        for bridge in bridges {
+            bridge.signal.notify();
+        }
         Ok(())
     }
 }
@@ -449,8 +510,8 @@ impl Bridge {
                     command_wait: None,
                     exports: Vec::new(),
                     relays: Vec::new(),
-                    read: Interest { subscription: None },
-                    write: Interest { subscription: None },
+                    read: Interest::default(),
+                    write: Interest::default(),
                 })),
             }
         });
@@ -701,18 +762,19 @@ impl Connection {
                 Err(e) => return Err(e),
             }
         }
+        let events = services.events();
         self.read.update(
             self.incoming.is_none(),
             &self.native,
             false,
-            &services.events,
+            &events,
             signal,
         )?;
         self.write.update(
             self.outgoing.as_ref().is_some_and(|p| p.registered),
             &self.native,
             true,
-            &services.events,
+            &events,
             signal,
         )?;
         for relay in &mut self.relays {
@@ -732,13 +794,9 @@ impl Connection {
                 pipe.write_room() != 0
             };
             drop(pipe);
-            relay.interest.update(
-                needed,
-                &relay.host,
-                relay.to_native,
-                &services.events,
-                signal,
-            )?;
+            relay
+                .interest
+                .update(needed, &relay.host, relay.to_native, &events, signal)?;
         }
         Ok(progress)
     }
@@ -879,6 +937,7 @@ impl Vfs {
     pub fn wayland_connection(&self, fd: u32) -> Result<WaylandGrant> {
         self.wayland_auth().resolve(fd)
     }
+    #[cfg(unix)]
     pub fn native_service_event_fd(&self) -> Option<HostFd> {
         self.native_services
             .borrow()
@@ -983,7 +1042,7 @@ mod tests {
         let [guest, adapter] = vfs.socketpair(1, 1 | O_NONBLOCK, 0).unwrap();
         let local = vfs.local_socket(adapter).unwrap().unwrap().core.clone();
         vfs.close(adapter).unwrap();
-        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (socket, peer) = trames_platform::unix_net::UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
         let bridge = Bridge::new(services, local, 1, false, (0, 0), socket.into());
@@ -1055,7 +1114,14 @@ mod tests {
             signals[i].reset();
             native.send_msg(&[i as u8 + 10; 64], &[]).unwrap();
         }
-        wait_executor(&executor);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while signals.iter().any(|signal| !signal.ready()) {
+            assert!(
+                std::time::Instant::now() < end,
+                "a native bridge lost readiness"
+            );
+            wait_executor(&executor);
+        }
         for (i, (_, io, _, _)) in connections.iter().enumerate() {
             assert!(signals[i].ready());
             assert_eq!(io.read(64).unwrap(), vec![i as u8 + 10; 64]);
@@ -1143,8 +1209,36 @@ mod tests {
         assert!(services.registry.lock().unwrap().connections.is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_bridge_moves_actual_sources_to_the_existing_executor() {
+        use trames_shared::ReadinessDriver;
+        let mut vfs = Vfs::default();
+        let services = Services::new(&vfs, Server::new().unwrap()).unwrap();
+        let (fd, _, native) = test_bridge(&mut vfs, &services);
+        let io = vfs.direct_descriptors().get(fd).unwrap().clone();
+        let (first, target) = executor();
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let _subscriptions = io.subscribe(&signal);
+        assert!(Arc::ptr_eq(&services.events(), &first.events));
+        let (next, _) = executor();
+        services.attach(next.events.clone()).unwrap();
+        signal.reset();
+        native
+            .send_msg(b"retained original connection", &[])
+            .unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !signal.ready() {
+            assert!(std::time::Instant::now() < end);
+            wait_executor(&next);
+        }
+        assert_eq!(io.read(64).unwrap(), b"retained original connection");
+        assert!(Arc::ptr_eq(&services.events(), &next.events));
+    }
+
     #[test]
     fn native_bridge_rearms_real_backpressure_in_both_directions() {
+        #[cfg(unix)]
         use std::os::fd::AsRawFd;
         let mut vfs = Vfs::default();
         let services = Services::new(&vfs, Server::new().unwrap()).unwrap();
@@ -1153,23 +1247,41 @@ mod tests {
         let (executor, target) = executor();
         let signal = IoSignal::new(1, Arc::downgrade(&target));
         let _subscriptions = io.subscribe(&signal);
-        let size = 4096i32;
-        let state = bridge.state.lock().unwrap();
-        // SAFETY: scoped integer socket option on the live retained socket.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    state.as_ref().unwrap().native.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&size as *const i32).cast(),
-                    std::mem::size_of_val(&size) as _,
-                )
-            },
-            0
-        );
-        drop(state);
+        #[cfg(unix)]
+        {
+            let size = 4096i32;
+            let state = bridge.state.lock().unwrap();
+            // SAFETY: scoped integer socket option on the live retained socket.
+            assert_eq!(
+                unsafe {
+                    libc::setsockopt(
+                        state.as_ref().unwrap().native.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&size as *const i32).cast(),
+                        std::mem::size_of_val(&size) as _,
+                    )
+                },
+                0
+            );
+            drop(state);
+        }
+        let mut prefix = Vec::new();
+        #[cfg(windows)]
+        {
+            // The native capability channel is larger than a typical Unix
+            // SO_SNDBUF. Fill the real channel before testing guest backpressure.
+            let state = bridge.state.lock().unwrap();
+            loop {
+                match state.as_ref().unwrap().native.send_msg(&[0x4a; 4096], &[]) {
+                    Ok(n) => prefix.extend(std::iter::repeat_n(0x4a, n)),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
         let payload: Vec<_> = (0..PIPE_CAPACITY).map(|i| i as u8).collect();
+        prefix.extend_from_slice(&payload);
         assert_eq!(io.write(&payload), Ok(payload.len()));
         assert!(bridge
             .state
@@ -1182,7 +1294,7 @@ mod tests {
         let mut received = Vec::new();
         let mut bytes = [0; MAX_BYTES_OUT];
         let mut rights = VecDeque::new();
-        while received.len() < payload.len() {
+        while received.len() < prefix.len() {
             loop {
                 match native.rcv_msg(&mut bytes, &mut rights) {
                     Ok(n) => {
@@ -1193,11 +1305,11 @@ mod tests {
                     other => panic!("{other:?}"),
                 }
             }
-            if received.len() < payload.len() {
+            if received.len() < prefix.len() {
                 wait_executor(&executor);
             }
         }
-        assert_eq!(received, payload);
+        assert_eq!(received, prefix);
         // A full guest queue suppresses native read interest. Draining it on a
         // guest worker resumes the retained original packet before reading more.
         let packet = [0x6d; MAX_BYTES_OUT];

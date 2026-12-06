@@ -331,7 +331,7 @@ fn a_real_manifest_rename_error_restores_projected_sidecars_without_another_budg
     std::fs::rename(store.0.join("manifest"), store.0.join("manifest.saved")).unwrap();
     std::fs::create_dir(store.0.join("manifest")).unwrap();
     wave(&mut v);
-    assert_eq!(finish(work), Err(Errno(5)));
+    assert_eq!(finish(work), Err(Errno(if cfg!(windows) { 13 } else { 5 })));
     for ((node, path), bytes) in nodes.iter().zip(&paths).zip(original) {
         assert_eq!(cap_root(node), Some(0));
         assert_eq!(std::fs::read(path).unwrap(), bytes);

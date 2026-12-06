@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A sleep-aware native wait FD, consumed by the existing event hub/executors.
 use crate::{Errno, HostFd, Result};
-use std::{
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+use trames_platform::fd::AsFd;
+#[cfg(unix)]
+use trames_platform::fd::{AsRawFd, FromRawFd, OwnedFd};
 pub struct BootTimer {
     pub deadline: Duration,
     pub armed: Duration,
+    #[cfg(unix)]
     fd: OwnedFd,
+    #[cfg(windows)]
+    native: trames_platform::SleepTimer,
 }
 impl BootTimer {
+    #[cfg(unix)]
     pub fn new(deadline: Instant) -> Result<Self> {
         #[cfg(target_vendor = "apple")]
         let raw = unsafe { libc::kqueue() };
@@ -39,14 +43,46 @@ impl BootTimer {
         timer.arm(delay)?;
         Ok(timer)
     }
+    #[cfg(windows)]
+    pub fn new(deadline: Instant) -> Result<Self> {
+        let delay = deadline.saturating_duration_since(Instant::now());
+        let mut timer = Self {
+            deadline: trames_shared::boottime::continuous()
+                .checked_add(delay)
+                .ok_or(Errno(22))?,
+            armed: Duration::ZERO,
+            native: trames_platform::SleepTimer::new().map_err(|_| Errno(5))?,
+        };
+        timer.arm(delay)?;
+        Ok(timer)
+    }
     pub fn fd(&self) -> Option<HostFd> {
-        self.fd.as_fd().try_clone_to_owned().ok().map(Into::into)
+        #[cfg(unix)]
+        {
+            self.fd.as_fd().try_clone_to_owned().ok().map(Into::into)
+        }
+        #[cfg(windows)]
+        {
+            self.native
+                .as_fd()
+                .try_clone_to_owned()
+                .ok()
+                .map(|fd| HostFd::retained(fd, self.native.lease()))
+        }
+    }
+    pub fn needs_rearm(&self) -> bool {
+        #[cfg(windows)]
+        return self.native.needs_rearm();
+        #[cfg(unix)]
+        false
     }
     pub fn arm(&mut self, delay: Duration) -> Result<()> {
         let delay = delay
             .max(Duration::from_nanos(1))
             .min(Duration::from_nanos(i64::MAX as u64));
         self.armed = trames_shared::boottime::continuous() + delay;
+        #[cfg(windows)]
+        self.native.arm(self.armed).map_err(|_| Errno(5))?;
         #[cfg(target_vendor = "apple")]
         {
             // NOTE_MACH_CONTINUOUS_TIME applies to relative timers as well;
@@ -93,6 +129,10 @@ impl BootTimer {
         Ok(())
     }
     pub fn drain(&self) {
+        #[cfg(windows)]
+        {
+            let _ = self.native.drain();
+        }
         #[cfg(target_vendor = "apple")]
         unsafe {
             let mut event: libc::kevent = std::mem::zeroed();

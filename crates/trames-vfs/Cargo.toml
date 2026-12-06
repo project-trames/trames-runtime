@@ -18,6 +18,7 @@ name = "vfs-hostfs-probe"
 required-features = ["hostfs"]
 
 [dependencies]
+trames-platform = { path = "../trames-platform" }
 trames-graphics = { path = "../trames-graphics" }
 trames-wayland = { path = "../trames-wayland" }
 trames-shared = { path = "../trames-shared" }

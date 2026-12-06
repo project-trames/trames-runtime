@@ -12,11 +12,16 @@ mod native_pipe;
 pub mod network;
 mod peer_close;
 pub mod socket_events;
+mod timer;
+pub use timer::{continuous_time, SleepTimer};
 pub mod unix_net;
 pub use native_pipe::NativePipe;
 pub use peer_close::PeerClose;
 pub mod poller;
-pub use memory::{file_key, file_length, mark_sparse, page_size, zero_file_range, Mapping};
+pub use memory::{
+    file_allocated_bytes, file_key, file_length, mark_sparse, page_size, reserve_file,
+    zero_file_range, Mapping,
+};
 pub use poller::{nfds_t, poll, pollfd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI};
 pub use system_libc::*;
 // Logical protection bits consumed by shared software-view metadata. Native

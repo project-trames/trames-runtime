@@ -429,7 +429,7 @@ fn syncfs_uses_the_descriptor_filesystem_even_in_another_root_context() {
             original,
             FileCommand::SyncFilesystem
         )),
-        Err(Errno(5))
+        Err(Errno(if cfg!(windows) { 13 } else { 5 }))
     );
     drop((v, other));
     std::fs::remove_dir_all(directory).unwrap();
