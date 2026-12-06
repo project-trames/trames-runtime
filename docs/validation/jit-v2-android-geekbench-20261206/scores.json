@@ -1,0 +1,79 @@
+{
+  "runtime": "4c6815170a2215a920bbb2af70bbaa77e6875506",
+  "product_pin": "e3c3682ba8702abdea14871b50dc451ac5045fbe",
+  "browser_url": "https://browser.geekbench.com/v6/cpu/19565110",
+  "single_core": 638,
+  "multi_core": 984,
+  "guest_cpus": 6,
+  "guest_memory_mib": 4096,
+  "device": "moto X40 / SM8550",
+  "version": "Geekbench 6.7.1 Preview for Linux AArch64",
+  "workloads": {
+    "File Compression": {
+      "single_core": 573,
+      "multi_core": 650
+    },
+    "Navigation": {
+      "single_core": 629,
+      "multi_core": 914
+    },
+    "HTML5 Browser": {
+      "single_core": 582,
+      "multi_core": 1453
+    },
+    "PDF Renderer": {
+      "single_core": 460,
+      "multi_core": 445
+    },
+    "Photo Library": {
+      "single_core": 720,
+      "multi_core": 1242
+    },
+    "Clang": {
+      "single_core": 412,
+      "multi_core": 743
+    },
+    "Text Processing": {
+      "single_core": 454,
+      "multi_core": 386
+    },
+    "Asset Compression": {
+      "single_core": 766,
+      "multi_core": 1694
+    },
+    "Object Detection": {
+      "single_core": 754,
+      "multi_core": 984
+    },
+    "Background Blur": {
+      "single_core": 658,
+      "multi_core": 988
+    },
+    "Horizon Detection": {
+      "single_core": 1086,
+      "multi_core": 2242
+    },
+    "Object Remover": {
+      "single_core": 753,
+      "multi_core": 1534
+    },
+    "HDR": {
+      "single_core": 806,
+      "multi_core": 1733
+    },
+    "Photo Filter": {
+      "single_core": 598,
+      "multi_core": 300
+    },
+    "Ray Tracer": {
+      "single_core": 906,
+      "multi_core": 2472
+    },
+    "Structure from Motion": {
+      "single_core": 614,
+      "multi_core": 1390
+    }
+  },
+  "official_result_readback": "2026-12-06 Asia/Hong_Kong; complete official in-app browser table",
+  "native_android_reference": null
+}

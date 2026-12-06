@@ -65,8 +65,91 @@ large teardown test is separately recorded above.
 
 ## Complete run after the fix
 
-The ordinary six-core run will be retried after publishing the validated code.
-Results, VMA samples, exact source/APK hashes and complete redacted transcripts
-will be recorded here. No successful full phone score is claimed yet.
+The first run of Runtime `4c681517` completed all 32 computation stages without
+ENOMEM, with sampled VMA maximum **13646**, but upload failed: libcurl error 6,
+`browser.geekbench.com` could not resolve. It exited 255 and produced no official
+score. The imported image retained its custom Cloudflare resolver configuration
+(1.1.1.1/1.0.0.1), which was inaccessible from this guest on the current network.
+The application correctly preserved this custom configuration. The original
+resolver bytes remain in `/etc/resolv.conf.before-android-bench`.
 
-[Source hashes and evidence](jit-v2-android-geekbench-20261206/receipt.json).
+For this isolated test environment, the harness now explicitly sets the Runtime
+host DNS endpoint **169.254.0.53**, verifies guest A/AAAA resolution before timing,
+and checks host HTTPS connectivity. The HTTPS preflight returns **200**. Both
+DNS and guest HTTP routing were checked separately. Runtime networking code and
+system-wide Android network settings are unchanged. The official Preview rejects
+`--save` as Pro-only; no result file was retained, so a full rerun was necessary.
+
+The final ordinary run **passes all 32 stages**, reports
+**`ANDROID_GEEKBENCH_DONE:0`**, guest exit codes **[0,0]** and Android
+**RESULT_OK / INSTRUMENTATION_CODE -1**, restores the original manifest and
+uploads successfully. The complete official score table was read back from
+[Geekbench Browser](https://browser.geekbench.com/v6/cpu/19565110).
+
+- **Single-core 638 / multi-core 984**.
+- Wall time **972.576 s (16 min 12.576 s)**, including final upload.
+- Guest-reported user/system **2493.449 / 0 s** use emulated getrusage accounting;
+  the zero is not a claim of zero host kernel CPU cost.
+- One-minute VMA samples peak at **18898**, versus **60483** sampled before the
+  BTI fix. These are sampled high values, not exact continuous peaks.
+- Non-debuggable App UID **10230**, six guest CPUs and 4096 MiB throughout.
+- No profiler, tracing, debugger, concurrent build, forced CPU affinity,
+  thermal/governor override or root operation is used in the timed run.
+
+Tested Runtime is `4c6815170a2215a920bbb2af70bbaa77e6875506`, paired product
+`e3c3682ba8702abdea14871b50dc451ac5045fbe`. Production source hashes remain unchanged
+through the run. The final primary APK has the same native bytes as the APK
+that passed the post-fix App probe; the instrumentation-only rebuild adds DNS
+and HTTPS preflight. Exact hashes are in the receipt.
+
+| Workload | Single-core | Multi-core |
+| --- | ---: | ---: |
+| File Compression | 573 | 650 |
+| Navigation | 629 | 914 |
+| HTML5 Browser | 582 | 1453 |
+| PDF Renderer | 460 | 445 |
+| Photo Library | 720 | 1242 |
+| Clang | 412 | 743 |
+| Text Processing | 454 | 386 |
+| Asset Compression | 766 | 1694 |
+| Object Detection | 754 | 984 |
+| Background Blur | 658 | 988 |
+| Horizon Detection | 1086 | 2242 |
+| Object Remover | 753 | 1534 |
+| HDR | 806 | 1733 |
+| Photo Filter | 598 | 300 |
+| Ray Tracer | 906 | 2472 |
+| Structure from Motion | 614 | 1390 |
+
+Multicore scaling remains weak: the aggregate score ratio is **1.54×** with six
+guest CPUs. PDF Renderer is **460 → 445**, Text Processing **454 → 386**, and
+Photo Filter **598 → 300** (single → multi). Completing the workload closes the
+observed code-publication failure; it does not establish the native-parity
+performance target. No same-phone, same-core native Linux reference or new
+post-fix hotspot profile was taken in this batch, so no slowdown ratio or causal
+attribution is inferred from the Mac/Linux reference.
+
+The before/after thermal service status is 0/0; battery temperature is
+40.0/44.0 °C. These snapshots are retained rather than treated as continuous
+frequency telemetry. This phone validates physical **4 KiB** operation; the
+16 KiB publication test above is geometry coverage on this 4 KiB kernel.
+
+## Evidence and reproduction
+
+Use the pinned Debian fixture and the isolated Android composition. Build the
+current Runtime with the retained SDK/NDK/JDK setup, install the validation and
+androidTest APKs, then run `JitV2Geekbench` with six guest CPUs and 4096 MiB. The
+[final harness](jit-v2-android-geekbench-20261206/validation-harness-network.tar.gz)
+performs host HTTPS and guest host-resolver preflight before timing. The earlier
+harness and failed transcripts are also retained for the failure sequence.
+Proprietary Geekbench executables and binary guest images remain outside Git.
+
+The temporary loopback fixture HTTP server, USB reverse and batch-owned shell
+native binaries are removed. The independent test package and its guest image
+remain for inspection, with the guest stopped and original resource manifest
+restored byte-for-byte. The production Android checkout/package/data are
+unchanged. This source change is limited to JIT native code-cache allocation;
+unrelated CPU/network/graphics acceptance is not repeated.
+
+[All scores](jit-v2-android-geekbench-20261206/scores.json) and
+[source hashes, APK hashes, validation and redacted evidence](jit-v2-android-geekbench-20261206/receipt.json).
