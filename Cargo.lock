@@ -1013,6 +1013,7 @@ dependencies = [
  "serde_json",
  "trames-distro",
  "trames-linux",
+ "trames-platform",
  "trames-vfs",
 ]
 

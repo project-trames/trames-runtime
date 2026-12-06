@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+guest-amd64 = ["trames-linux/guest-amd64", "trames-vfs/guest-amd64", "trames-distro/guest-amd64"]
+
 [dependencies]
+trames-platform = { path = "../trames-platform" }
 trames-linux = { path = "../trames-linux" }
 trames-distro = { path = "../trames-distro" }
 trames-vfs = { path = "../trames-vfs" }

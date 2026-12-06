@@ -3,3 +3,5 @@
 //! Existing host waits and guest byte resources carry all traffic; no service thread.
 pub mod console;
 pub mod exec;
+
+pub mod ipc;

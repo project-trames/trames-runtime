@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Independent guest PTYs over local sockets, pumped by the existing host hook.
+use crate::ipc::Watch;
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
 };
+use trames_platform::local_net::{UnixListener, UnixStream};
 pub const LIST: &[u8; 8] = b"TRMLIST1";
 pub const MAGIC: &[u8; 8] = b"TRAMES02";
 #[cfg(test)]
@@ -147,35 +145,27 @@ impl Console {
         self.wake = Some(wake);
     }
     pub fn interest(&self, wait: &mut trames_linux::HostWait) -> io::Result<()> {
-        wait.watch(&self.listener, false)?;
+        self.listener.interest(wait, true, false)?;
         for peer in &self.peers {
             let room = peer
                 .id
                 .and_then(|id| self.channels.get(&id))
                 .map_or(QUEUE_LIMIT, |c| QUEUE_LIMIT - c.input.len());
-            if peer.incoming.len() + 4096 <= room {
-                wait.watch(&peer.stream, false)?;
-            }
-            if !peer.outgoing.is_empty() {
-                wait.watch(&peer.stream, true)?;
-            }
+            peer.stream.interest(
+                wait,
+                peer.incoming.len() + 4096 <= room,
+                !peer.outgoing.is_empty(),
+            )?;
         }
         wait.retain([self.boot.readiness.subscribe(wait.signal())]);
         Ok(())
     }
 
     pub fn bind(path: &Path) -> io::Result<Self> {
-        match fs::symlink_metadata(path) {
-            Ok(m) if !m.file_type().is_socket() => {
-                return Err(io::Error::other("console path is not a socket"))
-            }
-            Ok(_) => fs::remove_file(path)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-        }
+        crate::ipc::remove_stale(path)?;
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        crate::ipc::restrict(path)?;
         Ok(Self {
             wake: None,
             boot: BootOutput::new(),

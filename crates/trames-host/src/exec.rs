@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Structured host commands use original process/pipe/PTY resources while CPUs run.
 //! Accepted image loading and task admission use existing runtime workers.
+use crate::ipc::Watch;
 #[cfg(test)]
 use std::time::Duration;
 use std::{
     collections::VecDeque,
     fs,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{Arc, atomic::Ordering},
 };
+use trames_platform::local_net::{UnixListener, UnixStream};
 pub const MAGIC: &[u8; 8] = b"TRMEXEC1";
 pub const LIMIT: usize = 65536;
 /// TRMEXEC1 wire request. The independently versioned host CLI uses this same
@@ -29,7 +27,7 @@ pub struct Request {
     pub tty: bool,
     pub size: Option<(u16, u16)>,
 }
-use trames_linux::{HostProcess, HostSpawn, HOST_RUNNING};
+use trames_linux::{HOST_RUNNING, HostProcess, HostSpawn};
 use trames_vfs::{DirectFd, Vfs};
 struct Job {
     input: Option<DirectFd>,
@@ -91,14 +89,13 @@ impl Server {
         self.wake = Some(wake);
     }
     pub fn interest(&self, wait: &mut trames_linux::HostWait) -> io::Result<()> {
-        wait.watch(&self.listener, false)?;
+        self.listener.interest(wait, true, false)?;
         for peer in &self.peers {
-            if !peer.done && peer.incoming.len() < LIMIT + 12 && peer.stdin.len() < LIMIT {
-                wait.watch(&peer.socket, false)?;
-            }
-            if !peer.outgoing.is_empty() {
-                wait.watch(&peer.socket, true)?;
-            }
+            peer.socket.interest(
+                wait,
+                !peer.done && peer.incoming.len() < LIMIT + 12 && peer.stdin.len() < LIMIT,
+                !peer.outgoing.is_empty(),
+            )?;
             if let Some(job) = &peer.job {
                 wait.retain([job.process.completion().subscribe(wait.signal())]);
                 if !peer.stdin.is_empty() {
@@ -118,17 +115,10 @@ impl Server {
 
     pub fn bind(console: &Path, environment: Vec<String>) -> io::Result<Self> {
         let path = path(console);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.file_type().is_socket() => {
-                return Err(io::Error::other("exec path is not a socket"))
-            }
-            Ok(_) => fs::remove_file(&path)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-        }
+        crate::ipc::remove_stale(&path)?;
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        crate::ipc::restrict(&path)?;
         Ok(Self {
             wake: None,
             listener,
@@ -468,10 +458,12 @@ mod tests {
             "argv": ["true"], "environment": [], "cwd": null,
             "tty": false, "size": null
         });
-        assert!(serde_json::from_value::<Request>(wire.clone())
-            .unwrap()
-            .user
-            .is_none());
+        assert!(
+            serde_json::from_value::<Request>(wire.clone())
+                .unwrap()
+                .user
+                .is_none()
+        );
         wire["user"] = "root".into();
         assert_eq!(
             serde_json::from_value::<Request>(wire.clone())
@@ -515,10 +507,12 @@ mod tests {
             (1001, 1001, 1001)
         );
         assert_eq!(launch.vfs.credentials.caps.effective, 0);
-        assert!(launch
-            .vfs
-            .open_at(trames_vfs::AT_FDCWD, b"/root-secret", 0, 0)
-            .is_err());
+        assert!(
+            launch
+                .vfs
+                .open_at(trames_vfs::AT_FDCWD, b"/root-secret", 0, 0)
+                .is_err()
+        );
         assert!(prepare(&root, &request("missing"), &[]).is_err());
         assert!(prepare(&root, &request("broken"), &[]).is_err());
         let (_, launch) = prepare(&root, &request("root"), &[]).unwrap();
@@ -540,7 +534,8 @@ mod tests {
             let mut server = Server::bind(&console, vec!["PATH=/bin".into()]).unwrap();
             let mut wait = trames_linux::HostWait::new().unwrap();
             server.bind_wake(wait.wake());
-            let (socket, _client) = UnixStream::pair().unwrap();
+            let _client = UnixStream::connect(&server.path).unwrap();
+            let (socket, _) = server.listener.accept().unwrap();
             socket.set_nonblocking(true).unwrap();
             server.peers.push(Peer {
                 socket,
@@ -581,19 +576,23 @@ mod tests {
         let mut contender = root.clone();
         contender.set_lock_owner(8);
         let wanted = contender.normalize_lock(file, 1, 0, 0, 8).unwrap();
-        assert!(contender
-            .record_lock_conflict(file, wanted)
-            .unwrap()
-            .is_some());
+        assert!(
+            contender
+                .record_lock_conflict(file, wanted)
+                .unwrap()
+                .is_some()
+        );
         let request = Request {
             argv: vec!["cat".into()],
             ..Default::default()
         };
         let (mut job, mut launch) = prepare(&root, &request, &["PATH=/bin".into()]).unwrap();
-        assert!(contender
-            .record_lock_conflict(file, wanted)
-            .unwrap()
-            .is_some());
+        assert!(
+            contender
+                .record_lock_conflict(file, wanted)
+                .unwrap()
+                .is_some()
+        );
         assert!(root.fd_kind(file).is_ok());
         assert!(launch.vfs.fd_kind(3).is_err());
         let bytes = b"a\0b\r\n\xff";
@@ -608,9 +607,11 @@ mod tests {
         assert_eq!(job.output[1].as_ref().unwrap().read(16).unwrap(), b"error");
         job.input = None;
         assert!(launch.vfs.read(0, 1).unwrap().is_empty());
-        assert!(contender
-            .record_lock_conflict(file, wanted)
-            .unwrap()
-            .is_some());
+        assert!(
+            contender
+                .record_lock_conflict(file, wanted)
+                .unwrap()
+                .is_some()
+        );
     }
 }
