@@ -913,6 +913,7 @@ dependencies = [
  "trames-memory",
  "trames-native",
  "trames-x86_64",
+ "windows-sys 0.61.2",
  "zstd-sys",
 ]
 

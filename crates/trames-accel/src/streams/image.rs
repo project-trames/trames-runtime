@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read only this process's already-loaded native codec image metadata.
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+#[cfg(not(windows))]
+use std::ffi::{c_char, c_int};
+#[cfg(not(windows))]
 #[repr(C)]
 struct DlInfo {
     name: *const c_char,
@@ -8,10 +11,12 @@ struct DlInfo {
     symbol: *const c_char,
     address: *mut c_void,
 }
+#[cfg(not(windows))]
 #[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dladdr(symbol: *const c_void, info: *mut DlInfo) -> c_int;
 }
+#[cfg(not(windows))]
 pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
     let mut info = std::mem::MaybeUninit::<DlInfo>::uninit();
     // dladdr does not dereference `symbol`. The returned image belongs to the
@@ -98,6 +103,51 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
+    use windows_sys::Win32::{
+        Foundation::FreeLibrary,
+        System::{
+            LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS},
+            ProcessStatus::{K32GetModuleInformation, MODULEINFO},
+            Threading::GetCurrentProcess,
+        },
+    };
+    if symbol.is_null() {
+        return None;
+    }
+    let mut module = std::ptr::null_mut();
+    // Ask the native loader about an address; never parse a guest PE or
+    // dereference an untrusted address. Retain the module during the query.
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            symbol.cast(),
+            &mut module,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<MODULEINFO>::uninit();
+    let ok = unsafe {
+        K32GetModuleInformation(
+            GetCurrentProcess(),
+            module,
+            info.as_mut_ptr(),
+            std::mem::size_of::<MODULEINFO>() as u32,
+        )
+    };
+    unsafe { FreeLibrary(module) };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let low = info.lpBaseOfDll as u64;
+    let high = low.checked_add(u64::from(info.SizeOfImage))?;
+    (low <= symbol as u64 && (symbol as u64) < high).then_some((low, high))
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn loaded_elf_bounds(symbol: *const c_void) -> Option<(u64, u64)> {
     // Static musl has no dladdr result. Use the loader's native ELF64 program
@@ -181,5 +231,21 @@ mod tests {
         assert!(low <= address as u64 && (address as u64) < high);
         assert!(loaded_elf_bounds(std::ptr::null()).is_none());
         assert!(loaded_elf_bounds(usize::MAX as *const c_void).is_none());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn native_loader_identifies_own_image_and_rejects_foreign_addresses() {
+        let symbol = bounds as *const () as *const c_void;
+        let (low, high) = bounds(symbol).unwrap();
+        assert!(low <= symbol as u64 && (symbol as u64) < high);
+        assert!(bounds(std::ptr::null()).is_none());
+        assert!(bounds(usize::MAX as *const c_void).is_none());
+        let allocation = Box::new(0u64);
+        assert!(bounds((&*allocation as *const u64).cast()).is_none());
     }
 }

@@ -18,5 +18,9 @@ liblzma-sys = { version = "=0.4.9", default-features = false, features = ["stati
 zstd-sys = { version = "=2.2.0", default-features = false }
 openssl-sys = { version = "=0.9.118", features = ["vendored"] }
 sha2 = "=0.10.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
 [lints]
 workspace = true
