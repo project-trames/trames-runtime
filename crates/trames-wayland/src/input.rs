@@ -3,7 +3,8 @@
 //! all protocol resources remain on the compositor thread.
 use super::*;
 use crate::scene::SurfaceKey;
-use std::{collections::BTreeSet, os::fd::AsFd};
+use std::collections::BTreeSet;
+use trames_platform::fd::AsFd;
 use wayland_server::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 

@@ -1,8 +1,9 @@
 //! Debugging helpers to handle `WAYLAND_DEBUG` env variable.
 
+use crate::fd::AsRawFd;
 use std::{
     fmt::Display,
-    os::unix::io::AsRawFd,
+
     time::{SystemTime, UNIX_EPOCH},
 };
 

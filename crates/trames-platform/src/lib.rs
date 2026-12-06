@@ -33,3 +33,17 @@ pub fn file_key(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }
+
+/// Import only a retained native file, rejecting event/channel capabilities.
+#[cfg(unix)]
+pub fn file_from_fd(fd: fd::OwnedFd) -> std::io::Result<std::fs::File> {
+    Ok(fd.into())
+}
+#[cfg(windows)]
+pub fn file_from_fd(fd: fd::OwnedFd) -> std::io::Result<std::fs::File> {
+    use fd::AsRawFd;
+    if !matches!(fd.as_raw_fd(), fd::RawFd::File(_) | fd::RawFd::Crt(_)) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(fd.into())
+}

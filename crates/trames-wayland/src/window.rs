@@ -182,7 +182,7 @@ mod tests {
     use crate::scene::{Surface, SurfaceKey};
     fn windows() -> Compositor {
         let mut c = Compositor::new().unwrap();
-        let (_peer, socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (_peer, socket) = trames_platform::unix_net::UnixStream::pair().unwrap();
         c.connect(
             socket,
             ClientIdentity {

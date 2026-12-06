@@ -1,11 +1,8 @@
 //! Client-side rust implementation of a Wayland protocol backend
+use crate::{fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd}, unix_net::UnixStream};
 
 use std::{
     fmt,
-    os::unix::{
-        io::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
-        net::UnixStream,
-    },
     sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
 };
 

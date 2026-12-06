@@ -1,84 +1,81 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Directional nonblocking host pipes used by the existing clipboard bridge.
+//! Directional native event-backed pipes for the existing clipboard bridge.
 use super::{
-    fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    fd::{AsFd, AsRawFd, BorrowedFd, ChannelAccess, OwnedFd, RawFd},
     unix_net::UnixStream,
 };
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
-    os::windows::io::IntoRawSocket,
 };
-use windows_sys::Win32::Networking::WinSock::{recv, send};
-pub struct NativePipe(OwnedFd);
+pub struct NativePipe {
+    stream: UnixStream,
+    fd: OwnedFd,
+}
 impl NativePipe {
     pub fn is_pipe(fd: &OwnedFd) -> io::Result<bool> {
         Ok(matches!(
             fd.as_raw_fd(),
-            RawFd::PipeRead(_) | RawFd::PipeWrite(_)
+            RawFd::Channel {
+                access: ChannelAccess::Read | ChannelAccess::Write,
+                ..
+            }
         ))
     }
     pub fn import(fd: OwnedFd) -> io::Result<Self> {
-        if Self::is_pipe(&fd)? {
-            Ok(Self(fd))
-        } else {
-            Err(io::ErrorKind::InvalidInput.into())
+        if !Self::is_pipe(&fd)? {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        let stream = UnixStream::import(&fd)?;
+        Ok(Self { stream, fd })
     }
     pub fn pair() -> io::Result<(Self, Self)> {
         let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
         read.shutdown(Shutdown::Write)?;
         write.shutdown(Shutdown::Read)?;
-        let read = read
-            .into_socket()
-            .into_raw_socket()
-            .try_into()
-            .expect("native SOCKET width");
-        let write = write
-            .into_socket()
-            .into_raw_socket()
-            .try_into()
-            .expect("native SOCKET width");
-        // SAFETY: two newly transferred owned sockets; kind records direction.
-        Ok(unsafe {
-            (
-                Self(OwnedFd::from_raw_fd(RawFd::PipeRead(read))),
-                Self(OwnedFd::from_raw_fd(RawFd::PipeWrite(write))),
-            )
-        })
+        let mut read_fd = read.as_fd().try_clone_to_owned()?;
+        read_fd.channel_access(ChannelAccess::Read)?;
+        let mut write_fd = write.as_fd().try_clone_to_owned()?;
+        write_fd.channel_access(ChannelAccess::Write)?;
+        Ok((
+            Self {
+                stream: read,
+                fd: read_fd,
+            },
+            Self {
+                stream: write,
+                fd: write_fd,
+            },
+        ))
     }
     pub fn writable(&self) -> io::Result<bool> {
-        Ok(matches!(self.0.as_raw_fd(), RawFd::PipeWrite(_)))
+        Ok(matches!(
+            self.fd.as_raw_fd(),
+            RawFd::Channel {
+                access: ChannelAccess::Write,
+                ..
+            }
+        ))
     }
     pub fn into_fd(self) -> OwnedFd {
-        self.0
+        self.fd
     }
 }
 impl AsFd for NativePipe {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.fd.as_fd()
     }
 }
 impl Read for NativePipe {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let size = bytes.len().min(i32::MAX as usize) as i32;
-        let count = unsafe { recv(self.0.as_raw_fd().socket()?, bytes.as_mut_ptr(), size, 0) };
-        if count < 0 {
-            Err(super::fd::socket_error())
-        } else {
-            Ok(count as usize)
-        }
+        self.stream.read(bytes)
     }
 }
 impl Write for NativePipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let size = bytes.len().min(i32::MAX as usize) as i32;
-        let count = unsafe { send(self.0.as_raw_fd().socket()?, bytes.as_ptr(), size, 0) };
-        if count < 0 {
-            Err(super::fd::socket_error())
-        } else {
-            Ok(count as usize)
-        }
+        self.stream.write(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())

@@ -1,48 +1,99 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! In-process protocol streams over native nonblocking Winsock connections.
-//! Ancillary capabilities travel through the original pair's byte-positioned
-//! queue, not as numeric handles in a guest-controlled byte stream. Windows has
-//! no SCM_RIGHTS: this explicit same-process path duplicates native owners.
-use super::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+//! In-process protocol channels with bounded byte storage and native Win32
+//! readiness events. Original byte positions retain ancillary capabilities;
+//! numeric handles are never decoded from the guest-controlled wire stream.
+use super::fd::{AsFd, AsRawFd, BorrowedFd, ChannelAccess, FromRawFd, OwnedFd, RawFd};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
-    os::windows::io::AsRawSocket,
+    net::Shutdown,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, POLLWRNORM, WSAPOLLFD};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
-
+use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject, INFINITE},
+};
+const CAPACITY: usize = 64 * 1024;
+struct Event(OwnedFd);
+impl Event {
+    fn new(signaled: bool) -> io::Result<Self> {
+        // SAFETY: private manual-reset event with exactly one initial owner.
+        let handle =
+            unsafe { CreateEventW(std::ptr::null(), 1, i32::from(signaled), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe {
+            OwnedFd::from_raw_fd(RawFd::Event(handle as isize))
+        }))
+    }
+    fn raw(&self) -> isize {
+        self.0.as_raw_fd().handle().unwrap()
+    }
+    fn set(&self, signaled: bool) {
+        // SAFETY: this original event owner survives the metadata update.
+        unsafe {
+            if signaled {
+                SetEvent(self.raw() as _);
+            } else {
+                ResetEvent(self.raw() as _);
+            }
+        }
+    }
+    fn wait(&self, deadline: Option<Instant>) -> io::Result<()> {
+        let timeout = deadline.map_or(INFINITE, |at| {
+            let left = at.saturating_duration_since(Instant::now());
+            left.as_millis()
+                .saturating_add(u128::from(left.subsec_nanos() % 1_000_000 != 0))
+                .min(u128::from(INFINITE - 1)) as u32
+        });
+        match unsafe { WaitForSingleObject(self.raw() as _, timeout) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
 struct Flow {
+    bytes: VecDeque<u8>,
     written: u64,
     read: u64,
     rights: VecDeque<(u64, Vec<OwnedFd>)>,
-    closed: bool,
-    closed_event: OwnedFd,
+    reader_closed: bool,
+    writer_closed: bool,
+    readable: Arc<Event>,
+    writable: Arc<Event>,
+    closed: Arc<Event>,
 }
 impl Flow {
     fn new() -> io::Result<Self> {
-        // SAFETY: private manual-reset event; ownership is transferred once.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
         Ok(Self {
+            bytes: VecDeque::new(),
             written: 0,
             read: 0,
             rights: VecDeque::new(),
-            closed: false,
-            closed_event: unsafe { OwnedFd::from_raw_fd(RawFd::Event(event as isize)) },
+            reader_closed: false,
+            writer_closed: false,
+            readable: Arc::new(Event::new(false)?),
+            writable: Arc::new(Event::new(true)?),
+            closed: Arc::new(Event::new(false)?),
         })
     }
-    fn signal_close(&self) {
-        // SAFETY: the original flow retains the event through this operation.
-        unsafe { SetEvent(self.closed_event.as_raw_fd().handle().unwrap() as _) };
+    fn close_reader(&mut self) -> VecDeque<(u64, Vec<OwnedFd>)> {
+        self.reader_closed = true;
+        self.bytes.clear();
+        let retired = std::mem::take(&mut self.rights);
+        self.writable.set(true);
+        retired
+    }
+    fn close_writer(&mut self) {
+        self.writer_closed = true;
+        self.readable.set(true);
+        self.closed.set(true);
     }
 }
 struct Endpoint {
@@ -54,42 +105,24 @@ struct Endpoint {
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        {
-            let mut incoming = self.incoming.lock().unwrap();
-            incoming.closed = true;
-            incoming.rights.clear();
-        }
-        // Do not hold both directional locks: endpoints may retire together.
-        self.outgoing.lock().unwrap().signal_close();
+        // Never hold both directional locks; peers may retire concurrently.
+        let retired = self.incoming.lock().unwrap().close_reader();
+        drop(retired);
+        self.outgoing.lock().unwrap().close_writer();
     }
 }
+#[derive(Clone)]
 pub struct UnixStream {
-    stream: TcpStream,
     endpoint: Arc<Endpoint>,
 }
 impl std::fmt::Debug for UnixStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeProtocolStream")
-            .field("socket", &self.stream.as_raw_socket())
-            .finish()
+        f.debug_struct("NativeProtocolChannel")
+            .finish_non_exhaustive()
     }
 }
 impl UnixStream {
     pub fn pair() -> io::Result<(Self, Self)> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-        let left = TcpStream::connect(listener.local_addr()?)?;
-        let peer = left.local_addr()?;
-        let right = loop {
-            let (stream, address) = listener.accept()?;
-            if address == peer {
-                break stream;
-            }
-            // An unrelated local connection has no access to pair capabilities.
-        };
-        left.set_nodelay(true)?;
-        right.set_nodelay(true)?;
-        left.set_nonblocking(true)?;
-        right.set_nonblocking(true)?;
         let a = Arc::new(Mutex::new(Flow::new()?));
         let b = Arc::new(Mutex::new(Flow::new()?));
         let endpoint = |incoming, outgoing| {
@@ -103,19 +136,22 @@ impl UnixStream {
         };
         Ok((
             Self {
-                stream: left,
                 endpoint: endpoint(a.clone(), b.clone()),
             },
             Self {
-                stream: right,
                 endpoint: endpoint(b, a),
             },
         ))
     }
     pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(self.clone())
+    }
+    pub(crate) fn import(fd: &OwnedFd) -> io::Result<Self> {
+        if !matches!(fd.as_raw_fd(), RawFd::Channel { .. }) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         Ok(Self {
-            stream: self.stream.try_clone()?,
-            endpoint: self.endpoint.clone(),
+            endpoint: fd.resource()?,
         })
     }
     pub fn set_nonblocking(&self, value: bool) -> io::Result<()> {
@@ -123,58 +159,31 @@ impl UnixStream {
         Ok(())
     }
     pub fn set_read_timeout(&self, value: Option<Duration>) -> io::Result<()> {
+        if value.is_some_and(|timeout| timeout.is_zero()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         *self.endpoint.read_timeout.lock().unwrap() = value;
         Ok(())
     }
     pub fn set_write_timeout(&self, value: Option<Duration>) -> io::Result<()> {
+        if value.is_some_and(|timeout| timeout.is_zero()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         *self.endpoint.write_timeout.lock().unwrap() = value;
         Ok(())
     }
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.stream.shutdown(how)?;
         if matches!(how, Shutdown::Read | Shutdown::Both) {
-            let mut incoming = self.endpoint.incoming.lock().unwrap();
-            incoming.closed = true;
-            incoming.rights.clear();
+            let retired = self.endpoint.incoming.lock().unwrap().close_reader();
+            drop(retired);
         }
         if matches!(how, Shutdown::Write | Shutdown::Both) {
-            self.endpoint.outgoing.lock().unwrap().signal_close();
+            self.endpoint.outgoing.lock().unwrap().close_writer();
         }
         Ok(())
     }
     pub(crate) fn close_event(&self) -> RawFd {
-        self.endpoint
-            .incoming
-            .lock()
-            .unwrap()
-            .closed_event
-            .as_raw_fd()
-    }
-    fn wait(&self, write: bool, deadline: Option<Instant>) -> io::Result<()> {
-        let timeout = deadline.map_or(-1, |at| {
-            let left = at.saturating_duration_since(Instant::now());
-            left.as_millis()
-                .saturating_add(u128::from(!left.is_zero()))
-                .min(i32::MAX as u128) as i32
-        });
-        let mut fd = WSAPOLLFD {
-            fd: self
-                .stream
-                .as_raw_socket()
-                .try_into()
-                .expect("native socket width"),
-            events: if write { POLLWRNORM } else { POLLRDNORM },
-            revents: 0,
-        };
-        // SAFETY: this stream retains its original socket through the wait.
-        let result = unsafe { WSAPoll(&mut fd, 1, timeout) };
-        if result < 0 {
-            return Err(super::fd::socket_error());
-        }
-        if result == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(())
+        RawFd::Event(self.endpoint.incoming.lock().unwrap().closed.raw())
     }
     pub fn send_owned(&self, bytes: &[u8], fds: &[OwnedFd]) -> io::Result<usize> {
         let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
@@ -203,35 +212,38 @@ impl UnixStream {
             .map(|timeout| Instant::now() + timeout);
         loop {
             let mut flow = self.endpoint.outgoing.lock().unwrap();
-            if flow.closed {
+            if flow.reader_closed || flow.writer_closed {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            if flow.written.checked_add(bytes.len() as u64).is_none() {
-                return Err(io::Error::other("protocol stream offset exhausted"));
+            if bytes.is_empty() {
+                return Ok(0);
             }
-            let copies: Vec<_> = fds
-                .iter()
-                .map(|fd| fd.try_clone_to_owned())
-                .collect::<io::Result<_>>()?;
-            match (&self.stream).write(bytes) {
-                Ok(count) => {
-                    if count > 0 && !copies.is_empty() {
-                        let at = flow.written;
-                        flow.rights.push_back((at, copies));
-                    }
-                    flow.written += count as u64;
-                    return Ok(count);
+            let count = bytes.len().min(CAPACITY - flow.bytes.len());
+            if count != 0 {
+                let next = flow
+                    .written
+                    .checked_add(count as u64)
+                    .ok_or_else(|| io::Error::other("protocol stream offset exhausted"))?;
+                let copies: Vec<_> = fds
+                    .iter()
+                    .map(|fd| fd.try_clone_to_owned())
+                    .collect::<io::Result<_>>()?;
+                if !copies.is_empty() {
+                    let at = flow.written;
+                    flow.rights.push_back((at, copies));
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        && !nonblocking
-                        && !self.endpoint.nonblocking.load(Ordering::Relaxed) =>
-                {
-                    drop(flow);
-                    self.wait(true, deadline)?;
-                }
-                Err(error) => return Err(error),
+                flow.bytes.extend(&bytes[..count]);
+                flow.written = next;
+                flow.readable.set(true);
+                flow.writable.set(flow.bytes.len() < CAPACITY);
+                return Ok(count);
             }
+            if nonblocking || self.endpoint.nonblocking.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let ready = flow.writable.clone();
+            drop(flow);
+            ready.wait(deadline)?;
         }
     }
     pub fn receive(
@@ -262,69 +274,76 @@ impl UnixStream {
             .map(|timeout| Instant::now() + timeout);
         loop {
             let mut flow = self.endpoint.incoming.lock().unwrap();
-            // Native TCP FIN delivery can lag the final local owner. The
-            // original capability queue already knows whether every published
-            // byte was consumed; preserve immediate EOF after that point.
-            if bytes.is_empty()
-                || flow.read == flow.written
-                    && unsafe {
-                        WaitForSingleObject(flow.closed_event.as_raw_fd().handle()? as _, 0)
-                    } == windows_sys::Win32::Foundation::WAIT_OBJECT_0
-            {
+            if bytes.is_empty() || flow.reader_closed {
                 return Ok(0);
             }
-            if flow.read.checked_add(bytes.len() as u64).is_none() {
-                return Err(io::Error::other("protocol stream offset exhausted"));
-            }
-            let mut limit = bytes.len();
-            if fds.is_some() {
-                let mut descriptors = 0;
-                for (at, rights) in &flow.rights {
-                    if descriptors + rights.len() > 28 {
-                        limit = limit.min(
-                            usize::try_from(at.saturating_sub(flow.read)).unwrap_or(usize::MAX),
-                        );
-                        break;
-                    }
-                    descriptors += rights.len();
-                }
-            }
-            match (&self.stream).read(&mut bytes[..limit]) {
-                Ok(count) => {
-                    flow.read += count as u64;
-                    while flow.rights.front().is_some_and(|(at, _)| *at < flow.read) {
-                        let (_, rights) = flow.rights.pop_front().unwrap();
-                        if let Some(output) = fds.as_mut() {
-                            output.extend(rights);
+            if !flow.bytes.is_empty() {
+                let mut count = bytes.len().min(flow.bytes.len());
+                if fds.is_some() {
+                    let mut descriptors = 0;
+                    for (at, rights) in &flow.rights {
+                        if descriptors + rights.len() > 28 {
+                            count = count.min(
+                                usize::try_from(at.saturating_sub(flow.read)).unwrap_or(usize::MAX),
+                            );
+                            break;
                         }
+                        descriptors += rights.len();
                     }
-                    return Ok(count);
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        && !nonblocking
-                        && !self.endpoint.nonblocking.load(Ordering::Relaxed) =>
-                {
-                    drop(flow);
-                    self.wait(false, deadline)?;
+                for byte in &mut bytes[..count] {
+                    *byte = flow.bytes.pop_front().unwrap();
                 }
-                Err(error) => return Err(error),
+                flow.read += count as u64;
+                let mut retired = Vec::new();
+                while flow.rights.front().is_some_and(|(at, _)| *at < flow.read) {
+                    let (_, rights) = flow.rights.pop_front().unwrap();
+                    if let Some(output) = fds.as_mut() {
+                        output.extend(rights);
+                    } else {
+                        retired.extend(rights);
+                    }
+                }
+                flow.readable
+                    .set(!flow.bytes.is_empty() || flow.writer_closed);
+                flow.writable.set(true);
+                drop(flow);
+                drop(retired);
+                return Ok(count);
             }
+            if flow.writer_closed {
+                return Ok(0);
+            }
+            if nonblocking || self.endpoint.nonblocking.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let ready = flow.readable.clone();
+            drop(flow);
+            ready.wait(deadline)?;
         }
-    }
-    pub(crate) fn into_socket(self) -> TcpStream {
-        self.stream
     }
 }
 impl AsFd for UnixStream {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        // SAFETY: socket and protocol metadata have the same original owner.
-        unsafe { BorrowedFd::retained(self.stream.as_raw_fd(), &self.endpoint) }
+        let read = self.endpoint.incoming.lock().unwrap().readable.raw();
+        let write = self.endpoint.outgoing.lock().unwrap().writable.raw();
+        // SAFETY: both original events are retained by this endpoint, including
+        // clones handed to readiness subscriptions and ancillary capability owners.
+        unsafe {
+            BorrowedFd::retained(
+                RawFd::Channel {
+                    read,
+                    write,
+                    access: ChannelAccess::Duplex,
+                },
+                &self.endpoint,
+            )
+        }
     }
 }
 impl AsRawFd for UnixStream {
     fn as_raw_fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
+        self.as_fd().as_raw_fd()
     }
 }
 impl Read for UnixStream {
@@ -339,7 +358,7 @@ impl Read for &UnixStream {
 }
 impl Write for UnixStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.send_owned(bytes, &[])
+        self.send_borrowed(bytes, &[])
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -347,7 +366,7 @@ impl Write for UnixStream {
 }
 impl Write for &UnixStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.send_owned(bytes, &[])
+        self.send_borrowed(bytes, &[])
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())

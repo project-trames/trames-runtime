@@ -62,13 +62,22 @@ pub enum DisconnectReason {
     ProtocolError(crate::protocol::ProtocolError),
 }
 
+#[cfg(unix)]
+use rustix::process::{RawPid, RawUid, RawGid};
+#[cfg(windows)]
+type RawPid = i32;
+#[cfg(windows)]
+type RawUid = u32;
+#[cfg(windows)]
+type RawGid = u32;
+
 /// Holds the client credentials
 #[derive(Debug, Clone, Copy)]
 pub struct Credentials {
     /// pid of the client
-    pub pid: rustix::process::RawPid,
+    pub pid: RawPid,
     /// uid of the client
-    pub uid: rustix::process::RawUid,
+    pub uid: RawUid,
     /// gid of the client
-    pub gid: rustix::process::RawGid,
+    pub gid: RawGid,
 }

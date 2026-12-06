@@ -347,7 +347,11 @@ impl SharedFile {
     /// Import an FD delivered by the native bridge. Known inodes recover their
     /// original logical-size/lifetime capability instead of inventing a copy.
     pub fn import(fd: OwnedFd) -> io::Result<Self> {
-        Self::register(File::from(fd), false, SharedBudget::default())
+        Self::register(
+            trames_platform::file_from_fd(fd)?,
+            false,
+            SharedBudget::default(),
+        )
     }
     /// A raw consumer cannot resolve segmented data through our inode registry.
     pub fn duplicate_fd(&self) -> io::Result<OwnedFd> {
@@ -962,6 +966,11 @@ mod tests {
         assert_eq!(target.calls.load(Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn importing_a_pipe_as_shared_storage_rejects_the_original_capability_without_panicking() {
+        let (reader, _writer) = NativePipe::pair().unwrap();
+        assert!(SharedFile::import(reader.into_fd()).is_err());
+    }
     #[test]
     fn in_flight_fds_preserve_logical_eof_and_budget_before_receiver_import() {
         let budget = SharedBudget::new(host_page());

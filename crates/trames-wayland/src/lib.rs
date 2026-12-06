@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native, platform-independent Wayland compositor protocol and window state.
-use std::{io, os::unix::net::UnixStream, sync::Arc};
+#[cfg(windows)]
+extern crate trames_platform as libc;
+use std::{io, sync::Arc};
+use trames_platform::unix_net::UnixStream;
 use wayland_server::{backend::ClientData, Display, Resource};
 mod android;
 mod frame;

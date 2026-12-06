@@ -213,3 +213,37 @@ fn directional_pipe_preserves_buffered_bytes_then_eof() {
     assert_eq!(reader.read(&mut bytes).unwrap(), 0);
     poller.remove(source, false);
 }
+
+#[test]
+fn directional_pipe_import_keeps_bytes_and_eof_after_original_owner_retires() {
+    let (reader, mut writer) = NativePipe::pair().unwrap();
+    writer.write_all(b"retained").unwrap();
+    let original = reader.into_fd();
+    let copy = original.try_clone().unwrap();
+    drop(original);
+    let mut imported = NativePipe::import(copy).unwrap();
+    let mut bytes = [0; 8];
+    imported.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"retained");
+    drop(writer);
+    assert_eq!(imported.read(&mut bytes).unwrap(), 0);
+}
+
+#[test]
+fn channel_backpressure_wakes_blocked_sender_and_preserves_all_bytes() {
+    let (mut writer, mut reader) = unix_net::UnixStream::pair().unwrap();
+    writer
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    reader
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let send = std::thread::spawn(move || {
+        writer.write_all(&vec![0x6d; 1024 * 1024]).unwrap();
+    });
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    send.join().unwrap();
+    assert_eq!(bytes.len(), 1024 * 1024);
+    assert!(bytes.iter().all(|byte| *byte == 0x6d));
+}

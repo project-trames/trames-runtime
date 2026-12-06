@@ -4,13 +4,15 @@ use crate::*;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    os::fd::{AsFd, AsRawFd},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc, Mutex, OnceLock,
     },
     thread,
 };
+#[cfg(unix)]
+use trames_platform::fd::AsFd;
+use trames_platform::fd::AsRawFd;
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -474,18 +476,33 @@ fn run(
             changes.notify_locked();
         }
         fds.clear();
-        fds.extend([
-            libc::pollfd {
-                fd: compositor.display.as_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ]);
+        #[cfg(unix)]
+        fds.push(libc::pollfd {
+            fd: compositor.display.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // IOCP has no pollable nesting descriptor. Retain real clients for
+        // this wait scope and register their original sockets directly.
+        #[cfg(windows)]
+        let native_clients = match compositor.display.backend().poll_sources() {
+            Ok(clients) => clients,
+            Err(error) => {
+                eprintln!("trames-wayland wait sources: {error}");
+                break;
+            }
+        };
+        #[cfg(windows)]
+        fds.extend(native_clients.iter().map(|fd| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }));
+        fds.push(libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         fds.extend(compositor.shm_wait_fds());
         // A producer wakeup can precede fence completion. Sleeping a full 16ms
         // then misses a display refresh even when rendering itself was fast.

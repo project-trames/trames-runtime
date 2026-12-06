@@ -1,9 +1,8 @@
+#[cfg(unix)]
+use crate::fd::OwnedFd;
+use crate::{fd::RawFd, unix_net::UnixStream};
 use std::{
     ffi::CString,
-    os::unix::{
-        io::{OwnedFd, RawFd},
-        net::UnixStream,
-    },
     sync::{Arc, Mutex, Weak},
 };
 
@@ -25,18 +24,20 @@ pub struct State<D: 'static> {
     pub(crate) clients: ClientStore<D>,
     pub(crate) registry: Registry<D>,
     pub(crate) pending_destructors: Vec<PendingDestructor<D>>,
+    #[cfg(unix)]
     pub(crate) poll_fd: OwnedFd,
     pub(crate) default_max_buffer_size: usize,
 }
 
 impl<D> State<D> {
-    pub(crate) fn new(poll_fd: OwnedFd) -> Self {
+    pub(crate) fn new(#[cfg(unix)] poll_fd: OwnedFd) -> Self {
         let debug =
             matches!(std::env::var_os("WAYLAND_DEBUG"), Some(str) if str == "1" || str == "server");
         Self {
             clients: ClientStore::new(debug),
             registry: Registry::new(),
             pending_destructors: Vec::new(),
+            #[cfg(unix)]
             poll_fd,
             default_max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
         }
@@ -427,7 +428,7 @@ impl<D> ErasedState for State<D> {
         ))]
         {
             use rustix::event::kqueue::*;
-            use std::os::unix::io::{AsFd, AsRawFd};
+            use crate::fd::{AsFd, AsRawFd};
             let flags = if enabled {
                 EventFlags::ADD
             } else {
@@ -461,6 +462,7 @@ impl<D> ErasedState for State<D> {
         let id = self
             .clients
             .create_client(stream, data, self.default_max_buffer_size);
+        #[cfg(unix)]
         let client = self.clients.get_client(id.clone()).unwrap();
 
         // register the client to the internal epoll
@@ -484,7 +486,7 @@ impl<D> ErasedState for State<D> {
         ))]
         let ret = {
             use rustix::event::kqueue::*;
-            use std::os::unix::io::{AsFd, AsRawFd};
+            use crate::fd::{AsFd, AsRawFd};
 
             let evt = Event::new(
                 EventFilter::Read(client.as_fd().as_raw_fd()),
@@ -496,6 +498,12 @@ impl<D> ErasedState for State<D> {
             unsafe { kevent(&self.poll_fd, &[evt], events, None).map(|_| ()) }
         };
 
+        // Windows embeddings retain the actual client sources when arming
+        // their wait queue; insertion here only publishes this original client.
+        #[cfg(windows)]
+        return Ok(id);
+
+        #[cfg(unix)]
         match ret {
             Ok(()) => Ok(id),
             Err(e) => {

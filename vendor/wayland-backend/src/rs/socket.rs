@@ -1,13 +1,19 @@
 //! Wayland socket manipulation
 
 use std::collections::VecDeque;
-use std::io::{ErrorKind, IoSlice, IoSliceMut, Result as IoResult};
+use std::io::{ErrorKind, Result as IoResult};
+#[cfg(unix)]
+use std::io::{IoSlice, IoSliceMut};
+#[cfg(unix)]
 use std::mem::MaybeUninit;
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixStream;
+use crate::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use crate::unix_net::UnixStream;
+#[cfg(unix)]
 use std::slice;
 
+#[cfg(unix)]
 use rustix::io::retry_on_intr;
+#[cfg(unix)]
 use rustix::net::{
     recvmsg, send, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
@@ -34,6 +40,15 @@ pub struct Socket {
 }
 
 impl Socket {
+    #[cfg(windows)]
+    pub fn send_msg(&self, bytes: &[u8], fds: &[OwnedFd]) -> IoResult<usize> {
+        let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+        self.stream.send_nonblocking(bytes, &borrowed)
+    }
+    #[cfg(windows)]
+    pub fn rcv_msg(&self, bytes: &mut [u8], fds: &mut VecDeque<OwnedFd>) -> IoResult<usize> {
+        self.stream.receive_nonblocking(bytes, fds)
+    }
     /// Send a single message to the socket
     ///
     /// A single socket message can contain several wayland messages
@@ -41,6 +56,7 @@ impl Socket {
     /// The `fds` slice should not be longer than `MAX_FDS_OUT`, and the `bytes`
     /// slice should not be longer than `MAX_BYTES_OUT` otherwise the receiving
     /// end may lose some data.
+    #[cfg(unix)]
     pub fn send_msg(&self, bytes: &[u8], fds: &[OwnedFd]) -> IoResult<usize> {
         #[cfg(not(any(target_vendor = "apple", target_os = "redox")))]
         let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
@@ -72,6 +88,7 @@ impl Socket {
     /// The `buffer` slice should be at least `MAX_BYTES_OUT` long and the `fds`
     /// slice `MAX_FDS_OUT` long, otherwise some data of the received message may
     /// be lost.
+    #[cfg(unix)]
     pub fn rcv_msg(&self, buffer: &mut [u8], fds: &mut VecDeque<OwnedFd>) -> IoResult<usize> {
         #[cfg(not(any(target_vendor = "apple", target_os = "redox")))]
         let flags = RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC;
@@ -248,7 +265,10 @@ impl BufferedSocket {
             if !self.attempt_write_message(msg)? {
                 // If this fails again, this means the message is too big
                 // to be transmitted at all
-                return Err(rustix::io::Errno::TOOBIG.into());
+                #[cfg(unix)]
+            return Err(rustix::io::Errno::TOOBIG.into());
+            #[cfg(windows)]
+            return Err(std::io::ErrorKind::InvalidInput.into());
             }
         }
         Ok(())
@@ -266,7 +286,10 @@ impl BufferedSocket {
         };
         if in_bytes == 0 {
             // the other end of the socket was closed
+            #[cfg(unix)]
             return Err(rustix::io::Errno::PIPE.into());
+            #[cfg(windows)]
+            return Err(std::io::ErrorKind::BrokenPipe.into());
         }
         // advance the storage
         self.in_data.advance(in_bytes);
@@ -398,7 +421,7 @@ mod tests {
     use crate::protocol::{AllowNull, Argument, ArgumentType, Message};
 
     use std::ffi::CString;
-    use std::os::unix::io::IntoRawFd;
+    use crate::fd::IntoRawFd;
 
     use smallvec::smallvec;
 
@@ -446,7 +469,7 @@ mod tests {
             ],
         };
 
-        let (client, server) = ::std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, server) = crate::unix_net::UnixStream::pair().unwrap();
         let mut client = BufferedSocket::new(Socket::from(client), Some(DEFAULT_MAX_BUFFER_SIZE));
         let mut server = BufferedSocket::new(Socket::from(server), Some(DEFAULT_MAX_BUFFER_SIZE));
 
@@ -490,7 +513,7 @@ mod tests {
             ],
         };
 
-        let (client, server) = ::std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, server) = crate::unix_net::UnixStream::pair().unwrap();
         let mut client = BufferedSocket::new(Socket::from(client), Some(DEFAULT_MAX_BUFFER_SIZE));
         let mut server = BufferedSocket::new(Socket::from(server), Some(DEFAULT_MAX_BUFFER_SIZE));
 
@@ -549,7 +572,7 @@ mod tests {
             &[ArgumentType::Uint, ArgumentType::Fd],
         ];
 
-        let (client, server) = ::std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, server) = crate::unix_net::UnixStream::pair().unwrap();
         let mut client = BufferedSocket::new(Socket::from(client), Some(DEFAULT_MAX_BUFFER_SIZE));
         let mut server = BufferedSocket::new(Socket::from(server), Some(DEFAULT_MAX_BUFFER_SIZE));
 
@@ -588,7 +611,7 @@ mod tests {
             ],
         };
 
-        let (client, server) = ::std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, server) = crate::unix_net::UnixStream::pair().unwrap();
         let mut client = BufferedSocket::new(Socket::from(client), Some(DEFAULT_MAX_BUFFER_SIZE));
         let mut server = BufferedSocket::new(Socket::from(server), Some(DEFAULT_MAX_BUFFER_SIZE));
 

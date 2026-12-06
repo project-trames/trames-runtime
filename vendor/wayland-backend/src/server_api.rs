@@ -1,10 +1,9 @@
+#[cfg(unix)]
+use crate::fd::BorrowedFd;
+use crate::{fd::{OwnedFd, RawFd}, unix_net::UnixStream};
 use std::{
     ffi::CString,
     fmt,
-    os::unix::{
-        io::{BorrowedFd, OwnedFd, RawFd},
-        net::UnixStream,
-    },
     sync::Arc,
 };
 
@@ -604,8 +603,15 @@ impl<D> Backend<D> {
     ///
     /// The file descriptor should not be used for any other purpose than monitoring it.
     #[inline]
+    #[cfg(unix)]
     pub fn poll_fd(&self) -> BorrowedFd<'_> {
         self.backend.poll_fd()
+    }
+
+    /// Original client sources for a native Windows embedding's wait queue.
+    #[cfg(windows)]
+    pub fn poll_sources(&self) -> std::io::Result<Vec<OwnedFd>> {
+        self.backend.poll_sources()
     }
 
     /// Dispatches all pending messages from the specified client.

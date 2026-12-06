@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Independent original libwayland-client C ABI: resource ownership and frames.
+#![cfg(unix)]
 use std::{
     io,
     os::{fd::AsRawFd, unix::process::CommandExt},

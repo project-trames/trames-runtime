@@ -14,7 +14,14 @@ pub(crate) struct Text {
     pub caret: [i32; 4],
     pub generation: u64,
 }
-type Im<'a> = X11rbServer<&'a RustConnection>;
+struct ImConnection<'a>(&'a RustConnection);
+impl HasConnection for ImConnection<'_> {
+    type Connection = RustConnection;
+    fn conn(&self) -> &RustConnection {
+        self.0
+    }
+}
+type Im<'a> = X11rbServer<ImConnection<'a>>;
 struct Context {
     ic: InputContext,
     text: Text,
@@ -202,7 +209,7 @@ pub(super) struct Ime<'a> {
 }
 impl<'a> Ime<'a> {
     pub fn new(c: &'a RustConnection, updates: mpsc::SyncSender<Update>) -> Result<Self> {
-        let server = X11rbServer::init(c, 0, "trames", xim::ALL_LOCALES)?;
+        let server = X11rbServer::init(ImConnection(c), 0, "trames", xim::ALL_LOCALES)?;
         let atom = |name: &[u8]| -> Result<u32> { Ok(c.intern_atom(false, name)?.reply()?.atom) };
         let owner = c
             .get_selection_owner(atom(b"@server=trames")?)?

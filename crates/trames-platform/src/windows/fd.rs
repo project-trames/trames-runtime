@@ -24,21 +24,42 @@ pub enum RawFd {
     File(isize),
     Socket(usize),
     Event(isize),
-    PipeRead(usize),
-    PipeWrite(usize),
+    Channel {
+        read: isize,
+        write: isize,
+        access: ChannelAccess,
+    },
     Crt(i32),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChannelAccess {
+    Duplex,
+    Read,
+    Write,
+}
+impl std::fmt::Display for RawFd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
 }
 impl RawFd {
     pub const INVALID: Self = Self::Crt(-1);
     pub fn socket(self) -> io::Result<usize> {
         match self {
-            Self::Socket(raw) | Self::PipeRead(raw) | Self::PipeWrite(raw) => Ok(raw),
+            Self::Socket(raw) => Ok(raw),
             _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+        }
+    }
+    pub fn wait_handle(self, write_interest: bool) -> io::Result<isize> {
+        match self {
+            Self::Channel { read, write, .. } => Ok(if write_interest { write } else { read }),
+            _ => self.handle(),
         }
     }
     pub fn handle(self) -> io::Result<isize> {
         match self {
             Self::File(raw) | Self::Event(raw) => Ok(raw),
+            Self::Channel { read, .. } => Ok(read),
             Self::Crt(fd) => {
                 // SAFETY: querying the CRT descriptor does not transfer ownership.
                 let handle = unsafe { system_libc::get_osfhandle(fd) };
@@ -78,18 +99,18 @@ pub struct BorrowedFd<'a> {
 }
 pub struct OwnedFd {
     raw: RawFd,
-    lease: Option<Arc<dyn Send + Sync>>,
+    lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 trait Retain: Send + Sync {
-    fn retain(&self) -> Arc<dyn Send + Sync>;
+    fn retain(&self) -> Arc<dyn std::any::Any + Send + Sync>;
 }
 impl<T: Send + Sync + 'static> Retain for Arc<T> {
-    fn retain(&self) -> Arc<dyn Send + Sync> {
+    fn retain(&self) -> Arc<dyn std::any::Any + Send + Sync> {
         self.clone()
     }
 }
-impl Retain for Arc<dyn Send + Sync> {
-    fn retain(&self) -> Arc<dyn Send + Sync> {
+impl Retain for Arc<dyn std::any::Any + Send + Sync> {
+    fn retain(&self) -> Arc<dyn std::any::Any + Send + Sync> {
         self.clone()
     }
 }
@@ -108,6 +129,11 @@ pub trait AsFd {
 }
 pub trait AsRawFd {
     fn as_raw_fd(&self) -> RawFd;
+}
+impl AsRawFd for RawFd {
+    fn as_raw_fd(&self) -> RawFd {
+        *self
+    }
 }
 pub trait IntoRawFd {
     fn into_raw_fd(self) -> RawFd;
@@ -144,13 +170,27 @@ impl BorrowedFd<'_> {
     }
 }
 impl OwnedFd {
+    pub(crate) fn resource<T: Send + Sync + 'static>(&self) -> io::Result<Arc<T>> {
+        self.lease
+            .clone()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .downcast()
+            .map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+    pub(crate) fn channel_access(&mut self, mode: ChannelAccess) -> io::Result<()> {
+        let RawFd::Channel { access, .. } = &mut self.raw else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        *access = mode;
+        Ok(())
+    }
     pub fn try_clone(&self) -> io::Result<Self> {
         self.as_fd().try_clone_to_owned()
     }
 }
 fn duplicate(raw: RawFd) -> io::Result<OwnedFd> {
     let next = match raw {
-        RawFd::Socket(socket) | RawFd::PipeRead(socket) | RawFd::PipeWrite(socket) => {
+        RawFd::Socket(socket) => {
             let mut info = WSAPROTOCOL_INFOW::default();
             // SAFETY: source remains owned by the caller; initialized SDK output.
             if unsafe { WSADuplicateSocketW(socket, GetCurrentProcessId(), &mut info) } != 0 {
@@ -169,10 +209,20 @@ fn duplicate(raw: RawFd) -> io::Result<OwnedFd> {
             if next == INVALID_SOCKET {
                 return Err(socket_error());
             }
-            match raw {
-                RawFd::PipeRead(_) => RawFd::PipeRead(next),
-                RawFd::PipeWrite(_) => RawFd::PipeWrite(next),
-                _ => RawFd::Socket(next),
+            RawFd::Socket(next)
+        }
+        RawFd::Channel {
+            read,
+            write,
+            access,
+        } => {
+            // Own each native event duplicate before attempting the next one.
+            let first = duplicate(RawFd::Event(read))?;
+            let second = duplicate(RawFd::Event(write))?;
+            RawFd::Channel {
+                read: first.into_raw_fd().handle()?,
+                write: second.into_raw_fd().handle()?,
+                access,
             }
         }
         _ => {
@@ -214,11 +264,15 @@ impl Drop for OwnedFd {
         // SAFETY: this value owns exactly one resource of the recorded native kind.
         unsafe {
             match self.raw {
-                RawFd::Socket(raw) | RawFd::PipeRead(raw) | RawFd::PipeWrite(raw) => {
+                RawFd::Socket(raw) => {
                     closesocket(raw);
                 }
                 RawFd::File(raw) | RawFd::Event(raw) => {
                     CloseHandle(raw as _);
+                }
+                RawFd::Channel { read, write, .. } => {
+                    CloseHandle(read as _);
+                    CloseHandle(write as _);
                 }
                 RawFd::Crt(raw) => {
                     system_libc::close(raw);
@@ -237,6 +291,10 @@ impl FromRawFd for OwnedFd {
 }
 impl IntoRawFd for OwnedFd {
     fn into_raw_fd(self) -> RawFd {
+        assert!(
+            self.lease.is_none(),
+            "native channel capabilities must retain their owned metadata"
+        );
         ManuallyDrop::new(self).raw
     }
 }
@@ -308,6 +366,10 @@ impl From<File> for OwnedFd {
 }
 impl From<OwnedFd> for File {
     fn from(fd: OwnedFd) -> Self {
+        assert!(
+            matches!(fd.raw, RawFd::File(_) | RawFd::Crt(_)),
+            "native file descriptor kind"
+        );
         let raw = fd.raw.handle().expect("file descriptor kind");
         // CRT ownership needs a native duplicate before closing the CRT slot.
         if matches!(fd.raw, RawFd::Crt(_)) {

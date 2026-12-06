@@ -1,5 +1,7 @@
+#[cfg(unix)]
+use crate::fd::{AsRawFd, BorrowedFd};
+use crate::fd::OwnedFd;
 use std::{
-    os::unix::io::{AsRawFd, BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
 };
 
@@ -48,9 +50,12 @@ impl<D> InnerBackend<D> {
         ))]
         let poll_fd = kqueue().map_err(Into::into).map_err(InitError::Io)?;
 
-        Ok(Self {
-            state: Arc::new(Mutex::new(State::new(poll_fd))),
-        })
+
+        #[cfg(unix)]
+        let state = State::new(poll_fd);
+        #[cfg(windows)]
+        let state = State::new();
+        Ok(Self { state: Arc::new(Mutex::new(state)) })
     }
 
     pub fn flush(&self, client: Option<ClientId>) -> std::io::Result<()> {
@@ -65,11 +70,39 @@ impl<D> InnerBackend<D> {
         }
     }
 
+    #[cfg(unix)]
     pub fn poll_fd(&self) -> BorrowedFd<'_> {
         let raw_fd = self.state.lock().unwrap().poll_fd.as_raw_fd();
         // This allows the lifetime of the BorrowedFd to be tied to &self rather than the lock guard,
         // which is the real safety concern
         unsafe { BorrowedFd::borrow_raw(raw_fd) }
+    }
+
+    /// Retain actual client sources in the embedding's original wait queue.
+    /// Windows IOCP is deliberately not exposed as a nestable waitable handle.
+    #[cfg(windows)]
+    pub fn poll_sources(&self) -> std::io::Result<Vec<OwnedFd>> {
+        use crate::fd::AsFd;
+        self.state.lock().unwrap().clients.clients_mut()
+            .filter(|client| client.dispatch_enabled && !client.killed)
+            .map(|client| client.as_fd().try_clone_to_owned()).collect()
+    }
+
+    #[cfg(windows)]
+    pub fn dispatch_all_clients(&self, data: &mut D) -> std::io::Result<usize> {
+        // The embedding waits on actual client sources in its original IOCP.
+        // Run the deciding nonblocking pass here; there is no second IOCP and
+        // therefore no asynchronous registration gap for already-buffered input.
+        let clients: Vec<_> = self.state.lock().unwrap().clients.clients_mut()
+            .filter(|client| client.dispatch_enabled && !client.killed)
+            .map(|client| client.id.clone()).collect();
+        let mut dispatched = 0;
+        for id in clients {
+            if let Ok(count) = self.dispatch_events_for(data, id) { dispatched += count; }
+            let cleanup = self.state.lock().unwrap().cleanup();
+            cleanup(&self.handle(), data);
+        }
+        Ok(dispatched)
     }
 
     pub fn dispatch_client(
@@ -85,7 +118,7 @@ impl<D> InnerBackend<D> {
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
     pub fn dispatch_all_clients(&self, data: &mut D) -> std::io::Result<usize> {
-        use std::os::unix::io::AsFd;
+        use crate::fd::AsFd;
 
         let poll_fd = self.poll_fd();
         let mut dispatched = 0;
@@ -192,7 +225,7 @@ impl<D> InnerBackend<D> {
                             ))]
                             {
                                 use rustix::event::kqueue::*;
-                                use std::os::unix::io::{AsFd, AsRawFd};
+                                use crate::fd::{AsFd, AsRawFd};
 
                                 let evt = Event::new(
                                     EventFilter::Read(client.as_fd().as_raw_fd()),

@@ -54,3 +54,6 @@ lto = "thin"
 [patch.crates-io]
 smoltcp = { path = "vendor/smoltcp" }
 wayland-backend = { path = "vendor/wayland-backend" }
+wayland-sys = { path = "vendor/wayland-sys" }
+wayland-server = { path = "vendor/wayland-server" }
+wayland-scanner = { path = "vendor/wayland-scanner" }

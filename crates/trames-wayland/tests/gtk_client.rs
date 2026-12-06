@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Executes original Unix GTK/libwayland clients with inherited Unix FDs.
+#![cfg(unix)]
 use std::{
     io,
     os::{fd::AsRawFd, unix::process::CommandExt},

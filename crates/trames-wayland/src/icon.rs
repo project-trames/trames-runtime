@@ -187,8 +187,8 @@ mod tests {
     use std::{
         collections::BTreeMap,
         io::{Read, Write},
-        os::unix::net::UnixStream,
     };
+    use trames_platform::unix_net::UnixStream;
     fn message(id: u32, opcode: u32, words: &[u32]) -> Vec<u8> {
         [id, (((words.len() + 2) * 4) as u32) << 16 | opcode]
             .into_iter()

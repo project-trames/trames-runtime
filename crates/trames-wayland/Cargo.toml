@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+trames-platform = { path = "../trames-platform" }
 trames-shared = { path = "../trames-shared" }
 trames-graphics = { path = "../trames-graphics" }
 wayland-server = "=0.31.14"

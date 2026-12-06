@@ -24,6 +24,7 @@ pub struct pollfd {
     pub events: i16,
     pub revents: i16,
 }
+#[derive(Debug)]
 pub struct Poller(polling::Poller);
 impl Poller {
     pub fn empty() -> io::Result<Self> {
@@ -54,7 +55,7 @@ impl Poller {
         rearm: bool,
     ) -> io::Result<()> {
         match fd {
-            RawFd::Socket(_) | RawFd::PipeRead(_) | RawFd::PipeWrite(_) => {
+            RawFd::Socket(_) => {
                 let socket = unsafe {
                     BorrowedSocket::borrow_raw(
                         fd.socket()?.try_into().expect("native SOCKET width"),
@@ -67,7 +68,8 @@ impl Poller {
                 }
             }
             _ => {
-                let handle = unsafe { BorrowedHandle::borrow_raw(fd.handle()? as _) };
+                let handle =
+                    unsafe { BorrowedHandle::borrow_raw(fd.wait_handle(event.writable)? as _) };
                 if rearm {
                     self.0.modify_waitable(handle, event, mode)
                 } else {
@@ -76,9 +78,9 @@ impl Poller {
             }
         }
     }
-    pub fn remove(&self, fd: RawFd, _: bool) {
+    pub fn remove(&self, fd: RawFd, write: bool) {
         match fd {
-            RawFd::Socket(_) | RawFd::PipeRead(_) | RawFd::PipeWrite(_) => {
+            RawFd::Socket(_) => {
                 if let Ok(raw) = fd.socket() {
                     let socket = unsafe {
                         BorrowedSocket::borrow_raw(raw.try_into().expect("native SOCKET width"))
@@ -87,7 +89,7 @@ impl Poller {
                 }
             }
             _ => {
-                if let Ok(raw) = fd.handle() {
+                if let Ok(raw) = fd.wait_handle(write) {
                     let handle = unsafe { BorrowedHandle::borrow_raw(raw as _) };
                     let _ = self.0.remove_waitable(handle);
                 }
@@ -115,6 +117,96 @@ impl Poller {
         }
     }
 }
+fn ready_now(entries: &mut [pollfd]) -> io::Result<usize> {
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Networking::WinSock::{
+            WSAPoll, POLLERR as WSA_ERR, POLLHUP as WSA_HUP, POLLNVAL as WSA_NVAL,
+            POLLPRI as WSA_PRI, POLLRDNORM, POLLWRNORM, WSAPOLLFD,
+        },
+        System::Threading::WaitForSingleObject,
+    };
+    let mut sockets = Vec::new();
+    let mut indices = Vec::new();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        entry.revents = 0;
+        if entry.fd == -1 {
+            continue;
+        }
+        if let RawFd::Socket(socket) = entry.fd {
+            sockets.push(WSAPOLLFD {
+                fd: socket,
+                events: if entry.events & POLLIN != 0 {
+                    POLLRDNORM
+                } else {
+                    0
+                } | if entry.events & POLLOUT != 0 {
+                    POLLWRNORM
+                } else {
+                    0
+                } | if entry.events & POLLPRI != 0 {
+                    WSA_PRI
+                } else {
+                    0
+                },
+                revents: 0,
+            });
+            indices.push(index);
+        } else if matches!(entry.fd, RawFd::File(_) | RawFd::Crt(_)) {
+            entry.revents = entry.events & (POLLIN | POLLOUT);
+        } else {
+            for write in [false, true] {
+                let requested = entry.events & if write { POLLOUT } else { POLLIN | POLLPRI };
+                if requested == 0 {
+                    continue;
+                }
+                // SAFETY: caller retains each original source through this query.
+                match unsafe { WaitForSingleObject(entry.fd.wait_handle(write)? as _, 0) } {
+                    WAIT_OBJECT_0 => entry.revents |= requested,
+                    WAIT_TIMEOUT => {}
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+        }
+    }
+    if !sockets.is_empty() {
+        if unsafe {
+            WSAPoll(
+                sockets.as_mut_ptr(),
+                sockets
+                    .len()
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidInput)?,
+                0,
+            )
+        } < 0
+        {
+            return Err(super::fd::socket_error());
+        }
+        for (source, index) in sockets.into_iter().zip(indices) {
+            let entry = &mut entries[index];
+            if source.revents & POLLRDNORM != 0 {
+                entry.revents |= entry.events & POLLIN;
+            }
+            if source.revents & POLLWRNORM != 0 {
+                entry.revents |= entry.events & POLLOUT;
+            }
+            if source.revents & WSA_PRI != 0 {
+                entry.revents |= entry.events & POLLPRI;
+            }
+            if source.revents & WSA_ERR != 0 {
+                entry.revents |= POLLERR;
+            }
+            if source.revents & WSA_HUP != 0 {
+                entry.revents |= POLLHUP;
+            }
+            if source.revents & WSA_NVAL != 0 {
+                entry.revents |= POLLNVAL;
+            }
+        }
+    }
+    Ok(entries.iter().filter(|entry| entry.revents != 0).count())
+}
 /// # Safety
 /// The entries are a valid exclusive array for the duration; every source is
 /// retained by its original caller. All transient registrations are removed
@@ -122,15 +214,19 @@ impl Poller {
 pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
     let operation = || -> io::Result<i32> {
         let entries = unsafe { std::slice::from_raw_parts_mut(fds, count) };
+        let ready = ready_now(entries)?;
+        if ready != 0 || timeout == 0 {
+            return Ok(ready as i32);
+        }
         let poller = Poller::empty()?;
         struct Registrations<'a> {
             poller: &'a Poller,
-            entries: Vec<RawFd>,
+            entries: Vec<(RawFd, bool)>,
         }
         impl Drop for Registrations<'_> {
             fn drop(&mut self) {
-                for fd in &self.entries {
-                    self.poller.remove(*fd, false);
+                for (fd, write) in &self.entries {
+                    self.poller.remove(*fd, *write);
                 }
             }
         }
@@ -138,36 +234,40 @@ pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
             poller: &poller,
             entries: Vec::new(),
         };
-        for (index, entry) in entries.iter_mut().enumerate() {
-            entry.revents = 0;
+        for (index, entry) in entries.iter().enumerate() {
             if entry.fd == -1 {
                 continue;
             }
-            let event = Event::new(
-                index,
-                entry.events & (POLLIN | POLLPRI) != 0,
-                entry.events & POLLOUT != 0,
-            )
-            .with_interrupt();
-            unsafe {
-                poller.register(entry.fd, event, PollMode::Oneshot, false)?;
+            let read = entry.events & (POLLIN | POLLPRI) != 0;
+            let write = entry.events & POLLOUT != 0;
+            let events: Vec<_> = if matches!(entry.fd, RawFd::Channel { .. }) {
+                [
+                    (read, Event::readable(index)),
+                    (write, Event::writable(index)),
+                ]
+                .into_iter()
+                .filter_map(|(enabled, event)| enabled.then_some(event))
+                .collect()
+            } else {
+                vec![Event::new(index, read, write).with_interrupt()]
+            };
+            for event in events {
+                unsafe {
+                    poller.register(entry.fd, event, PollMode::Oneshot, false)?;
+                }
+                retained.entries.push((entry.fd, event.writable));
             }
-            retained.entries.push(entry.fd);
         }
         let deadline = (timeout >= 0)
             .then(|| Instant::now() + std::time::Duration::from_millis(timeout as u64));
         for event in poller.wait_events(deadline)? {
             let entry = &mut entries[event.key];
-            entry.revents |= if event.readable {
-                entry.events & POLLIN
-            } else {
-                0
-            };
-            entry.revents |= if event.writable {
-                entry.events & POLLOUT
-            } else {
-                0
-            };
+            if event.readable {
+                entry.revents |= entry.events & (POLLIN | POLLPRI);
+            }
+            if event.writable {
+                entry.revents |= entry.events & POLLOUT;
+            }
             if event.is_err() == Some(true) || event.is_interrupt() {
                 entry.revents |= POLLERR;
             }
@@ -177,12 +277,11 @@ pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
     match operation() {
         Ok(count) => count,
         Err(error) => {
-            // Preserve the native Win32/Winsock error for std::io::Error decoding.
             unsafe {
                 windows_sys::Win32::Foundation::SetLastError(
                     error.raw_os_error().unwrap_or(87) as u32
-                )
-            };
+                );
+            }
             -1
         }
     }

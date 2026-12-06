@@ -2,21 +2,21 @@
 //! Native, non-reparenting XWM. Only X11 bytes and owned sockets cross threads.
 //! Xwayland itself remains the original guest program. Blocking X11 replies
 //! never run on the compositor, CPU workers, or UIKit's main thread.
-use std::{
-    collections::BTreeMap,
-    io,
-    net::Shutdown,
-    os::{fd::AsRawFd, unix::net::UnixStream},
-    sync::mpsc,
-    thread,
-};
+use std::{collections::BTreeMap, io, net::Shutdown, sync::mpsc, thread};
+use trames_platform::fd::AsRawFd;
+use trames_platform::unix_net::UnixStream;
+#[cfg(unix)]
+use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::{
     connection::Connection,
     protocol::{composite, xproto::*, Event},
-    rust_connection::{DefaultStream, RustConnection},
     wrapper::ConnectionExt as _,
     CURRENT_TIME, NONE,
 };
+#[cfg(windows)]
+mod native_stream;
+#[cfg(windows)]
+type RustConnection = x11rb::rust_connection::RustConnection<native_stream::XwmStream>;
 mod clipboard;
 mod ime;
 mod keys;
@@ -45,7 +45,7 @@ pub(crate) enum Update {
     Remove(u32),
     Focus(u64, u32),
     Clipboard(String),
-    ReadClipboard(std::os::fd::OwnedFd),
+    ReadClipboard(trames_platform::fd::OwnedFd),
     Text(Option<Text>),
 }
 pub(crate) enum Command {
@@ -218,7 +218,10 @@ fn run(
     commands: mpsc::Receiver<Command>,
     updates: mpsc::SyncSender<Update>,
 ) -> Result<()> {
+    #[cfg(unix)]
     let (stream, _) = DefaultStream::from_unix_stream(socket)?;
+    #[cfg(windows)]
+    let stream = native_stream::XwmStream(socket);
     let c = RustConnection::connect_to_stream(stream, 0)?;
     let root = c.setup().roots[0].root;
     // Claim MapRequests before atom/extension round trips. Clients can already
@@ -549,8 +552,12 @@ fn run(
         }
         clipboard.tick(&c)?;
         c.flush()?;
+        #[cfg(unix)]
+        let source = c.stream().as_raw_fd();
+        #[cfg(windows)]
+        let source = c.stream().0.as_raw_fd();
         let mut fd = libc::pollfd {
-            fd: c.stream().as_raw_fd(),
+            fd: source,
             events: libc::POLLIN,
             revents: 0,
         };

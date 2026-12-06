@@ -1,10 +1,7 @@
+use crate::{fd::{BorrowedFd, OwnedFd, RawFd}, unix_net::UnixStream};
 use std::{
     any::Any,
     fmt,
-    os::unix::{
-        io::{BorrowedFd, OwnedFd, RawFd},
-        net::UnixStream,
-    },
     sync::Arc,
 };
 

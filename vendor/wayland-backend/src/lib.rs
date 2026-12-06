@@ -51,6 +51,9 @@
 // Doc feature labels can be tested locally by running RUSTDOCFLAGS="--cfg=docsrs" cargo +nightly doc -p <crate>
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+/// Native descriptor and protocol-stream types used by the selected Rust backend.
+pub use trames_platform::{fd, unix_net};
+
 /// Reexport of the `smallvec` crate, which is part of `wayland-backend`'s public API.
 pub extern crate smallvec;
 

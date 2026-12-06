@@ -2,7 +2,8 @@
 //! Clipboard offers. Guest FDs pass directly between Wayland clients; the
 //! optional native provider handles host text without blocking this thread.
 use super::*;
-use std::{os::fd::AsFd, sync::Mutex};
+use std::sync::Mutex;
+use trames_platform::fd::AsFd;
 use wayland_server::protocol::{
     wl_data_device as device, wl_data_device_manager as manager, wl_data_offer as offer,
     wl_data_source as source,
@@ -30,12 +31,12 @@ pub(crate) struct OfferData {
 }
 pub trait HostClipboard: Send + Sync {
     fn changed(&self) {}
-    fn read(&self, fd: std::os::fd::OwnedFd) -> io::Result<()>;
+    fn read(&self, fd: trames_platform::fd::OwnedFd) -> io::Result<()>;
     fn write(&self, pipe: trames_shared::NativePipe) -> io::Result<()>;
 }
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 
-fn send_text(fd: std::os::fd::OwnedFd, text: Arc<str>) -> io::Result<()> {
+fn send_text(fd: trames_platform::fd::OwnedFd, text: Arc<str>) -> io::Result<()> {
     use std::{
         io::Write,
         sync::atomic::{AtomicUsize, Ordering},
@@ -193,7 +194,7 @@ impl State {
         self.xclipboard_sync();
         self.export_host_clipboard();
     }
-    pub(crate) fn selection_read(&mut self, fd: std::os::fd::OwnedFd) {
+    pub(crate) fn selection_read(&mut self, fd: trames_platform::fd::OwnedFd) {
         if let Some(source) = self.selection.source.as_ref().filter(|s| s.is_alive()) {
             let mime = source.data::<SourceData>().and_then(|d| {
                 let m = d.mimes.lock().unwrap_or_else(|p| p.into_inner());

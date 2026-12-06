@@ -2,9 +2,11 @@
 //! Retained native SHM imports. Only the original protocol client's parsing
 //! pauses; its buffered messages/FDs and every other client keep their ownership.
 use crate::{scene::BufferData, Compositor, ShmBuffer};
-#[cfg(test)]
-use std::os::fd::AsRawFd;
 use std::{io, sync::Arc, time::Instant};
+#[cfg(all(test, unix))]
+use trames_platform::fd::{AsFd, AsRawFd};
+#[cfg(test)]
+use trames_platform::unix_net::UnixStream;
 use trames_shared::{IoSignal, IoSubscription, ResourcePending, ResourceWait, SharedFile};
 use wayland_server::{
     backend::{ClientId, DisconnectReason, Handle},
@@ -211,7 +213,6 @@ mod tests {
     use crate::{scene::ImageBuffer, ClientIdentity};
     use std::{
         io::{Read, Write},
-        os::{fd::AsFd, unix::net::UnixStream},
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
             Mutex,
@@ -437,15 +438,28 @@ mod tests {
             1,
             "the second FD is still unconsumed"
         );
-        let mut display = libc::pollfd {
-            fd: compositor.display.as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: a retained display descriptor and one initialized poll entry.
-        assert_eq!(
-            unsafe { libc::poll(&mut display, 1, 0) },
-            0,
+        #[cfg(unix)]
+        {
+            let mut display = libc::pollfd {
+                fd: compositor.display.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: a retained display descriptor and one initialized poll entry.
+            assert_eq!(
+                unsafe { libc::poll(&mut display, 1, 0) },
+                0,
+                "suspended input must not spin the display poller"
+            );
+        }
+        #[cfg(windows)]
+        assert!(
+            compositor
+                .display
+                .backend()
+                .poll_sources()
+                .unwrap()
+                .is_empty(),
             "suspended input must not spin the display poller"
         );
         let mut other = connect(&mut compositor, 43);

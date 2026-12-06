@@ -483,7 +483,7 @@ mod tests {
     type Event = (u32, u32, Vec<u32>);
     struct Peer {
         c: Compositor,
-        socket: std::os::unix::net::UnixStream,
+        socket: trames_platform::unix_net::UnixStream,
         globals: BTreeMap<String, Vec<u32>>,
         highest: u32,
     }
@@ -491,7 +491,7 @@ mod tests {
         fn new() -> Self {
             let mut c = Compositor::new().unwrap();
             c.desktop_outputs(vec![output(1, 150), output(2, 150)]);
-            let (socket, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (socket, server) = trames_platform::unix_net::UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
             c.connect(
                 server,

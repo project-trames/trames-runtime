@@ -1,9 +1,6 @@
+use crate::{fd::{AsFd, BorrowedFd, OwnedFd, RawFd}, unix_net::UnixStream};
 use std::{
     ffi::CString,
-    os::unix::{
-        io::{AsFd, BorrowedFd, OwnedFd, RawFd},
-        net::UnixStream,
-    },
     sync::Arc,
 };
 
@@ -397,7 +394,10 @@ impl<D> Client<D> {
         &mut self,
     ) -> std::io::Result<(Message<u32, OwnedFd>, Object<Data<D>>)> {
         if self.killed {
+            #[cfg(unix)]
             return Err(rustix::io::Errno::PIPE.into());
+            #[cfg(windows)]
+            return Err(std::io::ErrorKind::BrokenPipe.into());
         }
         loop {
             let map = &self.map;
@@ -419,7 +419,10 @@ impl<D> Client<D> {
                 }
                 Err(MessageParseError::Malformed) => {
                     self.kill(DisconnectReason::ConnectionClosed);
-                    return Err(rustix::io::Errno::PROTO.into());
+                    #[cfg(unix)]
+            return Err(rustix::io::Errno::PROTO.into());
+            #[cfg(windows)]
+            return Err(std::io::ErrorKind::InvalidData.into());
                 }
             };
 
