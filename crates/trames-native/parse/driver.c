@@ -17,6 +17,9 @@ extern int *__error(void);
 /* Bionic's public TLS errno entry; keep the guest parser shim errno separate. */
 extern int *__errno(void);
 #define host_errno (*__errno())
+#elif defined(_WIN32)
+extern int *_errno(void);
+#define host_errno (*_errno())
 #else
 extern int *__errno_location(void);
 #define host_errno (*__errno_location())

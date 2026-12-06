@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Assemble the original pinned Arm routines, with symbol/object-format adaptation.
 use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
+fn python() -> std::ffi::OsString {
+    env::var_os("TRAMES_PYTHON").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "python".into()
+        } else {
+            "python3".into()
+        }
+    })
+}
 fn compile_parser() {
     let target = env::var("TARGET").unwrap();
     let host = env::var("HOST").unwrap();
@@ -40,7 +49,7 @@ fn compile_parser() {
     println!("cargo:rerun-if-changed=allocator");
     println!("cargo:rerun-if-changed=upstream/musl-1.2.5/mallocng");
     println!("cargo:rerun-if-changed=upstream/musl-1.2.5/provenance.json");
-    assert!(Command::new("python3")
+    assert!(Command::new(python())
         .arg("allocator/generate.py")
         .arg(out.join("allocator.c"))
         .status()
@@ -71,6 +80,9 @@ fn compile_parser() {
         ("allocator", out.join("allocator.c")),
     ] {
         let mut command = compiler.to_command();
+        if target.contains("windows") {
+            command.arg(format!("--target={target}"));
+        }
         if apple && target != host {
             command.arg(if target.ends_with("-sim") {
                 "--target=arm64-apple-ios17.0-simulator"
@@ -78,9 +90,11 @@ fn compile_parser() {
                 "--target=arm64-apple-ios17.0"
             });
         }
+        if !target.contains("windows") {
+            command.arg("-fPIC");
+        }
         command.args([
             "-O2",
-            "-fPIC",
             "-ffreestanding",
             "-fno-builtin",
             "-fno-stack-protector",
@@ -120,11 +134,15 @@ fn compile_parser() {
         .success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=trames_parse");
-    if !apple && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+    if !apple
+        && !target.contains("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl")
+    {
         println!("cargo:rustc-link-lib=m");
     }
 }
 fn main() {
+    println!("cargo:rerun-if-env-changed=TRAMES_PYTHON");
     compile_parser();
     compile_bionic();
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
@@ -193,7 +211,7 @@ fn compile_bionic() {
     let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("bionic");
     println!("cargo:rerun-if-changed=bionic");
     println!("cargo:rerun-if-changed=upstream/bionic-android13");
-    assert!(Command::new("python3")
+    assert!(Command::new(python())
         .arg("bionic/generate.py")
         .arg(&out)
         .status()
@@ -221,6 +239,9 @@ fn compile_bionic() {
         .get_compiler();
     for name in names {
         let mut command = cc.to_command();
+        if target.contains("windows") {
+            command.arg(format!("--target={target}"));
+        }
         if apple && target != host {
             command.arg(if target.ends_with("-sim") {
                 "--target=arm64-apple-ios17.0-simulator"
@@ -228,9 +249,11 @@ fn compile_bionic() {
                 "--target=arm64-apple-ios17.0"
             });
         }
+        if !target.contains("windows") {
+            command.arg("-fPIC");
+        }
         command.args([
             "-O2",
-            "-fPIC",
             "-fno-builtin",
             "-fvisibility=hidden",
             "-ffp-contract=off",

@@ -112,21 +112,20 @@ mod tests {
     }
     #[test]
     fn restores_ambient_host_rounding_status_and_errno() {
-        #[cfg(target_vendor = "apple")]
         unsafe extern "C" {
-            fn __error() -> *mut i32;
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        unsafe extern "C" {
-            fn __errno_location() -> *mut i32;
+            #[cfg_attr(windows, link_name = "_errno")]
+            #[cfg_attr(target_vendor = "apple", link_name = "__error")]
+            #[cfg_attr(target_os = "android", link_name = "__errno")]
+            #[cfg_attr(
+                not(any(windows, target_vendor = "apple", target_os = "android")),
+                link_name = "__errno_location"
+            )]
+            fn host_errno() -> *mut i32;
         }
         // SAFETY: Thread-local errno and this test thread's FP control/status.
         // Restore their original state before any assertion or test return.
         unsafe {
-            #[cfg(target_vendor = "apple")]
-            let errno = __error();
-            #[cfg(not(target_vendor = "apple"))]
-            let errno = __errno_location();
+            let errno = host_errno();
             let original_errno = *errno;
             *errno = 13;
             #[cfg(target_arch = "aarch64")]

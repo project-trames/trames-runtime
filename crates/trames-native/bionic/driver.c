@@ -6,7 +6,13 @@
 #include <fenv.h>
 #include "gdtoaimp.h"
 _Thread_local TramesGdtoaState *trames_gdtoa_state;
+#if defined(_WIN32)
+/* The MSVC C headers omit max_align_t. Win64 malloc provides 16-byte alignment;
+ * retain that alignment for this private header and its following payload. */
+typedef struct Allocation { struct Allocation *next; _Alignas(16) unsigned char alignment; } Allocation;
+#else
 typedef struct Allocation { struct Allocation *next; max_align_t alignment; } Allocation;
+#endif
 void *trames_gdtoa_malloc(size_t size) {
     Allocation *allocation = malloc(sizeof(*allocation) + size);
     if (!allocation) return NULL;
