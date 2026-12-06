@@ -57,9 +57,48 @@ acceptance is not repeated.
 
 ## Benchmark
 
-The ordinary unprofiled release will run the same complete Geekbench 6.7.1 Preview
-fixture and six-CPU / 4 GiB guest profile. The preceding official result is
-[1344 / 2591](https://browser.geekbench.com/v6/cpu/19564141), wall 601.064 s;
-the unchanged informative same-VM native reference is 3963 / 14324 on Ubuntu
-with a different reported memory profile. No speed claim is inferred from the
-functional regressions. Full-run results will be retained here after completion.
+Runtime **3f283363** / product pin **65399ceb**, ordinary release SHA256
+`80d742e2f467a84183ec9907eb5a47b77c1383fa664db0ea19455d6a2666f8f6`,
+completes the same unmodified Geekbench 6.7.1 Preview fixture and six-CPU / 4 GiB
+guest profile. All **32 workloads** complete, upload succeeds, the guest prints
+`LINUX_GEEKBENCH_DONE:0` and the harness reports `completed: true`. Profiling,
+syscall tracing, concurrent builds, perf recording and debugger attachment are
+disabled. Result claim credentials are removed from retained evidence.
+
+The [official result](https://browser.geekbench.com/v6/cpu/19564370), visibly
+verified through the in-app browser, is **1474 single-core / 2747 multi-core**.
+The preceding result is [1344 / 2591](https://browser.geekbench.com/v6/cpu/19564141).
+The full native/before/after workload scores are retained in `scores.json`.
+
+| Run | Single-core | Multi-core | Wall | Aggregate user / system |
+| --- | ---: | ---: | ---: | ---: |
+| Previous scalability repair | 1344 | 2591 | 10m01.064s | 694.892 / 121.962s |
+| This preemption/read repair | 1474 | 2747 | 9m45.852s | 658.747 / 132.548s |
+| Unchanged same-VM native reference | 3963 | 14324 | 3m53.956s | 145.295 / 10.895s |
+
+Total scores rise **9.7% / 6.0%** and wall time falls **2.5%**. Aggregate user
+time falls 5.2%, but system time rises 8.7%; a general reduction in kernel time
+is not established. This is one full run per revision, not repeated-median data.
+Workloads adapt their amount of work, so stage time is not a score substitute.
+
+| Workload | Single-core before → after | Multi-core before → after |
+| --- | ---: | ---: |
+| Object Remover | 890 → 1504 | 2285 → 2789 |
+| Ray Tracer | 1925 → 2079 | 4357 → 8445 |
+| PDF Renderer | 1044 → 1191 | 607 → 641 |
+| Text Processing | 885 → 967 | 581 → 671 |
+| Clang | 1096 → 1217 | 3586 → 3640 |
+| Photo Filter | 1119 → 1247 | 1109 → 894 |
+
+Object Remover single-core improves **69.0%** and Ray Tracer multi-core **93.8%**.
+PDF and Text still scale negatively despite improved scores; Photo Filter
+multi-core regresses **19.4%**. The observed multi-core PDF stage is 71.211 s,
+versus the previous 73.370 s, so its main remaining cost is not explained away
+by the now-covered scheduler starvation case. No profile was recorded during
+this clean run to assign the remaining time to a new cause.
+
+The unchanged native reference uses Ubuntu and a different reported memory
+profile; it is informative, not a strict same-environment acceptance gate.
+The new totals are **37.2% / 19.2%** of that reference. **Near-native throughput
+and the remaining multicore performance gate remain unmet.** Android device
+performance and native execution on 16 KiB host pages remain separate gates.

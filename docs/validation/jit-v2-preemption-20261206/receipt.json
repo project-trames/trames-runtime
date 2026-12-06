@@ -34,13 +34,31 @@
     }
   },
   "benchmark": {
-    "status": "release build, full run pending",
+    "status": "completed all 32 workloads; uploaded; official scores visibly verified through in-app browser",
     "profile_fallbacks": false,
     "syscall_trace": false,
     "previous_runtime": "db2b651ab18f100b1748198403e9324792e9b194",
     "previous_url": "https://browser.geekbench.com/v6/cpu/19564141",
     "previous_single_core": 1344,
     "previous_multi_core": 2591,
-    "previous_wall_seconds": 601.064
+    "previous_wall_seconds": 601.064,
+    "runtime": "3f283363fb7e76b84f0963ec999ae5e99fa13c5c",
+    "product_pin": "65399ceb8b1ed91203eeb54234a562297b4bbb93",
+    "binary_sha256": "80d742e2f467a84183ec9907eb5a47b77c1383fa664db0ea19455d6a2666f8f6",
+    "fixture_sha256": "11fbb669976a5c86d88b67647fa66831996b5ee316a95ae2a1b33fc57545ea07",
+    "single_core": 1474,
+    "multi_core": 2747,
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19564370",
+    "completed": true,
+    "guest_exit_code": 0,
+    "observed_workloads": 32,
+    "wall_seconds": 585.852,
+    "user_seconds": 658.747,
+    "system_seconds": 132.548,
+    "concurrent_builds": false,
+    "perf_recording": false,
+    "debugger_attached": false,
+    "single_core_observed_seconds": 235.711,
+    "multi_core_pdf_observed_seconds": 71.211
   }
 }
