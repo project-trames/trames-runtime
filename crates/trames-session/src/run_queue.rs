@@ -1611,7 +1611,7 @@ impl<C: Cpu> Epoch<C> {
             wake &= wake - 1;
             self.slot_changed[slot].notify_one();
         }
-        self.wake_preemption();
+        self.wake_preemption(q);
         // This condition is for test/owner observers, never production workers.
         self.changed.notify_all();
         if let Some(Ok(events)) = self.host_events.get() {
@@ -1692,31 +1692,16 @@ impl<C: Cpu> Epoch<C> {
         }
         let mut q = self.queues.lock().unwrap();
         q.preemption.bind(slot, began, interrupt);
-        self.wake_preemption();
+        self.wake_preemption(&mut q);
     }
     pub fn unbind_execution(&self, slot: usize) {
         if !C::EXACT_INSTRUCTIONS {
             self.queues.lock().unwrap().preemption.unbind(slot);
         }
     }
-    fn wake_preemption(&self) {
-        if !C::EXACT_INSTRUCTIONS
-            && (self.ready_slots.load(Ordering::Relaxed) != 0
-                || self.next_deadline.load(Ordering::Relaxed) != u64::MAX
-                || self.timers.get().and_then(|t| t.next_deadline()).is_some()
-                || self.protocols.deadline().is_some())
-        {
-            self.control.notify_host();
-        }
-    }
-    /// Existing embedding wait requests physical CPU return only. Resource and
-    /// guest-task progress still run on the executor that returns its slot.
-    pub fn preemption_deadline(&self) -> Option<Instant> {
-        if C::EXACT_INSTRUCTIONS {
-            return None;
-        }
+    fn preemption_hint(&self) -> Option<Instant> {
         let ticks = self.next_deadline.load(Ordering::Relaxed);
-        let deadline = (ticks != u64::MAX)
+        (ticks != u64::MAX)
             .then(|| {
                 self.deadline_origin
                     .checked_add(Duration::from_nanos(ticks))
@@ -1725,28 +1710,63 @@ impl<C: Cpu> Epoch<C> {
             .into_iter()
             .chain(self.timers.get().and_then(|t| t.next_deadline()))
             .chain(self.protocols.deadline())
-            .min();
-        if self.ready_slots.load(Ordering::Relaxed) == 0 && deadline.is_none() {
+            .min()
+    }
+    fn wake_preemption(&self, q: &mut Queues<C>) {
+        if C::EXACT_INSTRUCTIONS {
+            return;
+        }
+        let active = self.active_slots();
+        if q.ready.is_empty() && q.preemption.live() & active != active {
+            return; // An idle executor services deadlines without waking the owner.
+        }
+        let needed = q.preemption.deadline(
+            q.ready.iter().map(|job| {
+                q.initial_slots
+                    .get(&job.work.pid)
+                    .map_or(job.affinity(), |slot| 1 << slot)
+            }),
+            active,
+            self.preemption_hint(),
+        );
+        if q.preemption.wake_if_earlier(needed) {
+            self.control.notify_host();
+        }
+    }
+    /// Existing embedding wait requests physical CPU return only. Reading the
+    /// hints and replacing the armed deadline share publication's queue lock.
+    pub fn preemption_deadline(&self) -> Option<Instant> {
+        if C::EXACT_INSTRUCTIONS {
             return None;
         }
         let mut q = self.queues.lock().unwrap();
+        let deadline = self.preemption_hint();
         let now = Instant::now();
         let due = deadline.is_some_and(|at| at <= now);
         let active = self.active_slots();
         let all_busy = active != 0 && q.preemption.live() & active == active;
-        let ready: Vec<_> = q
-            .ready
-            .iter()
-            .map(|job| {
-                q.initial_slots
+        let Queues {
+            ready,
+            initial_slots,
+            preemption,
+            ..
+        } = &mut *q;
+        let next = preemption.service(
+            now,
+            ready.iter().map(|job| {
+                initial_slots
                     .get(&job.work.pid)
                     .map_or(job.affinity(), |slot| 1 << slot)
-            })
-            .collect();
-        let next = q.preemption.service(now, ready.into_iter(), active, due);
-        next.into_iter()
+            }),
+            active,
+            due,
+        );
+        let next = next
+            .into_iter()
             .chain(deadline.filter(|at| *at > now && all_busy))
-            .min()
+            .min();
+        preemption.arm(next);
+        next
     }
     pub fn should_yield(&self, slot: usize, began: Instant, progressed: bool) -> bool {
         // Handoff/retirement tests control scheduling explicitly; their result

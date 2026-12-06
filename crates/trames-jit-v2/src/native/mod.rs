@@ -52,11 +52,18 @@ pub struct Engine {
     generation: Option<std::sync::Weak<code_cache::Generation>>,
     cache_epoch: usize,
     validation: code_cache::Validation,
+    source_proof: Option<SourceProof>,
     wait: Option<Arc<trames_memory::HardwareWait>>,
     arena_attempted: bool,
     linked: bool,
     fast: bool,
     ibtc: Ibtc,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceProof {
+    identity: (u64, u64, u64),
+    epochs: [Option<u64>; 3],
+    cache_epoch: usize,
 }
 impl Engine {
     pub fn finish(&mut self) {
@@ -129,6 +136,7 @@ pub fn run(
         {
             engine.native.ibtc.clear();
             engine.native.generation = None;
+            engine.native.source_proof = None;
         }
         engine.native.cache = shared.caches[fast as usize].clone();
         engine.native.arena = shared.arena.clone();
@@ -139,6 +147,7 @@ pub fn run(
         if engine.native.shared.take().is_some() {
             engine.native.ibtc.clear();
             engine.native.generation = None;
+            engine.native.source_proof = None;
             engine.native.finish();
         }
         if !engine.native.arena_attempted {
@@ -242,18 +251,45 @@ fn run_inner(
                     .map(|epoch| epoch.map(|e| e.load(Ordering::Acquire)))
             });
             let current = memory.instruction_identity();
+            let proof = current_epochs
+                .filter(|_| persistent)
+                .map(|epochs| SourceProof {
+                    identity: current,
+                    epochs,
+                    cache_epoch: engine.native.cache.epoch(),
+                });
+            let needs_validation = if persistent {
+                proof.is_none() || proof != engine.native.source_proof
+            } else {
+                identity.is_none()
+            };
             if (!persistent && fast != engine.native.fast)
                 || (!persistent && linked != engine.native.linked)
                 || identity.is_some_and(|old| old != current)
                 || epochs.is_some_and(|old| Some(old) != current_epochs)
-                || identity.is_none()
+                || needs_validation
                     && !engine
                         .native
                         .cache
                         .validate(memory, &mut engine.native.validation)
+                || !needs_validation
+                    && persistent
+                    && !engine
+                        .native
+                        .cache
+                        .validate_unproven(memory, &mut engine.native.validation)
             {
                 engine.native.ibtc.clear();
                 engine.native.cache.reset();
+                engine.native.source_proof = proof.map(|proof| SourceProof {
+                    cache_epoch: engine.native.cache.epoch(),
+                    ..proof
+                });
+            } else {
+                // Numeric epochs cover the complete persistent View instruction
+                // scope. Keep this weak-owner-free proof across syscall/yield
+                // returns, but never grant it to providers lacking that contract.
+                engine.native.source_proof = proof;
             }
             engine.native.linked = linked;
             engine.native.fast = fast;

@@ -597,3 +597,23 @@ RCpc/RCpc2、FlagM/FlagM2、CSSC 按宿主能力原生放行；MOPS、CMPBR、HB
 在没有完整原生降低时不宣告。IC IVAU 检查翻译后发布 VM 局部 IC epoch，经 backend
 state 钩子失效代码并通知执行者退出，覆盖 RW 写／RX 执行的双别名；该计数不使用
 全会话共享代码 epoch，避免使其他进程的不可变代码失效。
+
+
+2026-12-06 调度／冷边成本修正：抢占 token 与已武装的最早截止时间由原 queue mutex
+统一管理。候选计算先扣除空闲槽位与已请求返回的容量；只有所需 deadline 比已武装
+时间更早（包括从未武装变为有实际需求）才唤醒 embedding。owner 消费事件后在同一
+mutex 内重算并替换 deadline，关闭发布／等待间隙；不为一般 rebind、已有空闲容量或
+未提前的 timer/protocol deadline 发 socket 消息。生成代码仍是两指令 stop 检查。
+
+worker 持久保留 instruction identity、epoch 数值和代码代三元证明；未变的 persistent
+View 在 syscall／yield 重入时不扫描整池源页。源表发布另有低频 revision，追加／变化
+的源记录才纳入验证。真正没有 byte observer 的硬件代码页保留小范围字节核对，不让
+其迫使所有已证明页面重查；可执行普通存储首次迁为硬件存储时发布 VM 局部 IC epoch
+撤销旧证明。证明与源表引用均不强持有已退出 VM 的 guest RAM。
+
+宿主页大小按进程缓存。Arena resident 以 BTreeMap 按合并后的变更区间查询，仅核对
+命中的宿主 granule；journal 失效或完整 fork/COW 快照仍执行必要的完整比较。连续
+待撤销 alias 合为范围 mmap(PROT_NONE)：原 canonical gate 去重后按固定地址顺序取得，
+全部物理别名撤除后再删除 gate 成员、释放 owner。已退役句柄不能重新激活，也不能在
+目标地址复用后迟到撤页；跨 VM 共享 gate 的并发批次使用同一锁序。Vm::sync 在取得
+Arena mutex 后再次核对版本，避免竞争者重复进行同一次同步。

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Demand-driven physical interruption. The existing queue mutex owns these
-//! assignment tokens; no instruction-path clock, timer thread or guest scan.
+//! assignment tokens and the deadline armed by the embedding host wait.
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -11,15 +11,21 @@ struct Running {
     interrupt: Arc<dyn ExecutionInterrupt>,
     requested: bool,
 }
-pub(super) struct Slots([Option<Running>; 32]);
+pub(super) struct Slots {
+    running: [Option<Running>; 32],
+    armed_deadline: Option<Instant>,
+}
 impl Default for Slots {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| None))
+        Self {
+            running: std::array::from_fn(|_| None),
+            armed_deadline: None,
+        }
     }
 }
 impl Slots {
     pub fn bind(&mut self, slot: usize, began: Instant, interrupt: Arc<dyn ExecutionInterrupt>) {
-        assert!(self.0[slot]
+        assert!(self.running[slot]
             .replace(Running {
                 began,
                 interrupt,
@@ -28,12 +34,85 @@ impl Slots {
             .is_none());
     }
     pub fn unbind(&mut self, slot: usize) {
-        self.0[slot] = None;
+        self.running[slot] = None;
     }
     pub fn live(&self) -> u64 {
-        self.0.iter().enumerate().fold(0, |mask, (slot, running)| {
-            mask | if running.is_some() { 1 << slot } else { 0 }
+        self.running.iter().enumerate().fold(0, |mask, (slot, r)| {
+            mask | if r.is_some() { 1 << slot } else { 0 }
         })
+    }
+    fn requested(&self) -> u64 {
+        self.running.iter().enumerate().fold(0, |mask, (slot, r)| {
+            mask | if r.as_ref().is_some_and(|r| r.requested) {
+                1 << slot
+            } else {
+                0
+            }
+        })
+    }
+    fn candidates(&self, ready: impl Iterator<Item = u64>, active: u64) -> u64 {
+        // Idle capacity and an already requested return each cover one waiter.
+        let mut available = active & (!self.live() | self.requested());
+        let mut chosen = 0;
+        for affinity in ready {
+            let free = affinity & available;
+            if free != 0 {
+                available &= !(1 << free.trailing_zeros());
+                continue;
+            }
+            let candidate = self
+                .running
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, r)| {
+                    let r = r.as_ref()?;
+                    (affinity & active & (1 << slot) != 0
+                        && chosen & (1 << slot) == 0
+                        && !r.requested)
+                        .then_some((slot, r.began))
+                })
+                .min_by_key(|&(_, began)| began);
+            if let Some((slot, _)) = candidate {
+                chosen |= 1 << slot;
+            }
+        }
+        chosen
+    }
+    /// Earliest physical return actually needed. This pure planning pass neither
+    /// reads the clock nor interrupts a CPU, and allocates no temporary queue.
+    pub fn deadline(
+        &self,
+        ready: impl Iterator<Item = u64>,
+        active: u64,
+        maintenance: Option<Instant>,
+    ) -> Option<Instant> {
+        let candidates = self.candidates(ready, active);
+        let quantum = Duration::from_nanos(trames_kernel::scheduling::FAIR_QUANTUM_NS);
+        self.running
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| candidates & (1 << slot) != 0)
+            .map(|(_, r)| r.as_ref().unwrap().began + quantum)
+            .chain(
+                maintenance.filter(|_| {
+                    active != 0 && self.live() & active == active && self.requested() == 0
+                }),
+            )
+            .min()
+    }
+    /// A pending socket notification stands in for its earlier deadline until
+    /// the owner recomputes/rearms under this same queue mutex. Later or removed
+    /// demand needs no socket write; the earlier wake may simply be harmless.
+    pub fn wake_if_earlier(&mut self, needed: Option<Instant>) -> bool {
+        if let Some(at) = needed.filter(|at| self.armed_deadline.is_none_or(|armed| *at < armed)) {
+            self.armed_deadline = Some(at);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn arm(&mut self, deadline: Option<Instant>) {
+        self.armed_deadline = deadline;
     }
     pub fn service(
         &mut self,
@@ -42,53 +121,30 @@ impl Slots {
         active: u64,
         maintenance: bool,
     ) -> Option<Instant> {
-        let live = self.live();
-        let mut available = active & !live;
-        // One already requested return can satisfy one queued task. Do not
-        // interrupt all six busy CPUs for a single seventh runnable task.
-        available |= self.0.iter().enumerate().fold(0, |mask, (slot, r)| {
-            mask | if r.as_ref().is_some_and(|r| r.requested) {
-                1 << slot
-            } else {
-                0
-            }
-        });
-        let mut chosen = 0;
-        let mut next = None;
+        let mut candidates = self.candidates(ready, active);
         let quantum = Duration::from_nanos(trames_kernel::scheduling::FAIR_QUANTUM_NS);
-        for affinity in ready {
-            let free = affinity & available;
-            if free != 0 {
-                available &= !(1 << free.trailing_zeros());
-                continue;
-            }
-            let candidate = self
-                .0
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, r)| {
-                    let r = r.as_ref()?;
-                    (affinity & (1 << slot) != 0 && chosen & (1 << slot) == 0 && !r.requested)
-                        .then_some((slot, r.began + quantum))
-                })
-                .min_by_key(|&(_, at)| at);
-            if let Some((slot, at)) = candidate {
-                chosen |= 1 << slot;
-                if at <= now {
-                    let r = self.0[slot].as_mut().unwrap();
-                    r.requested = true;
-                    r.interrupt.request_exit();
-                } else {
-                    next = Some(next.map_or(at, |old: Instant| old.min(at)));
-                }
+        let mut next = None;
+        while candidates != 0 {
+            let slot = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let r = self.running[slot].as_mut().unwrap();
+            let at = r.began + quantum;
+            if at <= now {
+                r.requested = true;
+                r.interrupt.request_exit();
+            } else {
+                next = Some(next.map_or(at, |old: Instant| old.min(at)));
             }
         }
-        if maintenance
-            && active != 0
-            && live & active == active
-            && !self.0.iter().flatten().any(|r| r.requested)
-        {
-            if let Some(r) = self.0.iter_mut().flatten().min_by_key(|r| r.began) {
+        if maintenance && active != 0 && self.live() & active == active && self.requested() == 0 {
+            if let Some(r) = self
+                .running
+                .iter_mut()
+                .enumerate()
+                .filter(|(slot, _)| active & (1 << slot) != 0)
+                .filter_map(|(_, r)| r.as_mut())
+                .min_by_key(|r| r.began)
+            {
                 r.requested = true;
                 r.interrupt.request_exit();
             }

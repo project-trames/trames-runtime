@@ -21,17 +21,22 @@ pub struct Vm {
 }
 pub struct Execution(Arc<Vm>, usize);
 impl Vm {
-    pub fn sync(&self, view: &mut trames_memory::parallel::View) {
-        let (generation, writes) = view.hardware_view_version();
-        if generation != 0
+    fn synced(&self, generation: u64, writes: u64) -> bool {
+        generation != 0
             && self.generation.load(Ordering::Acquire) == generation
             && self.writes.load(Ordering::Relaxed) == writes
             && self.generation.load(Ordering::Acquire) == generation
-        {
+    }
+    pub fn sync(&self, view: &mut trames_memory::parallel::View) {
+        let (generation, writes) = view.hardware_view_version();
+        if self.synced(generation, writes) {
             return;
         }
         if let Some(arena) = &self.arena {
             let mut arena = arena.lock().unwrap();
+            if self.synced(generation, writes) {
+                return;
+            }
             self.generation.store(0, Ordering::Release);
             arena.sync(view);
             self.writes.store(writes, Ordering::Relaxed);

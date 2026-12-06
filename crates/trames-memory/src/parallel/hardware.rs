@@ -576,6 +576,11 @@ impl View {
         };
         // SAFETY: hardware mode bypasses every old protected native alias and
         // retains only region-guarded byte actors for this frozen snapshot.
+        let withdraw_code_proof = frame.permissions.execute
+            && frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| page.owns_private_storage());
         let storage = if self.hardware_ranges_enabled() {
             unsafe {
                 page.export_hardware_with_mapping(
@@ -592,6 +597,13 @@ impl View {
         } else {
             unsafe { page.export_hardware_with_mapping(allocate, import) }?
         };
+        if withdraw_code_proof {
+            // HardwareStorage permits host borrows outside the page's ordinary
+            // byte observer. Withdraw the old VM-wide instruction proof once;
+            // the JIT then checks this unobserved source without rescanning
+            // unrelated proven pages on later returns.
+            self.snapshot.ic_epoch.fetch_add(1, Ordering::Release);
+        }
         if self.hardware_page_info(address)?.writable {
             self.mark_hardware_write(address)?;
         }

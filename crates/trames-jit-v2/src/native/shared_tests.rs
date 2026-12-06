@@ -452,6 +452,83 @@ fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
 }
 
 #[test]
+fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
+    let mut memory = memory(&[0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let views: Vec<_> = (0..6)
+        .map(|_| {
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            Cpu::prepare_hardware_view(&mut view);
+            view
+        })
+        .collect();
+    let vm = memory.execution_state::<shared::Vm>().unwrap();
+    let guard = vm.arena.as_ref().unwrap().lock().unwrap();
+    let barrier = std::sync::Barrier::new(7);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = views
+            .into_iter()
+            .map(|mut view| {
+                let vm = &vm;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    vm.sync(&mut view);
+                })
+            })
+            .collect();
+        barrier.wait();
+        drop(guard);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    });
+    assert_eq!(vm.arena.as_ref().unwrap().lock().unwrap().sync_calls, 1);
+}
+
+#[test]
+fn persistent_source_proof_survives_syscalls_and_assignment_returns() {
+    use trames_engine::Cpu as _;
+    let mut memory = memory(&[0x91000421, 0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    let mut engine = super::super::Engine::default();
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    let cache = memory.execution_state::<shared::Vm>().unwrap().caches[1].clone();
+    for _ in 0..100 {
+        Cpu::begin_execution(&mut engine).unwrap();
+        cpu.set_pc(0x10000);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        Cpu::finish_execution(&mut engine);
+    }
+    assert_eq!(cpu.x(1), 100);
+    assert_eq!(
+        cache.validation_calls(),
+        1,
+        "unchanged View must retain its proof across assignments"
+    );
+    cache.reset();
+    Cpu::begin_execution(&mut engine).unwrap();
+    cpu.set_pc(0x10000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(
+        cache.validation_calls(),
+        2,
+        "a new code generation requires a fresh proof"
+    );
+    Cpu::finish_execution(&mut engine);
+}
+
+#[test]
 fn hardware_checked_atomics_and_ordered_access_preserve_resident_alias() {
     use trames_memory::AtomicOp;
     let mut memory = memory(&[0xf9000001, 0xd4000001]);

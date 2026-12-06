@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-06 Asia/Hong_Kong",
+  "base_runtime": "5c90ae22c71e23ab0b01a20d903bd9ca986c1c2c",
+  "source_sha256": {
+    "crates/trames-jit-v2/src/native/code_cache.rs": "6df8f5371c11fc2df03972d3f08afec01b3ff68876a15c2668a6e53c6d65828a",
+    "crates/trames-jit-v2/src/native/fastmem.rs": "318fa7fd2d0db5dad4575040f287f4988d5022d22ef5c53df45f6e8a24ce8bee",
+    "crates/trames-jit-v2/src/native/mod.rs": "745d2fe92e69b486d85f05da472fdc69b389cada5e432adc4f8ff806b5736f75",
+    "crates/trames-jit-v2/src/native/shared.rs": "8c3fabded0b812749cf310f656fd5ccca3bf2ccb72b191e7bac1e34c9f635f42",
+    "crates/trames-jit-v2/src/native/shared_tests.rs": "38e3980a6faa6a27be03475fb67da4cab66c1b40fc64802ed36a92ae6e6666b0",
+    "crates/trames-jit-v2/tests/differential.rs": "798a4622ff4251fab3f2fe727331d4f7b6bd273ea7e858cb58cf198ca8c96e60",
+    "crates/trames-memory/src/fastmem_storage.rs": "0eca7b901ebab8241a6c0b717690b9809d2d3b5d9c8872987ea323b3e7d99ff3",
+    "crates/trames-memory/src/mmu/host.rs": "8f8cdfe88195bb48c3fdce84bf1921feca343b93dd8a2c2628b1a4245d93f382",
+    "crates/trames-memory/src/parallel/hardware.rs": "ecc6e7e2a5de75ab536c460faa92001f363d0147123644f3bcef474369e75131",
+    "crates/trames-session/src/run_queue.rs": "a4ca0197c2bf9ea405cd0e43ccd4eb1afee51c6b8984ad667eb6c739b55c6698",
+    "crates/trames-session/src/run_queue/preemption.rs": "3e38d62a94e5a23eee7d0c610b0058338c269818d2ee3eb5c5333ea797ef9a2d",
+    "crates/trames-session/tests/preemption.rs": "68330858634f6f8b621ce24405082a5665952b05ad85a2e1372ea2e9c376aa15"
+  },
+  "validation": {
+    "linux_jit_native": 57,
+    "linux_jit_differential": 52,
+    "linux_memory": 396,
+    "linux_memory_ignored": 3,
+    "linux_session": 6,
+    "linux_512m_teardown_explicit": "pass; one range mmap",
+    "apple_jit_differential": 44,
+    "apple_memory": 384,
+    "apple_memory_ignored": 3,
+    "apple_queue_planner": 3,
+    "linux_clippy": "pass, memory/JIT/session all-targets -D warnings",
+    "apple_clippy": "pass, memory/JIT/session all-targets -D warnings",
+    "android_native_profile_check": "pass, memory/JIT/session, NDK 28.2 API 29"
+  },
+  "benchmark": {
+    "status": "ordinary release ready; full clean run pending",
+    "binary_sha256": "ab1b34fc1ed9cfa4d470aac59b335b54256733d9b28424dd11f5cf2e8ee74f08",
+    "fixture_sha256": "11fbb669976a5c86d88b67647fa66831996b5ee316a95ae2a1b33fc57545ea07",
+    "profile_fallbacks": false,
+    "syscall_trace": false,
+    "previous_runtime": "3f283363fb7e76b84f0963ec999ae5e99fa13c5c",
+    "previous_single_core": 1474,
+    "previous_multi_core": 2747,
+    "previous_wall_seconds": 585.852,
+    "previous_user_seconds": 658.747,
+    "previous_system_seconds": 132.548
+  }
+}

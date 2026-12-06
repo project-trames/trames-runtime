@@ -2,7 +2,10 @@
 //! Persistent View aliases retain canonical HardwareStorage and use its host
 //! borrow gate. Other CpuMemory providers retain their original entry loans.
 //! Ordinary generated loads/stores perform no lock, copy or metadata update.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 use trames_memory::{Access, FastmemAllocator, FastmemMapping, FastmemStorage, HardwarePageInfo};
 struct Resident {
     mapping: Arc<FastmemMapping>,
@@ -18,13 +21,19 @@ pub struct Arena {
     reservation: Option<FastmemReservation>,
     projected: HashMap<u64, bool>,
     writers: Vec<PageWriter>,
-    resident: HashMap<u64, Resident>,
+    resident: BTreeMap<u64, Resident>,
     version: Option<(u64, u64, u64)>,
     private_writers: usize,
     // Only providers requiring per-page publication live here. Canonical
     // private RAM uses the existing one-bit VM publication, as hardware MMUs do.
     publications: HashMap<u64, Vec<u64>>,
     allocator: FastmemAllocator,
+    #[cfg(test)]
+    pub(super) sync_calls: usize,
+    #[cfg(test)]
+    checked_pages: usize,
+    #[cfg(test)]
+    retire_ranges: usize,
 }
 impl Arena {
     pub fn new() -> std::io::Result<Self> {
@@ -37,11 +46,17 @@ impl Arena {
             reservation: Some(reservation),
             projected: HashMap::new(),
             writers: Vec::new(),
-            resident: HashMap::new(),
+            resident: BTreeMap::new(),
             version: None,
             private_writers: 0,
             publications: HashMap::new(),
             allocator: FastmemAllocator::default(),
+            #[cfg(test)]
+            sync_calls: 0,
+            #[cfg(test)]
+            checked_pages: 0,
+            #[cfg(test)]
+            retire_ranges: 0,
         })
     }
     pub fn base(&self) -> Option<usize> {
@@ -138,6 +153,11 @@ impl Arena {
         storage.fastmem_storage()?.wait_for_access()
     }
     pub fn sync(&mut self, view: &mut trames_memory::parallel::View) {
+        #[cfg(test)]
+        {
+            self.sync_calls += 1;
+            self.checked_pages = 0;
+        }
         let (generation, writes) = view.hardware_view_version();
         let now = (view.instruction_identity().0, generation, writes);
         if self.version == Some(now) {
@@ -148,19 +168,36 @@ impl Arena {
                 self.clear_resident();
                 self.allocator.clear();
             } else if old.1 != now.1 {
-                let ranges = view
-                    .hardware_mapping_ranges(old.1)
-                    .map(|r| r.collect::<Vec<_>>());
+                let granule = trames_memory::host_mapping_granule() as u64;
+                let ranges = view.hardware_mapping_ranges(old.1).map(|ranges| {
+                    let limit = 1u64 << ARENA_BITS;
+                    let mut ranges: Vec<_> = ranges
+                        .filter_map(|range| {
+                            let start = range.start.min(limit) & !(granule - 1);
+                            let end = (range.end.min(limit) + granule - 1) & !(granule - 1);
+                            (start < end).then_some(start..end)
+                        })
+                        .collect();
+                    ranges.sort_unstable_by_key(|range| range.start);
+                    let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
+                    for range in ranges {
+                        if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end)
+                        {
+                            last.end = last.end.max(range.end);
+                        } else {
+                            merged.push(range);
+                        }
+                    }
+                    merged
+                });
                 let mut revoked = Vec::new();
                 let mut retained_writers = Vec::new();
-                for (&page, binding) in &self.resident {
-                    if ranges.as_ref().is_some_and(|ranges| {
-                        !ranges.iter().any(|r| {
-                            r.start < page + trames_memory::host_mapping_granule() as u64
-                                && r.end > page
-                        })
-                    }) {
-                        continue;
+                #[cfg(test)]
+                let mut checked = 0;
+                let mut check = |(&page, binding): (&u64, &Resident)| {
+                    #[cfg(test)]
+                    {
+                        checked += 1;
                     }
                     let same = binding.info.iter().enumerate().all(|(i, expected)| {
                         view.hardware_page_info(page + i as u64 * PAGE_SIZE)
@@ -171,6 +208,23 @@ impl Arena {
                     } else if binding.write {
                         retained_writers.push(page);
                     }
+                };
+                if let Some(ranges) = ranges {
+                    for range in ranges {
+                        for binding in self.resident.range(range) {
+                            check(binding);
+                        }
+                    }
+                } else {
+                    // An expired journal/full COW snapshot still requires the
+                    // original complete comparison; no proof is fabricated.
+                    for binding in &self.resident {
+                        check(binding);
+                    }
+                }
+                #[cfg(test)]
+                {
+                    self.checked_pages = checked;
                 }
                 self.revoke_resident(revoked);
                 for page in retained_writers {
@@ -305,10 +359,16 @@ impl Arena {
         }
     }
     fn remove_resident(&mut self, guest: u64) {
+        drop(self.take_resident(guest));
+    }
+    fn take_resident(&mut self, guest: u64) -> Option<Arc<FastmemMapping>> {
+        self.publications.remove(&guest);
         if let Some(binding) = self.resident.remove(&guest) {
             self.private_writers -= usize::from(binding.private_writes);
+            Some(binding.mapping)
+        } else {
+            None
         }
-        self.publications.remove(&guest);
     }
     pub fn clear(&mut self) {
         let mut pages: Vec<_> = self.projected.keys().copied().collect();
@@ -331,15 +391,18 @@ impl Arena {
     fn clear_resident(&mut self) {
         self.revoke_resident(self.resident.keys().copied().collect());
     }
-    fn revoke_resident(&mut self, mut pages: Vec<u64>) {
-        // Retiring random subpages of a coalesced mapping can transiently
-        // create O(number of pages) VMAs and make mmap fail during destruction.
-        // Address order lets each PROT_NONE replacement merge with its retired
-        // predecessor. Only the cold set of revoked pages is sorted.
-        pages.sort_unstable();
-        for page in pages {
-            self.remove_resident(page);
+    fn revoke_resident(&mut self, pages: Vec<u64>) {
+        let mappings: Vec<_> = pages
+            .into_iter()
+            .filter_map(|page| self.take_resident(page))
+            .collect();
+        let ranges = FastmemMapping::retire_batch(&mappings);
+        #[cfg(test)]
+        {
+            self.retire_ranges = ranges;
         }
+        #[cfg(not(test))]
+        let _ = ranges;
     }
 }
 impl Drop for Arena {
@@ -352,6 +415,55 @@ impl Drop for Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn journal_sync_visits_only_changed_granules_and_batches_adjacent_retirement() {
+        let granule = trames_memory::host_mapping_granule() as u64;
+        let base = granule;
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map(base, 64 * granule, trames_memory::Permissions::RW)
+            .unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut arena = Arena::new().unwrap();
+        {
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            arena.sync(&mut view);
+            for i in 0..64 {
+                assert!(arena.project(&mut view, base + i * granule, true));
+            }
+            arena.sync(&mut view);
+        }
+        memory.commit_parallel().unwrap();
+        // Repeated overlapping changes are one interval; a disjoint page is a
+        // second interval. Neither operation should inspect the other 47 pages.
+        memory
+            .protect(
+                base + 8 * granule,
+                16 * granule,
+                trames_memory::Permissions::R,
+            )
+            .unwrap();
+        memory
+            .protect(
+                base + 12 * granule,
+                4 * granule,
+                trames_memory::Permissions::R,
+            )
+            .unwrap();
+        memory.unmap(base + 48 * granule, granule).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        arena.sync(&mut view);
+        assert_eq!(arena.checked_pages, 17);
+        assert_eq!(arena.retire_ranges, 2);
+        assert_eq!(arena.resident.len(), 47);
+        assert!(arena.resident.contains_key(&base));
+        assert!(arena.resident.contains_key(&(base + 63 * granule)));
+        arena.sync(&mut view);
+        assert_eq!(arena.checked_pages, 0);
+    }
     #[test]
     #[ignore = "large VMA teardown regression; run explicitly on Linux/Android"]
     fn coalesced_half_gibibyte_aliases_retire_without_vma_explosion() {
@@ -392,6 +504,10 @@ mod tests {
         assert!(maps() < before + 8192, "aliases must actually coalesce");
         arena.clear_resident();
         assert!(arena.resident.is_empty());
+        assert_eq!(
+            arena.retire_ranges, 1,
+            "the complete 512 MiB extent retires in one mmap"
+        );
         assert!(maps() < before + 1024, "retired aliases must coalesce too");
     }
     #[test]

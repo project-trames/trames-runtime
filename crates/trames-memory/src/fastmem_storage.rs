@@ -299,6 +299,7 @@ impl FastmemStorage {
             len,
             writable: AtomicBool::new(writable),
             active: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         if !alias.protect(true) {
             alias.retire();
@@ -356,9 +357,13 @@ struct Alias {
     len: usize,
     writable: AtomicBool,
     active: AtomicBool,
+    retired: AtomicBool,
 }
 impl Alias {
     fn protect(&self, active: bool) -> bool {
+        if self.retired.load(Ordering::Relaxed) {
+            return !active;
+        }
         if self.active.load(Ordering::Relaxed) == active {
             return true;
         }
@@ -379,12 +384,20 @@ impl Alias {
         true
     }
     fn retire(&self) {
+        if self.retired.load(Ordering::Relaxed) {
+            return;
+        }
+        Self::retire_range(self.target, self.len);
+        self.active.store(false, Ordering::Relaxed);
+        self.retired.store(true, Ordering::Relaxed);
+    }
+    fn retire_range(target: usize, len: usize) {
         // Release the physical alias before its canonical owner, without
         // disturbing any other granule in the reservation.
         let p = unsafe {
             libc::mmap(
-                self.target as *mut _,
-                self.len,
+                target as *mut _,
+                len,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
                 -1,
@@ -393,7 +406,7 @@ impl Alias {
         };
         assert_eq!(
             p as usize,
-            self.target,
+            target,
             "fastmem binding retirement failed: {}",
             std::io::Error::last_os_error()
         );
@@ -401,6 +414,55 @@ impl Alias {
 }
 
 impl FastmemMapping {
+    /// Retire these alias grants with one PROT_NONE replacement per contiguous
+    /// target range. Retained handles cannot reactivate or later revoke a reused
+    /// target. Returns the number of range mmap operations.
+    pub fn retire_batch(mappings: &[Arc<Self>]) -> usize {
+        let mut mappings: Vec<_> = mappings.iter().map(Arc::as_ref).collect();
+        mappings.sort_unstable_by_key(|m| (m.alias.target, Arc::as_ptr(&m.alias) as usize));
+        mappings.dedup_by(|a, b| Arc::ptr_eq(&a.alias, &b.alias));
+        let mut gates: Vec<_> = mappings
+            .iter()
+            .map(|m| m.owner.fastmem_storage().unwrap().gate.clone())
+            .collect();
+        // The same physical granule may have several guest aliases, including
+        // in other VMs. Deduplicate and use one global gate order across batches.
+        gates.sort_unstable_by_key(|gate| Arc::as_ptr(gate) as usize);
+        gates.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let mut guards: Vec<_> = gates.iter().map(|g| g.lock().unwrap()).collect();
+        let mut span = None;
+        let mut ranges = 0;
+        for mapping in &mappings {
+            let alias = &mapping.alias;
+            if alias.retired.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some((start, end)) = span {
+                if alias.target == end {
+                    span = Some((start, end + alias.len));
+                    continue;
+                }
+                Alias::retire_range(start, end - start);
+                ranges += 1;
+            }
+            span = Some((alias.target, alias.target + alias.len));
+        }
+        if let Some((start, end)) = span {
+            Alias::retire_range(start, end - start);
+            ranges += 1;
+        }
+        // All original gates stay locked until the physical aliases are gone.
+        // A host borrower cannot miss an alias while its mmap is still pending.
+        for mapping in &mappings {
+            mapping.alias.active.store(false, Ordering::Relaxed);
+            mapping.alias.retired.store(true, Ordering::Relaxed);
+        }
+        for gate in &mut guards {
+            gate.aliases
+                .retain(|alias| !alias.retired.load(Ordering::Relaxed));
+        }
+        ranges
+    }
     pub fn same_owner(&self, owner: &Arc<dyn HardwareStorage>) -> bool {
         Arc::ptr_eq(&self.owner, owner)
     }
@@ -410,7 +472,10 @@ impl FastmemMapping {
     /// Caller revalidated write permission, COW ownership and every subpage.
     pub unsafe fn upgrade_write(&self) -> bool {
         let gate = self.owner.fastmem_storage().unwrap().gate.lock().unwrap();
-        if gate.borrows != 0 || gate.software_exclusive != 0 {
+        if self.alias.retired.load(Ordering::Relaxed)
+            || gate.borrows != 0
+            || gate.software_exclusive != 0
+        {
             return false;
         }
         if unsafe {
@@ -448,6 +513,9 @@ impl FastmemMapping {
 }
 impl Drop for FastmemMapping {
     fn drop(&mut self) {
+        if self.alias.retired.load(Ordering::Relaxed) {
+            return;
+        }
         let mut gate = self.owner.fastmem_storage().unwrap().gate.lock().unwrap();
         // Gate owns Alias independently of this Arc's strong count. A borrower
         // acquiring the gate before us still revokes this retiring mapping.
@@ -460,6 +528,115 @@ impl Drop for FastmemMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batched_retirement_coalesces_ranges_and_cannot_revoke_reused_targets() {
+        let granule = crate::host_mapping_granule();
+        let arena = crate::FastmemReservation::new(33).unwrap();
+        let mut allocator = FastmemAllocator::default();
+        let allocations: Vec<_> = (0..3)
+            .map(|i| allocator.allocate((i * granule) as u64).unwrap())
+            .collect();
+        let owners: Vec<_> = allocations
+            .iter()
+            .map(|a| unsafe { a.page(0, None) })
+            .collect();
+        let bind = |owner: &Arc<dyn HardwareStorage>, index: usize| unsafe {
+            owner
+                .fastmem_storage()
+                .unwrap()
+                .bind(owner.clone(), arena.base() + index * granule, true)
+                .unwrap()
+        };
+        // Two aliases of one storage share a gate. The gap must remain outside
+        // both retired ranges, and a repeated handle must not relock its gate.
+        let mappings = vec![
+            bind(&owners[0], 0),
+            bind(&owners[0], 1),
+            bind(&owners[1], 3),
+            bind(&owners[2], 4),
+        ];
+        let mut batch = mappings.clone();
+        batch.push(mappings[0].clone());
+        batch.reverse();
+        assert_eq!(FastmemMapping::retire_batch(&batch), 2);
+        assert_eq!(FastmemMapping::retire_batch(&batch), 0);
+        for mapping in &mappings {
+            assert!(!mapping.activate());
+            assert!(!unsafe { mapping.upgrade_write() });
+        }
+        for owner in &owners {
+            assert!(owner
+                .fastmem_storage()
+                .unwrap()
+                .gate
+                .lock()
+                .unwrap()
+                .aliases
+                .is_empty());
+        }
+        let replacement_allocation = allocator.allocate(0).unwrap();
+        let replacement = unsafe { replacement_allocation.page(0, None) };
+        let new_mapping = bind(&replacement, 0);
+        unsafe {
+            replacement.pointer().cast::<u64>().write_volatile(91);
+        }
+        drop(batch);
+        drop(mappings);
+        owners[0].begin_host_access();
+        assert_eq!(unsafe { (arena.base() as *const u64).read_volatile() }, 91);
+        owners[0].end_host_access();
+        assert!(new_mapping.activate());
+    }
+    #[test]
+    fn concurrent_retirement_batches_order_shared_gates_across_vms() {
+        let granule = crate::host_mapping_granule();
+        let allocations: Vec<_> = (0..2)
+            .map(|i| {
+                FastmemAllocator::default()
+                    .allocate((i * granule) as u64)
+                    .unwrap()
+            })
+            .collect();
+        let owners: Vec<_> = allocations
+            .iter()
+            .map(|a| unsafe { a.page(0, None) })
+            .collect();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..2)
+                .map(|worker| {
+                    let owners = &owners;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let arena = crate::FastmemReservation::new(33).unwrap();
+                        for _ in 0..100 {
+                            let mappings: Vec<_> = owners
+                                .iter()
+                                .enumerate()
+                                .map(|(i, owner)| unsafe {
+                                    owner
+                                        .fastmem_storage()
+                                        .unwrap()
+                                        .bind(
+                                            owner.clone(),
+                                            arena.base() + (i ^ worker) * granule,
+                                            false,
+                                        )
+                                        .unwrap()
+                                })
+                                .collect();
+                            barrier.wait();
+                            assert_eq!(FastmemMapping::retire_batch(&mappings), 1);
+                            assert!(mappings.iter().all(|mapping| !mapping.activate()));
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        });
+    }
     #[test]
     fn fastmem_wait_registration_races_completion_without_losing_wakeups() {
         let allocation = FastmemAllocator::default().allocate(0).unwrap();

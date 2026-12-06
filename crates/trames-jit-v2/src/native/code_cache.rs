@@ -155,6 +155,8 @@ pub(super) struct Validation {
     pages: Weak<CodePages>,
     versions: Vec<Weak<CodePage>>,
     proofs: Vec<Option<PageIdentity>>,
+    unproven: Vec<usize>,
+    revision: usize,
 }
 impl Validation {
     fn snapshot(&mut self, pages: &Arc<CodePages>) {
@@ -169,6 +171,12 @@ impl Validation {
                 self.versions[index] = Arc::downgrade(page);
             }
         }
+        self.unproven = self
+            .proofs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, proof)| proof.is_none().then_some(i))
+            .collect();
         self.pages = Arc::downgrade(pages);
     }
 }
@@ -198,6 +206,9 @@ pub struct Cache {
     pool: Mutex<Pool>,
     epoch: AtomicUsize,
     granule: usize,
+    source_revision: AtomicUsize,
+    #[cfg(test)]
+    validations: AtomicUsize,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -207,6 +218,9 @@ impl Default for Cache {
             epoch: AtomicUsize::new(pool.generation.id),
             pool: Mutex::new(pool),
             granule: trames_memory::host_mapping_granule(),
+            source_revision: AtomicUsize::new(1),
+            #[cfg(test)]
+            validations: AtomicUsize::new(0),
         }
     }
 }
@@ -217,7 +231,10 @@ impl Cache {
     pub fn reset(&self) {
         let mut pool = self.pool.lock().unwrap();
         *pool = Pool::default();
-        let retired = std::mem::take(&mut *self.active.write().unwrap());
+        let mut active = self.active.write().unwrap();
+        let retired = std::mem::take(&mut *active);
+        self.source_revision.fetch_add(1, Ordering::Release);
+        drop(active);
         drop(retired);
         self.epoch.store(pool.generation.id, Ordering::Release);
     }
@@ -238,51 +255,99 @@ impl Cache {
         memory: &impl trames_memory::CpuMemory,
         validation: &mut Validation,
     ) -> bool {
+        #[cfg(test)]
+        self.validations.fetch_add(1, Ordering::Relaxed);
         // Do not hold the publication mutex across page lookup/host borrows.
         // Peers may validate the same immutable source concurrently, and cache
         // hits/publication need only their existing short metadata lock.
-        let pages = self.active.read().unwrap().pages.clone();
+        let active = self.active.read().unwrap();
+        let revision = self.source_revision.load(Ordering::Acquire);
+        let pages = active.pages.clone();
+        drop(active);
         validation.snapshot(&pages);
-        let observe = |page| {
-            memory
-                .instruction_page_identity(page)
-                .ok()
-                .zip(memory.instruction_sharing_identity(page))
-        };
         for (code, proof) in pages.iter().zip(&mut validation.proofs) {
-            let page = code.address;
-            let observed = observe(page);
-            if proof.is_some() && observed == *proof {
-                continue;
+            if !Self::validate_page(memory, code, proof) {
+                return false;
             }
-            // A changed/lost optional identity is not itself changed code.
-            // Storage migration or alias admission can withdraw this proof;
-            // compare the original words before retiring the whole generation.
-            // A new page has no proof yet. Custom/raw hardware providers may
-            // retain this byte path for their entire lifetime.
-            let mut expected = [0u32; trames_memory::PAGE_SIZE as usize / 4];
-            let mut i = 0;
-            while i < code.words.len() {
-                let offset = code.words[i].0;
-                let mut count = 0;
-                while i < code.words.len()
-                    && code.words[i].0 as usize == offset as usize + count * 4
-                {
-                    expected[count] = code.words[i].1;
-                    count += 1;
-                    i += 1;
-                }
-                if memory
-                    .instruction_words_equal(page.wrapping_add(offset as u64), &expected[..count])
-                    .ok()
-                    != Some(true)
-                {
-                    return false;
-                }
-            }
-            *proof = observed;
         }
+        validation.unproven = validation
+            .proofs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, proof)| proof.is_none().then_some(i))
+            .collect();
+        validation.revision = revision;
         true
+    }
+    /// Stable numeric epochs already cover proven sources. Check only genuinely
+    /// unobserved hardware code, plus newly published/changed source records.
+    pub fn validate_unproven(
+        &self,
+        memory: &impl trames_memory::CpuMemory,
+        validation: &mut Validation,
+    ) -> bool {
+        let revision = self.source_revision.load(Ordering::Acquire);
+        if validation.revision == revision && validation.unproven.is_empty() {
+            return true;
+        }
+        let active = self.active.read().unwrap();
+        let revision = self.source_revision.load(Ordering::Acquire);
+        let pages = active.pages.clone();
+        drop(active);
+        validation.snapshot(&pages);
+        for &index in &validation.unproven {
+            if !Self::validate_page(memory, &pages[index], &mut validation.proofs[index]) {
+                return false;
+            }
+        }
+        validation
+            .unproven
+            .retain(|&index| validation.proofs[index].is_none());
+        validation.revision = revision;
+        true
+    }
+    fn validate_page(
+        memory: &impl trames_memory::CpuMemory,
+        code: &CodePage,
+        proof: &mut Option<PageIdentity>,
+    ) -> bool {
+        let page = code.address;
+        let observed = memory
+            .instruction_page_identity(page)
+            .ok()
+            .zip(memory.instruction_sharing_identity(page));
+        if proof.is_some() && observed == *proof {
+            return true;
+        }
+        // A changed/lost optional identity is not itself changed code.
+        // Storage migration or alias admission can withdraw this proof;
+        // compare the original words before retiring the whole generation.
+        // A new page has no proof yet. Custom/raw hardware providers may
+        // retain this byte path for their entire lifetime.
+        let mut expected = [0u32; trames_memory::PAGE_SIZE as usize / 4];
+        let mut i = 0;
+        while i < code.words.len() {
+            let offset = code.words[i].0;
+            let mut count = 0;
+            while i < code.words.len() && code.words[i].0 as usize == offset as usize + count * 4 {
+                expected[count] = code.words[i].1;
+                count += 1;
+                i += 1;
+            }
+            if memory
+                .instruction_words_equal(page.wrapping_add(offset as u64), &expected[..count])
+                .ok()
+                != Some(true)
+            {
+                return false;
+            }
+        }
+        *proof = observed;
+        true
+    }
+    #[cfg(test)]
+    pub fn validation_calls(&self) -> usize {
+        self.validations.load(Ordering::Relaxed)
     }
     pub fn publication_size(&self, first: &[u32]) -> usize {
         aligned_bytes(first).div_ceil(self.granule) * self.granule
@@ -583,6 +648,7 @@ impl Cache {
             active.blocks.insert(pc, pool.active[&pc].clone());
         }
         active.pages = pool.code_pages.clone();
+        self.source_revision.fetch_add(1, Ordering::Release);
         drop(active);
         Ok(pool.blocks[&first_key].clone())
     }

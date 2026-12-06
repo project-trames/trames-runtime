@@ -72,10 +72,13 @@ unsafe impl Send for CpuMapping {}
 unsafe impl Sync for CpuMapping {}
 
 pub(super) fn page_size() -> Option<usize> {
-    // SAFETY: sysconf has no pointer arguments or memory side effects.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let size = usize::try_from(size).ok()?;
-    (size.is_power_of_two() && (4096..=65536).contains(&size)).then_some(size)
+    static PAGE_SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // The host mapping granule is constant for this process.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let size = usize::try_from(size).ok()?;
+        (size.is_power_of_two() && (4096..=65536).contains(&size)).then_some(size)
+    })
 }
 impl Mapping {
     pub(crate) fn native_allocation(&self) -> (*mut u8, usize) {

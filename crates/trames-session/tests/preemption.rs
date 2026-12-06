@@ -84,6 +84,48 @@ fn quantum_deadline_is_demand_driven_and_maintenance_is_one_shot() {
     slots.service(at, std::iter::empty(), 1, true);
     assert_eq!(token.0.load(Ordering::Relaxed), 2);
 }
+#[test]
+fn armed_deadlines_coalesce_rebinds_and_idle_capacity_needs_no_owner_wake() {
+    let now = Instant::now();
+    let future = now + Duration::from_secs(30);
+    let mut slots = preemption::Slots::default();
+    for _ in 0..1000 {
+        slots.bind(0, now, Arc::new(Interrupt::default()));
+        let needed = slots.deadline([3].into_iter(), 3, Some(future));
+        assert_eq!(
+            needed, None,
+            "the idle eligible slot absorbs the waiter and timer"
+        );
+        assert!(!slots.wake_if_earlier(needed));
+        slots.unbind(0);
+    }
+    slots.bind(0, now, Arc::new(Interrupt::default()));
+    slots.bind(1, now, Arc::new(Interrupt::default()));
+    slots.arm(Some(future));
+    for _ in 0..1000 {
+        slots.unbind(1);
+        slots.bind(1, now, Arc::new(Interrupt::default()));
+        let needed = slots.deadline(std::iter::empty(), 3, Some(future));
+        assert_eq!(needed, Some(future));
+        assert!(
+            !slots.wake_if_earlier(needed),
+            "unchanged future timer sends no socket wake"
+        );
+    }
+    let quantum = slots.deadline([3].into_iter(), 3, Some(future));
+    assert!(slots.wake_if_earlier(quantum));
+    assert!(
+        !slots.wake_if_earlier(quantum),
+        "pending owner wake covers repeated demand"
+    );
+    assert!(!slots.wake_if_earlier(None));
+    assert!(!slots.wake_if_earlier(Some(future)));
+    slots.arm(None); // Owner consumed its timer and found no demand.
+    assert!(
+        slots.wake_if_earlier(quantum),
+        "fresh demand must wake an unarmed owner"
+    );
+}
 
 #[cfg(all(
     not(feature = "guest-amd64"),

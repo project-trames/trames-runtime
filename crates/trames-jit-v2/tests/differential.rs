@@ -1387,6 +1387,18 @@ fn hardware_view_retains_ordinary_code_proofs_and_rejects_actual_hardware_bytes(
     cpu.set_pc(0x1000);
     cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
     assert_eq!(cpu.x(0), 3);
+    storage.begin_host_access();
+    unsafe {
+        storage.pointer().cast::<u32>().write(0x91000c00);
+    }
+    storage.end_host_access();
+    cpu.set_pc(0x1000);
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    assert_eq!(
+        cpu.x(0),
+        6,
+        "unobserved hardware code remains checked after proof withdrawal"
+    );
 }
 
 #[test]
