@@ -1,0 +1,1163 @@
+{
+  "version": "current",
+  "summary": {
+    "binary": "/tmp/trames-jit2-geekbench-fairness",
+    "pid": 2437473,
+    "exit": 0,
+    "completed": true,
+    "targets": [
+      [
+        "Multi-Core",
+        "Asset Compression"
+      ],
+      [
+        "Multi-Core",
+        "Background Blur"
+      ],
+      [
+        "Multi-Core",
+        "File Compression"
+      ],
+      [
+        "Multi-Core",
+        "HDR"
+      ],
+      [
+        "Multi-Core",
+        "Photo Filter"
+      ],
+      [
+        "Multi-Core",
+        "Photo Library"
+      ],
+      [
+        "Single-Core",
+        "Object Detection"
+      ]
+    ],
+    "observed": [
+      [
+        "Multi-Core",
+        "Asset Compression"
+      ],
+      [
+        "Multi-Core",
+        "Background Blur"
+      ],
+      [
+        "Multi-Core",
+        "File Compression"
+      ],
+      [
+        "Multi-Core",
+        "HDR"
+      ],
+      [
+        "Multi-Core",
+        "Photo Filter"
+      ],
+      [
+        "Multi-Core",
+        "Photo Library"
+      ],
+      [
+        "Single-Core",
+        "Object Detection"
+      ]
+    ]
+  },
+  "stages": [
+    {
+      "stage": "multi-core-asset-compression",
+      "samples": 2923,
+      "lost_samples": 0,
+      "generated_code_samples": 2423,
+      "generated_code_percent": 82.894,
+      "self_cpu_percent": {
+        "frame_slow": 3.729,
+        "arena_sync": 3.387,
+        "cache_validate": 0.513,
+        "code_identity": 1.129,
+        "cpu_step": 0.0,
+        "futex_wakeup": 1.368,
+        "socket_wakeup": 0.411,
+        "schedule_finish": 0.445,
+        "profiler_clock": 1.334,
+        "sysconf": 0.616
+      },
+      "stats": {
+        "task-clock": 16153.06,
+        "context-switches": 13587.0,
+        "cpu-migrations": 71.0,
+        "page-faults": 7673.0
+      },
+      "top_symbols": [
+        [
+          "[unknown]",
+          2434
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          109
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          99
+        ],
+        [
+          "try_to_wake_up",
+          40
+        ],
+        [
+          "arch_counter_get_cntpct",
+          39
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          33
+        ],
+        [
+          "__sysconf",
+          18
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          15
+        ],
+        [
+          "finish_task_switch.isra.0",
+          13
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          12
+        ],
+        [
+          "__wake_up_sync_key",
+          12
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          8
+        ],
+        [
+          "__aarch64_ldclr8_rel",
+          8
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          8
+        ],
+        [
+          "<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::perform_next_unchecked::<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::next_unchecked::{closure#0}, (&u64, &trames_memory::userfault::Registration)>",
+          6
+        ],
+        [
+          "sysconf@plt",
+          5
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          5
+        ],
+        [
+          "<trames_memory::parallel::View>::install_translation",
+          4
+        ],
+        [
+          "handle_softirqs",
+          4
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::lock_word_slow",
+          4
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::owns_private_storage",
+          4
+        ],
+        [
+          "__getpagesize",
+          3
+        ],
+        [
+          "<trames_memory::anonymous::Anonymous>::bytes",
+          2
+        ],
+        [
+          "__schedule",
+          2
+        ],
+        [
+          "schedule",
+          2
+        ],
+        [
+          "vma_interval_tree_insert",
+          2
+        ],
+        [
+          "__aarch64_cas8_acq",
+          2
+        ],
+        [
+          "__aarch64_ldadd8_rel",
+          2
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_words_equal",
+          1
+        ],
+        [
+          "memset",
+          1
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "18dba39daccf71dbdbd07450c0f9513470c6cc720950cc20f7ea591743ba0447",
+      "perf_bytes": 29340888,
+      "perf_sample_span_seconds": 5.673958,
+      "launch_utc": "2026-12-06T08:47:18.614442+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    },
+    {
+      "stage": "multi-core-background-blur",
+      "samples": 2852,
+      "lost_samples": 0,
+      "generated_code_samples": 1495,
+      "generated_code_percent": 52.419,
+      "self_cpu_percent": {
+        "frame_slow": 13.815,
+        "arena_sync": 2.104,
+        "cache_validate": 1.999,
+        "code_identity": 3.682,
+        "cpu_step": 0.631,
+        "futex_wakeup": 5.014,
+        "socket_wakeup": 2.875,
+        "schedule_finish": 1.508,
+        "profiler_clock": 2.77,
+        "sysconf": 0.842
+      },
+      "stats": {
+        "task-clock": 15756.08,
+        "context-switches": 45442.0,
+        "cpu-migrations": 1264.0,
+        "page-faults": 27291.0
+      },
+      "top_symbols": [
+        [
+          "[unknown]",
+          1523
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          394
+        ],
+        [
+          "try_to_wake_up",
+          143
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          105
+        ],
+        [
+          "__wake_up_sync_key",
+          82
+        ],
+        [
+          "arch_counter_get_cntpct",
+          79
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          60
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          57
+        ],
+        [
+          "finish_task_switch.isra.0",
+          43
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          41
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          32
+        ],
+        [
+          "__sysconf",
+          24
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          22
+        ],
+        [
+          "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+          18
+        ],
+        [
+          "__aarch64_ldclr8_rel",
+          17
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::write",
+          17
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::lock_word_slow",
+          16
+        ],
+        [
+          "__aarch64_cas8_acq",
+          16
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::owns_private_storage",
+          15
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          14
+        ],
+        [
+          "<trames_memory::parallel::View>::install_translation",
+          10
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::raw_lock",
+          7
+        ],
+        [
+          "handle_softirqs",
+          6
+        ],
+        [
+          "sysconf@plt",
+          5
+        ],
+        [
+          "trames_jit_v2::native::run::<trames_memory::parallel::View>",
+          4
+        ],
+        [
+          "<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::perform_next_unchecked::<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::next_unchecked::{closure#0}, (&u64, &trames_memory::userfault::Registration)>",
+          4
+        ],
+        [
+          "trames_jit2_enter",
+          4
+        ],
+        [
+          "<trames_memory::parallel::page::Bytes>::write_ptr",
+          4
+        ],
+        [
+          "<trames_session::run_queue::Epoch<trames_jit_v2::Cpu>>::take_with_engine",
+          4
+        ],
+        [
+          "__getpagesize",
+          4
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "56a82593554aa23eb7351a6cb45553fb9b5c14bb6eb5e2a6372ae985cc2f54e5",
+      "perf_bytes": 35164000,
+      "perf_sample_span_seconds": 5.883183,
+      "launch_utc": "2026-12-06T08:47:49.851479+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    },
+    {
+      "stage": "multi-core-file-compression",
+      "samples": 3973,
+      "lost_samples": 0,
+      "generated_code_samples": 2614,
+      "generated_code_percent": 65.794,
+      "self_cpu_percent": {
+        "frame_slow": 1.485,
+        "arena_sync": 0.176,
+        "cache_validate": 0.252,
+        "code_identity": 0.403,
+        "cpu_step": 0.101,
+        "futex_wakeup": 8.91,
+        "socket_wakeup": 2.869,
+        "schedule_finish": 3.02,
+        "profiler_clock": 7.324,
+        "sysconf": 0.076
+      },
+      "stats": {
+        "task-clock": 20931.76,
+        "context-switches": 126012.0,
+        "cpu-migrations": 5974.0,
+        "page-faults": 943571.0
+      },
+      "top_symbols": [
+        [
+          "[unknown]",
+          2656
+        ],
+        [
+          "try_to_wake_up",
+          354
+        ],
+        [
+          "arch_counter_get_cntpct",
+          291
+        ],
+        [
+          "finish_task_switch.isra.0",
+          120
+        ],
+        [
+          "__wake_up_sync_key",
+          114
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          59
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          51
+        ],
+        [
+          "handle_softirqs",
+          19
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          16
+        ],
+        [
+          "<trames_memory::parallel::anonymous::Anonymous>::get_inner",
+          12
+        ],
+        [
+          "__pi_memset_generic",
+          11
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          10
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          9
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          8
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          7
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          7
+        ],
+        [
+          "cfree",
+          7
+        ],
+        [
+          "el0_svc",
+          7
+        ],
+        [
+          "trames_jit2_enter",
+          6
+        ],
+        [
+          "__schedule",
+          5
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::project_resident",
+          5
+        ],
+        [
+          "rmqueue_bulk",
+          5
+        ],
+        [
+          "__mprotect",
+          5
+        ],
+        [
+          "force_sig_info_to_task",
+          5
+        ],
+        [
+          "__aarch64_ldclr8_rel",
+          4
+        ],
+        [
+          "<trames_memory::parallel::View>::hardware_page_info",
+          4
+        ],
+        [
+          "trames_jit_v2::native::run::<trames_memory::parallel::View>",
+          4
+        ],
+        [
+          "el0_da",
+          4
+        ],
+        [
+          "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+          4
+        ],
+        [
+          "schedule",
+          4
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "2b54c1060458afed43b43aeb0ff67f23ae270eccfe7557d8849b4d504cd36a2e",
+      "perf_bytes": 68784312,
+      "perf_sample_span_seconds": 5.995922,
+      "launch_utc": "2026-12-06T08:43:59.216950+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    },
+    {
+      "stage": "multi-core-hdr",
+      "samples": 2233,
+      "lost_samples": 0,
+      "generated_code_samples": 1471,
+      "generated_code_percent": 65.876,
+      "self_cpu_percent": {
+        "frame_slow": 4.657,
+        "arena_sync": 1.075,
+        "cache_validate": 0.672,
+        "code_identity": 0.851,
+        "cpu_step": 0.582,
+        "futex_wakeup": 2.687,
+        "socket_wakeup": 1.299,
+        "schedule_finish": 0.672,
+        "profiler_clock": 8.777,
+        "sysconf": 0.224
+      },
+      "stats": {
+        "task-clock": 11792.26,
+        "context-switches": 19487.0,
+        "cpu-migrations": 822.0,
+        "page-faults": 303674.0
+      },
+      "top_symbols": [
+        [
+          "[unknown]",
+          1531
+        ],
+        [
+          "arch_counter_get_cntpct",
+          196
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          104
+        ],
+        [
+          "try_to_wake_up",
+          60
+        ],
+        [
+          "__wake_up_sync_key",
+          29
+        ],
+        [
+          "<trames_memory::parallel::anonymous::Anonymous>::get_inner",
+          25
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          24
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          19
+        ],
+        [
+          "finish_task_switch.isra.0",
+          15
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          15
+        ],
+        [
+          "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+          13
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          11
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          10
+        ],
+        [
+          "cfree",
+          10
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          9
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          8
+        ],
+        [
+          "__pi_clear_page",
+          8
+        ],
+        [
+          "<trames_interpreter::Cpu>::execute_memory::<trames_memory::parallel::View>",
+          8
+        ],
+        [
+          "__aarch64_ldclr8_rel",
+          5
+        ],
+        [
+          "<trames_memory::anonymous::Store>::lookup",
+          5
+        ],
+        [
+          "__aarch64_cas8_acq",
+          5
+        ],
+        [
+          "__sysconf",
+          5
+        ],
+        [
+          "<alloc::collections::btree::map::entry::VacantEntry<u64, alloc::rcs::arc::Arc<trames_memory::parallel::Frame>>>::insert_entry",
+          4
+        ],
+        [
+          "<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::parallel::anonymous::Range, alloc::collections::btree::node::marker::LeafOrInternal>>::find_leaf_edges_spanning_range::<u64, core::ops::range::RangeToInclusive<u64>>",
+          4
+        ],
+        [
+          "<trames_memory::parallel::anonymous::Anonymous>::range",
+          4
+        ],
+        [
+          "handle_softirqs",
+          4
+        ],
+        [
+          "el0_svc",
+          4
+        ],
+        [
+          "<trames_memory::parallel::View>::hardware_page_info",
+          3
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::lock_word_slow",
+          3
+        ],
+        [
+          "force_sig_info_to_task",
+          3
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "2b5b6f718d0d3f4a57c1e9078023f16bee6115587299cdc13f49a1d956c281a9",
+      "perf_bytes": 50274464,
+      "perf_sample_span_seconds": 5.476277,
+      "launch_utc": "2026-12-06T08:48:20.076320+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    },
+    {
+      "stage": "multi-core-photo-filter",
+      "samples": 2841,
+      "lost_samples": 0,
+      "generated_code_samples": 298,
+      "generated_code_percent": 10.489,
+      "self_cpu_percent": {
+        "frame_slow": 5.385,
+        "arena_sync": 0.282,
+        "cache_validate": 0.704,
+        "code_identity": 1.162,
+        "cpu_step": 0.458,
+        "futex_wakeup": 24.006,
+        "socket_wakeup": 12.214,
+        "schedule_finish": 7.497,
+        "profiler_clock": 7.181,
+        "sysconf": 0.669
+      },
+      "stats": {
+        "task-clock": 15323.44,
+        "context-switches": 206444.0,
+        "cpu-migrations": 24021.0,
+        "page-faults": 1092259.0
+      },
+      "top_symbols": [
+        [
+          "try_to_wake_up",
+          682
+        ],
+        [
+          "[unknown]",
+          389
+        ],
+        [
+          "__wake_up_sync_key",
+          347
+        ],
+        [
+          "finish_task_switch.isra.0",
+          213
+        ],
+        [
+          "arch_counter_get_cntpct",
+          204
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          153
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          109
+        ],
+        [
+          "<trames_memory::parallel::anonymous::Anonymous>::get_inner",
+          47
+        ],
+        [
+          "__pi_clear_page",
+          36
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          33
+        ],
+        [
+          "<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::parallel::anonymous::Range, alloc::collections::btree::node::marker::LeafOrInternal>>::find_leaf_edges_spanning_range::<u64, core::ops::range::RangeToInclusive<u64>>",
+          21
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          20
+        ],
+        [
+          "__sysconf",
+          19
+        ],
+        [
+          "<trames_memory::anonymous::Store>::lookup",
+          18
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          15
+        ],
+        [
+          "__pi_memset_generic",
+          14
+        ],
+        [
+          "cfree",
+          14
+        ],
+        [
+          "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+          13
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          13
+        ],
+        [
+          "<trames_memory::parallel::View>::hardware_page_info",
+          13
+        ],
+        [
+          "el0_svc",
+          12
+        ],
+        [
+          "el0_da",
+          12
+        ],
+        [
+          "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+          12
+        ],
+        [
+          "mas_walk",
+          11
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          10
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::owns_private_storage",
+          9
+        ],
+        [
+          "mtree_load",
+          9
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::write",
+          8
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          8
+        ],
+        [
+          "trames_jit2_enter",
+          8
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "3132f6d96bc6e2d0aa415971b4d36807be7e96756ed4c20c7d7e00d79a419811",
+      "perf_bytes": 53669432,
+      "perf_sample_span_seconds": 5.994758,
+      "launch_utc": "2026-12-06T08:48:30.805140+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    },
+    {
+      "stage": "multi-core-photo-library",
+      "samples": 2817,
+      "lost_samples": 0,
+      "generated_code_samples": 977,
+      "generated_code_percent": 34.682,
+      "self_cpu_percent": {
+        "frame_slow": 5.076,
+        "arena_sync": 6.177,
+        "cache_validate": 0.958,
+        "code_identity": 1.384,
+        "cpu_step": 1.562,
+        "futex_wakeup": 15.122,
+        "socket_wakeup": 2.591,
+        "schedule_finish": 4.26,
+        "profiler_clock": 3.869,
+        "sysconf": 4.011
+      },
+      "stats": {
+        "task-clock": 14592.58,
+        "context-switches": 112263.0,
+        "cpu-migrations": 5272.0,
+        "page-faults": 699880.0
+      },
+      "top_symbols": [
+        [
+          "[unknown]",
+          1034
+        ],
+        [
+          "try_to_wake_up",
+          426
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          174
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          143
+        ],
+        [
+          "finish_task_switch.isra.0",
+          120
+        ],
+        [
+          "__sysconf",
+          113
+        ],
+        [
+          "arch_counter_get_cntpct",
+          109
+        ],
+        [
+          "__wake_up_sync_key",
+          73
+        ],
+        [
+          "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+          44
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          39
+        ],
+        [
+          "<trames_interpreter::Cpu>::execute_memory::<trames_memory::parallel::View>",
+          36
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          28
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          27
+        ],
+        [
+          "<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::parallel::anonymous::Range, alloc::collections::btree::node::marker::LeafOrInternal>>::find_leaf_edges_spanning_range::<u64, core::ops::range::RangeToInclusive<u64>>",
+          26
+        ],
+        [
+          "trames_jit2_enter",
+          23
+        ],
+        [
+          "<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::perform_next_unchecked::<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::next_unchecked::{closure#0}, (&u64, &trames_memory::userfault::Registration)>",
+          18
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          16
+        ],
+        [
+          "<trames_memory::parallel::anonymous::Anonymous>::get_inner",
+          15
+        ],
+        [
+          "<trames_memory::anonymous::Anonymous>::bytes",
+          15
+        ],
+        [
+          "el0_svc",
+          12
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          12
+        ],
+        [
+          "sysconf@plt",
+          12
+        ],
+        [
+          "__getpagesize",
+          11
+        ],
+        [
+          "memcpy@plt",
+          11
+        ],
+        [
+          "el0_da",
+          10
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          9
+        ],
+        [
+          "trames_jit_v2::native::run::<trames_memory::parallel::View>",
+          8
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::lock_word_slow",
+          8
+        ],
+        [
+          "cfree",
+          7
+        ],
+        [
+          "__aarch64_ldclr8_rel",
+          7
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "ab7288078a90a2258d3cdbc1c71cd72872d250f313384ad1c1522fe5abfffb23",
+      "perf_bytes": 35036624,
+      "perf_sample_span_seconds": 5.994206,
+      "launch_utc": "2026-12-06T08:45:53.530494+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    },
+    {
+      "stage": "single-core-object-detection",
+      "samples": 478,
+      "lost_samples": 0,
+      "generated_code_samples": 202,
+      "generated_code_percent": 42.259,
+      "self_cpu_percent": {
+        "frame_slow": 7.741,
+        "arena_sync": 6.695,
+        "cache_validate": 0.837,
+        "code_identity": 0.837,
+        "cpu_step": 1.046,
+        "futex_wakeup": 10.46,
+        "socket_wakeup": 0.209,
+        "schedule_finish": 0.628,
+        "profiler_clock": 16.736,
+        "sysconf": 3.975
+      },
+      "stats": {
+        "task-clock": 2822.36,
+        "context-switches": 6395.0,
+        "cpu-migrations": 33.0,
+        "page-faults": 36306.0
+      },
+      "top_symbols": [
+        [
+          "[unknown]",
+          209
+        ],
+        [
+          "arch_counter_get_cntpct",
+          80
+        ],
+        [
+          "try_to_wake_up",
+          50
+        ],
+        [
+          "<trames_memory::parallel::View>::frame_slow",
+          37
+        ],
+        [
+          "<trames_jit_v2::native::fastmem::Arena>::sync",
+          32
+        ],
+        [
+          "__sysconf",
+          19
+        ],
+        [
+          "_raw_spin_unlock_irqrestore",
+          6
+        ],
+        [
+          "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+          5
+        ],
+        [
+          "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+          4
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+          4
+        ],
+        [
+          "sysconf@plt",
+          3
+        ],
+        [
+          "finish_task_switch.isra.0",
+          3
+        ],
+        [
+          "trames_jit2_enter",
+          2
+        ],
+        [
+          "__getpagesize",
+          2
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+          2
+        ],
+        [
+          "trames_session::syscall_dispatch::execute_user::<trames_jit_v2::Cpu, trames_memory::parallel::View>",
+          2
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::owns_private_storage",
+          2
+        ],
+        [
+          "<trames_interpreter::Cpu>::execute_extended::<trames_memory::parallel::View>",
+          1
+        ],
+        [
+          "trames_jit2_ensure_fp",
+          1
+        ],
+        [
+          "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::write",
+          1
+        ],
+        [
+          "<trames_memory::parallel::View>::hardware_page_info",
+          1
+        ],
+        [
+          "schedule",
+          1
+        ],
+        [
+          "<trames_memory::parallel::page::MutablePage>::data_token",
+          1
+        ],
+        [
+          "__aarch64_ldclr8_rel",
+          1
+        ],
+        [
+          "syscall_trace_exit",
+          1
+        ],
+        [
+          "perf_syscall_exit",
+          1
+        ],
+        [
+          "percpu_ref_get_many",
+          1
+        ],
+        [
+          "<trames_memory::parallel::View>::install_translation",
+          1
+        ],
+        [
+          "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+          1
+        ],
+        [
+          "__aarch64_cas8_acq",
+          1
+        ]
+      ],
+      "native_classification": "sampled IPs inside anonymous RX mappings still present at post-sample snapshot; a conservative count when code retired earlier",
+      "perf_sha256": "5b0988bfad0ec610171d14c12690c9009b51873d3a44c5c85dbe992cea64b589",
+      "perf_bytes": 18125992,
+      "perf_sample_span_seconds": 5.418409,
+      "launch_utc": "2026-12-06T08:42:10.457206+00:00",
+      "scheduled_seconds": 6,
+      "warmup_after_stage_seconds": 1,
+      "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+      "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+    }
+  ]
+}

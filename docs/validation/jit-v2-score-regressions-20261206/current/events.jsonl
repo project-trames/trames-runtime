@@ -1,0 +1,50 @@
+{"kind": "started", "elapsed": 2e-06, "utc": "2026-12-06T08:39:54.607842+00:00", "pid": 2437473, "binary": "/tmp/trames-jit2-geekbench-fairness"}
+{"kind": "mode", "elapsed": 7.321914, "utc": "2026-12-06T08:40:01.929762+00:00", "mode": "Single-Core"}
+{"kind": "stage", "elapsed": 7.322067, "utc": "2026-12-06T08:40:01.929888+00:00", "mode": "Single-Core", "workload": "File Compression"}
+{"kind": "stage", "elapsed": 31.086285, "utc": "2026-12-06T08:40:25.694127+00:00", "mode": "Single-Core", "workload": "Navigation"}
+{"kind": "stage", "elapsed": 51.146917, "utc": "2026-12-06T08:40:45.754743+00:00", "mode": "Single-Core", "workload": "HTML5 Browser"}
+{"kind": "stage", "elapsed": 58.674333, "utc": "2026-12-06T08:40:53.282158+00:00", "mode": "Single-Core", "workload": "PDF Renderer"}
+{"kind": "stage", "elapsed": 71.212913, "utc": "2026-12-06T08:41:05.820738+00:00", "mode": "Single-Core", "workload": "Photo Library"}
+{"kind": "stage", "elapsed": 83.451219, "utc": "2026-12-06T08:41:18.059050+00:00", "mode": "Single-Core", "workload": "Clang"}
+{"kind": "stage", "elapsed": 96.792541, "utc": "2026-12-06T08:41:31.400376+00:00", "mode": "Single-Core", "workload": "Text Processing"}
+{"kind": "stage", "elapsed": 116.47021, "utc": "2026-12-06T08:41:51.078040+00:00", "mode": "Single-Core", "workload": "Asset Compression"}
+{"kind": "stage", "elapsed": 134.837161, "utc": "2026-12-06T08:42:09.444987+00:00", "mode": "Single-Core", "workload": "Object Detection"}
+{"kind": "profile_started", "elapsed": 135.84938, "utc": "2026-12-06T08:42:10.457206+00:00", "mode": "Single-Core", "workload": "Object Detection", "directory": "/tmp/jit2-score-regressions-current/single-core-object-detection"}
+{"kind": "stage", "elapsed": 143.690168, "utc": "2026-12-06T08:42:18.297994+00:00", "mode": "Single-Core", "workload": "Background Blur"}
+{"kind": "profile_done", "elapsed": 145.333777, "utc": "2026-12-06T08:42:19.941601+00:00", "mode": "Single-Core", "workload": "Object Detection", "directory": "/tmp/jit2-score-regressions-current/single-core-object-detection", "bytes": 18125992, "phase_still_matches": false, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 156.679084, "utc": "2026-12-06T08:42:31.286910+00:00", "mode": "Single-Core", "workload": "Horizon Detection"}
+{"kind": "stage", "elapsed": 166.915108, "utc": "2026-12-06T08:42:41.522938+00:00", "mode": "Single-Core", "workload": "Object Remover"}
+{"kind": "stage", "elapsed": 189.095762, "utc": "2026-12-06T08:43:03.703613+00:00", "mode": "Single-Core", "workload": "HDR"}
+{"kind": "stage", "elapsed": 201.546018, "utc": "2026-12-06T08:43:16.153845+00:00", "mode": "Single-Core", "workload": "Photo Filter"}
+{"kind": "stage", "elapsed": 212.889493, "utc": "2026-12-06T08:43:27.497401+00:00", "mode": "Single-Core", "workload": "Ray Tracer"}
+{"kind": "stage", "elapsed": 231.655969, "utc": "2026-12-06T08:43:46.263794+00:00", "mode": "Single-Core", "workload": "Structure from Motion"}
+{"kind": "mode", "elapsed": 243.603437, "utc": "2026-12-06T08:43:58.211266+00:00", "mode": "Multi-Core"}
+{"kind": "stage", "elapsed": 243.603548, "utc": "2026-12-06T08:43:58.211368+00:00", "mode": "Multi-Core", "workload": "File Compression"}
+{"kind": "profile_started", "elapsed": 244.609117, "utc": "2026-12-06T08:43:59.216950+00:00", "mode": "Multi-Core", "workload": "File Compression", "directory": "/tmp/jit2-score-regressions-current/multi-core-file-compression"}
+{"kind": "profile_done", "elapsed": 252.245995, "utc": "2026-12-06T08:44:06.853822+00:00", "mode": "Multi-Core", "workload": "File Compression", "directory": "/tmp/jit2-score-regressions-current/multi-core-file-compression", "bytes": 68784312, "phase_still_matches": true, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 260.281124, "utc": "2026-12-06T08:44:14.888961+00:00", "mode": "Multi-Core", "workload": "Navigation"}
+{"kind": "stage", "elapsed": 273.942948, "utc": "2026-12-06T08:44:28.550782+00:00", "mode": "Multi-Core", "workload": "HTML5 Browser"}
+{"kind": "stage", "elapsed": 290.407302, "utc": "2026-12-06T08:44:45.015149+00:00", "mode": "Multi-Core", "workload": "PDF Renderer"}
+{"kind": "stage", "elapsed": 357.912522, "utc": "2026-12-06T08:45:52.520426+00:00", "mode": "Multi-Core", "workload": "Photo Library"}
+{"kind": "profile_started", "elapsed": 358.922665, "utc": "2026-12-06T08:45:53.530494+00:00", "mode": "Multi-Core", "workload": "Photo Library", "directory": "/tmp/jit2-score-regressions-current/multi-core-photo-library"}
+{"kind": "profile_done", "elapsed": 366.287858, "utc": "2026-12-06T08:46:00.895682+00:00", "mode": "Multi-Core", "workload": "Photo Library", "directory": "/tmp/jit2-score-regressions-current/multi-core-photo-library", "bytes": 35036624, "phase_still_matches": true, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 390.379353, "utc": "2026-12-06T08:46:24.987192+00:00", "mode": "Multi-Core", "workload": "Clang"}
+{"kind": "stage", "elapsed": 421.509702, "utc": "2026-12-06T08:46:56.117532+00:00", "mode": "Multi-Core", "workload": "Text Processing"}
+{"kind": "stage", "elapsed": 442.988324, "utc": "2026-12-06T08:47:17.596155+00:00", "mode": "Multi-Core", "workload": "Asset Compression"}
+{"kind": "profile_started", "elapsed": 444.006616, "utc": "2026-12-06T08:47:18.614442+00:00", "mode": "Multi-Core", "workload": "Asset Compression", "directory": "/tmp/jit2-score-regressions-current/multi-core-asset-compression"}
+{"kind": "profile_done", "elapsed": 451.444471, "utc": "2026-12-06T08:47:26.052296+00:00", "mode": "Multi-Core", "workload": "Asset Compression", "directory": "/tmp/jit2-score-regressions-current/multi-core-asset-compression", "bytes": 29340888, "phase_still_matches": true, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 452.749954, "utc": "2026-12-06T08:47:27.357783+00:00", "mode": "Multi-Core", "workload": "Object Detection"}
+{"kind": "stage", "elapsed": 474.226882, "utc": "2026-12-06T08:47:48.834714+00:00", "mode": "Multi-Core", "workload": "Background Blur"}
+{"kind": "profile_started", "elapsed": 475.243643, "utc": "2026-12-06T08:47:49.851479+00:00", "mode": "Multi-Core", "workload": "Background Blur", "directory": "/tmp/jit2-score-regressions-current/multi-core-background-blur"}
+{"kind": "profile_done", "elapsed": 482.960601, "utc": "2026-12-06T08:47:57.568434+00:00", "mode": "Multi-Core", "workload": "Background Blur", "directory": "/tmp/jit2-score-regressions-current/multi-core-background-blur", "bytes": 35164000, "phase_still_matches": true, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 483.963776, "utc": "2026-12-06T08:47:58.571609+00:00", "mode": "Multi-Core", "workload": "Horizon Detection"}
+{"kind": "stage", "elapsed": 492.199572, "utc": "2026-12-06T08:48:06.807402+00:00", "mode": "Multi-Core", "workload": "Object Remover"}
+{"kind": "stage", "elapsed": 504.454107, "utc": "2026-12-06T08:48:19.061944+00:00", "mode": "Multi-Core", "workload": "HDR"}
+{"kind": "profile_started", "elapsed": 505.468494, "utc": "2026-12-06T08:48:20.076320+00:00", "mode": "Multi-Core", "workload": "HDR", "directory": "/tmp/jit2-score-regressions-current/multi-core-hdr"}
+{"kind": "profile_done", "elapsed": 515.086812, "utc": "2026-12-06T08:48:29.694637+00:00", "mode": "Multi-Core", "workload": "HDR", "directory": "/tmp/jit2-score-regressions-current/multi-core-hdr", "bytes": 50274464, "phase_still_matches": true, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 515.187043, "utc": "2026-12-06T08:48:29.794868+00:00", "mode": "Multi-Core", "workload": "Photo Filter"}
+{"kind": "profile_started", "elapsed": 516.197314, "utc": "2026-12-06T08:48:30.805140+00:00", "mode": "Multi-Core", "workload": "Photo Filter", "directory": "/tmp/jit2-score-regressions-current/multi-core-photo-filter"}
+{"kind": "profile_done", "elapsed": 523.705612, "utc": "2026-12-06T08:48:38.313442+00:00", "mode": "Multi-Core", "workload": "Photo Filter", "directory": "/tmp/jit2-score-regressions-current/multi-core-photo-filter", "bytes": 53669432, "phase_still_matches": true, "snapshot_exit": 0}
+{"kind": "stage", "elapsed": 529.333745, "utc": "2026-12-06T08:48:43.941575+00:00", "mode": "Multi-Core", "workload": "Ray Tracer"}
+{"kind": "stage", "elapsed": 551.929047, "utc": "2026-12-06T08:49:06.536891+00:00", "mode": "Multi-Core", "workload": "Structure from Motion"}
+{"kind": "finished", "elapsed": 562.993072, "utc": "2026-12-06T08:49:17.600906+00:00", "exit": 0, "completed": true, "targets_seen": 7}

@@ -1,0 +1,6 @@
+# started on Sun Dec  6 16:47:49 2026
+
+15756.08;msec;task-clock;15756077581;100.00;;
+45442;;context-switches;15755783872;100.00;;
+1264;;cpu-migrations;15755570165;100.00;;
+27291;;page-faults;15755366581;100.00;;

@@ -1,0 +1,289 @@
+[
+  {
+    "stage": "multi-core-asset-compression",
+    "previous_generated_percent": 85.318,
+    "current_generated_percent": 82.894,
+    "previous_self_cpu_percent": {
+      "frame_slow": 1.933,
+      "arena_sync": 1.933,
+      "cache_validate": 0.785,
+      "code_identity": 1.289,
+      "cpu_step": 0.112,
+      "futex_wakeup": 1.345,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 0.392,
+      "profiler_clock": 1.317,
+      "sysconf": 0.757
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 3.729,
+      "arena_sync": 3.387,
+      "cache_validate": 0.513,
+      "code_identity": 1.129,
+      "cpu_step": 0.0,
+      "futex_wakeup": 1.368,
+      "socket_wakeup": 0.411,
+      "schedule_finish": 0.445,
+      "profiler_clock": 1.334,
+      "sysconf": 0.616
+    },
+    "previous_stats": {
+      "task-clock": 18359.05,
+      "context-switches": 10306.0,
+      "cpu-migrations": 163.0,
+      "page-faults": 20747.0
+    },
+    "current_stats": {
+      "task-clock": 16153.06,
+      "context-switches": 13587.0,
+      "cpu-migrations": 71.0,
+      "page-faults": 7673.0
+    }
+  },
+  {
+    "stage": "multi-core-background-blur",
+    "previous_generated_percent": 54.666,
+    "current_generated_percent": 52.419,
+    "previous_self_cpu_percent": {
+      "frame_slow": 11.028,
+      "arena_sync": 1.629,
+      "cache_validate": 2.816,
+      "code_identity": 4.276,
+      "cpu_step": 1.256,
+      "futex_wakeup": 3.224,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 0.509,
+      "profiler_clock": 2.715,
+      "sysconf": 0.679
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 13.815,
+      "arena_sync": 2.104,
+      "cache_validate": 1.999,
+      "code_identity": 3.682,
+      "cpu_step": 0.631,
+      "futex_wakeup": 5.014,
+      "socket_wakeup": 2.875,
+      "schedule_finish": 1.508,
+      "profiler_clock": 2.77,
+      "sysconf": 0.842
+    },
+    "previous_stats": {
+      "task-clock": 15807.81,
+      "context-switches": 12802.0,
+      "cpu-migrations": 58.0,
+      "page-faults": 34708.0
+    },
+    "current_stats": {
+      "task-clock": 15756.08,
+      "context-switches": 45442.0,
+      "cpu-migrations": 1264.0,
+      "page-faults": 27291.0
+    }
+  },
+  {
+    "stage": "multi-core-file-compression",
+    "previous_generated_percent": 63.04,
+    "current_generated_percent": 65.794,
+    "previous_self_cpu_percent": {
+      "frame_slow": 2.565,
+      "arena_sync": 0.432,
+      "cache_validate": 0.621,
+      "code_identity": 1.161,
+      "cpu_step": 0.297,
+      "futex_wakeup": 9.557,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 2.187,
+      "profiler_clock": 8.99,
+      "sysconf": 0.135
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 1.485,
+      "arena_sync": 0.176,
+      "cache_validate": 0.252,
+      "code_identity": 0.403,
+      "cpu_step": 0.101,
+      "futex_wakeup": 8.91,
+      "socket_wakeup": 2.869,
+      "schedule_finish": 3.02,
+      "profiler_clock": 7.324,
+      "sysconf": 0.076
+    },
+    "previous_stats": {
+      "task-clock": 20129.09,
+      "context-switches": 95915.0,
+      "cpu-migrations": 2107.0,
+      "page-faults": 943107.0
+    },
+    "current_stats": {
+      "task-clock": 20931.76,
+      "context-switches": 126012.0,
+      "cpu-migrations": 5974.0,
+      "page-faults": 943571.0
+    }
+  },
+  {
+    "stage": "multi-core-hdr",
+    "previous_generated_percent": 62.319,
+    "current_generated_percent": 65.876,
+    "previous_self_cpu_percent": {
+      "frame_slow": 3.921,
+      "arena_sync": 0.784,
+      "cache_validate": 0.413,
+      "code_identity": 0.908,
+      "cpu_step": 2.352,
+      "futex_wakeup": 3.26,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 0.743,
+      "profiler_clock": 9.038,
+      "sysconf": 0.454
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 4.657,
+      "arena_sync": 1.075,
+      "cache_validate": 0.672,
+      "code_identity": 0.851,
+      "cpu_step": 0.582,
+      "futex_wakeup": 2.687,
+      "socket_wakeup": 1.299,
+      "schedule_finish": 0.672,
+      "profiler_clock": 8.777,
+      "sysconf": 0.224
+    },
+    "previous_stats": {
+      "task-clock": 12497.91,
+      "context-switches": 16068.0,
+      "cpu-migrations": 268.0,
+      "page-faults": 318555.0
+    },
+    "current_stats": {
+      "task-clock": 11792.26,
+      "context-switches": 19487.0,
+      "cpu-migrations": 822.0,
+      "page-faults": 303674.0
+    }
+  },
+  {
+    "stage": "multi-core-photo-filter",
+    "previous_generated_percent": 12.495,
+    "current_generated_percent": 10.489,
+    "previous_self_cpu_percent": {
+      "frame_slow": 5.17,
+      "arena_sync": 0.47,
+      "cache_validate": 1.293,
+      "code_identity": 2.507,
+      "cpu_step": 1.175,
+      "futex_wakeup": 34.391,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 8.735,
+      "profiler_clock": 7.521,
+      "sysconf": 0.274
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 5.385,
+      "arena_sync": 0.282,
+      "cache_validate": 0.704,
+      "code_identity": 1.162,
+      "cpu_step": 0.458,
+      "futex_wakeup": 24.006,
+      "socket_wakeup": 12.214,
+      "schedule_finish": 7.497,
+      "profiler_clock": 7.181,
+      "sysconf": 0.669
+    },
+    "previous_stats": {
+      "task-clock": 13374.45,
+      "context-switches": 213846.0,
+      "cpu-migrations": 7007.0,
+      "page-faults": 1301374.0
+    },
+    "current_stats": {
+      "task-clock": 15323.44,
+      "context-switches": 206444.0,
+      "cpu-migrations": 24021.0,
+      "page-faults": 1092259.0
+    }
+  },
+  {
+    "stage": "multi-core-photo-library",
+    "previous_generated_percent": 35.292,
+    "current_generated_percent": 34.682,
+    "previous_self_cpu_percent": {
+      "frame_slow": 7.045,
+      "arena_sync": 6.644,
+      "cache_validate": 1.002,
+      "code_identity": 1.736,
+      "cpu_step": 2.104,
+      "futex_wakeup": 14.424,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 3.673,
+      "profiler_clock": 3.205,
+      "sysconf": 3.172
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 5.076,
+      "arena_sync": 6.177,
+      "cache_validate": 0.958,
+      "code_identity": 1.384,
+      "cpu_step": 1.562,
+      "futex_wakeup": 15.122,
+      "socket_wakeup": 2.591,
+      "schedule_finish": 4.26,
+      "profiler_clock": 3.869,
+      "sysconf": 4.011
+    },
+    "previous_stats": {
+      "task-clock": 15272.53,
+      "context-switches": 97422.0,
+      "cpu-migrations": 2315.0,
+      "page-faults": 672892.0
+    },
+    "current_stats": {
+      "task-clock": 14592.58,
+      "context-switches": 112263.0,
+      "cpu-migrations": 5272.0,
+      "page-faults": 699880.0
+    }
+  },
+  {
+    "stage": "single-core-object-detection",
+    "previous_generated_percent": 50.765,
+    "current_generated_percent": 42.259,
+    "previous_self_cpu_percent": {
+      "frame_slow": 0.51,
+      "arena_sync": 6.633,
+      "cache_validate": 0.0,
+      "code_identity": 0.0,
+      "cpu_step": 1.276,
+      "futex_wakeup": 7.653,
+      "socket_wakeup": 0.0,
+      "schedule_finish": 3.061,
+      "profiler_clock": 19.388,
+      "sysconf": 3.827
+    },
+    "current_self_cpu_percent": {
+      "frame_slow": 7.741,
+      "arena_sync": 6.695,
+      "cache_validate": 0.837,
+      "code_identity": 0.837,
+      "cpu_step": 1.046,
+      "futex_wakeup": 10.46,
+      "socket_wakeup": 0.209,
+      "schedule_finish": 0.628,
+      "profiler_clock": 16.736,
+      "sysconf": 3.975
+    },
+    "previous_stats": {
+      "task-clock": 2148.98,
+      "context-switches": 4955.0,
+      "cpu-migrations": 4.0,
+      "page-faults": 691.0
+    },
+    "current_stats": {
+      "task-clock": 2822.36,
+      "context-switches": 6395.0,
+      "cpu-migrations": 33.0,
+      "page-faults": 36306.0
+    }
+  }
+]

@@ -1,0 +1,66 @@
+{
+  "binary": "/tmp/trames-jit2-geekbench-fairness",
+  "pid": 2437473,
+  "exit": 0,
+  "completed": true,
+  "targets": [
+    [
+      "Multi-Core",
+      "Asset Compression"
+    ],
+    [
+      "Multi-Core",
+      "Background Blur"
+    ],
+    [
+      "Multi-Core",
+      "File Compression"
+    ],
+    [
+      "Multi-Core",
+      "HDR"
+    ],
+    [
+      "Multi-Core",
+      "Photo Filter"
+    ],
+    [
+      "Multi-Core",
+      "Photo Library"
+    ],
+    [
+      "Single-Core",
+      "Object Detection"
+    ]
+  ],
+  "observed": [
+    [
+      "Multi-Core",
+      "Asset Compression"
+    ],
+    [
+      "Multi-Core",
+      "Background Blur"
+    ],
+    [
+      "Multi-Core",
+      "File Compression"
+    ],
+    [
+      "Multi-Core",
+      "HDR"
+    ],
+    [
+      "Multi-Core",
+      "Photo Filter"
+    ],
+    [
+      "Multi-Core",
+      "Photo Library"
+    ],
+    [
+      "Single-Core",
+      "Object Detection"
+    ]
+  ]
+}

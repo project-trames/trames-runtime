@@ -1,0 +1,299 @@
+{
+  "stage": "multi-core-file-compression",
+  "samples": 3973,
+  "top_symbols": [
+    [
+      "[unknown]",
+      2656
+    ],
+    [
+      "try_to_wake_up",
+      354
+    ],
+    [
+      "arch_counter_get_cntpct",
+      291
+    ],
+    [
+      "finish_task_switch.isra.0",
+      120
+    ],
+    [
+      "__wake_up_sync_key",
+      114
+    ],
+    [
+      "<trames_memory::parallel::View>::frame_slow",
+      59
+    ],
+    [
+      "_raw_spin_unlock_irqrestore",
+      51
+    ],
+    [
+      "handle_softirqs",
+      19
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+      16
+    ],
+    [
+      "<trames_memory::parallel::anonymous::Anonymous>::get_inner",
+      12
+    ],
+    [
+      "__pi_memset_generic",
+      11
+    ],
+    [
+      "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+      10
+    ],
+    [
+      "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+      9
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::data_token",
+      8
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+      7
+    ],
+    [
+      "<trames_jit_v2::native::fastmem::Arena>::sync",
+      7
+    ],
+    [
+      "cfree",
+      7
+    ],
+    [
+      "el0_svc",
+      7
+    ],
+    [
+      "trames_jit2_enter",
+      6
+    ],
+    [
+      "__schedule",
+      5
+    ],
+    [
+      "<trames_jit_v2::native::fastmem::Arena>::project_resident",
+      5
+    ],
+    [
+      "rmqueue_bulk",
+      5
+    ],
+    [
+      "__mprotect",
+      5
+    ],
+    [
+      "force_sig_info_to_task",
+      5
+    ],
+    [
+      "__aarch64_ldclr8_rel",
+      4
+    ],
+    [
+      "<trames_memory::parallel::View>::hardware_page_info",
+      4
+    ],
+    [
+      "trames_jit_v2::native::run::<trames_memory::parallel::View>",
+      4
+    ],
+    [
+      "el0_da",
+      4
+    ],
+    [
+      "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+      4
+    ],
+    [
+      "schedule",
+      4
+    ]
+  ],
+  "top_dsos": [
+    [
+      "/tmp/perf-2437473.map",
+      2614
+    ],
+    [
+      "[kernel.kallsyms]",
+      1073
+    ],
+    [
+      "/tmp/trames-jit2-geekbench-fairness",
+      222
+    ],
+    [
+      "/usr/lib/aarch64-linux-gnu/libc.so.6",
+      62
+    ],
+    [
+      "[vdso]",
+      2
+    ]
+  ],
+  "sampled_threads": [
+    [
+      "2437475",
+      753
+    ],
+    [
+      "2437488",
+      715
+    ],
+    [
+      "2437525",
+      632
+    ],
+    [
+      "2437524",
+      626
+    ],
+    [
+      "2437476",
+      610
+    ],
+    [
+      "2437526",
+      597
+    ],
+    [
+      "2437474",
+      37
+    ],
+    [
+      "2437473",
+      3
+    ]
+  ],
+  "top_ips": [
+    [
+      "ffffd305c856be94",
+      348
+    ],
+    [
+      "ffffd305c9e78488",
+      291
+    ],
+    [
+      "ffffd305c85bf1d0",
+      114
+    ],
+    [
+      "ffffd305c855a074",
+      88
+    ],
+    [
+      "e524457b20a0",
+      80
+    ],
+    [
+      "e524457b2080",
+      80
+    ],
+    [
+      "e524457b20b0",
+      78
+    ],
+    [
+      "e524457b2060",
+      51
+    ],
+    [
+      "ffffd305c9e877b4",
+      50
+    ],
+    [
+      "e524457a0038",
+      49
+    ],
+    [
+      "e5244579300c",
+      44
+    ],
+    [
+      "e52445791f8c",
+      42
+    ],
+    [
+      "e52445798074",
+      39
+    ],
+    [
+      "e5244579c074",
+      37
+    ],
+    [
+      "e5244579798c",
+      36
+    ],
+    [
+      "e524457975c8",
+      33
+    ],
+    [
+      "e524457b200c",
+      32
+    ],
+    [
+      "e52445797e4c",
+      30
+    ],
+    [
+      "e524457a020c",
+      30
+    ],
+    [
+      "e5244579a5c8",
+      26
+    ]
+  ],
+  "cpu_thread_states": {
+    "R": 63,
+    "S": 27
+  },
+  "cpu_thread_waits": {
+    "0": 63,
+    "futex_do_wait": 27
+  },
+  "workers": {
+    "2437475": {
+      "R": 13,
+      "S": 2
+    },
+    "2437476": {
+      "R": 10,
+      "S": 5
+    },
+    "2437488": {
+      "R": 12,
+      "S": 3
+    },
+    "2437524": {
+      "R": 9,
+      "S": 6
+    },
+    "2437525": {
+      "R": 11,
+      "S": 4
+    },
+    "2437526": {
+      "R": 8,
+      "S": 7
+    }
+  },
+  "native_samples": 2614
+}

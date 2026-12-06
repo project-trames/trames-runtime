@@ -1,0 +1,8 @@
+{
+  "perf_sample_span_seconds": 5.64121,
+  "launch_utc": "2026-12-06T08:57:24.624082+00:00",
+  "scheduled_seconds": 6,
+  "warmup_after_stage_seconds": 1,
+  "scope_check": "record starts one second after the selected Running line and samples for six seconds; completion event includes symbolization and may appear after next stage",
+  "perf_default_clock": "kernel local_clock; do not directly subtract Python CLOCK_MONOTONIC without calibration"
+}

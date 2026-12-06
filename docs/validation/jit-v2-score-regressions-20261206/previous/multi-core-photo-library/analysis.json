@@ -1,0 +1,295 @@
+{
+  "stage": "multi-core-photo-library",
+  "samples": 2995,
+  "top_symbols": [
+    [
+      "[unknown]",
+      1132
+    ],
+    [
+      "try_to_wake_up",
+      432
+    ],
+    [
+      "<trames_memory::parallel::View>::frame_slow",
+      211
+    ],
+    [
+      "<trames_jit_v2::native::fastmem::Arena>::sync",
+      199
+    ],
+    [
+      "finish_task_switch.isra.0",
+      110
+    ],
+    [
+      "arch_counter_get_cntpct",
+      96
+    ],
+    [
+      "__sysconf",
+      95
+    ],
+    [
+      "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+      63
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+      52
+    ],
+    [
+      "<trames_interpreter::Cpu>::execute_memory::<trames_memory::parallel::View>",
+      44
+    ],
+    [
+      "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+      30
+    ],
+    [
+      "memcpy@plt",
+      27
+    ],
+    [
+      "<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::parallel::anonymous::Range, alloc::collections::btree::node::marker::LeafOrInternal>>::find_leaf_edges_spanning_range::<u64, core::ops::range::RangeToInclusive<u64>>",
+      26
+    ],
+    [
+      "<trames_memory::parallel::anonymous::Anonymous>::get_inner",
+      25
+    ],
+    [
+      "<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::perform_next_unchecked::<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::userfault::Registration, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::next_unchecked::{closure#0}, (&u64, &trames_memory::userfault::Registration)>",
+      22
+    ],
+    [
+      "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+      19
+    ],
+    [
+      "trames_jit2_ensure_fp",
+      18
+    ],
+    [
+      "_raw_spin_unlock_irqrestore",
+      17
+    ],
+    [
+      "trames_jit2_enter",
+      17
+    ],
+    [
+      "<trames_memory::anonymous::Anonymous>::bytes",
+      17
+    ],
+    [
+      "__aarch64_cas8_acq",
+      16
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::data_token",
+      14
+    ],
+    [
+      "<trames_memory::parallel::View>::copy_read",
+      14
+    ],
+    [
+      "<trames_memory::parallel::View>::read_fragment",
+      12
+    ],
+    [
+      "__aarch64_ldclr8_rel",
+      12
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+      11
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::copy_read",
+      10
+    ],
+    [
+      "sysconf@plt",
+      10
+    ],
+    [
+      "__getpagesize",
+      10
+    ],
+    [
+      "mas_walk",
+      7
+    ]
+  ],
+  "top_dsos": [
+    [
+      "/tmp/perf-2437853.map",
+      1057
+    ],
+    [
+      "/tmp/trames-jit2-geekbench-scalability",
+      979
+    ],
+    [
+      "[kernel.kallsyms]",
+      762
+    ],
+    [
+      "/usr/lib/aarch64-linux-gnu/libc.so.6",
+      196
+    ],
+    [
+      "[vdso]",
+      1
+    ]
+  ],
+  "sampled_threads": [
+    [
+      "2437857",
+      771
+    ],
+    [
+      "2437856",
+      508
+    ],
+    [
+      "2437870",
+      438
+    ],
+    [
+      "2437908",
+      433
+    ],
+    [
+      "2437909",
+      433
+    ],
+    [
+      "2437910",
+      410
+    ],
+    [
+      "2437853",
+      2
+    ]
+  ],
+  "top_ips": [
+    [
+      "ffffd305c856be94",
+      421
+    ],
+    [
+      "ffffd305c855a074",
+      105
+    ],
+    [
+      "ffffd305c9e78488",
+      96
+    ],
+    [
+      "b7e3b977fc90",
+      74
+    ],
+    [
+      "f6f19f56ef0c",
+      58
+    ],
+    [
+      "b7e3b977fcac",
+      51
+    ],
+    [
+      "b7e3b9f6b7e0",
+      51
+    ],
+    [
+      "b7e3b9f6b794",
+      48
+    ],
+    [
+      "b7e3b9f6b74c",
+      38
+    ],
+    [
+      "f6f19f56e7d8",
+      37
+    ],
+    [
+      "b7e3b9f4e774",
+      32
+    ],
+    [
+      "f6f1be9b7220",
+      32
+    ],
+    [
+      "b7e3b977fcc0",
+      28
+    ],
+    [
+      "f6f19f56f1dc",
+      21
+    ],
+    [
+      "f6f19f56f204",
+      18
+    ],
+    [
+      "b7e3b9f4e684",
+      18
+    ],
+    [
+      "f6f19f56eb0c",
+      18
+    ],
+    [
+      "ffffd305c9e877b4",
+      17
+    ],
+    [
+      "f6f19f56ef04",
+      17
+    ],
+    [
+      "f6f19f56eeec",
+      16
+    ]
+  ],
+  "cpu_thread_states": {
+    "R": 40,
+    "S": 50
+  },
+  "cpu_thread_waits": {
+    "0": 40,
+    "futex_do_wait": 50
+  },
+  "workers": {
+    "2437856": {
+      "R": 6,
+      "S": 9
+    },
+    "2437857": {
+      "S": 8,
+      "R": 7
+    },
+    "2437870": {
+      "S": 8,
+      "R": 7
+    },
+    "2437908": {
+      "S": 9,
+      "R": 6
+    },
+    "2437909": {
+      "S": 8,
+      "R": 7
+    },
+    "2437910": {
+      "S": 8,
+      "R": 7
+    }
+  },
+  "native_samples": 1057
+}

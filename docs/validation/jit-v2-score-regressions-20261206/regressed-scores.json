@@ -1,0 +1,51 @@
+[
+  {
+    "workload": "File Compression",
+    "mode": "multi_core",
+    "before": 2023,
+    "after": 2020,
+    "percent": -0.14829461196242955
+  },
+  {
+    "workload": "Photo Library",
+    "mode": "multi_core",
+    "before": 1998,
+    "after": 1831,
+    "percent": -8.358358358358354
+  },
+  {
+    "workload": "Asset Compression",
+    "mode": "multi_core",
+    "before": 6000,
+    "after": 5793,
+    "percent": -3.4499999999999975
+  },
+  {
+    "workload": "Object Detection",
+    "mode": "single_core",
+    "before": 1672,
+    "after": 1593,
+    "percent": -4.724880382775121
+  },
+  {
+    "workload": "Background Blur",
+    "mode": "multi_core",
+    "before": 3886,
+    "after": 2956,
+    "percent": -23.932063818836845
+  },
+  {
+    "workload": "HDR",
+    "mode": "multi_core",
+    "before": 5066,
+    "after": 4969,
+    "percent": -1.9147256217923458
+  },
+  {
+    "workload": "Photo Filter",
+    "mode": "multi_core",
+    "before": 1109,
+    "after": 894,
+    "percent": -19.386834986474298
+  }
+]

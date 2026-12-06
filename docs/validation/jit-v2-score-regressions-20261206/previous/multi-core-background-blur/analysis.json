@@ -1,0 +1,295 @@
+{
+  "stage": "multi-core-background-blur",
+  "samples": 2947,
+  "top_symbols": [
+    [
+      "[unknown]",
+      1647
+    ],
+    [
+      "<trames_memory::parallel::View>::frame_slow",
+      325
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_sharing_identity",
+      126
+    ],
+    [
+      "try_to_wake_up",
+      95
+    ],
+    [
+      "<trames_jit_v2::native::code_cache::Cache>::validate::<trames_memory::parallel::View>",
+      83
+    ],
+    [
+      "arch_counter_get_cntpct",
+      80
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::instruction_page_identity",
+      48
+    ],
+    [
+      "<trames_jit_v2::native::fastmem::Arena>::sync",
+      48
+    ],
+    [
+      "<trames_interpreter::Cpu>::step::<trames_memory::parallel::View>",
+      37
+    ],
+    [
+      "<trames_memory::parallel::page::Guard as core::ops::drop::Drop>::drop",
+      36
+    ],
+    [
+      "__aarch64_ldclr8_rel",
+      35
+    ],
+    [
+      "__aarch64_cas8_acq",
+      31
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::data_token",
+      30
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::owns_private_storage",
+      20
+    ],
+    [
+      "__sysconf",
+      20
+    ],
+    [
+      "<trames_memory::parallel::View as trames_memory::cpu_memory::CpuMemory>::write",
+      17
+    ],
+    [
+      "trames_jit2_ensure_fp",
+      16
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::lock_word_slow",
+      16
+    ],
+    [
+      "finish_task_switch.isra.0",
+      15
+    ],
+    [
+      "trames_jit2_enter",
+      13
+    ],
+    [
+      "__schedule",
+      12
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::copy_read",
+      10
+    ],
+    [
+      "<trames_memory::parallel::page::MutablePage>::raw_lock",
+      9
+    ],
+    [
+      "<trames_interpreter::Cpu>::execute_extended::<trames_memory::parallel::View>",
+      9
+    ],
+    [
+      "<trames_memory::parallel::page::RawGuard>::write_from",
+      7
+    ],
+    [
+      "<trames_memory::parallel::View>::install_translation",
+      6
+    ],
+    [
+      "<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, u64, trames_memory::parallel::anonymous::Range, alloc::collections::btree::node::marker::LeafOrInternal>>::find_leaf_edges_spanning_range::<u64, core::ops::range::RangeToInclusive<u64>>",
+      6
+    ],
+    [
+      "el0_svc",
+      6
+    ],
+    [
+      "trames_jit_v2::native::run::<trames_memory::parallel::View>",
+      6
+    ],
+    [
+      "<trames_memory::parallel::View>::read_fragment",
+      6
+    ]
+  ],
+  "top_dsos": [
+    [
+      "/tmp/perf-2437853.map",
+      1611
+    ],
+    [
+      "/tmp/trames-jit2-geekbench-scalability",
+      1030
+    ],
+    [
+      "[kernel.kallsyms]",
+      235
+    ],
+    [
+      "/usr/lib/aarch64-linux-gnu/libc.so.6",
+      66
+    ],
+    [
+      "[vdso]",
+      5
+    ]
+  ],
+  "sampled_threads": [
+    [
+      "2437910",
+      611
+    ],
+    [
+      "2437908",
+      468
+    ],
+    [
+      "2437909",
+      467
+    ],
+    [
+      "2437857",
+      467
+    ],
+    [
+      "2437870",
+      465
+    ],
+    [
+      "2437856",
+      464
+    ],
+    [
+      "2437853",
+      5
+    ]
+  ],
+  "top_ips": [
+    [
+      "b7e3b977fc90",
+      121
+    ],
+    [
+      "ffffd305c856be94",
+      93
+    ],
+    [
+      "ffffd305c9e78488",
+      80
+    ],
+    [
+      "b7e3b977fcac",
+      64
+    ],
+    [
+      "b7e3baa54b80",
+      25
+    ],
+    [
+      "f6f19ec86678",
+      25
+    ],
+    [
+      "b7e3b9f4e774",
+      23
+    ],
+    [
+      "b7e3baa54700",
+      21
+    ],
+    [
+      "b7e3ba262810",
+      18
+    ],
+    [
+      "f6f19ec86698",
+      18
+    ],
+    [
+      "b7e3b9f6b74c",
+      18
+    ],
+    [
+      "b7e3b977fc6c",
+      16
+    ],
+    [
+      "b7e3ba262710",
+      16
+    ],
+    [
+      "b7e3ba262b00",
+      16
+    ],
+    [
+      "f6f16d20e970",
+      15
+    ],
+    [
+      "b7e3b977fcc0",
+      15
+    ],
+    [
+      "f6f16d20eb2c",
+      15
+    ],
+    [
+      "b7e3ba2625c4",
+      15
+    ],
+    [
+      "f6f19ec9b5a0",
+      14
+    ],
+    [
+      "f6f16d20eae4",
+      14
+    ]
+  ],
+  "cpu_thread_states": {
+    "R": 37,
+    "S": 53
+  },
+  "cpu_thread_waits": {
+    "0": 37,
+    "futex_do_wait": 53
+  },
+  "workers": {
+    "2437856": {
+      "R": 6,
+      "S": 9
+    },
+    "2437857": {
+      "R": 6,
+      "S": 9
+    },
+    "2437870": {
+      "R": 6,
+      "S": 9
+    },
+    "2437908": {
+      "R": 6,
+      "S": 9
+    },
+    "2437909": {
+      "R": 6,
+      "S": 9
+    },
+    "2437910": {
+      "R": 7,
+      "S": 8
+    }
+  },
+  "native_samples": 1611
+}
