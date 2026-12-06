@@ -406,7 +406,7 @@ impl MutablePage {
                     .as_ref()
                     .map(|m| m.pages.clone())
                     .unwrap_or_default(),
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 file_alias: self.resource.as_ref().and_then(|m| m.file_alias.clone()),
                 external_revision: self.external_revision.clone(),
                 base: *base,

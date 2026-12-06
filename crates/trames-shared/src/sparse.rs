@@ -97,6 +97,7 @@ impl SharedFile {
             Ok(()) // The caller supplied a zeroed buffer for holes.
         })
     }
+    #[cfg(unix)]
     pub(super) fn map_region(&self, start: usize, len: usize) -> io::Result<Region> {
         if len > isize::MAX as usize {
             return Err(invalid());
@@ -167,5 +168,40 @@ impl SharedFile {
             })?;
         }
         Ok(region)
+    }
+    #[cfg(windows)]
+    pub(super) fn map_region(&self, start: usize, len: usize) -> io::Result<Region> {
+        let across = self.0.owned && start / WINDOW != (start + len - 1) / WINDOW;
+        let backing = if self.0.owned && !across && start >= WINDOW {
+            self.0.windows.get(start & !(WINDOW - 1), true)?
+        } else {
+            None
+        };
+        let mut native = trames_platform::Mapping::reserve(len)?;
+        let at = if backing.is_some() {
+            start % WINDOW
+        } else {
+            start
+        };
+        if across {
+            self.visit_windows(start, len, true, |file, local, done, count| {
+                native.map_file(file.unwrap(), local as u64, done, count)
+            })?;
+        } else {
+            native.map_file(
+                backing.as_deref().unwrap_or(&self.0.file),
+                at as u64,
+                0,
+                len,
+            )?;
+        }
+        Ok(Region {
+            pointer: native.pointer(),
+            length: len,
+            file_offset: (self.0.owned && !across).then_some(at as u64),
+            window: backing,
+            _native: native,
+            _owner: self.0.clone(),
+        })
     }
 }

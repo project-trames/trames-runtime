@@ -4,13 +4,13 @@
 use crate::{HostEvents, HostFd, HostSubscription, IoSignal, IoSubscription, IoWake};
 use std::{
     io,
-    os::fd::AsFd,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::Instant,
 };
+use trames_platform::fd::AsFd;
 
 pub struct HostWake {
     events: Arc<HostEvents>,
@@ -114,7 +114,8 @@ impl HostWait {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+    use std::{io::Write, time::Duration};
+    use trames_platform::unix_net::UnixStream;
 
     #[test]
     fn a_notification_between_the_deciding_pass_and_wait_is_latched() {

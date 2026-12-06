@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use fd::AsFd;
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    sync::atomic::{AtomicU64, Ordering},
+};
+fn file() -> (File, std::path::PathBuf) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "trames-platform-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    (file, path)
+}
+#[test]
+fn original_file_identity_and_bytes_survive_handle_close_and_another_file() {
+    let (mut original, path) = file();
+    original.write_all(b"original").unwrap();
+    let key = file_key(&original).unwrap();
+    let retained = original.as_fd().try_clone_to_owned().unwrap();
+    drop(original);
+    let (mut replacement, other) = file();
+    replacement.write_all(b"replacement").unwrap();
+    let original = File::from(retained);
+    assert_eq!(file_key(&original).unwrap(), key);
+    assert_ne!(file_key(&replacement).unwrap(), key);
+    use fs::FileExt;
+    let mut bytes = [0; 8];
+    original.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"original");
+    drop(original);
+    drop(replacement);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(other).unwrap();
+}
+#[test]
+fn mapped_original_files_alias_bytes_and_disjoint_placeholder_views() {
+    let (left, path) = file();
+    let (right, other) = file();
+    mark_sparse(&left).unwrap();
+    mark_sparse(&right).unwrap();
+    left.set_len(131072).unwrap();
+    right.set_len(65536).unwrap();
+    let mut mapping = Mapping::reserve(131072).unwrap();
+    mapping.map_file(&left, 65536, 0, 65536).unwrap();
+    mapping.map_file(&right, 0, 65536, 65536).unwrap();
+    // SAFETY: this test has unique stopped host byte access; no hardware or
+    // protocol actor is running. No slice into mapped storage is created.
+    unsafe {
+        mapping.pointer().as_ptr().write_volatile(0x71);
+        mapping.pointer().as_ptr().add(65536).write_volatile(0x29);
+    }
+    use fs::FileExt;
+    let mut byte = [0];
+    left.read_exact_at(&mut byte, 65536).unwrap();
+    assert_eq!(byte, [0x71]);
+    right.read_exact_at(&mut byte, 0).unwrap();
+    assert_eq!(byte, [0x29]);
+    assert!(mapping.map_file(&left, 0, 0, 65536).is_err());
+    drop(mapping);
+    drop(left);
+    drop(right);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(other).unwrap();
+}
+#[test]
+fn protocol_rights_follow_the_original_byte_and_own_the_original_file() {
+    use unix_net::UnixStream;
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let (file, path) = file();
+    let key = file_key(&file).unwrap();
+    let fd = file.as_fd().try_clone_to_owned().unwrap();
+    writer.write_all(b"a").unwrap();
+    assert_eq!(writer.send_owned(b"bc", &[fd]).unwrap(), 2);
+    drop(file);
+    let mut rights = std::collections::VecDeque::new();
+    let mut byte = [0];
+    assert_eq!(reader.receive(&mut byte, Some(&mut rights)).unwrap(), 1);
+    assert_eq!(byte, [b'a']);
+    assert!(rights.is_empty());
+    assert_eq!(reader.receive(&mut byte, Some(&mut rights)).unwrap(), 1);
+    assert_eq!(byte, [b'b']);
+    assert_eq!(rights.len(), 1);
+    let file = File::from(rights.pop_front().unwrap());
+    assert_eq!(file_key(&file).unwrap(), key);
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+}
+#[test]
+fn windows_iocp_can_be_driven_by_the_original_waiting_thread() {
+    use polling::{Event, Events, Poller};
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut writer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut reader, _) = listener.accept().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let poller = Poller::new().unwrap();
+    // SAFETY: retained reader is removed before its owner or poller drops.
+    unsafe {
+        poller.add(&reader, Event::readable(17)).unwrap();
+    }
+    writer.write_all(b"ready").unwrap();
+    let mut events = Events::new();
+    poller
+        .wait(&mut events, Some(Duration::from_secs(2)))
+        .unwrap();
+    assert!(events.iter().any(|event| event.key == 17 && event.readable));
+    poller.delete(&reader).unwrap();
+    let mut bytes = [0; 5];
+    reader.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ready");
+}
+
+#[test]
+fn close_wakes_with_unread_capabilities_and_a_retained_readiness_socket() {
+    use std::time::{Duration, Instant};
+    let (writer, reader) = unix_net::UnixStream::pair().unwrap();
+    let retained_writer = writer.as_fd().try_clone_to_owned().unwrap();
+    let reader_copy = reader.try_clone().unwrap();
+    let monitor = PeerClose::from(reader);
+    let (file, path) = file();
+    writer.send_borrowed(b"queued", &[file.as_fd()]).unwrap();
+    assert!(!monitor.closed().unwrap());
+    let poller = poller::Poller::empty().unwrap();
+    let (event, _) = monitor.wait_fd().unwrap();
+    unsafe {
+        poller.set(event, false, 29, false).unwrap();
+    }
+    drop(writer);
+    assert!(!monitor.closed().unwrap());
+    drop(retained_writer);
+    assert!(monitor.closed().unwrap());
+    assert_eq!(
+        poller
+            .wait(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap(),
+        [29]
+    );
+    let mut bytes = [0; 6];
+    let mut rights = std::collections::VecDeque::new();
+    assert_eq!(
+        reader_copy.receive(&mut bytes, Some(&mut rights)).unwrap(),
+        6
+    );
+    assert_eq!(&bytes, b"queued");
+    assert_eq!(
+        file_key(&File::from(rights.pop_front().unwrap())).unwrap(),
+        file_key(&file).unwrap()
+    );
+    poller.remove(event, false);
+    assert!(monitor.closed().unwrap());
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn coalesced_messages_preserve_all_capabilities_across_receive_limits() {
+    let (writer, reader) = unix_net::UnixStream::pair().unwrap();
+    let (file, path) = file();
+    let batch: Vec<_> = (0..20).map(|_| file.as_fd()).collect();
+    assert_eq!(writer.send_borrowed(b"first", &batch).unwrap(), 5);
+    assert_eq!(writer.send_borrowed(b"second", &batch).unwrap(), 6);
+    let mut bytes = [0; 64];
+    let mut rights = std::collections::VecDeque::new();
+    let mut received = Vec::new();
+    let mut count = 0;
+    while received.len() < 11 {
+        let size = reader.receive(&mut bytes, Some(&mut rights)).unwrap();
+        assert!(size > 0);
+        assert!(rights.len() <= 28);
+        count += rights.len();
+        rights.clear();
+        received.extend_from_slice(&bytes[..size]);
+    }
+    assert_eq!(received, b"firstsecond");
+    assert_eq!(count, 40);
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn directional_pipe_preserves_buffered_bytes_then_eof() {
+    use fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let (mut reader, mut writer) = NativePipe::pair().unwrap();
+    assert!(!reader.writable().unwrap());
+    assert!(writer.writable().unwrap());
+    let poller = poller::Poller::empty().unwrap();
+    let source = reader.as_fd().as_raw_fd();
+    unsafe {
+        poller.set(source, false, 63, false).unwrap();
+    }
+    writer.write_all(b"clipboard").unwrap();
+    drop(writer);
+    assert_eq!(
+        poller
+            .wait(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap(),
+        [63]
+    );
+    let mut bytes = [0; 9];
+    reader.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"clipboard");
+    assert_eq!(reader.read(&mut bytes).unwrap(), 0);
+    poller.remove(source, false);
+}

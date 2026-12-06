@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+pub mod fd;
+pub mod fs;
+mod memory;
+mod native_pipe;
+mod peer_close;
+pub mod unix_net;
+pub use native_pipe::NativePipe;
+pub use peer_close::PeerClose;
+pub mod poller;
+pub use memory::{file_key, file_length, mark_sparse, page_size, zero_file_range, Mapping};
+pub use poller::{nfds_t, poll, pollfd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI};
+pub use system_libc::*;
+// Logical protection bits consumed by shared software-view metadata. Native
+// Windows mappings use PAGE_* directly, without conflating the two encodings.
+pub const PROT_NONE: i32 = 0;
+pub const PROT_READ: i32 = 1;
+pub const PROT_WRITE: i32 = 2;
+pub const PROT_EXEC: i32 = 4;
+#[cfg(test)]
+mod tests;

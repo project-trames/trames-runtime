@@ -162,10 +162,10 @@ mod tests {
     use super::*;
     use std::{
         io::{Read, Write},
-        os::{fd::AsFd, unix::net::UnixStream},
         sync::atomic::AtomicUsize,
         time::Duration,
     };
+    use trames_platform::{fd::AsFd, unix_net::UnixStream};
     #[derive(Default)]
     struct Wake {
         registry: HostProtocols,

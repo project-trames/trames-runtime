@@ -6,15 +6,15 @@ use crate::IoSignal;
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
-    os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-        unix::net::UnixStream,
-    },
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
     },
     time::Instant,
+};
+use trames_platform::{
+    fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    unix_net::UnixStream,
 };
 
 /// A wait-scoped host descriptor and optional actual-resource ownership. Drop
@@ -51,7 +51,7 @@ impl AsFd for HostFd {
     }
 }
 impl AsRawFd for HostFd {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+    fn as_raw_fd(&self) -> trames_platform::fd::RawFd {
         self.fd.as_raw_fd()
     }
 }
@@ -80,6 +80,7 @@ pub struct HostSubscription {
 impl HostEvents {
     /// Nest this queue in an existing executor's wait set. The duplicate and
     /// lease retain the original poller until its outer registration is gone.
+    #[cfg(unix)]
     pub fn event_fd(self: &Arc<Self>) -> io::Result<HostFd> {
         Ok(HostFd::retained(self.backend.duplicate()?, self.clone()))
     }
@@ -247,7 +248,8 @@ impl Drop for HostSubscription {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::fd::AsFd, sync::atomic::AtomicUsize, time::Duration};
+    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use trames_platform::fd::AsFd;
     struct Target(AtomicUsize);
     impl crate::IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {
@@ -618,6 +620,30 @@ mod backend {
                     return Err(e);
                 }
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod backend {
+    use super::*;
+    use trames_platform::{fd::RawFd, poller};
+    pub struct Poller(poller::Poller);
+    impl Poller {
+        pub fn new(wake: RawFd) -> io::Result<Self> {
+            // SAFETY: HostEvents retains the wake stream through backend Drop.
+            unsafe { poller::Poller::new(wake) }.map(Self)
+        }
+        pub fn set(&self, fd: RawFd, write: bool, id: u64, rearm: bool) -> io::Result<()> {
+            // SAFETY: registration's HostFd owns the exact native duplicate and
+            // remove runs before that owner drops, including cancellation.
+            unsafe { self.0.set(fd, write, id, rearm) }
+        }
+        pub fn remove(&self, fd: RawFd, write: bool) {
+            self.0.remove(fd, write)
+        }
+        pub fn wait(&self, deadline: Option<Instant>) -> io::Result<Vec<u64>> {
+            self.0.wait(deadline)
         }
     }
 }

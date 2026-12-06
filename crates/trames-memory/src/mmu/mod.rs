@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse, non-executable hardware-protected views of ordinary guest RAM.
+#[cfg_attr(windows, path = "access_windows.rs")]
 pub(super) mod access;
 mod cache;
 pub(crate) use cache::Cache;
 #[cfg(all(feature = "bench-internals", target_arch = "aarch64"))]
 pub(crate) mod benchmark;
+#[cfg_attr(windows, path = "fault_windows.rs")]
 mod fault;
 #[cfg(feature = "native-code")]
 pub(crate) use fault::NativeDataRange;
+#[cfg_attr(windows, path = "host_windows.rs")]
 pub(crate) mod host;
 mod worker;
 use super::*;
 use host::WINDOW;
+#[cfg(windows)]
+use trames_platform as libc;
 pub(super) fn host_mapping_granule() -> usize {
     host::page_size().unwrap_or(PAGE_SIZE as usize)
 }
@@ -24,7 +29,8 @@ use std::{
 pub(crate) use worker::{Frozen, Pool, Slot};
 #[cfg(feature = "native-code")]
 pub(crate) use worker::{Lazy, LazyPage};
-#[cfg(test)]
+// Unix signal/CPU-alias probes apply only to the protected software arena.
+#[cfg(all(test, unix))]
 mod tests;
 
 const ELIGIBLE: u8 = 4;

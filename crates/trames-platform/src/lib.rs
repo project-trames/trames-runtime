@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native host resources behind the Runtime's existing POSIX-shaped interfaces.
+//! Unix reexports preserve the original ABI. Windows descriptors keep explicit
+//! HANDLE/SOCKET kinds and original ownership; no integer handle truncation.
+#[cfg(unix)]
+pub use system_libc::*;
+#[cfg(unix)]
+pub mod fd {
+    pub use std::os::fd::*;
+}
+#[cfg(unix)]
+pub mod fs {
+    pub use std::os::unix::fs::*;
+}
+#[cfg(unix)]
+pub mod unix_net {
+    pub use std::os::unix::net::*;
+}
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(unix)]
+pub fn page_size() -> usize {
+    // SAFETY: process constant; no retained pointer or guest authority.
+    usize::try_from(unsafe { system_libc::sysconf(system_libc::_SC_PAGESIZE) })
+        .expect("host page size")
+}
+#[cfg(unix)]
+pub fn file_key(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}

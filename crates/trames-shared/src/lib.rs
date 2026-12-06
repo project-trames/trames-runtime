@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host-owned shared storage. Mappings retain physical storage while logical
 //! truncate/EOF remains a guest file property. No host pathname reaches guests.
+#[cfg(windows)]
+extern crate trames_platform as libc;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     io,
-    os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    },
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
+};
+#[cfg(unix)]
+use trames_platform::fd::AsRawFd;
+use trames_platform::{
+    fd::{AsFd, BorrowedFd, OwnedFd},
+    fs::{FileExt, OpenOptionsExt},
 };
 
 mod custody;
@@ -32,12 +38,20 @@ pub use readiness::{
 };
 mod host_wait;
 pub use host_wait::{HostWait, HostWake};
+#[cfg(unix)]
 mod peer_close;
+#[cfg(unix)]
 pub use peer_close::PeerClose;
+#[cfg(windows)]
+pub use trames_platform::PeerClose;
 mod host_events;
 pub use host_events::{HostEvents, HostFd, HostSubscription};
+#[cfg(unix)]
 mod pipe;
+#[cfg(unix)]
 pub use pipe::NativePipe;
+#[cfg(windows)]
+pub use trames_platform::NativePipe;
 pub const MAX_SHARED_BYTES: usize = 128 * 1024 * 1024;
 /// Sparse logical address space is distinct from the retained working-set quota.
 pub const MAX_SHARED_LENGTH: usize = isize::MAX as usize;
@@ -89,9 +103,7 @@ fn host_page() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
         // SAFETY: sysconf reads a process constant and retains no pointer.
-        let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(value)
-            .ok()
+        Some(trames_platform::page_size())
             .filter(|v| v.is_power_of_two() && *v <= MAP_BLOCK)
             .unwrap_or(MAP_BLOCK)
     })
@@ -231,6 +243,8 @@ fn anonymous_file() -> io::Result<File> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
+        #[cfg(windows)]
+        trames_platform::mark_sparse(&file)?;
         // The descriptor alone owns the inode; no cleanup pathname is kept.
         std::fs::remove_file(&path)?;
         return Ok(file);
@@ -271,7 +285,10 @@ impl SharedFile {
         if !stat.is_file() || stat.len() > MAX_SHARED_LENGTH as u64 {
             return Err(invalid());
         }
+        #[cfg(unix)]
         let key = (stat.dev(), stat.ino());
+        #[cfg(windows)]
+        let key = trames_platform::file_key(&file)?;
         let mut registry = registry().lock().map_err(lock_error)?;
         if let Some(entry) = registry.get_mut(&key) {
             if let Some(owner) = entry.owner.upgrade() {
@@ -596,7 +613,10 @@ impl SharedFile {
                 // fpunchhole layout, and host-page-aligned retained extent.
                 (unsafe { libc::fcntl(file.as_raw_fd(), 99, &mut punch) }) == 0
             };
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(windows)]
+            let punched =
+                trames_platform::zero_file_range(file, first as u64, (last - first) as u64).is_ok();
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
             let punched = false;
             if !punched {
                 // A filesystem without hole punching must not materialize a
@@ -759,6 +779,8 @@ struct Region {
     length: usize,
     file_offset: Option<u64>,
     window: Option<Arc<File>>,
+    #[cfg(windows)]
+    _native: trames_platform::Mapping,
     _owner: Arc<Inner>,
 }
 // SAFETY: metadata is immutable; raw mapped bytes have no Rust references here.
@@ -768,6 +790,7 @@ unsafe impl Sync for Region {}
 impl Drop for Region {
     fn drop(&mut self) {
         // SAFETY: the final lease owns this exact complete mmap, with no refs.
+        #[cfg(unix)]
         unsafe {
             libc::munmap(self.pointer.as_ptr().cast(), self.length);
         }
@@ -992,15 +1015,10 @@ mod tests {
         let lease = file.map(0, 8192).unwrap();
         let (physical, offset) = lease.file_alias().unwrap();
         assert_eq!(offset, 0);
-        let physical_length = unsafe {
-            let mut stat: libc::stat = std::mem::zeroed();
-            assert_eq!(libc::fstat(physical.as_raw_fd(), &mut stat), 0);
-            stat.st_size
-        };
+        let physical = File::from(physical.try_clone_to_owned().unwrap());
+        let physical_length = physical.metadata().unwrap().len();
         file.set_len(3).unwrap();
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(physical.as_raw_fd(), &mut stat) }, 0);
-        assert_eq!(stat.st_size, physical_length);
+        assert_eq!(physical.metadata().unwrap().len(), physical_length);
         assert_eq!(file.len(), 3);
         assert!(file.capacity() >= 8192);
         assert_eq!(file.read_at(3, 8).unwrap(), []);
@@ -1124,6 +1142,7 @@ mod tests {
     }
 }
 
+#[cfg_attr(windows, path = "socket_windows.rs")]
 mod socket;
 pub use socket::{NativeSocket, MAX_BYTES_OUT, MAX_FDS_OUT};
 

@@ -13,7 +13,7 @@ pub struct SharedMapping {
     pub(crate) pages: std::sync::Arc<
         Mutex<std::collections::BTreeMap<usize, std::sync::Weak<crate::SharedPage>>>,
     >,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) file_alias: Option<FileAlias>,
     pub(crate) external_revision: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) base: usize,
@@ -36,7 +36,7 @@ impl SharedMapping {
         assert!(!base.is_null() && length >= crate::PAGE_SIZE as usize);
         Self {
             pages: Default::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             file_alias: None,
             external_revision: None,
             base: base as usize,
@@ -96,19 +96,19 @@ impl SharedMapping {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone)]
 pub(crate) struct FileAlias {
     pub(crate) descriptor: FileDescriptor,
     pub(crate) offset: u64,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone)]
 pub(crate) enum FileDescriptor {
-    Owned(std::sync::Arc<std::os::fd::OwnedFd>),
+    Owned(std::sync::Arc<trames_platform::fd::OwnedFd>),
     Shared(trames_shared::Mapping),
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl SharedMapping {
     /// Retain the original mapped file's bytes and its typed physical-lifetime
     /// guarantee. Mapping construction already proves geometry; no new syscall,
@@ -154,10 +154,11 @@ impl SharedMapping {
     /// this capability never authorizes guest descriptors or opaque GPU handles.
     pub unsafe fn with_file_descriptor(
         mut self,
-        descriptor: std::sync::Arc<std::os::fd::OwnedFd>,
+        descriptor: std::sync::Arc<trames_platform::fd::OwnedFd>,
         offset: u64,
     ) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd;
+        #[cfg(unix)]
+        use trames_platform::fd::AsRawFd;
         if self
             .pages
             .lock()
@@ -168,20 +169,25 @@ impl SharedMapping {
             return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
         }
         let granule = crate::host_mapping_granule();
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if !self.base.is_multiple_of(granule)
             || !self.length.is_multiple_of(granule)
             || !offset.is_multiple_of(granule as u64)
         {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
-        if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if stat.st_size < 0
-            || offset
-                .checked_add(self.length as u64)
-                .is_none_or(|end| end > stat.st_size as u64)
+        #[cfg(unix)]
+        let length = {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            u64::try_from(stat.st_size).map_err(|_| std::io::ErrorKind::InvalidInput)?
+        };
+        #[cfg(windows)]
+        let length = trames_platform::file_length(trames_platform::fd::AsFd::as_fd(&descriptor))?;
+        if offset
+            .checked_add(self.length as u64)
+            .is_none_or(|end| end > length)
         {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -191,8 +197,8 @@ impl SharedMapping {
         });
         Ok(self)
     }
-    pub fn file_descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        use std::os::fd::AsFd;
+    pub fn file_descriptor(&self) -> Option<trames_platform::fd::BorrowedFd<'_>> {
+        use trames_platform::fd::AsFd;
         self.file_alias.as_ref().map(|file| match &file.descriptor {
             FileDescriptor::Owned(descriptor) => descriptor.as_fd(),
             FileDescriptor::Shared(mapping) => {
@@ -678,18 +684,6 @@ mod tests {
     }
     #[test]
     fn explicit_shared_mapping_keeps_external_aliases_and_opaque_exports_refused() {
-        use std::{fs::OpenOptions, os::fd::AsRawFd};
-        struct Mapping {
-            pointer: usize,
-            file: std::fs::File,
-        }
-        impl Drop for Mapping {
-            fn drop(&mut self) {
-                unsafe {
-                    libc::munmap(self.pointer as *mut _, 16384);
-                }
-            }
-        }
         struct Imported {
             mapping: SharedMapping,
             borrows: AtomicUsize,
@@ -711,32 +705,11 @@ mod tests {
                 assert!(self.borrows.fetch_sub(1, Ordering::Relaxed) > 0);
             }
         }
-        let path =
-            std::env::temp_dir().join(format!("trames-hardware-test-{}", std::process::id()));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(path).unwrap();
+        let file = trames_shared::SharedFile::anonymous().unwrap();
         file.set_len(16384).unwrap();
-        let pointer = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                16384,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(pointer, libc::MAP_FAILED);
-        let owner = Arc::new(Mapping {
-            pointer: pointer as usize,
-            file,
-        });
-        assert_eq!(owner.file.metadata().unwrap().len(), 16384);
+        let owner = Arc::new(file.map(0, 16384).unwrap());
+        let pointer = owner.pointer();
+        assert_eq!(file.len(), 16384);
         let page =
             unsafe { SharedPage::from_shared_mapping(pointer.cast(), 16384, 4096, owner.clone()) };
         let opaque = unsafe { SharedPage::from_mapping(pointer.cast(), owner.clone()) };

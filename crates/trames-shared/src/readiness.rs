@@ -548,7 +548,7 @@ mod tests {
     use super::*;
     #[test]
     fn hubless_native_interests_preserve_direction_and_drive_the_original_signal() {
-        use std::os::fd::AsFd;
+        use trames_platform::fd::AsFd;
         struct Caller;
         impl IoWake for Caller {
             fn wake_io(&self, _: &Arc<IoSignal>) {}
@@ -556,7 +556,7 @@ mod tests {
         let target: Arc<dyn IoWake> = Arc::new(Caller);
         for write in [false, true] {
             let signal = IoSignal::new(7, Arc::downgrade(&target));
-            let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (socket, mut peer) = trames_platform::unix_net::UnixStream::pair().unwrap();
             let subscription = IoSubscription::native_direction(
                 socket.as_fd().try_clone_to_owned().map(Into::into),
                 write,
@@ -632,8 +632,8 @@ mod tests {
                 assert!(error
                     .to_string()
                     .contains("original backend creation failure"));
-                let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
-                use std::os::fd::AsFd;
+                let (socket, _) = trames_platform::unix_net::UnixStream::pair().unwrap();
+                use trames_platform::fd::AsFd;
                 let subscription = IoSubscription::native(
                     socket.as_fd().try_clone_to_owned().map(Into::into),
                     &signal,

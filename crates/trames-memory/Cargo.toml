@@ -23,10 +23,14 @@ name = "memory-ownership-bench"
 required-features = ["bench-internals"]
 
 [dependencies]
+trames-platform = { path = "../trames-platform" }
 trames-execution = { path = "../trames-execution" }
 libc = "=0.2.190"
 parking_lot = "=0.12.5"
 trames-shared = { path = "../trames-shared" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Memory"] }
 
 [lints]
 workspace = true
