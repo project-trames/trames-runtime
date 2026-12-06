@@ -30,7 +30,7 @@ impl Chunk {
             libc::mmap(
                 std::ptr::null_mut(),
                 CHUNK + granule,
-                libc::PROT_NONE,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
                 0,
@@ -52,7 +52,12 @@ impl Chunk {
         let chunk = Self {
             base: NonNull::new(address as *mut u8).expect("non-null mmap"),
         };
-        chunk.protect(CODE, CHUNK - CODE, libc::PROT_READ | libc::PROT_WRITE)?;
+        // Seed one anonymous ancestry while this entire chunk is unpublished.
+        // On BTI kernels, first-writing separately split RW pages prevents
+        // adjacent RX publications from merging and consumes one VMA per batch.
+        // One demanded byte preserves sparse allocation; published pages still
+        // transition exactly once to RX|BTI and are never made writable again.
+        unsafe { chunk.base.as_ptr().write_volatile(0) };
         Ok(chunk)
     }
     fn protect(&self, offset: usize, len: usize, prot: i32) -> std::io::Result<()> {
@@ -703,6 +708,43 @@ unsafe fn invalidate_instruction(start: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bti_publication_pages_coalesce_and_remain_rx() {
+        let host = trames_memory::host_mapping_granule();
+        for granule in [host, 16384].into_iter().filter(|&g| g >= host) {
+            let cache = Cache {
+                granule,
+                ..Cache::default()
+            };
+            let mut retained = Vec::new();
+            for id in 1..=CODE / granule {
+                retained.push(cache.publish_batch(vec![sample(id as u64, false)]).unwrap());
+            }
+            let pool = cache.pool.lock().unwrap();
+            assert_eq!(pool.chunks, 1);
+            assert_eq!(pool.used, CODE);
+            let start = pool.tail.as_ref().unwrap().base.as_ptr() as usize;
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let code: Vec<_> = maps
+                .lines()
+                .filter(|line| {
+                    let (lo, hi) = line
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    let lo = usize::from_str_radix(lo, 16).unwrap();
+                    let hi = usize::from_str_radix(hi, 16).unwrap();
+                    lo < start + CODE && hi > start
+                })
+                .collect();
+            assert_eq!(code.len(), 1, "granule={granule}; BTI={}", bti_protection());
+            assert_eq!(code[0].split_whitespace().nth(1), Some("r-xp"));
+            assert_rx(retained.first().unwrap().entry);
+            assert_rx(retained.last().unwrap().entry);
+        }
+    }
     #[test]
     fn active_readers_do_not_acquire_the_publication_pool() {
         let cache = Cache::default();
