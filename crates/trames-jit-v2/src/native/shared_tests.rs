@@ -606,3 +606,48 @@ fn four_workers_keep_conditional_exclusive_windows_and_stack_spills_native() {
         true,
     );
 }
+
+#[test]
+fn resident_cross_page_pair_and_structure_reads_never_bail() {
+    for word in [
+        0xa9400801, 0x29400801, 0x69400801, 0xad407c1e, 0x6d407c1e, 0x2d407c1e, 0x4c40201e,
+        0x4c40801f,
+    ] {
+        let mut memory = memory(&[word, 0xd4000001]);
+        let granule = trames_memory::host_mapping_granule() as u64;
+        if granule > 4096 {
+            memory.map(0x24000, 16384, Permissions::RW).unwrap();
+        }
+        let address = 0x20000 + granule - 4;
+        memory.write(address, &[0x5b; 64]).unwrap();
+        let mut reference_memory = memory.clone();
+        let mut reference = trames_interpreter::Cpu::new(0x10000, 0x23ff0);
+        reference.set_x(0, address);
+        let expected = reference.run_slice(&mut reference_memory, 100);
+        assert!(matches!(expected, SliceOutcome::Syscall { .. }));
+        let mut registry = trames_memory::parallel::Registry::default();
+        Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::prepare_hardware_view(&mut view);
+        let mut cpu = Cpu::new(0x10000, 0x23ff0);
+        cpu.set_x(0, address);
+        let mut engine = super::super::Engine::default();
+        engine.set_statistics(true);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(
+            cpu.architectural_state(),
+            reference.architectural_state(),
+            "{word:08x}"
+        );
+        assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+        assert_eq!(engine.stats.fastmem_projections, 2, "{word:08x}");
+        let faults = engine.stats.fastmem_faults;
+        cpu.set_pc(0x10000);
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+        assert_eq!(engine.stats.fastmem_faults, faults, "resident {word:08x}");
+        assert_eq!(engine.stats.fallback_instructions, 0, "resident {word:08x}");
+    }
+}

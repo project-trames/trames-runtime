@@ -610,9 +610,12 @@ fn fault_source_index(pc: u64, block_start: u64) -> usize {
 }
 
 fn fetch_words(memory: &impl CpuMemory, pc: u64) -> Result<Vec<u32>, trames_memory::MemoryError> {
-    let mut words = Vec::with_capacity(64);
+    let mut words = Vec::with_capacity(80);
     let mut exclusive = None;
-    for i in 0..64 {
+    for i in 0..80 {
+        if i >= 64 && exclusive.is_none_or(|start| i >= start + 17) {
+            break;
+        }
         match memory.fetch_u32(pc.wrapping_add(i * 4)) {
             Ok(word) => {
                 words.push(word);
@@ -670,7 +673,7 @@ fn compile_batch_mode(
     // Bounded synchronous lookahead, with no compiler/service thread and no
     // code execution before publication. Unreached fetch faults are discarded.
     // Never precompile an unbounded run of zero/UDF/padding after a real block.
-    while batch.len() < 32 && fetched <= 512 - 64 {
+    while batch.len() < 32 && fetched <= 512 - 80 {
         let Some(pc) = pending.pop_front() else {
             break;
         };
@@ -859,6 +862,91 @@ mod tests {
             let successor = cache.get(pc, &fetch_words(&memory, pc).unwrap()).unwrap();
             assert_eq!(block.entry / granule, successor.entry / granule);
         }
+    }
+    #[test]
+    fn block_tail_extends_only_through_a_bounded_exclusive_window() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        for start in 50..64 {
+            let mut words = vec![0x91000084u32; start];
+            words.push(0xc85ffc01);
+            words.extend([0x91000084; 15]);
+            words.push(0xc802fc01);
+            words.push(0xd4000001);
+            let mut memory = Memory::default();
+            memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            for (i, word) in words.iter().enumerate() {
+                memory
+                    .write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+                    .unwrap();
+            }
+            memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+            let fetched = fetch_words(&memory, 0x1000).unwrap();
+            assert_eq!(fetched.len(), start + 17);
+            assert_eq!(fetched.last(), Some(&0xc802fc01));
+            let translation = emit::compile_execution(0x1000, &fetched, true, true);
+            assert_eq!(translation.translated, fetched.len());
+            assert!(fetched.len() <= 80);
+        }
+    }
+    #[test]
+    fn cold_vector_transfer_fault_restores_its_saved_lanes_and_stack() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        if trames_memory::host_mapping_granule() != PAGE_SIZE as usize {
+            return;
+        }
+        let source = vec![0xad400400, 0xd4000001]; // LDP q0,q1,[x0]
+        let mut translation = emit::compile(0x1000, &source);
+        // Deterministically pass the probe on page one, then fault the actual
+        // transfer on page two. This exercises its distinct recovery table row
+        // even on hosts that commit a first vector before the abort.
+        let probe = translation
+            .faults
+            .iter()
+            .find(|fault| {
+                translation.words[fault.instruction as usize / 4] & 0xffc003ff == 0x39400210
+            })
+            .unwrap()
+            .instruction as usize
+            / 4;
+        translation.words[probe] = 0x39400210;
+        let cache = code_cache::Cache::default();
+        let block = cache
+            .publish_batch(vec![code_cache::Compiled {
+                pc: 0x1000,
+                source,
+                translation,
+            }])
+            .unwrap();
+        let mut memory = Memory::default();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let mut arena = fastmem::Arena::new().unwrap();
+        arena.sync(&mut view);
+        assert!(arena.project(&mut view, 0x2000, false));
+        let mut state = Aarch64State::default();
+        state.registers[0] = 0x2ff0;
+        state.vectors[0] = 0x123456789abcdef;
+        state.vectors[1] = 0xfedcba987654321;
+        let original = state.vectors;
+        let mut context = Context {
+            gpr: state.registers.as_mut_ptr(),
+            vectors: state.vectors.as_mut_ptr(),
+            membase: arena.base().unwrap(),
+            pc: 0x1000,
+            leave: trames_jit2_leave as *const () as usize,
+            ensure_fp: trames_jit2_ensure_fp as *const () as usize,
+            ..Context::default()
+        };
+        unsafe {
+            trames_jit2_enter(&mut context, block.entry);
+        }
+        assert_eq!(context.exit, abi::MEMORY);
+        assert_eq!(context.pc, 0x1000);
+        assert_eq!(context.fault_instruction, 0xad400400);
+        assert_eq!(state.vectors, original);
     }
     #[test]
     fn assembly_entry_preserves_platform_x18_with_cold_guest_x18_and_fp() {

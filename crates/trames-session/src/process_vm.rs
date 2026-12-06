@@ -293,6 +293,8 @@ impl<C: Cpu> Kernel<C> {
     // task/mm/OFD resources. Never add guest checkpoint dispatch, task/deadline
     // scans, periodic retries or a fallback that stops every CPU here. Bind the
     // actual resource and its readiness when a new operation needs worker support.
+    // Demand-indexed physical interruption may return an occupied execution slot;
+    // this owner still never dispatches guest work or services its resources.
     pub(super) fn wait_source(
         &mut self,
         epoch: &crate::run_queue::Epoch<C>,
@@ -313,6 +315,9 @@ impl<C: Cpu> Kernel<C> {
             self.cohort_live_control(epoch, &[], io)?;
             if epoch.control.closing() {
                 break;
+            }
+            if let Some(deadline) = epoch.preemption_deadline() {
+                wait.until(deadline);
             }
             wait.wait().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
         }

@@ -30,6 +30,7 @@ trames-graphics = { path = "../trames-graphics" }
 workspace = true
 
 [dev-dependencies]
+trames-jit-v2 = { path = "../trames-jit-v2", features = ["native-aarch64"] }
 trames-wayland = { path = "../trames-wayland" }
 
 # Process conformance is compiled with the real interpreter by trames-core's

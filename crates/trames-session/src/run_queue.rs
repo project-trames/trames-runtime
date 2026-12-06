@@ -20,6 +20,7 @@ mod domains;
 #[cfg(all(test, trames_interpreter_conformance))]
 mod maintenance_tests;
 mod parked;
+mod preemption;
 pub(super) use delivery::{Delivered, Delivery};
 pub(super) use domains::{Checkpoint, Domain};
 
@@ -1279,6 +1280,7 @@ impl Stats {
 #[derive(Default)]
 struct Queues<C: Cpu> {
     ready: VecDeque<Box<Job<C>>>,
+    preemption: preemption::Slots,
     cpu_service_floor: u64,
     parked: parked::Parked<C>,
     members: BTreeSet<u32>,
@@ -1609,6 +1611,7 @@ impl<C: Cpu> Epoch<C> {
             wake &= wake - 1;
             self.slot_changed[slot].notify_one();
         }
+        self.wake_preemption();
         // This condition is for test/owner observers, never production workers.
         self.changed.notify_all();
         if let Some(Ok(events)) = self.host_events.get() {
@@ -1677,6 +1680,73 @@ impl<C: Cpu> Epoch<C> {
         self.activate_for(q, job.affinity());
         q.ready.push_back(job);
         self.refresh_ready(q);
+    }
+    pub fn bind_execution(
+        &self,
+        slot: usize,
+        began: Instant,
+        interrupt: Arc<dyn trames_engine::ExecutionInterrupt>,
+    ) {
+        if C::EXACT_INSTRUCTIONS {
+            return;
+        }
+        let mut q = self.queues.lock().unwrap();
+        q.preemption.bind(slot, began, interrupt);
+        self.wake_preemption();
+    }
+    pub fn unbind_execution(&self, slot: usize) {
+        if !C::EXACT_INSTRUCTIONS {
+            self.queues.lock().unwrap().preemption.unbind(slot);
+        }
+    }
+    fn wake_preemption(&self) {
+        if !C::EXACT_INSTRUCTIONS
+            && (self.ready_slots.load(Ordering::Relaxed) != 0
+                || self.next_deadline.load(Ordering::Relaxed) != u64::MAX
+                || self.timers.get().and_then(|t| t.next_deadline()).is_some()
+                || self.protocols.deadline().is_some())
+        {
+            self.control.notify_host();
+        }
+    }
+    /// Existing embedding wait requests physical CPU return only. Resource and
+    /// guest-task progress still run on the executor that returns its slot.
+    pub fn preemption_deadline(&self) -> Option<Instant> {
+        if C::EXACT_INSTRUCTIONS {
+            return None;
+        }
+        let ticks = self.next_deadline.load(Ordering::Relaxed);
+        let deadline = (ticks != u64::MAX)
+            .then(|| {
+                self.deadline_origin
+                    .checked_add(Duration::from_nanos(ticks))
+            })
+            .flatten()
+            .into_iter()
+            .chain(self.timers.get().and_then(|t| t.next_deadline()))
+            .chain(self.protocols.deadline())
+            .min();
+        if self.ready_slots.load(Ordering::Relaxed) == 0 && deadline.is_none() {
+            return None;
+        }
+        let mut q = self.queues.lock().unwrap();
+        let now = Instant::now();
+        let due = deadline.is_some_and(|at| at <= now);
+        let active = self.active_slots();
+        let all_busy = active != 0 && q.preemption.live() & active == active;
+        let ready: Vec<_> = q
+            .ready
+            .iter()
+            .map(|job| {
+                q.initial_slots
+                    .get(&job.work.pid)
+                    .map_or(job.affinity(), |slot| 1 << slot)
+            })
+            .collect();
+        let next = q.preemption.service(now, ready.into_iter(), active, due);
+        next.into_iter()
+            .chain(deadline.filter(|at| *at > now && all_busy))
+            .min()
     }
     pub fn should_yield(&self, slot: usize, began: Instant, progressed: bool) -> bool {
         // Handoff/retirement tests control scheduling explicitly; their result

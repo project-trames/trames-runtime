@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-06 Asia/Hong_Kong",
+  "base_runtime": "48747574d9438931d2bbab804c142a598d5eb768",
+  "source_sha256": {
+    "Cargo.lock": "673f886cf44deb140734521c42da4686e061873c326239fe23d9c06ecf18317d",
+    "crates/trames-jit-v2/src/native/emit.rs": "71a1edd4900645d80ef2c736648b7f763a2705d67ecd7f92b32fc1e2f65bf8b7",
+    "crates/trames-jit-v2/src/native/emit/atomic.rs": "6ac3e9609f5137300c634a37634ad7e55983771f59dab171160c6a95f42f1e99",
+    "crates/trames-jit-v2/src/native/flow.rs": "d3fe7685d5b4bc00877738d3f79e9a75dc7f80b5f977a746d2c6d994a8455bc3",
+    "crates/trames-jit-v2/src/native/mod.rs": "138ac48c2147865663b187b3436ca174e7a3aa5d5aa8e1ec2c49c8ba9c892af8",
+    "crates/trames-jit-v2/src/native/shared_tests.rs": "46754b2fb55afa1097f97f365be42ab9715fe2265ff4fc461aceee4f80af802c",
+    "crates/trames-jit-v2/tests/differential.rs": "3b51d64639f3e90524640bccdda97c330ac5d6be67cd571474b59352e459bf53",
+    "crates/trames-session/Cargo.toml": "58f2184c352571f995bf9ed8c89437d2c157e680d42696e6130be186dc4ef388",
+    "crates/trames-session/src/execution_control.rs": "aee062ffa7e5af6c20b3c17471f7cb2370cb1683bd6abe92081132930706f849",
+    "crates/trames-session/src/process_vm.rs": "99584b5caf493eaf1fbca91498fdd47f722b99d2a38df84f93610cefd1d8274b",
+    "crates/trames-session/src/run_queue.rs": "95ff5100d1d027503d211676a6837af03b9539915dfbbd99e9adb6431d15868b",
+    "crates/trames-session/src/run_queue/preemption.rs": "b21872f27f5327dd0de3d87fa3ff57866d93f141897619ab050cb175af9a9ce6",
+    "crates/trames-session/src/workers.rs": "f94973ca5bd84345cca3d903ae1ea6fa85f24e741d9c43e4d2d9a5504d9c5cbe",
+    "crates/trames-session/tests/preemption.rs": "f477bd5e6c6338bca40a9ed0bcd9d6b12971a9750bf12900d5f3a0920afddb58"
+  },
+  "validation": {
+    "linux_native_unit": 54,
+    "linux_differential": 52,
+    "linux_session_preemption": 5,
+    "linux_ignored_large_teardown": 1,
+    "apple_differential": 44,
+    "apple_session_preemption": 2,
+    "linux_clippy": "pass, JIT + Session all-targets -D warnings",
+    "apple_clippy": "pass, JIT + Session all-targets -D warnings",
+    "android_native_profile_check": "pass, JIT + Session, NDK 28.2 API 29",
+    "unchanged_memory_tests_reused": {
+      "linux": 394,
+      "apple": 384,
+      "receipt": "../jit-v2-scalability-20261206/receipt.json"
+    }
+  },
+  "benchmark": {
+    "status": "release build, full run pending",
+    "profile_fallbacks": false,
+    "syscall_trace": false,
+    "previous_runtime": "db2b651ab18f100b1748198403e9324792e9b194",
+    "previous_url": "https://browser.geekbench.com/v6/cpu/19564141",
+    "previous_single_core": 1344,
+    "previous_multi_core": 2591,
+    "previous_wall_seconds": 601.064
+  }
+}

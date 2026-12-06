@@ -23,6 +23,7 @@ struct Cold {
     reason: u64,
     retired: u64,
     link: bool,
+    poll: bool,
 }
 #[derive(Default)]
 pub struct Flow {
@@ -53,22 +54,27 @@ impl Flow {
             reason,
             retired: 0,
             link: false,
+            poll: false,
         });
         a.emit(0);
     }
     pub fn finish(&mut self, a: &mut Assembler) {
-        for cold in std::mem::take(&mut self.cold) {
-            a.patch_branch(cold.at, a.position(), cold.template, cold.bits, 5);
-            if let Some(pc) = cold.pc {
-                if cold.link {
-                    account(a, cold.retired);
-                    slot(a, self, pc, false);
+        // Backward side exits append their own yield stub. Drain those too;
+        // every placeholder must be resolved before executable publication.
+        while !self.cold.is_empty() {
+            for cold in std::mem::take(&mut self.cold) {
+                a.patch_branch(cold.at, a.position(), cold.template, cold.bits, 5);
+                if let Some(pc) = cold.pc {
+                    if cold.link {
+                        account(a, cold.retired);
+                        direct(a, self, pc, cold.poll);
+                    } else {
+                        exit(a, pc, cold.reason, cold.retired);
+                    }
                 } else {
-                    exit(a, pc, cold.reason, cold.retired);
+                    a.store(reg(16), reg(CTX), offset_of!(Context, pc));
+                    finish(a, cold.reason, 0);
                 }
-            } else {
-                a.store(reg(16), reg(CTX), offset_of!(Context, pc));
-                finish(a, cold.reason, 0);
             }
         }
     }
@@ -208,6 +214,7 @@ pub fn exclusive_branch(
         reason: abi::NEXT,
         retired,
         link: linked,
+        poll: target <= pc,
     });
     a.emit(0);
 }

@@ -1175,9 +1175,10 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     };
                                     if let Some(interrupt) = interrupt {
                                         if control_lease.as_ref().is_some_and(|lease|!lease.bind_interrupt(interrupt.clone()) || work.syscalls.as_ref().is_some_and(|s|s.frozen())) {maintenance=true;break SliceOutcome::Yield {instructions:0};}
-                                        if execution_guard.as_ref().is_some_and(|guard| !guard.bind_interrupt(interrupt)) {
+                                        if execution_guard.as_ref().is_some_and(|guard| !guard.bind_interrupt(interrupt.clone())) {
                                             yielded = true; break SliceOutcome::Yield { instructions: 0 };
                                         }
+                                        if let Some(epoch) = &epoch { epoch.bind_execution(index,began,interrupt); }
                                     }
                                     interrupt_prepared = true;
                                 }
@@ -1430,6 +1431,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     }
                                 }
                             }
+                            if !C::EXACT_INSTRUCTIONS && matches!(result,SliceOutcome::Yield {instructions:0}) {
+                                // A cooperative physical interrupt is latched in
+                                // this assignment. Requeue to obtain a fresh token.
+                                yielded=true; break result;
+                            }
                             if inline_continue { continue; }
                             if !stepping && !work.control.precise_budget()
                                 && matches!(result, SliceOutcome::Yield { instructions } if instructions != 0)
@@ -1449,6 +1455,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                         }
                     }))
                     .ok();
+                    if let Some(epoch) = &epoch { epoch.unbind_execution(index); }
                     C::finish_execution(&mut engine);
                     let work = &mut job.work;
                     if let Some(epoch) = epoch.as_ref().filter(|_|thread_exit.is_none() && !memory_policy_checkpoint) {

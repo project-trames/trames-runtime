@@ -44,10 +44,17 @@ struct MemorySite {
     instruction: usize,
     instruction_count: usize,
     restore_atomic_frame: bool,
+    cross: Option<CrossLoad>,
     bounds: Option<(usize, u8)>,
     split: Option<usize>,
     pc: u64,
     retired: u64,
+}
+struct CrossLoad {
+    branch: usize,
+    offset: i64,
+    width: u32,
+    vectors: Vec<u8>,
 }
 mod atomic;
 mod system_ops;
@@ -279,7 +286,53 @@ fn compile_loop(
             a.patch_branch(bounds, a.position(), 0xb5000000 | register as u32, 19, 5);
             exit(&mut a, site.pc, abi::BAIL, site.retired);
         }
+        if let Some(cross) = site.cross {
+            a.patch_branch(cross.branch, a.position(), 0x37600010, 14, 5);
+            let frame = cross.vectors.len() as u32 * 16;
+            a.emit(0xd10003ff | (frame << 10));
+            for (i, &vector) in cross.vectors.iter().enumerate() {
+                a.emit(0x3d8003e0 | ((i as u32) << 10) | vector as u32);
+            }
+            if cross.offset == 0 {
+                a.mov(reg(16), reg(30));
+            } else {
+                a.emit(
+                    (if cross.offset < 0 {
+                        0xd1000000
+                    } else {
+                        0x91000000
+                    }) | ((cross.offset.unsigned_abs() as u32) << 10)
+                        | (30 << 5)
+                        | 16,
+                );
+            }
+            let probe = a.position();
+            a.emit(0x39400210 | ((cross.width - 1) << 10)); // LDRB w16,[x16,#end]
+            let transfer = a.position();
+            a.emit(a.words[site.instruction]);
+            a.emit(0x910003ff | (frame << 10));
+            let resume = a.position();
+            a.emit(0);
+            a.patch_branch(resume, site.instruction + 1, 0x14000000, 26, 0);
+            let recovery = a.position();
+            a.landing();
+            a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
+            for (i, &vector) in cross.vectors.iter().enumerate() {
+                a.emit(0x3dc003e0 | ((i as u32) << 10) | vector as u32);
+            }
+            a.emit(0x910003ff | (frame << 10));
+            a.constant(reg(17), word as u64);
+            a.store(reg(17), reg(CTX), offset_of!(Context, fault_instruction));
+            exit(&mut a, site.pc, abi::MEMORY, site.retired);
+            for at in [probe, transfer] {
+                faults.push(trames_memory::FastmemFault {
+                    instruction: (at * 4) as u32,
+                    recovery: (recovery * 4) as u32,
+                });
+            }
+        }
     }
+    faults.sort_unstable_by_key(|fault| fault.instruction);
     super::flow::append_misses(&mut a, &mut links);
     Translation {
         words: a.words,
@@ -559,7 +612,28 @@ impl MemoryOp {
         if !self.vector && self.write && (12..=18).contains(&rt) {
             a.load(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
-        let bounds = if cache.base == Some(self.rn) {
+        let bounds = self.prepare_base(a, cache);
+        let instruction = a.position();
+        a.emit((self.word & !1023) | (30 << 5) | host_rt as u32);
+        if !self.vector && !self.write && rt as usize == self.rn && rt != 31 {
+            cache.base = None;
+        }
+        if !self.vector && !self.write && (12..=18).contains(&rt) {
+            a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
+        }
+        MemorySite {
+            instruction,
+            instruction_count: 1,
+            restore_atomic_frame: false,
+            cross: None,
+            bounds,
+            split: None,
+            pc,
+            retired,
+        }
+    }
+    fn prepare_base(self, a: &mut Assembler, cache: &mut BaseCache) -> Option<(usize, u8)> {
+        if cache.base == Some(self.rn) {
             None
         } else {
             let rn = read(a, self.rn as u8, true, 30);
@@ -586,23 +660,6 @@ impl MemoryOp {
             cache.base = Some(self.rn);
             cache.arena_prefix = true;
             Some((bounds, 16))
-        };
-        let instruction = a.position();
-        a.emit((self.word & !1023) | (30 << 5) | host_rt as u32);
-        if !self.vector && !self.write && rt as usize == self.rn && rt != 31 {
-            cache.base = None;
-        }
-        if !self.vector && !self.write && (12..=18).contains(&rt) {
-            a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
-        }
-        MemorySite {
-            instruction,
-            instruction_count: 1,
-            restore_atomic_frame: false,
-            bounds,
-            split: None,
-            pc,
-            retired,
         }
     }
     fn emit_literal(
@@ -648,6 +705,7 @@ impl MemoryOp {
             instruction,
             instruction_count: 1,
             restore_atomic_frame: false,
+            cross: None,
             bounds,
             split: None,
             pc,
@@ -725,6 +783,7 @@ impl MemoryOp {
             instruction,
             instruction_count: 1,
             restore_atomic_frame: false,
+            cross: None,
             bounds: Some((bounds, 30)),
             split: None,
             pc,
@@ -778,6 +837,7 @@ impl MemoryOp {
             instruction,
             instruction_count: 4,
             restore_atomic_frame: false,
+            cross: None,
             bounds: Some((bounds, 16)),
             split: None,
             pc,
@@ -791,19 +851,32 @@ impl MemoryOp {
         retired: u64,
         cache: &mut BaseCache,
     ) -> MemorySite {
-        *cache = BaseCache::default();
-        let rn = read(a, self.rn as u8, true, 30);
-        a.extract(
-            reg(16),
-            reg(rn),
-            super::fastmem::ARENA_BITS,
-            56 - super::fastmem::ARENA_BITS,
-        );
-        let bounds = a.position();
-        a.emit(0);
-        let split = (self.offset > 1).then(|| pair_boundary(a, rn, 0, self.offset as u32));
-        a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
-        a.add(reg(30), reg(27), reg(16));
+        if self.writeback {
+            *cache = BaseCache::default();
+        }
+        let bounds = self.prepare_base(a, cache);
+        let split = (self.offset > 1).then(|| pair_boundary(a, 30, 0, self.offset as u32));
+        let cross = if !self.write {
+            let vectors = if self.word & 0xbf000000 == 0x0d000000 {
+                ((((self.word >> 13) & 1) << 1) | ((self.word >> 21) & 1)) + 1
+            } else {
+                match (self.word >> 12) & 15 {
+                    7 => 1,
+                    10 | 8 => 2,
+                    6 | 4 => 3,
+                    2 | 0 => 4,
+                    _ => unreachable!(),
+                }
+            };
+            split.map(|branch| CrossLoad {
+                branch,
+                offset: 0,
+                width: self.offset as u32,
+                vectors: (0..vectors).map(|i| ((self.word + i) & 31) as u8).collect(),
+            })
+        } else {
+            None
+        };
         let instruction = a.position();
         a.emit((self.word & !0x009f03e0) | (30 << 5)); // Native non-writeback structure transfer.
         if self.writeback {
@@ -822,12 +895,16 @@ impl MemoryOp {
                 a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
             }
         }
+        if self.writeback {
+            *cache = BaseCache::default();
+        }
         MemorySite {
             instruction,
             instruction_count: 1,
             restore_atomic_frame: false,
-            bounds: Some((bounds, 16)),
-            split,
+            cross,
+            bounds,
+            split: if self.write { split } else { None },
             pc,
             retired,
         }
@@ -839,30 +916,29 @@ impl MemoryOp {
         retired: u64,
         cache: &mut BaseCache,
     ) -> MemorySite {
-        *cache = BaseCache::default();
-        let rn = read(a, self.rn as u8, true, 30);
-        a.extract(
-            reg(16),
-            reg(rn),
-            super::fastmem::ARENA_BITS,
-            56 - super::fastmem::ARENA_BITS,
-        );
-        let bounds = a.position();
-        a.emit(0);
-        let split = pair_boundary(
-            a,
-            rn,
-            if self.post { 0 } else { self.offset },
-            (if self.vector {
-                4 << (self.word >> 30)
-            } else if self.word >> 30 == 2 {
-                8
-            } else {
-                4
-            }) * 2,
-        );
-        a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
-        a.add(reg(30), reg(27), reg(16));
+        if self.writeback {
+            *cache = BaseCache::default();
+        }
+        let bounds = self.prepare_base(a, cache);
+        let offset = if self.post { 0 } else { self.offset };
+        let width = (if self.vector {
+            4 << (self.word >> 30)
+        } else if self.word >> 30 == 2 {
+            8
+        } else {
+            4
+        }) * 2;
+        let split = (self.write || self.vector).then(|| pair_boundary(a, 30, offset, width));
+        let cross = if !self.write && self.vector {
+            split.map(|branch| CrossLoad {
+                branch,
+                offset,
+                width,
+                vectors: vec![(self.word & 31) as u8, ((self.word >> 10) & 31) as u8],
+            })
+        } else {
+            None
+        };
         let rt = (self.word & 31) as u8;
         let rt2 = ((self.word >> 10) & 31) as u8;
         let (first, second) = if self.vector {
@@ -906,12 +982,19 @@ impl MemoryOp {
                 a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
             }
         }
+        if self.writeback {
+            *cache = BaseCache::default();
+        } else if !self.write && !self.vector && (self.rn == rt as usize || self.rn == rt2 as usize)
+        {
+            cache.base = None;
+        }
         MemorySite {
             instruction,
             instruction_count: 1,
             restore_atomic_frame: false,
-            bounds: Some((bounds, 16)),
-            split: Some(split),
+            cross,
+            bounds,
+            split: if self.write { split } else { None },
             pc,
             retired,
         }
@@ -1416,6 +1499,27 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_writeback_pairs_reuse_the_original_stack_base_proof() {
+        let mut assembler = Assembler::new();
+        let mut cache = BaseCache::default();
+        let first =
+            MemoryOp::decode(0xa90007e0)
+                .unwrap()
+                .emit(&mut assembler, 0x1000, 0, &mut cache);
+        let second =
+            MemoryOp::decode(0xa90137ec)
+                .unwrap()
+                .emit(&mut assembler, 0x1004, 1, &mut cache);
+        let third =
+            MemoryOp::decode(0xad0207e0)
+                .unwrap()
+                .emit(&mut assembler, 0x1008, 2, &mut cache);
+        assert!(first.bounds.is_some());
+        assert!(second.bounds.is_none());
+        assert!(third.bounds.is_none());
+        assert_eq!(cache.base, Some(31));
+    }
     #[test]
     fn single_structure_selector_space_matches_reference_admission() {
         use trames_engine::{CpuFault, SliceOutcome};

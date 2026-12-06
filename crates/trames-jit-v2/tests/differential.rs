@@ -1700,3 +1700,56 @@ fn ras_sentinel_reenters_warm_ibtc_after_syscall_without_register_exit() {
         }
     }
 }
+
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn exclusive_backward_side_exit_honors_stop_without_hot_counter() {
+    use std::time::{Duration, Instant};
+    let mut memory = memory(&[0x52800029, 0x885ffc08, 0x35ffffc8, 0x880afc09, 0xd4000001]);
+    memory.write_array(0x2000, 1u32.to_le_bytes()).unwrap();
+    let mut cpu = Cpu::new(0x1000, 0x2ff0);
+    cpu.set_x(0, 0x2000);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    let interrupt = Cpu::begin_execution(&mut engine).unwrap().unwrap();
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        interrupt.request_exit();
+    });
+    let start = Instant::now();
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut memory, u64::MAX),
+        SliceOutcome::Yield { instructions: 0 }
+    ));
+    thread.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(engine.stats.fallback_instructions, 0);
+    assert_eq!(cpu.pc(), 0x1000);
+}
+
+#[test]
+fn consecutive_stack_pairs_and_loaded_base_aliases_preserve_full_state() {
+    // Several no-writeback pairs share SP; pre/post-index forms and a load
+    // overwriting its own address register must invalidate the carried proof.
+    compare_with_data(
+        &[
+            0xa90007e0, 0xa90137ec, 0xad0207e0, 0xad030fe2, 0xa94007e0, 0xa94137ec, 0xad4207e0,
+            0xad430fe2, 0xd4000001,
+        ],
+        &Aarch64State {
+            sp: 0x2400,
+            ..initial()
+        },
+        100,
+        true,
+    );
+    for base in [0x2400u64, 0x2ff0, 0x4000] {
+        let mut state = initial();
+        state.registers[0] = base;
+        compare_with_data(&[0xa9400400, 0xf9400002, 0xd4000001], &state, 100, true);
+    }
+}

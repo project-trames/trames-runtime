@@ -308,6 +308,7 @@ pub struct Context {
     cbnz w17, .Lyield_stub
     ```
     当前实现由同一个 `Arc<Stop>` 分配持有 worker 私有 `UnsafeCell<Context>` 与其后的 `AtomicU32`。x28 指向分配起点；异步 interrupt 只接触独立原子字段，绝不取得 Context 的可变引用。合作结果的 instruction count 为 0，不能当成精确退休数。有限预算/显式 deadline 的开发入口仍使用单独的计数编译模式；切换模式会清理代码缓存和 IBTC。
+  - Session 在现有 host wait 上跟踪排队需求与实际 deadline。合作 backend 的 assignment 绑定既有 interrupt；有 eligible ready 任务且对应槽位超过 250 µs 时，仅请求满足该需求所需的忙槽位退出。空闲槽位和已请求返回的槽位优先覆盖需求；无排队／deadline 时不设置周期量子。deadline 到期且所有槽位忙时返回一个执行槽位，由原 worker 处理资源。该机制不向生成代码加入计数、时钟读取或新线程；零计数的物理 Yield 必须重新排队并取得新 interrupt token。
   - 外部 `ExecutionInterrupt` 触发中断、定时器到期或信号投递时，仅执行一次 `stop_flag.store(1, Ordering::Release)`（纳秒级，零系统调用，零跨核 IPI）。
 - **精确模式（`run()` / `run_scheduled(..., precise = true)` / `set_single_step(true)`）**：
   - 直接委托 `trames_jit_v2::Cpu` 内置的 `trames_interpreter::Cpu` 执行，保证与现有精确指令预算测试、ptrace 单步和 debugger 100% 兼容，同时让 JIT 编译器彻底摆脱精确计数分支的污染。
@@ -574,7 +575,7 @@ chunk：发布只复制根指针表和改动的页组／源字集合，避免池
 
 AdvSIMD 单结构访存（lane LD/ST1..4、LD1R..LD4R）按完整编码族验证并复用已有
 structure 访存路径；仅重写地址 GPR，原样执行向量操作。写回在成功访存后更新 guest
-基址，跨页仍保留原有精确故障路径；1-byte 传输不发射不可能触发的跨页检查。
+基址。整数 LDP 用 scratch 暂存完整结果后更新 guest，无需跨页 Bail；向量 LDP／LD1..4 跨页冷端探测末字节后原生传输，并注册探测与实际传输各自的恢复表项。冷端仅保存受影响 Q 寄存器，在探测后并发 revoke 导致传输 fault 时恢复原值与宿主栈。跨页 store 仍沿既有检查边界处理部分写；1-byte 传输不发射跨页检查。非写回 pair／structure 复用已验证基址，写回或整数 load 覆盖基址时撤销该证明。
 
 2026-12-06 并发与冷边修正：VM 强所有权归原 guest Memory／执行快照，fork 重新准备，
 worker 结束 assignment 时释放 Arena／Cache 强引用，仅保留 VM／代码代 Weak 与私有
@@ -584,7 +585,7 @@ IBTC；源页证明也仅保留弱页身份和证明数值，不钉住已退出�
 读投影升级同一物理分配的写权限时原地 mprotect，不先 PROT_NONE 再重建别名。
 
 LL/SC 编译可跨至多 16 个后继指令查找配对 SC，允许跳出窗口的条件分支和普通访存，
-不在窗口内调用 FP helper；未证明的序列仍交给既有软件 monitor。LDXP/STXP 与宿主
+不在窗口内调用 FP helper；未证明的序列仍交给既有软件 monitor。常规 64 条 fetch 在块尾出现 LR 时最多延至第 80 条以容纳完整窗口；跳出窗口的后向冷分支也必须检查 stop，前向出口不新增热检查。LDXP/STXP 与宿主
 LSE CASP 原样执行并重写整数槽位，常见组合不借用额外宿主寄存器；少数 CASP 组合
 使用同时覆盖正常／故障恢复的 64B 局部帧。检查型原子／acquire／release 使用同一
 region 所有权内的裸指针 ARM 指令，不构造 guest 切片、不撤销硬件别名。

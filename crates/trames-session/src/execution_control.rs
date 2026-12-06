@@ -58,6 +58,11 @@ impl Control {
     pub(crate) fn bind_host(&self, wake: std::sync::Arc<trames_linux::HostWake>) {
         let _ = self.wake.set(wake);
     }
+    pub(crate) fn notify_host(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake.notify();
+        }
+    }
     pub(crate) fn close(&self, reason: End) {
         let _ = self
             .phase
