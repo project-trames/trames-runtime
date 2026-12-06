@@ -911,6 +911,11 @@ impl Gateway {
                 return;
             }
         };
+        #[cfg(windows)]
+        let q = dns::Question {
+            tcp: matches!(to, ReplyTo::Tcp { .. }),
+            ..q
+        };
         let local = if q.name == "gateway.trames" {
             Some(vec![v4(1).into(), v6(1).into()])
         } else if q.name == "localhost" {

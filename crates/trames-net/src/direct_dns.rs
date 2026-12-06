@@ -85,6 +85,11 @@ impl Service {
                 return Ok(());
             }
         };
+        #[cfg(windows)]
+        let question = dns::Question {
+            tcp: endpoint.stream,
+            ..question
+        };
         // localhost must not leak to an upstream public resolver.
         if question.name == "localhost" && !matches!(question.kind, 1 | 28) {
             admission.reply(dns::answer(packet, &[], 0, 512));

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+pub mod dns;
 pub mod fd;
 pub mod fs;
 mod memory;
 mod native_pipe;
+pub mod network;
 mod peer_close;
 pub mod unix_net;
 pub use native_pipe::NativePipe;

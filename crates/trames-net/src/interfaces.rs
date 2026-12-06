@@ -3,12 +3,14 @@
 //! getifaddrs owns the list and sockaddr allocations until freeifaddrs. Nothing
 //! from this list escapes as a pointer or changes host interface configuration.
 use crate::NetworkInfo;
+#[cfg(unix)]
 use nix::libc;
-use std::{
-    ffi::CStr,
-    net::{Ipv4Addr, Ipv6Addr},
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
+#[cfg(unix)]
+use std::ffi::CStr;
+
+#[cfg(unix)]
 pub(crate) fn primary() -> Option<NetworkInfo> {
     let mut head = std::ptr::null_mut();
     // SAFETY: libc initializes head; a successful call owns a finite linked list.
@@ -100,6 +102,35 @@ pub(crate) fn primary() -> Option<NetworkInfo> {
         if let Some((ip, prefix)) = v6 {
             info.ipv6 = *ip;
             info.prefix6 = *prefix;
+        }
+    }
+    Some(info)
+}
+
+#[cfg(windows)]
+pub(crate) fn primary() -> Option<NetworkInfo> {
+    let interface = trames_platform::network::primary_interface().ok()??;
+    let mut info = NetworkInfo {
+        id: 0,
+        ipv4: Ipv4Addr::UNSPECIFIED,
+        ipv6: Ipv6Addr::UNSPECIFIED,
+        gateway4: Ipv4Addr::UNSPECIFIED,
+        gateway6: Ipv6Addr::UNSPECIFIED,
+        prefix4: 0,
+        prefix6: 0,
+        mtu: interface.mtu,
+    };
+    for (address, prefix) in interface.addresses {
+        match address {
+            std::net::IpAddr::V4(ip) if info.ipv4.is_unspecified() => {
+                info.ipv4 = ip;
+                info.prefix4 = prefix;
+            }
+            std::net::IpAddr::V6(ip) if info.ipv6.is_unspecified() => {
+                info.ipv6 = ip;
+                info.prefix6 = prefix;
+            }
+            _ => {}
         }
     }
     Some(info)

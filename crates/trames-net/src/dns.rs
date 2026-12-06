@@ -7,6 +7,8 @@ pub(crate) struct Question {
     pub packet: Vec<u8>,
     pub name: String,
     pub kind: u16,
+    #[cfg(windows)]
+    pub tcp: bool,
 }
 pub(crate) struct Resolver {
     jobs: Option<mpsc::SyncSender<Job>>,
@@ -38,9 +40,11 @@ impl Response {
         }
     }
 }
+#[cfg(unix)]
 unsafe extern "C" {
     fn trames_dns_send(query: *const u8, query_len: i32, reply: *mut u8, reply_len: i32) -> i32;
 }
+#[cfg(unix)]
 fn resolve_records(question: &Question) -> Response {
     let mut packet = vec![0; 65535];
     // SAFETY: C receives only bounded, owned wire buffers on this DNS worker.
@@ -67,6 +71,7 @@ fn resolve_records(question: &Question) -> Response {
 // Resolve only the requested family. An A query must not wait for an unrelated
 // AAAA timeout in the host resolver (and vice versa). The blocking call remains
 // on the two bounded workers; guest memory/pointers never enter this API.
+#[cfg(unix)]
 fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
     use nix::libc;
     let Ok(name) = std::ffi::CString::new(name) else {
@@ -118,6 +123,37 @@ fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
         cursor = node.ai_next;
     }
     (out, 0)
+}
+#[cfg(windows)]
+fn resolve_records(question: &Question) -> Response {
+    match trames_platform::dns::query_wire(
+        &question.packet,
+        std::time::Duration::from_secs(3),
+        question.tcp,
+    ) {
+        Ok(packet)
+            if packet.len() >= 12
+                && packet[..2] == question.packet[..2]
+                && packet[2] & 0x80 != 0 =>
+        {
+            Response::Wire(packet)
+        }
+        _ => Response::Addresses(Vec::new(), 2),
+    }
+}
+#[cfg(windows)]
+fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
+    match trames_platform::dns::resolve_host(name, kind == 28) {
+        Ok(addresses) => (addresses, 0),
+        Err(error) => (
+            Vec::new(),
+            if matches!(error.raw_os_error(), Some(11001 | 11004)) {
+                3
+            } else {
+                2
+            },
+        ),
+    }
 }
 impl Resolver {
     pub fn new() -> Self {
@@ -245,7 +281,16 @@ fn parse_question(packet: &[u8]) -> std::result::Result<(Question, u16), u8> {
     // actual bytes; an EDNS OPT trailer must not leave ARCOUNT=1 without data.
     let mut packet = packet[..cursor].to_vec();
     packet[6..12].fill(0);
-    Ok((Question { packet, name, kind }, class))
+    Ok((
+        Question {
+            packet,
+            name,
+            kind,
+            #[cfg(windows)]
+            tcp: false,
+        },
+        class,
+    ))
 }
 pub(crate) fn answer(q: &[u8], addresses: &[IpAddr], code: u8, limit: usize) -> Vec<u8> {
     let question = parse_question(q).ok().map(|(question, _)| question);
