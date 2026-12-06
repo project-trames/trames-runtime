@@ -27,8 +27,13 @@ fn main() {
         .unwrap();
     assert!(sysroot.status.success());
     let host = env::var("HOST").unwrap();
+    let lld_name = if host.contains("windows") {
+        "rust-lld.exe"
+    } else {
+        "rust-lld"
+    };
     let lld = PathBuf::from(String::from_utf8(sysroot.stdout).unwrap().trim())
-        .join(format!("lib/rustlib/{host}/bin/rust-lld"));
+        .join(format!("lib/rustlib/{host}/bin/{lld_name}"));
     let clang = env::var_os("TRAMES_X86_CLANG").unwrap_or_else(|| "clang".into());
     run(Command::new(clang)
         .args(["--target=x86_64-linux-gnu", "-c", "src/monitor.S", "-o"])
