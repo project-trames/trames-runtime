@@ -3,7 +3,13 @@
 //! addresses, flags and errno numbers are translated explicitly.
 use crate::direct_dns;
 use crate::shared_state::{Cell, State as SharedState};
+#[cfg(unix)]
 use nix::libc;
+#[cfg(windows)]
+mod host_windows;
+#[cfg(windows)]
+use host_windows::{libc, poll, HostErrno, PollFd, PollFlags, PollTimeout};
+use trames_platform::fd::{AsFd, BorrowedFd};
 mod control;
 mod direct;
 mod state;
@@ -18,16 +24,31 @@ pub use direct::{DirectTcp, TcpPoll};
 use endpoint::Endpoint;
 pub use endpoint::TcpLease;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 #[path = "native_events.rs"]
 mod edge;
+#[cfg(windows)]
+#[path = "native_events_windows.rs"]
+mod edge;
+#[cfg(unix)]
 #[path = "native_pktinfo.rs"]
+mod pktinfo;
+#[cfg(windows)]
+#[path = "native_pktinfo_windows.rs"]
 mod pktinfo;
 #[cfg(target_os = "linux")]
 #[path = "native_udp_errors.rs"]
 mod udp_errors;
-use std::os::fd::AsRawFd;
+use trames_platform::fd::AsRawFd;
+#[cfg(unix)]
 #[path = "native_icmp.rs"]
 mod icmp;
+#[cfg(windows)]
+#[path = "native_icmp_windows.rs"]
+mod icmp;
+#[path = "native_icmp_common.rs"]
+mod icmp_common;
+#[cfg(unix)]
 use nix::{
     errno::Errno as HostErrno,
     poll::{poll, PollFd, PollFlags, PollTimeout},
@@ -36,7 +57,6 @@ use socket2::{Domain, Protocol, SockAddr, SockRef, Socket as RawNativeSocket, Tc
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpStream, UdpSocket},
-    os::fd::{AsFd, BorrowedFd},
     time::{Duration, Instant},
 };
 
@@ -71,7 +91,7 @@ pub enum NetworkMode {
 /// No guest descriptor number is used as a host descriptor.
 pub fn wait_with_fds(
     sockets: &[(Arc<Socket>, u16)],
-    extra: &[std::os::fd::BorrowedFd<'_>],
+    extra: &[trames_platform::fd::BorrowedFd<'_>],
     timeout: Duration,
 ) -> Result<()> {
     let notifications: Vec<_> = sockets
@@ -242,8 +262,22 @@ impl Network {
             _ => return Err(NetError(94)),
         };
         let reservation = self.reserve()?;
+        #[cfg(windows)]
+        if matches!(native_protocol, Protocol::ICMPV4 | Protocol::ICMPV6) {
+            return Ok(PreparedSocket {
+                native: Endpoint::transport(
+                    NativeSocket::Echo(icmp::Transport::new(family)?),
+                    reservation,
+                    Connection::Idle,
+                ),
+                network: self.clone(),
+                family,
+                kind: if kind == 3 { 4 } else { 3 },
+            });
+        }
         let native = RawNativeSocket::new(domain, ty, Some(native_protocol)).map_err(from_io)?;
         configure(&native)?;
+        #[cfg(unix)]
         if kind == 3 {
             icmp::configure(&native, family)?;
         }
@@ -352,16 +386,38 @@ enum Connection {
     Listening,
     Failed(u32),
 }
+#[cfg(unix)]
+type HostUdp = UdpSocket;
+#[cfg(windows)]
+type HostUdp = Arc<UdpSocket>;
 enum NativeSocket {
     Tcp(TcpStream),
-    Udp(UdpSocket),
+    Udp(HostUdp),
+    #[cfg(windows)]
+    Echo(icmp::Transport),
 }
 impl NativeSocket {
-    fn control(&self) -> SockRef<'_> {
-        match self {
-            Self::Tcp(socket) => SockRef::from(socket),
-            Self::Udp(socket) => SockRef::from(socket),
+    fn udp(native: RawNativeSocket) -> Self {
+        let socket: UdpSocket = native.into();
+        #[cfg(unix)]
+        {
+            Self::Udp(socket)
         }
+        #[cfg(windows)]
+        {
+            Self::Udp(Arc::new(socket))
+        }
+    }
+    fn control(&self) -> Result<SockRef<'_>> {
+        Ok(match self {
+            Self::Tcp(socket) => SockRef::from(socket),
+            #[cfg(unix)]
+            Self::Udp(socket) => SockRef::from(socket),
+            #[cfg(windows)]
+            Self::Udp(socket) => SockRef::from(socket.as_ref()),
+            #[cfg(windows)]
+            Self::Echo(_) => return Err(NetError(95)),
+        })
     }
 }
 impl AsFd for NativeSocket {
@@ -369,6 +425,8 @@ impl AsFd for NativeSocket {
         match self {
             Self::Tcp(socket) => socket.as_fd(),
             Self::Udp(socket) => socket.as_fd(),
+            #[cfg(windows)]
+            Self::Echo(socket) => socket.as_fd(),
         }
     }
 }
@@ -416,7 +474,7 @@ pub struct Received {
     pub truncated: bool,
 }
 impl Socket {
-    pub(crate) fn wait_event_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+    pub(crate) fn wait_event_fd(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
         self.native.poll_event_fd()
     }
     pub fn poll_epoch(&self) -> Option<[u64; 2]> {
@@ -467,7 +525,7 @@ impl Socket {
         let peer = unmapped(peer);
         if local.port() == 0 && matches!(self.kind, 1 | 2) {
             self.native
-                .control()
+                .control()?
                 .bind(
                     &SocketAddr::new(
                         if self.family == 2 {
@@ -565,7 +623,7 @@ impl Socket {
         if let std::collections::btree_map::Entry::Vacant(entry) = endpoints.entry(address) {
             if self.local_addr()?.port() == 0 {
                 self.native
-                    .control()
+                    .control()?
                     .bind(
                         &SocketAddr::from((
                             if self.kind == 1 {
@@ -618,29 +676,46 @@ impl Socket {
         if self.dns_peer.get() {
             return Ok(0);
         }
-        let fd = self.native.as_fd().as_raw_fd();
-        let mut bytes: libc::c_int = 0;
-        // Darwin FIONREAD includes the entire record queue and its overhead.
-        // SO_NREAD returns the first datagram length. Linux FIONREAD does too.
-        #[cfg(target_vendor = "apple")]
-        let result = {
-            let mut len = std::mem::size_of_val(&bytes) as libc::socklen_t;
-            unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_NREAD,
-                    (&mut bytes as *mut libc::c_int).cast(),
-                    &mut len,
-                )
+        #[cfg(windows)]
+        {
+            // Winsock FIONREAD returns the total record queue. Query one whole
+            // original datagram without consuming it, including an empty one.
+            let NativeSocket::Udp(socket) = &self.native.socket else {
+                return Err(NetError(25));
+            };
+            let mut bytes = vec![0; 65536];
+            match socket.peek_from(&mut bytes) {
+                Ok((length, _)) => Ok(length),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                Err(error) => Err(from_io(error)),
             }
-        };
-        #[cfg(not(target_vendor = "apple"))]
-        let result = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) };
-        if result == -1 {
-            return Err(from_io(std::io::Error::last_os_error()));
         }
-        Ok(bytes.max(0) as usize)
+        #[cfg(unix)]
+        {
+            let fd = self.native.as_fd().as_raw_fd();
+            let mut bytes: libc::c_int = 0;
+            // Darwin FIONREAD includes the entire record queue and its overhead.
+            // SO_NREAD returns the first datagram length. Linux FIONREAD does too.
+            #[cfg(target_vendor = "apple")]
+            let result = {
+                let mut len = std::mem::size_of_val(&bytes) as libc::socklen_t;
+                unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_NREAD,
+                        (&mut bytes as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                }
+            };
+            #[cfg(not(target_vendor = "apple"))]
+            let result = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) };
+            if result == -1 {
+                return Err(from_io(std::io::Error::last_os_error()));
+            }
+            Ok(bytes.max(0) as usize)
+        }
     }
     pub fn at_mark(&self) -> Result<bool> {
         #[cfg(target_vendor = "apple")]
@@ -652,6 +727,10 @@ impl Socket {
         self.native.host_at_mark()
     }
     pub fn tcp_readable_bytes(&self) -> Result<usize> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            return Ok(echo.next_len());
+        }
         if self.native.state.connection() == Connection::Listening {
             return Err(NetError(22));
         }
@@ -726,7 +805,11 @@ impl Socket {
         }
         let native = self.address(address)?;
         self.network.binding(address, self.kind)?;
-        self.native.control().bind(&native).map_err(from_io)
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            return echo.bind(address);
+        }
+        self.native.control()?.bind(&native).map_err(from_io)
     }
     pub fn listen(&self, backlog: u32) -> Result<()> {
         if self.kind != 1 {
@@ -742,7 +825,7 @@ impl Socket {
         }
         self.network.binding(local, self.kind)?;
         self.native
-            .control()
+            .control()?
             .listen(backlog.min(128) as i32)
             .map_err(from_io)?;
         self.native.state.set_connection(Connection::Listening);
@@ -753,7 +836,7 @@ impl Socket {
             return Err(NetError(22));
         }
         let reservation = self.network.reserve()?;
-        let (native, peer) = self.native.control().accept().map_err(from_io)?;
+        let (native, peer) = self.native.control()?.accept().map_err(from_io)?;
         configure(&native)?;
         let peer = peer.as_socket().ok_or(NetError(5))?;
         let mut accepted =
@@ -774,6 +857,12 @@ impl Socket {
     pub fn connect(&self, address: SocketAddr) -> Result<()> {
         let native = self.address(address)?;
         self.network.destination(address)?;
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            echo.connect(address);
+            self.native.state.set_connection(Connection::Connected);
+            return Ok(());
+        }
         if self.kind == 1 {
             match self.native.state.connection() {
                 Connection::Connecting => return Err(NetError(114)),
@@ -794,10 +883,15 @@ impl Socket {
             return Ok(());
         }
         self.dns_peer.set(false);
-        match self.native.control().connect(&native).map_err(from_io) {
+        match self.native.control()?.connect(&native).map_err(from_io) {
             Ok(()) => {
                 self.native.state.set_connection(Connection::Connected);
                 Ok(())
+            }
+            #[cfg(windows)]
+            Err(NetError(11)) if self.kind == 1 => {
+                self.native.state.set_connection(Connection::Connecting);
+                Err(NetError(115))
             }
             Err(NetError(115 | 114)) if self.kind == 1 => {
                 self.native.state.set_connection(Connection::Connecting);
@@ -855,25 +949,47 @@ impl Socket {
             && self.dns.borrow().is_empty()
     }
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        self.native
-            .control()
-            .local_addr()
-            .map_err(from_io)?
-            .as_socket()
-            .ok_or(NetError(5))
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            return Ok(echo.local_addr());
+        }
+        let address = self.native.control()?.local_addr();
+        #[cfg(windows)]
+        if address.as_ref().is_err_and(|error| {
+            error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEINVAL)
+        }) && self.native.state.connection() == Connection::Idle
+        {
+            return Ok(SocketAddr::new(
+                if self.family == 2 {
+                    Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    Ipv6Addr::UNSPECIFIED.into()
+                },
+                0,
+            ));
+        }
+        address.map_err(from_io)?.as_socket().ok_or(NetError(5))
     }
     pub fn peer_addr(&self) -> Result<SocketAddr> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            return echo.peer_addr();
+        }
         if self.dns_peer.get() {
             return Ok(self.dns_target.get());
         }
         self.native
-            .control()
+            .control()?
             .peer_addr()
             .map_err(from_io)?
             .as_socket()
             .ok_or(NetError(5))
     }
     pub fn shutdown(&self, how: u32) -> Result<()> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            return echo.shutdown(how);
+        }
         if self.dns_peer.get() {
             return self.dns_endpoint(self.dns_target.get())?.shutdown(how);
         }
@@ -883,7 +999,7 @@ impl Socket {
             2 => Shutdown::Both,
             _ => return Err(NetError(22)),
         };
-        self.native.control().shutdown(how).map_err(from_io)
+        self.native.control()?.shutdown(how).map_err(from_io)
     }
     pub fn send_datagram(
         &self,
@@ -931,7 +1047,7 @@ impl Socket {
         let n = if direct_dns::system_address(peer) {
             self.send_inner(bytes, flags, address)?
         } else {
-            pktinfo::send(self.native.as_fd().as_raw_fd(), bytes, peer, info.address)?
+            pktinfo::send(&self.native, bytes, peer, info.address)?
         };
         self.network.account(Some(peer.ip()), n, true);
         Ok(n)
@@ -985,16 +1101,52 @@ impl Socket {
         } else {
             None
         };
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.native.socket {
+            let peer = address
+                .or_else(|| echo.peer_addr().ok())
+                .ok_or(NetError(89))?;
+            self.address(peer)?;
+            self.network.destination(peer)?;
+            let sent = echo.send(bytes, peer, self.native.clone())?;
+            if let Some(id) = echo_id {
+                self.echo.borrow_mut().identifier = Some(id);
+            }
+            return Ok(sent);
+        }
+        #[cfg(windows)]
+        if self.kind == 2 {
+            let values = self
+                .native
+                .udp_ecn
+                .each_ref()
+                .map(|ecn| ecn.load(std::sync::atomic::Ordering::Relaxed));
+            if values != [0; 2] {
+                let peer = address
+                    .or_else(|| self.peer_addr().ok())
+                    .ok_or(NetError(89))?;
+                self.address(peer)?;
+                self.network.destination(peer)?;
+                let ecn = values[usize::from(unmapped(peer).is_ipv6())];
+                if ecn != 0 {
+                    return self
+                        .native
+                        .packet_io()?
+                        .send_with_options(bytes, peer, None, Some(ecn))
+                        .map_err(from_io);
+                }
+            }
+        }
         let result = if flags & MSG_OOB != 0 {
             self.native
-                .control()
+                .control()?
                 .send_with_flags(bytes, libc::MSG_OOB | direct::send_flags())
                 .map_err(from_io)
         } else if let Some(address) = address {
             let address_native = self.address(address)?;
             self.network.destination(address)?;
             self.native
-                .control()
+                .control()?
                 .send_to_with_flags(bytes, &address_native, direct::send_flags())
                 .map_err(from_io)
         } else {
@@ -1097,6 +1249,10 @@ impl Socket {
         if self.kind == 4 {
             return self.recv_echo(count, flags);
         }
+        #[cfg(windows)]
+        if self.kind == 3 {
+            return self.recv_echo(count, flags);
+        }
         for (&address, dns) in self.dns.borrow().iter() {
             if self.dns_peer.get() && address != self.dns_target.get() {
                 continue;
@@ -1168,6 +1324,8 @@ impl Socket {
         let mut packet_info = None;
         let mut original_destination = None;
         let (length, address) = match &self.native.socket {
+            #[cfg(windows)]
+            NativeSocket::Echo(_) => return Err(NetError(95)),
             NativeSocket::Tcp(socket) => {
                 let length = direct::read_tcp(&self.native, socket, &mut data, flags)?;
                 (length, None)
@@ -1180,11 +1338,8 @@ impl Socket {
                     } else {
                         None
                     };
-                    let (length, peer, dest) = pktinfo::receive(
-                        self.native.as_fd().as_raw_fd(),
-                        &mut data,
-                        flags & MSG_PEEK != 0,
-                    )?;
+                    let (length, peer, dest) =
+                        pktinfo::receive(&self.native, &mut data, flags & MSG_PEEK != 0)?;
                     original_destination = dest
                         .zip(destination_port)
                         .map(|(ip, port)| SocketAddr::new(ip, port));
@@ -1273,7 +1428,7 @@ impl Socket {
     }
     pub fn linger(&self) -> Result<[u8; 8]> {
         self.native
-            .control()
+            .control()?
             .linger()
             .map(crate::linger_bytes)
             .map_err(from_io)
@@ -1292,7 +1447,7 @@ impl Socket {
         if (level, name) == (1, 13) {
             return self
                 .native
-                .control()
+                .control()?
                 .set_linger(crate::parse_linger(value)?)
                 .map_err(from_io);
         }
@@ -1361,7 +1516,7 @@ impl Socket {
             let bit = if matches!(name, 20 | 74) { 2 } else { 1 };
             let new = if value != 0 { old | bit } else { old & !bit };
             if (old == 0) != (new == 0) {
-                pktinfo::enable(self.native.as_fd().as_raw_fd(), self.family == 10, new != 0)?;
+                pktinfo::enable(&self.native, self.family == 10, new != 0)?;
             }
             self.receive_controls.set(new);
             return Ok(());
@@ -1374,71 +1529,77 @@ impl Socket {
         if self.kind != 1 {
             return Err(NetError(95));
         }
-        let mut out = [0; 104];
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
+        return host_windows::tcp_info(self.native.as_fd()).map_err(from_io);
+        #[cfg(unix)]
         {
-            let mut length = out.len() as libc::socklen_t;
-            // SAFETY: initialized local ABI buffer and its exact writable length.
-            if unsafe {
-                libc::getsockopt(
-                    self.native.as_fd().as_raw_fd(),
-                    libc::IPPROTO_TCP,
-                    libc::TCP_INFO,
-                    out.as_mut_ptr().cast(),
-                    &mut length,
-                )
-            } != 0
+            let mut out = [0; 104];
+            #[cfg(target_os = "linux")]
             {
-                return Err(from_io(io::Error::last_os_error()));
+                let mut length = out.len() as libc::socklen_t;
+                // SAFETY: initialized local ABI buffer and its exact writable length.
+                if unsafe {
+                    libc::getsockopt(
+                        self.native.as_fd().as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_INFO,
+                        out.as_mut_ptr().cast(),
+                        &mut length,
+                    )
+                } != 0
+                {
+                    return Err(from_io(io::Error::last_os_error()));
+                }
             }
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
-            let mut length = std::mem::size_of_val(&info) as libc::socklen_t;
-            // SAFETY: the host writes only into this initialized local struct.
-            if unsafe {
-                libc::getsockopt(
-                    self.native.as_fd().as_raw_fd(),
-                    libc::IPPROTO_TCP,
-                    libc::TCP_CONNECTION_INFO,
-                    (&mut info as *mut libc::tcp_connection_info).cast(),
-                    &mut length,
-                )
-            } != 0
+            #[cfg(target_vendor = "apple")]
             {
-                return Err(from_io(io::Error::last_os_error()));
+                let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+                let mut length = std::mem::size_of_val(&info) as libc::socklen_t;
+                // SAFETY: the host writes only into this initialized local struct.
+                if unsafe {
+                    libc::getsockopt(
+                        self.native.as_fd().as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_CONNECTION_INFO,
+                        (&mut info as *mut libc::tcp_connection_info).cast(),
+                        &mut length,
+                    )
+                } != 0
+                {
+                    return Err(from_io(io::Error::last_os_error()));
+                }
+                out[0] = match info.tcpi_state {
+                    0 => 7,
+                    1 => 10,
+                    2 => 2,
+                    3 => 3,
+                    4 => 1,
+                    5 => 8,
+                    6 => 4,
+                    7 => 11,
+                    8 => 9,
+                    9 => 5,
+                    10 => 6,
+                    _ => 7,
+                };
+                out[6] =
+                    (info.tcpi_options & 3) as u8 | if info.tcpi_options & 4 != 0 { 4 } else { 0 };
+                out[7] = info.tcpi_snd_wscale.min(15) | (info.tcpi_rcv_wscale.min(15) << 4);
+                let mss = info.tcpi_maxseg.max(1);
+                for (offset, value) in [
+                    (8, info.tcpi_rto.saturating_mul(1000)),
+                    (16, info.tcpi_maxseg),
+                    (68, info.tcpi_srtt.saturating_mul(1000)),
+                    (72, info.tcpi_rttvar.saturating_mul(1000)),
+                    (76, info.tcpi_snd_ssthresh / mss),
+                    (80, info.tcpi_snd_cwnd / mss),
+                    (96, info.tcpi_rcv_wnd),
+                ] {
+                    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                }
             }
-            out[0] = match info.tcpi_state {
-                0 => 7,
-                1 => 10,
-                2 => 2,
-                3 => 3,
-                4 => 1,
-                5 => 8,
-                6 => 4,
-                7 => 11,
-                8 => 9,
-                9 => 5,
-                10 => 6,
-                _ => 7,
-            };
-            out[6] = (info.tcpi_options & 3) as u8 | if info.tcpi_options & 4 != 0 { 4 } else { 0 };
-            out[7] = info.tcpi_snd_wscale.min(15) | (info.tcpi_rcv_wscale.min(15) << 4);
-            let mss = info.tcpi_maxseg.max(1);
-            for (offset, value) in [
-                (8, info.tcpi_rto.saturating_mul(1000)),
-                (16, info.tcpi_maxseg),
-                (68, info.tcpi_srtt.saturating_mul(1000)),
-                (72, info.tcpi_rttvar.saturating_mul(1000)),
-                (76, info.tcpi_snd_ssthresh / mss),
-                (80, info.tcpi_snd_cwnd / mss),
-                (96, info.tcpi_rcv_wnd),
-            ] {
-                out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            }
+            Ok(out)
         }
-        Ok(out)
     }
     pub fn get_option(&self, level: u32, name: u32) -> Result<i32> {
         if self.family == 2 && self.kind == 2 && level == 41 {
@@ -1478,6 +1639,10 @@ impl Socket {
                 self.native.state.connection() == Connection::Listening,
             )),
             (1, 4) => {
+                #[cfg(windows)]
+                if matches!(self.native.socket, NativeSocket::Echo(_)) {
+                    return Ok(0);
+                }
                 if self.native.state.connection() == Connection::Connecting {
                     let _ = self.connect_complete();
                 }
@@ -1486,7 +1651,7 @@ impl Socket {
                 }
                 Ok(self
                     .native
-                    .control()
+                    .control()?
                     .take_error()
                     .map_err(from_io)?
                     .map_or(0, |e| from_io(e).0 as i32))
@@ -1537,11 +1702,13 @@ pub fn encode_address(address: SocketAddr) -> Vec<u8> {
         }
     }
 }
+#[cfg(unix)]
 fn from_io(error: io::Error) -> NetError {
     error
         .raw_os_error()
         .map_or(NetError(5), |e| from_errno(HostErrno::from_raw(e)))
 }
+#[cfg(unix)]
 fn from_errno(error: HostErrno) -> NetError {
     // Host errno numbers differ on Darwin. Only supported errors cross the ABI.
     use HostErrno::*;
@@ -1778,4 +1945,13 @@ mod dns_error_options {
         assert_eq!(socket.set_option(0, 11, 1), Err(NetError(92)));
         assert_eq!(socket.get_option(0, 11), Ok(0));
     }
+}
+
+#[cfg(windows)]
+fn from_io(error: io::Error) -> NetError {
+    host_windows::from_io(error)
+}
+#[cfg(windows)]
+fn from_errno(error: HostErrno) -> NetError {
+    from_io(io::Error::from_raw_os_error(error.0))
 }

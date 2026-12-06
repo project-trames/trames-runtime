@@ -37,12 +37,11 @@ impl DirectControl {
     }
     pub fn address(&self, peer: bool) -> Result<SocketAddr> {
         let socket = self.socket.upgrade().ok_or(NetError(9))?;
-        let address = if peer {
-            socket.native.control().peer_addr()
+        if peer {
+            socket.peer_addr()
         } else {
-            socket.native.control().local_addr()
-        };
-        address.map_err(from_io)?.as_socket().ok_or(NetError(5))
+            socket.local_addr()
+        }
     }
     pub fn linger(&self) -> Result<[u8; 8]> {
         self.socket.upgrade().ok_or(NetError(9))?.linger()
@@ -69,6 +68,10 @@ impl DirectControl {
         }
     }
     pub fn supports_operation(&self, number: u32, level: u32, name: u32) -> bool {
+        #[cfg(windows)]
+        if matches!(number, 208 | 209) && (level, name) == (1, 15) {
+            return false;
+        }
         match number {
             204 | 205 | 210 => true,
             208 => matches!(
@@ -110,7 +113,7 @@ impl DirectControl {
             .upgrade()
             .ok_or(NetError(9))?
             .native
-            .control()
+            .control()?
             .shutdown(how)
             .map_err(from_io)
     }
@@ -154,9 +157,34 @@ impl Endpoint {
         name: u32,
         value: i32,
     ) -> Result<()> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.socket {
+            return echo.set_option(level, name, value);
+        }
+        #[cfg(windows)]
+        if kind == 2 && ((level, name) == (0, 1) || family == 10 && (level, name) == (41, 67)) {
+            if level == 41 && !(-1..=255).contains(&value) {
+                return Err(NetError(22));
+            }
+            let class = if level == 41 {
+                value.max(0) as u8
+            } else {
+                value as u8
+            };
+            if level == 0 {
+                self.control()?
+                    .set_tos_v4(u32::from(class & !3))
+                    .map_err(from_io)?;
+            } else {
+                self.set_traffic_class_v6(class & !3)?;
+            }
+            self.udp_ecn[usize::from(level == 41)]
+                .store(class & 3, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         let result = match (level, name) {
             (0, 1) => {
-                let socket = self.control();
+                let socket = self.control()?;
                 let tos = if kind == 1 {
                     (value as u8 & !3) | (socket.tos_v4().map_err(from_io)? as u8 & 3)
                 } else {
@@ -176,19 +204,29 @@ impl Endpoint {
                 };
                 return self.set_traffic_class_v6(class);
             }
-            (1, 2) => self.control().set_reuse_address(value != 0),
-            (1, 15) => self.control().set_reuse_port(value != 0),
-            (1, 6) => self.control().set_broadcast(value != 0),
+            (1, 2) => self.control()?.set_reuse_address(value != 0),
+            #[cfg(unix)]
+            (1, 15) => self.control()?.set_reuse_port(value != 0),
+            #[cfg(windows)]
+            (1, 15) => return Err(NetError(92)),
+            (1, 6) => self.control()?.set_broadcast(value != 0),
             (0, 2) if family == 2 && (1..=255).contains(&value) => {
-                self.control().set_ttl_v4(value as u32)
+                self.control()?.set_ttl_v4(value as u32)
             }
             (41, 16) if family == 10 && (1..=255).contains(&value) => {
-                self.control().set_unicast_hops_v6(value as u32)
+                self.control()?.set_unicast_hops_v6(value as u32)
             }
-            (1, 10) => self.control().set_out_of_band_inline(value != 0),
+            #[cfg(unix)]
+            (1, 10) => self.control()?.set_out_of_band_inline(value != 0),
+            #[cfg(windows)]
+            (1, 10) => {
+                self.oob_inline
+                    .store(value != 0, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             (1, 9) => {
                 let _keepalive = self.keepalive.lock().unwrap();
-                self.control().set_keepalive(value != 0)
+                self.control()?.set_keepalive(value != 0)
             }
             (1, 7 | 8) => {
                 let bytes = if kind == 2 {
@@ -204,9 +242,9 @@ impl Endpoint {
                     return Err(NetError(22));
                 };
                 if name == 7 {
-                    self.control().set_send_buffer_size(bytes)
+                    self.control()?.set_send_buffer_size(bytes)
                 } else {
-                    self.control().set_recv_buffer_size(bytes)
+                    self.control()?.set_recv_buffer_size(bytes)
                 }
             }
             (6, 1) if kind == 1 => return self.set_nodelay(value),
@@ -222,7 +260,7 @@ impl Endpoint {
                     5 => TcpKeepalive::new().with_interval(Duration::from_secs(value as u64)),
                     _ => TcpKeepalive::new().with_retries(value as u32),
                 };
-                let socket = self.control();
+                let socket = self.control()?;
                 let enabled = socket.keepalive().map_err(from_io)?;
                 let changed = socket.set_tcp_keepalive(&parameters);
                 // socket2 enables SO_KEEPALIVE; Linux's individual TCP options
@@ -234,48 +272,81 @@ impl Endpoint {
                 };
                 changed.and(restored)
             }
-            (41, 26) if family == 10 => self.control().set_only_v6(value != 0),
+            #[cfg(unix)]
+            (41, 26) if family == 10 => self.control()?.set_only_v6(value != 0),
+            #[cfg(windows)]
+            (41, 26) if family == 10 => return self.set_only_v6(value != 0),
             (1, 20 | 21) => return Err(NetError(95)), // guest timeout state is not implemented
             _ => return Err(NetError(92)),
         };
         result.map_err(from_io)
     }
     pub(super) fn get_option(&self, family: u32, kind: u32, level: u32, name: u32) -> Result<i32> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.socket {
+            return echo.get_option(level, name);
+        }
+        #[cfg(windows)]
+        if kind == 2 && ((level, name) == (0, 1) || family == 10 && (level, name) == (41, 67)) {
+            let class = if level == 0 {
+                self.control()?.tos_v4().map_err(from_io)? as i32
+            } else {
+                self.traffic_class_v6()?
+            };
+            return Ok(class
+                | i32::from(
+                    self.udp_ecn[usize::from(level == 41)]
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                ));
+        }
         match (level, name) {
-            (0, 1) => self.control().tos_v4().map(|v| v as i32).map_err(from_io),
+            (0, 1) => self.control()?.tos_v4().map(|v| v as i32).map_err(from_io),
             (41, 67) if family == 10 => self.traffic_class_v6(),
-            (1, 2) => Ok(i32::from(self.control().reuse_address().map_err(from_io)?)),
-            (1, 15) => Ok(i32::from(self.control().reuse_port().map_err(from_io)?)),
-            (1, 10) => Ok(i32::from(
-                self.control().out_of_band_inline().map_err(from_io)?,
-            )),
-            (1, 9) => Ok(i32::from(self.control().keepalive().map_err(from_io)?)),
-            (1, 7) => Ok(self.control().send_buffer_size().map_err(from_io)? as i32),
-            (1, 8) => Ok(self.control().recv_buffer_size().map_err(from_io)? as i32),
+            (1, 2) => Ok(i32::from(self.control()?.reuse_address().map_err(from_io)?)),
+            #[cfg(unix)]
+            (1, 15) => Ok(i32::from(self.control()?.reuse_port().map_err(from_io)?)),
+            #[cfg(windows)]
+            (1, 15) => Err(NetError(92)),
+            (1, 10) => Ok(i32::from(self.oob_inline()?)),
+            (1, 9) => Ok(i32::from(self.control()?.keepalive().map_err(from_io)?)),
+            (1, 7) => Ok(self.control()?.send_buffer_size().map_err(from_io)? as i32),
+            (1, 8) => Ok(self.control()?.recv_buffer_size().map_err(from_io)? as i32),
             (6, 1) if kind == 1 => self.nodelay(),
+            #[cfg(unix)]
             (6, 4) if kind == 1 => Ok(self
-                .control()
+                .control()?
                 .tcp_keepalive_time()
                 .map_err(from_io)?
                 .as_secs() as i32),
+            #[cfg(unix)]
             (6, 5) if kind == 1 => Ok(self
-                .control()
+                .control()?
                 .tcp_keepalive_interval()
                 .map_err(from_io)?
                 .as_secs() as i32),
-            (6, 6) if kind == 1 => {
-                Ok(self.control().tcp_keepalive_retries().map_err(from_io)? as i32)
+            #[cfg(windows)]
+            (6, 4 | 5) if kind == 1 => {
+                host_windows::keepalive_parameter(self.as_fd(), name).map_err(from_io)
             }
-            (41, 26) if family == 10 => Ok(i32::from(self.control().only_v6().map_err(from_io)?)),
+            (6, 6) if kind == 1 => {
+                Ok(self.control()?.tcp_keepalive_retries().map_err(from_io)? as i32)
+            }
+            #[cfg(unix)]
+            (41, 26) if family == 10 => Ok(i32::from(self.control()?.only_v6().map_err(from_io)?)),
+            #[cfg(windows)]
+            (41, 26) if family == 10 => host_windows::only_v6(self.as_fd()).map_err(from_io),
             _ => Err(NetError(92)),
         }
     }
 
     pub(super) fn set_nodelay(&self, value: i32) -> Result<()> {
-        self.control().set_tcp_nodelay(value != 0).map_err(from_io)
+        self.control()?.set_tcp_nodelay(value != 0).map_err(from_io)
     }
     pub(super) fn nodelay(&self) -> Result<i32> {
-        self.control().tcp_nodelay().map(i32::from).map_err(from_io)
+        self.control()?
+            .tcp_nodelay()
+            .map(i32::from)
+            .map_err(from_io)
     }
 
     // socket2 does not expose IPV6_TCLASS on iOS. Use the native ABI here on
@@ -324,6 +395,7 @@ impl Endpoint {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(unix)]
     fn reuseport_changes_original_transport_and_allows_shared_tcp_udp_bindings() {
         for (family, address) in [(2, "127.0.0.1:0"), (10, "[::1]:0")] {
             for kind in [1, 2] {
@@ -342,7 +414,10 @@ mod tests {
                     } else {
                         first.set_option(1, 15, value).unwrap();
                     }
-                    assert_eq!(first.native.control().reuse_port().unwrap(), value != 0);
+                    assert_eq!(
+                        first.native.control().unwrap().reuse_port().unwrap(),
+                        value != 0
+                    );
                     assert_eq!(first.get_option(1, 15), Ok(i32::from(value != 0)));
                 }
                 first.bind(address.parse().unwrap()).unwrap();
@@ -369,7 +444,7 @@ mod tests {
             server.set_option(level, name, 187).unwrap();
             assert_eq!(server.get_option(level, name), Ok(184));
             if family == 2 {
-                assert_eq!(server.native.control().tos_v4().unwrap(), 184);
+                assert_eq!(server.native.control().unwrap().tos_v4().unwrap(), 184);
             } else {
                 assert_eq!(server.native.traffic_class_v6(), Ok(184));
                 assert_eq!(server.set_option(level, name, -2), Err(NetError(22)));

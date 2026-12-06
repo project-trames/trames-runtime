@@ -122,7 +122,7 @@ fn ready_now(entries: &mut [pollfd]) -> io::Result<usize> {
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
         Networking::WinSock::{
             WSAPoll, POLLERR as WSA_ERR, POLLHUP as WSA_HUP, POLLNVAL as WSA_NVAL,
-            POLLPRI as WSA_PRI, POLLRDNORM, POLLWRNORM, WSAPOLLFD,
+            POLLRDBAND as WSA_PRI, POLLRDNORM, POLLWRNORM, WSAPOLLFD,
         },
         System::Threading::WaitForSingleObject,
     };
@@ -248,6 +248,11 @@ pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
                 .into_iter()
                 .filter_map(|(enabled, event)| enabled.then_some(event))
                 .collect()
+            } else if matches!(entry.fd, RawFd::Socket(_)) {
+                let mut event =
+                    Event::new(index, entry.events & POLLIN != 0, write).with_interrupt();
+                event.set_priority(entry.events & POLLPRI != 0);
+                vec![event]
             } else {
                 vec![Event::new(index, read, write).with_interrupt()]
             };
@@ -263,7 +268,13 @@ pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
         for event in poller.wait_events(deadline)? {
             let entry = &mut entries[event.key];
             if event.readable {
-                entry.revents |= entry.events & (POLLIN | POLLPRI);
+                entry.revents |= entry.events & POLLIN;
+                if !matches!(entry.fd, RawFd::Socket(_)) {
+                    entry.revents |= entry.events & POLLPRI;
+                }
+            }
+            if event.is_priority() {
+                entry.revents |= entry.events & POLLPRI;
             }
             if event.writable {
                 entry.revents |= entry.events & POLLOUT;

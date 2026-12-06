@@ -1,36 +1,54 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private framed streams. Real backpressure and stable event readiness, no pump thread.
 use crate::ethernet::Frame;
+#[cfg(any(unix, test))]
+use std::time::Instant;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, IoSlice, Read},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
 };
-use trames_shared::{HostEvents, HostFd, HostSubscription, IoSignal, IoWake};
+use trames_platform::fd::AsFd;
+#[cfg(unix)]
+use trames_platform::fd::BorrowedFd;
+use trames_platform::local_net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use trames_shared::{HostEvents, HostSubscription};
+use trames_shared::{HostFd, IoSignal, IoWake};
 const MAX_FRAME: usize = 65597;
 const QUEUE_BYTES: usize = 2 * crate::MAX_TRANSFER;
 const HELLO: [u8; 4] = *b"TL2\x01";
+fn connecting(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    return error.raw_os_error() == Some(nix::libc::EINPROGRESS);
+    #[cfg(windows)]
+    matches!(
+        error.raw_os_error(),
+        Some(
+            windows_sys::Win32::Networking::WinSock::WSAEWOULDBLOCK
+                | windows_sys::Win32::Networking::WinSock::WSAEINPROGRESS
+        )
+    )
+}
 struct NoWake;
 impl IoWake for NoWake {
     fn wake_io(&self, _: &Arc<IoSignal>) {}
 }
 /// One stable readable poller for a link, including blocked writers. Holds no guest state.
+#[cfg(unix)]
 pub struct WireWait {
     events: Arc<HostEvents>,
     fd: HostFd,
     _target: Arc<dyn IoWake>,
 }
+#[cfg(unix)]
 impl AsFd for WireWait {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 }
+#[cfg(unix)]
 impl WireWait {
     fn new() -> io::Result<Arc<Self>> {
         let events = HostEvents::new()?;
@@ -53,18 +71,52 @@ impl WireWait {
         let lease = self.events.subscribe(fd, write, &signal)?;
         Ok(Interest { signal, lease })
     }
+    pub fn sources(self: &Arc<Self>) -> Vec<Arc<WireSource>> {
+        vec![self.clone()]
+    }
 }
+#[cfg(unix)]
+pub type WireSource = WireWait;
+#[cfg(unix)]
 struct Interest {
     signal: Arc<IoSignal>,
     lease: HostSubscription,
 }
+#[cfg(unix)]
 impl Interest {
     fn rearm(&self) -> io::Result<()> {
         self.lease.rearm()
     }
 }
+#[cfg(windows)]
+#[path = "wire_windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::{Interest, WaitFd};
+#[cfg(windows)]
+pub use windows::{WireSource, WireWait};
+#[cfg(unix)]
+type WaitFd = HostFd;
+#[cfg(unix)]
 fn stream_fd(s: &Arc<UnixStream>) -> io::Result<HostFd> {
     Ok(HostFd::retained(s.as_fd().try_clone_to_owned()?, s.clone()))
+}
+#[cfg(windows)]
+fn stream_fd(s: &Arc<UnixStream>) -> io::Result<WaitFd> {
+    Ok(WaitFd {
+        fd: HostFd::retained(s.as_fd().try_clone_to_owned()?, s.clone()),
+        observer: s.event_observer()?,
+    })
+}
+fn listener_fd(s: &Arc<UnixListener>) -> io::Result<WaitFd> {
+    let fd = HostFd::retained(s.as_fd().try_clone_to_owned()?, s.clone());
+    #[cfg(unix)]
+    return Ok(fd);
+    #[cfg(windows)]
+    Ok(WaitFd {
+        fd,
+        observer: s.event_observer()?,
+    })
 }
 struct Message {
     header: [u8; 4],
@@ -100,7 +152,7 @@ impl Outbound {
         socket.set_nosigpipe(true)?;
         match socket.connect(&socket2::SockAddr::unix(path)?) {
             Ok(()) => (),
-            Err(e) if e.raw_os_error() == Some(nix::libc::EINPROGRESS) => (),
+            Err(e) if connecting(&e) => (),
             Err(e) => return Err(e),
         }
         let mut hello = [0; 8];
@@ -155,9 +207,9 @@ impl Outbound {
                     count += 1;
                 }
             }
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", windows))]
             let flags = 0;
-            #[cfg(not(target_vendor = "apple"))]
+            #[cfg(all(unix, not(target_vendor = "apple")))]
             let flags = nix::libc::MSG_NOSIGNAL;
             let sent = socket2::SockRef::from(&*self.stream)
                 .send_vectored_with_flags(&vectors[..count], flags);
@@ -306,10 +358,7 @@ impl Wire {
             let discovery = super::discovery::Discovery::bind(path.parent().unwrap(), id, name)?;
             listener.set_nonblocking(true)?;
             let wait = WireWait::new()?;
-            let accept = wait.subscribe(
-                HostFd::retained(listener.as_fd().try_clone_to_owned()?, listener.clone()),
-                false,
-            )?;
+            let accept = wait.subscribe(listener_fd(&listener)?, false)?;
             Ok(Self {
                 _discovery: discovery,
                 listener,
@@ -352,9 +401,12 @@ impl Wire {
         dropped
     }
     pub fn receive(&mut self, limit: usize) -> Vec<(u8, Frame)> {
+        #[cfg(windows)]
+        self.wait.drain();
         // Active callers already attempt nonblocking socket I/O. Consult the
         // poller only for an actually blocked writer; ordinary receives do not
         // need a second readiness syscall before their deciding read.
+        #[cfg(unix)]
         if self
             .outgoing
             .values()

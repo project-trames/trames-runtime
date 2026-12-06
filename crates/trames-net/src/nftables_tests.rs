@@ -862,14 +862,7 @@ fn captured_tcp_uses_live_policy_and_retains_original_socket_after_close() {
     );
     host.write_all(b"denied").unwrap();
     let (ready, _lease) = direct.readiness_fd().unwrap();
-    let mut fds = [nix::poll::PollFd::new(
-        std::os::fd::AsFd::as_fd(&ready),
-        nix::poll::PollFlags::POLLIN,
-    )];
-    assert_eq!(
-        nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(2000u16)).unwrap(),
-        1
-    );
+    assert_eq!(crate::test_wait::readable(&ready, 2000), 1);
     assert_eq!(direct.recv(100, 0), Err(NetError(13)));
     assert_eq!(host.read(&mut byte).unwrap(), 0);
     drop(lease);

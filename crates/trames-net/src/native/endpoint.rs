@@ -8,10 +8,16 @@ pub(super) struct Endpoint {
     // Drop the observer before the watched descriptor, then return its quota.
     // This entire lifetime can end on the executing worker.
     events: Mutex<Option<edge::Events>>,
+    #[cfg(windows)]
+    packet_io: std::sync::OnceLock<trames_platform::DatagramIo>,
     #[cfg(target_vendor = "apple")]
-    urgent: std::sync::OnceLock<std::os::fd::OwnedFd>,
+    urgent: std::sync::OnceLock<trames_platform::fd::OwnedFd>,
     #[cfg(target_vendor = "apple")]
     pub(super) urgent_cursor: std::sync::OnceLock<Mutex<urgent::Cursor>>,
+    #[cfg(windows)]
+    pub(super) oob_inline: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    pub(super) udp_ecn: [std::sync::atomic::AtomicU8; 2],
     pub(super) socket: NativeSocket,
     pub(super) state: state::State,
     pub(super) completion: Mutex<()>,
@@ -19,15 +25,47 @@ pub(super) struct Endpoint {
     _reservation: Reservation,
 }
 impl Endpoint {
+    #[cfg(windows)]
+    pub(super) fn set_only_v6(&self, enabled: bool) -> Result<()> {
+        self.control()?.set_only_v6(enabled).map_err(from_io)?;
+        if let Some(packet_io) = self.packet_io.get() {
+            packet_io.refresh_packet_info().map_err(from_io)?;
+        }
+        Ok(())
+    }
+    pub(super) fn oob_inline(&self) -> Result<bool> {
+        #[cfg(windows)]
+        return Ok(self.oob_inline.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(unix)]
+        self.control()?.out_of_band_inline().map_err(from_io)
+    }
+    #[cfg(windows)]
+    pub(super) fn packet_io(&self) -> Result<&trames_platform::DatagramIo> {
+        if self.packet_io.get().is_none() {
+            // Resolve provider-specific native entry points once per original
+            // endpoint. Failed initialization remains retryable; a racing
+            // successful initializer only releases this call's duplicate.
+            let NativeSocket::Udp(socket) = &self.socket else {
+                return Err(NetError(95));
+            };
+            let io = trames_platform::DatagramIo::from_shared(socket.clone()).map_err(from_io)?;
+            let _ = self.packet_io.set(io);
+        }
+        Ok(self.packet_io.get().unwrap())
+    }
     #[cfg(target_vendor = "apple")]
-    pub(super) fn urgent_fd(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
+    pub(super) fn urgent_fd(&self) -> io::Result<trames_platform::fd::BorrowedFd<'_>> {
         if let Some(fd) = self.urgent.get() {
             return Ok(fd.as_fd());
         }
         let fd = edge::urgent_queue(self.as_fd())?;
         Ok(self.urgent.get_or_init(|| fd).as_fd())
     }
-    pub(super) fn poll_event_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+    pub(super) fn poll_event_fd(&self) -> io::Result<trames_platform::fd::OwnedFd> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.socket {
+            return echo.as_fd().try_clone_to_owned();
+        }
         let mut events = self.events.lock().unwrap();
         if events.is_none() {
             *events = Some(
@@ -56,7 +94,7 @@ impl Endpoint {
                 Ok(mark != 0)
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(unix, not(target_os = "android")))]
         {
             unsafe extern "C" {
                 fn sockatmark(fd: libc::c_int) -> libc::c_int;
@@ -67,6 +105,24 @@ impl Endpoint {
                 n => Ok(n != 0),
             }
         }
+        #[cfg(windows)]
+        {
+            if self.native_urgent_pending()? {
+                // Winsock reports OOB presence, not the byte's position within
+                // the stream. Never fabricate a Linux urgent mark from it.
+                Err(NetError(95))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn native_urgent_pending(&self) -> Result<bool> {
+        let mut source = [PollFd::new(self.as_fd(), PollFlags::POLLPRI)];
+        poll(&mut source, PollTimeout::ZERO).map_err(from_errno)?;
+        Ok(source[0]
+            .revents()
+            .is_some_and(|ready| ready.contains(PollFlags::POLLPRI)))
     }
     pub(super) fn new(
         native: RawNativeSocket,
@@ -74,29 +130,57 @@ impl Endpoint {
         reservation: Reservation,
         connection: Connection,
     ) -> Arc<Self> {
+        Self::transport(
+            if kind == 1 {
+                NativeSocket::Tcp(native.into())
+            } else {
+                NativeSocket::udp(native)
+            },
+            reservation,
+            connection,
+        )
+    }
+    pub(super) fn transport(
+        socket: NativeSocket,
+        reservation: Reservation,
+        connection: Connection,
+    ) -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::default(),
+            #[cfg(windows)]
+            packet_io: Default::default(),
             #[cfg(target_vendor = "apple")]
             urgent: Default::default(),
             #[cfg(target_vendor = "apple")]
             urgent_cursor: Default::default(),
+            #[cfg(windows)]
+            oob_inline: Default::default(),
+            #[cfg(windows)]
+            udp_ecn: Default::default(),
             state: state::State::new(connection),
             completion: Mutex::default(),
             keepalive: Mutex::default(),
-            socket: if kind == 1 {
-                NativeSocket::Tcp(native.into())
-            } else {
-                NativeSocket::Udp(native.into())
-            },
+            socket,
             _reservation: reservation,
         })
     }
     pub(super) fn poll_epoch(&self) -> Option<[u64; 2]> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.socket {
+            return Some(echo.epoch());
+        }
         let mut events = self.events.lock().unwrap();
         if events.is_none() {
             *events = Some(edge::Events::new(self.as_fd().as_raw_fd())?);
         }
-        Some(events.as_mut().unwrap().sample())
+        #[cfg(unix)]
+        {
+            Some(events.as_mut().unwrap().sample())
+        }
+        #[cfg(windows)]
+        {
+            events.as_mut().unwrap().sample().ok()
+        }
     }
 }
 impl std::ops::Deref for Endpoint {

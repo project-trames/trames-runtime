@@ -56,8 +56,10 @@ impl trames_shared::HostProtocol for Driver {
         };
         let mut sources = Vec::new();
         if let Some(link) = fabric.external_waiter() {
-            let source = WaitSource::Wire(link);
-            sources.push((source.identity(), source.open()?));
+            for source in link.sources() {
+                let source = WaitSource::Wire(source);
+                sources.push((source.identity(), source.open()?));
+            }
         }
         for (socket, _) in fabric.native_waiters() {
             for source in socket.wait_interests() {

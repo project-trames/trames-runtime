@@ -16,6 +16,12 @@ pub mod fs {
 pub mod unix_net {
     pub use std::os::unix::net::*;
 }
+/// Filesystem-addressed host IPC. Windows uses native Winsock AF_UNIX;
+/// this is separate from the in-process capability transport used by Wayland.
+#[cfg(unix)]
+pub mod local_net {
+    pub use std::os::unix::net::{UnixListener, UnixStream};
+}
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

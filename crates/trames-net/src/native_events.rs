@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Lazy host edge notifications for guest epoll. No guest FD enters the host API.
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use trames_platform::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 // Darwin poll does not return POLLPRI for TCP urgent data. Keep a level
 // exception filter only for endpoints with priority interest. The kqueue
 // itself can participate in the same wait as other descriptors.
 #[cfg(target_vendor = "apple")]
-pub(super) fn urgent_queue(socket: std::os::fd::BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+pub(super) fn urgent_queue(
+    socket: trames_platform::fd::BorrowedFd<'_>,
+) -> std::io::Result<OwnedFd> {
     use nix::libc;
     let raw = unsafe { libc::kqueue() };
     if raw < 0 {
@@ -37,7 +39,7 @@ pub(super) struct Events {
 }
 impl Events {
     pub fn duplicate(&self) -> std::io::Result<OwnedFd> {
-        use std::os::fd::AsFd;
+        use trames_platform::fd::AsFd;
         self.fd.as_fd().try_clone_to_owned()
     }
     pub fn new(socket: RawFd) -> Option<Self> {

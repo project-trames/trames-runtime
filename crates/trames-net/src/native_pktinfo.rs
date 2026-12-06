@@ -3,8 +3,9 @@
 //! the host ABI. Aligned fixed-size storage and explicit family/length checks.
 use super::*;
 use nix::libc;
-use std::{mem, os::fd::RawFd};
-pub(super) fn enable(fd: RawFd, v6: bool, enabled: bool) -> Result<()> {
+use std::mem;
+pub(super) fn enable(endpoint: &Endpoint, v6: bool, enabled: bool) -> Result<()> {
+    let fd = endpoint.as_fd().as_raw_fd();
     let value = i32::from(enabled);
     let (level, kind) = if v6 {
         (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)
@@ -18,10 +19,11 @@ pub(super) fn enable(fd: RawFd, v6: bool, enabled: bool) -> Result<()> {
     Ok(())
 }
 pub(super) fn receive(
-    fd: RawFd,
+    endpoint: &Endpoint,
     data: &mut [u8],
     peek: bool,
 ) -> Result<(usize, SocketAddr, Option<IpAddr>)> {
+    let fd = endpoint.as_fd().as_raw_fd();
     // SAFETY: these are POD C structs; all pointer/size pairs below refer only
     // to live, bounded host storage and recvmsg initializes the returned prefix.
     let mut address: libc::sockaddr_storage = unsafe { mem::zeroed() };
@@ -90,7 +92,13 @@ pub(super) fn receive(
     }
     Ok((n as usize, source, destination))
 }
-pub(super) fn send(fd: RawFd, data: &[u8], peer: SocketAddr, source: IpAddr) -> Result<usize> {
+pub(super) fn send(
+    endpoint: &Endpoint,
+    data: &[u8],
+    peer: SocketAddr,
+    source: IpAddr,
+) -> Result<usize> {
+    let fd = endpoint.as_fd().as_raw_fd();
     let address = SockAddr::from(peer);
     let mut controls = [0usize; 16];
     let mut iov = libc::iovec {

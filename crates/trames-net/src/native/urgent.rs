@@ -28,7 +28,7 @@ impl Cursor {
         }
         let peek = flags & MSG_PEEK != 0;
         if flags & MSG_OOB != 0 {
-            if endpoint.control().out_of_band_inline().map_err(from_io)? {
+            if endpoint.oob_inline()? {
                 return Err(NetError(22));
             }
             if let Some(byte) = self.byte {
@@ -52,7 +52,7 @@ impl Cursor {
         }
         if let Some(byte) = self.byte {
             if !dst.is_empty() {
-                if endpoint.control().out_of_band_inline().map_err(from_io)? && !self.consumed {
+                if endpoint.oob_inline()? && !self.consumed {
                     dst[0] = byte;
                     if !peek {
                         self.byte = None;

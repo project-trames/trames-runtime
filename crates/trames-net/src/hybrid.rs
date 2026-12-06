@@ -348,6 +348,24 @@ impl Socket {
             self.path.set(Path::Guest);
             return Ok(());
         }
+        #[cfg(windows)]
+        if address.ip().is_unspecified() && address.port() != 0 && matches!(self.kind, 1 | 2) {
+            // Reserve the guest's exact logical binding before touching WinSock.
+            // A guest overlap must report EADDRINUSE even when Windows excludes
+            // this same port from host binds. Roll back the actual guest branch
+            // if the independent host bind fails; its option log remains owned.
+            let native = self.native()?;
+            self.guest()?.bind(address)?;
+            if let Err(error) = native.bind(address) {
+                self.guest.borrow_mut().take();
+                self.poll_revision
+                    .update(|revision| revision.wrapping_add(1));
+                return Err(error);
+            }
+            self.bound.set(Some(native.local_addr()?));
+            self.path.set(Path::Both);
+            return Ok(());
+        }
         let native = self.native()?;
         native.bind(address)?;
         let actual = native.local_addr()?;
@@ -744,20 +762,39 @@ mod tests {
             .set_option_bytes(0, 1, &187i32.to_le_bytes())
             .unwrap();
         assert_eq!(control.get_option(0, 1), Ok(184));
-        assert!(control.supports_operation(208, 1, 15));
-        assert!(control.supports_operation(209, 1, 15));
-        control
-            .set_option_bytes(1, 15, &1i32.to_le_bytes())
-            .unwrap();
-        assert_eq!(control.get_option(1, 15), Ok(1));
+        #[cfg(unix)]
+        {
+            assert!(control.supports_operation(208, 1, 15));
+            assert!(control.supports_operation(209, 1, 15));
+            control
+                .set_option_bytes(1, 15, &1i32.to_le_bytes())
+                .unwrap();
+            assert_eq!(control.get_option(1, 15), Ok(1));
+        }
+        #[cfg(windows)]
+        {
+            assert!(!control.supports_operation(208, 1, 15));
+            assert!(!control.supports_operation(209, 1, 15));
+            assert_eq!(
+                control.set_option_bytes(1, 15, &1i32.to_le_bytes()),
+                Err(NetError(92))
+            );
+        }
         let guest = hybrid.guest().unwrap();
         assert_eq!(guest.get_option(6, 1), Ok(1));
         assert_eq!(guest.get_option(0, 1), Ok(184));
+        #[cfg(unix)]
         assert_eq!(guest.get_option(1, 15), Ok(1));
         hybrid.path.set(Path::Guest);
         assert!(socket.direct_control().is_none());
         assert_eq!(socket.get_option(6, 1), Ok(1));
         assert_eq!(socket.get_option(0, 1), Ok(184));
+        #[cfg(windows)]
+        {
+            // The rejected native operation was not replayed as a success.
+            assert_eq!(socket.get_option(1, 15), Ok(0));
+            socket.set_option(1, 15, 1).unwrap();
+        }
         assert_eq!(socket.get_option(1, 15), Ok(1));
     }
 

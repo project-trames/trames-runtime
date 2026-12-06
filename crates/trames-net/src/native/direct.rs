@@ -58,7 +58,7 @@ pub(super) fn send_flags() -> i32 {
 }
 pub(super) fn send_connected(socket: &NativeSocket, bytes: &[u8]) -> Result<usize> {
     socket
-        .control()
+        .control()?
         .send_with_flags(bytes, send_flags())
         .map_err(from_io)
 }
@@ -68,6 +68,15 @@ pub(super) fn read_tcp(
     data: &mut [u8],
     flags: u32,
 ) -> Result<usize> {
+    #[cfg(windows)]
+    if endpoint.oob_inline()? {
+        if flags & MSG_OOB != 0 {
+            return Err(NetError(22));
+        }
+        if endpoint.native_urgent_pending()? {
+            return Err(NetError(95));
+        }
+    }
     #[cfg(target_vendor = "apple")]
     {
         let cursor = if flags & MSG_OOB != 0 {
@@ -169,7 +178,7 @@ impl TcpPoll {
     /// Both read/write edges wake this queue; poll() drains it and tests only
     /// the guest's requested directions, so unrelated writable levels cannot
     /// cause a readable-only waiter to spin.
-    pub fn poll_event_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+    pub fn poll_event_fd(&self) -> io::Result<trames_platform::fd::OwnedFd> {
         self.0
             .upgrade()
             .ok_or_else(|| io::Error::from_raw_os_error(9))?
@@ -197,7 +206,7 @@ impl DirectTcp {
     }
     /// A wait-scoped lease, released before any joined FD/namespace mutation.
     /// Ordinary capability snapshots remain weak and never delay guest FIN.
-    pub fn readiness_fd(&self) -> io::Result<(std::os::fd::OwnedFd, TcpLease)> {
+    pub fn readiness_fd(&self) -> io::Result<(trames_platform::fd::OwnedFd, TcpLease)> {
         let lease = self
             .retain()
             .map_err(|e| io::Error::from_raw_os_error(e.0 as i32))?;
@@ -282,7 +291,10 @@ mod tests {
         }
         assert_eq!(receiver.poll(2).unwrap(), 2);
         assert_eq!(receiver.recv(8, 0).unwrap().data, b"pre");
+        #[cfg(unix)]
         assert!(receiver.at_mark().unwrap());
+        #[cfg(windows)]
+        assert_eq!(receiver.at_mark(), Err(NetError(95)));
         assert_eq!(receiver.recv(1, MSG_PEEK | MSG_OOB).unwrap().data, b"!");
         assert_eq!(receiver.poll(2).unwrap(), 2);
         assert_eq!(receiver.recv(1, MSG_OOB).unwrap().data, b"!");

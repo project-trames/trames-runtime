@@ -502,6 +502,7 @@ fn system_resolver_worker_returns_bounded_dns_wire_answer() {
 }
 
 #[test]
+#[cfg(unix)]
 fn tcp_gateway_preserves_urgent_data_in_both_directions() {
     use std::io::{Read, Write};
     use trames_net::MSG_OOB;
@@ -525,8 +526,8 @@ fn tcp_gateway_preserves_urgent_data_in_both_directions() {
                 Ok(1) => break,
                 Err(err)
                     if matches!(
-                        err.raw_os_error(),
-                        Some(nix::libc::EINVAL) | Some(nix::libc::EWOULDBLOCK)
+                        err.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::WouldBlock
                     ) && Instant::now() < end =>
                 {
                     std::thread::yield_now()

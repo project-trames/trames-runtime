@@ -4,7 +4,6 @@ use crate::{dns, NetError, NetworkMode, Received, MSG_PEEK};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
-    os::unix::net::UnixDatagram,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc, Mutex, Weak,
@@ -153,8 +152,8 @@ pub(crate) struct Endpoint {
     state: Mutex<State>,
     epoch: AtomicU64,
     write_epoch: AtomicU64,
-    ready: Arc<UnixDatagram>,
-    notify: UnixDatagram,
+    ready: Arc<trames_platform::NotifyReceiver>,
+    notify: trames_platform::NotifySender,
 }
 struct Admission<'a> {
     endpoint: &'a Endpoint,
@@ -178,9 +177,7 @@ impl Drop for Admission<'_> {
 }
 impl Endpoint {
     pub fn new(service: Arc<Service>, stream: bool) -> std::io::Result<Arc<Self>> {
-        let (ready, notify) = UnixDatagram::pair()?;
-        ready.set_nonblocking(true)?;
-        notify.set_nonblocking(true)?;
+        let (ready, notify) = trames_platform::notification()?;
         Ok(Arc::new(Self {
             service,
             stream,
@@ -199,17 +196,11 @@ impl Endpoint {
         }
         state.replies.front().map(Vec::len)
     }
-    pub fn waiter(&self) -> Arc<UnixDatagram> {
+    pub fn waiter(&self) -> Arc<trames_platform::NotifyReceiver> {
         self.ready.clone()
     }
     fn drain_notification(&self) {
-        loop {
-            match self.ready.recv(&mut [0; 32]) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                _ => break,
-            }
-        }
+        let _ = self.ready.clear();
     }
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Relaxed)
@@ -218,12 +209,7 @@ impl Endpoint {
         self.write_epoch.load(Relaxed)
     }
     fn notify(&self) {
-        loop {
-            match self.notify.send(&[1]) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                _ => break,
-            }
-        }
+        let _ = self.notify.notify();
     }
     fn reserve(&self) -> Result<Admission<'_>> {
         let mut s = self.state.lock().unwrap();
@@ -443,6 +429,7 @@ mod tests {
     // libc/NSS may synthesize localhost families not present in /etc/hosts;
     // musl follows its actual configuration. Compare the wire reply with the
     // original family-specific native resolver rather than requiring IPv6.
+    #[cfg(unix)]
     fn localhost_rcode(kind: u16) -> u8 {
         use nix::libc;
         let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
@@ -467,9 +454,21 @@ mod tests {
             2
         }
     }
+    #[cfg(windows)]
+    fn localhost_rcode(kind: u16) -> u8 {
+        match trames_platform::dns::resolve_host("localhost", kind == 28) {
+            Ok(_) => 0,
+            Err(error)
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Networking::WinSock::WSAHOST_NOT_FOUND) =>
+            {
+                3
+            }
+            Err(_) => 2,
+        }
+    }
     #[test]
     fn completion_notifies_the_original_endpoint_without_a_guest_tick() {
-        use std::os::fd::AsFd;
         for stream in [false, true] {
             let endpoint = Endpoint::new(Service::new(NetworkMode::Loopback), stream).unwrap();
             let packet = query(101, b"localhost", 1);
@@ -482,42 +481,29 @@ mod tests {
             // Do not call Endpoint::poll/recv/Service::tick until the actual
             // native notification arrives. Polling in the test hid this bug.
             let waiter = endpoint.waiter();
-            let mut fds = [nix::poll::PollFd::new(
-                waiter.as_fd(),
-                nix::poll::PollFlags::POLLIN,
-            )];
-            assert_eq!(nix::poll::poll(&mut fds, 2000u16).unwrap(), 1);
+            assert_eq!(crate::test_wait::readable(&waiter, 2000), 1);
             assert!(!endpoint.state.lock().unwrap().replies.is_empty());
             assert_eq!(endpoint.poll(1), 1);
             assert!(!endpoint.recv(512, 0).unwrap().data.is_empty());
             assert_eq!(endpoint.poll(1), 0);
-            assert_eq!(nix::poll::poll(&mut fds, 0u16).unwrap(), 0);
+            assert_eq!(crate::test_wait::readable(&waiter, 0), 0);
         }
     }
     #[test]
     fn shutdown_framing_errors_and_released_reply_slots_notify_native_waiters() {
-        use std::os::fd::AsFd;
         let service = Service::new(NetworkMode::Loopback);
         for stream in [false, true] {
             let endpoint = Endpoint::new(service.clone(), stream).unwrap();
             let waiter = endpoint.waiter();
-            let mut fds = [nix::poll::PollFd::new(
-                waiter.as_fd(),
-                nix::poll::PollFlags::POLLIN,
-            )];
-            assert_eq!(nix::poll::poll(&mut fds, 0u16).unwrap(), 0);
+            assert_eq!(crate::test_wait::readable(&waiter, 0), 0);
             endpoint.shutdown(0).unwrap();
-            assert_eq!(nix::poll::poll(&mut fds, 1000u16).unwrap(), 1);
+            assert_eq!(crate::test_wait::readable(&waiter, 1000), 1);
             assert_eq!(endpoint.poll(1), 1);
         }
         let stream = Endpoint::new(service.clone(), true).unwrap();
         let waiter = stream.waiter();
-        let mut fds = [nix::poll::PollFd::new(
-            waiter.as_fd(),
-            nix::poll::PollFlags::POLLIN,
-        )];
         stream.send(&[0xff, 0xff]).unwrap();
-        assert_eq!(nix::poll::poll(&mut fds, 1000u16).unwrap(), 1);
+        assert_eq!(crate::test_wait::readable(&waiter, 1000), 1);
         assert_eq!(stream.poll(1), 24);
 
         let udp = Endpoint::new(service, false).unwrap();
@@ -527,13 +513,9 @@ mod tests {
         assert_eq!(udp.poll(4), 0);
         let epoch = udp.write_epoch();
         let waiter = udp.waiter();
-        let mut fds = [nix::poll::PollFd::new(
-            waiter.as_fd(),
-            nix::poll::PollFlags::POLLIN,
-        )];
-        assert_eq!(nix::poll::poll(&mut fds, 0u16).unwrap(), 0);
+        assert_eq!(crate::test_wait::readable(&waiter, 0), 0);
         udp.recv(512, 0).unwrap();
-        assert_eq!(nix::poll::poll(&mut fds, 1000u16).unwrap(), 1);
+        assert_eq!(crate::test_wait::readable(&waiter, 1000), 1);
         assert_eq!(udp.poll(4), 4);
         assert_ne!(udp.write_epoch(), epoch);
     }

@@ -50,6 +50,10 @@ impl State {
 }
 impl Endpoint {
     pub(super) fn poll(&self, events: u16) -> Result<u16> {
+        #[cfg(windows)]
+        if let NativeSocket::Echo(echo) = &self.socket {
+            return Ok(echo.poll(events));
+        }
         let mut wanted = PollFlags::empty();
         if events & 0x2001 != 0 {
             wanted |= PollFlags::POLLIN;
@@ -83,7 +87,7 @@ impl Endpoint {
                 fd.revents & nix::libc::POLLRDHUP != 0,
             )
         };
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", windows))]
         let ready = {
             let mut fds = [PollFd::new(self.as_fd(), wanted)];
             poll(&mut fds, PollTimeout::ZERO).map_err(from_errno)?;
@@ -142,6 +146,15 @@ impl Endpoint {
                 result |= 0x2000;
             }
         }
+        #[cfg(windows)]
+        if events & 0x2000 != 0
+            && ready.contains(PollFlags::POLLIN)
+            && matches!(self.socket, NativeSocket::Tcp(_))
+            && self.state.connection() == Connection::Connected
+            && host_windows::tcp_read_closed(self.as_fd()).map_err(from_io)?
+        {
+            result |= 0x2000;
+        }
         Ok(result & (events | 8 | 16 | 32))
     }
     // Only connection completion serializes its host readiness/error sampling
@@ -152,19 +165,19 @@ impl Endpoint {
     ) -> Result<bool> {
         let _completion = self.completion.lock().unwrap();
         if self.state.connection() == Connection::Connecting && self.poll(4)? & (4 | 8 | 16) != 0 {
-            if let Some(error) = self.control().take_error().map_err(from_io)? {
+            if let Some(error) = self.control()?.take_error().map_err(from_io)? {
                 self.state
                     .set_connection(Connection::Failed(from_io(error).0));
             } else {
                 let check = self
-                    .control()
+                    .control()?
                     .peer_addr()
                     .map_err(from_io)
                     .and_then(|a| a.as_socket().ok_or(NetError(5)))
                     .and_then(policy);
                 if let Err(error) = check {
                     self.state.set_connection(Connection::Failed(error.0));
-                    let _ = self.control().shutdown(Shutdown::Both);
+                    let _ = self.control()?.shutdown(Shutdown::Both);
                 } else {
                     self.state.set_connection(Connection::Connected);
                 }

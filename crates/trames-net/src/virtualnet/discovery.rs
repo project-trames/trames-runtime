@@ -1,12 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host-owned names, alive only while the endpoint retains its kernel file leases.
 //! Consulted only for local DNS questions; no packet-loop scans, watcher or service thread.
+#[cfg(any(unix, test))]
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::Path,
 };
+
+fn open(path: &Path, create: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    return OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path);
+    #[cfg(windows)]
+    trames_platform::local_record::open(path, create)
+}
+fn try_lease(file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    return match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    };
+    #[cfg(windows)]
+    trames_platform::local_record::try_lease(file)
+}
+fn socket_key(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let socket = fs::symlink_metadata(path)?;
+        if !socket.file_type().is_socket() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((socket.dev(), socket.ino()))
+    }
+    #[cfg(windows)]
+    trames_platform::local_record::socket_key(path)
+}
 
 pub(super) struct Discovery {
     _id: File,
@@ -24,32 +65,24 @@ fn label(name: &str) -> io::Result<String> {
     Ok(name.to_ascii_lowercase())
 }
 fn lease(path: &Path, record: &[u8]) -> io::Result<File> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(path)?;
+    let mut file = open(path, true)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    file.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => io::Error::new(
+    if !try_lease(&file)? {
+        return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "network DNS name or address is already active",
-        ),
-        fs::TryLockError::Error(e) => e,
-    })?;
+        ));
+    }
     file.write_all(record)?;
     file.set_len(record.len() as u64)?;
     Ok(file)
 }
 impl Discovery {
     pub fn bind(dir: &Path, id: u8, name: Option<&str>) -> io::Result<Self> {
-        let socket = fs::symlink_metadata(dir.join(format!("p{id}")))?;
-        let record = format!("{id} {} {}\n", socket.dev(), socket.ino());
+        let (volume, file) = socket_key(&dir.join(format!("p{id}")))?;
+        let record = format!("{id} {volume} {file}\n");
         let id_file = lease(&dir.join(format!("id-{id}")), record.as_bytes())?;
         let name_file = name
             .map(|n| lease(&dir.join(format!("name-{}", label(n)?)), record.as_bytes()))
@@ -61,17 +94,12 @@ impl Discovery {
     }
 }
 fn active(dir: &Path, key: &str) -> Option<u8> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(dir.join(key))
-        .ok()?;
+    let file = open(&dir.join(key), false).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    match file.try_lock() {
-        Err(fs::TryLockError::WouldBlock) => (),
-        _ => return None,
+    if try_lease(&file).ok()? {
+        return None;
     }
     let mut text = String::new();
     (&file).take(128).read_to_string(&mut text).ok()?;
@@ -83,11 +111,9 @@ fn active(dir: &Path, key: &str) -> Option<u8> {
     if !(2..=254).contains(&id) {
         return None;
     }
-    let socket = fs::symlink_metadata(dir.join(format!("p{id}"))).ok()?;
-    (socket.file_type().is_socket()
-        && fields[1].parse::<u64>().ok()? == socket.dev()
-        && fields[2].parse::<u64>().ok()? == socket.ino())
-    .then_some(id)
+    let (volume, file) = socket_key(&dir.join(format!("p{id}"))).ok()?;
+    (fields[1].parse::<u64>().ok()? == volume && fields[2].parse::<u64>().ok()? == file)
+        .then_some(id)
 }
 pub(super) fn resolve(dir: &Path, name: &str) -> Option<u8> {
     let stem = name.strip_suffix(".trames")?;
@@ -104,7 +130,7 @@ pub(super) fn resolve(dir: &Path, name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
+    use trames_platform::local_net::UnixListener;
     #[test]
     fn leases_stop_stale_names_case_collisions_and_address_reuse() {
         let root = std::env::temp_dir().join(format!("trames-dns-{}", std::process::id()));

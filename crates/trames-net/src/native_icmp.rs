@@ -2,28 +2,11 @@
 //! Guest raw echo ABI over host unprivileged ICMP datagrams. No host raw socket.
 use super::*;
 use nix::libc;
-use std::{
-    mem::{size_of, size_of_val, zeroed},
-    os::fd::AsRawFd,
-};
+use std::mem::{size_of, size_of_val, zeroed};
+use trames_platform::fd::AsRawFd;
 
-#[derive(Default)]
-pub(super) struct Echo {
-    pub identifier: Option<[u8; 2]>,
-    pub filter: [u32; 8],
-    pub hop: Option<u8>,
-    pub receive_hop: bool,
-}
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for pair in bytes.chunks(2) {
-        sum += u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]) as u32;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 65535) + (sum >> 16);
-    }
-    !(sum as u16)
-}
+use super::icmp_common::checksum;
+pub(super) use super::icmp_common::Echo;
 pub(super) fn configure(socket: &RawNativeSocket, family: u32) -> Result<()> {
     let option = if family == 2 {
         libc::IP_RECVTTL
@@ -67,24 +50,6 @@ pub(super) fn configure(socket: &RawNativeSocket, family: u32) -> Result<()> {
     Ok(())
 }
 impl Socket {
-    pub(super) fn check_echo(&self, data: &[u8]) -> Result<[u8; 2]> {
-        if !(8..=1400).contains(&data.len()) {
-            return Err(NetError(90));
-        }
-        if data[0] != if self.family == 2 { 8 } else { 128 } || data[1] != 0 {
-            return Err(NetError(95));
-        }
-        let id = [data[4], data[5]];
-        if self
-            .echo
-            .borrow()
-            .identifier
-            .is_some_and(|previous| previous != id)
-        {
-            return Err(NetError(95));
-        }
-        Ok(id)
-    }
     pub(super) fn recv_echo(&self, count: usize, flags: u32) -> Result<Received> {
         let mut data = vec![0u8; 65536];
         // SAFETY: sockaddr_storage/msghdr are C POD structures; all pointers below

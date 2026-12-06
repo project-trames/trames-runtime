@@ -18,6 +18,25 @@ mod rtnetlink;
 mod shared_state;
 mod socket_filter;
 mod socket_quota;
+#[cfg(test)]
+mod test_wait {
+    pub fn readable(fd: impl trames_platform::fd::AsFd, timeout: u16) -> i32 {
+        use trames_platform::fd::AsRawFd;
+        let mut source = trames_platform::pollfd {
+            fd: fd.as_fd().as_raw_fd(),
+            events: trames_platform::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one original borrowed resource, retained for the bounded wait.
+        let result = unsafe { trames_platform::poll(&mut source, 1, i32::from(timeout)) };
+        assert!(
+            result >= 0,
+            "native wait failed: {}",
+            std::io::Error::last_os_error()
+        );
+        result
+    }
+}
 pub use socket_quota::GUEST_SOCKET_LIMIT;
 pub mod tun;
 pub use netdev::{Address as DeviceAddress, Device, DeviceKind, Ipv4Ingress, Route as DeviceRoute};
@@ -29,7 +48,7 @@ pub use native::{
     MSG_PEEK, MSG_TRUNC,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-pub use virtualnet::{Fabric, LinkStats, NetworkInfo, NetworkStats, WireWait};
+pub use virtualnet::{Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait};
 type Result<T> = std::result::Result<T, NetError>;
 fn parse_linger(value: &[u8]) -> Result<Option<Duration>> {
     let bytes = value.get(..8).ok_or(NetError(22))?;
@@ -651,8 +670,8 @@ macro_rules! delegate {
 #[derive(Clone)]
 pub enum WaitSource {
     Native(Arc<native::Socket>),
-    Link(Arc<std::os::unix::net::UnixDatagram>),
-    Wire(Arc<WireWait>),
+    Link(Arc<trames_platform::NotifyReceiver>),
+    Wire(Arc<WireSource>),
 }
 impl WaitSource {
     pub fn identity(&self) -> usize {
@@ -671,13 +690,21 @@ impl WaitSource {
             Self::Link(_) => (),
         }
     }
-    fn fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+    fn fd(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
         match self {
             Self::Native(s) => s.wait_event_fd(),
-            Self::Link(s) => Ok(s.try_clone()?.into()),
-            Self::Wire(s) => {
-                use std::os::fd::AsFd;
+            Self::Link(s) => {
+                use trames_platform::fd::AsFd;
                 s.as_fd().try_clone_to_owned()
+            }
+            Self::Wire(s) => {
+                #[cfg(unix)]
+                {
+                    use trames_platform::fd::AsFd;
+                    s.as_fd().try_clone_to_owned()
+                }
+                #[cfg(windows)]
+                s.fd()
             }
         }
     }
@@ -955,11 +982,13 @@ impl Socket {
             .flat_map(|socket| socket.wait_interests())
             .collect();
         if let Some(link) = external {
-            sources.push(WaitSource::Wire(link));
+            sources.extend(link.sources().into_iter().map(WaitSource::Wire));
         }
         (sources, delay)
     }
-    pub fn wait_sources(&self) -> std::io::Result<(Vec<std::os::fd::OwnedFd>, Option<Duration>)> {
+    pub fn wait_sources(
+        &self,
+    ) -> std::io::Result<(Vec<trames_platform::fd::OwnedFd>, Option<Duration>)> {
         let (sources, delay) = self.wait_interests();
         let fds = sources
             .into_iter()
@@ -1567,7 +1596,7 @@ pub fn wait(sockets: &[(Arc<Socket>, u16)], timeout: Duration) -> Result<()> {
 /// Wait on native resources and network transports in the same idle executor.
 pub fn wait_with_fds(
     sockets: &[(Arc<Socket>, u16)],
-    fds: &[std::os::fd::BorrowedFd<'_>],
+    fds: &[trames_platform::fd::BorrowedFd<'_>],
     timeout: Duration,
 ) -> Result<()> {
     let mut native = Vec::new();
@@ -1601,10 +1630,20 @@ pub fn wait_with_fds(
         duration = duration.min(f.next_wait());
         native.extend(f.native_waiters());
     }
-    use std::os::fd::AsFd;
+    use trames_platform::fd::AsFd;
     let links: Vec<_> = fabrics.iter().filter_map(Fabric::external_waiter).collect();
     let mut fds = fds.to_vec();
+    #[cfg(unix)]
     fds.extend(links.iter().map(|link| link.as_fd()));
+    #[cfg(windows)]
+    let link_fds = links
+        .iter()
+        .flat_map(|link| link.sources())
+        .map(|source| WaitSource::Wire(source).fd())
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| NetError(5))?;
+    #[cfg(windows)]
+    fds.extend(link_fds.iter().map(AsFd::as_fd));
     if native.is_empty() && fds.is_empty() {
         std::thread::sleep(duration);
     } else {

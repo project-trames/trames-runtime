@@ -641,7 +641,18 @@ impl Gateway {
                 if events == 0 {
                     continue;
                 }
-                let at_mark = flow.native.at_mark().unwrap_or(false);
+                let at_mark = match flow.native.at_mark() {
+                    Ok(mark) => mark,
+                    #[cfg(windows)]
+                    Err(NetError(95)) => {
+                        // The native provider cannot expose a reliable urgent
+                        // position. Abort rather than mark or omit normal bytes.
+                        t.abort();
+                        gone.push(index);
+                        continue;
+                    }
+                    Err(_) => false,
+                };
                 let count = if at_mark { 1 } else { room.min(BUFFER) };
                 match flow.native.recv(count, 0) {
                     Ok(r) => {
@@ -1136,6 +1147,59 @@ mod tests {
             }
             assert!(Instant::now() < end, "gateway test timed out");
             crate::wait(&[(socket.clone(), 1 | 4)], Duration::from_millis(2)).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn native_gateway_rejects_unrepresentable_urgent_positions_without_marking_normal_bytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fabric = Fabric::new().unwrap();
+        fabric
+            .map_host_ip("198.18.0.1".parse().unwrap(), "127.0.0.1".parse().unwrap())
+            .unwrap();
+        let network = crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+        let client = network.socket(2, 1, 0).unwrap();
+        assert_eq!(
+            client.connect(SocketAddr::new(
+                "198.18.0.1".parse().unwrap(),
+                listener.local_addr().unwrap().port()
+            )),
+            Err(NetError(115))
+        );
+        until(&client, || {
+            if client.connect_complete()? {
+                Ok(())
+            } else {
+                Err(NetError(11))
+            }
+        });
+        let (mut host, _) = listener.accept().unwrap();
+        host.write_all(b"pre").unwrap();
+        socket2::SockRef::from(&host)
+            .send_out_of_band(b"!")
+            .unwrap();
+        host.write_all(b"normal").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let native = fabric.0.borrow().gateway.tcp[0].native.clone();
+        while native.poll(2).unwrap() != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "native provider did not observe an urgent byte"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        loop {
+            match client.recv(128, 0) {
+                Err(NetError(11)) => {
+                    assert!(Instant::now() < deadline);
+                    crate::wait(&[(client.clone(), 1)], Duration::from_millis(10)).unwrap();
+                }
+                Err(NetError(104 | 107)) => break,
+                result => panic!(
+                    "unsupported native urgent position must reset the stream: {:?}",
+                    result.map(|received| received.data)
+                ),
+            }
         }
     }
 

@@ -9,7 +9,7 @@ mod discovery;
 mod ethernet;
 mod multicast;
 mod wire;
-pub use wire::WireWait;
+pub use wire::{WireSource, WireWait};
 mod gateway;
 #[cfg(test)]
 mod icmp_tests;
