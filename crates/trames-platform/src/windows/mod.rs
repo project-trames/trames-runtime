@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+pub mod datagram;
+pub use datagram::DatagramIo;
 pub mod dns;
 pub mod fd;
 pub mod fs;
@@ -6,6 +8,7 @@ mod memory;
 mod native_pipe;
 pub mod network;
 mod peer_close;
+pub mod socket_events;
 pub mod unix_net;
 pub use native_pipe::NativePipe;
 pub use peer_close::PeerClose;
