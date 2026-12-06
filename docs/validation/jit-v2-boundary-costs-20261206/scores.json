@@ -1,0 +1,229 @@
+{
+  "native": {
+    "single_core": 3963,
+    "multi_core": 14324,
+    "workloads": {
+      "File Compression": {
+        "single_core": 3380,
+        "multi_core": 9480
+      },
+      "Navigation": {
+        "single_core": 3464,
+        "multi_core": 12903
+      },
+      "HTML5 Browser": {
+        "single_core": 4526,
+        "multi_core": 17827
+      },
+      "PDF Renderer": {
+        "single_core": 4332,
+        "multi_core": 17869
+      },
+      "Photo Library": {
+        "single_core": 3424,
+        "multi_core": 15888
+      },
+      "Clang": {
+        "single_core": 5004,
+        "multi_core": 23234
+      },
+      "Text Processing": {
+        "single_core": 4158,
+        "multi_core": 5390
+      },
+      "Asset Compression": {
+        "single_core": 3628,
+        "multi_core": 17031
+      },
+      "Object Detection": {
+        "single_core": 3192,
+        "multi_core": 11756
+      },
+      "Background Blur": {
+        "single_core": 3491,
+        "multi_core": 13690
+      },
+      "Horizon Detection": {
+        "single_core": 3983,
+        "multi_core": 15793
+      },
+      "Object Remover": {
+        "single_core": 4893,
+        "multi_core": 15782
+      },
+      "HDR": {
+        "single_core": 4826,
+        "multi_core": 18218
+      },
+      "Photo Filter": {
+        "single_core": 4892,
+        "multi_core": 15407
+      },
+      "Ray Tracer": {
+        "single_core": 3356,
+        "multi_core": 17069
+      },
+      "Structure from Motion": {
+        "single_core": 4045,
+        "multi_core": 15392
+      }
+    }
+  },
+  "previous": {
+    "runtime": "3f283363fb7e76b84f0963ec999ae5e99fa13c5c",
+    "product_pin": "65399ceb8b1ed91203eeb54234a562297b4bbb93",
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19564370",
+    "single_core": 1474,
+    "multi_core": 2747,
+    "workloads": {
+      "File Compression": {
+        "single_core": 1130,
+        "multi_core": 2020
+      },
+      "Navigation": {
+        "single_core": 1430,
+        "multi_core": 2861
+      },
+      "HTML5 Browser": {
+        "single_core": 1578,
+        "multi_core": 4908
+      },
+      "PDF Renderer": {
+        "single_core": 1191,
+        "multi_core": 641
+      },
+      "Photo Library": {
+        "single_core": 1675,
+        "multi_core": 1831
+      },
+      "Clang": {
+        "single_core": 1217,
+        "multi_core": 3640
+      },
+      "Text Processing": {
+        "single_core": 967,
+        "multi_core": 671
+      },
+      "Asset Compression": {
+        "single_core": 1660,
+        "multi_core": 5793
+      },
+      "Object Detection": {
+        "single_core": 1593,
+        "multi_core": 3625
+      },
+      "Background Blur": {
+        "single_core": 1714,
+        "multi_core": 2956
+      },
+      "Horizon Detection": {
+        "single_core": 2253,
+        "multi_core": 7712
+      },
+      "Object Remover": {
+        "single_core": 1504,
+        "multi_core": 2789
+      },
+      "HDR": {
+        "single_core": 1905,
+        "multi_core": 4969
+      },
+      "Photo Filter": {
+        "single_core": 1247,
+        "multi_core": 894
+      },
+      "Ray Tracer": {
+        "single_core": 2079,
+        "multi_core": 8445
+      },
+      "Structure from Motion": {
+        "single_core": 1522,
+        "multi_core": 5392
+      }
+    },
+    "times_seconds": {
+      "wall": 585.852,
+      "user": 658.747,
+      "system": 132.548
+    }
+  },
+  "current": {
+    "runtime": "c61e77c7647556550376be34c28d498a18972c85",
+    "product_pin": "7873dd8ba98c1fe6b1a1490a24eb168fbcbda9a3",
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19564805",
+    "single_core": 1484,
+    "multi_core": 3495,
+    "workloads": {
+      "File Compression": {
+        "single_core": 1165,
+        "multi_core": 2103
+      },
+      "Navigation": {
+        "single_core": 1358,
+        "multi_core": 2999
+      },
+      "HTML5 Browser": {
+        "single_core": 1440,
+        "multi_core": 4322
+      },
+      "PDF Renderer": {
+        "single_core": 1244,
+        "multi_core": 1913
+      },
+      "Photo Library": {
+        "single_core": 1664,
+        "multi_core": 3426
+      },
+      "Clang": {
+        "single_core": 1184,
+        "multi_core": 3977
+      },
+      "Text Processing": {
+        "single_core": 1037,
+        "multi_core": 1230
+      },
+      "Asset Compression": {
+        "single_core": 1679,
+        "multi_core": 6457
+      },
+      "Object Detection": {
+        "single_core": 1634,
+        "multi_core": 4122
+      },
+      "Background Blur": {
+        "single_core": 1654,
+        "multi_core": 3537
+      },
+      "Horizon Detection": {
+        "single_core": 2141,
+        "multi_core": 7826
+      },
+      "Object Remover": {
+        "single_core": 1685,
+        "multi_core": 5870
+      },
+      "HDR": {
+        "single_core": 1889,
+        "multi_core": 5048
+      },
+      "Photo Filter": {
+        "single_core": 1387,
+        "multi_core": 1193
+      },
+      "Ray Tracer": {
+        "single_core": 2082,
+        "multi_core": 8412
+      },
+      "Structure from Motion": {
+        "single_core": 1516,
+        "multi_core": 4433
+      }
+    },
+    "times_seconds": {
+      "wall": 440.252,
+      "user": 511.063,
+      "system": 100.794
+    },
+    "official_result_verified": "2026-12-06 Asia/Hong_Kong, in-app browser visible accessibility table"
+  }
+}

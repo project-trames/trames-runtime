@@ -31,7 +31,7 @@
     "android_native_profile_check": "pass, memory/JIT/session, NDK 28.2 API 29"
   },
   "benchmark": {
-    "status": "ordinary release ready; full clean run pending",
+    "status": "complete; all 32 workloads, guest exit 0, completed true, official result read back",
     "binary_sha256": "ab1b34fc1ed9cfa4d470aac59b335b54256733d9b28424dd11f5cf2e8ee74f08",
     "fixture_sha256": "11fbb669976a5c86d88b67647fa66831996b5ee316a95ae2a1b33fc57545ea07",
     "profile_fallbacks": false,
@@ -41,6 +41,31 @@
     "previous_multi_core": 2747,
     "previous_wall_seconds": 585.852,
     "previous_user_seconds": 658.747,
-    "previous_system_seconds": 132.548
+    "previous_system_seconds": 132.548,
+    "runtime": "c61e77c7647556550376be34c28d498a18972c85",
+    "product_pin": "7873dd8ba98c1fe6b1a1490a24eb168fbcbda9a3",
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19564805",
+    "single_core": 1484,
+    "multi_core": 3495,
+    "wall_seconds": 440.252,
+    "user_seconds": 511.063,
+    "system_seconds": 100.794,
+    "workloads_completed": 32,
+    "claim_credentials": "redacted from archived transcript",
+    "concurrent_builds": false,
+    "debugger": false,
+    "profiler": false,
+    "official_score_readback": true,
+    "environment": {
+      "host": "Linux AArch64 Lima/VZ, 6 vCPUs, 8 GiB, 4 KiB host granules",
+      "guest": "Debian 13, Geekbench reports 4.00 GiB",
+      "benchmark": "Geekbench 6.7.1 Preview for Linux AArch64"
+    },
+    "comparison_note": "Single ordinary full run per revision; no confidence interval. Native reference uses Ubuntu and a different reported memory limit.",
+    "evidence_sha256": {
+      "geekbench-full.log.gz": "9ad66acbbd063f4697e624e7e093a5115c14d13d97994ade813fee29de1f3b7d",
+      "geekbench-stages.jsonl.gz": "a04f55d6fbc09e70d805f60a0e0f8cc8329a07c98eb9fbdbc857c7b6ec02d65e",
+      "scores.json": "975ebb3c37b08d7417884e991ae496deee51214b86f41030daab10a4101adf71"
+    }
   }
 }
