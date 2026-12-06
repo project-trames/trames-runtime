@@ -78,9 +78,42 @@ profile and ordinary release are used. The previous complete run is **1260 /
 **3m53.956s**, on Ubuntu and a different reported memory profile; it remains an
 informative reference, not a strict same-environment performance gate.
 
-The new full run is pending. Profiling and syscall tracing are disabled.
-No score or speedup is inferred from passing tests. Actual Android and 16 KiB
-host-page device performance remain separate gates.
+Runtime **db2b651a** (product pin **f7869b6b**), ordinary release SHA256
+`bb0ebe3e72140d5f2b27e4a5f0545f5450ff1551ea247c210b92287102fc5922`,
+completes all **32 workloads**, uploads successfully and reports the actual
+terminal marker `LINUX_GEEKBENCH_DONE:0` and harness `completed: true`.
+There are no concurrent builds, perf recordings or debugger attachments;
+profiling and syscall tracing are disabled.
+
+The [official result](https://browser.geekbench.com/v6/cpu/19564141), visibly
+verified through the in-app browser, is **1344 single-core / 2591 multi-core**.
+The full 16-workload native/before/after scores are retained in `scores.json`.
+
+| Run | Single-core | Multi-core | Wall | Aggregate user / system |
+| --- | ---: | ---: | ---: | ---: |
+| Prior complete single-structure run | 1260 | 2187 | 10m24.803s | 641.933 / 255.448s |
+| This scalability repair | 1344 | 2591 | 10m01.064s | 694.892 / 121.962s |
+| Same-VM native reference | 3963 | 14324 | 3m53.956s | 145.295 / 10.895s |
+
+Observed total scores rise **6.7% / 18.5%**, wall time falls **3.8%**, and
+aggregate kernel time falls **52.3%**. Workloads adapt their amount of work;
+aggregate CPU and stage time are not substitutes for their official scores.
+These are one completed run per revision, not repeated-median acceptance data.
+
+Ray Tracer changes from **474 / 1359 to 1925 / 4357** (**4.06× / 3.21×**).
+Object Remover changes from **828 / 1055 to 890 / 2285** (multi-core **2.17×**).
+Other results are mixed: PDF is **1044 / 607**, Text Processing **885 / 581**,
+and Photo Filter **1119 / 1109**, so poor or negative multicore scaling remains.
+Clang multi-core is **3586**, below the prior **3948**; no all-workload speedup
+is claimed. Externally observed PDF stage time is **73.370 s**, versus **76.356 s**
+previously; single-core total is **248.757 s**, versus **257.295 s** previously.
+
+The new aggregate scores are **33.9% / 18.1%** of the informative native
+reference. The fixes and lifetime/ISA/coherence regressions are established;
+**near-native throughput and the remaining multicore performance gate are not**.
+The older lane-fallback state snapshot does not, by itself, establish the
+remaining bottleneck after these changes. Actual Android and 16 KiB host-page
+device performance remain separate gates.
 
 The [receipt](jit-v2-scalability-20261206/receipt.json) contains source hashes,
 scoped result counts and compressed validation transcripts. Benchmark result

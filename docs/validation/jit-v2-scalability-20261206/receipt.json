@@ -42,7 +42,7 @@
   "benchmark": {
     "profile_fallbacks": false,
     "syscall_trace": false,
-    "outcome": "ordinary release build; full rerun pending",
+    "outcome": "completed all 32 workloads, upload success, guest marker 0 and harness completed true",
     "fixture_sha256": "11fbb669976a5c86d88b67647fa66831996b5ee316a95ae2a1b33fc57545ea07",
     "previous_runtime": "402c51b33a20b150b128df3716f4694b558e89c2",
     "previous_single_core": 1260,
@@ -50,6 +50,24 @@
     "previous_wall_seconds": 624.803,
     "native_single_core": 3963,
     "native_multi_core": 14324,
-    "binary_sha256": "bb0ebe3e72140d5f2b27e4a5f0545f5450ff1551ea247c210b92287102fc5922"
+    "binary_sha256": "bb0ebe3e72140d5f2b27e4a5f0545f5450ff1551ea247c210b92287102fc5922",
+    "runtime": "db2b651ab18f100b1748198403e9324792e9b194",
+    "product_pin": "f7869b6b",
+    "single_core": 1344,
+    "multi_core": 2591,
+    "browser_url": "https://browser.geekbench.com/v6/cpu/19564141",
+    "wall_seconds": 601.064,
+    "user_seconds": 694.892,
+    "system_seconds": 121.962,
+    "completed": true,
+    "guest_exit_code": 0,
+    "concurrent_builds": false,
+    "perf_recording": false,
+    "debugger_attached": false,
+    "result_readback": "verified official result page through in-app browser",
+    "observed_workloads": 32,
+    "single_core_observed_seconds": 248.757,
+    "single_core_ray_tracer_observed_seconds": 17.052,
+    "multi_core_pdf_observed_seconds": 73.37
   }
 }

@@ -5,6 +5,8 @@ debugging from Android to the existing matching-ISA AArch64 Linux VM, then
 migrating the complete audited FP/SIMD tables instead of adding individual hot
 opcodes. The final ordinary-release JIT result is **1260 single-core / 2187 multi-core** after complete NEON single-structure admission, up from **644 / 823** after the cache repairs. Full wall time falls from **28m58.681s to 10m24.803s**. The same-VM native reference is **3963 / 14324**; the performance gates remain unmet.
 
+Later P0/P1/P2 scalability, lifecycle and cache-maintenance repairs complete at **1344 / 2591**; see the [2026-12-06 follow-up](jit-v2-scalability-20261206.md).
+
 ## Execution and inputs
 
 Lima/VZ AArch64 Linux, six virtual CPUs, 8 GiB VM RAM, 4 KiB host pages. The
