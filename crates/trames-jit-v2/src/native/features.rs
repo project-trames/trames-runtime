@@ -62,8 +62,10 @@ fn from_host(raw: Features) -> Profile {
     // Keep the existing virtual CPU ceiling, but never steer libc toward an
     // extension implemented only in software on this native host.
     let allowed = Features {
-        hwcap: raw.hwcap & trames_interpreter::HWCAP,
-        hwcap2: raw.hwcap2 & trames_interpreter::HWCAP2,
+        hwcap: raw.hwcap & trames_interpreter::HWCAP & !(1 << 33),
+        // Multi-instruction MOPS and newer memory/control extensions have
+        // checked semantics but no complete native lowering yet.
+        hwcap2: raw.hwcap2 & trames_interpreter::HWCAP2 & !((1 << 43) | (1 << 44) | (1 << 47)),
     };
     let words = [allowed.hwcap, allowed.hwcap2];
     let names = NAMES
@@ -93,6 +95,8 @@ mod tests {
             assert_eq!(p.allowed.hwcap2 & !raw.hwcap2, 0);
             assert_eq!(p.allowed.hwcap & !trames_interpreter::HWCAP, 0);
             assert_eq!(p.allowed.hwcap2 & !trames_interpreter::HWCAP2, 0);
+            assert_eq!(p.allowed.hwcap & (1 << 33), 0);
+            assert_eq!(p.allowed.hwcap2 & ((1 << 43) | (1 << 44) | (1 << 47)), 0);
             for &(index, bit, name) in NAMES {
                 assert_eq!(
                     p.names.split_whitespace().any(|n| n == name),

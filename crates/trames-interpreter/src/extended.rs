@@ -439,6 +439,9 @@ impl Cpu {
             memory
                 .check_translation(self.x(rd))
                 .map_err(|error| CpuFault::Memory { pc, error })?;
+            if ins & !31 == 0xd50b7520 {
+                memory.invalidate_instruction_cache();
+            }
         } else if matches!(ins & 0xfffff0ff, 0xd503309f | 0xd50330bf | 0xd50330df) {
             // Conservatively use a full host fence for all architectural DMB/DSB
             // domains/types and ISB. Hints do not receive an invented barrier.

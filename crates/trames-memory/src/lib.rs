@@ -333,7 +333,16 @@ impl Translation {
     }
 }
 
+/// Address-space backend ownership and architectural instruction-cache publication.
+/// The state must not own Memory or its execution snapshots.
+pub trait ExecutionState: std::any::Any + Send + Sync {
+    fn invalidate_instructions(&self);
+}
+
 pub struct Memory {
+    // Backend ownership follows this address space, never a dormant worker.
+    execution_state: Option<Arc<dyn ExecutionState>>,
+    ic_epoch: Arc<AtomicU64>,
     // Placement policy for automatically allocated guest mappings. Fixed guest
     // addresses retain architectural validation and may use a checked backend.
     va_limit: u64,
@@ -482,6 +491,8 @@ impl Memory {
             frames.push(Some(page));
         }
         let mut cloned = Self {
+            execution_state: None,
+            ic_epoch: Arc::default(),
             va_limit: self.va_limit,
             userfaults: None,
             mmu: self.mmu.empty_like(),
@@ -712,6 +723,8 @@ impl Memory {
     pub fn new(limit: usize) -> Self {
         let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         Self {
+            execution_state: None,
+            ic_epoch: Arc::default(),
             va_limit: ADDRESS_LIMIT,
             userfaults: None,
             mmu: mmu::Arena::default(),
@@ -758,6 +771,34 @@ impl Memory {
             parallel_dirty: Vec::new(),
             parallel_mappings: BTreeSet::new(),
             parallel_reservations_dirty: false,
+        }
+    }
+    /// Address-space-owned backend metadata. Fork starts a new backend; CLONE_VM
+    /// and live execution snapshots share the original owner.
+    pub fn execution_state<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        if let Some(shared) = &self.shared {
+            return shared.borrow().execution_state();
+        }
+        let state: Arc<dyn std::any::Any + Send + Sync> = self.execution_state.as_ref()?.clone();
+        state.downcast().ok()
+    }
+    pub fn set_execution_state<T: ExecutionState>(&mut self, state: Arc<T>) {
+        if let Some(shared) = &self.shared {
+            shared.borrow_mut().set_execution_state(state);
+            return;
+        }
+        self.execution_state = Some(state);
+        self.parallel_cache = None;
+    }
+    pub fn invalidate_instruction_cache(&mut self) {
+        if let Some(shared) = &self.shared {
+            shared.borrow_mut().invalidate_instruction_cache();
+            return;
+        }
+        self.advance_code_revision();
+        self.ic_epoch.fetch_add(1, Ordering::Release);
+        if let Some(state) = &self.execution_state {
+            state.invalidate_instructions();
         }
     }
     pub fn mapped_bytes(&self) -> usize {
@@ -1046,6 +1087,7 @@ impl Memory {
             } else {
                 0u64
             })
+            .wrapping_add(self.ic_epoch.load(Ordering::Acquire))
             .wrapping_add(self.parallel_cache.as_ref().map_or(0, |c| c.code_epoch()))
             .wrapping_add(if self.has_external_code {
                 backing::external_revision()

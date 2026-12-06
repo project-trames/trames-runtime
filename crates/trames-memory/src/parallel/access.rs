@@ -872,6 +872,24 @@ impl CpuMemory for View {
         len: usize,
         operation: impl FnOnce(&[u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.hardware_mode {
+            if !crate::ordered::valid(len) {
+                return Err(MemoryError::InvalidRange);
+            }
+            let address = self.user_pointer(address);
+            if !address.is_multiple_of(len as u64) {
+                return Err(MemoryError::Alignment(address));
+            }
+            let (frame, offset) = self.reached(address, len, Access::Read)?;
+            if let Some(page) = frame.bytes.mutable() {
+                let guard = page.raw_lock(offset, len);
+                let value = guard.acquire(offset, len);
+                let mut bytes = crate::ordered::Operand([0; 8]);
+                bytes.0[..len].copy_from_slice(&value.to_le_bytes()[..len]);
+                return Ok((operation(&bytes.0[..len]), true));
+            }
+        }
         if self.raw_concurrent(address) {
             let mut bytes = crate::ordered::Operand([0; 8]);
             self.read(address, &mut bytes.0[..len])?;
@@ -892,6 +910,26 @@ impl CpuMemory for View {
         len: usize,
         operation: impl FnOnce(&mut [u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.hardware_mode {
+            if !crate::ordered::valid(len) {
+                return Err(MemoryError::InvalidRange);
+            }
+            let address = self.user_pointer(address);
+            if !address.is_multiple_of(len as u64) {
+                return Err(MemoryError::Alignment(address));
+            }
+            let (frame, offset) = self.reached(address, len, Access::Write)?;
+            self.ensure_resident(frame, address)?;
+            if let Some(page) = frame.bytes.mutable() {
+                let mut bytes = crate::ordered::Operand([0; 8]);
+                let result = operation(&mut bytes.0[..len]);
+                let mut guard = page.raw_lock(offset, len);
+                guard.release(offset, len, u64::from_le_bytes(bytes.0));
+                self.changed(frame, &mut guard.ownership, offset, len);
+                return Ok((result, true));
+            }
+        }
         if self.raw_concurrent(address) {
             if !crate::ordered::valid(len) {
                 return Err(MemoryError::InvalidRange);
@@ -1208,6 +1246,12 @@ impl CpuMemory for View {
         }
         Ok(())
     }
+    fn invalidate_instruction_cache(&mut self) {
+        self.snapshot.ic_epoch.fetch_add(1, Ordering::Release);
+        if let Some(state) = &self.snapshot.execution_state {
+            state.invalidate_instructions();
+        }
+    }
     fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
         Memory::end(address, 1)?;
@@ -1428,7 +1472,7 @@ impl CpuMemory for View {
             self.snapshot
                 .dynamic_code
                 .then_some(&*self.snapshot.code_epoch),
-            None, // backing_revision is immutable in this borrowed snapshot
+            Some(&*self.snapshot.ic_epoch), // address-space-local IC publication
             self.snapshot.external_code.then(backing::external_epoch),
         ]))
     }
@@ -1457,7 +1501,14 @@ impl CpuMemory for View {
             let (id, observed, _) = page.data_token()?;
             (id, observed)
         };
-        Some((id, observed, frame.bytes.instruction_revision()))
+        Some((
+            id,
+            observed,
+            frame
+                .bytes
+                .instruction_revision()
+                .wrapping_add(self.snapshot.ic_epoch.load(Ordering::Acquire)),
+        ))
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
         (
@@ -1468,6 +1519,7 @@ impl CpuMemory for View {
             } else {
                 0
             })
+            .wrapping_add(self.snapshot.ic_epoch.load(Ordering::Acquire))
             .wrapping_add(self.snapshot.backing_revision)
             .wrapping_add(if self.snapshot.external_code {
                 backing::external_revision()
@@ -1513,6 +1565,21 @@ impl CpuMemory for View {
         }
         if !address.is_multiple_of(len as u64) {
             return Err(MemoryError::Alignment(address));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.hardware_mode {
+            let address = self.user_pointer(address);
+            self.check(address, len, Access::Read)?;
+            let (frame, offset) = self.reached(address, len, Access::Write)?;
+            self.ensure_resident(frame, address)?;
+            if let Some(page) = frame.bytes.mutable() {
+                let mut guard = page.raw_lock(offset, len);
+                let (result, written) = guard.atomic(offset, len, operation);
+                if written {
+                    self.changed(frame, &mut guard.ownership, offset, len);
+                }
+                return Ok(result);
+            }
         }
         self.atomic_update_guarded::<true, _>(address, len, |bytes| {
             let mut value = [0; 16];

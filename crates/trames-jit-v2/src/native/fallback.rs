@@ -13,9 +13,15 @@ pub fn step(
         *engine.fallbacks.entry((cpu.inner.pc, word)).or_default() += 1;
     }
     let before = memory.instruction_identity();
+    let generation = engine.native.cache.epoch();
     let result = cpu.inner.step(memory);
-    if memory.instruction_identity() != before {
-        if let Some((_, vm)) = &engine.native.shared {
+    if memory.instruction_identity() != before && engine.native.cache.epoch() == generation {
+        if let Some(vm) = engine
+            .native
+            .shared
+            .as_ref()
+            .and_then(|(_, vm)| vm.upgrade())
+        {
             vm.invalidate();
         }
     }

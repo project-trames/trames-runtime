@@ -185,12 +185,21 @@ impl Backend for Cpu {
     }
 
     fn prepare_hardware_memory(
-        _: &mut Memory,
+        memory: &mut Memory,
         registry: &mut trames_memory::parallel::Registry,
     ) -> Result<(), trames_memory::MemoryError> {
         if NATIVE_COMPILED {
             registry.use_hardware();
         }
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if memory.execution_state::<native::shared::Vm>().is_none() {
+            memory.set_execution_state(native::shared::acquire(memory.instruction_identity().0));
+        }
+        let _ = memory;
         Ok(())
     }
     fn prepare_hardware_view(view: &mut View) {
@@ -299,6 +308,12 @@ impl Backend for Cpu {
         Self::execution_interrupt(engine)
     }
     fn finish_execution(engine: &mut Engine) {
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        engine.native.finish();
         engine.interrupt = None;
         engine.deadline = None;
     }

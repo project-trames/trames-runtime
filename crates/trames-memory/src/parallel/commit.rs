@@ -592,6 +592,8 @@ impl Memory {
         );
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
+            execution_state: self.execution_state.clone(),
+            ic_epoch: self.ic_epoch.clone(),
             va_limit: self.va_limit(),
             tlb_epoch: AtomicU64::new(0),
             tlbs: parking_lot::Mutex::new(Vec::new()),

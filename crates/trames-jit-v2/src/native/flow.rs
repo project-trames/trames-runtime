@@ -21,6 +21,8 @@ struct Cold {
     bits: u32,
     pc: Option<u64>,
     reason: u64,
+    retired: u64,
+    link: bool,
 }
 #[derive(Default)]
 pub struct Flow {
@@ -49,14 +51,21 @@ impl Flow {
             bits,
             pc,
             reason,
+            retired: 0,
+            link: false,
         });
         a.emit(0);
     }
     pub fn finish(&mut self, a: &mut Assembler) {
-        for cold in self.cold.drain(..) {
+        for cold in std::mem::take(&mut self.cold) {
             a.patch_branch(cold.at, a.position(), cold.template, cold.bits, 5);
             if let Some(pc) = cold.pc {
-                exit(a, pc, cold.reason, 0);
+                if cold.link {
+                    account(a, cold.retired);
+                    slot(a, self, pc, false);
+                } else {
+                    exit(a, pc, cold.reason, cold.retired);
+                }
             } else {
                 a.store(reg(16), reg(CTX), offset_of!(Context, pc));
                 finish(a, cold.reason, 0);
@@ -94,7 +103,8 @@ fn lookup(a: &mut Assembler, flow: &mut Flow) {
     a.extract(reg(30), reg(16), 0, 2);
     flow.branch(a, 0xb500001e, 19, None, abi::NEXT);
     a.load(reg(17), reg(CTX), offset_of!(Context, ibtc));
-    a.extract(reg(30), reg(16), 2, 12);
+    a.emit(0xca50321e); // EOR x30,x16,x16,LSR #12
+    a.extract(reg(30), reg(30), 2, 12);
     a.emit(0x8b1e1231); // ADD x17,x17,x30,LSL #4
     a.emit(0xa940463e); // LDP x30,x17,[x17]
     a.xor(reg(30), reg(30), reg(16));
@@ -159,13 +169,55 @@ fn dynamic_call(a: &mut Assembler, flow: &mut Flow, next: u64) {
     a.blr(reg(17));
     return_landing(a, flow, next);
 }
+pub fn conditional_target(word: u32, pc: u64) -> Option<u64> {
+    let bits = if word & 0xff000010 == 0x54000000 || word & 0x7e000000 == 0x34000000 {
+        19
+    } else if word & 0x7e000000 == 0x36000000 {
+        14
+    } else {
+        return None;
+    };
+    Some(pc.wrapping_add((sign((word >> 5) & ((1 << bits) - 1), bits) * 4) as u64))
+}
+/// A bounded exclusive window follows its fallthrough without a block exit.
+/// The side exit runs only when the guest condition is taken.
+pub fn exclusive_branch(
+    a: &mut Assembler,
+    flow: &mut Flow,
+    word: u32,
+    pc: u64,
+    retired: u64,
+    linked: bool,
+) {
+    let target = conditional_target(word, pc).expect("proved conditional");
+    let (template, bits) = if word & 0xff000010 == 0x54000000 {
+        (word & !0x00ffffe0, 19)
+    } else {
+        let rt = read(a, (word & 31) as u8, false, 16);
+        if word & 0x7e000000 == 0x34000000 {
+            ((word & !0x00ffffff) | rt as u32, 19)
+        } else {
+            ((word & !0x0007ffff) | rt as u32, 14)
+        }
+    };
+    flow.cold.push(Cold {
+        at: a.position(),
+        template,
+        bits,
+        pc: Some(target),
+        reason: abi::NEXT,
+        retired,
+        link: linked,
+    });
+    a.emit(0);
+}
 pub fn append_misses(a: &mut Assembler, flow: &mut Flow) {
+    flow.finish(a);
     for link in &mut flow.links {
         link.miss = a.position() * 4;
         a.landing();
         exit(a, link.target, abi::NEXT, 0);
     }
-    flow.finish(a);
 }
 pub fn control(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, retired: u64) -> bool {
     let next = pc.wrapping_add(4);

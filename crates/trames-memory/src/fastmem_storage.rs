@@ -297,7 +297,7 @@ impl FastmemStorage {
         let alias = Arc::new(Alias {
             target,
             len,
-            writable,
+            writable: AtomicBool::new(writable),
             active: AtomicBool::new(false),
         });
         if !alias.protect(true) {
@@ -354,7 +354,7 @@ pub struct FastmemMapping {
 struct Alias {
     target: usize,
     len: usize,
-    writable: bool,
+    writable: AtomicBool,
     active: AtomicBool,
 }
 impl Alias {
@@ -363,7 +363,12 @@ impl Alias {
             return true;
         }
         let prot = if active {
-            libc::PROT_READ | if self.writable { libc::PROT_WRITE } else { 0 }
+            libc::PROT_READ
+                | if self.writable.load(Ordering::Relaxed) {
+                    libc::PROT_WRITE
+                } else {
+                    0
+                }
         } else {
             libc::PROT_NONE
         };
@@ -396,6 +401,33 @@ impl Alias {
 }
 
 impl FastmemMapping {
+    pub fn same_owner(&self, owner: &Arc<dyn HardwareStorage>) -> bool {
+        Arc::ptr_eq(&self.owner, owner)
+    }
+    /// Upgrade an already checked writable mapping without temporarily
+    /// revoking readers of the same canonical physical allocation.
+    /// # Safety
+    /// Caller revalidated write permission, COW ownership and every subpage.
+    pub unsafe fn upgrade_write(&self) -> bool {
+        let gate = self.owner.fastmem_storage().unwrap().gate.lock().unwrap();
+        if gate.borrows != 0 || gate.software_exclusive != 0 {
+            return false;
+        }
+        if unsafe {
+            libc::mprotect(
+                self.alias.target as *mut _,
+                self.alias.len,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        } != 0
+        {
+            return false;
+        }
+        self.alias.writable.store(true, Ordering::Relaxed);
+        self.alias.active.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub fn needs_reservation_handoff(&self) -> bool {
         self.owner
             .fastmem_storage()

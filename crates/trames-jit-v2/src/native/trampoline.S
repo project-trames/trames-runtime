@@ -198,8 +198,31 @@ trames_jit2_leave:
 .type trames_jit2_ras_miss, %function
 trames_jit2_ras_miss:
     hint #38 // bti jc; RET reached the entry sentinel
+    // RET consumed the sentinel. Restore it before dispatching another body;
+    // no guest register or FP bank is spilled on an IBTC hit.
+    sub sp, sp, #16
+    adr x30, trames_jit2_ras_miss
+    str x30, [sp]
+    ldr w17, [x28, #{stop_flag}]
+    cbnz w17, .Lras_yield
+    ubfx x30, x16, #0, #2
+    cbnz x30, .Lras_next
+    eor x30, x16, x16, lsr #12
+    ubfx x30, x30, #2, #12
+    ldr x17, [x28, #{ibtc}]
+    add x17, x17, x30, lsl #4
+    ldp x30, x17, [x17]
+    eor x30, x30, x16
+    cbnz x30, .Lras_next
+    br x17
+.Lras_yield:
+    mov x17, #4
+    b .Lras_leave
+.Lras_next:
+    mov x17, #0
+.Lras_leave:
     str x16, [x28, #{pc}]
-    str xzr, [x28, #{exit}]
+    str x17, [x28, #{exit}]
     ldr x17, [x28, #{leave}]
     br x17
 .size trames_jit2_ras_miss, .-trames_jit2_ras_miss

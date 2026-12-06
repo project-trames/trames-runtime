@@ -14,6 +14,7 @@ use trames_memory::{CpuMemory, FastmemReservation, PageWriter, PAGE_SIZE};
 
 pub const ARENA_BITS: u32 = 34;
 pub struct Arena {
+    pub membase: Arc<std::sync::atomic::AtomicUsize>,
     reservation: Option<FastmemReservation>,
     projected: HashMap<u64, bool>,
     writers: Vec<PageWriter>,
@@ -30,8 +31,10 @@ impl Arena {
         if !FastmemStorage::available() {
             return Err(std::io::Error::other("fastmem alias/revoke unavailable"));
         }
+        let reservation = FastmemReservation::new(ARENA_BITS as u8)?;
         Ok(Self {
-            reservation: Some(FastmemReservation::new(ARENA_BITS as u8)?),
+            membase: Arc::new(std::sync::atomic::AtomicUsize::new(reservation.base())),
+            reservation: Some(reservation),
             projected: HashMap::new(),
             writers: Vec::new(),
             resident: HashMap::new(),
@@ -104,6 +107,7 @@ impl Arena {
         if !ok {
             if !self.reservation.as_mut().unwrap().revoke(guest) {
                 self.clear(); // Kernel could not revoke this alias: retire reservation.
+                self.membase.store(0, std::sync::atomic::Ordering::Relaxed);
                 self.reservation = None;
             } else {
                 self.projected.remove(&guest);
@@ -249,6 +253,17 @@ impl Arena {
         let Some(base) = self.base() else {
             return false;
         };
+        if write {
+            if let Some(binding) = self.resident.get_mut(&guest) {
+                if binding.mapping.same_owner(storage) && unsafe { binding.mapping.upgrade_write() }
+                {
+                    binding.write = true;
+                    binding.info = infos;
+                    self.refresh_publication(view, guest);
+                    return true;
+                }
+            }
+        }
         self.remove_resident(guest); // Only replace this granule's old read grant.
         let Some(mapping) = (unsafe { native.bind(storage.clone(), base + guest as usize, write) })
         else {
@@ -303,6 +318,7 @@ impl Arena {
             if self.reservation.as_mut().is_some_and(|r| !r.revoke(guest)) {
                 // A failed reset cannot leave physical aliases beyond the
                 // original loan. Unmap the complete arena before releasing it.
+                self.membase.store(0, std::sync::atomic::Ordering::Relaxed);
                 self.reservation = None;
             }
         }

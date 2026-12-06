@@ -358,7 +358,7 @@ fn immutable_code_ignores_unrelated_live_code_epochs() {
         )
         .unwrap();
     let mut registry = Registry::default();
-    let a = immutable.parallel_view(&mut registry).unwrap();
+    let mut a = immutable.parallel_view(&mut registry).unwrap();
     let mut b = mutable.parallel_view(&mut registry).unwrap();
     assert!(!a.snapshot.dynamic_code);
     assert!(b.snapshot.dynamic_code);
@@ -367,6 +367,14 @@ fn immutable_code_ignores_unrelated_live_code_epochs() {
     b.write_array(0x1000, 0xd503201fu32.to_le_bytes()).unwrap();
     assert_eq!(a.instruction_identity(), before);
     assert_ne!(b.instruction_identity(), mutable_before);
+    let mutable_after = b.instruction_identity();
+    a.invalidate_instruction_cache();
+    assert_ne!(a.instruction_identity(), before);
+    assert_eq!(
+        b.instruction_identity(),
+        mutable_after,
+        "IC publication belongs to its address space"
+    );
 }
 #[test]
 fn racing_rmw_and_shared_vm_publish_every_increment() {

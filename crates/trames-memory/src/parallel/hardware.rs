@@ -142,6 +142,11 @@ impl View {
 impl View {
     /// Called before dispatch; frozen CPU aliases are bypassed because physical
     /// storage can be exported on demand under the original page region lock.
+    pub fn execution_state<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let state: Arc<dyn std::any::Any + Send + Sync> =
+            self.snapshot.execution_state.as_ref()?.clone();
+        state.downcast().ok()
+    }
     pub fn enable_hardware(&mut self) {
         self.private_mode = PrivateMode::Guarded;
         if !self.hardware_mode {

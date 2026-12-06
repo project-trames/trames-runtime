@@ -3,18 +3,42 @@
 use super::{code_cache, fastmem};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
 };
 
 pub struct Vm {
-    pub arena: Option<Arc<Mutex<fastmem::Arena>>>,
+    pub(super) membase: Arc<AtomicUsize>,
+    generation: AtomicU64,
+    writes: AtomicU64,
+    pub(super) arena: Option<Arc<Mutex<fastmem::Arena>>>,
     // Bounded diagnostic execution and cooperative execution have different
     // exits. Never link their blocks together, even on simultaneous workers.
-    pub caches: [Arc<code_cache::Cache>; 2],
+    pub(super) caches: [Arc<code_cache::Cache>; 2],
     executing: Mutex<HashMap<usize, Weak<super::super::Stop>>>,
 }
 pub struct Execution(Arc<Vm>, usize);
 impl Vm {
+    pub fn sync(&self, view: &mut trames_memory::parallel::View) {
+        let (generation, writes) = view.hardware_view_version();
+        if generation != 0
+            && self.generation.load(Ordering::Acquire) == generation
+            && self.writes.load(Ordering::Relaxed) == writes
+            && self.generation.load(Ordering::Acquire) == generation
+        {
+            return;
+        }
+        if let Some(arena) = &self.arena {
+            let mut arena = arena.lock().unwrap();
+            self.generation.store(0, Ordering::Release);
+            arena.sync(view);
+            self.writes.store(writes, Ordering::Relaxed);
+            self.generation.store(generation, Ordering::Release);
+        }
+    }
+
     pub fn enter(self: &Arc<Self>, stop: &Arc<super::super::Stop>) -> Execution {
         let id = Arc::as_ptr(stop) as usize;
         self.executing
@@ -50,13 +74,24 @@ pub fn acquire(identity: u64) -> Arc<Vm> {
         return vm;
     }
     vms.retain(|_, vm| vm.strong_count() != 0);
+    let arena = fastmem::Arena::new().ok();
+    let membase = arena
+        .as_ref()
+        .map_or_else(|| Arc::new(AtomicUsize::new(0)), |a| a.membase.clone());
     let vm = Arc::new(Vm {
-        arena: fastmem::Arena::new()
-            .ok()
-            .map(|arena| Arc::new(Mutex::new(arena))),
+        membase,
+        generation: AtomicU64::new(0),
+        writes: AtomicU64::new(0),
+        arena: arena.map(|arena| Arc::new(Mutex::new(arena))),
         caches: Default::default(),
         executing: Mutex::default(),
     });
     vms.insert(identity, Arc::downgrade(&vm));
     vm
+}
+
+impl trames_memory::ExecutionState for Vm {
+    fn invalidate_instructions(&self) {
+        self.invalidate();
+    }
 }

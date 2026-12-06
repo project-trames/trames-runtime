@@ -7,7 +7,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock, Weak,
     },
 };
 
@@ -152,27 +152,27 @@ impl std::ops::Index<usize> for CodePages {
 // shared validation lock. Stable page indices preserve proofs across appends.
 #[derive(Default)]
 pub(super) struct Validation {
-    pages: Arc<CodePages>,
+    pages: Weak<CodePages>,
+    versions: Vec<Weak<CodePage>>,
     proofs: Vec<Option<PageIdentity>>,
 }
 impl Validation {
-    fn snapshot(&mut self, pages: Arc<CodePages>) {
-        if Arc::ptr_eq(&self.pages, &pages) {
+    fn snapshot(&mut self, pages: &Arc<CodePages>) {
+        if self.pages.as_ptr() == Arc::as_ptr(pages) {
             return;
         }
         self.proofs.resize(pages.len(), None);
+        self.versions.resize_with(pages.len(), Weak::new);
         for (index, page) in pages.iter().enumerate() {
-            if self
-                .pages
-                .get(index)
-                .is_none_or(|old| !Arc::ptr_eq(old, page))
-            {
+            if self.versions[index].as_ptr() != Arc::as_ptr(page) {
                 self.proofs[index] = None;
+                self.versions[index] = Arc::downgrade(page);
             }
         }
-        self.pages = pages;
+        self.pages = Arc::downgrade(pages);
     }
 }
+
 #[derive(Default)]
 struct Pool {
     blocks: HashMap<(u64, Vec<u32>), Arc<Block>>,
@@ -186,7 +186,15 @@ struct Pool {
     code_pages: Arc<CodePages>,
     code_page_indices: HashMap<u64, usize>,
 }
+#[derive(Default)]
+struct Active {
+    blocks: HashMap<u64, Arc<Block>>,
+    pages: Arc<CodePages>,
+}
 pub struct Cache {
+    // Readers never wait for RX allocation, relocation, source snapshot work
+    // or pool destruction. Only final publication takes this short write lock.
+    active: RwLock<Active>,
     pool: Mutex<Pool>,
     epoch: AtomicUsize,
     granule: usize,
@@ -195,6 +203,7 @@ impl Default for Cache {
     fn default() -> Self {
         let pool = Pool::default();
         Self {
+            active: RwLock::default(),
             epoch: AtomicUsize::new(pool.generation.id),
             pool: Mutex::new(pool),
             granule: trames_memory::host_mapping_granule(),
@@ -208,6 +217,8 @@ impl Cache {
     pub fn reset(&self) {
         let mut pool = self.pool.lock().unwrap();
         *pool = Pool::default();
+        let retired = std::mem::take(&mut *self.active.write().unwrap());
+        drop(retired);
         self.epoch.store(pool.generation.id, Ordering::Release);
     }
     pub fn epoch(&self) -> usize {
@@ -218,7 +229,7 @@ impl Cache {
         self.pool.lock().unwrap().generation.clone()
     }
     pub fn active(&self, pc: u64) -> Option<Arc<Block>> {
-        self.pool.lock().unwrap().active.get(&pc).cloned()
+        self.active.read().unwrap().blocks.get(&pc).cloned()
     }
     // Only called at a provider boundary after projections retire. An immutable
     // instruction scope then keeps these bytes valid for the whole native chain.
@@ -230,15 +241,15 @@ impl Cache {
         // Do not hold the publication mutex across page lookup/host borrows.
         // Peers may validate the same immutable source concurrently, and cache
         // hits/publication need only their existing short metadata lock.
-        let pages = self.pool.lock().unwrap().code_pages.clone();
-        validation.snapshot(pages);
+        let pages = self.active.read().unwrap().pages.clone();
+        validation.snapshot(&pages);
         let observe = |page| {
             memory
                 .instruction_page_identity(page)
                 .ok()
                 .zip(memory.instruction_sharing_identity(page))
         };
-        for (code, proof) in validation.pages.iter().zip(&mut validation.proofs) {
+        for (code, proof) in pages.iter().zip(&mut validation.proofs) {
             let page = code.address;
             let observed = observe(page);
             if proof.is_some() && observed == *proof {
@@ -342,6 +353,8 @@ impl Cache {
             if pool.chunks * CHUNK >= LIMIT {
                 // Active entries still pin their old publication/epoch.
                 *pool = Pool::default();
+                let retired = std::mem::take(&mut *self.active.write().unwrap());
+                drop(retired);
                 self.epoch.store(pool.generation.id, Ordering::Release);
             }
             pool.tail = Some(Arc::new(Chunk::new(self.granule)?));
@@ -554,7 +567,7 @@ impl Cache {
         // Fresh slots already resolve old targets. Only targets published in
         // this batch can make earlier miss slots linkable; do not rescan and
         // rewrite every historical edge on each append.
-        for pc in new_targets {
+        for &pc in &new_targets {
             let block = &pool.active[&pc];
             if let Some(incoming) = pool.incoming.get(&pc) {
                 for &(slot, call) in incoming {
@@ -565,6 +578,12 @@ impl Cache {
                 }
             }
         }
+        let mut active = self.active.write().unwrap();
+        for &pc in &new_targets {
+            active.blocks.insert(pc, pool.active[&pc].clone());
+        }
+        active.pages = pool.code_pages.clone();
+        drop(active);
         Ok(pool.blocks[&first_key].clone())
     }
 }
@@ -618,6 +637,13 @@ unsafe fn invalidate_instruction(start: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_readers_do_not_acquire_the_publication_pool() {
+        let cache = Cache::default();
+        let block = cache.publish_batch(vec![sample(1, false)]).unwrap();
+        let _pool = cache.pool.lock().unwrap();
+        assert_eq!(cache.active(4).map(|b| b.entry), Some(block.entry));
+    }
     #[test]
     fn appending_preserves_generation_but_pool_rotation_replaces_it() {
         let cache = Cache::default();
@@ -1027,17 +1053,18 @@ mod tests {
             .unwrap();
         let mut validation = Validation::default();
         assert!(cache.validate(&view, &mut validation));
-        let pages = validation.pages.clone();
+        let pages = validation.pages.upgrade().unwrap();
         assert!(validation.proofs.iter().all(Option::is_some));
         cache.publish_batch(vec![sample(1025, false)]).unwrap();
-        assert!(Arc::ptr_eq(&pages, &validation.pages));
+        assert_eq!(Arc::as_ptr(&pages), validation.pages.as_ptr());
         // The page's optional identity still matches its earlier proof. Its
         // newly compiled source differs, so reusing that proof would miss it.
         assert!(!cache.validate(&view, &mut validation));
-        assert!(!Arc::ptr_eq(&pages[0], &validation.pages[0]));
-        assert!(Arc::ptr_eq(&pages[1], &validation.pages[1]));
-        assert!(!Arc::ptr_eq(&pages.chunks[0], &validation.pages.chunks[0]));
-        assert!(Arc::ptr_eq(&pages.chunks[1], &validation.pages.chunks[1]));
+        let current = validation.pages.upgrade().unwrap();
+        assert!(!Arc::ptr_eq(&pages[0], &current[0]));
+        assert!(Arc::ptr_eq(&pages[1], &current[1]));
+        assert!(!Arc::ptr_eq(&pages.chunks[0], &current.chunks[0]));
+        assert!(Arc::ptr_eq(&pages.chunks[1], &current.chunks[1]));
         assert!(validation.proofs[0].is_none());
         assert!(validation.proofs[1].is_some());
         assert!(validation.proofs[SOURCE_CHUNK].is_some());
@@ -1045,7 +1072,7 @@ mod tests {
         cache.publish_batch(vec![sample(2048, false)]).unwrap();
         assert!(cache.validate(&view, &mut validation));
         assert_eq!(validation.proofs.len(), 1);
-        assert_eq!(validation.pages[0].address, 0x2000);
+        assert_eq!(validation.pages.upgrade().unwrap()[0].address, 0x2000);
     }
     #[test]
     fn code_working_sets_above_prototype_limit_keep_their_entries_and_generation() {

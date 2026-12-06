@@ -400,10 +400,11 @@ Android `untrusted_app` 的 SELinux 策略通常**禁止 `memfd` 映射为 `PROT
 - 换 VM、代码代际/SMC epoch 变化、代码回收时，在重新进入 JIT 前由所有者清空本表；当前执行期保留被引用代码代际。共享失效通知仍由既有 epoch/stop/safepoint 协议处理，不能从其他线程直接清除本 worker 的表，也不能把 worker 私有表当成无需失效协议的缓存。未命中项使用不可匹配的无效 tag 和常驻 miss stub，不能允许零地址命中后跳空指针。
 - 每条目 16 字节：`struct IbtcEntry { guest_pc: u64, host_target: usize }`，总大小 64 KiB；私有表避免并发写入和跨核争用，实际 L1/L2 驻留依宿主缓存容量测量。
 - Rust 回退后的冷分发也先查询该表，命中时跳过共享 `Mutex<HashMap>`；另用 4 KiB worker 私有标记区记录空 BAIL 入口。Rust 冷边比较代码池代际 ID，并持有该代全部 publication 的 `Arc`，代际变化才清表；生成代码的 16-byte 条目和查询序列不变。
-- 内联查找序列（7 条指令，不破坏 NZCV）：
+- 内联查找序列（8 条指令，不破坏 NZCV）：
   ```asm
   ldr  x17, [x28, #ibtc]
-  ubfx x30, x16, #2, #12          // slot = (guest_pc >> 2) & 4095
+  eor  x30, x16, x16, lsr #12
+  ubfx x30, x30, #2, #12          // slot = ((pc >> 2) ^ (pc >> 14)) & 4095
   add  x17, x17, x30, lsl #4
   ldp  x30, x17, [x17]            // x30 = tag, x17 = host_target
   eor  x30, x30, x16
@@ -531,7 +532,7 @@ Bail-Out 路径将全部 guest 状态刷回 `Aarch64State`，调用 `trames_inte
   - 完整移除旧版 `trames-jit` 的 33,100 行代码及相关废弃标志位（`regions`、`memory_groups`、`index_spans`、`shared_batches` 等），更新 `runtime/docs/architecture/` 索引与 paired pin。
 - **回滚策略**：M1–M3 期间旧 `trames-jit` 保持未改动；M4 切流通过单个配对 Runtime/产品 commit 实现，如发现回归可按 paired pin 整提交回退，无持久化格式或磁盘 ABI 变更。
 
-原生 CPU 的运行期扩展宣告取宿主 HWCAP/HWCAP2 与参考 CPU 上限的交集，
+原生 CPU 的运行期扩展宣告取宿主 HWCAP/HWCAP2、参考 CPU 上限与原生已实现扩展的交集，
 auxv 与 `/proc/cpuinfo` 使用同一份冷路径缓存配置，避免 libc 选择仅软件实现的
 MOPS 等扩展。静态 FP/NEON/Crypto 编码表按宿主能力在编译时放行；不在生成热边
 探测能力。未知代码页仍按字节验证，源指令在发布时按页排序去重，避免逐指令哈希。
@@ -574,3 +575,24 @@ chunk：发布只复制根指针表和改动的页组／源字集合，避免池
 AdvSIMD 单结构访存（lane LD/ST1..4、LD1R..LD4R）按完整编码族验证并复用已有
 structure 访存路径；仅重写地址 GPR，原样执行向量操作。写回在成功访存后更新 guest
 基址，跨页仍保留原有精确故障路径；1-byte 传输不发射不可能触发的跨页检查。
+
+2026-12-06 并发与冷边修正：VM 强所有权归原 guest Memory／执行快照，fork 重新准备，
+worker 结束 assignment 时释放 Arena／Cache 强引用，仅保留 VM／代码代 Weak 与私有
+IBTC；源页证明也仅保留弱页身份和证明数值，不钉住已退出地址空间的源缓冲区。
+`membase` 在正常 VM 生命周期内不变，热分发用 relaxed 原子读取（仅内核撤页失败时
+置零禁用），不为读基址进入 Arena mutex；未变的映射／joined-write token 在锁外返回。
+读投影升级同一物理分配的写权限时原地 mprotect，不先 PROT_NONE 再重建别名。
+
+LL/SC 编译可跨至多 16 个后继指令查找配对 SC，允许跳出窗口的条件分支和普通访存，
+不在窗口内调用 FP helper；未证明的序列仍交给既有软件 monitor。LDXP/STXP 与宿主
+LSE CASP 原样执行并重写整数槽位，常见组合不借用额外宿主寄存器；少数 CASP 组合
+使用同时覆盖正常／故障恢复的 64B 局部帧。检查型原子／acquire／release 使用同一
+region 所有权内的裸指针 ARM 指令，不构造 guest 切片、不撤销硬件别名。
+
+缺页投影使用信号报告的实际地址；PC-relative 整数／S/D/Q literal load 在编译期计算
+地址。RAS 触底在汇编内重压哨兵、检查 stop 并查 IBTC，保持 NZCV。共享 active 索引
+使用独立读写锁，读者不等待代码池分配／发布；persistent NEXT 不重新做整池验证。
+RCpc/RCpc2、FlagM/FlagM2、CSSC 按宿主能力原生放行；MOPS、CMPBR、HBC、LSE128
+在没有完整原生降低时不宣告。IC IVAU 检查翻译后发布 VM 局部 IC epoch，经 backend
+state 钩子失效代码并通知执行者退出，覆盖 RW 写／RX 执行的双别名；该计数不使用
+全会话共享代码 epoch，避免使其他进程的不可变代码失效。

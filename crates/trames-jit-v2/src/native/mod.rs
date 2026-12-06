@@ -7,7 +7,7 @@ mod fallback;
 mod fastmem;
 pub(super) mod features;
 mod flow;
-mod shared;
+pub(super) mod shared;
 #[cfg(test)]
 mod shared_tests;
 use super::*;
@@ -18,6 +18,8 @@ use std::sync::Mutex;
 std::arch::global_asm!(include_str!("trampoline.S"),
     host_sp = const offset_of!(Context, host_sp),
     ras_base = const offset_of!(Context, ras_base),
+    ibtc = const offset_of!(Context, ibtc),
+    stop_flag = const offset_of!(super::Stop, flag),
     pc = const offset_of!(Context, pc),
     exit = const offset_of!(Context, exit),
     leave = const offset_of!(Context, leave),
@@ -43,7 +45,8 @@ unsafe extern "C" {
 pub struct Engine {
     cache: Arc<code_cache::Cache>,
     arena: Option<Arc<Mutex<fastmem::Arena>>>,
-    shared: Option<(u64, Arc<shared::Vm>)>,
+    shared: Option<(u64, std::sync::Weak<shared::Vm>)>,
+    membase: Option<Arc<std::sync::atomic::AtomicUsize>>,
     // Dormant/private IBTC metadata must not retain an entire retired RX pool.
     // A strong generation owner exists only around an actual native entry.
     generation: Option<std::sync::Weak<code_cache::Generation>>,
@@ -56,6 +59,13 @@ pub struct Engine {
     ibtc: Ibtc,
 }
 impl Engine {
+    pub fn finish(&mut self) {
+        self.cache = Arc::default();
+        self.arena = None;
+        self.membase = None;
+        self.arena_attempted = false;
+    }
+
     pub fn take_wait(&mut self) -> Option<Arc<trames_memory::HardwareWait>> {
         self.wait.take()
     }
@@ -76,12 +86,12 @@ impl Ibtc {
             .fill([u64::MAX, trames_jit2_ras_miss as *const () as u64]);
     }
     fn get(&self, pc: u64) -> Option<(usize, bool)> {
-        let index = ((pc >> 2) & 4095) as usize;
+        let index = (((pc >> 2) ^ (pc >> 14)) & 4095) as usize;
         (pc != u64::MAX && self.0[index][0] == pc)
             .then_some((self.0[index][1] as usize, self.1[index]))
     }
     fn insert(&mut self, pc: u64, entry: usize, fallback: bool) {
-        let index = ((pc >> 2) & 4095) as usize;
+        let index = (((pc >> 2) ^ (pc >> 14)) & 4095) as usize;
         self.0[index] = [pc, entry as u64];
         self.1[index] = fallback;
     }
@@ -100,37 +110,46 @@ pub fn run(
     let persistent = memory.fastmem_view().is_some();
     let vm = memory.instruction_identity().0;
     let fast = budget == u64::MAX && engine.deadline.is_none();
-    if persistent {
+    let shared_owner = if persistent {
+        let previous = engine
+            .native
+            .shared
+            .as_ref()
+            .filter(|(id, _)| *id == vm)
+            .and_then(|(_, vm)| vm.upgrade());
+        let shared = previous
+            .or_else(|| memory.fastmem_view()?.execution_state::<shared::Vm>())
+            .unwrap_or_else(|| shared::acquire(vm));
         if engine
             .native
             .shared
             .as_ref()
-            .is_none_or(|(old, _)| *old != vm)
+            .is_none_or(|(old, weak)| *old != vm || weak.as_ptr() != Arc::as_ptr(&shared))
+            || engine.native.fast != fast
         {
             engine.native.ibtc.clear();
             engine.native.generation = None;
-            let shared = shared::acquire(vm);
-            engine.native.arena = shared.arena.clone();
-            engine.native.shared = Some((vm, shared));
         }
-        let shared = &engine.native.shared.as_ref().unwrap().1;
-        let cache = shared.caches[fast as usize].clone();
-        if !Arc::ptr_eq(&engine.native.cache, &cache) {
+        engine.native.cache = shared.caches[fast as usize].clone();
+        engine.native.arena = shared.arena.clone();
+        engine.native.membase = Some(shared.membase.clone());
+        engine.native.shared = Some((vm, Arc::downgrade(&shared)));
+        Some(shared)
+    } else {
+        if engine.native.shared.take().is_some() {
             engine.native.ibtc.clear();
             engine.native.generation = None;
+            engine.native.finish();
         }
-        engine.native.cache = cache;
-    } else if engine.native.shared.take().is_some() {
-        engine.native.ibtc.clear();
-        engine.native.generation = None;
-        engine.native.cache = Arc::default();
-        engine.native.arena = None;
-        engine.native.arena_attempted = false;
-    }
-    if !persistent && !engine.native.arena_attempted {
-        engine.native.arena_attempted = true;
-        engine.native.arena = fastmem::Arena::new().ok().map(|a| Arc::new(Mutex::new(a)));
-    }
+        if !engine.native.arena_attempted {
+            engine.native.arena_attempted = true;
+            engine.native.arena = fastmem::Arena::new().ok().map(|a| {
+                engine.native.membase = Some(a.membase.clone());
+                Arc::new(Mutex::new(a))
+            });
+        }
+        None
+    };
     // Only custom CpuMemory providers retain entry-scoped loans. A shared VM
     // owns persistent hardware bindings; this guard never clears those aliases.
     struct Loans(Option<Arc<Mutex<fastmem::Arena>>>);
@@ -141,8 +160,8 @@ pub fn run(
             }
         }
     }
-    if let (Some(view), Some(arena)) = (memory.fastmem_view(), &engine.native.arena) {
-        arena.lock().unwrap().sync(view);
+    if let (Some(view), Some(vm)) = (memory.fastmem_view(), &shared_owner) {
+        vm.sync(view);
     }
     let _loans = Loans((!persistent).then(|| engine.native.arena.clone()).flatten());
     engine.native.wait = None;
@@ -176,7 +195,8 @@ fn run_inner(
         .native
         .shared
         .as_ref()
-        .map(|(_, vm)| vm.enter(&token));
+        .and_then(|(_, vm)| vm.upgrade())
+        .map(|vm| vm.enter(&token));
     let guard = stack_guard();
     let mut validate = true;
     let mut identity = None;
@@ -200,13 +220,12 @@ fn run_inner(
             }
             continue;
         }
-        if engine
+        let membase = engine
             .native
-            .arena
+            .membase
             .as_ref()
-            .and_then(|a| a.lock().unwrap().base())
-            .is_none()
-        {
+            .map_or(0, |base| base.load(Ordering::Relaxed));
+        if membase == 0 {
             if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                 return outcome;
             }
@@ -424,15 +443,7 @@ fn run_inner(
             }
         }
         let prepared_context = Context {
-            membase: engine
-                .native
-                .arena
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .base()
-                .unwrap(),
+            membase,
             pc,
             nzcv: (cpu.inner.nzcv() as u64) << 28,
             sp_guest: cpu.inner.sp(),
@@ -505,10 +516,13 @@ fn run_inner(
                     {
                         let word = context.fault_instruction as u32;
                         let (address, write) = if let Some(op) = emit::MemoryOp::decode(word) {
-                            (op.address(&cpu.inner), op.write)
+                            (context.fault_address.wrapping_sub(membase as u64), op.write)
                         } else {
                             let op = emit::AtomicOp::decode(word).expect("registered memory site");
-                            (op.address(&cpu.inner), op.write())
+                            (
+                                context.fault_address.wrapping_sub(membase as u64),
+                                op.write(),
+                            )
                         };
                         let request = (context.pc, address, write);
                         #[cfg(feature = "profile-fallbacks")]
@@ -540,7 +554,7 @@ fn run_inner(
                     return outcome;
                 }
             }
-            abi::NEXT => validate = true,
+            abi::NEXT => validate = !persistent,
             _ => unreachable!("validated exit"),
         }
     }
@@ -597,11 +611,23 @@ fn fault_source_index(pc: u64, block_start: u64) -> usize {
 
 fn fetch_words(memory: &impl CpuMemory, pc: u64) -> Result<Vec<u32>, trames_memory::MemoryError> {
     let mut words = Vec::with_capacity(64);
+    let mut exclusive = None;
     for i in 0..64 {
         match memory.fetch_u32(pc.wrapping_add(i * 4)) {
             Ok(word) => {
                 words.push(word);
-                if emit::ends_block(word) {
+                if let Some(op) = emit::AtomicOp::decode(word) {
+                    if op.load_exclusive() {
+                        exclusive = Some(i);
+                    }
+                    if op.store_exclusive() {
+                        exclusive = None;
+                    }
+                }
+                if emit::ends_block(word)
+                    && !(exclusive.is_some_and(|start| i - start <= 16)
+                        && flow::conditional_target(word, pc.wrapping_add(i * 4)).is_some())
+                {
                     break;
                 }
             }

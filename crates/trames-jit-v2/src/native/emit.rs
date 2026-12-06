@@ -43,6 +43,7 @@ pub struct Translation {
 struct MemorySite {
     instruction: usize,
     instruction_count: usize,
+    restore_atomic_frame: bool,
     bounds: Option<(usize, u8)>,
     split: Option<usize>,
     pc: u64,
@@ -71,7 +72,13 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
     {
         for &word in source_words {
             if let Some(op) = MemoryOp::decode(word) {
-                if !op.vector && !op.pair && !op.zero && !op.register && !op.writeback {
+                if !op.vector
+                    && !op.pair
+                    && !op.zero
+                    && !op.literal
+                    && !op.register
+                    && !op.writeback
+                {
                     uses[op.rn] += 1;
                 }
             }
@@ -126,8 +133,18 @@ fn compile_loop(
     let mut fp_loaded = false;
     let mut successors = Vec::new();
     let mut translated = 0;
+    let mut exclusive_end = None;
     for (i, &word) in source_words.iter().enumerate() {
         let here = pc.wrapping_add(i as u64 * 4);
+        if exclusive_end.is_some_and(|end| i < end)
+            && super::flow::conditional_target(word, here).is_some()
+        {
+            super::flow::exclusive_branch(&mut a, &mut links, word, here, retired + 1, linked);
+            successors.push(super::flow::conditional_target(word, here).unwrap());
+            retired += 1;
+            translated += 1;
+            continue;
+        }
         if if linked {
             super::flow::control(&mut a, &mut links, word, here, retired)
         } else {
@@ -140,22 +157,19 @@ fn compile_loop(
                 loop_entry = Some(hot);
             }
             translated += 1;
-            successors = control_successors(word, here);
+            successors.extend(control_successors(word, here));
             terminated = true;
             break;
         }
         if let Some(atomic) = AtomicOp::decode(word) {
-            if atomic.load_exclusive()
-                && !exclusive_window(&source_words[i + 1..], here.wrapping_add(4))
-            {
-                // Rust/helper exits clear the physical reservation. Admit only
-                // a straight-line integer LL/SC window; otherwise the existing
-                // checked reservation owns execution through its matching SC.
-                // This prevents an unsupported instruction in a retry loop from
-                // causing every native SC to fail forever. No hot-side tracking.
-                exit(&mut a, here, abi::BAIL, retired);
-                terminated = true;
-                break;
+            if atomic.load_exclusive() {
+                if let Some(end) = exclusive_window(&source_words[i + 1..], here.wrapping_add(4)) {
+                    exclusive_end = Some(i + 1 + end);
+                } else {
+                    exit(&mut a, here, abi::BAIL, retired);
+                    terminated = true;
+                    break;
+                }
             }
             base_cache = BaseCache::default();
             sites.push((word, atomic.emit(&mut a, here, retired)));
@@ -247,6 +261,11 @@ fn compile_loop(
         }
         a.landing();
         a.store(reg(16), reg(CTX), offset_of!(Context, fault_address));
+        if site.restore_atomic_frame {
+            a.emit(0xa94007e0); // LDP x0,x1,[sp]
+            a.emit(0xa9410fe2); // LDP x2,x3,[sp,#16]
+            a.emit(0x910103ff); // ADD sp,sp,#64
+        }
         // A peer may have rewritten guest code while this old generation was
         // executing. Recover the original operand, never decode the new bytes.
         a.constant(reg(17), word as u64);
@@ -273,17 +292,30 @@ fn compile_loop(
     }
 }
 
-fn exclusive_window(words: &[u32], pc: u64) -> bool {
+fn exclusive_window(words: &[u32], pc: u64) -> Option<usize> {
+    let end = words
+        .iter()
+        .take(16)
+        .position(|&word| AtomicOp::decode(word).is_some_and(AtomicOp::store_exclusive))?;
+    let after = pc.wrapping_add((end as u64 + 1) * 4);
     let mut proof = Assembler::new();
-    for (i, &word) in words.iter().enumerate() {
-        if AtomicOp::decode(word).is_some_and(AtomicOp::store_exclusive) {
-            return true;
-        }
-        if !plain(&mut proof, word, pc.wrapping_add(i as u64 * 4)) {
-            return false;
+    for (i, &word) in words[..end].iter().enumerate() {
+        let here = pc.wrapping_add(i as u64 * 4);
+        if let Some(target) = super::flow::conditional_target(word, here) {
+            if (pc.wrapping_sub(4)..after).contains(&target) {
+                return None;
+            }
+        } else if MemoryOp::decode(word).is_some_and(|op| !op.vector)
+            || AtomicOp::decode(word)
+                .is_some_and(|op| !op.load_exclusive() && !op.store_exclusive())
+            || word & 0xfffff0ff == 0xd503305f
+            || plain(&mut proof, word, here)
+        {
+        } else {
+            return None;
         }
     }
-    false
+    Some(end)
 }
 
 #[derive(Default)]
@@ -305,9 +337,32 @@ pub struct MemoryOp {
     vector: bool,
     structure: bool,
     zero: bool,
+    literal: bool,
 }
 impl MemoryOp {
     pub fn decode(word: u32) -> Option<Self> {
+        if word & 0x3b000000 == 0x18000000 {
+            let opc = word >> 30;
+            let vector = word & (1 << 26) != 0;
+            if opc == 3 {
+                return None;
+            } // PRFM is a hint; SIMD opc=3 is unallocated.
+            return Some(Self {
+                word,
+                write: false,
+                rn: 31,
+                offset: sign((word >> 5) & 0x7ffff, 19) * 4,
+                register: false,
+                writeback: false,
+                post: false,
+                pair: false,
+                vector,
+                structure: false,
+                zero: false,
+                literal: true,
+            });
+        }
+
         if word & !31 == 0xd50b7420 {
             return Some(Self {
                 word,
@@ -320,6 +375,7 @@ impl MemoryOp {
                 pair: false,
                 vector: false,
                 structure: false,
+                literal: false,
                 zero: true,
             });
         }
@@ -354,6 +410,7 @@ impl MemoryOp {
                 pair: false,
                 vector: true,
                 structure: true,
+                literal: false,
                 zero: false,
             });
         }
@@ -386,6 +443,7 @@ impl MemoryOp {
                 pair: false,
                 vector: true,
                 structure: true,
+                literal: false,
                 zero: false,
             });
         }
@@ -423,6 +481,7 @@ impl MemoryOp {
                 pair: true,
                 vector,
                 structure: false,
+                literal: false,
                 zero: false,
             });
         }
@@ -471,39 +530,14 @@ impl MemoryOp {
             pair: false,
             vector,
             structure: false,
+            literal: false,
             zero: false,
         })
     }
-    pub fn address(self, cpu: &trames_interpreter::Cpu) -> u64 {
-        if self.zero {
-            return cpu.x(self.rn) & 0x00ff_ffff_ffff_ffc0;
-        }
-        let base = if self.rn == 31 {
-            cpu.sp()
-        } else {
-            cpu.x(self.rn)
-        };
-        let offset = if self.register {
-            let rm = (self.word >> 16) & 31;
-            let value = if rm == 31 { 0 } else { cpu.x(rm as usize) };
-            let value = match (self.word >> 13) & 7 {
-                2 => value as u32 as u64,
-                6 => value as i32 as i64 as u64,
-                _ => value,
-            };
-            value.wrapping_shl(if self.word & (1 << 12) != 0 {
-                self.scale()
-            } else {
-                0
-            })
-        } else if self.post {
-            0
-        } else {
-            self.offset as u64
-        };
-        base.wrapping_add(offset) & 0x00ff_ffff_ffff_ffff
-    }
     fn emit(self, a: &mut Assembler, pc: u64, retired: u64, cache: &mut BaseCache) -> MemorySite {
+        if self.literal {
+            return self.emit_literal(a, pc, retired, cache);
+        }
         if self.zero {
             return self.emit_zero(a, pc, retired, cache);
         }
@@ -564,6 +598,56 @@ impl MemoryOp {
         MemorySite {
             instruction,
             instruction_count: 1,
+            restore_atomic_frame: false,
+            bounds,
+            split: None,
+            pc,
+            retired,
+        }
+    }
+    fn emit_literal(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+    ) -> MemorySite {
+        *cache = BaseCache::default();
+        let address = pc.wrapping_add(self.offset as u64) & 0x00ff_ffff_ffff_ffff;
+        let bounds = if address >= 1 << super::fastmem::ARENA_BITS {
+            a.constant(reg(16), 1);
+            let at = a.position();
+            a.emit(0);
+            Some((at, 16))
+        } else {
+            None
+        };
+        a.constant(reg(30), address);
+        a.add(reg(30), reg(27), reg(30));
+        let rt = (self.word & 31) as u8;
+        let host = if self.vector || rt == 31 {
+            rt
+        } else {
+            MAP[rt as usize].unwrap_or(17)
+        };
+        let template = match (self.vector, self.word >> 30) {
+            (false, 0) => 0xb9400000,
+            (false, 1) => 0xf9400000,
+            (false, 2) => 0xb9800000,
+            (true, 0) => 0xbd400000,
+            (true, 1) => 0xfd400000,
+            (true, 2) => 0x3dc00000,
+            _ => unreachable!(),
+        };
+        let instruction = a.position();
+        a.emit(template | (30 << 5) | host as u32);
+        if !self.vector && (12..=18).contains(&rt) {
+            destination(a, rt, host);
+        }
+        MemorySite {
+            instruction,
+            instruction_count: 1,
+            restore_atomic_frame: false,
             bounds,
             split: None,
             pc,
@@ -640,6 +724,7 @@ impl MemoryOp {
         MemorySite {
             instruction,
             instruction_count: 1,
+            restore_atomic_frame: false,
             bounds: Some((bounds, 30)),
             split: None,
             pc,
@@ -692,6 +777,7 @@ impl MemoryOp {
         MemorySite {
             instruction,
             instruction_count: 4,
+            restore_atomic_frame: false,
             bounds: Some((bounds, 16)),
             split: None,
             pc,
@@ -739,6 +825,7 @@ impl MemoryOp {
         MemorySite {
             instruction,
             instruction_count: 1,
+            restore_atomic_frame: false,
             bounds: Some((bounds, 16)),
             split,
             pc,
@@ -822,6 +909,7 @@ impl MemoryOp {
         MemorySite {
             instruction,
             instruction_count: 1,
+            restore_atomic_frame: false,
             bounds: Some((bounds, 16)),
             split: Some(split),
             pc,
@@ -1195,6 +1283,36 @@ fn destination(a: &mut Assembler, guest: u8, value: u8) {
     }
 }
 fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
+    let host = super::features::host();
+    if host.hwcap & (1 << 27) != 0 {
+        if word == 0xd500401f {
+            a.emit(word);
+            return true;
+        }
+        if word & 0xffe07c10 == 0xba000400 || word & 0xffffbc1f == 0x3a00080d {
+            rewrite(a, word, &[source(5, false)]);
+            return true;
+        }
+    }
+    if host.hwcap2 & (1 << 7) != 0 && matches!(word, 0xd500403f | 0xd500405f) {
+        a.emit(word);
+        return true;
+    }
+    if host.hwcap2 & (1 << 34) != 0 {
+        if matches!(word & 0x7ffffc00, 0x5ac01800 | 0x5ac01c00 | 0x5ac02000) {
+            rewrite(a, word, &[dest(false), source(5, false)]);
+            return true;
+        }
+        if word & 0x7fe0f000 == 0x1ac06000 {
+            rewrite(a, word, &[dest(false), source(5, false), source(16, false)]);
+            return true;
+        }
+        if word & 0x7ff00000 == 0x11c00000 {
+            rewrite(a, word, &[dest(false), source(5, false)]);
+            return true;
+        }
+    }
+
     use system_ops::Register::*;
     use trames_interpreter::NativeSystemRegister as R;
     let prefetch = word & 0xffc00000 == 0xf9800000

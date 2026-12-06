@@ -619,6 +619,8 @@ pub trait CpuMemory {
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError>;
     fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError>;
     fn check_translation(&self, address: u64) -> Result<(), MemoryError>;
+    /// Guest IC maintenance publishes code written through a different alias.
+    fn invalidate_instruction_cache(&mut self) {}
     fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError>;
     /// Fetch a bounded prefix of instruction words from the reached code page.
     /// Providers may return more than one word only when the additional bytes
@@ -1343,6 +1345,9 @@ impl CpuMemory for Memory {
         Memory::check_translation(self, a)
     }
     #[inline]
+    fn invalidate_instruction_cache(&mut self) {
+        Memory::invalidate_instruction_cache(self);
+    }
     fn fetch_u32(&self, a: u64) -> Result<u32, MemoryError> {
         Memory::fetch_u32(self, a)
     }

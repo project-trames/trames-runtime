@@ -382,3 +382,227 @@ fn invalidation_during_lock_free_compile_rejects_stale_publication() {
     );
     assert!(cache.active(0x1000).is_none());
 }
+
+#[test]
+fn dormant_workers_release_exited_vms_but_live_memory_retains_code() {
+    let mut dormant = Vec::new();
+    for _ in 0..12 {
+        let mut memory = memory(&[0xf9400001, 0xd4000001]);
+        let mut registry = trames_memory::parallel::Registry::default();
+        Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+        let owner = memory.execution_state::<shared::Vm>().unwrap();
+        assert_ne!(owner.membase.load(Ordering::Relaxed), 0);
+        let weak = Arc::downgrade(&owner);
+        drop(owner);
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::prepare_hardware_view(&mut view);
+        let mut cpu = Cpu::new(0x10000, 0x23ff0);
+        cpu.set_x(0, 0x20000);
+        let mut engine = super::super::Engine::default();
+        engine.set_statistics(true);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        Cpu::finish_execution(&mut engine);
+        assert!(weak.upgrade().is_some());
+        let lookups = engine.stats.cache_lookups;
+        cpu.set_pc(0x10000);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(
+            engine.stats.cache_lookups, lookups,
+            "live Memory preserves worker reentry"
+        );
+        Cpu::finish_execution(&mut engine);
+        drop(view);
+        drop(memory);
+        assert!(
+            weak.upgrade().is_none(),
+            "idle Engine must not own exited VM"
+        );
+        dormant.push(engine);
+    }
+}
+
+#[test]
+fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
+    let mut memory = memory(&[0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    let vm = memory.execution_state::<shared::Vm>().unwrap();
+    vm.sync(&mut view);
+    let guard = vm.arena.as_ref().unwrap().lock().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let vm = vm.clone();
+        let thread = scope.spawn(move || {
+            vm.sync(&mut view);
+            send.send(()).unwrap();
+        });
+        let completed = recv.recv_timeout(std::time::Duration::from_secs(1)).is_ok();
+        drop(guard);
+        thread.join().unwrap();
+        assert!(completed, "unchanged View must skip Arena mutex");
+    });
+}
+
+#[test]
+fn hardware_checked_atomics_and_ordered_access_preserve_resident_alias() {
+    use trames_memory::AtomicOp;
+    let mut memory = memory(&[0xf9000001, 0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, 0x20000);
+    cpu.set_x(1, 7);
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    let faults = engine.stats.fastmem_faults;
+    assert_eq!(view.atomic_op(0x20000, 8, AtomicOp::Add(1)).unwrap(), 7);
+    let (value, _) = view
+        .cpu_acquire_chunk(0x20000, 8, |s| u64::from_le_bytes(s.try_into().unwrap()))
+        .unwrap();
+    assert_eq!(value, 8);
+    view.cpu_release_chunk(0x20000, 8, |s| s.copy_from_slice(&9u64.to_le_bytes()))
+        .unwrap();
+    cpu.set_pc(0x10000);
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    assert_eq!(
+        engine.stats.fastmem_faults, faults,
+        "checked atomics must leave native alias active"
+    );
+}
+
+#[test]
+fn unaligned_cross_page_access_projects_actual_fault_page_once() {
+    let mut memory = memory(&[0x3dc00000, 0xd4000001]); // LDR q0,[x0]
+    memory.write(0x20ff8, &[0x71; 16]).unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, 0x20ff8);
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(
+        cpu.architectural_state().vectors[0],
+        u128::from_le_bytes([0x71; 16])
+    );
+    assert_eq!(engine.stats.fastmem_faults, 2);
+    assert_eq!(engine.stats.fastmem_projections, 2);
+    assert_eq!(engine.stats.fallback_instructions, 0);
+    cpu.set_pc(0x10000);
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    assert_eq!(engine.stats.fastmem_faults, 2);
+}
+
+#[test]
+fn ic_ivau_invalidates_code_written_through_rw_alias() {
+    use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
+    struct Alias(Arc<SharedPage>);
+    impl PageBacking for Alias {
+        fn writable(&self) -> bool {
+            true
+        }
+        fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+            Err(MemoryError::InvalidRange)
+        }
+        fn parallel_key(&self) -> Option<(u64, u64)> {
+            Some((Arc::as_ptr(&self.0) as u64, 0))
+        }
+        fn shared_page(&self) -> Option<Arc<SharedPage>> {
+            Some(self.0.clone())
+        }
+        fn check(&self, _: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+            self.0
+                .with_read(offset, out.len(), |s| out.copy_from_slice(s));
+            Ok(())
+        }
+        fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.0
+                .with_write(offset, bytes.len(), |s| s.copy_from_slice(bytes));
+            Ok(())
+        }
+        fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn sync(&self) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn version(&self) -> u64 {
+            self.0.revision()
+        }
+    }
+    let mut memory = memory(&[0xb9000001, 0xd4000001, 0xd50b7520, 0xd4000001]);
+    let mut code = [0; PAGE_SIZE as usize];
+    code[..4].copy_from_slice(&0x910004a5u32.to_le_bytes());
+    code[4..8].copy_from_slice(&0xd4000001u32.to_le_bytes());
+    let pages: Vec<Arc<dyn PageBacking>> = (0..4)
+        .map(|_| Arc::new(Alias(Arc::new(SharedPage::new(code)))) as Arc<dyn PageBacking>)
+        .collect();
+    memory
+        .map_backed(0x30000, pages.clone(), true, Permissions::RW, false)
+        .unwrap();
+    memory
+        .map_backed(0x40000, pages, true, Permissions::RX, false)
+        .unwrap();
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::prepare_hardware_view(&mut view);
+    let mut cpu = Cpu::new(0x40000, 0x23ff0);
+    let mut engine = super::super::Engine::default();
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(cpu.x(5), 1);
+    cpu.set_pc(0x10000);
+    cpu.set_x(0, 0x30000);
+    cpu.set_x(1, 0x910008a5);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    let before = view.instruction_identity();
+    cpu.set_pc(0x10008);
+    cpu.set_x(0, 0x40000);
+    // IC publication requests this assignment to stop, so resume once if needed.
+    cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+    assert_ne!(view.instruction_identity(), before);
+    Cpu::finish_execution(&mut engine);
+    Cpu::begin_execution(&mut engine).unwrap();
+    cpu.set_pc(0x40000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(cpu.x(5), 3);
+}
+
+#[test]
+fn four_workers_keep_conditional_exclusive_windows_and_stack_spills_native() {
+    concurrent_increment(
+        &[
+            0xc85ffc01, 0xeb01003f, 0x54000101, 0xf90003e4, 0xf94003e4, 0x91000421, 0xc802fc01,
+            0x35ffff22, 0xd1000463, 0xb5fffee3, 0xd4000001,
+        ],
+        true,
+    );
+}

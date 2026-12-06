@@ -59,6 +59,47 @@ impl AtomicOp {
 pub(crate) mod hardware {
     use super::AtomicOp;
     use core::arch::asm;
+    /// Ordered access to canonical RAM, with no reference to guest bytes.
+    pub(crate) unsafe fn ordered_load(pointer: *const u8, len: usize) -> u64 {
+        let value: u64;
+        unsafe {
+            match len {
+                1 => {
+                    asm!("ldarb {value:w}, [{pointer}]", value=out(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                2 => {
+                    asm!("ldarh {value:w}, [{pointer}]", value=out(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                4 => {
+                    asm!("ldar {value:w}, [{pointer}]", value=out(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                8 => {
+                    asm!("ldar {value}, [{pointer}]", value=out(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                _ => unreachable!(),
+            }
+        }
+        value
+    }
+    pub(crate) unsafe fn ordered_store(pointer: *mut u8, len: usize, value: u64) {
+        unsafe {
+            match len {
+                1 => {
+                    asm!("stlrb {value:w}, [{pointer}]", value=in(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                2 => {
+                    asm!("stlrh {value:w}, [{pointer}]", value=in(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                4 => {
+                    asm!("stlr {value:w}, [{pointer}]", value=in(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                8 => {
+                    asm!("stlr {value}, [{pointer}]", value=in(reg) value, pointer=in(reg) pointer, options(nostack, preserves_flags))
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
     /// Storage is retained, naturally aligned and bounded; no Rust guest byte
     /// reference exists. Caller executes no host exclusive operation between
     /// load/store. Plain host accesses retain ARM's ordinary weak ordering.

@@ -442,6 +442,8 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
 }
 
 pub(super) struct Snapshot {
+    execution_state: Option<Arc<dyn ExecutionState>>,
+    ic_epoch: Arc<AtomicU64>,
     va_limit: u64,
     userfaults: Option<Arc<userfault::Faults>>,
     account: Arc<Account>,

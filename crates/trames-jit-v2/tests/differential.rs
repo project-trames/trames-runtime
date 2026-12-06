@@ -1419,3 +1419,284 @@ fn acquire_release_and_lse_preserve_cold_operands_and_aliases() {
         }
     }
 }
+
+#[test]
+fn literal_integer_and_simd_constants_preserve_state_and_faults() {
+    for template in [
+        0x18000000, 0x58000000, 0x98000000, 0x1c000000, 0x5c000000, 0x9c000000,
+    ] {
+        for rt in [0, 12, 18, 27, 31] {
+            for target in [0x1008u64, 0x2000, 0x2ffc, 0x4000] {
+                let displacement = target.wrapping_sub(0x1000) / 4;
+                let word = template | (((displacement & 0x7ffff) as u32) << 5) | rt;
+                let engine = compare_with_data(
+                    &[
+                        word, 0xd4000001, 0x8badbeef, 0x76543210, 0x87654321, 0xfedcba98,
+                    ],
+                    &initial(),
+                    100,
+                    true,
+                );
+                if NATIVE_COMPILED && target <= 0x2000 {
+                    assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+                }
+            }
+        }
+    }
+}
+
+fn compare_cooperative_data(words: &[u32], state: &Aarch64State) -> Engine {
+    let mut a = memory(words);
+    let mut b = memory(words);
+    let data: Vec<u8> = (0..PAGE_SIZE).map(|i| 0x80 | i as u8).collect();
+    a.write(0x2000, &data).unwrap();
+    b.write(0x2000, &data).unwrap();
+    let mut cpu = Cpu::default();
+    let mut reference = trames_interpreter::Cpu::default();
+    cpu.restore_architectural_state(state);
+    reference.restore_architectural_state(state);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    let actual = cpu.run_cooperative(&mut engine, &mut a, u64::MAX);
+    let expected = reference.run_slice(&mut b, 4096);
+    assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected),
+        "{words:x?}: {actual:?}/{expected:?}"
+    );
+    if matches!(actual, SliceOutcome::Fault(_)) {
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{words:x?}");
+    }
+    assert_eq!(
+        cpu.architectural_state(),
+        reference.architectural_state(),
+        "{words:x?}"
+    );
+    assert_eq!(
+        a.read_array::<4096>(0x2000),
+        b.read_array::<4096>(0x2000),
+        "{words:x?}"
+    );
+    engine
+}
+
+#[test]
+fn paired_exclusives_and_casp_preserve_aliases_and_fault_recovery() {
+    for wide in 0..2 {
+        for acquire in 0..2 {
+            for release in 0..2 {
+                for (rt, rt2, rn, status) in [
+                    (0, 1, 4, 3),
+                    (12, 17, 16, 15),
+                    (18, 27, 31, 14),
+                    (26, 30, 12, 31),
+                    (31, 13, 18, 2),
+                ] {
+                    for base in [0x2400u64, 0x2401, 0x4000] {
+                        let mut state = initial();
+                        if rn == 31 {
+                            state.sp = base;
+                        } else {
+                            state.registers[rn as usize] = base;
+                        }
+                        let load = 0x887f0000
+                            | (wide << 30)
+                            | (acquire << 15)
+                            | (rt2 << 10)
+                            | (rn << 5)
+                            | rt;
+                        let store = 0x88200000
+                            | (wide << 30)
+                            | (release << 15)
+                            | (status << 16)
+                            | (rt2 << 10)
+                            | (rn << 5)
+                            | rt;
+                        let engine = compare_cooperative_data(
+                            &[load, store, 0x35ffffc0 | status, 0xd4000001],
+                            &state,
+                        );
+                        if NATIVE_COMPILED && base == 0x2400 {
+                            assert_eq!(
+                                engine.stats.fallback_instructions, 0,
+                                "{load:08x}/{store:08x}"
+                            );
+                        }
+                    }
+                }
+                for rs in [0, 12, 14, 16, 18, 26, 30] {
+                    for rt in [0, 2, 12, 16, 18, 26, 30] {
+                        for rn in [4, 12, 26, 31] {
+                            let mut state = initial();
+                            if rn == 31 {
+                                state.sp = 0x2400;
+                            } else {
+                                state.registers[rn as usize] = 0x2400;
+                            }
+                            let word = 0x08207c00
+                                | (wide << 30)
+                                | (acquire << 22)
+                                | (release << 15)
+                                | (rs << 16)
+                                | (rn << 5)
+                                | rt;
+                            let engine = compare_cooperative_data(&[word, 0xd4000001], &state);
+                            if NATIVE_COMPILED && Cpu::features().hwcap & (1 << 8) != 0 {
+                                assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_exclusive_windows_allow_conditional_exits_and_stack_spills() {
+    // LDAXR x1,[x0]; CMP x1,#0; B.NE exit; stack STR/LDR;
+    // ADD x1,#1; STLXR w2,x1,[x0]; CBNZ w2,retry; SVC.
+    for condition in [0x540000c1, 0xb50000c1, 0x370000c1] {
+        for base in [0x2400u64, 0x4000] {
+            let mut state = initial();
+            state.registers[0] = base;
+            state.sp = 0x2800;
+            let words = [
+                0xc85ffc01, 0xf100003f, condition, 0xf90003e3, 0xf94003e3, 0x91000421, 0xc802fc01,
+                0x35ffff22, 0xd4000001,
+            ];
+            let engine = compare_cooperative_data(&words, &state);
+            if NATIVE_COMPILED && base == 0x2400 {
+                assert_eq!(engine.stats.fallback_instructions, 0, "{condition:08x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_cas_fault_restores_borrowed_host_registers() {
+    for base in [0x4000, 0x2401] {
+        let mut state = initial();
+        state.registers[4] = base;
+        compare_cooperative_data(&[0x482c7c90, 0xd4000001], &state); // CASP x12,x13,x16,x17,[x4]
+    }
+}
+
+#[test]
+fn host_supported_rcpc_flagm_and_cssc_preserve_registers_and_flags() {
+    for rn in [0, 12, 18, 31] {
+        for rt in [1, 13, 18, 31] {
+            let mut state = initial();
+            if rn == 31 {
+                state.sp = 0x2400;
+            } else {
+                state.registers[rn as usize] = 0x2400;
+            }
+            for size in 0..4 {
+                let word = 0x38bfc000 | (size << 30) | (rn << 5) | rt;
+                let engine = compare_with_data(&[word, 0xd4000001], &state, 100, true);
+                if NATIVE_COMPILED && Cpu::features().hwcap & (1 << 15) != 0 {
+                    assert_eq!(engine.stats.fallback_instructions, 0);
+                }
+                for opc in 0..4 {
+                    if opc == 2 && size == 3 || opc == 3 && size >= 2 {
+                        continue;
+                    }
+                    let word = 0x19000000 | (size << 30) | (opc << 22) | (rn << 5) | rt;
+                    let engine = compare_with_data(&[word, 0xd4000001], &state, 100, true);
+                    if NATIVE_COMPILED && Cpu::features().hwcap & (1 << 26) != 0 {
+                        assert_eq!(engine.stats.fallback_instructions, 0);
+                    }
+                }
+            }
+        }
+    }
+    let mut cases = vec![
+        (0xd500401f, false, 27),
+        (0xd500403f, true, 7),
+        (0xd500405f, true, 7),
+    ];
+    for rn in [0, 12, 18, 31] {
+        for imm in [0, 1, 31, 63] {
+            for mask in [0, 1, 7, 15] {
+                cases.push((0xba000400 | (imm << 15) | (rn << 5) | mask, false, 27));
+            }
+        }
+        for width in [0, 0x4000] {
+            cases.push((0x3a00080d | width | (rn << 5), false, 27));
+        }
+        for rd in [0, 12, 18, 31] {
+            for sf in 0..2 {
+                for unary in [0x5ac01800, 0x5ac01c00, 0x5ac02000] {
+                    cases.push((unary | (sf << 31) | (rn << 5) | rd, true, 34));
+                }
+                for kind in 0..4 {
+                    for rm in [0, 13, 18, 31] {
+                        cases.push((
+                            0x1ac06000 | (sf << 31) | (rm << 16) | (kind << 10) | (rn << 5) | rd,
+                            true,
+                            34,
+                        ));
+                    }
+                    for imm in [0, 127, 128, 255] {
+                        cases.push((
+                            0x11c00000 | (sf << 31) | (kind << 18) | (imm << 10) | (rn << 5) | rd,
+                            true,
+                            34,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (word, second, bit) in cases {
+        let engine = compare(&[word, 0xd4000001], &initial(), 100);
+        let features = Cpu::features();
+        if NATIVE_COMPILED
+            && (if second {
+                features.hwcap2
+            } else {
+                features.hwcap
+            }) & (1 << bit)
+                != 0
+        {
+            assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+        }
+    }
+}
+
+#[test]
+fn ras_sentinel_reenters_warm_ibtc_after_syscall_without_register_exit() {
+    let words = [
+        0x94000003, 0x1e622820, 0xd4000001, 0x1e622820, 0xd4000001, 0xd65f03c0,
+    ];
+    let mut m = memory(&words);
+    let mut reference_memory = memory(&words);
+    let mut cpu = Cpu::default();
+    let mut reference = trames_interpreter::Cpu::default();
+    cpu.restore_architectural_state(&initial());
+    reference.restore_architectural_state(&initial());
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    for pc in [0x1004, 0x1000, 0x1014] {
+        cpu.set_pc(pc);
+        reference.pc = pc;
+        let before = engine.stats.native_entries;
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut m, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert!(matches!(
+            reference.run_slice(&mut reference_memory, 100),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(cpu.architectural_state(), reference.architectural_state());
+        if NATIVE_COMPILED && pc == 0x1014 {
+            assert_eq!(
+                engine.stats.native_entries - before,
+                1,
+                "RAS miss hits warm IBTC inside assembly"
+            );
+        }
+    }
+}

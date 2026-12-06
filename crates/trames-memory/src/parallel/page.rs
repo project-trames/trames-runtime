@@ -1122,6 +1122,57 @@ pub(crate) struct RawGuard<'a> {
     pub(super) ownership: Guard<'a>,
 }
 impl RawGuard<'_> {
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn atomic(
+        &mut self,
+        offset: usize,
+        len: usize,
+        operation: crate::AtomicOp,
+    ) -> (u128, bool) {
+        self.ownership.covers(offset, len);
+        let page = self.ownership.page();
+        let pointer = unsafe { page.storage().write_ptr(&page.unmaterialized).add(offset) };
+        let result = unsafe { crate::atomic::hardware::update(pointer, len, operation) };
+        if result.1 {
+            self.publish_write(offset, len);
+        }
+        result
+    }
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn acquire(&self, offset: usize, len: usize) -> u64 {
+        self.ownership.covers(offset, len);
+        unsafe {
+            crate::atomic::hardware::ordered_load(
+                self.ownership
+                    .page()
+                    .storage()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset),
+                len,
+            )
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn release(&mut self, offset: usize, len: usize, value: u64) {
+        self.ownership.covers(offset, len);
+        let page = self.ownership.page();
+        unsafe {
+            crate::atomic::hardware::ordered_store(
+                page.storage().write_ptr(&page.unmaterialized).add(offset),
+                len,
+                value,
+            );
+        }
+        self.publish_write(offset, len);
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn publish_write(&self, offset: usize, len: usize) {
+        if let Bytes::Hardware(storage) = self.ownership.page().storage() {
+            storage.publish_host_write(offset, len);
+        }
+    }
+
     #[cfg(feature = "native-code")]
     pub(crate) fn native_ram(&self, write: bool) -> Option<crate::SharedNativePage> {
         self.native_ram_mask(if write { self.ownership.mask } else { 0 })
