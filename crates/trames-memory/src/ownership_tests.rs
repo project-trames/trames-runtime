@@ -81,12 +81,16 @@ fn source(kind: u32) -> Memory {
             .is_some());
     } else {
         let frame = memory.frame(BASE).unwrap();
-        assert!(memory.frames[frame]
-            .as_ref()
-            .unwrap()
-            .bytes
-            .physical()
-            .is_some());
+        assert_eq!(
+            memory.frames[frame]
+                .as_ref()
+                .unwrap()
+                .bytes
+                .physical()
+                .is_some(),
+            cfg!(unix),
+            "protected software-CPU aliases are a Unix host capability"
+        );
     }
     memory
 }
@@ -132,6 +136,7 @@ fn fork_byte_owners_detach_and_retire_on_independent_threads() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn moved_fork_bytes_keep_physical_slots_alive_after_original_mm_exit() {
     let parent = source(1);

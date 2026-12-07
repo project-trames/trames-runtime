@@ -577,13 +577,14 @@ fn direct_interpreter_reader_keeps_guard_and_observes_zero_materialization() {
                 .write_array(base + 4088, value.to_le_bytes())
                 .unwrap();
         }
+        let guard_free = value == 0 || cfg!(target_arch = "aarch64");
         let locks = page.acquisitions();
         let result = unsafe {
             reader.with_read(4088, 8, |pointer| {
                 assert_eq!(
                     page.data_token().is_some(),
-                    cfg!(target_arch = "aarch64"),
-                    "ordinary observations avoid region ownership on AArch64"
+                    guard_free,
+                    "immutable zeros and AArch64 ordinary reads avoid region ownership"
                 );
                 u64::from_le_bytes(crate::raw::read_array::<8>(pointer))
             })
@@ -602,10 +603,7 @@ fn direct_interpreter_reader_keeps_guard_and_observes_zero_materialization() {
             },
             Some(value)
         );
-        assert_eq!(
-            page.acquisitions(),
-            warm + u64::from(!cfg!(target_arch = "aarch64"))
-        );
+        assert_eq!(page.acquisitions(), warm + u64::from(!guard_free));
         assert!(
             page.data_token().is_some(),
             "callback return must release the guard"

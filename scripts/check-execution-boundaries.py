@@ -25,7 +25,7 @@ def closure(name):
                        if any(k['kind'] is None for k in d['dep_kinds']))
     return {names[i] for i in found}
 
-for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session', 'trames-hvf', 'trames-mac']:
+for name in ['trames-platform', 'trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session', 'trames-hvf', 'trames-mac']:
     if name not in ids:
         continue
     forbidden = closure(name) & {'trames-cpu', 'trames-compute', 'trames-interpreter', 'trames-host-compute', 'trames-jit', 'trames-jit-v2', 'trames-core', 'trames-ffi'}
@@ -40,7 +40,7 @@ for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'tr
         continue
     assert not closure(name) & {'trames-hvf', 'trames-mac'}, (name, 'depends on a hardware/product transport')
 members = {names[i] for i in metadata['workspace_members']}
-common = {'trames-engine', 'trames-session', 'trames-native', 'trames-accel', 'trames-vulkan', 'trames-video', 'trames-audio', 'trames-graphics', 'trames-execution', 'trames-kernel', 'trames-memory', 'trames-elf', 'trames-linux', 'trames-vfs', 'trames-net', 'trames-distro', 'trames-bridge', 'trames-shared', 'trames-wayland', 'trames-control', 'trames-host'}
+common = {'trames-platform', 'trames-engine', 'trames-session', 'trames-native', 'trames-accel', 'trames-vulkan', 'trames-video', 'trames-audio', 'trames-graphics', 'trames-execution', 'trames-kernel', 'trames-memory', 'trames-elf', 'trames-linux', 'trames-vfs', 'trames-net', 'trames-distro', 'trames-bridge', 'trames-shared', 'trames-wayland', 'trames-control', 'trames-host'}
 if 'trames-core' in members:
     assert not members & common
     assert {'trames-cpu', 'trames-linux', 'trames-execution', 'trames-kernel'} <= closure('trames-core')

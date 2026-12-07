@@ -341,7 +341,11 @@ fn raw_bulk_merges_real_mapping_runs_and_preserves_overlapping_moves() {
     let mut output = vec![0; input.len()];
     view.read(0x60005, &mut output).unwrap();
     assert_eq!(output, input);
-    assert!(LARGEST.with(|n| n.get()) > PAGE_SIZE as usize);
+    assert_eq!(
+        LARGEST.with(|n| n.get()) > PAGE_SIZE as usize,
+        cfg!(unix),
+        "contiguous protected software mappings are a Unix host capability"
+    );
     unsafe {
         view.copy_raw_with(0x60008, 0x60005, input.len() - 3, copy)
             .unwrap()

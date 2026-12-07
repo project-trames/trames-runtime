@@ -502,6 +502,7 @@ impl Anonymous {
             }
             #[cfg(test)]
             note_prune_scope();
+            let mut released = Vec::new();
             for shard in &change.store.pages {
                 let mut pages = shard.write();
                 let retired: Vec<_> = pages
@@ -516,8 +517,14 @@ impl Anonymous {
                     })
                     .collect();
                 for base in retired {
-                    pages.remove(&base);
+                    released.push((base, pages.remove(&base).unwrap()));
                 }
+            }
+            // Keep native reclamation contiguous across the 64 cache shards.
+            // Destruction may invoke a host allocator; hold no shard lock.
+            released.sort_unstable_by_key(|(base, _)| *base);
+            for (_, page) in released {
+                drop(page);
             }
         }
     }
@@ -773,6 +780,63 @@ pub(crate) fn note_index_visit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pruning_releases_native_owners_in_address_order_outside_shard_locks() {
+        #[repr(align(4096))]
+        struct Bytes([u8; 4096]);
+        struct Probe {
+            bytes: Box<std::cell::UnsafeCell<Bytes>>,
+            base: u64,
+            store: std::sync::Weak<Store>,
+            retired: Arc<Mutex<Vec<(u64, bool)>>>,
+        }
+        // SAFETY: retained aligned test bytes; no concurrent byte actor runs.
+        unsafe impl Send for Probe {}
+        unsafe impl Sync for Probe {}
+        unsafe impl crate::HardwareStorage for Probe {
+            fn pointer(&self) -> *mut u8 {
+                unsafe { std::ptr::addr_of_mut!((*self.bytes.get()).0).cast() }
+            }
+            fn physical_address(&self) -> u64 {
+                self.base
+            }
+            fn begin_host_access(&self) {}
+            fn end_host_access(&self) {}
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let store = self.store.upgrade().unwrap();
+                let unlocked = store.pages.iter().all(|shard| shard.try_write().is_some());
+                self.retired.lock().unwrap().push((self.base, unlocked));
+            }
+        }
+        let memory = Memory::default();
+        let store = Store::new(memory.account.clone());
+        let retired = Arc::new(Mutex::new(Vec::new()));
+        let expected: Vec<_> = (1..257).map(|i| (i * PAGE_SIZE, true)).collect();
+        for &(base, _) in &expected {
+            let bytes = SharedPage::from_hardware(Arc::new(Probe {
+                bytes: Box::new(std::cell::UnsafeCell::new(Bytes([0; 4096]))),
+                base,
+                store: Arc::downgrade(&store),
+                retired: retired.clone(),
+            }));
+            store.pages[store_shard(base)].write().insert(
+                base,
+                Arc::new(Resident {
+                    bytes: Arc::new(bytes),
+                    charge: Charge::new(&memory.account),
+                }),
+            );
+        }
+        Anonymous::default().prune(&[Retirement {
+            store,
+            start: PAGE_SIZE,
+            end: 257 * PAGE_SIZE,
+        }]);
+        assert_eq!(*retired.lock().unwrap(), expected);
+    }
+
     use crate::{parallel::Registry, CpuMemory};
 
     #[test]

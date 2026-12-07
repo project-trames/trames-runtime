@@ -775,13 +775,18 @@ impl Backend {
         if self.budget.limit() == u64::MAX {
             return Ok(());
         }
-        if self
+        // Bound the context's inline object metadata by its configured byte
+        // ceiling, rather than a fixed total of 16K objects of every kind.
+        // Real workloads can retain 16K views plus their images/memory, or
+        // long semaphore chains plus fences. Native heap failures and the
+        // existing shared allocation-byte quota remain driver/budget owned.
+        let bytes = self
             .live_objects
             .get()
-            .saturating_add(self.compiles.len())
-            .saturating_add(n)
-            > LIMIT
-        {
+            .checked_add(self.compiles.len())
+            .and_then(|count| count.checked_add(n))
+            .and_then(|count| count.checked_mul(std::mem::size_of::<Object>()));
+        if bytes.is_none_or(|bytes| bytes as u64 > self.budget.limit()) {
             Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into())
         } else {
             Ok(())
@@ -3602,12 +3607,19 @@ mod tests {
             "host-managed native objects use the driver's actual capacity"
         );
         let bounded = Backend::new();
-        assert!(bounded.room(LIMIT).is_ok());
-        assert!(bounded.room(LIMIT + 1).is_err());
+        assert!(bounded.room(2 * LIMIT + 1).is_ok());
+        assert!(bounded.room(usize::MAX).is_err());
+        let small = Backend::with_budget(crate::Budget::for_guest_memory(
+            3 * std::mem::size_of::<Object>(),
+        ));
+        assert!(small.room(3).is_ok());
+        assert!(small.room(4).is_err());
     }
     #[test]
     fn live_object_count_follows_last_dependency_and_backend_lifetime() {
-        let mut bounded = Backend::new();
+        let mut bounded = Backend::with_budget(crate::Budget::for_guest_memory(
+            LIMIT * std::mem::size_of::<Object>(),
+        ));
         let mut objects: Vec<_> = (0..LIMIT)
             .map(|_| Arc::new(bounded.live_objects.lease()))
             .collect();

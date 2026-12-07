@@ -355,6 +355,7 @@ impl Anonymous {
                 }
                 #[cfg(test)]
                 crate::anonymous::note_prune_scope();
+                let mut released = Vec::new();
                 for shard in range.pages.iter() {
                     let mut pages = shard.write();
                     let retired: Vec<_> = pages
@@ -371,8 +372,14 @@ impl Anonymous {
                         })
                         .collect();
                     for base in retired {
-                        pages.remove(&base);
+                        released.push((base, pages.remove(&base).unwrap()));
                     }
+                }
+                // Keep native reclamation contiguous across the 64 cache shards.
+                // Destruction may invoke a host allocator; hold no shard lock.
+                released.sort_unstable_by_key(|(base, _)| *base);
+                for (_, page) in released {
+                    drop(page);
                 }
             }
         }

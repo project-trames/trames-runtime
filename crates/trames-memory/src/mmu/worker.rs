@@ -370,6 +370,7 @@ mod tests {
             .all(|&b| b == 0));
         peer.initialize_zero();
     }
+    #[cfg(unix)]
     #[test]
     fn frozen_views_own_no_unused_ram_and_release_the_last_demoted_window() {
         let physical = Arc::new(host::Mapping::new().unwrap());
