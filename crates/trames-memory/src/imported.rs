@@ -3,7 +3,7 @@
 use crate::*;
 use std::sync::Arc;
 
-struct ImportedPage(Arc<SharedPage>, u64);
+struct ImportedPage(Arc<SharedPage>, u64, bool);
 impl PageBacking for ImportedPage {
     fn sync_required(&self) -> bool {
         false
@@ -49,6 +49,9 @@ impl PageBacking for ImportedPage {
         Ok(())
     }
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+        if !self.2 {
+            return Err(MemoryError::BackingIo(13));
+        }
         self.0.copy_write(offset, bytes);
         backing_changed();
         Ok(())
@@ -68,6 +71,9 @@ impl PageBacking for ImportedPage {
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
     ) -> Result<bool, MemoryError> {
+        if !self.2 {
+            return Err(MemoryError::BackingIo(13));
+        }
         self.0.with_write(offset, len, f);
         backing_changed();
         Ok(true)
@@ -79,7 +85,7 @@ impl PageBacking for ImportedPage {
         self.0.revision()
     }
     fn writable(&self) -> bool {
-        true
+        self.2
     }
     fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
         Err(MemoryError::InvalidRange)
@@ -87,6 +93,57 @@ impl PageBacking for ImportedPage {
 }
 
 impl Memory {
+    fn imported_pages(
+        len: u64,
+        mapping: &SharedMapping,
+    ) -> Result<Vec<Arc<dyn PageBacking>>, MemoryError> {
+        let n = usize::try_from(len).map_err(|_| MemoryError::InvalidRange)?;
+        if !mapping
+            .allocation_offset()
+            .is_multiple_of(PAGE_SIZE as usize)
+            || mapping
+                .allocation_offset()
+                .checked_add(n)
+                .is_none_or(|end| end > mapping.allocation_len())
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        let domain = new_backing_identity();
+        Ok((0..n)
+            .step_by(PAGE_SIZE as usize)
+            .map(|offset| {
+                let page = mapping
+                    .with_offset(mapping.allocation_offset() + offset)
+                    .unwrap()
+                    .shared_page();
+                Arc::new(ImportedPage(page, domain, mapping.writable())) as Arc<dyn PageBacking>
+            })
+            .collect())
+    }
+    /// Map a new native resource under original structural-mm custody. The
+    /// armed lease follows original backing identities through moved aliases;
+    /// dropping it queues cleanup on the existing mm retirement path.
+    pub fn map_imported_resource(
+        &mut self,
+        address: u64,
+        len: u64,
+        mapping: SharedMapping,
+    ) -> Result<MappingLease, MemoryError> {
+        if let Some(shared) = &self.shared {
+            return shared
+                .borrow_mut()
+                .map_imported_resource(address, len, mapping);
+        }
+        Self::mapping_end(address, len)?;
+        let objects = Self::imported_pages(len, &mapping)?;
+        let permissions = if mapping.writable() {
+            Permissions::RW
+        } else {
+            Permissions::R
+        };
+        self.map_backed(address, objects.clone(), true, permissions, false)?;
+        Ok(self.mapping_lease(objects))
+    }
     /// Replace an already-reserved writable range with an explicit shared resource
     /// mapping. The caller must use the ordinary joined structural-change boundary.
     /// Mapping owners, not a temporary native-call lease, retain the external bytes.
@@ -101,32 +158,15 @@ impl Memory {
         }
         Self::mapping_end(address, len)?;
         let n = usize::try_from(len).map_err(|_| MemoryError::InvalidRange)?;
-        if !mapping
-            .allocation_offset()
-            .is_multiple_of(PAGE_SIZE as usize)
-            || mapping
-                .allocation_offset()
-                .checked_add(n)
-                .is_none_or(|end| end > mapping.allocation_len())
-        {
-            return Err(MemoryError::InvalidRange);
-        }
         self.check(address, n, Access::Write)?;
         self.check(address, n, Access::Read)?;
-        let domain = new_backing_identity();
-        let objects = (0..n)
-            .step_by(PAGE_SIZE as usize)
-            .map(|offset| {
-                // SAFETY: SharedMapping owns the complete stable initialized resource.
-                // Every exported page uses the existing shared-region/hardware gate.
-                let page = mapping
-                    .with_offset(mapping.allocation_offset() + offset)
-                    .unwrap()
-                    .shared_page();
-                Arc::new(ImportedPage(page, domain)) as Arc<dyn PageBacking>
-            })
-            .collect();
-        self.map_backed(address, objects, true, Permissions::RW, true)
+        let objects = Self::imported_pages(len, &mapping)?;
+        let permissions = if mapping.writable() {
+            Permissions::RW
+        } else {
+            Permissions::R
+        };
+        self.map_backed(address, objects, true, permissions, true)
     }
 }
 
@@ -134,7 +174,7 @@ impl Memory {
 mod tests {
     use super::*;
     use std::{
-        alloc::{alloc_zeroed, dealloc, Layout},
+        alloc::{Layout, alloc_zeroed, dealloc},
         sync::atomic::{AtomicUsize, Ordering},
     };
     struct Owner {
@@ -220,6 +260,41 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
     #[test]
+    fn readonly_native_import_is_live_cannot_gain_write_access_and_cleans_original_aliases() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let original = mapping(drops.clone());
+        let pointer = original.pointer();
+        // SAFETY: the original allocation stays initialized and retained; this
+        // imported capability grants reads while its native owner updates data.
+        let readonly = unsafe {
+            SharedMapping::from_readonly_allocation(pointer, original.allocation_len(), original)
+        };
+        let page = readonly.shared_page();
+        let mut memory = Memory::default();
+        let lease = memory
+            .map_imported_resource(0x10000, PAGE_SIZE, readonly)
+            .unwrap();
+        unsafe {
+            pointer.write_volatile(23);
+        }
+        assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [23]);
+        assert!(memory.write(0x10000, &[1]).is_err());
+        assert!(memory.protect(0x10000, PAGE_SIZE, Permissions::RW).is_err());
+        // Even direct safe SharedPage consumers cannot create mutable references
+        // into physically read-only native memory.
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| page.copy_write(0, &[1])))
+                .is_err()
+        );
+        assert_eq!(unsafe { pointer.read_volatile() }, 23);
+        drop(page);
+        drop(lease);
+        assert!(memory.mapping_cleanup_pending());
+        assert!(memory.reap_mapping_cleanup().unwrap());
+        assert!(memory.is_free(0x10000, PAGE_SIZE));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+    #[test]
     fn import_checks_complete_geometry_and_permissions_before_replacing_bytes() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mapping = mapping(drops);
@@ -227,9 +302,11 @@ mod tests {
         memory.map(0x10000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
         memory.write(0x10000, &[23]).unwrap();
         memory.protect(0x11000, PAGE_SIZE, Permissions::R).unwrap();
-        assert!(memory
-            .import_mapping(0x10000, 2 * PAGE_SIZE, mapping.clone())
-            .is_err());
+        assert!(
+            memory
+                .import_mapping(0x10000, 2 * PAGE_SIZE, mapping.clone())
+                .is_err()
+        );
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [23]);
         assert!(memory.import_mapping(0x10001, PAGE_SIZE, mapping).is_err());
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [23]);
@@ -302,9 +379,11 @@ mod tests {
         let reservation = view.exclusive_read(0x20000, &mut bytes).unwrap();
         view.mark_hardware_frame_write(first).unwrap();
         assert_eq!(revision.load(Ordering::Relaxed), 1);
-        assert!(!view
-            .exclusive_write(0x20000, &bytes, Some(reservation))
-            .unwrap());
+        assert!(
+            !view
+                .exclusive_write(0x20000, &bytes, Some(reservation))
+                .unwrap()
+        );
         view.write_array(0x10000, [37]).unwrap();
         assert_eq!(view.read_array::<1>(0x20000).unwrap(), [37]);
         drop(view);

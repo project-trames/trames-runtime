@@ -3,8 +3,8 @@
 use crate::PAGE_SIZE;
 use std::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     sync::OnceLock,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 mod staged;
@@ -66,9 +66,15 @@ impl ZeroBytes {
 }
 enum Bytes {
     Hardware(std::sync::Arc<dyn crate::HardwareStorage>),
+    ReadOnlyHardware(std::sync::Arc<dyn crate::HardwareStorage>),
     Heap(HeapPage),
     Zero(ZeroPage),
     External {
+        pointer: usize,
+        _owner: std::sync::Arc<dyn Send + Sync>,
+        mapping: Option<(usize, usize)>,
+    },
+    ReadOnlyExternal {
         pointer: usize,
         _owner: std::sync::Arc<dyn Send + Sync>,
         mapping: Option<(usize, usize)>,
@@ -81,8 +87,8 @@ enum Bytes {
 }
 impl Bytes {
     fn write_ptr(&self, unmaterialized: &AtomicBool) -> *mut u8 {
-        if let Self::Zero(bytes) = self {
-            bytes
+        match self {
+            Self::Zero(bytes) => bytes
                 .storage
                 .get_or_init(|| {
                     #[cfg(feature = "native-code")]
@@ -98,20 +104,24 @@ impl Bytes {
                 })
                 .pointer()
                 .cast::<u8>()
-                .cast_mut()
-        } else {
-            self.as_ptr().cast::<u8>().cast_mut()
+                .cast_mut(),
+            Self::ReadOnlyHardware(_) | Self::ReadOnlyExternal { .. } => {
+                panic!("read-only native resource cannot grant a mutable byte pointer")
+            }
+            _ => self.as_ptr().cast::<u8>().cast_mut(),
         }
     }
     fn as_ptr(&self) -> *const UnsafeCell<u8> {
         match self {
-            Self::Hardware(storage) => storage.pointer().cast(),
+            Self::Hardware(storage) | Self::ReadOnlyHardware(storage) => storage.pointer().cast(),
             Self::Heap(bytes) => bytes.as_ptr(),
             Self::Zero(bytes) => bytes
                 .storage
                 .get()
                 .map_or(ZERO.as_ptr().cast(), ZeroBytes::pointer),
-            Self::External { pointer, .. } => *pointer as *const UnsafeCell<u8>,
+            Self::External { pointer, .. } | Self::ReadOnlyExternal { pointer, .. } => {
+                *pointer as *const UnsafeCell<u8>
+            }
             Self::Mapped { owner, offset, .. } => {
                 owner.kernel.as_ptr().wrapping_add(*offset).cast()
             }
@@ -233,7 +243,7 @@ macro_rules! page_publication_word {
                     value,
                 );
             }
-            if let Bytes::Hardware(storage) = page.storage() {
+            if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = page.storage() {
                 storage.publish_host_write(offset, $width);
             }
         }
@@ -302,7 +312,7 @@ impl MutablePage {
         let storage = {
             let _regions = self.lock_regions(u64::MAX);
             match self.storage() {
-                Bytes::Hardware(storage) => storage.clone(),
+                Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) => storage.clone(),
                 _ => return Ok(1),
             }
         };
@@ -322,7 +332,9 @@ impl MutablePage {
     pub(crate) fn retained_hardware(&self) -> Option<std::sync::Arc<dyn crate::HardwareStorage>> {
         let _regions = self.lock_regions(u64::MAX);
         match self.storage() {
-            Bytes::Hardware(storage) if storage.is_live() => Some(storage.clone()),
+            Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) if storage.is_live() => {
+                Some(storage.clone())
+            }
             _ => None,
         }
     }
@@ -365,7 +377,7 @@ impl MutablePage {
         // Holding the region mask stabilizes the storage enum/owner. Keeping
         // an existing handle does not read guest bytes or create a byte reference.
         let regions = self.lock_regions(u64::MAX);
-        if let Bytes::Hardware(storage) = self.storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = self.storage() {
             if storage.is_live() {
                 #[cfg(all(
                     feature = "native-code",
@@ -389,7 +401,7 @@ impl MutablePage {
         // Cold export/rebinding may inspect or copy bytes. Enter exactly the
         // original host-access gate before forming any byte reference.
         let mut guard = regions.into_bytes();
-        if let Bytes::Hardware(storage) = self.storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = self.storage() {
             // The former VM is gone permanently. End its host-only gate before
             // moving the bytes into a new VM; the full region lock stays held.
             storage.end_host_access();
@@ -397,6 +409,11 @@ impl MutablePage {
         }
         let mapping = match self.storage() {
             Bytes::External {
+                pointer,
+                _owner,
+                mapping: Some((base, length)),
+            }
+            | Bytes::ReadOnlyExternal {
                 pointer,
                 _owner,
                 mapping: Some((base, length)),
@@ -412,10 +429,14 @@ impl MutablePage {
                 base: *base,
                 length: *length,
                 offset: pointer - base,
+                writable: !matches!(self.storage(), Bytes::ReadOnlyExternal { .. }),
                 _owner: _owner.clone(),
             }),
-            Bytes::External { mapping: None, .. } => return Err(crate::MemoryError::BackingIo(95)),
-            Bytes::Hardware(storage) => storage.shared_mapping(),
+            Bytes::External { mapping: None, .. }
+            | Bytes::ReadOnlyExternal { mapping: None, .. } => {
+                return Err(crate::MemoryError::BackingIo(95));
+            }
+            Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) => storage.shared_mapping(),
             _ => None,
         };
         let storage = if let Some(mapping) = mapping {
@@ -452,8 +473,20 @@ impl MutablePage {
         // region lock. Keep it alive and redirect future observations to the
         // gated hardware path. Publication precedes releasing the full mask.
         let mut readers = self.readers.lock();
-        let previous =
-            unsafe { std::mem::replace(&mut *self.bytes.get(), Bytes::Hardware(storage.clone())) };
+        let previous = unsafe {
+            std::mem::replace(
+                &mut *self.bytes.get(),
+                if self
+                    .resource
+                    .as_ref()
+                    .is_some_and(|mapping| !mapping.writable())
+                {
+                    Bytes::ReadOnlyHardware(storage.clone())
+                } else {
+                    Bytes::Hardware(storage.clone())
+                },
+            )
+        };
         if let Some(old) = readers
             .as_ref()
             .filter(|old| old.pointer.is_some())
@@ -509,19 +542,32 @@ impl MutablePage {
         })
     }
     /// # Safety
-    /// Same initialized-storage and foreign-access contract as from_shared_mapping.
+    /// The mapping retains complete initialized bytes with its declared maximum
+    /// access. Read-only resources cannot grant mutable pointers or references;
+    /// foreign GPU actors retain their original raw-access synchronization.
     pub unsafe fn from_resource_mapping(mapping: crate::SharedMapping) -> Self {
         let revision = mapping.external_revision.clone();
         let resource = std::sync::Arc::new(mapping);
-        assert!(resource
-            .allocation_offset()
-            .checked_add(PAGE)
-            .is_some_and(|end| end <= resource.allocation_len()));
-        let mut page = Self::with_storage(Bytes::External {
-            pointer: resource.pointer() as usize,
-            _owner: resource.clone(),
-            mapping: Some((resource.base, resource.length)),
-        });
+        assert!(
+            resource
+                .allocation_offset()
+                .checked_add(PAGE)
+                .is_some_and(|end| end <= resource.allocation_len())
+        );
+        let storage = if resource.writable() {
+            Bytes::External {
+                pointer: resource.pointer() as usize,
+                _owner: resource.clone(),
+                mapping: Some((resource.base, resource.length)),
+            }
+        } else {
+            Bytes::ReadOnlyExternal {
+                pointer: resource.pointer() as usize,
+                _owner: resource.clone(),
+                mapping: Some((resource.base, resource.length)),
+            }
+        };
+        let mut page = Self::with_storage(storage);
         page.external_revision = revision;
         page.resource = Some(resource);
         page
@@ -534,7 +580,14 @@ impl MutablePage {
         Self::with_storage(Bytes::Heap(HeapPage::new(bytes)))
     }
     pub(crate) fn from_hardware(storage: std::sync::Arc<dyn crate::HardwareStorage>) -> Self {
-        Self::with_storage(Bytes::Hardware(storage))
+        let readonly = storage
+            .shared_mapping()
+            .is_some_and(|mapping| !mapping.writable());
+        Self::with_storage(if readonly {
+            Bytes::ReadOnlyHardware(storage)
+        } else {
+            Bytes::Hardware(storage)
+        })
     }
     pub(crate) fn from_owned(
         bytes: crate::mmu::PageBytes,
@@ -650,7 +703,7 @@ impl MutablePage {
             target_arch = "aarch64",
             any(target_os = "linux", target_os = "android")
         ))]
-        if let Bytes::Hardware(storage) = self.storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = self.storage() {
             if let Some(native) = storage.fastmem_storage() {
                 return native.has_software_exclusives();
             }
@@ -1168,7 +1221,9 @@ impl RawGuard<'_> {
     }
     #[cfg(target_arch = "aarch64")]
     fn publish_write(&self, offset: usize, len: usize) {
-        if let Bytes::Hardware(storage) = self.ownership.page().storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) =
+            self.ownership.page().storage()
+        {
             storage.publish_host_write(offset, len);
         }
     }
@@ -1248,7 +1303,7 @@ impl RawGuard<'_> {
                 input.len(),
             );
         }
-        if let Bytes::Hardware(storage) = page.storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = page.storage() {
             storage.publish_host_write(offset, input.len());
         }
     }
@@ -1272,7 +1327,9 @@ impl<'a> Guard<'a> {
     #[inline(always)]
     fn from_regions(regions: &Regions<'a>) -> Self {
         let mut pointer = regions.page;
-        if let Bytes::Hardware(storage) = regions.page().storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) =
+            regions.page().storage()
+        {
             storage.begin_host_access();
             pointer = pointer.map_addr(|at| at | 3);
         }
@@ -1284,7 +1341,7 @@ impl<'a> Guard<'a> {
     }
     fn new(page: &'a MutablePage, mask: u64, mut mode: usize) -> Self {
         if mode == 0 {
-            if let Bytes::Hardware(storage) = page.storage() {
+            if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = page.storage() {
                 storage.begin_host_access();
                 mode = 3;
             }
@@ -1486,7 +1543,7 @@ impl<'a> Guard<'a> {
             target_arch = "aarch64",
             any(target_os = "linux", target_os = "android")
         ))]
-        if let Bytes::Hardware(storage) = self.page().storage() {
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = self.page().storage() {
             if let Some(native) = storage.fastmem_storage() {
                 // Every new software reservation reacquires the page, even
                 // when its version table predates a native ownership epoch.
@@ -1622,7 +1679,9 @@ impl Drop for Guard<'_> {
             }
         }
         if self.page.addr() & 3 == 3 {
-            if let Bytes::Hardware(storage) = self.page().storage() {
+            if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) =
+                self.page().storage()
+            {
                 // Scoped callbacks can write or unwind; conservatively publish
                 // this page before restoring hardware, never the whole image.
                 storage.publish_host_write(0, PAGE);

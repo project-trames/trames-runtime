@@ -2,13 +2,328 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use trames_memory::{Memory, PAGE_SIZE, Permissions};
+#[test]
+fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_after_reuse() {
+    use std::sync::atomic::AtomicBool;
+    struct Done(AtomicBool);
+    impl Completion for Done {
+        fn ready(&self) -> trames_platform::dxg::Result<bool> {
+            Ok(self.0.load(Relaxed))
+        }
+        fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+    let (mut vfs, dxg, _, _) = setup();
+    let file = file(&vfs, dxg);
+    let fd = vfs.eventfd(0, O_NONBLOCK).unwrap();
+    let original = vfs.dup(fd, 0, false).unwrap();
+    let event = vfs.native_event(fd).unwrap();
+    let first = Arc::new(Done(AtomicBool::new(false)));
+    let second = Arc::new(Done(AtomicBool::new(false)));
+    notifications::attach(&file, first.clone(), event.clone()).unwrap();
+    notifications::attach(&file, second.clone(), event).unwrap();
+    assert_eq!(vfs.read(original, 8), Err(Errno(11)));
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.eventfd(0, O_NONBLOCK).unwrap(), fd);
+    first.0.store(true, Relaxed);
+    second.0.store(true, Relaxed);
+    assert_eq!(vfs.read(original, 8).unwrap(), 2u64.to_le_bytes());
+    assert_eq!(vfs.read(original, 8), Err(Errno(11)));
+    assert_eq!(vfs.read(fd, 8), Err(Errno(11)));
+    assert!(file.notifications.lock().unwrap().is_empty());
+}
 
 struct Mock(Arc<AtomicUsize>);
+struct MockDevice {
+    _adapter: Arc<Mock>,
+}
+struct MockContext {
+    _device: Arc<MockDevice>,
+}
+struct MockQueue {
+    _device: Arc<MockDevice>,
+}
+impl PagingQueue for MockQueue {}
+struct MockFence {
+    _queue: Arc<MockQueue>,
+}
+impl Synchronization for MockFence {}
+#[repr(align(4096))]
+struct FencePage([u64; 512]);
+struct MockMapping {
+    page: Box<FencePage>,
+    _queue: Arc<MockQueue>,
+}
+// SAFETY: this test provider owns one complete, stable initialized page until
+// every imported alias is retired. It performs no foreign writes.
+unsafe impl MappedMemory for MockMapping {
+    fn storage_key(&self) -> usize {
+        self.page.0.as_ptr() as usize
+    }
+    fn base(&self) -> *mut u8 {
+        self.page.0.as_ptr().cast_mut().cast()
+    }
+    fn length(&self) -> usize {
+        4096
+    }
+    fn offset(&self) -> usize {
+        8
+    }
+    fn writable(&self) -> bool {
+        false
+    }
+}
+impl Context for MockContext {}
+impl Device for MockDevice {
+    fn create_paging_queue(
+        self: Arc<Self>,
+        priority: i32,
+        physical: u32,
+    ) -> trames_platform::dxg::Result<PagingQueueInfo> {
+        assert_eq!((priority, physical), (0, 0));
+        let queue = Arc::new(MockQueue { _device: self });
+        let mut page = Box::new(FencePage([0; 512]));
+        page.0[1] = 0x1234;
+        Ok(PagingQueueInfo {
+            status: 0x103,
+            queue: queue.clone(),
+            fence: Arc::new(MockFence {
+                _queue: queue.clone(),
+            }),
+            memory: Arc::new(MockMapping {
+                page,
+                _queue: queue,
+            }),
+        })
+    }
+    fn create_context(
+        self: Arc<Self>,
+        args: ContextArgs,
+        data: &mut [u8],
+    ) -> trames_platform::dxg::Result<(u32, Arc<dyn Context>)> {
+        assert_eq!(args.node, 0);
+        assert_eq!(args.affinity, 1);
+        assert_eq!(args.flags, 0x14);
+        assert_eq!(args.hint, 5);
+        data.fill(0xa7);
+        Ok((0x103, Arc::new(MockContext { _device: self })))
+    }
+}
+#[test]
+fn paging_fence_mapping_uses_guest_va_and_keeps_bytes_until_original_mm_cleanup() {
+    for publish in [false, true] {
+        let (vfs, fd, count, mut memory) = setup();
+        let file = file(&vfs, fd);
+        memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+        file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+        let mut args = [0; 64];
+        args[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+        memory.write(0x1100, &args).unwrap();
+        file.ioctl(1, CREATE_DEVICE, 0x1100, &mut memory).unwrap();
+        let mut args = [0; 32];
+        args[..4].copy_from_slice(&memory.read_array::<4>(0x110c).unwrap());
+        memory.write(0x1200, &args).unwrap();
+        let mut control = Control::new(file.clone());
+        let mut output = CopiedOutput::default();
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut control,
+                1,
+                Operation::CreatePagingQueue as u32,
+                0x1200,
+                &memory,
+                &mut output
+            ),
+            Ok(0x103)
+        );
+        assert!(control.apply_mappings(&mut memory, &mut output).unwrap());
+        // Resuming the mapping phase must neither allocate another range nor
+        // repeat the native creation or its already-planned output.
+        assert!(control.apply_mappings(&mut memory, &mut output).unwrap());
+        output.progress(&mut memory).unwrap();
+        let cpu = u64::from_le_bytes(memory.read_array::<8>(0x1210).unwrap());
+        assert_eq!(cpu & 4095, 8);
+        assert_eq!(
+            memory.read_array::<8>(cpu).unwrap(),
+            0x1234u64.to_le_bytes()
+        );
+        assert!(memory.write(cpu, &[1]).is_err());
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        if publish {
+            control.finish();
+        } else {
+            drop(control);
+        }
+        // Prepare destruction without consuming its original-mm cleanup phase.
+        // The real native owner must survive until those mapped bytes retire.
+        let mut destroy = Control::new(file.clone());
+        file.prepare_ioctl(
+            &mut destroy,
+            1,
+            DESTROY_DEVICE,
+            0x110c,
+            &memory,
+            &mut CopiedOutput::default(),
+        )
+        .unwrap();
+        assert_eq!(count.load(Relaxed), 1);
+        assert_eq!(
+            memory.read_array::<8>(cpu).unwrap(),
+            0x1234u64.to_le_bytes()
+        );
+        assert!(memory.reap_mapping_cleanup().unwrap());
+        assert!(memory.read_array::<8>(cpu).is_err());
+        assert_eq!(count.load(Relaxed), 0);
+    }
+}
 impl trames_platform::dxg::Adapter for Mock {
+    fn create_device(
+        self: Arc<Self>,
+        flags: u32,
+    ) -> trames_platform::dxg::Result<(u32, Arc<dyn Device>)> {
+        assert_eq!(flags, 0);
+        Ok((0x103, Arc::new(MockDevice { _adapter: self })))
+    }
     fn query(&self, _: u32, bytes: &mut [u8]) -> trames_platform::dxg::Result<u32> {
         bytes.copy_from_slice(&795u32.to_le_bytes());
         Ok(0)
     }
+    fn feature_enabled(&self, feature: u32) -> trames_platform::dxg::Result<(u32, u32)> {
+        assert_eq!(feature, 36);
+        Ok((0x103, 0x000f0001))
+    }
+}
+#[test]
+fn context_copyout_rollback_and_parent_destruction_release_native_objects() {
+    for publish in [false, true] {
+        let (vfs, fd, count, mut memory) = setup();
+        let file = file(&vfs, fd);
+        memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+        file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+        let mut device_args = [0; 64];
+        device_args[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+        memory.write(0x1100, &device_args).unwrap();
+        assert_eq!(file.ioctl(1, CREATE_DEVICE, 0x1100, &mut memory), Ok(0x103));
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        let mut context_args = [0; 40];
+        context_args[..4].copy_from_slice(&memory.read_array::<4>(0x110c).unwrap());
+        context_args[8..12].copy_from_slice(&1u32.to_le_bytes());
+        context_args[12..16].copy_from_slice(&0x14u32.to_le_bytes());
+        context_args[16..24].copy_from_slice(&0x1400u64.to_le_bytes());
+        context_args[24..28].copy_from_slice(&16u32.to_le_bytes());
+        context_args[28..32].copy_from_slice(&5u32.to_le_bytes());
+        memory.write(0x1200, &context_args).unwrap();
+        let mut output = CopiedOutput::default();
+        let mut control = Control::new(file.clone());
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut control,
+                1,
+                CREATE_CONTEXT,
+                0x1200,
+                &memory,
+                &mut output
+            ),
+            Ok(0x103)
+        );
+        assert_eq!(memory.read_array::<16>(0x1400).unwrap(), [0; 16]);
+        if publish {
+            output.progress(&mut memory).unwrap();
+            control.finish();
+            assert_eq!(memory.read_array::<16>(0x1400).unwrap(), [0xa7; 16]);
+            assert_eq!(
+                file.ioctl(1, DESTROY_DEVICE, 0x1220, &mut memory),
+                Err(Errno(22))
+            );
+            file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
+            assert_eq!(
+                file.ioctl(1, DESTROY_CONTEXT, 0x1220, &mut memory),
+                Err(Errno(22))
+            );
+        } else {
+            drop(control);
+            file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
+        }
+        assert_eq!(count.load(Relaxed), 0);
+    }
+}
+#[test]
+fn native_device_retains_adapter_and_cancelled_creation_releases_both() {
+    for publish in [false, true] {
+        let (vfs, fd, count, mut memory) = setup();
+        let file = file(&vfs, fd);
+        memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+        file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+        let adapter = memory.read_array::<4>(0x1008).unwrap();
+        let mut args = [0; 64];
+        args[..4].copy_from_slice(&adapter);
+        // These Linux fields are reserved/output, never native input pointers.
+        args[4..8].fill(0xcc);
+        args[12..].fill(0xcc);
+        memory.write(0x1100, &args).unwrap();
+        let mut output = CopiedOutput::default();
+        let mut control = Control::new(file.clone());
+        assert_eq!(
+            file.prepare_ioctl(&mut control, 1, CREATE_DEVICE, 0x1100, &memory, &mut output),
+            Ok(0x103)
+        );
+        // Device and adapter handle types are not interchangeable.
+        assert_eq!(
+            file.ioctl(1, DESTROY_DEVICE, 0x1008, &mut memory),
+            Err(Errno(22))
+        );
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        assert_eq!(count.load(Relaxed), 1);
+        if publish {
+            output.progress(&mut memory).unwrap();
+            control.finish();
+            assert_eq!(memory.read_array::<8>(0x1110).unwrap(), [0xcc; 8]);
+            assert_eq!(file.ioctl(1, CLOSE, 0x110c, &mut memory), Err(Errno(22)));
+            file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
+            assert_eq!(
+                file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory),
+                Err(Errno(22))
+            );
+        } else {
+            drop(control);
+        }
+        assert_eq!(count.load(Relaxed), 0);
+    }
+}
+#[test]
+fn feature_query_uses_original_adapter_and_only_copies_native_result() {
+    let (vfs, fd, count, mut memory) = setup();
+    let file = file(&vfs, fd);
+    let mut args = [0; 12];
+    args[..8].copy_from_slice(&96816u64.to_le_bytes());
+    memory.write(0x1000, &args).unwrap();
+    file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+    args[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+    args[4..8].copy_from_slice(&36u32.to_le_bytes());
+    args[8..].fill(0xcc);
+    memory.write(0x1100, &args).unwrap();
+    let mut output = CopiedOutput::default();
+    let mut control = Control::new(file.clone());
+    assert_eq!(
+        file.prepare_ioctl(&mut control, 1, FEATURE, 0x1100, &memory, &mut output),
+        Ok(0x103)
+    );
+    // Closing the guest handle after acceptance cannot redirect the result.
+    file.ioctl(1, CLOSE, 0x1100, &mut memory).unwrap();
+    assert_eq!(count.load(Relaxed), 0);
+    memory.write(0x1100, &[0xa5; 8]).unwrap();
+    output.progress(&mut memory).unwrap();
+    assert_eq!(memory.read_array::<8>(0x1100).unwrap(), [0xa5; 8]);
+    assert_eq!(
+        memory.read_array::<4>(0x1108).unwrap(),
+        0x000f0001u32.to_le_bytes()
+    );
+    assert_eq!(file.ioctl(1, FEATURE, 0x1100, &mut memory), Err(Errno(22)));
+    assert_eq!(
+        file.ioctl(1, FEATURE ^ (1 << 16), 0x1100, &mut memory),
+        Err(Errno(25))
+    );
 }
 impl Drop for Mock {
     fn drop(&mut self) {
@@ -17,6 +332,28 @@ impl Drop for Mock {
 }
 struct MockBackend(Arc<AtomicUsize>);
 impl Backend for MockBackend {
+    fn synchronize(
+        &self,
+        call: SyncCall,
+    ) -> trames_platform::dxg::Result<trames_platform::dxg::SyncResult> {
+        struct Ready;
+        impl Completion for Ready {
+            fn ready(&self) -> trames_platform::dxg::Result<bool> {
+                Ok(true)
+            }
+            fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+        }
+        assert_eq!(call.operation, Operation::SignalSynchronizationObject2);
+        assert_eq!(call.flags, 2);
+        assert!(call.context.is_some());
+        Ok(trames_platform::dxg::SyncResult {
+            status: 0,
+            completion: Some(Arc::new(Ready)),
+            notifications: Vec::new(),
+        })
+    }
     fn enumerate(&self, _: u64) -> trames_platform::dxg::Result<Vec<AdapterInfo>> {
         Ok(vec![self.open(96816)?])
     }
@@ -29,6 +366,50 @@ impl Backend for MockBackend {
             present_move_regions: false,
         })
     }
+}
+#[test]
+fn legacy_cpu_event_signal_accepts_eventfd_zero_as_the_pinned_kernel_does() {
+    let (mut vfs, fd, _, mut memory) = setup();
+    let file = file(&vfs, fd);
+    memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+    file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+    let mut device = [0; 64];
+    device[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+    memory.write(0x1100, &device).unwrap();
+    file.ioctl(1, CREATE_DEVICE, 0x1100, &mut memory).unwrap();
+    let mut context = [0; 40];
+    context[..4].copy_from_slice(&memory.read_array::<4>(0x110c).unwrap());
+    context[8..12].copy_from_slice(&1u32.to_le_bytes());
+    context[12..16].copy_from_slice(&0x14u32.to_le_bytes());
+    context[16..24].copy_from_slice(&0x1400u64.to_le_bytes());
+    context[24..28].copy_from_slice(&16u32.to_le_bytes());
+    context[28..32].copy_from_slice(&5u32.to_le_bytes());
+    memory.write(0x1200, &context).unwrap();
+    file.ioctl(1, CREATE_CONTEXT, 0x1200, &mut memory).unwrap();
+    vfs.close(fd).unwrap();
+    let event = vfs.eventfd(0, O_NONBLOCK).unwrap();
+    vfs.dup3(event, 0, 0).unwrap();
+    vfs.close(event).unwrap();
+    let event = 0;
+    let mut signal = [0; 464];
+    signal[..4].copy_from_slice(&memory.read_array::<4>(0x1220).unwrap());
+    signal[136..140].copy_from_slice(&2u32.to_le_bytes());
+    memory.write(0x1500, &signal).unwrap();
+    let mut control = Control::with_factory(file.clone(), vfs.descriptor_factory());
+    assert_eq!(
+        file.prepare_ioctl(
+            &mut control,
+            1,
+            Operation::SignalSynchronizationObject2 as u32,
+            0x1500,
+            &memory,
+            &mut CopiedOutput::default()
+        ),
+        Ok(0)
+    );
+    assert!(control.completion().is_none());
+    assert_eq!(vfs.read(event, 8).unwrap(), 1u64.to_le_bytes());
+    assert_eq!(vfs.read(event, 8), Err(Errno(11)));
 }
 fn setup() -> (Vfs, u32, Arc<AtomicUsize>, Memory) {
     let mut vfs = Vfs::default();

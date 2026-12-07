@@ -728,16 +728,20 @@ impl DirectSyscalls {
         self.record_fd_control();
         Some(result)
     }
-    fn userfault_ioctl(&self, args: [u64; 6]) -> bool {
+    fn retained_ioctl(&self, args: [u64; 6]) -> bool {
+        let retained = |control: trames_vfs::DescriptorControl| {
+            let file = control.shared_file();
+            file.userfault_file().is_some() || file.dxg_file().is_some()
+        };
         self.resources
             .as_ref()
             .and_then(|factory| factory.descriptor_control(args[0] as u32).ok())
-            .is_some_and(|control| control.shared_file().userfault_file().is_some())
+            .is_some_and(retained)
             || self.paths.as_ref().is_some_and(|paths| {
                 paths
                     .control_factory()
                     .descriptor_control(args[0] as u32)
-                    .is_ok_and(|control| control.shared_file().userfault_file().is_some())
+                    .is_ok_and(retained)
             })
     }
     pub fn supports_ioctl(&self, number: u32, args: [u64; 6]) -> bool {
@@ -2070,7 +2074,7 @@ impl DirectSyscalls {
         if number == 29 && self.file_prepared(number, args) {
             return self.start_prepared_file(number, args, memory, pid, target);
         }
-        if number == 29 && (memory.async_faults_possible() || self.userfault_ioctl(args)) {
+        if number == 29 && (memory.async_faults_possible() || self.retained_ioctl(args)) {
             if let Some(attempt) = self.start_ioctl_control(args, memory, pid, target) {
                 return Some(attempt);
             }
@@ -3160,7 +3164,7 @@ impl DirectSyscalls {
         args: [u64; 6],
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        if number == 29 && (memory.async_faults_possible() || self.userfault_ioctl(args)) {
+        if number == 29 && (memory.async_faults_possible() || self.retained_ioctl(args)) {
             if let Some(value) = self.invoke_ioctl_control(args, memory) {
                 return value;
             }

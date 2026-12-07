@@ -1,30 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Initial /dev/dxg discovery ABI. Host handles stay in the originating process.
+//! Experimental /dev/dxg ABI. Typed host objects stay in the originating process.
 //! Inputs precede provider effects; accepted controls retain outputs and roll
 //! back unpublished handles if their original copyout is cancelled or faults.
 use super::*;
 use std::sync::{
-    Mutex, Weak,
+    Mutex, OnceLock, Weak,
     atomic::{AtomicU32, Ordering},
 };
-use trames_memory::{CopiedOutput, CpuMemory};
-pub use trames_platform::dxg::{Adapter, AdapterInfo, Backend};
+use trames_memory::{CopiedOutput, CpuMemory, MappingLease, Memory, PAGE_SIZE, SharedMapping};
+use trames_platform::dxg::abi::Operation;
+pub use trames_platform::dxg::{
+    Adapter, AdapterInfo, Backend, Completion, Context, ContextArgs, Device, MappedMemory,
+    PagingQueue, PagingQueueInfo, SyncArgs, SyncCall, SyncInfo, Synchronization,
+};
+#[path = "dxg_events.rs"]
+mod notifications;
+type StorageMaps = Arc<Mutex<BTreeMap<usize, Weak<SharedMapping>>>>;
+static STORAGE_MAPS: OnceLock<StorageMaps> = OnceLock::new();
 
 const OPEN: u32 = 0xc00c4701;
+const CREATE_DEVICE: u32 = 0xc0404702;
+const DESTROY_DEVICE: u32 = 0xc0044719;
+const CREATE_CONTEXT: u32 = 0xc0284704;
+const DESTROY_CONTEXT: u32 = 0xc0044705;
 const QUERY: u32 = 0xc0184709;
 const ENUM2: u32 = 0xc0104714;
 const CLOSE: u32 = 0xc0044715;
 const ENUM3: u32 = 0xc018473e;
+const FEATURE: u32 = 0xc00c4749;
 
 pub(super) struct Devices {
     backend: Arc<dyn Backend>,
     processes: Mutex<BTreeMap<u32, Weak<File>>>,
+    mappings: StorageMaps,
 }
 impl Devices {
     fn new(backend: Arc<dyn Backend>) -> Arc<Self> {
         Arc::new(Self {
             backend,
             processes: Mutex::default(),
+            mappings: STORAGE_MAPS.get_or_init(Default::default).clone(),
         })
     }
     pub(super) fn open(&self, tgid: u32) -> Arc<File> {
@@ -37,7 +52,9 @@ impl Devices {
             tgid,
             backend: self.backend.clone(),
             next: AtomicU32::new(1),
-            adapters: Mutex::default(),
+            objects: Mutex::default(),
+            mappings: self.mappings.clone(),
+            notifications: Mutex::default(),
         });
         processes.insert(tgid, Arc::downgrade(&file));
         file
@@ -47,35 +64,304 @@ pub struct File {
     tgid: u32,
     backend: Arc<dyn Backend>,
     next: AtomicU32,
-    adapters: Mutex<BTreeMap<u32, Arc<AdapterInfo>>>,
+    objects: Mutex<BTreeMap<u32, Object>>,
+    mappings: StorageMaps,
+    notifications: Mutex<BTreeMap<usize, Arc<notifications::Notification>>>,
+}
+#[derive(Clone)]
+enum Object {
+    Adapter(Arc<AdapterInfo>),
+    Device(Arc<dyn Device>),
+    Context {
+        device: u32,
+        native: Arc<dyn Context>,
+    },
+    PagingQueue {
+        device: u32,
+        native: Arc<dyn PagingQueue>,
+        mapping: Arc<OnceLock<Vec<MappingLease>>>,
+    },
+    Synchronization {
+        parent: u32,
+        native: Arc<dyn Synchronization>,
+        mapping: Option<Arc<OnceLock<Vec<MappingLease>>>>,
+        notification: Option<NativeEvent>,
+    },
+}
+impl Object {
+    fn parent(&self) -> Option<u32> {
+        match self {
+            Self::Adapter(_) | Self::Device(_) => None,
+            Self::Context { device, .. } | Self::PagingQueue { device, .. } => Some(*device),
+            Self::Synchronization { parent, .. } => Some(*parent),
+        }
+    }
+}
+struct MappingImport {
+    native: Arc<dyn MappedMemory>,
+    owner: Arc<OnceLock<Vec<MappingLease>>>,
+    output: u64,
 }
 /// Retained by the original ioctl across real user-copy waits, not recomputed.
 pub struct Control {
     file: Arc<File>,
     unpublished: Vec<u32>,
+    imports: Vec<MappingImport>,
+    cleanup: bool,
+    factory: Option<DescriptorFactory>,
+    completion: Option<Arc<dyn Completion>>,
+    accepted: BTreeMap<u32, Object>,
 }
 impl Control {
     pub fn new(file: Arc<File>) -> Self {
         Self {
             file,
             unpublished: Vec::new(),
+            imports: Vec::new(),
+            cleanup: false,
+            factory: None,
+            completion: None,
+            accepted: BTreeMap::new(),
         }
     }
     pub fn finish(mut self) {
         self.unpublished.clear();
     }
+    pub fn with_factory(file: Arc<File>, factory: DescriptorFactory) -> Self {
+        let mut control = Self::new(file);
+        control.factory = Some(factory);
+        control
+    }
+    pub fn completion(&self) -> Option<Arc<dyn Completion>> {
+        self.completion.clone()
+    }
+    pub fn completion_ready(&mut self) -> Result<bool> {
+        if let Some(completion) = &self.completion {
+            if !completion.ready().map_err(Errno)? {
+                return Ok(false);
+            }
+            self.completion = None;
+        }
+        Ok(true)
+    }
+    fn object(&mut self, handle: u32) -> Result<Object> {
+        if let Some(object) = self.accepted.get(&handle) {
+            return Ok(object.clone());
+        }
+        let object = self
+            .file
+            .objects
+            .lock()
+            .unwrap()
+            .get(&handle)
+            .cloned()
+            .ok_or(Errno(22))?;
+        self.accepted.insert(handle, object.clone());
+        Ok(object)
+    }
+    pub fn has_mapping_work(&self) -> bool {
+        !self.imports.is_empty() || self.cleanup
+    }
+    pub fn apply_mappings(
+        &mut self,
+        memory: &mut Memory,
+        output: &mut CopiedOutput,
+    ) -> Result<bool> {
+        while let Some(import) = self.imports.pop() {
+            let native = import.native;
+            let length = native.length() as u64;
+            if length == 0
+                || !length.is_multiple_of(PAGE_SIZE)
+                || !(native.base() as usize).is_multiple_of(PAGE_SIZE as usize)
+                || native
+                    .offset()
+                    .checked_add(8)
+                    .is_none_or(|end| end > native.length())
+            {
+                return Err(Errno(22));
+            }
+            let mapping = {
+                let mut mappings = self.file.mappings.lock().unwrap();
+                mappings.retain(|_, mapping| mapping.strong_count() != 0);
+                if let Some(mapping) = mappings.get(&native.storage_key()).and_then(Weak::upgrade) {
+                    mapping
+                } else {
+                    // SAFETY: MappedMemory retains complete stable native bytes,
+                    // including their actual physical access and owner cohort.
+                    let mapping = unsafe {
+                        if native.writable() {
+                            SharedMapping::from_allocation(
+                                native.base(),
+                                native.length(),
+                                native.clone(),
+                            )
+                        } else {
+                            SharedMapping::from_readonly_allocation(
+                                native.base(),
+                                native.length(),
+                                native.clone(),
+                            )
+                        }
+                    };
+                    let mapping = Arc::new(mapping);
+                    mappings.insert(native.storage_key(), Arc::downgrade(&mapping));
+                    mapping
+                }
+            };
+            let start = 0x7fff_fc00_0000u64.min(memory.va_limit().saturating_sub(0x400_0000));
+            let address = memory
+                .find_free(start, length)
+                .or_else(|| memory.find_free(0x1000_0000, length))
+                .ok_or(Errno(12))?;
+            let lease = memory
+                .map_imported_resource(
+                    address,
+                    length,
+                    (*mapping).clone().retaining(mapping.clone()),
+                )
+                .map_err(|_| Errno(12))?;
+            import.owner.set(vec![lease]).map_err(|_| Errno(22))?;
+            output.push_scalar(
+                import.output,
+                &(address + native.offset() as u64).to_le_bytes(),
+            );
+            self.cleanup = true;
+        }
+        if self.cleanup {
+            if !memory.reap_mapping_cleanup().map_err(|_| Errno(12))? {
+                return Ok(false);
+            }
+            self.cleanup = false;
+        }
+        Ok(true)
+    }
     fn insert(&mut self, info: AdapterInfo) -> Result<u32> {
+        self.insert_object(Object::Adapter(Arc::new(info)))
+    }
+    fn insert_object(&mut self, object: Object) -> Result<u32> {
         let id = self
             .file
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Errno(24))?;
-        self.file
-            .adapters
-            .lock()
-            .unwrap()
-            .insert(id, Arc::new(info));
+        self.file.objects.lock().unwrap().insert(id, object);
         self.unpublished.push(id);
+        Ok(id)
+    }
+    fn insert_context(
+        &mut self,
+        parent: u32,
+        original: &Arc<dyn Device>,
+        native: Arc<dyn Context>,
+    ) -> Result<u32> {
+        let id = self
+            .file
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Errno(24))?;
+        {
+            let mut objects = self.file.objects.lock().unwrap();
+            if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
+            {
+                return Err(Errno(22));
+            }
+            objects.insert(
+                id,
+                Object::Context {
+                    device: parent,
+                    native,
+                },
+            );
+        }
+        self.unpublished.push(id);
+        Ok(id)
+    }
+    fn insert_queue(
+        &mut self,
+        parent: u32,
+        original: &Arc<dyn Device>,
+        info: PagingQueueInfo,
+        output: u64,
+    ) -> Result<(u32, u32)> {
+        let reserve = || {
+            self.file
+                .next
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| Errno(24))
+        };
+        let queue = reserve()?;
+        let fence = reserve()?;
+        let mapping = Arc::new(OnceLock::new());
+        {
+            let mut objects = self.file.objects.lock().unwrap();
+            if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
+            {
+                return Err(Errno(22));
+            }
+            objects.insert(
+                queue,
+                Object::PagingQueue {
+                    device: parent,
+                    native: info.queue,
+                    mapping: mapping.clone(),
+                },
+            );
+            objects.insert(
+                fence,
+                Object::Synchronization {
+                    parent: queue,
+                    native: info.fence,
+                    mapping: None,
+                    notification: None,
+                },
+            );
+        }
+        self.unpublished.extend([queue, fence]);
+        self.imports.push(MappingImport {
+            native: info.memory,
+            owner: mapping,
+            output,
+        });
+        Ok((queue, fence))
+    }
+    fn insert_sync(
+        &mut self,
+        parent: u32,
+        original: &Arc<dyn Device>,
+        info: SyncInfo,
+        output: u64,
+        notification: Option<NativeEvent>,
+    ) -> Result<u32> {
+        let id = self
+            .file
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Errno(24))?;
+        let mapping = info.memory.as_ref().map(|_| Arc::new(OnceLock::new()));
+        {
+            let mut objects = self.file.objects.lock().unwrap();
+            if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
+            {
+                return Err(Errno(22));
+            }
+            objects.insert(
+                id,
+                Object::Synchronization {
+                    parent,
+                    native: info.object,
+                    mapping: mapping.clone(),
+                    notification,
+                },
+            );
+        }
+        self.unpublished.push(id);
+        if let Some(native) = info.memory {
+            self.imports.push(MappingImport {
+                native,
+                owner: mapping.unwrap(),
+                output,
+            });
+        }
         Ok(id)
     }
 }
@@ -83,7 +369,7 @@ impl Drop for Control {
     fn drop(&mut self) {
         // Release native adapters after unlocking the small handle index.
         let removed: Vec<_> = {
-            let mut table = self.file.adapters.lock().unwrap();
+            let mut table = self.file.objects.lock().unwrap();
             self.unpublished
                 .drain(..)
                 .filter_map(|id| table.remove(&id))
@@ -92,6 +378,22 @@ impl Drop for Control {
         drop(removed);
     }
 }
+fn read_u32s(memory: &impl CpuMemory, address: u64, count: usize) -> Result<Vec<u32>> {
+    let mut data = vec![0; count.checked_mul(4).ok_or(Errno(22))?];
+    memory.read(address, &mut data).map_err(|_| Errno(14))?;
+    Ok(data
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect())
+}
+fn read_u64s(memory: &impl CpuMemory, address: u64, count: usize) -> Result<Vec<u64>> {
+    let mut data = vec![0; count.checked_mul(8).ok_or(Errno(22))?];
+    memory.read(address, &mut data).map_err(|_| Errno(14))?;
+    Ok(data
+        .chunks_exact(8)
+        .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+        .collect())
+}
 fn u32_at(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
 }
@@ -99,6 +401,48 @@ fn u64_at(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
 }
 impl File {
+    fn remove_tree(
+        &self,
+        control: &mut Control,
+        handle: u32,
+        class: fn(&Object) -> bool,
+    ) -> Result<()> {
+        let removed = {
+            let mut objects = self.objects.lock().unwrap();
+            if !objects.get(&handle).is_some_and(class) {
+                return Err(Errno(22));
+            }
+            let mut ids = vec![handle];
+            let mut children = BTreeMap::<u32, Vec<u32>>::new();
+            for (id, object) in objects.iter() {
+                if let Some(parent) = object.parent() {
+                    children.entry(parent).or_default().push(*id);
+                }
+            }
+            let mut cursor = 0;
+            while cursor < ids.len() {
+                let parent = ids[cursor];
+                if let Some(next) = children.remove(&parent) {
+                    ids.extend(next);
+                }
+                cursor += 1;
+            }
+            ids.into_iter()
+                .rev()
+                .filter_map(|id| objects.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        control.cleanup |= removed.iter().any(|object| matches!(object, Object::PagingQueue { mapping, .. } if mapping.get().is_some())
+            || matches!(object, Object::Synchronization { mapping: Some(mapping), .. } if mapping.get().is_some()));
+        drop(removed);
+        Ok(())
+    }
+    fn adapter(&self, handle: u32) -> Result<Arc<AdapterInfo>> {
+        match self.objects.lock().unwrap().get(&handle) {
+            Some(Object::Adapter(info)) => Ok(info.clone()),
+            _ => Err(Errno(22)),
+        }
+    }
     pub fn prepare_ioctl(
         &self,
         control: &mut Control,
@@ -125,7 +469,223 @@ impl File {
         memory: &impl CpuMemory,
         output: &mut CopiedOutput,
     ) -> Result<u64> {
-        match request {
+        let Some(operation) = Operation::decode(request) else {
+            return Err(Errno(25));
+        };
+        if matches!(
+            operation,
+            Operation::SignalSynchronizationObject2
+                | Operation::WaitForSynchronizationObject2
+                | Operation::SignalSynchronizationObjectFromCpu
+                | Operation::WaitForSynchronizationObjectFromCpu
+                | Operation::SignalSynchronizationObjectFromGpu
+                | Operation::WaitForSynchronizationObjectFromGpu
+                | Operation::SignalSynchronizationObjectFromGpu2
+        ) {
+            let mut args = vec![0; ((request >> 16) & 0x3fff) as usize];
+            memory.read(address, &mut args).map_err(|_| Errno(14))?;
+            let fixed = matches!(
+                operation,
+                Operation::SignalSynchronizationObject2 | Operation::WaitForSynchronizationObject2
+            );
+            let gpu2 = operation == Operation::SignalSynchronizationObjectFromGpu2;
+            let cpu = matches!(
+                operation,
+                Operation::SignalSynchronizationObjectFromCpu
+                    | Operation::WaitForSynchronizationObjectFromCpu
+            );
+            let flags = match operation {
+                Operation::SignalSynchronizationObject2 => u32_at(&args, 136),
+                Operation::SignalSynchronizationObjectFromGpu2 => u32_at(&args, 16),
+                Operation::SignalSynchronizationObjectFromCpu => u32_at(&args, 24),
+                Operation::WaitForSynchronizationObjectFromCpu => u32_at(&args, 32),
+                _ => 0,
+            };
+            let count = u32_at(&args, if gpu2 { 0 } else { 4 }) as usize;
+            if count > 131_072 || (fixed && count > 32) || (count == 0 && flags & 2 == 0) {
+                return Err(Errno(22));
+            }
+            let handles = if fixed {
+                (0..count).map(|i| u32_at(&args, 8 + 4 * i)).collect()
+            } else {
+                read_u32s(memory, u64_at(&args, 8), count)?
+            };
+            let mut objects = Vec::with_capacity(count);
+            let mut targets = Vec::with_capacity(count);
+            for handle in handles {
+                match control.object(handle)? {
+                    Object::Synchronization {
+                        native,
+                        notification,
+                        ..
+                    } => {
+                        objects.push(native);
+                        targets.push(notification);
+                    }
+                    _ => return Err(Errno(22)),
+                }
+            }
+            let mut device = None;
+            let mut context = None;
+            if !gpu2 {
+                match control.object(u32_at(&args, 0))? {
+                    Object::Device(native) if cpu => device = Some(native),
+                    Object::Context { native, .. } if !cpu => context = Some(native),
+                    _ => return Err(Errno(22)),
+                }
+            }
+            let mut contexts = Vec::new();
+            if matches!(
+                operation,
+                Operation::SignalSynchronizationObject2
+                    | Operation::SignalSynchronizationObjectFromGpu2
+            ) {
+                let count = u32_at(&args, if gpu2 { 20 } else { 140 }) as usize;
+                if count > 131_072 || (!gpu2 && count > 64) {
+                    return Err(Errno(22));
+                }
+                let handles = if gpu2 {
+                    read_u32s(memory, u64_at(&args, 24), count)?
+                } else {
+                    (0..count).map(|i| u32_at(&args, 144 + 4 * i)).collect()
+                };
+                for handle in handles {
+                    match control.object(handle)? {
+                        Object::Context { native, .. } => contexts.push(native),
+                        _ => return Err(Errno(22)),
+                    }
+                }
+            }
+            let mut value = 0;
+            let mut values = Vec::new();
+            if fixed {
+                value = u64_at(
+                    &args,
+                    if operation == Operation::SignalSynchronizationObject2 {
+                        400
+                    } else {
+                        136
+                    },
+                );
+            } else if gpu2 {
+                if flags & 2 != 0 {
+                    value = u64_at(&args, 32);
+                } else {
+                    values = read_u64s(memory, u64_at(&args, 32), count)?;
+                }
+            } else if operation == Operation::WaitForSynchronizationObjectFromGpu
+                && objects.first().is_some_and(|object| !object.monitored())
+            {
+                value = u64_at(&args, 16);
+            } else {
+                values = read_u64s(memory, u64_at(&args, 16), count)?;
+            }
+            let event_fd = if operation == Operation::WaitForSynchronizationObjectFromCpu {
+                let event = u64_at(&args, 24);
+                (event != 0).then_some(event)
+            } else if matches!(
+                operation,
+                Operation::SignalSynchronizationObject2
+                    | Operation::SignalSynchronizationObjectFromGpu2
+            ) && flags & 2 != 0
+            {
+                // The pinned kernel's GPU2 variant uses zero as a null event
+                // and requires no objects. Legacy Signal2 accepts eventfd 0.
+                if gpu2 && (value == 0 || count != 0) {
+                    return Err(Errno(22));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            let event = if let Some(event_fd) = event_fd {
+                Some(
+                    control
+                        .factory
+                        .as_ref()
+                        .ok_or(Errno(95))?
+                        .native_event(event_fd as u32)?,
+                )
+            } else {
+                None
+            };
+            let result = self
+                .backend
+                .synchronize(SyncCall {
+                    operation,
+                    device,
+                    context,
+                    contexts,
+                    objects,
+                    values,
+                    value,
+                    flags,
+                })
+                .map_err(Errno)?;
+            for (index, completion) in result.notifications {
+                let event = targets.get(index).cloned().flatten().ok_or(Errno(22))?;
+                notifications::attach(&control.file, completion, event)?;
+            }
+            if let Some(completion) = result.completion {
+                if let Some(event) = event {
+                    notifications::attach(&control.file, completion, event)?;
+                } else {
+                    control.completion = Some(completion);
+                }
+            }
+            return Ok(u64::from(result.status));
+        }
+        // The public scalar family shares one captured-input/native-effect/
+        // retained-output path. Pointer and mapping controls are separate.
+        let scalar = match operation {
+            Operation::QueryVideoMemoryInfo | Operation::ChangeVideoMemoryReservation => {
+                Some((8, 0))
+            }
+            Operation::QueryClockCalibration | Operation::FlushHeapTransitions => Some((0, 0)),
+            Operation::GetDeviceState | Operation::MarkDeviceAsError => Some((0, 1)),
+            Operation::GetContextInProcessSchedulingPriority
+            | Operation::GetContextSchedulingPriority
+            | Operation::SetContextInProcessSchedulingPriority
+            | Operation::SetContextSchedulingPriority => Some((0, 2)),
+            _ => None,
+        };
+        if let Some((at, class)) = scalar {
+            let size = ((request >> 16) & 0x3fff) as usize;
+            let mut args = vec![0; size];
+            memory.read(address, &mut args).map_err(|_| Errno(14))?;
+            let handle = u32_at(&args, at);
+            let object = self
+                .objects
+                .lock()
+                .unwrap()
+                .get(&handle)
+                .cloned()
+                .ok_or(Errno(22))?;
+            let status = match (class, object) {
+                (0, Object::Adapter(info)) => info.adapter.control(operation, &mut args),
+                (1, Object::Device(device)) => device.control(operation, &mut args),
+                (2, Object::Context { native, .. }) => native.control(operation, &mut args),
+                _ => return Err(Errno(22)),
+            }
+            .map_err(Errno)?;
+            // Only documented outputs are copied, never native identifiers.
+            let range = match operation {
+                Operation::QueryVideoMemoryInfo => Some(16..48),
+                Operation::QueryClockCalibration => Some(12..40),
+                Operation::GetDeviceState => Some(8..56),
+                Operation::GetContextInProcessSchedulingPriority
+                | Operation::GetContextSchedulingPriority => Some(4..8),
+                _ => None,
+            };
+            if let Some(range) = range {
+                output.push(
+                    address.checked_add(range.start as u64).ok_or(Errno(14))?,
+                    args[range].to_vec(),
+                );
+            }
+            return Ok(u64::from(status));
+        }
+        match operation as u32 {
             ENUM2 | ENUM3 => {
                 let (filter, capacity, pointer, count_address) = if request == ENUM3 {
                     let args = memory.read_array::<24>(address).map_err(|_| Errno(14))?;
@@ -175,13 +735,193 @@ impl File {
             CLOSE => {
                 let handle =
                     u32::from_le_bytes(memory.read_array::<4>(address).map_err(|_| Errno(14))?);
-                let info = self
-                    .adapters
-                    .lock()
-                    .unwrap()
-                    .remove(&handle)
-                    .ok_or(Errno(22))?;
+                let info = {
+                    let mut objects = self.objects.lock().unwrap();
+                    if !matches!(objects.get(&handle), Some(Object::Adapter(_))) {
+                        return Err(Errno(22));
+                    }
+                    objects.remove(&handle)
+                };
                 drop(info);
+                Ok(0)
+            }
+            CREATE_DEVICE => {
+                let args = memory.read_array::<64>(address).map_err(|_| Errno(14))?;
+                let info = self.adapter(u32_at(&args, 0))?;
+                let (status, device) = info
+                    .adapter
+                    .clone()
+                    .create_device(u32_at(&args, 8))
+                    .map_err(Errno)?;
+                let handle = control.insert_object(Object::Device(device))?;
+                output.push_scalar(
+                    address.checked_add(12).ok_or(Errno(14))?,
+                    &handle.to_le_bytes(),
+                );
+                Ok(u64::from(status))
+            }
+            DESTROY_DEVICE => {
+                let args = memory.read_array::<4>(address).map_err(|_| Errno(14))?;
+                self.remove_tree(control, u32_at(&args, 0), |object| {
+                    matches!(object, Object::Device(_))
+                })?;
+                Ok(0)
+            }
+            value if value == Operation::CreateSynchronizationObject2 as u32 => {
+                let args = memory.read_array::<96>(address).map_err(|_| Errno(14))?;
+                let handle = u32_at(&args, 0);
+                let device = match control.object(handle)? {
+                    Object::Device(native) => native,
+                    _ => return Err(Errno(22)),
+                };
+                let kind = u32_at(&args, 8);
+                let adapter = if kind == 6 {
+                    match control.object(u32_at(&args, 16))? {
+                        Object::Adapter(info) => Some(info.adapter.clone()),
+                        _ => return Err(Errno(22)),
+                    }
+                } else {
+                    None
+                };
+                let input = SyncArgs {
+                    kind,
+                    flags: u32_at(&args, 12),
+                    initial: match kind {
+                        1 => u64::from(u32_at(&args, 16)),
+                        2 => u64::from(u32_at(&args, 20)),
+                        _ => u64_at(&args, 16),
+                    },
+                    maximum: u32_at(&args, 16),
+                    affinity: u32_at(&args, if kind == 6 { 48 } else { 40 }),
+                    adapter,
+                    target: u32_at(&args, 20),
+                    time: u64_at(&args, 24),
+                };
+                let notification = if kind == 4 {
+                    Some(
+                        control
+                            .factory
+                            .as_ref()
+                            .ok_or(Errno(95))?
+                            .native_event(u64_at(&args, 16) as u32)?,
+                    )
+                } else {
+                    None
+                };
+                let info = device
+                    .clone()
+                    .create_synchronization(input)
+                    .map_err(Errno)?;
+                let status = info.status;
+                let gpu = info.gpu_address;
+                let shared = info.shared;
+                let handle = control.insert_sync(
+                    handle,
+                    &device,
+                    info,
+                    address
+                        .checked_add(if kind == 6 { 32 } else { 24 })
+                        .ok_or(Errno(14))?,
+                    notification,
+                )?;
+                if matches!(kind, 5 | 6) {
+                    output.push_scalar(
+                        address
+                            .checked_add(if kind == 6 { 40 } else { 32 })
+                            .ok_or(Errno(14))?,
+                        &gpu.to_le_bytes(),
+                    );
+                }
+                output.push_scalar(
+                    address.checked_add(80).ok_or(Errno(14))?,
+                    &(if shared { handle } else { 0 }).to_le_bytes(),
+                );
+                output.push_scalar(
+                    address.checked_add(88).ok_or(Errno(14))?,
+                    &handle.to_le_bytes(),
+                );
+                Ok(u64::from(status))
+            }
+            value if value == Operation::DestroySynchronizationObject as u32 => {
+                let args = memory.read_array::<4>(address).map_err(|_| Errno(14))?;
+                self.remove_tree(control, u32_at(&args, 0), |object| {
+                    matches!(object, Object::Synchronization { .. })
+                })?;
+                Ok(0)
+            }
+            value if value == Operation::CreatePagingQueue as u32 => {
+                let args = memory.read_array::<32>(address).map_err(|_| Errno(14))?;
+                let handle = u32_at(&args, 0);
+                let device = match self.objects.lock().unwrap().get(&handle) {
+                    Some(Object::Device(device)) => device.clone(),
+                    _ => return Err(Errno(22)),
+                };
+                let info = device
+                    .clone()
+                    .create_paging_queue(u32_at(&args, 4) as i32, u32_at(&args, 24))
+                    .map_err(Errno)?;
+                let status = info.status;
+                let (queue, fence) = control.insert_queue(
+                    handle,
+                    &device,
+                    info,
+                    address.checked_add(16).ok_or(Errno(14))?,
+                )?;
+                output.push_scalar(
+                    address.checked_add(8).ok_or(Errno(14))?,
+                    &queue.to_le_bytes(),
+                );
+                output.push_scalar(
+                    address.checked_add(12).ok_or(Errno(14))?,
+                    &fence.to_le_bytes(),
+                );
+                Ok(u64::from(status))
+            }
+            value if value == Operation::DestroyPagingQueue as u32 => {
+                let args = memory.read_array::<4>(address).map_err(|_| Errno(14))?;
+                self.remove_tree(control, u32_at(&args, 0), |object| {
+                    matches!(object, Object::PagingQueue { .. })
+                })?;
+                Ok(0)
+            }
+            CREATE_CONTEXT => {
+                let args = memory.read_array::<40>(address).map_err(|_| Errno(14))?;
+                let handle = u32_at(&args, 0);
+                let size = u32_at(&args, 24) as usize;
+                let pointer = u64_at(&args, 16);
+                if size > 128 * 1024 {
+                    return Err(Errno(22));
+                }
+                let mut data = vec![0; size];
+                memory.read(pointer, &mut data).map_err(|_| Errno(14))?;
+                let device = match self.objects.lock().unwrap().get(&handle) {
+                    Some(Object::Device(device)) => device.clone(),
+                    _ => return Err(Errno(22)),
+                };
+                let context = ContextArgs {
+                    node: u32_at(&args, 4),
+                    affinity: u32_at(&args, 8),
+                    flags: u32_at(&args, 12),
+                    hint: u32_at(&args, 28),
+                };
+                let (status, native) = device
+                    .clone()
+                    .create_context(context, &mut data)
+                    .map_err(Errno)?;
+                let context = control.insert_context(handle, &device, native)?;
+                // dxgkrnl returns updated private data before publishing hContext.
+                output.push(pointer, data);
+                output.push_scalar(
+                    address.checked_add(32).ok_or(Errno(14))?,
+                    &context.to_le_bytes(),
+                );
+                Ok(u64::from(status))
+            }
+            DESTROY_CONTEXT => {
+                let args = memory.read_array::<4>(address).map_err(|_| Errno(14))?;
+                self.remove_tree(control, u32_at(&args, 0), |object| {
+                    matches!(object, Object::Context { .. })
+                })?;
                 Ok(0)
             }
             QUERY => {
@@ -198,15 +938,22 @@ impl File {
                 }
                 let mut data = vec![0; size];
                 memory.read(pointer, &mut data).map_err(|_| Errno(14))?;
-                let info = self
-                    .adapters
-                    .lock()
-                    .unwrap()
-                    .get(&handle)
-                    .cloned()
-                    .ok_or(Errno(22))?;
+                let info = self.adapter(handle)?;
                 let status = info.adapter.query(kind, &mut data).map_err(Errno)?;
                 output.push(pointer, data);
+                Ok(u64::from(status))
+            }
+            FEATURE => {
+                let args = memory.read_array::<12>(address).map_err(|_| Errno(14))?;
+                let info = self.adapter(u32_at(&args, 0))?;
+                let (status, result) = info
+                    .adapter
+                    .feature_enabled(u32_at(&args, 4))
+                    .map_err(Errno)?;
+                output.push_scalar(
+                    address.checked_add(8).ok_or(Errno(14))?,
+                    &result.to_le_bytes(),
+                );
                 Ok(u64::from(status))
             }
             _ => Err(Errno(25)),
@@ -223,6 +970,32 @@ impl File {
         let mut output = CopiedOutput::default();
         let result =
             self.prepare_ioctl(&mut control, tgid, request, address, memory, &mut output)?;
+        if control.has_mapping_work() {
+            let owner = memory.mapping_owner().ok_or(Errno(95))?;
+            if !control.apply_mappings(owner, &mut output)? {
+                return Err(Errno(16));
+            }
+        }
+        if !control.completion_ready()? {
+            // Synchronous embeddings wait on the same actual native source.
+            // Production workers take IoctlControl's subscription/slot path.
+            let completion = control.completion().unwrap();
+            let mut wait = trames_shared::HostWait::new().map_err(|_| Errno(5))?;
+            while !control.completion_ready()? {
+                wait.begin();
+                wait.watch_owned(
+                    trames_shared::HostFd::retained(
+                        completion.descriptor().map_err(|_| Errno(5))?,
+                        Arc::new(completion.clone()),
+                    ),
+                    false,
+                )
+                .map_err(|_| Errno(5))?;
+                if !control.completion_ready()? {
+                    wait.wait().map_err(|_| Errno(5))?;
+                }
+            }
+        }
         output.progress(memory).map_err(|_| Errno(14))?;
         control.finish();
         Ok(result)

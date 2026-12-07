@@ -38,6 +38,7 @@ path = "../../tests/abi/amd64-base-oracle.rs"
 
 [dev-dependencies]
 parking_lot = "=0.12.5"
+trames-platform = { path = "../trames-platform" }
 trames-kernel = { path = "../trames-kernel" }
 trames-x86_64 = { path = "../trames-x86_64" }
 

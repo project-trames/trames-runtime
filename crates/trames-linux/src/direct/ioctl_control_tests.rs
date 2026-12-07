@@ -1274,3 +1274,202 @@ fn dxg_original_copyout_does_not_repeat_host_open_after_fd_reuse() {
     assert_eq!(file.ioctl(7, 0xc0044715, 0x3000, &mut memory), Ok(0));
     assert_ne!(handle, [0; 4]);
 }
+
+#[test]
+fn dxg_query_keeps_native_response_and_status_across_partial_copyout_and_fd_reuse() {
+    use std::sync::atomic::AtomicUsize;
+    use trames_vfs::dxg::{Adapter, AdapterInfo, Backend};
+    struct Native(Arc<AtomicUsize>);
+    impl Adapter for Native {
+        fn query(&self, kind: u32, bytes: &mut [u8]) -> Result<u32, u32> {
+            assert_eq!(kind, 0);
+            assert_eq!(bytes.len(), 50_600);
+            self.0.fetch_add(1, Relaxed);
+            bytes.fill(0xa5);
+            Ok(0x103)
+        }
+    }
+    impl Backend for Native {
+        fn enumerate(&self, _: u64) -> Result<Vec<AdapterInfo>, u32> {
+            Ok(Vec::new())
+        }
+        fn open(&self, luid: u64) -> Result<AdapterInfo, u32> {
+            Ok(AdapterInfo {
+                adapter: Arc::new(Native(self.0.clone())),
+                luid,
+                sources: 1,
+                present_move_regions: false,
+            })
+        }
+    }
+    let mut vfs = device_fs();
+    vfs.set_lock_owner(7);
+    let calls = Arc::new(AtomicUsize::new(0));
+    vfs.enable_dxg(Arc::new(Native(calls.clone()))).unwrap();
+    let fd = vfs.open_at(-100, b"/dev/dxg", 0, 0).unwrap();
+    let file = vfs
+        .fd_flags_snapshot()
+        .descriptor_control(fd)
+        .unwrap()
+        .shared_file()
+        .dxg_file()
+        .unwrap();
+    let mut memory = Gate::new(false, true);
+    memory.memory.map(0x6000, 0x10000, Permissions::RW).unwrap();
+    memory
+        .memory
+        .write_array(0x1100, 96816u64.to_le_bytes())
+        .unwrap();
+    file.ioctl(7, 0xc00c4701, 0x1100, &mut memory.memory)
+        .unwrap();
+    let handle = memory.memory.read_array::<4>(0x1108).unwrap();
+    let mut header = [0; 24];
+    header[..4].copy_from_slice(&handle);
+    header[8..16].copy_from_slice(&0x2ff0u64.to_le_bytes());
+    header[16..20].copy_from_slice(&50_600u32.to_le_bytes());
+    memory.memory.write(0x1200, &header).unwrap();
+    let source = source(&vfs);
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let pending = start(&source, args(fd, 0xc0184709, 0x1200), &mut memory, &wake);
+    assert_eq!(calls.load(Relaxed), 1);
+    assert_eq!(memory.memory.read_array::<16>(0x2ff0).unwrap(), [0xa5; 16]);
+    memory.memory.write(0x1200, &[0; 24]).unwrap();
+    memory.memory.write(0x2ff0, &[0x11; 16]).unwrap();
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.eventfd(0, 0).unwrap(), fd);
+    memory.write_wait.finish();
+    assert_eq!(value(source.resume(pending, &mut memory)), Ok(0x103));
+    assert_eq!(calls.load(Relaxed), 1);
+    assert_eq!(memory.memory.read_array::<16>(0x2ff0).unwrap(), [0x11; 16]);
+    assert_eq!(memory.memory.read_array::<16>(0x3000).unwrap(), [0xa5; 16]);
+    assert_eq!(
+        memory.memory.read_array::<1>(0x2ff0 + 50_600 - 1).unwrap(),
+        [0xa5]
+    );
+}
+
+#[test]
+fn dxg_cpu_wait_parks_on_original_native_event_without_repeating_effect_after_fd_reuse() {
+    use std::sync::atomic::AtomicUsize;
+    use trames_platform::{NotifyReceiver, fd::AsFd};
+    use trames_vfs::dxg::{
+        Adapter, AdapterInfo, Backend, Completion, Device, SyncArgs, SyncCall, SyncInfo,
+        Synchronization,
+    };
+    struct State {
+        ready: AtomicBool,
+        calls: AtomicUsize,
+        event: NotifyReceiver,
+    }
+    struct Native(Arc<State>);
+    impl Adapter for Native {
+        fn query(&self, _: u32, _: &mut [u8]) -> Result<u32, u32> {
+            Ok(0)
+        }
+        fn create_device(self: Arc<Self>, _: u32) -> Result<(u32, Arc<dyn Device>), u32> {
+            Ok((0, self))
+        }
+    }
+    impl Device for Native {
+        fn create_synchronization(self: Arc<Self>, _: SyncArgs) -> Result<SyncInfo, u32> {
+            Ok(SyncInfo {
+                status: 0,
+                object: self,
+                memory: None,
+                gpu_address: 0,
+                shared: false,
+            })
+        }
+    }
+    impl Synchronization for Native {}
+    impl Completion for Native {
+        fn ready(&self) -> Result<bool, u32> {
+            Ok(self.0.ready.load(Relaxed))
+        }
+        fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+            self.0.event.as_fd().try_clone_to_owned()
+        }
+    }
+    impl Backend for Native {
+        fn enumerate(&self, _: u64) -> Result<Vec<AdapterInfo>, u32> {
+            Ok(Vec::new())
+        }
+        fn open(&self, luid: u64) -> Result<AdapterInfo, u32> {
+            Ok(AdapterInfo {
+                adapter: Arc::new(Native(self.0.clone())),
+                luid,
+                sources: 1,
+                present_move_regions: false,
+            })
+        }
+        fn synchronize(&self, call: SyncCall) -> Result<trames_platform::dxg::SyncResult, u32> {
+            assert_eq!(
+                call.operation,
+                trames_platform::dxg::abi::Operation::WaitForSynchronizationObjectFromCpu
+            );
+            assert_eq!(call.objects.len(), 1);
+            assert_eq!(call.values, [8]);
+            self.0.calls.fetch_add(1, Relaxed);
+            Ok(trames_platform::dxg::SyncResult {
+                status: 0x103,
+                completion: Some(Arc::new(Native(self.0.clone()))),
+                notifications: Vec::new(),
+            })
+        }
+    }
+    let (receiver, sender) = trames_platform::notification().unwrap();
+    let state = Arc::new(State {
+        ready: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+        event: receiver,
+    });
+    let mut vfs = device_fs();
+    vfs.set_lock_owner(7);
+    vfs.enable_dxg(Arc::new(Native(state.clone()))).unwrap();
+    let fd = vfs.open_at(-100, b"/dev/dxg", 0, 0).unwrap();
+    let file = vfs
+        .fd_flags_snapshot()
+        .descriptor_control(fd)
+        .unwrap()
+        .shared_file()
+        .dxg_file()
+        .unwrap();
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+    file.ioctl(7, 0xc00c4701, 0x1000, &mut memory).unwrap();
+    let mut device = [0; 64];
+    device[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+    memory.write(0x1100, &device).unwrap();
+    file.ioctl(7, 0xc0404702, 0x1100, &mut memory).unwrap();
+    let device = memory.read_array::<4>(0x110c).unwrap();
+    let mut sync = [0; 96];
+    sync[..4].copy_from_slice(&device);
+    sync[8..12].copy_from_slice(&5u32.to_le_bytes());
+    memory.write(0x1200, &sync).unwrap();
+    file.ioctl(7, 0xc0604710, 0x1200, &mut memory).unwrap();
+    let sync = memory.read_array::<4>(0x1258).unwrap();
+    memory.write(0x1400, &sync).unwrap();
+    memory.write(0x1410, &8u64.to_le_bytes()).unwrap();
+    let mut wait = [0; 40];
+    wait[..4].copy_from_slice(&device);
+    wait[4..8].copy_from_slice(&1u32.to_le_bytes());
+    wait[8..16].copy_from_slice(&0x1400u64.to_le_bytes());
+    wait[16..24].copy_from_slice(&0x1410u64.to_le_bytes());
+    memory.write(0x1300, &wait).unwrap();
+    let source = source(&vfs);
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let pending = start(&source, args(fd, 0xc028473a, 0x1300), &mut memory, &wake);
+    let pending = blocked(source.resume(pending, &mut memory));
+    assert_eq!(state.calls.load(Relaxed), 1);
+    assert!(pending.external_wait());
+    assert_eq!(pending.native_wait_interests().unwrap().len(), 1);
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
+    memory.write(0x1300, &[0; 40]).unwrap();
+    state.ready.store(true, Relaxed);
+    sender.notify().unwrap();
+    assert_eq!(value(source.resume(pending, &mut memory)), Ok(0x103));
+    assert_eq!(state.calls.load(Relaxed), 1);
+    assert_eq!(vfs.read(fd, 8).unwrap(), 99u64.to_le_bytes());
+}

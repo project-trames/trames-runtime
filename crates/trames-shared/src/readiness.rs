@@ -2,8 +2,8 @@
 //! Resource notifications, independent of the scheduler and descriptor tables.
 use std::collections::BTreeMap;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
 
@@ -181,6 +181,11 @@ pub struct Readiness {
 /// idle executor. The resource keeps only a weak reference, never a service
 /// thread or a cycle through the adapter's owned guest endpoint.
 pub trait ReadinessDriver: Send + Sync {
+    /// Refresh an actual external source during its consumer's read/poll.
+    /// This is never a background timer or a periodic executor scan.
+    fn refresh(&self) -> std::io::Result<()> {
+        Ok(())
+    }
     fn external(&self) -> bool {
         true
     }

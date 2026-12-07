@@ -52,6 +52,7 @@ enum Step {
     Authority,
     Stopped,
     Binder,
+    DxgWait,
     Reply(Result<u64, Errno>),
 }
 impl IoctlControl {
@@ -156,7 +157,7 @@ impl IoctlControl {
                 return Ok(false);
             };
             let tgid = factory.local_sender_credentials()[0];
-            let control = trames_vfs::dxg::Control::new(file.clone());
+            let control = trames_vfs::dxg::Control::with_factory(file.clone(), factory.clone());
             self.backend = Some(Backend::Dxg {
                 file,
                 control,
@@ -396,6 +397,26 @@ impl IoctlControl {
             }
             self.input = Default::default();
         }
+        if let Some(Backend::Dxg { control, .. }) = self.backend.as_mut() {
+            match control.completion_ready() {
+                Ok(true) => {}
+                Ok(false) => return Step::DxgWait,
+                Err(error) => return Step::Reply(Err(error)),
+            }
+            if control.has_mapping_work() {
+                // Native effects and captured output already belong to this
+                // accepted call. Only actual guest mapping changes require the
+                // existing original-mm admission; resume never repeats KMT.
+                let Some(owner) = memory.mapping_owner() else {
+                    return Step::Authority;
+                };
+                match control.apply_mappings(owner, &mut self.output) {
+                    Ok(true) => {}
+                    Ok(false) => return Step::Authority,
+                    Err(error) => return Step::Reply(Err(error)),
+                }
+            }
+        }
         match self.output.progress(memory) {
             Err(MemoryError::Pending(fault)) => return Step::Page(fault),
             Err(_) => return Step::Reply(Err(Errno(14))),
@@ -502,6 +523,29 @@ impl IoctlControl {
                 }
                 attempt
             }
+            Step::DxgWait => {
+                let Some(Backend::Dxg { control, .. }) = self.backend.as_mut() else {
+                    unreachable!()
+                };
+                let completion = control.completion().unwrap();
+                let mut subscriptions = subscriptions;
+                let fd = completion
+                    .descriptor()
+                    .map(|fd| trames_vfs::HostFd::retained(fd, Arc::new(completion.clone())));
+                subscriptions.push(IoSubscription::native(fd, &signal));
+                if control.completion_ready().unwrap_or(true) {
+                    signal.notify();
+                }
+                let args = self.args;
+                source.park_resource_input(
+                    file_input::Accepted::Ioctl(self),
+                    29,
+                    args,
+                    signal,
+                    subscriptions,
+                    target,
+                )
+            }
             Step::Reply(value) => {
                 source.record_fd_control();
                 source.complete(29, self.args, value)
@@ -535,7 +579,7 @@ impl DirectSyscalls {
                 self.prepare_input(file_input::Accepted::Ioctl(call), fault, 29, args);
                 None
             }
-            Step::Authority | Step::Stopped | Step::Binder => {
+            Step::Authority | Step::Stopped | Step::Binder | Step::DxgWait => {
                 self.prepare_checkpoint(
                     file::FileCheckpoint::new(file::FileBoundary::Ioctl(call)),
                     29,

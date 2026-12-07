@@ -1067,6 +1067,7 @@ dependencies = [
  "trames-kernel",
  "trames-memory",
  "trames-net",
+ "trames-platform",
  "trames-shared",
  "trames-vfs",
  "trames-x86_64",

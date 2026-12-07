@@ -84,6 +84,21 @@ impl trames_shared::ReadinessDriver for EventCounter {
     }
 }
 impl EventCounter {
+    fn refresh_native(&self) -> std::io::Result<()> {
+        let Some(sources) = self.native_sources.get() else {
+            return Ok(());
+        };
+        let sources: Vec<_> = sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        for source in sources {
+            source.refresh()?;
+        }
+        Ok(())
+    }
     pub(super) fn new(count: u64, semaphore: bool) -> Self {
         Self {
             native_sources: Default::default(),
@@ -98,6 +113,7 @@ impl EventCounter {
         if count < 8 {
             return Err(Errno(22));
         }
+        self.refresh_native().map_err(|_| Errno(5))?;
         // Eventfd is an actual synchronization operation: acquiring the counter
         // observes data published before a successful writer's release RMW.
         let old = self
@@ -130,6 +146,9 @@ impl EventCounter {
         Ok(8)
     }
     pub(super) fn poll(&self, events: u16) -> u16 {
+        if self.refresh_native().is_err() {
+            return 8;
+        }
         let count = self.count.load(Ordering::Relaxed);
         (if count > 0 { events & 1 } else { 0 })
             | (if count < u64::MAX - 1 { events & 4 } else { 0 })
@@ -2353,6 +2372,15 @@ impl Vfs {
             .1
             .with_signal_reader(self.signal_reader.borrow().clone())
             .with_cgroup_access(self.cgroup_access())
+    }
+}
+impl DescriptorFactory {
+    pub fn native_event(&self, fd: u32) -> Result<NativeEvent> {
+        NativeEvents {
+            files: self.files.clone(),
+            owner: std::thread::current(),
+        }
+        .event(fd)
     }
 }
 

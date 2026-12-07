@@ -2,8 +2,8 @@
 //! Shared physical exports and one-shot wakeups. No hardware policy is added
 //! to ordinary guest loads; only host byte borrows revoke hardware access.
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// Retained host resource mapping. Geometry is explicit: an executor may
@@ -19,6 +19,7 @@ pub struct SharedMapping {
     pub(crate) base: usize,
     pub(crate) length: usize,
     pub(crate) offset: usize,
+    pub(crate) writable: bool,
     pub(crate) _owner: std::sync::Arc<dyn Send + Sync>,
 }
 impl SharedMapping {
@@ -33,6 +34,29 @@ impl SharedMapping {
         length: usize,
         owner: impl Send + Sync + 'static,
     ) -> Self {
+        // SAFETY: the caller retains initialized readable and writable storage.
+        unsafe { Self::from_storage(base, length, true, owner) }
+    }
+    /// Retain initialized read-only native storage, such as a WDDM fence page.
+    ///
+    /// # Safety
+    /// The complete allocation remains readable at this stable address until
+    /// owner drops. Foreign device writes follow their native synchronization
+    /// contract and do not create Rust references to the bytes.
+    pub unsafe fn from_readonly_allocation(
+        base: *const u8,
+        length: usize,
+        owner: impl Send + Sync + 'static,
+    ) -> Self {
+        // SAFETY: the caller guarantees readable initialized native storage.
+        unsafe { Self::from_storage(base.cast_mut(), length, false, owner) }
+    }
+    unsafe fn from_storage(
+        base: *mut u8,
+        length: usize,
+        writable: bool,
+        owner: impl Send + Sync + 'static,
+    ) -> Self {
         assert!(!base.is_null() && length >= crate::PAGE_SIZE as usize);
         Self {
             pages: Default::default(),
@@ -42,8 +66,12 @@ impl SharedMapping {
             base: base as usize,
             length,
             offset: 0,
+            writable,
             _owner: std::sync::Arc::new(owner),
         }
+    }
+    pub fn writable(&self) -> bool {
+        self.writable
     }
     /// Retain an additional native API lease without replacing byte ownership.
     pub fn retaining(mut self, owner: impl Send + Sync + 'static) -> Self {
