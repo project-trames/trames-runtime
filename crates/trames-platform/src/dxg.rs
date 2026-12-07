@@ -24,6 +24,9 @@ pub trait Adapter: Any + Send + Sync {
 }
 /// Retained native device lifetime; numeric host handles stay in the backend.
 pub trait Device: Any + Send + Sync {
+    fn create_allocation(self: Arc<Self>, _args: AllocationCreate) -> Result<AllocationCreated> {
+        Err(1)
+    }
     fn create_synchronization(self: Arc<Self>, _args: SyncArgs) -> Result<SyncInfo> {
         Err(1)
     }
@@ -51,6 +54,142 @@ pub trait Context: Any + Send + Sync {
     }
 }
 pub trait PagingQueue: Any + Send + Sync {}
+pub trait Resource: Any + Send + Sync {}
+pub trait Allocation: Any + Send + Sync {}
+/// Retained canonical CPU storage supplied to an actual native device.
+///
+/// # Safety
+/// The complete range stays initialized and writable at pointer() while this
+/// object lives. Foreign raw access obeys the native API's synchronization;
+/// original guest byte owners and resident charges remain pinned with it.
+pub unsafe trait Sysmem: Send + Sync {
+    fn pointer(&self) -> *mut u8;
+    fn length(&self) -> usize;
+}
+pub struct StandardAllocation {
+    pub kind: u32,
+    pub size: u64,
+    pub flags: u32,
+}
+pub struct AllocationInput {
+    pub sysmem: Option<Arc<dyn Sysmem>>,
+    pub private: Vec<u8>,
+    pub source: u32,
+    pub flags: u32,
+    pub priority: u32,
+}
+pub struct AllocationCreate {
+    pub resource: Option<Arc<dyn Resource>>,
+    pub runtime: Vec<u8>,
+    pub private: Vec<u8>,
+    pub standard: Option<StandardAllocation>,
+    pub inputs: Vec<AllocationInput>,
+    pub flags: u32,
+    pub tracing: u64,
+}
+pub struct AllocationOutput {
+    pub object: Arc<dyn Allocation>,
+    pub private: Vec<u8>,
+}
+pub struct AllocationCreated {
+    pub status: u32,
+    pub resource: Option<Arc<dyn Resource>>,
+    pub allocations: Vec<AllocationOutput>,
+    pub private: Vec<u8>,
+}
+pub struct AllocationProperties {
+    pub supported_segments: u32,
+    pub preferred_segments: u32,
+    pub mask: u32,
+}
+pub struct MemoryCall {
+    pub operation: abi::Operation,
+    pub device: Option<Arc<dyn Device>>,
+    pub queue: Option<Arc<dyn PagingQueue>>,
+    pub resource: Option<Arc<dyn Resource>>,
+    pub resources: Vec<Arc<dyn Resource>>,
+    pub allocations: Vec<Arc<dyn Allocation>>,
+    pub priorities: Vec<u32>,
+    pub flags: u32,
+    pub priority: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub properties: Option<AllocationProperties>,
+}
+pub struct MemoryResult {
+    pub status: u32,
+    pub fence: u64,
+    pub bytes: u64,
+    pub values: Vec<u32>,
+}
+pub trait GpuRange: Any + Send + Sync {
+    fn adapter_luid(&self) -> u64;
+    fn contains(&self, address: u64, length: u64) -> bool;
+    /// Nonblocking ownership metadata; called under the short VFS index lock.
+    fn empty(&self) -> bool;
+}
+pub enum GpuOwner {
+    Adapter(Arc<dyn Adapter>),
+    Queue(Arc<dyn PagingQueue>),
+}
+pub struct GpuReserve {
+    pub owner: GpuOwner,
+    pub base: u64,
+    pub minimum: u64,
+    pub maximum: u64,
+    pub size: u64,
+    pub kind: u32,
+    pub protection: u64,
+}
+pub struct GpuMap {
+    pub queue: Arc<dyn PagingQueue>,
+    pub allocation: Option<Arc<dyn Allocation>>,
+    pub ranges: Vec<Arc<dyn GpuRange>>,
+    pub base: u64,
+    pub minimum: u64,
+    pub maximum: u64,
+    pub offset_pages: u64,
+    pub size_pages: u64,
+    pub protection: u64,
+    pub driver_protection: u64,
+}
+pub struct GpuUpdateOp {
+    pub kind: u32,
+    pub base: u64,
+    pub size: u64,
+    pub allocation: Option<Arc<dyn Allocation>>,
+    pub allocation_offset: u64,
+    pub allocation_size: u64,
+    pub destination: u64,
+    pub protection: u64,
+    pub driver_protection: u64,
+}
+pub struct GpuUpdate {
+    pub device: Arc<dyn Device>,
+    pub context: Arc<dyn Context>,
+    pub fence: Arc<dyn Synchronization>,
+    pub value: u64,
+    pub flags: u32,
+    pub operations: Vec<GpuUpdateOp>,
+    pub ranges: Vec<Arc<dyn GpuRange>>,
+}
+pub enum GpuCall {
+    Reserve(GpuReserve),
+    Map(GpuMap),
+    Update(GpuUpdate),
+    Free {
+        ranges: Vec<Arc<dyn GpuRange>>,
+        adapter: Arc<dyn Adapter>,
+        base: u64,
+        size: u64,
+    },
+}
+pub struct GpuResult {
+    pub status: u32,
+    pub address: u64,
+    pub fence: u64,
+    pub range: Option<Arc<dyn GpuRange>>,
+}
 pub trait Synchronization: Any + Send + Sync {
     fn monitored(&self) -> bool {
         true
@@ -127,6 +266,12 @@ pub struct AdapterInfo {
     pub present_move_regions: bool,
 }
 pub trait Backend: Send + Sync {
+    fn gpu(&self, _call: GpuCall) -> Result<GpuResult> {
+        Err(1)
+    }
+    fn memory(&self, _call: MemoryCall) -> Result<MemoryResult> {
+        Err(1)
+    }
     fn synchronize(&self, _call: SyncCall) -> Result<SyncResult> {
         Err(1)
     }

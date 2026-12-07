@@ -3,8 +3,8 @@
 use crate::PAGE_SIZE;
 use std::{
     cell::UnsafeCell,
-    sync::OnceLock,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::OnceLock,
 };
 
 mod staged;
@@ -147,7 +147,7 @@ pub struct MutablePage {
     // Created only by the first ordinary reader of this physical allocation.
     // Cold registration/export take the original regions before this mutex.
     readers: parking_lot::Mutex<Option<std::sync::Arc<ReadDescriptor>>>,
-    resource: Option<std::sync::Arc<crate::SharedMapping>>,
+    resource: OnceLock<std::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<std::sync::Arc<AtomicU64>>,
     bytes: UnsafeCell<Bytes>,
     reservations: OnceLock<Box<ReservationRows>>,
@@ -420,11 +420,11 @@ impl MutablePage {
             } => Some(crate::SharedMapping {
                 pages: self
                     .resource
-                    .as_ref()
+                    .get()
                     .map(|m| m.pages.clone())
                     .unwrap_or_default(),
                 #[cfg(any(unix, windows))]
-                file_alias: self.resource.as_ref().and_then(|m| m.file_alias.clone()),
+                file_alias: self.resource.get().and_then(|m| m.file_alias.clone()),
                 external_revision: self.external_revision.clone(),
                 base: *base,
                 length: *length,
@@ -469,24 +469,23 @@ impl MutablePage {
         // SAFETY: the full byte lock excludes guarded byte actors; the caller
         // has retired MMU aliases. Pinned raw observers retain the old Bytes.
         self.unmaterialized.store(false, Ordering::Relaxed);
-        // Readers can already be observing the former allocation without a
-        // region lock. Keep it alive and redirect future observations to the
-        // gated hardware path. Publication precedes releasing the full mask.
-        let mut readers = self.readers.lock();
-        let previous = unsafe {
-            std::mem::replace(
-                &mut *self.bytes.get(),
-                if self
-                    .resource
-                    .as_ref()
-                    .is_some_and(|mapping| !mapping.writable())
-                {
-                    Bytes::ReadOnlyHardware(storage.clone())
-                } else {
-                    Bytes::Hardware(storage.clone())
-                },
-            )
+        let next = if self.resource.get().is_some_and(|m| !m.writable()) {
+            Bytes::ReadOnlyHardware(storage.clone())
+        } else {
+            Bytes::Hardware(storage.clone())
         };
+        // SAFETY: the complete original region/host guard is still held.
+        unsafe {
+            self.replace_storage(next);
+        }
+        Ok(storage)
+    }
+
+    /// Replace bytes under the complete region/host gate. Ordinary read
+    /// descriptors retain their former owner and redirect future observations.
+    unsafe fn replace_storage(&self, next: Bytes) {
+        let mut readers = self.readers.lock();
+        let previous = unsafe { std::mem::replace(&mut *self.bytes.get(), next) };
         if let Some(old) = readers
             .as_ref()
             .filter(|old| old.pointer.is_some())
@@ -504,7 +503,76 @@ impl MutablePage {
                 .store(std::sync::Arc::as_ptr(&next).cast_mut(), Ordering::Release);
             *readers = Some(next);
         }
-        Ok(storage)
+    }
+
+    pub(crate) fn file_mapping(&self) -> Option<crate::SharedMapping> {
+        self.resource
+            .get()
+            .filter(|m| m.file_descriptor().is_some())
+            .map(|m| (**m).clone())
+    }
+    pub(crate) fn file_promotable(&self) -> bool {
+        let _regions = self.lock_regions(u64::MAX);
+        if self.file_mapping().is_some() {
+            return true;
+        }
+        match self.storage() {
+            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. } => true,
+            Bytes::Hardware(storage) => storage.relocatable(),
+            _ => false,
+        }
+    }
+    /// First promotion to an aliasable physical file. The caller owns the
+    /// quiescent original mm and supplies a fresh disjoint initialized RW page.
+    /// Existing pins keep this SharedPage identity; future hardware exports use
+    /// the new canonical bytes. External or already exported GPU bytes never move.
+    pub(crate) unsafe fn promote_file_mapping(
+        self: &std::sync::Arc<Self>,
+        mapping: crate::SharedMapping,
+    ) -> Result<crate::SharedMapping, crate::MemoryError> {
+        let regions = self.lock_regions(u64::MAX);
+        if let Some(original) = self.file_mapping() {
+            return Ok(original);
+        }
+        match self.storage() {
+            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. } => {}
+            Bytes::Hardware(storage) if storage.relocatable() => {}
+            _ => return Err(crate::MemoryError::BackingIo(95)),
+        }
+        assert!(mapping.writable());
+        assert!(mapping
+            .allocation_offset()
+            .checked_add(PAGE)
+            .is_some_and(|n| n <= mapping.allocation_len()));
+        let mut guard = regions.into_bytes();
+        guard.with_read(0, PAGE, |bytes| unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.pointer(), PAGE);
+        });
+        if let Bytes::Hardware(storage) = self.storage() {
+            // SAFETY: full original host gate and stopped original execution.
+            if !unsafe { storage.retire_for_relocation() } {
+                return Err(crate::MemoryError::BackingIo(95));
+            }
+            storage.end_host_access();
+            guard.page = guard.page.map_addr(|at| at & !3);
+        }
+        let resource = std::sync::Arc::new(mapping);
+        resource.pages.lock().unwrap().insert(
+            resource.allocation_offset(),
+            std::sync::Arc::downgrade(self),
+        );
+        assert!(self.resource.set(resource.clone()).is_ok());
+        self.unmaterialized.store(false, Ordering::Relaxed);
+        // SAFETY: byte guards exclude concurrent mutable actors; old raw
+        // observations retain their byte owner through replace_storage.
+        unsafe {
+            self.replace_storage(Bytes::External {
+                pointer: resource.pointer() as usize,
+                _owner: resource.clone(),
+                mapping: Some((resource.base, resource.length)),
+            });
+        }
+        Ok((*resource).clone())
     }
 
     /// Retain an externally mapped page in the CPU byte domain.
@@ -548,12 +616,10 @@ impl MutablePage {
     pub unsafe fn from_resource_mapping(mapping: crate::SharedMapping) -> Self {
         let revision = mapping.external_revision.clone();
         let resource = std::sync::Arc::new(mapping);
-        assert!(
-            resource
-                .allocation_offset()
-                .checked_add(PAGE)
-                .is_some_and(|end| end <= resource.allocation_len())
-        );
+        assert!(resource
+            .allocation_offset()
+            .checked_add(PAGE)
+            .is_some_and(|end| end <= resource.allocation_len()));
         let storage = if resource.writable() {
             Bytes::External {
                 pointer: resource.pointer() as usize,
@@ -569,7 +635,7 @@ impl MutablePage {
         };
         let mut page = Self::with_storage(storage);
         page.external_revision = revision;
-        page.resource = Some(resource);
+        assert!(page.resource.set(resource).is_ok());
         page
     }
     /// Move a coordinator allocation into the shared byte domain without copying.
@@ -927,7 +993,7 @@ impl MutablePage {
     fn with_storage(bytes: Bytes) -> Self {
         let unmaterialized = matches!(&bytes, Bytes::Zero(zero) if zero.storage.get().is_none());
         Self {
-            resource: None,
+            resource: OnceLock::new(),
             external_revision: None,
             unmaterialized: AtomicBool::new(unmaterialized),
             unmonitored: AtomicBool::new(true),

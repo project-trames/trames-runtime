@@ -31,13 +31,17 @@ minor, not a claim that Linux assigns dxgkrnl a stable device number.
 | Video budget/reservation, clock calibration, heap flush | Native scalar adapter controls |
 | Execution/reset/page-fault device state, device error | Native scalar device controls; window-bearing selectors remain unsupported |
 | Four context scheduling priority controls | Native scalar context controls |
+| Allocation/resource creation and destruction | Typed graph; nonshared standard existing heap with retained real anonymous RW sysmem; zero destroy flags |
+| Residency, priority, offer/reclaim, cache and allocation properties | Captured typed handles/arrays and native driver outputs |
+| Lock2 / Unlock2 | Existing-sysmem Lock2 returns its original guest VA; native Unlock2 |
+| GPU VA reserve/map/update/free | Owned actual reservations; only complete reservations may be freed; existing blocking executor for potentially blocking native transactions |
 
 The [complete public inventory](dxg-public-abi.json) records all 67 encoded
 requests in the pinned Linux header, their native symbol/signature route, family,
 implementation state and translation dependencies. All 58 outer records available
 for comparison in SDK 10.0.22621 have the same size; nine special-signature,
 Linux-only or newer records were not compared. Size equality does not establish
-field or lifetime equivalence. There are currently 31 requests with experimental
+field or lifetime equivalence. There are currently 48 requests with experimental
 admitted implementations; that count does not claim every union variant works.
 
 Public bring-up proceeds from this full inventory and dependency graph. Implement
@@ -89,11 +93,18 @@ after releasing the short index lock. Cancelled copyout releases unpublished
 devices/contexts as well as adapters.
 
 
-The original guest worker invokes the native API directly. There is no new
+Short native controls run directly on the original guest worker. There is no new
 coordinator or service thread, and no process-wide lock is held over a driver
 call. The small device/process index only associates opens with a process; each
 process has its own handle index. Existing workers and retained shared objects
 avoid the message and coordinator handoff costs of the retired design.
+
+GPU VA jobs can block on native queue pressure and per-reservation ownership.
+They use the existing file blocking executor and actual completion notification,
+returning the guest CPU slot. Only reservations referenced by an update are
+locked, in a stable order; unrelated adapter ranges remain independent. No
+original-mm pause is needed for these pure device jobs. GPU DoNotWait remains
+an input GPU-dependency flag, not a workaround for host CPU blocking.
 
 All guest inputs use ordinary CpuMemory access and are captured before native
 side effects. IoctlControl retains the original provider result and CopiedOutput
@@ -120,10 +131,12 @@ polling timer or service thread is introduced.
 
 ## Remaining CUDA integration
 
-Allocation/residency, GPU VA ownership, command/HW-queue submission, NT sharing,
-Linux sync_file interop, WDDM 3.2 native fences and vendor Escape forwarding remain
-pending. The inventory names their dependencies explicitly. Do not pass an arbitrary private payload to a
-native driver after replacing only its outer pointer: the payload may contain
+Command/HW-queue submission, NT sharing, Linux sync_file interop, WDDM 3.2
+native fences, process queries, host virtualization sharing and vendor Escape
+forwarding remain pending (19 encoded requests). Allocation/residency and GPU VA
+now have experimental admitted variants. The inventory names their dependencies
+explicitly. Do not pass an arbitrary private payload to a native driver after
+replacing only its outer pointer: the payload may contain
 nested pointers, handles, or GPU-PV-specific state. Establish the real calls from
 unmodified Linux vendor libraries first, retain original vendor processing, and
 translate the ABI dependencies that are actually required. A generic KMT probe
@@ -135,9 +148,22 @@ made coherent by periodic copies, and host CPU addresses cannot be returned to a
 guest as if they were guest mappings. The pinned Linux dxgkrnl device has no fd
 mmap entry; some ioctls create and return mappings internally. That boundary
 uses the existing memory import and hardware retirement mechanisms for fence
-pages. General allocation pinning and lock mappings still need that integration.
-Native WDDM GPU VA
-belongs to the Windows process; separate guest handle tables alone do not prove
+pages. Anonymous RW sysmem registration now uses pin_native_rw at the original
+quiescent mm boundary. Its first registration migrates private bytes once into
+retained file-backed canonical SharedPages, retiring relocatable private WHPX
+GPA bindings before reentry. Existing pins retain their exact SharedPage identity.
+Overlapping registrations reuse those pages and may build real contiguous file
+aliases; no ongoing copies or copyback participate in CPU/GPU coherence.
+File/shared providers still need their own truncation/pin contracts. General
+Lock2 mappings and unknown vendor allocation extents remain unsupported.
+
+Only complete GPU VA reservations may be freed. Independent SDK tests on the
+acceptance machine reject interior frees, and a successful short prefix free
+does not leave a separately freeable suffix. The implementation does not infer
+split ownership from that success. Automatically mapped VA retains its actual
+allocation until the VA lease retires: native allocation destruction implicitly
+frees such VA, so an independent stale lease would risk freeing a reused address.
+Native WDDM GPU VA belongs to the Windows process; separate guest handle tables alone do not prove
 GPU address-space isolation between guest processes in that host process.
 
 The ABI reference for this implementation is Microsoft's WSL2-Linux-Kernel

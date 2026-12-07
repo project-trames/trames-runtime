@@ -56,5 +56,12 @@ pub fn file_from_fd(fd: fd::OwnedFd) -> std::io::Result<std::fs::File> {
 
 pub mod dxg;
 
+#[cfg(unix)]
+mod file_alias;
+#[cfg(unix)]
+pub use file_alias::FileAliasMapping;
+#[cfg(windows)]
+pub use windows::Mapping as FileAliasMapping;
+
 mod notify;
 pub use notify::{notification, NotifyReceiver, NotifySender};

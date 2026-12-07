@@ -4,17 +4,23 @@
 //! back unpublished handles if their original copyout is cancelled or faults.
 use super::*;
 use std::sync::{
-    Mutex, OnceLock, Weak,
     atomic::{AtomicU32, Ordering},
+    Mutex, OnceLock, Weak,
 };
-use trames_memory::{CopiedOutput, CpuMemory, MappingLease, Memory, PAGE_SIZE, SharedMapping};
+use trames_memory::{CopiedOutput, CpuMemory, MappingLease, Memory, SharedMapping, PAGE_SIZE};
 use trames_platform::dxg::abi::Operation;
 pub use trames_platform::dxg::{
-    Adapter, AdapterInfo, Backend, Completion, Context, ContextArgs, Device, MappedMemory,
-    PagingQueue, PagingQueueInfo, SyncArgs, SyncCall, SyncInfo, Synchronization,
+    Adapter, AdapterInfo, Allocation, Backend, Completion, Context, ContextArgs, Device,
+    MappedMemory, PagingQueue, PagingQueueInfo, Resource, SyncArgs, SyncCall, SyncInfo,
+    Synchronization,
 };
+#[path = "dxg_allocations.rs"]
+mod allocations;
+#[path = "dxg_gpuva.rs"]
+mod gpuva;
 #[path = "dxg_events.rs"]
 mod notifications;
+pub use allocations::NativeProgress;
 type StorageMaps = Arc<Mutex<BTreeMap<usize, Weak<SharedMapping>>>>;
 static STORAGE_MAPS: OnceLock<StorageMaps> = OnceLock::new();
 
@@ -55,6 +61,7 @@ impl Devices {
             objects: Mutex::default(),
             mappings: self.mappings.clone(),
             notifications: Mutex::default(),
+            gpu_ranges: Mutex::default(),
         });
         processes.insert(tgid, Arc::downgrade(&file));
         file
@@ -67,6 +74,7 @@ pub struct File {
     objects: Mutex<BTreeMap<u32, Object>>,
     mappings: StorageMaps,
     notifications: Mutex<BTreeMap<usize, Arc<notifications::Notification>>>,
+    gpu_ranges: Mutex<Vec<Arc<dyn trames_platform::dxg::GpuRange>>>,
 }
 #[derive(Clone)]
 enum Object {
@@ -75,6 +83,16 @@ enum Object {
     Context {
         device: u32,
         native: Arc<dyn Context>,
+    },
+    Resource {
+        device: u32,
+        native: Arc<dyn Resource>,
+    },
+    Allocation {
+        device: u32,
+        parent: u32,
+        native: Arc<dyn Allocation>,
+        sysmem: Option<u64>,
     },
     PagingQueue {
         device: u32,
@@ -92,7 +110,10 @@ impl Object {
     fn parent(&self) -> Option<u32> {
         match self {
             Self::Adapter(_) | Self::Device(_) => None,
-            Self::Context { device, .. } | Self::PagingQueue { device, .. } => Some(*device),
+            Self::Context { device, .. }
+            | Self::PagingQueue { device, .. }
+            | Self::Resource { device, .. } => Some(*device),
+            Self::Allocation { parent, .. } => Some(*parent),
             Self::Synchronization { parent, .. } => Some(*parent),
         }
     }
@@ -111,6 +132,9 @@ pub struct Control {
     factory: Option<DescriptorFactory>,
     completion: Option<Arc<dyn Completion>>,
     accepted: BTreeMap<u32, Object>,
+    native_work: Option<allocations::CreateWork>,
+    gpu_work: Option<gpuva::Work>,
+    executor: Option<Arc<dyn trames_memory::SyncExecutor>>,
 }
 impl Control {
     pub fn new(file: Arc<File>) -> Self {
@@ -122,6 +146,9 @@ impl Control {
             factory: None,
             completion: None,
             accepted: BTreeMap::new(),
+            native_work: None,
+            gpu_work: None,
+            executor: crate::file_actor::sync_executor(),
         }
     }
     pub fn finish(mut self) {
@@ -131,6 +158,12 @@ impl Control {
         let mut control = Self::new(file);
         control.factory = Some(factory);
         control
+    }
+    pub fn with_executor(mut self, executor: Option<Arc<dyn trames_memory::SyncExecutor>>) -> Self {
+        if executor.is_some() {
+            self.executor = executor;
+        }
+        self
     }
     pub fn completion(&self) -> Option<Arc<dyn Completion>> {
         self.completion.clone()
@@ -472,6 +505,12 @@ impl File {
         let Some(operation) = Operation::decode(request) else {
             return Err(Errno(25));
         };
+        if allocations::handles(operation) {
+            return allocations::prepare(self, control, operation, address, memory, output);
+        }
+        if gpuva::handles(operation) {
+            return gpuva::prepare(self, control, operation, address, memory);
+        }
         if matches!(
             operation,
             Operation::SignalSynchronizationObject2
@@ -968,8 +1007,16 @@ impl File {
     ) -> Result<u64> {
         let mut control = Control::new(self.clone());
         let mut output = CopiedOutput::default();
-        let result =
+        let mut result =
             self.prepare_ioctl(&mut control, tgid, request, address, memory, &mut output)?;
+        if control.has_native_work() {
+            let owner = memory.mapping_owner().ok_or(Errno(95))?;
+            result = match control.progress_native(owner, &mut output)? {
+                NativeProgress::Complete(status) => status,
+                NativeProgress::Page(_) => return Err(Errno(14)),
+                NativeProgress::Authority => return Err(Errno(16)),
+            };
+        }
         if control.has_mapping_work() {
             let owner = memory.mapping_owner().ok_or(Errno(95))?;
             if !control.apply_mappings(owner, &mut output)? {
@@ -995,6 +1042,9 @@ impl File {
                     wait.wait().map_err(|_| Errno(5))?;
                 }
             }
+        }
+        if let Some(status) = control.progress_device(&mut output)? {
+            result = status;
         }
         output.progress(memory).map_err(|_| Errno(14))?;
         control.finish();

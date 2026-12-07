@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use trames_memory::{Memory, PAGE_SIZE, Permissions};
+use trames_memory::{Memory, Permissions, PAGE_SIZE};
 #[test]
 fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_after_reuse() {
     use std::sync::atomic::AtomicBool;
@@ -37,7 +37,17 @@ fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_afte
 struct Mock(Arc<AtomicUsize>);
 struct MockDevice {
     _adapter: Arc<Mock>,
+    creates: Arc<AtomicUsize>,
 }
+struct MockResource {
+    _device: Arc<MockDevice>,
+}
+impl Resource for MockResource {}
+struct MockAllocation {
+    _resource: Arc<MockResource>,
+    _pin: Arc<dyn trames_platform::dxg::Sysmem>,
+}
+impl Allocation for MockAllocation {}
 struct MockContext {
     _device: Arc<MockDevice>,
 }
@@ -76,6 +86,31 @@ unsafe impl MappedMemory for MockMapping {
 }
 impl Context for MockContext {}
 impl Device for MockDevice {
+    fn create_allocation(
+        self: Arc<Self>,
+        mut args: trames_platform::dxg::AllocationCreate,
+    ) -> trames_platform::dxg::Result<trames_platform::dxg::AllocationCreated> {
+        assert_eq!(args.standard.as_ref().unwrap().size, 4096);
+        assert_eq!(args.flags, 0x10021);
+        assert_eq!(args.inputs.len(), 1);
+        let pin = args.inputs.pop().unwrap().sysmem.unwrap();
+        assert_eq!(pin.length(), 4096);
+        assert_eq!(unsafe { pin.pointer().cast::<u64>().read_volatile() }, 7);
+        self.creates.fetch_add(1, Relaxed);
+        let resource = Arc::new(MockResource { _device: self });
+        Ok(trames_platform::dxg::AllocationCreated {
+            status: 0x103,
+            resource: Some(resource.clone()),
+            allocations: vec![trames_platform::dxg::AllocationOutput {
+                object: Arc::new(MockAllocation {
+                    _resource: resource,
+                    _pin: pin,
+                }),
+                private: Vec::new(),
+            }],
+            private: Vec::new(),
+        })
+    }
     fn create_paging_queue(
         self: Arc<Self>,
         priority: i32,
@@ -183,7 +218,13 @@ impl trames_platform::dxg::Adapter for Mock {
         flags: u32,
     ) -> trames_platform::dxg::Result<(u32, Arc<dyn Device>)> {
         assert_eq!(flags, 0);
-        Ok((0x103, Arc::new(MockDevice { _adapter: self })))
+        Ok((
+            0x103,
+            Arc::new(MockDevice {
+                _adapter: self,
+                creates: Arc::new(AtomicUsize::new(0)),
+            }),
+        ))
     }
     fn query(&self, _: u32, bytes: &mut [u8]) -> trames_platform::dxg::Result<u32> {
         bytes.copy_from_slice(&795u32.to_le_bytes());
@@ -486,4 +527,259 @@ fn cancelled_or_faulting_copyout_releases_unpublished_native_adapters() {
         Err(Errno(25))
     );
     assert_eq!(count.load(Relaxed), 0);
+}
+
+#[test]
+fn allocation_pins_original_input_once_and_cancels_unpublished_resource_graph() {
+    for publish in [false, true] {
+        let (vfs, fd, count, mut memory) = setup();
+        let file = file(&vfs, fd);
+        memory.map(0x2000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+        memory.write(0x2000, &7u64.to_le_bytes()).unwrap();
+        let original = memory.pin_rw(0x2000, 8).unwrap();
+        memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+        file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+        let mut args = [0; 64];
+        args[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+        memory.write(0x1100, &args).unwrap();
+        file.ioctl(1, CREATE_DEVICE, 0x1100, &mut memory).unwrap();
+        let device = memory.read_array::<4>(0x110c).unwrap();
+        let device_id = u32::from_le_bytes(device);
+        let creates = match file.objects.lock().unwrap().get(&device_id).unwrap() {
+            Object::Device(native) => (&**native as &dyn std::any::Any)
+                .downcast_ref::<MockDevice>()
+                .unwrap()
+                .creates
+                .clone(),
+            _ => unreachable!(),
+        };
+        let mut standard = [0; 24];
+        standard[..4].copy_from_slice(&1u32.to_le_bytes());
+        standard[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        memory.write(0x1300, &standard).unwrap();
+        let mut info = [0; 96];
+        info[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        info[40..48].copy_from_slice(&0x1122334455667788u64.to_le_bytes());
+        memory.write(0x1400, &info).unwrap();
+        let mut create = [0; 72];
+        create[..4].copy_from_slice(&device);
+        create[8..12].copy_from_slice(&0xaabbccddu32.to_le_bytes());
+        create[32..40].copy_from_slice(&0x1300u64.to_le_bytes());
+        create[44..48].copy_from_slice(&1u32.to_le_bytes());
+        create[48..56].copy_from_slice(&0x1400u64.to_le_bytes());
+        create[56..60].copy_from_slice(&0x10021u32.to_le_bytes());
+        memory.write(0x1500, &create).unwrap();
+        let mut output = CopiedOutput::default();
+        let mut control = Control::new(file.clone());
+        file.prepare_ioctl(
+            &mut control,
+            1,
+            Operation::CreateAllocation2 as u32,
+            0x1500,
+            &memory,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(creates.load(Relaxed), 0);
+        memory.write(0x1408, &0x3000u64.to_le_bytes()).unwrap();
+        memory.write(0x1500, &[0xff; 4]).unwrap();
+        memory.write(0x1508, &0xfeedfaceu32.to_le_bytes()).unwrap();
+        assert!(matches!(
+            control.progress_native(&mut memory, &mut output).unwrap(),
+            NativeProgress::Complete(0x103)
+        ));
+        assert!(!control.has_native_work());
+        assert_eq!(creates.load(Relaxed), 1);
+        assert_eq!(original.read_array::<8>(0).unwrap(), 7u64.to_le_bytes());
+        if publish {
+            output.progress(&mut memory).unwrap();
+            control.finish();
+            assert_eq!(memory.read_array::<4>(0x1500).unwrap(), [0xff; 4]);
+            assert_eq!(
+                memory.read_array::<4>(0x1508).unwrap(),
+                0xaabbccddu32.to_le_bytes()
+            );
+            assert_eq!(
+                memory.read_array::<8>(0x1428).unwrap(),
+                0x1122334455667788u64.to_le_bytes()
+            );
+            assert_eq!(
+                memory.read_array::<8>(0x1408).unwrap(),
+                0x3000u64.to_le_bytes()
+            );
+            let allocation = memory.read_array::<4>(0x1400).unwrap();
+            let mut lock = [0; 24];
+            lock[..4].copy_from_slice(&device);
+            lock[4..8].copy_from_slice(&allocation);
+            memory.write(0x1600, &lock).unwrap();
+            assert_eq!(
+                file.ioctl(1, Operation::Lock2 as u32, 0x1600, &mut memory),
+                Ok(0)
+            );
+            assert_eq!(
+                memory.read_array::<8>(0x1610).unwrap(),
+                0x2000u64.to_le_bytes()
+            );
+        } else {
+            drop(control);
+        }
+        assert_eq!(creates.load(Relaxed), 1);
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
+        assert_eq!(count.load(Relaxed), 0);
+        assert!(!file
+            .objects
+            .lock()
+            .unwrap()
+            .values()
+            .any(|o| matches!(o, Object::Allocation { .. } | Object::Resource { .. })));
+    }
+}
+
+#[test]
+fn queued_gpu_transaction_keeps_original_adapter_and_fd_and_cleans_cancelled_result_once() {
+    use trames_platform::dxg::{GpuCall, GpuOwner, GpuRange, GpuResult};
+    type Job = (
+        Arc<dyn trames_memory::SyncResource>,
+        Box<dyn trames_memory::SyncCompletion>,
+    );
+    #[derive(Default)]
+    struct Queue(Mutex<Vec<Job>>);
+    impl trames_memory::SyncExecutor for Queue {
+        fn submit(
+            &self,
+            job: Arc<dyn trames_memory::SyncResource>,
+            completion: Box<dyn trames_memory::SyncCompletion>,
+        ) {
+            self.0.lock().unwrap().push((job, completion));
+        }
+    }
+    impl Queue {
+        fn run(&self) {
+            let (resource, completion) = self.0.lock().unwrap().pop().unwrap();
+            let result = resource.sync();
+            completion.complete(result);
+        }
+    }
+    struct Range {
+        _adapter: Arc<dyn Adapter>,
+        released: Arc<AtomicUsize>,
+    }
+    impl Drop for Range {
+        fn drop(&mut self) {
+            self.released.fetch_add(1, Relaxed);
+        }
+    }
+    impl GpuRange for Range {
+        fn adapter_luid(&self) -> u64 {
+            96816
+        }
+        fn contains(&self, base: u64, size: u64) -> bool {
+            base >= 0x1234_0000 && base.checked_add(size).is_some_and(|n| n <= 0x1235_0000)
+        }
+        fn empty(&self) -> bool {
+            false
+        }
+    }
+    struct Gpu {
+        adapters: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+        released: Arc<AtomicUsize>,
+    }
+    impl Backend for Gpu {
+        fn open(&self, luid: u64) -> trames_platform::dxg::Result<AdapterInfo> {
+            MockBackend(self.adapters.clone()).open(luid)
+        }
+        fn enumerate(&self, _: u64) -> trames_platform::dxg::Result<Vec<AdapterInfo>> {
+            Ok(Vec::new())
+        }
+        fn gpu(&self, call: GpuCall) -> trames_platform::dxg::Result<GpuResult> {
+            let GpuCall::Reserve(request) = call else {
+                panic!("captured reserve");
+            };
+            assert_eq!(request.size, 65536);
+            self.calls.fetch_add(1, Relaxed);
+            let GpuOwner::Adapter(adapter) = request.owner else {
+                panic!("original adapter");
+            };
+            Ok(GpuResult {
+                status: 0x103,
+                address: 0x1234_0000,
+                fence: 0,
+                range: Some(Arc::new(Range {
+                    _adapter: adapter,
+                    released: self.released.clone(),
+                })),
+            })
+        }
+    }
+    for publish in [false, true] {
+        let adapters = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut vfs = Vfs::default();
+        vfs.set_runtime_info(1, RuntimeInfo::default());
+        vfs.enable_dxg(Arc::new(Gpu {
+            adapters: adapters.clone(),
+            calls: calls.clone(),
+            released: released.clone(),
+        }))
+        .unwrap();
+        let fd = vfs.open_at(-100, b"/dev/dxg", 0, 0).unwrap();
+        let file = file(&vfs, fd);
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+        file.ioctl(1, OPEN, 0x1000, &mut memory).unwrap();
+        let mut reserve = [0; 72];
+        reserve[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+        reserve[32..40].copy_from_slice(&65536u64.to_le_bytes());
+        memory.write(0x1300, &reserve).unwrap();
+        let queue = Arc::new(Queue::default());
+        let mut control = Control::with_factory(file.clone(), vfs.descriptor_factory())
+            .with_executor(Some(queue.clone()));
+        let mut output = CopiedOutput::default();
+        file.prepare_ioctl(
+            &mut control,
+            1,
+            Operation::ReserveGpuVirtualAddress as u32,
+            0x1300,
+            &memory,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Relaxed), 0);
+        assert!(!control.completion_ready().unwrap());
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        vfs.close(fd).unwrap();
+        assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
+        memory.write(0x1320, &4096u64.to_le_bytes()).unwrap();
+        assert_eq!(adapters.load(Relaxed), 1);
+        if publish {
+            queue.run();
+            assert!(control.completion_ready().unwrap());
+            assert_eq!(control.progress_device(&mut output).unwrap(), Some(0x103));
+            assert_eq!(control.progress_device(&mut output).unwrap(), None);
+            output.progress(&mut memory).unwrap();
+            control.finish();
+            assert_eq!(
+                memory.read_array::<8>(0x1338).unwrap(),
+                0x1234_0000u64.to_le_bytes()
+            );
+            assert_eq!(
+                memory.read_array::<8>(0x1320).unwrap(),
+                4096u64.to_le_bytes()
+            );
+            assert_eq!(adapters.load(Relaxed), 1);
+            assert_eq!(released.load(Relaxed), 0);
+        } else {
+            drop(control);
+            queue.run();
+        }
+        assert_eq!(calls.load(Relaxed), 1);
+        assert_eq!(vfs.read(fd, 8).unwrap(), 99u64.to_le_bytes());
+        drop(file);
+        assert_eq!(adapters.load(Relaxed), 0);
+        assert_eq!(released.load(Relaxed), 1);
+    }
 }

@@ -231,6 +231,19 @@ impl Mapping {
         offset: usize,
         length: usize,
     ) -> io::Result<()> {
+        self.map_descriptor(super::fd::AsFd::as_fd(file), file_offset, offset, length)
+    }
+    pub fn map_descriptor(
+        &mut self,
+        file: super::fd::BorrowedFd<'_>,
+        file_offset: u64,
+        offset: usize,
+        length: usize,
+    ) -> io::Result<()> {
+        use super::fd::{AsRawFd, RawFd};
+        if !matches!(file.as_raw_fd(), RawFd::File(_) | RawFd::Crt(_)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if !offset.is_multiple_of(page_size())
             || length == 0
             || !length.is_multiple_of(page_size())
@@ -268,7 +281,7 @@ impl Mapping {
         // independently of this temporary section handle.
         let section = unsafe {
             CreateFileMappingW(
-                file.as_raw_handle(),
+                file.as_raw_fd().handle()? as _,
                 std::ptr::null(),
                 PAGE_READWRITE,
                 0,

@@ -29,6 +29,9 @@ impl ReadBuffer {
     }
 }
 impl PinnedBuffer {
+    pub(crate) fn native_pages(&self) -> impl Iterator<Item = Arc<SharedPage>> + '_ {
+        self.parts.iter().map(|(page, _, _)| page.bytes.clone())
+    }
     pub fn range(&self, address: u64, length: usize) -> Result<usize, MemoryError> {
         let address = address & 0x00ffffffffffffff;
         let offset = address

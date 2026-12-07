@@ -69,6 +69,8 @@ pub use parallel::page::MutablePage as SharedPage;
 pub use parallel::InterpreterRead;
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
+mod native_buffer;
+pub use native_buffer::NativeBuffer;
 mod mm_control;
 pub mod pressure;
 mod process_release;

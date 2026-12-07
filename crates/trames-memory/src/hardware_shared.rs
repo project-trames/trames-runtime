@@ -2,8 +2,8 @@
 //! Shared physical exports and one-shot wakeups. No hardware policy is added
 //! to ordinary guest loads; only host byte borrows revoke hardware access.
 use std::sync::{
-    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
+    Arc, Mutex, Weak,
 };
 
 /// Retained host resource mapping. Geometry is explicit: an executor may
@@ -270,6 +270,20 @@ pub unsafe trait HardwareStorage: Send + Sync {
     /// False only after this storage can never again have a hardware actor.
     fn is_live(&self) -> bool {
         true
+    }
+    /// Cold migration capability for private RAM only. External devices and
+    /// shared providers keep stable bytes and must leave this false.
+    fn relocatable(&self) -> bool {
+        false
+    }
+    /// Permanently retire native access while a full-page host gate is held.
+    /// Subsequent end_host_access must not restore its native aliases.
+    ///
+    /// # Safety
+    /// Original execution is stopped and all byte regions are exclusively held.
+    /// A true return must make is_live false before that gate is released.
+    unsafe fn retire_for_relocation(&self) -> bool {
+        false
     }
     /// Preserves stable external aliases when a retired VM is replaced.
     fn shared_mapping(&self) -> Option<SharedMapping> {

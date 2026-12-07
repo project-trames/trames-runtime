@@ -80,8 +80,8 @@
       "native_symbol": "D3DKMTCreateAllocation2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 7,
@@ -112,8 +112,8 @@
       "native_symbol": "D3DKMTReserveGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "GPU VA ownership ledger including partial release; translate allocations, context, queue and fence; retain pending page-table operations.",
-      "implementation": "pending"
+      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 9,
@@ -160,8 +160,8 @@
       "native_symbol": "D3DKMTMakeResident",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 12,
@@ -176,8 +176,8 @@
       "native_symbol": "D3DKMTMapGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "GPU VA ownership ledger including partial release; translate allocations, context, queue and fence; retain pending page-table operations.",
-      "implementation": "pending"
+      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 13,
@@ -288,8 +288,8 @@
       "native_symbol": "D3DKMTDestroyAllocation2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 20,
@@ -432,8 +432,8 @@
       "native_symbol": "D3DKMTEvict",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 31,
@@ -464,8 +464,8 @@
       "native_symbol": "D3DKMTFreeGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "GPU VA ownership ledger including partial release; translate allocations, context, queue and fence; retain pending page-table operations.",
-      "implementation": "pending"
+      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 33,
@@ -512,8 +512,8 @@
       "native_symbol": "D3DKMTInvalidateCache",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 37,
@@ -528,8 +528,8 @@
       "native_symbol": "D3DKMTLock2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 38,
@@ -560,8 +560,8 @@
       "native_symbol": "D3DKMTOfferAllocations",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 42,
@@ -576,8 +576,8 @@
       "native_symbol": "D3DKMTQueryAllocationResidency",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 44,
@@ -592,8 +592,8 @@
       "native_symbol": "D3DKMTReclaimAllocations2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 46,
@@ -608,8 +608,8 @@
       "native_symbol": "D3DKMTSetAllocationPriority",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 47,
@@ -752,8 +752,8 @@
       "native_symbol": "D3DKMTUnlock2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 56,
@@ -768,8 +768,8 @@
       "native_symbol": "D3DKMTUpdateAllocationProperty",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 57,
@@ -784,8 +784,8 @@
       "native_symbol": "D3DKMTUpdateGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "GPU VA ownership ledger including partial release; translate allocations, context, queue and fence; retain pending page-table operations.",
-      "implementation": "pending"
+      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 58,
@@ -832,8 +832,8 @@
       "native_symbol": "D3DKMTGetAllocationPriority",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed resources/allocations; nested private buffers and arrays; canonical contiguous host aliases for sysmem; original-mm lock/unlock mapping cleanup.",
-      "implementation": "pending"
+      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 61,

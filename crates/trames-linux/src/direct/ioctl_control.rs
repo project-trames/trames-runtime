@@ -46,6 +46,7 @@ pub struct IoctlControl {
     output: CopiedOutput,
     value: Option<Result<u64, Errno>>,
     actor: Option<trames_vfs::FileActorSnapshot>,
+    native_executor: Option<Arc<dyn trames_memory::SyncExecutor>>,
 }
 enum Step {
     Page(PageFault),
@@ -108,6 +109,7 @@ impl IoctlControl {
             output: Default::default(),
             value: None,
             actor: trames_vfs::FileActorScope::frozen(),
+            native_executor: source.sync_executor(),
         })))
     }
     fn initialize(&mut self) -> Result<bool, Errno> {
@@ -157,7 +159,8 @@ impl IoctlControl {
                 return Ok(false);
             };
             let tgid = factory.local_sender_credentials()[0];
-            let control = trames_vfs::dxg::Control::with_factory(file.clone(), factory.clone());
+            let control = trames_vfs::dxg::Control::with_factory(file.clone(), factory.clone())
+                .with_executor(self.native_executor.clone());
             self.backend = Some(Backend::Dxg {
                 file,
                 control,
@@ -398,9 +401,27 @@ impl IoctlControl {
             self.input = Default::default();
         }
         if let Some(Backend::Dxg { control, .. }) = self.backend.as_mut() {
+            if control.has_native_work() {
+                let Some(owner) = memory.mapping_owner() else {
+                    return Step::Authority;
+                };
+                match control.progress_native(owner, &mut self.output) {
+                    Ok(trames_vfs::dxg::NativeProgress::Complete(value)) => {
+                        self.value = Some(Ok(value))
+                    }
+                    Ok(trames_vfs::dxg::NativeProgress::Page(fault)) => return Step::Page(fault),
+                    Ok(trames_vfs::dxg::NativeProgress::Authority) => return Step::Authority,
+                    Err(error) => return Step::Reply(Err(error)),
+                }
+            }
             match control.completion_ready() {
                 Ok(true) => {}
                 Ok(false) => return Step::DxgWait,
+                Err(error) => return Step::Reply(Err(error)),
+            }
+            match control.progress_device(&mut self.output) {
+                Ok(Some(value)) => self.value = Some(Ok(value)),
+                Ok(None) => {}
                 Err(error) => return Step::Reply(Err(error)),
             }
             if control.has_mapping_work() {

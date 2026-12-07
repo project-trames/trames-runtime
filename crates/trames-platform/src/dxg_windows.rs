@@ -10,12 +10,11 @@ use std::{
     sync::{Mutex, OnceLock, Weak},
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    VirtualQuery,
 };
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -24,6 +23,10 @@ use windows_sys::Win32::{
 
 type Call<T> = unsafe extern "system" fn(*mut T) -> i32;
 type RawCall = unsafe extern "system" fn(*mut c_void) -> i32;
+#[path = "dxg_windows_memory.rs"]
+mod allocations;
+#[path = "dxg_windows_gpuva.rs"]
+mod gpuva;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Info {
@@ -214,7 +217,7 @@ pub(super) fn backend() -> Option<Arc<dyn Backend>> {
     API.get_or_init(Api::load).as_ref()?;
     Some(Arc::new(Native))
 }
-struct NativeAdapter(u32, OnceLock<bool>);
+struct NativeAdapter(u32, OnceLock<bool>, u64);
 impl NativeAdapter {
     fn nvidia(&self) -> bool {
         *self.1.get_or_init(|| {
@@ -426,6 +429,9 @@ impl Drop for NativeContext {
     }
 }
 impl Device for NativeDevice {
+    fn create_allocation(self: Arc<Self>, args: AllocationCreate) -> Result<AllocationCreated> {
+        allocations::create(self, args)
+    }
     fn create_synchronization(self: Arc<Self>, args: SyncArgs) -> Result<SyncInfo> {
         let call = api()
             .public
@@ -673,13 +679,23 @@ impl Adapter for NativeAdapter {
 }
 fn own(info: Info) -> AdapterInfo {
     AdapterInfo {
-        adapter: Arc::new(NativeAdapter(info.handle, OnceLock::new())),
+        adapter: Arc::new(NativeAdapter(
+            info.handle,
+            OnceLock::new(),
+            u64::from(info.low) | (u64::from(info.high) << 32),
+        )),
         luid: u64::from(info.low) | (u64::from(info.high) << 32),
         sources: info.sources,
         present_move_regions: info.preferred != 0,
     }
 }
 impl Backend for Native {
+    fn gpu(&self, call: GpuCall) -> Result<GpuResult> {
+        gpuva::execute(call)
+    }
+    fn memory(&self, call: MemoryCall) -> Result<MemoryResult> {
+        allocations::memory(call)
+    }
     fn synchronize(&self, args: SyncCall) -> Result<SyncResult> {
         let function = api().public.get(&args.operation).ok_or(1u32)?;
         let mut objects: Vec<_> = args
