@@ -27,6 +27,8 @@ type RawCall = unsafe extern "system" fn(*mut c_void) -> i32;
 mod allocations;
 #[path = "dxg_windows_gpuva.rs"]
 mod gpuva;
+#[path = "dxg_windows_sharing.rs"]
+mod sharing;
 #[path = "dxg_windows_submission.rs"]
 mod submission;
 #[repr(C)]
@@ -130,6 +132,7 @@ const _: () = {
     assert!(std::mem::size_of::<CreateSynchronization>() == 96);
 };
 struct Api {
+    share_objects: Option<sharing::ShareCall>,
     public: BTreeMap<Operation, RawCall>,
     mappings: Mutex<BTreeMap<usize, Weak<NativeRegion>>>,
     enumerate: Call<Enumeration>,
@@ -181,6 +184,7 @@ impl Api {
             }};
         }
         Some(Self {
+            share_objects: sharing::load(module),
             public,
             mappings: Mutex::default(),
             enumerate: symbol!("D3DKMTEnumAdapters3", Enumeration),
@@ -266,6 +270,7 @@ struct NativeSynchronization {
     kind: u32,
     flags: u32,
     event: Option<Arc<crate::fd::OwnedFd>>,
+    cpu: usize,
 }
 impl Synchronization for NativeSynchronization {
     fn monitored(&self) -> bool {
@@ -434,6 +439,24 @@ impl Drop for NativeContext {
     }
 }
 impl Device for NativeDevice {
+    fn open_shared_sync(
+        self: Arc<Self>,
+        object: Arc<dyn SharedObject>,
+        flags: u32,
+        affinity: u32,
+    ) -> Result<SyncInfo> {
+        sharing::open_sync(self, object, flags, affinity)
+    }
+    fn shared_resource_info(&self, object: Arc<dyn SharedObject>) -> Result<ResourceInfo> {
+        sharing::resource_info(self, object)
+    }
+    fn open_shared_resource(
+        self: Arc<Self>,
+        object: Arc<dyn SharedObject>,
+        count: u32,
+    ) -> Result<OpenedResource> {
+        sharing::open_resource(self, object, count)
+    }
     fn create_allocation(self: Arc<Self>, args: AllocationCreate) -> Result<AllocationCreated> {
         allocations::create(self, args)
     }
@@ -479,6 +502,11 @@ impl Device for NativeDevice {
             _ => return Err(1),
         }
         let value = status(unsafe { call(std::ptr::from_mut(&mut native).cast()) })?;
+        let (cpu, gpu) = match args.kind {
+            5 => (native.data[1] as usize, native.data[2]),
+            6 => (native.data[2] as usize, native.data[3]),
+            _ => (0, 0),
+        };
         let object = Arc::new(NativeSynchronization {
             handle: native.object,
             _device: self,
@@ -487,12 +515,8 @@ impl Device for NativeDevice {
             kind: args.kind,
             flags: args.flags,
             event,
+            cpu,
         });
-        let (cpu, gpu) = match args.kind {
-            5 => (native.data[1] as usize, native.data[2]),
-            6 => (native.data[2] as usize, native.data[3]),
-            _ => (0, 0),
-        };
         let memory = if cpu == 0 {
             None
         } else {
@@ -540,6 +564,7 @@ impl Device for NativeDevice {
             kind: 5,
             flags: 0,
             event: None,
+            cpu: args.cpu_address,
         });
         Ok(PagingQueueInfo {
             status: value,
@@ -695,6 +720,9 @@ fn own(info: Info) -> AdapterInfo {
     }
 }
 impl Backend for Native {
+    fn share(&self, source: ShareSource) -> Result<(u32, Arc<dyn SharedObject>)> {
+        sharing::share(source)
+    }
     fn gpu(&self, call: GpuCall) -> Result<GpuResult> {
         gpuva::execute(call)
     }

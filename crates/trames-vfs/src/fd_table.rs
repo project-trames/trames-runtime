@@ -710,6 +710,15 @@ impl SharedFd {
             _ => None,
         }
     }
+    pub(super) fn dxg_shared(&self) -> Option<Arc<dyn trames_platform::dxg::SharedObject>> {
+        if self.open.flags.get() & O_PATH != 0 {
+            return None;
+        }
+        match &self.open.control {
+            Some(events::SharedControl::DxgShared(object)) => Some(object.clone()),
+            _ => None,
+        }
+    }
     pub fn sync_file(&self) -> Option<Arc<sync_file::File>> {
         match &self.open.control {
             Some(events::SharedControl::Sync(file)) => Some(file.clone()),

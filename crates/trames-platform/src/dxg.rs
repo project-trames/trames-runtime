@@ -24,6 +24,24 @@ pub trait Adapter: Any + Send + Sync {
 }
 /// Retained native device lifetime; numeric host handles stay in the backend.
 pub trait Device: Any + Send + Sync {
+    fn open_shared_sync(
+        self: Arc<Self>,
+        _object: Arc<dyn SharedObject>,
+        _flags: u32,
+        _affinity: u32,
+    ) -> Result<SyncInfo> {
+        Err(1)
+    }
+    fn shared_resource_info(&self, _object: Arc<dyn SharedObject>) -> Result<ResourceInfo> {
+        Err(1)
+    }
+    fn open_shared_resource(
+        self: Arc<Self>,
+        _object: Arc<dyn SharedObject>,
+        _count: u32,
+    ) -> Result<OpenedResource> {
+        Err(1)
+    }
     fn create_allocation(self: Arc<Self>, _args: AllocationCreate) -> Result<AllocationCreated> {
         Err(1)
     }
@@ -65,8 +83,48 @@ pub struct HwQueueInfo {
     pub memory: Arc<dyn MappedMemory>,
     pub gpu_address: u64,
 }
-pub trait Resource: Any + Send + Sync {}
-pub trait Allocation: Any + Send + Sync {}
+pub trait Resource: Any + Send + Sync {
+    fn allows_append(&self) -> bool {
+        true
+    }
+}
+pub trait Allocation: Any + Send + Sync {
+    fn individually_destroyable(&self) -> bool {
+        true
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedKind {
+    Synchronization,
+    Resource,
+}
+pub trait SharedObject: Any + Send + Sync {
+    fn kind(&self) -> SharedKind;
+}
+pub enum ShareSource {
+    Synchronization(Arc<dyn Synchronization>),
+    Resource(Arc<dyn Resource>),
+}
+pub struct ResourceInfo {
+    pub status: u32,
+    pub runtime_size: u32,
+    pub resource_size: u32,
+    pub allocation_size: u32,
+    pub count: u32,
+}
+pub struct OpenedAllocation {
+    pub object: Arc<dyn Allocation>,
+    pub private_offset: usize,
+    pub private_size: usize,
+}
+pub struct OpenedResource {
+    pub status: u32,
+    pub resource: Arc<dyn Resource>,
+    pub allocations: Vec<OpenedAllocation>,
+    pub runtime: Vec<u8>,
+    pub private: Vec<u8>,
+    pub allocation_private: Vec<u8>,
+}
 /// Retained canonical CPU storage supplied to an actual native device.
 ///
 /// # Safety
@@ -305,6 +363,9 @@ pub struct AdapterInfo {
     pub present_move_regions: bool,
 }
 pub trait Backend: Send + Sync {
+    fn share(&self, _source: ShareSource) -> Result<(u32, Arc<dyn SharedObject>)> {
+        Err(1)
+    }
     fn gpu(&self, _call: GpuCall) -> Result<GpuResult> {
         Err(1)
     }

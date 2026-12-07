@@ -63,6 +63,7 @@ pub(super) fn create(
         kind: 5,
         flags: 0,
         event: None,
+        cpu: u64::from_le_bytes(data[32..40].try_into().unwrap()) as usize,
     });
     Ok(HwQueueInfo {
         status: value,

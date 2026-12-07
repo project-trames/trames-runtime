@@ -689,6 +689,7 @@ impl DirectFd {
                     | events::SharedControl::MountTree(_)
                     | events::SharedControl::FsContext(_)
                     | events::SharedControl::Landlock(_)
+                    | events::SharedControl::DxgShared(_)
                     | events::SharedControl::Bpf(_),
                 ) => return None,
                 Some(events::SharedControl::Pressure(file)) => ByteResource::Pressure(file.clone()),

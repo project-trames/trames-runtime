@@ -880,8 +880,8 @@
       "native_symbol": "D3DKMTShareObjects",
       "same_outer_size": null,
       "family": "nt-sharing",
-      "translation_requirement": "Typed retained NT-handle descriptor capability; ShareObjects uses a five-argument native function; translate resource/sync output graph and nested buffers.",
-      "implementation": "pending"
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 64,
@@ -896,8 +896,8 @@
       "native_symbol": "D3DKMTOpenSyncObjectFromNtHandle2",
       "same_outer_size": true,
       "family": "nt-sharing",
-      "translation_requirement": "Typed retained NT-handle descriptor capability; ShareObjects uses a five-argument native function; translate resource/sync output graph and nested buffers.",
-      "implementation": "pending"
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 65,
@@ -912,8 +912,8 @@
       "native_symbol": "D3DKMTQueryResourceInfoFromNtHandle",
       "same_outer_size": true,
       "family": "nt-sharing",
-      "translation_requirement": "Typed retained NT-handle descriptor capability; ShareObjects uses a five-argument native function; translate resource/sync output graph and nested buffers.",
-      "implementation": "pending"
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 66,
@@ -928,8 +928,8 @@
       "native_symbol": "D3DKMTOpenResourceFromNtHandle",
       "same_outer_size": true,
       "family": "nt-sharing",
-      "translation_requirement": "Typed retained NT-handle descriptor capability; ShareObjects uses a five-argument native function; translate resource/sync output graph and nested buffers.",
-      "implementation": "pending"
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 67,
@@ -1078,5 +1078,5 @@
   ],
   "inventory_scope": "All encoded requests in the pinned Linux UAPI; presence is not a support claim.",
   "verification_scope": "Native SDK outer-size comparison is static evidence only. Runtime effects, memory coherence and vendor compatibility require native acceptance.",
-  "implemented_request_count": 31
+  "implemented_request_count": 58
 }

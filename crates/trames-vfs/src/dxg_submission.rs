@@ -120,6 +120,7 @@ pub(super) fn prepare(
             owner: mapping,
             output: address.checked_add(32).ok_or(Errno(14))?,
             after,
+            whole: None,
         });
         return Ok(u64::from(status));
     }

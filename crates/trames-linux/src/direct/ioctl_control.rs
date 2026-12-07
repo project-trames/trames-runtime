@@ -447,7 +447,11 @@ impl IoctlControl {
         if value.is_ok() {
             match self.backend.take() {
                 Some(Backend::Sync { control, .. }) => return Step::Reply(control.finish()),
-                Some(Backend::Dxg { control, .. }) => control.finish(),
+                Some(Backend::Dxg { control, .. }) => {
+                    if let Err(error) = control.finish() {
+                        return Step::Reply(Err(error));
+                    }
+                }
                 Some(Backend::Userfault(control)) => {
                     let value = control.finish();
                     if value.is_err() {

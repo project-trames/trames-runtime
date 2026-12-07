@@ -20,6 +20,8 @@ mod allocations;
 mod gpuva;
 #[path = "dxg_events.rs"]
 mod notifications;
+#[path = "dxg_sharing.rs"]
+mod sharing;
 #[path = "dxg_submission.rs"]
 mod submission;
 pub use allocations::NativeProgress;
@@ -132,6 +134,7 @@ struct MappingImport {
     owner: Arc<OnceLock<Vec<MappingLease>>>,
     output: u64,
     after: Vec<(u64, Vec<u8>)>,
+    whole: Option<(u64, Vec<u8>, usize)>,
 }
 /// Retained by the original ioctl across real user-copy waits, not recomputed.
 pub struct Control {
@@ -145,6 +148,7 @@ pub struct Control {
     native_work: Option<allocations::CreateWork>,
     gpu_work: Option<gpuva::Work>,
     executor: Option<Arc<dyn trames_memory::SyncExecutor>>,
+    prepared_fd: Option<crate::PreparedDescriptor>,
 }
 impl Control {
     pub fn new(file: Arc<File>) -> Self {
@@ -159,10 +163,15 @@ impl Control {
             native_work: None,
             gpu_work: None,
             executor: crate::file_actor::sync_executor(),
+            prepared_fd: None,
         }
     }
-    pub fn finish(mut self) {
+    pub fn finish(mut self) -> Result<()> {
+        if let Some(fd) = self.prepared_fd.take() {
+            fd.publish()?;
+        }
         self.unpublished.clear();
+        Ok(())
     }
     pub fn with_factory(file: Arc<File>, factory: DescriptorFactory) -> Self {
         let mut control = Self::new(file);
@@ -264,10 +273,13 @@ impl Control {
                 )
                 .map_err(|_| Errno(12))?;
             import.owner.set(vec![lease]).map_err(|_| Errno(22))?;
-            output.push_scalar(
-                import.output,
-                &(address + native.offset() as u64).to_le_bytes(),
-            );
+            let value = (address + native.offset() as u64).to_le_bytes();
+            if let Some((address, mut bytes, at)) = import.whole {
+                bytes[at..at + 8].copy_from_slice(&value);
+                output.push(address, bytes);
+            } else {
+                output.push_scalar(import.output, &value);
+            }
             for (address, bytes) in import.after {
                 output.push(address, bytes);
             }
@@ -368,6 +380,7 @@ impl Control {
             owner: mapping,
             output,
             after: Vec::new(),
+            whole: None,
         });
         Ok((queue, fence))
     }
@@ -408,6 +421,7 @@ impl Control {
                 owner: mapping.unwrap(),
                 output,
                 after: Vec::new(),
+                whole: None,
             });
         }
         Ok(id)
@@ -523,6 +537,9 @@ impl File {
         };
         if allocations::handles(operation) {
             return allocations::prepare(self, control, operation, address, memory, output);
+        }
+        if sharing::handles(operation) {
+            return sharing::prepare(self, control, operation, address, memory, output);
         }
         if submission::handles(operation) {
             return submission::prepare(self, control, operation, address, memory, output);
@@ -1066,7 +1083,7 @@ impl File {
             result = status;
         }
         output.progress(memory).map_err(|_| Errno(14))?;
-        control.finish();
+        control.finish()?;
         Ok(result)
     }
 }

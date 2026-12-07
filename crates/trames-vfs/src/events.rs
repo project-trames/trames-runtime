@@ -7,6 +7,7 @@ pub(super) enum Anonymous {
     Userfault(Arc<trames_memory::userfault::UserfaultFile>),
     Perf(Arc<perf::Event>),
     Landlock(Arc<landlock::Ruleset>),
+    DxgShared(Arc<dyn trames_platform::dxg::SharedObject>),
     Pid(Arc<PidFd>),
     FsContext(Arc<mounts::fd::FsContext>),
     Sync(Arc<sync_file::File>),
@@ -45,6 +46,7 @@ impl SignalMask {
     }
 }
 pub(super) enum SharedControl {
+    DxgShared(Arc<dyn trames_platform::dxg::SharedObject>),
     Pressure(Arc<pressure::PressureFile>),
     Userfault(Arc<trames_memory::userfault::UserfaultFile>),
     Perf(Arc<perf::Event>),
@@ -74,6 +76,7 @@ impl SharedControl {
             Anonymous::Userfault(file) => Self::Userfault(file.clone()),
             Anonymous::Perf(event) => Self::Perf(event.clone()),
             Anonymous::Landlock(ruleset) => Self::Landlock(ruleset.clone()),
+            Anonymous::DxgShared(object) => Self::DxgShared(object.clone()),
             Anonymous::Pid(pid) => Self::Pid(pid.clone()),
             Anonymous::FsContext(ctx) => Self::FsContext(ctx.clone()),
             Anonymous::Sync(file) => Self::Sync(file.clone()),
@@ -91,6 +94,7 @@ impl SharedControl {
             Self::Userfault(file) => Anonymous::Userfault(file.clone()),
             Self::Perf(event) => Anonymous::Perf(event.clone()),
             Self::Landlock(ruleset) => Anonymous::Landlock(ruleset.clone()),
+            Self::DxgShared(object) => Anonymous::DxgShared(object.clone()),
             Self::Pid(pid) => Anonymous::Pid(pid.clone()),
             Self::MountTree(_) => return None,
             Self::FsContext(ctx) => Anonymous::FsContext(ctx.clone()),
@@ -167,6 +171,10 @@ impl Anonymous {
             Self::Userfault(_) => b"anon_inode:[userfaultfd]",
             Self::Perf(_) => b"anon_inode:[perf_event]",
             Self::Landlock(_) => b"anon_inode:[landlock-ruleset]",
+            Self::DxgShared(object) => match object.kind() {
+                trames_platform::dxg::SharedKind::Synchronization => b"anon_inode:dxgsyncobj",
+                trames_platform::dxg::SharedKind::Resource => b"anon_inode:dxgresource",
+            },
             Self::Pid(_) => b"anon_inode:[pidfd]",
             Self::FsContext(_) => b"anon_inode:[fscontext]",
             Self::Sync(_) => b"anon_inode:[sync_file]",
@@ -198,7 +206,7 @@ impl Anonymous {
                     0
                 }
             }
-            Self::Landlock(_) => events & 0x145,
+            Self::Landlock(_) | Self::DxgShared(_) => events & 0x145,
             Self::FsContext(_) | Self::Bpf(_) => 0,
             Self::Inotify(i) => {
                 if i.queue.available() != 0 {
@@ -259,6 +267,7 @@ impl Anonymous {
             Self::Event(counter) => counter.read(count),
             Self::Timer(timer) => timer.read(count),
             Self::Landlock(_)
+            | Self::DxgShared(_)
             | Self::Pid(_)
             | Self::FsContext(_)
             | Self::Sync(_)
@@ -802,7 +811,10 @@ mod timer_index_tests {
 pub(super) fn anonymous_descriptor(id: u64, flags: u32, anonymous: Anonymous) -> Descriptor {
     let access = if matches!(
         anonymous,
-        Anonymous::Userfault(_) | Anonymous::Inotify(_) | Anonymous::FsContext(_)
+        Anonymous::Userfault(_)
+            | Anonymous::Inotify(_)
+            | Anonymous::FsContext(_)
+            | Anonymous::DxgShared(_)
     ) {
         0
     } else {

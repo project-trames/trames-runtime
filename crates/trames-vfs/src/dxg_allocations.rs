@@ -235,9 +235,10 @@ pub(super) fn prepare(
         if flags & ((1 << 3) | (1 << 17)) != 0 {
             return Err(Errno(22));
         }
-        if flags & (1 << 1) != 0 {
-            // Shared-resource export/import requires the separate NT-handle
-            // translation; a resource ID cannot stand in for a sharing token.
+        if flags & (1 << 1) != 0 && flags & 0x41 != 0x41 {
+            return Err(Errno(22));
+        }
+        if flags & (1 << 7) != 0 {
             return Err(Errno(1));
         }
         let runtime = bytes(memory, u64_at(&args, 16), u32_at(&args, 24))?;
@@ -275,7 +276,11 @@ pub(super) fn prepare(
         let parent = if resource_id == 0 {
             None
         } else {
-            Some(resource(control, device_id, resource_id)?)
+            let parent = resource(control, device_id, resource_id)?;
+            if !parent.allows_append() {
+                return Err(Errno(1));
+            }
+            Some(parent)
         };
         let mut inputs = Vec::with_capacity(count);
         let mut sysmem = Vec::with_capacity(count);
@@ -350,7 +355,9 @@ pub(super) fn prepare(
             let handles = read_u32s(memory, u64_at(&args, 8), count)?;
             let mut unique = std::collections::BTreeSet::new();
             for handle in &handles {
-                allocation(control, device_id, *handle)?;
+                if !allocation(control, device_id, *handle)?.individually_destroyable() {
+                    return Err(Errno(22));
+                }
                 if !unique.insert(*handle) {
                     return Err(Errno(22));
                 }

@@ -41,13 +41,24 @@ struct MockDevice {
 }
 struct MockResource {
     _device: Arc<MockDevice>,
+    shared: bool,
+    pin: Option<Arc<dyn trames_platform::dxg::Sysmem>>,
+    _origin: Option<Arc<dyn trames_platform::dxg::SharedObject>>,
 }
-impl Resource for MockResource {}
+impl Resource for MockResource {
+    fn allows_append(&self) -> bool {
+        !self.shared
+    }
+}
 struct MockAllocation {
     _resource: Arc<MockResource>,
     _pin: Arc<dyn trames_platform::dxg::Sysmem>,
 }
-impl Allocation for MockAllocation {}
+impl Allocation for MockAllocation {
+    fn individually_destroyable(&self) -> bool {
+        !self._resource.shared
+    }
+}
 struct MockContext {
     _device: Arc<MockDevice>,
 }
@@ -59,16 +70,57 @@ struct MockHwFence(Arc<MockHwQueue>);
 impl Synchronization for MockHwFence {}
 struct MockQueue {
     _device: Arc<MockDevice>,
+    page: Arc<FencePage>,
 }
 impl PagingQueue for MockQueue {}
 struct MockFence {
     _queue: Arc<MockQueue>,
 }
 impl Synchronization for MockFence {}
+enum MockShared {
+    Sync(Arc<dyn Synchronization>),
+    Resource(Arc<dyn Resource>),
+}
+impl trames_platform::dxg::SharedObject for MockShared {
+    fn kind(&self) -> trames_platform::dxg::SharedKind {
+        match self {
+            Self::Sync(_) => trames_platform::dxg::SharedKind::Synchronization,
+            Self::Resource(_) => trames_platform::dxg::SharedKind::Resource,
+        }
+    }
+}
+struct MockOpenedFence {
+    _device: Arc<MockDevice>,
+    _origin: Arc<MockShared>,
+}
+impl Synchronization for MockOpenedFence {}
+struct NtBackend {
+    adapters: Arc<AtomicUsize>,
+    shares: Arc<AtomicUsize>,
+}
+impl Backend for NtBackend {
+    fn open(&self, luid: u64) -> trames_platform::dxg::Result<AdapterInfo> {
+        MockBackend(self.adapters.clone()).open(luid)
+    }
+    fn enumerate(&self, filter: u64) -> trames_platform::dxg::Result<Vec<AdapterInfo>> {
+        MockBackend(self.adapters.clone()).enumerate(filter)
+    }
+    fn share(
+        &self,
+        source: trames_platform::dxg::ShareSource,
+    ) -> trames_platform::dxg::Result<(u32, Arc<dyn trames_platform::dxg::SharedObject>)> {
+        self.shares.fetch_add(1, Relaxed);
+        let source = match source {
+            trames_platform::dxg::ShareSource::Synchronization(source) => MockShared::Sync(source),
+            trames_platform::dxg::ShareSource::Resource(source) => MockShared::Resource(source),
+        };
+        Ok((0x103, Arc::new(source)))
+    }
+}
 #[repr(align(4096))]
 struct FencePage([u64; 512]);
 struct MockMapping {
-    page: Box<FencePage>,
+    page: Arc<FencePage>,
     _queue: Arc<dyn Send + Sync>,
 }
 // SAFETY: this test provider owns one complete, stable initialized page until
@@ -108,7 +160,7 @@ impl Context for MockContext {
             queue: queue.clone(),
             fence: Arc::new(MockHwFence(queue.clone())),
             memory: Arc::new(MockMapping {
-                page,
+                page: Arc::from(page),
                 _queue: queue,
             }),
             gpu_address: 0x88776655,
@@ -116,18 +168,107 @@ impl Context for MockContext {
     }
 }
 impl Device for MockDevice {
+    fn open_shared_sync(
+        self: Arc<Self>,
+        object: Arc<dyn trames_platform::dxg::SharedObject>,
+        flags: u32,
+        affinity: u32,
+    ) -> trames_platform::dxg::Result<trames_platform::dxg::SyncInfo> {
+        assert_eq!((flags, affinity), (0, 1));
+        let object = (object as Arc<dyn std::any::Any + Send + Sync>)
+            .downcast::<MockShared>()
+            .map_err(|_| 22u32)?;
+        let MockShared::Sync(source) = &*object else {
+            return Err(22);
+        };
+        let source = (&**source as &dyn std::any::Any)
+            .downcast_ref::<MockFence>()
+            .ok_or(22u32)?;
+        let page = source._queue.page.clone();
+        let fence = Arc::new(MockOpenedFence {
+            _device: self,
+            _origin: object,
+        });
+        Ok(trames_platform::dxg::SyncInfo {
+            status: 0x103,
+            object: fence.clone(),
+            memory: Some(Arc::new(MockMapping {
+                page,
+                _queue: fence,
+            })),
+            gpu_address: 0x12345678,
+            shared: false,
+        })
+    }
+    fn shared_resource_info(
+        &self,
+        object: Arc<dyn trames_platform::dxg::SharedObject>,
+    ) -> trames_platform::dxg::Result<trames_platform::dxg::ResourceInfo> {
+        assert_eq!(object.kind(), trames_platform::dxg::SharedKind::Resource);
+        Ok(trames_platform::dxg::ResourceInfo {
+            status: 0x103,
+            runtime_size: 0,
+            resource_size: 0,
+            allocation_size: 8,
+            count: 1,
+        })
+    }
+    fn open_shared_resource(
+        self: Arc<Self>,
+        object: Arc<dyn trames_platform::dxg::SharedObject>,
+        count: u32,
+    ) -> trames_platform::dxg::Result<trames_platform::dxg::OpenedResource> {
+        assert_eq!(count, 1);
+        let object = (object as Arc<dyn std::any::Any + Send + Sync>)
+            .downcast::<MockShared>()
+            .map_err(|_| 22u32)?;
+        let MockShared::Resource(source) = &*object else {
+            return Err(22);
+        };
+        let source = (&**source as &dyn std::any::Any)
+            .downcast_ref::<MockResource>()
+            .ok_or(22u32)?;
+        let pin = source.pin.as_ref().unwrap().clone();
+        let resource = Arc::new(MockResource {
+            _device: self,
+            shared: true,
+            pin: None,
+            _origin: Some(object),
+        });
+        Ok(trames_platform::dxg::OpenedResource {
+            status: 0x103,
+            resource: resource.clone(),
+            allocations: vec![trames_platform::dxg::OpenedAllocation {
+                object: Arc::new(MockAllocation {
+                    _resource: resource,
+                    _pin: pin,
+                }),
+                private_offset: 0,
+                private_size: 8,
+            }],
+            runtime: Vec::new(),
+            private: Vec::new(),
+            allocation_private: b"metadata".to_vec(),
+        })
+    }
     fn create_allocation(
         self: Arc<Self>,
         mut args: trames_platform::dxg::AllocationCreate,
     ) -> trames_platform::dxg::Result<trames_platform::dxg::AllocationCreated> {
         assert_eq!(args.standard.as_ref().unwrap().size, 4096);
-        assert_eq!(args.flags, 0x10021);
+        assert!(matches!(args.flags, 0x10021 | 0x10063));
         assert_eq!(args.inputs.len(), 1);
         let pin = args.inputs.pop().unwrap().sysmem.unwrap();
         assert_eq!(pin.length(), 4096);
         assert_eq!(unsafe { pin.pointer().cast::<u64>().read_volatile() }, 7);
         self.creates.fetch_add(1, Relaxed);
-        let resource = Arc::new(MockResource { _device: self });
+        let shared = args.flags & 2 != 0;
+        let resource = Arc::new(MockResource {
+            _device: self,
+            shared,
+            pin: shared.then(|| pin.clone()),
+            _origin: None,
+        });
         Ok(trames_platform::dxg::AllocationCreated {
             status: 0x103,
             resource: Some(resource.clone()),
@@ -147,9 +288,13 @@ impl Device for MockDevice {
         physical: u32,
     ) -> trames_platform::dxg::Result<PagingQueueInfo> {
         assert_eq!((priority, physical), (0, 0));
-        let queue = Arc::new(MockQueue { _device: self });
         let mut page = Box::new(FencePage([0; 512]));
         page.0[1] = 0x1234;
+        let page: Arc<FencePage> = Arc::from(page);
+        let queue = Arc::new(MockQueue {
+            _device: self,
+            page: page.clone(),
+        });
         Ok(PagingQueueInfo {
             status: 0x103,
             queue: queue.clone(),
@@ -216,7 +361,7 @@ fn paging_fence_mapping_uses_guest_va_and_keeps_bytes_until_original_mm_cleanup(
         assert!(memory.write(cpu, &[1]).is_err());
         file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
         if publish {
-            control.finish();
+            control.finish().unwrap();
         } else {
             drop(control);
         }
@@ -301,7 +446,7 @@ fn context_copyout_rollback_and_parent_destruction_release_native_objects() {
         assert_eq!(memory.read_array::<16>(0x1400).unwrap(), [0; 16]);
         if publish {
             output.progress(&mut memory).unwrap();
-            control.finish();
+            control.finish().unwrap();
             assert_eq!(memory.read_array::<16>(0x1400).unwrap(), [0xa7; 16]);
             assert_eq!(
                 file.ioctl(1, DESTROY_DEVICE, 0x1220, &mut memory),
@@ -348,7 +493,7 @@ fn native_device_retains_adapter_and_cancelled_creation_releases_both() {
         assert_eq!(count.load(Relaxed), 1);
         if publish {
             output.progress(&mut memory).unwrap();
-            control.finish();
+            control.finish().unwrap();
             assert_eq!(memory.read_array::<8>(0x1110).unwrap(), [0xcc; 8]);
             assert_eq!(file.ioctl(1, CLOSE, 0x110c, &mut memory), Err(Errno(22)));
             file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
@@ -623,7 +768,7 @@ fn allocation_pins_original_input_once_and_cancels_unpublished_resource_graph() 
         assert_eq!(original.read_array::<8>(0).unwrap(), 7u64.to_le_bytes());
         if publish {
             output.progress(&mut memory).unwrap();
-            control.finish();
+            control.finish().unwrap();
             assert_eq!(memory.read_array::<4>(0x1500).unwrap(), [0xff; 4]);
             assert_eq!(
                 memory.read_array::<4>(0x1508).unwrap(),
@@ -689,6 +834,345 @@ fn prepare_test_context(file: &Arc<File>, memory: &mut Memory) -> (u32, u32) {
     )
 }
 
+fn nt_setup() -> (
+    Vfs,
+    Arc<File>,
+    u32,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Memory,
+    u32,
+) {
+    let adapters = Arc::new(AtomicUsize::new(0));
+    let shares = Arc::new(AtomicUsize::new(0));
+    let mut vfs = Vfs::default();
+    vfs.set_runtime_info(1, RuntimeInfo::default());
+    vfs.enable_dxg(Arc::new(NtBackend {
+        adapters: adapters.clone(),
+        shares: shares.clone(),
+    }))
+    .unwrap();
+    let fd = vfs.open_at(-100, b"/dev/dxg", 0, 0).unwrap();
+    let file = file(&vfs, fd);
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let (device, _) = prepare_test_context(&file, &mut memory);
+    (vfs, file, fd, adapters, shares, memory, device)
+}
+fn nt_control(
+    file: &Arc<File>,
+    factory: &DescriptorFactory,
+    operation: Operation,
+    address: u64,
+    memory: &mut Memory,
+) -> Result<u64> {
+    let mut control = Control::with_factory(file.clone(), factory.clone());
+    let mut output = CopiedOutput::default();
+    let status = file.prepare_ioctl(
+        &mut control,
+        1,
+        operation as u32,
+        address,
+        memory,
+        &mut output,
+    )?;
+    if control.has_mapping_work() {
+        assert!(control.apply_mappings(memory, &mut output)?);
+    }
+    output.progress(memory).map_err(|_| Errno(14))?;
+    control.finish()?;
+    Ok(status)
+}
+fn nt_peer(file: &Arc<File>, memory: &mut Memory) -> u32 {
+    let mut args = [0; 64];
+    args[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+    memory.write(0x1800, &args).unwrap();
+    file.ioctl(1, CREATE_DEVICE, 0x1800, memory).unwrap();
+    u32::from_le_bytes(memory.read_array::<4>(0x180c).unwrap())
+}
+fn nt_share_args(memory: &mut Memory, handle: u32, output: u64) {
+    memory.write(0x1680, &handle.to_le_bytes()).unwrap();
+    let mut args = [0; 40];
+    args[..4].copy_from_slice(&1u32.to_le_bytes());
+    args[8..16].copy_from_slice(&0x1680u64.to_le_bytes());
+    args[16..24].copy_from_slice(&0xfeedfaceu64.to_le_bytes()); // Linux ignores attributes.
+    args[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    args[32..40].copy_from_slice(&output.to_le_bytes());
+    memory.write(0x1600, &args).unwrap();
+}
+
+#[test]
+fn nt_share_reserves_before_effect_and_keeps_original_ofd_across_fault_cancel_dup_and_reuse() {
+    for publish in [false, true] {
+        let (mut vfs, file, fd, adapters, shares, mut memory, device) = nt_setup();
+        let peer = nt_peer(&file, &mut memory);
+        let mut paging = [0; 32];
+        paging[..4].copy_from_slice(&device.to_le_bytes());
+        memory.write(0x1400, &paging).unwrap();
+        file.ioctl(1, Operation::CreatePagingQueue as u32, 0x1400, &mut memory)
+            .unwrap();
+        let fence = u32::from_le_bytes(memory.read_array::<4>(0x140c).unwrap());
+        nt_share_args(&mut memory, fence, 0x3000);
+        vfs.set_descriptor_limit(fd + 1);
+        let mut denied = Control::with_factory(file.clone(), vfs.descriptor_factory());
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut denied,
+                1,
+                Operation::ShareObjectsInternal as u32,
+                0x1600,
+                &memory,
+                &mut CopiedOutput::default()
+            ),
+            Err(Errno(24))
+        );
+        assert_eq!(shares.load(Relaxed), 0);
+        drop(denied);
+        vfs.set_descriptor_limit(4096);
+        let mut control = Control::with_factory(file.clone(), vfs.descriptor_factory());
+        let mut output = CopiedOutput::default();
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut control,
+                1,
+                Operation::ShareObjectsInternal as u32,
+                0x1600,
+                &memory,
+                &mut output
+            ),
+            Ok(0x103)
+        );
+        let reserved = control.prepared_fd.as_ref().unwrap().reservation.number();
+        assert!(vfs.descriptor_control(reserved).is_err());
+        assert!(output.progress(&mut memory).is_err());
+        let competing = vfs.eventfd(0, 0).unwrap();
+        assert_ne!(competing, reserved);
+        vfs.close(competing).unwrap();
+        if publish {
+            memory.write(0x1620, &0x3100u64.to_le_bytes()).unwrap();
+            memory.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+            output.progress(&mut memory).unwrap();
+            assert_eq!(
+                memory.read_array::<8>(0x3000).unwrap(),
+                u64::from(reserved).to_le_bytes()
+            );
+            assert_eq!(memory.read_array::<8>(0x3100).unwrap(), [0; 8]);
+            control.finish().unwrap();
+            assert!(vfs.fd_flags_snapshot().get(reserved).unwrap() & O_CLOEXEC != 0);
+            let duplicate = vfs.dup(reserved, 0, false).unwrap();
+            let mut open = [0; 88];
+            open[..8].copy_from_slice(&u64::from(duplicate).to_le_bytes());
+            open[8..12].copy_from_slice(&peer.to_le_bytes());
+            open[40..44].copy_from_slice(&1u32.to_le_bytes());
+            open[80..88].copy_from_slice(&0x1122334455667788u64.to_le_bytes());
+            memory.write(0x1500, &open).unwrap();
+            let mut imported = Control::with_factory(file.clone(), vfs.descriptor_factory());
+            let mut result = CopiedOutput::default();
+            assert_eq!(
+                file.prepare_ioctl(
+                    &mut imported,
+                    1,
+                    Operation::OpenSyncObjectFromNtHandle2 as u32,
+                    0x1500,
+                    &memory,
+                    &mut result
+                ),
+                Ok(0x103)
+            );
+            vfs.close(reserved).unwrap();
+            vfs.close(duplicate).unwrap();
+            assert_eq!(vfs.eventfd(99, 0).unwrap(), reserved);
+            memory.write(0x1500, &[0xff; 88]).unwrap();
+            assert!(imported.apply_mappings(&mut memory, &mut result).unwrap());
+            result.progress(&mut memory).unwrap();
+            imported.finish().unwrap();
+            assert_eq!(
+                memory.read_array::<8>(0x1500).unwrap(),
+                u64::from(duplicate).to_le_bytes()
+            );
+            assert_eq!(
+                memory.read_array::<8>(0x1550).unwrap(),
+                0x1122334455667788u64.to_le_bytes()
+            );
+            let cpu = u64::from_le_bytes(memory.read_array::<8>(0x1518).unwrap());
+            assert_eq!(
+                memory.read_array::<8>(cpu).unwrap(),
+                0x1234u64.to_le_bytes()
+            );
+            memory.write(0x1690, &device.to_le_bytes()).unwrap();
+            file.ioctl(1, DESTROY_DEVICE, 0x1690, &mut memory).unwrap();
+            assert_eq!(
+                memory.read_array::<8>(cpu).unwrap(),
+                0x1234u64.to_le_bytes()
+            );
+            assert_eq!(vfs.read(reserved, 8).unwrap(), 99u64.to_le_bytes());
+        } else {
+            drop(control);
+            assert_eq!(vfs.eventfd(7, 0).unwrap(), reserved);
+            memory.write(0x1690, &device.to_le_bytes()).unwrap();
+            file.ioctl(1, DESTROY_DEVICE, 0x1690, &mut memory).unwrap();
+        }
+        assert_eq!(shares.load(Relaxed), 1);
+        file.ioctl(1, DESTROY_DEVICE, 0x180c, &mut memory).unwrap();
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        memory.reap_mapping_cleanup().unwrap();
+        assert_eq!(adapters.load(Relaxed), 0);
+    }
+}
+
+#[test]
+fn nt_resource_import_preserves_original_pin_and_ordered_copyout_after_source_close_and_unmap() {
+    for publish in [false, true] {
+        let (mut vfs, file, _, adapters, shares, mut memory, device) = nt_setup();
+        let peer = nt_peer(&file, &mut memory);
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x2000, &7u64.to_le_bytes()).unwrap();
+        let mut standard = [0; 24];
+        standard[..4].copy_from_slice(&1u32.to_le_bytes());
+        standard[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        memory.write(0x1300, &standard).unwrap();
+        let mut allocation = [0; 96];
+        allocation[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        memory.write(0x1400, &allocation).unwrap();
+        let mut create = [0; 72];
+        create[..4].copy_from_slice(&device.to_le_bytes());
+        create[32..40].copy_from_slice(&0x1300u64.to_le_bytes());
+        create[44..48].copy_from_slice(&1u32.to_le_bytes());
+        create[48..56].copy_from_slice(&0x1400u64.to_le_bytes());
+        create[56..60].copy_from_slice(&0x10063u32.to_le_bytes());
+        memory.write(0x1500, &create).unwrap();
+        file.ioctl(1, Operation::CreateAllocation2 as u32, 0x1500, &mut memory)
+            .unwrap();
+        let resource = u32::from_le_bytes(memory.read_array::<4>(0x1504).unwrap());
+        let weak = match file.objects.lock().unwrap().get(&resource).unwrap() {
+            Object::Resource { native, .. } => Arc::downgrade(
+                (&**native as &dyn std::any::Any)
+                    .downcast_ref::<MockResource>()
+                    .unwrap()
+                    .pin
+                    .as_ref()
+                    .unwrap(),
+            ),
+            _ => unreachable!(),
+        };
+        nt_share_args(&mut memory, resource, 0x1700);
+        let factory = vfs.descriptor_factory();
+        assert_eq!(
+            nt_control(
+                &file,
+                &factory,
+                Operation::ShareObjectsInternal,
+                0x1600,
+                &mut memory
+            ),
+            Ok(0x103)
+        );
+        let shared = u64::from_le_bytes(memory.read_array::<8>(0x1700).unwrap()) as u32;
+        let mut query = [0; 40];
+        query[..4].copy_from_slice(&peer.to_le_bytes());
+        query[8..16].copy_from_slice(&u64::from(shared).to_le_bytes());
+        query[16..24].copy_from_slice(&0xdead0000u64.to_le_bytes());
+        memory.write(0x1900, &query).unwrap();
+        assert_eq!(
+            nt_control(
+                &file,
+                &factory,
+                Operation::QueryResourceInfoFromNtHandle,
+                0x1900,
+                &mut memory
+            ),
+            Ok(0x103)
+        );
+        assert_eq!(
+            memory.read_array::<8>(0x1910).unwrap(),
+            0xdead0000u64.to_le_bytes()
+        );
+        assert_eq!(memory.read_array::<4>(0x191c).unwrap(), 8u32.to_le_bytes());
+        let mut open = [0; 104];
+        open[..4].copy_from_slice(&peer.to_le_bytes());
+        open[8..16].copy_from_slice(&u64::from(shared).to_le_bytes());
+        open[16..20].copy_from_slice(&1u32.to_le_bytes());
+        open[24..32].copy_from_slice(&0x3000u64.to_le_bytes());
+        open[64..68].copy_from_slice(&16u32.to_le_bytes());
+        open[72..80].copy_from_slice(&0x4000u64.to_le_bytes());
+        open[84..88].copy_from_slice(&0xaabbccddu32.to_le_bytes());
+        memory.write(0x1a00, &open).unwrap();
+        memory.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut control = Control::with_factory(file.clone(), factory);
+        let mut output = CopiedOutput::default();
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut control,
+                1,
+                Operation::OpenResourceFromNtHandle as u32,
+                0x1a00,
+                &memory,
+                &mut output
+            ),
+            Ok(0x103)
+        );
+        assert!(output.progress(&mut memory).is_err());
+        assert_eq!(memory.read_array::<8>(0x4000).unwrap(), *b"metadata");
+        memory.write(0x4000, b"changed!").unwrap();
+        vfs.close(shared).unwrap();
+        assert_eq!(vfs.eventfd(99, 0).unwrap(), shared);
+        memory.write(0x1690, &device.to_le_bytes()).unwrap();
+        file.ioctl(1, DESTROY_DEVICE, 0x1690, &mut memory).unwrap();
+        memory.unmap(0x2000, PAGE_SIZE).unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x2000, &99u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            unsafe {
+                weak.upgrade()
+                    .unwrap()
+                    .pointer()
+                    .cast::<u64>()
+                    .read_volatile()
+            },
+            7
+        );
+        if publish {
+            memory.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+            output.progress(&mut memory).unwrap();
+            control.finish().unwrap();
+            assert_eq!(memory.read_array::<8>(0x4000).unwrap(), *b"changed!");
+            assert_eq!(
+                memory.read_array::<8>(0x3008).unwrap(),
+                0x4000u64.to_le_bytes()
+            );
+            assert_eq!(memory.read_array::<4>(0x3010).unwrap(), 8u32.to_le_bytes());
+            assert_eq!(memory.read_array::<8>(0x3018).unwrap(), [0; 8]);
+            assert_eq!(memory.read_array::<4>(0x1a40).unwrap(), 8u32.to_le_bytes());
+            assert_eq!(
+                memory.read_array::<4>(0x1a54).unwrap(),
+                0xaabbccddu32.to_le_bytes()
+            );
+            let mut destroy = [0; 24];
+            destroy[..4].copy_from_slice(&peer.to_le_bytes());
+            destroy[8..16].copy_from_slice(&0x3000u64.to_le_bytes());
+            destroy[16..20].copy_from_slice(&1u32.to_le_bytes());
+            memory.write(0x1b00, &destroy).unwrap();
+            assert_eq!(
+                file.ioctl(1, Operation::DestroyAllocation2 as u32, 0x1b00, &mut memory),
+                Err(Errno(22))
+            );
+            destroy[4..8].copy_from_slice(&memory.read_array::<4>(0x1a50).unwrap());
+            destroy[16..20].fill(0);
+            memory.write(0x1b00, &destroy).unwrap();
+            file.ioctl(1, Operation::DestroyAllocation2 as u32, 0x1b00, &mut memory)
+                .unwrap();
+        } else {
+            drop(control);
+        }
+        assert!(weak.upgrade().is_none());
+        assert_eq!(memory.read_array::<8>(0x2000).unwrap(), 99u64.to_le_bytes());
+        assert_eq!(shares.load(Relaxed), 1);
+        file.ioctl(1, DESTROY_DEVICE, 0x180c, &mut memory).unwrap();
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        assert_eq!(adapters.load(Relaxed), 0);
+    }
+}
+
 #[test]
 fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
     for publish in [false, true] {
@@ -745,7 +1229,7 @@ fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
             memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
             output.progress(&mut memory).unwrap();
             assert_eq!(memory.read_array::<8>(0x2000).unwrap(), *b"returned");
-            control.finish();
+            control.finish().unwrap();
         } else {
             drop(control);
         }
@@ -873,7 +1357,7 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
             sysmem: None,
         })
         .unwrap();
-    registration.finish();
+    registration.finish().unwrap();
     memory.write(0x1800, b"private").unwrap();
     memory.write(0x1810, &allocation.to_le_bytes()).unwrap();
     memory.write(0x1814, &allocation.to_le_bytes()).unwrap();
@@ -967,7 +1451,7 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
             }
         );
         assert_eq!(control.progress_device(&mut output), Ok(None));
-        control.finish();
+        control.finish().unwrap();
     }
     assert_eq!(calls.load(Relaxed), 4);
     memory.reap_mapping_cleanup().unwrap();
@@ -1100,7 +1584,7 @@ fn queued_gpu_transaction_keeps_original_adapter_and_fd_and_cleans_cancelled_res
             assert_eq!(control.progress_device(&mut output).unwrap(), Some(0x103));
             assert_eq!(control.progress_device(&mut output).unwrap(), None);
             output.progress(&mut memory).unwrap();
-            control.finish();
+            control.finish().unwrap();
             assert_eq!(
                 memory.read_array::<8>(0x1338).unwrap(),
                 0x1234_0000u64.to_le_bytes()

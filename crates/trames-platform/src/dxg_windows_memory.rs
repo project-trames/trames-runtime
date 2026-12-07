@@ -6,15 +6,30 @@ use super::*;
 pub(super) struct NativeResource {
     pub(super) handle: u32,
     pub(super) device: Arc<NativeDevice>,
+    pub(super) shared: Option<SharedBacking>,
+    pub(super) origin: Option<Arc<dyn SharedObject>>,
 }
-impl Resource for NativeResource {}
+pub(super) struct SharedBacking {
+    pub(super) sizes: Vec<u64>,
+    pub(super) pins: Vec<Arc<dyn Sysmem>>,
+}
+impl Resource for NativeResource {
+    // Shared standard heaps are immutable allocation sets in this admission.
+    fn allows_append(&self) -> bool {
+        self.shared.is_none()
+    }
+}
 pub(super) struct NativeAllocation {
     pub(super) handle: u32,
     pub(super) resource: Arc<NativeResource>,
     pub(super) size: u64,
-    pin: Option<Arc<dyn Sysmem>>,
+    pub(super) pin: Option<Arc<dyn Sysmem>>,
 }
-impl Allocation for NativeAllocation {}
+impl Allocation for NativeAllocation {
+    fn individually_destroyable(&self) -> bool {
+        self.resource.shared.is_none()
+    }
+}
 #[repr(C)]
 #[derive(Default)]
 struct Destroy {
@@ -44,6 +59,9 @@ fn destroy(device: u32, resource: u32, handles: &[u32]) -> Result<u32> {
 }
 impl Drop for NativeAllocation {
     fn drop(&mut self) {
+        if self.resource.shared.is_some() {
+            return;
+        }
         if destroy(self.resource.device.handle, 0, &[self.handle]).is_err() {
             // Failed native retirement must never release memory still visible
             // to a device. Retain the original pin/device group in that case.
@@ -54,6 +72,12 @@ impl Drop for NativeAllocation {
 impl Drop for NativeResource {
     fn drop(&mut self) {
         if self.handle != 0 && destroy(self.device.handle, self.handle, &[]).is_err() {
+            if let Some(state) = &mut self.shared {
+                std::mem::forget(std::mem::take(&mut state.pins));
+            }
+            if let Some(origin) = self.origin.take() {
+                std::mem::forget(origin);
+            }
             std::mem::forget(self.device.clone());
         }
     }
@@ -111,8 +135,11 @@ pub(super) fn create(
     {
         return Err(22);
     }
-    if input.flags & (1 << 1) != 0 {
-        return Err(1); // Requires the distinct typed NT-sharing boundary.
+    if input.flags & (1 << 1) != 0 && input.flags & 0x41 != 0x41 {
+        return Err(22);
+    }
+    if input.flags & (1 << 7) != 0 {
+        return Err(1); // Keyed-mutex sharing is separate.
     }
     // Public outer translation is complete. Vendor-private nested authority
     // requires an admitted vendor schema, just as for context/query payloads.
@@ -156,6 +183,9 @@ pub(super) fn create(
         .is_some_and(|r| r.device.handle != device.handle)
     {
         return Err(22);
+    }
+    if previous.as_ref().is_some_and(|r| r.shared.is_some()) {
+        return Err(1);
     }
     let mut infos: Vec<_> = input
         .inputs
@@ -212,17 +242,32 @@ pub(super) fn create(
         Arc::new(NativeResource {
             handle: args.resource,
             device,
+            shared: (input.flags & (1 << 1) != 0).then(|| SharedBacking {
+                sizes: vec![size; infos.len()],
+                pins: input
+                    .inputs
+                    .iter()
+                    .filter_map(|i| i.sysmem.clone())
+                    .collect(),
+            }),
+            origin: None,
         })
     });
     let mut outputs = Vec::with_capacity(infos.len());
     for (info, original) in infos.into_iter().zip(input.inputs) {
+        let pin = if group.shared.is_some() {
+            None
+        } else {
+            original.sysmem
+        };
+        let allocation = Arc::new(NativeAllocation {
+            handle: info.handle,
+            resource: group.clone(),
+            size,
+            pin,
+        });
         outputs.push(AllocationOutput {
-            object: Arc::new(NativeAllocation {
-                handle: info.handle,
-                resource: group.clone(),
-                size,
-                pin: original.sysmem,
-            }),
+            object: allocation,
             private: original.private,
         });
     }
