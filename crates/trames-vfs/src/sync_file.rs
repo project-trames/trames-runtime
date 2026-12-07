@@ -5,6 +5,9 @@
 use super::*;
 use std::sync::{Mutex, OnceLock, Weak};
 use trames_memory::{CopiedOutput, CpuMemory};
+#[path = "sync_file_dxg.rs"]
+mod dxg;
+pub(super) use dxg::DxgFence;
 #[cfg(test)]
 #[path = "sync_file_tests.rs"]
 mod tests;
@@ -23,9 +26,13 @@ struct Point {
     value: u32,
     finished: OnceLock<(i32, u64)>,
     ready: Arc<Readiness>,
+    native: Option<Arc<dxg::NativePoint>>,
 }
 impl Point {
     fn status(&self) -> i32 {
+        if let Some(native) = &self.native {
+            native.refresh_status();
+        }
         self.finished.get().map_or(0, |v| v.0)
     }
     fn finish(&self, status: i32) {
@@ -121,6 +128,8 @@ impl File {
         };
         let subscriptions = points.iter().map(|p| p.ready.subscribe(&signal)).collect();
         let _ = file.links.set((signal, subscriptions));
+        let driver: Arc<dyn trames_shared::ReadinessDriver> = file.clone();
+        file.ready.set_driver(Arc::downgrade(&driver));
         file
     }
     pub(super) fn is_fence(&self) -> bool {
@@ -146,6 +155,7 @@ impl File {
             value,
             finished: OnceLock::new(),
             ready: Arc::default(),
+            native: None,
         });
         let signaled = !later(value, state.value);
         if !signaled {
@@ -316,8 +326,13 @@ impl File {
                     let mut records = Vec::with_capacity(points.len() * 80);
                     for point in points {
                         let mut info = [0; 80];
-                        info[..7].copy_from_slice(b"trames\0");
-                        info[32..40].copy_from_slice(b"sw_sync\0");
+                        if point.native.is_some() {
+                            info[..8].copy_from_slice(b"dxgkrnl\0");
+                            info[32..44].copy_from_slice(b"no_timeline\0");
+                        } else {
+                            info[..7].copy_from_slice(b"trames\0");
+                            info[32..40].copy_from_slice(b"sw_sync\0");
+                        }
                         let point_status = point.status();
                         if status > 0 {
                             status = point_status;
@@ -346,6 +361,7 @@ impl File {
             value: 0,
             finished: OnceLock::new(),
             ready: Arc::default(),
+            native: None,
         });
         point.finish(1);
         point

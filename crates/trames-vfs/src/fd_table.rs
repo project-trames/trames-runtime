@@ -720,6 +720,9 @@ impl SharedFd {
         }
     }
     pub fn sync_file(&self) -> Option<Arc<sync_file::File>> {
+        if self.open.flags.get() & O_PATH != 0 {
+            return None;
+        }
         match &self.open.control {
             Some(events::SharedControl::Sync(file)) => Some(file.clone()),
             _ => None,

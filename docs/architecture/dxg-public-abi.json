@@ -880,7 +880,7 @@
       "native_symbol": "D3DKMTShareObjects",
       "same_outer_size": null,
       "family": "nt-sharing",
-      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view and NoGPUAccess storage mode; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -896,7 +896,7 @@
       "native_symbol": "D3DKMTOpenSyncObjectFromNtHandle2",
       "same_outer_size": true,
       "family": "nt-sharing",
-      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view and NoGPUAccess storage mode; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -912,7 +912,7 @@
       "native_symbol": "D3DKMTQueryResourceInfoFromNtHandle",
       "same_outer_size": true,
       "family": "nt-sharing",
-      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view and NoGPUAccess storage mode; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -928,7 +928,7 @@
       "native_symbol": "D3DKMTOpenResourceFromNtHandle",
       "same_outer_size": true,
       "family": "nt-sharing",
-      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
+      "translation_requirement": "Actual five-argument native ShareObjects; reserved CLOEXEC Linux capability FD, captured typed source; monitored-fence aliases retain the original CPU view and NoGPUAccess storage mode; immutable one-allocation existing-heap resource imports retain original pins and bounded actual native private output. Keyed-mutex and unknown resource formats remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -976,8 +976,8 @@
       "native_symbol": null,
       "same_outer_size": null,
       "family": "linux-sync-file",
-      "translation_requirement": "Linux sync_file FD backed by actual native fence completion; capture original FD, signal value and resource ownership.",
-      "implementation": "pending"
+      "translation_requirement": "Shared monitored-fence origins only; reserved CLOEXEC FD before input/effects, actual native completion through existing HostEvents and poll/epoll; native NT import preserves the original NoGPUAccess storage mode, canonical CPU mapping and full u64 value; captured GPU wait runs on the existing blocking executor. Software/foreign and multi-point merged fences are rejected for dxg import/wait.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 70,
@@ -992,8 +992,8 @@
       "native_symbol": null,
       "same_outer_size": null,
       "family": "linux-sync-file",
-      "translation_requirement": "Linux sync_file FD backed by actual native fence completion; capture original FD, signal value and resource ownership.",
-      "implementation": "pending"
+      "translation_requirement": "Shared monitored-fence origins only; reserved CLOEXEC FD before input/effects, actual native completion through existing HostEvents and poll/epoll; native NT import preserves the original NoGPUAccess storage mode, canonical CPU mapping and full u64 value; captured GPU wait runs on the existing blocking executor. Software/foreign and multi-point merged fences are rejected for dxg import/wait.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 71,
@@ -1008,8 +1008,8 @@
       "native_symbol": null,
       "same_outer_size": null,
       "family": "linux-sync-file",
-      "translation_requirement": "Linux sync_file FD backed by actual native fence completion; capture original FD, signal value and resource ownership.",
-      "implementation": "pending"
+      "translation_requirement": "Shared monitored-fence origins only; reserved CLOEXEC FD before input/effects, actual native completion through existing HostEvents and poll/epoll; native NT import preserves the original NoGPUAccess storage mode, canonical CPU mapping and full u64 value; captured GPU wait runs on the existing blocking executor. Software/foreign and multi-point merged fences are rejected for dxg import/wait.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 72,
@@ -1078,5 +1078,5 @@
   ],
   "inventory_scope": "All encoded requests in the pinned Linux UAPI; presence is not a support claim.",
   "verification_scope": "Native SDK outer-size comparison is static evidence only. Runtime effects, memory coherence and vendor compatibility require native acceptance.",
-  "implemented_request_count": 58
+  "implemented_request_count": 61
 }

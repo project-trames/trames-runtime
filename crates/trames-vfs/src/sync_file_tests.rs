@@ -2,6 +2,97 @@
 use super::*;
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
+#[test]
+fn native_points_wake_from_actual_host_events_and_merge_with_software_points() {
+    use std::sync::atomic::AtomicBool;
+    use trames_platform::fd::AsFd;
+    use trames_shared::HostEvents;
+    struct Shared;
+    impl trames_platform::dxg::SharedObject for Shared {
+        fn kind(&self) -> trames_platform::dxg::SharedKind {
+            trames_platform::dxg::SharedKind::Synchronization
+        }
+    }
+    struct Done(AtomicBool, trames_platform::NotifyReceiver);
+    impl trames_platform::dxg::Completion for Done {
+        fn ready(&self) -> trames_platform::dxg::Result<bool> {
+            Ok(self.0.load(Ordering::Acquire))
+        }
+        fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+            self.1.as_fd().try_clone_to_owned()
+        }
+    }
+    struct Target(Arc<HostEvents>);
+    impl IoWake for Target {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+        fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+    let (mut vfs, mut memory, timeline) = setup();
+    let (receiver, sender) = trames_platform::notification().unwrap();
+    let completion = Arc::new(Done(AtomicBool::new(false), receiver));
+    let value = (1u64 << 48) + 37;
+    let native = File::dxg(
+        std::time::Instant::now(),
+        completion.clone(),
+        Arc::new(Shared),
+        value,
+    );
+    let factory = vfs.descriptor_factory();
+    let fd = factory
+        .files
+        .reserve()
+        .unwrap()
+        .publish(
+            events::anonymous_descriptor(
+                factory.open_id(),
+                O_CLOEXEC,
+                events::Anonymous::Sync(native.clone()),
+            ),
+            None,
+        )
+        .unwrap();
+    let sw = create(&vfs, &mut memory, timeline, 2);
+    let merged = merge(&vfs, &mut memory, fd, sw);
+    assert!(native.dxg_fence().is_some_and(|f| f.value == value));
+    assert!(vfs
+        .sync_file(merged)
+        .unwrap()
+        .unwrap()
+        .dxg_fence()
+        .is_none());
+    let epoll = vfs.epoll_create(0).unwrap();
+    vfs.epoll_ctl(epoll, 1, merged, 1, 78).unwrap();
+    let events = HostEvents::new().unwrap();
+    let target: Arc<dyn IoWake> = Arc::new(Target(events.clone()));
+    let signal = IoSignal::new(99, Arc::downgrade(&target));
+    let merged_file = vfs.sync_file(merged).unwrap().unwrap();
+    let subscription = merged_file.poll_handle().subscribe(&signal);
+    assert_eq!(vfs.poll(merged, 1), 0);
+    completion.0.store(true, Ordering::Release);
+    sender.notify().unwrap();
+    events
+        .wait(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        ))
+        .unwrap();
+    // No intervening resource poll/read: the actual native event must wake it.
+    assert!(signal.ready());
+    assert_eq!(info(&vfs, &mut memory, fd, 1), (1, 1));
+    assert_eq!(memory.read_array::<8>(0x2000).unwrap(), *b"dxgkrnl\0");
+    assert_eq!(memory.read_array::<12>(0x2020).unwrap(), *b"no_timeline\0");
+    assert!(u64::from_le_bytes(memory.read_array::<8>(0x2048).unwrap()) > 0);
+    assert_eq!(vfs.poll(merged, 1), 0);
+    increment(&vfs, &mut memory, timeline, 2);
+    assert_eq!(
+        vfs.epoll_wait(epoll, 8, |_, _| Ok(None)).unwrap(),
+        vec![(1, 78)]
+    );
+    assert_eq!(info(&vfs, &mut memory, merged, 2), (1, 2));
+    drop(subscription);
+}
+
 fn setup() -> (Vfs, Memory, u32) {
     let mut vfs = Vfs::default();
     vfs.set_runtime_info(1, RuntimeInfo::default());

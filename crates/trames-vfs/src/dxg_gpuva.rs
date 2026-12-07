@@ -10,11 +10,15 @@ use trames_platform::{fd::AsFd, NotifyReceiver, NotifySender};
 
 struct Job {
     backend: Arc<dyn Backend>,
-    input: Mutex<Option<GpuCall>>,
+    input: Mutex<Option<Request>>,
     result: Mutex<Option<Result<GpuResult>>>,
     done: AtomicBool,
     receiver: NotifyReceiver,
     sender: NotifySender,
+}
+enum Request {
+    Gpu(GpuCall),
+    Wait(SyncCall),
 }
 impl Job {
     fn finish(&self, result: Result<GpuResult>) {
@@ -46,7 +50,21 @@ impl trames_memory::SyncResource for Job {
         }
         let input = self.input.lock().unwrap().take();
         if let Some(input) = input {
-            self.finish(self.backend.gpu(input).map_err(Errno));
+            let result = match input {
+                Request::Gpu(input) => self.backend.gpu(input),
+                Request::Wait(input) => self.backend.synchronize(input).and_then(|result| {
+                    if result.completion.is_some() || !result.notifications.is_empty() {
+                        return Err(5);
+                    }
+                    Ok(GpuResult {
+                        status: result.status,
+                        address: 0,
+                        fence: 0,
+                        range: None,
+                    })
+                }),
+            };
+            self.finish(result.map_err(Errno));
         }
         Ok(())
     }
@@ -289,6 +307,12 @@ pub(super) fn prepare(
     submit(file, control, call, plan)
 }
 pub(super) fn submit(file: &File, control: &mut Control, call: GpuCall, plan: Plan) -> Result<u64> {
+    submit_request(file, control, Request::Gpu(call), plan)
+}
+pub(super) fn submit_sync_wait(file: &File, control: &mut Control, call: SyncCall) -> Result<u64> {
+    submit_request(file, control, Request::Wait(call), Plan::Status)
+}
+fn submit_request(file: &File, control: &mut Control, call: Request, plan: Plan) -> Result<u64> {
     if control.factory.is_some() && control.executor.is_none() {
         return Err(Errno(95));
     }

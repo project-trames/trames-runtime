@@ -26,6 +26,7 @@ impl PreparedPair {
 #[derive(Clone)]
 pub struct DescriptorFactory {
     monotonic: trames_shared::monotonic::Monotonic,
+    pub(super) fence_origin: std::time::Instant,
     pub(super) files: SharedFiles,
     ids: Arc<OpenIds>,
     pub(super) sem_undo: sysv_semaphore::UndoMember,
@@ -61,6 +62,12 @@ impl Vfs {
     pub fn descriptor_factory(&self) -> DescriptorFactory {
         DescriptorFactory {
             monotonic: self.monotonic.clone(),
+            fence_origin: self
+                .pseudo
+                .borrow()
+                .runtime
+                .monotonic_origin
+                .unwrap_or_else(std::time::Instant::now),
             files: self.shared_files(),
             ids: self.next_open.clone(),
             ipc_namespace: self.ipc_namespace.clone(),

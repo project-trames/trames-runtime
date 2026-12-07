@@ -141,7 +141,11 @@ pub(super) fn open_sync(
     let data = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), 88) };
     put64(data, 0, object.handle.as_raw_handle() as u64);
     put32(data, 8, device.handle);
-    put32(data, 12, flags);
+    // Native KMT requires the imported storage mode to match the original
+    // object's NoGPUAccess bit. Linux sync_file's open has no such input field;
+    // its retained source determines whether a GPU VA can exist. In particular
+    // a packet-only 64-bit fence must never be reopened as a GPU-mappable one.
+    put32(data, 12, flags | (source.flags & 0x80));
     put32(data, 40, affinity);
     let value = status(unsafe { function(data.as_mut_ptr().cast()) })?;
     let cpu = source.cpu;

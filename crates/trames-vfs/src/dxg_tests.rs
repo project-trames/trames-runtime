@@ -2,6 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
+#[path = "dxg_sync_file_tests.rs"]
+mod sync_interop;
 #[test]
 fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_after_reuse() {
     use std::sync::atomic::AtomicBool;
@@ -174,7 +176,7 @@ impl Device for MockDevice {
         flags: u32,
         affinity: u32,
     ) -> trames_platform::dxg::Result<trames_platform::dxg::SyncInfo> {
-        assert_eq!((flags, affinity), (0, 1));
+        assert!(matches!((flags, affinity), (0, 1) | (0x13, 0)));
         let object = (object as Arc<dyn std::any::Any + Send + Sync>)
             .downcast::<MockShared>()
             .map_err(|_| 22u32)?;

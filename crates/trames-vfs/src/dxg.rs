@@ -24,6 +24,8 @@ mod notifications;
 mod sharing;
 #[path = "dxg_submission.rs"]
 mod submission;
+#[path = "dxg_sync_file.rs"]
+mod sync_interop;
 pub use allocations::NativeProgress;
 type StorageMaps = Arc<Mutex<BTreeMap<usize, Weak<SharedMapping>>>>;
 static STORAGE_MAPS: OnceLock<StorageMaps> = OnceLock::new();
@@ -540,6 +542,9 @@ impl File {
         }
         if sharing::handles(operation) {
             return sharing::prepare(self, control, operation, address, memory, output);
+        }
+        if sync_interop::handles(operation) {
+            return sync_interop::prepare(self, control, operation, address, memory, output);
         }
         if submission::handles(operation) {
             return submission::prepare(self, control, operation, address, memory, output);

@@ -38,13 +38,14 @@ minor, not a claim that Linux assigns dxgkrnl a stable device number.
 | Legacy/HW command submission and HW queue signal/wait | Typed captured handles and arrays; existing blocking pool; unknown vendor command metadata remains unsupported |
 | GPU VA reserve/map/update/free | Owned actual reservations; only complete reservations may be freed; existing blocking executor for potentially blocking native transactions |
 | NT sharing and import | Real native NT capabilities behind Linux CLOEXEC descriptors; original monitored-fence CPU view; retained standard-heap pins and native private output |
+| dxg sync_file create/import/GPU wait | Shared monitored-fence origins; actual native events drive existing poll/epoll; imported source storage mode and full u64 values retained; GPU waits use existing blocking executor |
 
 The [complete public inventory](dxg-public-abi.json) records all 67 encoded
 requests in the pinned Linux header, their native symbol/signature route, family,
 implementation state and translation dependencies. All 58 outer records available
 for comparison in SDK 10.0.22621 have the same size; nine special-signature,
 Linux-only or newer records were not compared. Size equality does not establish
-field or lifetime equivalence. There are currently 58 requests with experimental
+field or lifetime equivalence. There are currently 61 requests with experimental
 admitted implementations; that count does not claim every union variant works.
 
 Public bring-up proceeds from this full inventory and dependency graph. Implement
@@ -133,10 +134,22 @@ completion. CPU-notification submissions use independent actual KMT events so
 Win32 event coalescing cannot lose the Linux eventfd count. No new event reactor,
 polling timer or service thread is introduced.
 
+Linux sync_file points from shared monitored fences use those same actual events
+through existing HostEvents. Merging with software points preserves all pending
+dependencies, metadata and completion timestamps. dxg import/wait accepts a
+single dxg-origin point, retaining its NT capability and full u64 fence value.
+Software/foreign and multiple-point fences cannot be substituted with a synthetic
+GPU fence. GPU wait submission returns the guest execution slot through the
+existing blocking executor, without waiting on the CPU for the GPU dependency.
+NT imports preserve the source's NoGPUAccess storage mode: native KMT requires
+it to match. On adapters without 64-bit atomics, ordinary mapped fences can store
+32-bit values; NoGPUAccess guarantees 64-bit packet-based fences. The actual
+native value is exposed without reconstruction or widening.
+
 ## Remaining CUDA integration
 
-Linux sync_file interop, WDDM 3.2 native fences, process queries,
-host virtualization sharing and vendor Escape remain pending (9 encoded
+WDDM 3.2 native fences, process queries,
+host virtualization sharing and vendor Escape remain pending (6 encoded
 requests). Command/HW-queue submission now has admitted experimental variants.
 Unknown vendor command packets still require their own translation, including
 NVIDIA's sentinel Commands=1 inline submission form. The inventory names their dependencies
