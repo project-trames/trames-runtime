@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{atomic::Ordering, Arc},
 };
 use trames_platform::local_net::{UnixListener, UnixStream};
 pub const MAGIC: &[u8; 8] = b"TRMEXEC1";
@@ -27,7 +27,7 @@ pub struct Request {
     pub tty: bool,
     pub size: Option<(u16, u16)>,
 }
-use trames_linux::{HOST_RUNNING, HostProcess, HostSpawn};
+use trames_linux::{HostProcess, HostSpawn, HOST_RUNNING};
 use trames_vfs::{DirectFd, Vfs};
 struct Job {
     input: Option<DirectFd>,
@@ -51,6 +51,7 @@ struct Peer {
     stdin: VecDeque<u8>,
     eof: bool,
     done: bool,
+    write_closed: bool,
 }
 impl Peer {
     fn frame(&mut self, kind: u8, bytes: &[u8]) {
@@ -70,7 +71,19 @@ impl Peer {
                 Err(_) => return false,
             }
         }
-        !self.done || !self.outgoing.is_empty()
+        if self.done && self.outgoing.is_empty() && !self.write_closed {
+            // Preserve the final status even when the command exits before
+            // consuming stdin. Closing an AF_UNIX socket with unread bytes can
+            // reset the peer; half-close output, then drain until it disconnects.
+            if self.socket.shutdown(std::net::Shutdown::Write).is_err() {
+                return false;
+            }
+            self.write_closed = true;
+            self.job = None;
+            self.stdin.clear();
+            self.incoming.clear();
+        }
+        true
     }
 }
 pub fn path(console: &Path) -> PathBuf {
@@ -93,9 +106,12 @@ impl Server {
         for peer in &self.peers {
             peer.socket.interest(
                 wait,
-                !peer.done && peer.incoming.len() < LIMIT + 12 && peer.stdin.len() < LIMIT,
+                peer.done || (peer.incoming.len() < LIMIT + 12 && peer.stdin.len() < LIMIT),
                 !peer.outgoing.is_empty(),
             )?;
+            if peer.done {
+                continue;
+            }
             if let Some(job) = &peer.job {
                 wait.retain([job.process.completion().subscribe(wait.signal())]);
                 if !peer.stdin.is_empty() {
@@ -147,6 +163,7 @@ impl Server {
                     stdin: VecDeque::new(),
                     eof: false,
                     done: false,
+                    write_closed: false,
                 });
             }
             Ok(_) => (),
@@ -154,9 +171,27 @@ impl Server {
             Err(e) => return Err(e),
         }
         for mut p in std::mem::take(&mut self.peers) {
+            let was_done = p.done;
             let had_output = !p.outgoing.is_empty();
             let had_input = !p.stdin.is_empty();
             let mut alive = p.flush();
+            if alive && p.done {
+                let mut discard = [0; 4096];
+                match p.socket.read(&mut discard) {
+                    Ok(0) => alive = false,
+                    Ok(_) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => alive = false,
+                }
+                if alive {
+                    self.peers.push(p);
+                }
+                continue;
+            }
             if alive && !p.done && p.incoming.len() < LIMIT + 12 && p.stdin.len() < LIMIT {
                 let mut bytes = [0; 4096];
                 match p.socket.read(&mut bytes) {
@@ -226,7 +261,10 @@ impl Server {
                 alive = p.flush();
             }
             if alive {
-                if !had_output && !p.outgoing.is_empty() || !had_input && !p.stdin.is_empty() {
+                if !was_done && p.done
+                    || !had_output && !p.outgoing.is_empty()
+                    || !had_input && !p.stdin.is_empty()
+                {
                     if let Some(wake) = &self.wake {
                         wake.notify();
                     }
@@ -453,17 +491,78 @@ impl Drop for Server {
 mod tests {
     use super::*;
     #[test]
+    fn completed_command_delivers_status_and_drains_late_stdin_until_client_disconnects() {
+        let console = std::env::temp_dir().join(format!(
+            "trames-exec-finish-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut server = Server::bind(&console, Vec::new()).unwrap();
+        let mut client = UnixStream::connect(&server.path).unwrap();
+        let (socket, _) = server.listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut peer = Peer {
+            socket,
+            incoming: Vec::new(),
+            outgoing: VecDeque::new(),
+            request: None,
+            job: None,
+            stdin: VecDeque::new(),
+            eof: false,
+            done: true,
+            write_closed: false,
+        };
+        peer.frame(3, &(37i32 << 8).to_be_bytes());
+        server.peers.push(peer);
+        client.write_all(&[0x41; 4096]).unwrap();
+        server.poll().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut result = Vec::<u8>::new();
+        let mut eof = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !eof && std::time::Instant::now() < deadline {
+            let mut bytes = [0; 32];
+            match client.read(&mut bytes) {
+                Ok(0) => eof = true,
+                Ok(n) => result.extend(&bytes[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    std::thread::yield_now()
+                }
+                Err(e) => panic!("status lost while stdin was queued: {e}"),
+            }
+            server.poll().unwrap();
+        }
+        assert!(eof);
+        assert_eq!(result, [3, 0, 0, 0, 4, 0, 0, 37, 0]);
+        assert_eq!(server.peers.len(), 1);
+        client.write_all(b"late stdin after output EOF").unwrap();
+        server.poll().unwrap();
+        assert_eq!(server.peers.len(), 1);
+        drop(client);
+        while !server.peers.is_empty() && std::time::Instant::now() < deadline {
+            server.poll().unwrap();
+            std::thread::yield_now();
+        }
+        assert!(server.peers.is_empty());
+    }
+    #[test]
     fn exec_wire_accepts_old_and_user_requests_but_rejects_unknown_fields() {
         let mut wire = serde_json::json!({
             "argv": ["true"], "environment": [], "cwd": null,
             "tty": false, "size": null
         });
-        assert!(
-            serde_json::from_value::<Request>(wire.clone())
-                .unwrap()
-                .user
-                .is_none()
-        );
+        assert!(serde_json::from_value::<Request>(wire.clone())
+            .unwrap()
+            .user
+            .is_none());
         wire["user"] = "root".into();
         assert_eq!(
             serde_json::from_value::<Request>(wire.clone())
@@ -507,12 +606,10 @@ mod tests {
             (1001, 1001, 1001)
         );
         assert_eq!(launch.vfs.credentials.caps.effective, 0);
-        assert!(
-            launch
-                .vfs
-                .open_at(trames_vfs::AT_FDCWD, b"/root-secret", 0, 0)
-                .is_err()
-        );
+        assert!(launch
+            .vfs
+            .open_at(trames_vfs::AT_FDCWD, b"/root-secret", 0, 0)
+            .is_err());
         assert!(prepare(&root, &request("missing"), &[]).is_err());
         assert!(prepare(&root, &request("broken"), &[]).is_err());
         let (_, launch) = prepare(&root, &request("root"), &[]).unwrap();
@@ -550,6 +647,7 @@ mod tests {
                 stdin: VecDeque::new(),
                 eof: false,
                 done: false,
+                write_closed: false,
             });
             wait.begin();
             server.interest(&mut wait).unwrap();
@@ -576,23 +674,19 @@ mod tests {
         let mut contender = root.clone();
         contender.set_lock_owner(8);
         let wanted = contender.normalize_lock(file, 1, 0, 0, 8).unwrap();
-        assert!(
-            contender
-                .record_lock_conflict(file, wanted)
-                .unwrap()
-                .is_some()
-        );
+        assert!(contender
+            .record_lock_conflict(file, wanted)
+            .unwrap()
+            .is_some());
         let request = Request {
             argv: vec!["cat".into()],
             ..Default::default()
         };
         let (mut job, mut launch) = prepare(&root, &request, &["PATH=/bin".into()]).unwrap();
-        assert!(
-            contender
-                .record_lock_conflict(file, wanted)
-                .unwrap()
-                .is_some()
-        );
+        assert!(contender
+            .record_lock_conflict(file, wanted)
+            .unwrap()
+            .is_some());
         assert!(root.fd_kind(file).is_ok());
         assert!(launch.vfs.fd_kind(3).is_err());
         let bytes = b"a\0b\r\n\xff";
@@ -607,11 +701,9 @@ mod tests {
         assert_eq!(job.output[1].as_ref().unwrap().read(16).unwrap(), b"error");
         job.input = None;
         assert!(launch.vfs.read(0, 1).unwrap().is_empty());
-        assert!(
-            contender
-                .record_lock_conflict(file, wanted)
-                .unwrap()
-                .is_some()
-        );
+        assert!(contender
+            .record_lock_conflict(file, wanted)
+            .unwrap()
+            .is_some());
     }
 }

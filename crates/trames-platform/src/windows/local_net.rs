@@ -56,6 +56,9 @@ impl UnixStream {
     pub fn set_nonblocking(&self, value: bool) -> io::Result<()> {
         self.0.socket.set_nonblocking(value)
     }
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.0.socket.shutdown(how)
+    }
     pub fn event_observer(&self) -> io::Result<Arc<Mutex<SocketEvents>>> {
         self.0.events()
     }
