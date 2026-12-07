@@ -49,11 +49,22 @@ pub trait Device: Any + Send + Sync {
     }
 }
 pub trait Context: Any + Send + Sync {
+    fn create_hw_queue(self: Arc<Self>, _flags: u32, _data: &mut [u8]) -> Result<HwQueueInfo> {
+        Err(1)
+    }
     fn control(&self, _operation: abi::Operation, _data: &mut [u8]) -> Result<u32> {
         Err(1)
     }
 }
 pub trait PagingQueue: Any + Send + Sync {}
+pub trait HwQueue: Any + Send + Sync {}
+pub struct HwQueueInfo {
+    pub status: u32,
+    pub queue: Arc<dyn HwQueue>,
+    pub fence: Arc<dyn Synchronization>,
+    pub memory: Arc<dyn MappedMemory>,
+    pub gpu_address: u64,
+}
 pub trait Resource: Any + Send + Sync {}
 pub trait Allocation: Any + Send + Sync {}
 /// Retained canonical CPU storage supplied to an actual native device.
@@ -173,7 +184,35 @@ pub struct GpuUpdate {
     pub operations: Vec<GpuUpdateOp>,
     pub ranges: Vec<Arc<dyn GpuRange>>,
 }
+pub enum CommandTarget {
+    Contexts(Vec<Arc<dyn Context>>),
+    Queue(Arc<dyn HwQueue>),
+}
+pub struct Command {
+    pub target: CommandTarget,
+    pub address: u64,
+    pub length: u32,
+    pub flags: u32,
+    pub present: u64,
+    pub fence: u64,
+    pub private: Vec<u8>,
+    pub primaries: Vec<Arc<dyn Allocation>>,
+    pub histories: Vec<Arc<dyn Allocation>>,
+    pub ranges: Vec<Arc<dyn GpuRange>>,
+}
+pub struct HwQueueSync {
+    pub wait: bool,
+    pub queues: Vec<Arc<dyn HwQueue>>,
+    pub objects: Vec<Arc<dyn Synchronization>>,
+    pub values: Vec<u64>,
+    pub flags: u32,
+}
+pub enum Submission {
+    Command(Command),
+    Synchronize(HwQueueSync),
+}
 pub enum GpuCall {
+    Submission(Submission),
     Reserve(GpuReserve),
     Map(GpuMap),
     Update(GpuUpdate),
@@ -399,5 +438,44 @@ pub fn backend() -> Option<Arc<dyn Backend>> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// Pointer-free type-3 HW queue input constructed by the original NVIDIA
+/// libnvdxgdmal callback. Other inline variants have distinct authority/fields.
+pub fn inline_nvidia_hw_queue(data: &[u8]) -> bool {
+    let header = [0x4e564441u32, 0x10000, 180, 0x4e562a2a];
+    data.len() == 180
+        && header
+            .iter()
+            .zip(data[..16].chunks_exact(4))
+            .all(|(word, bytes)| word.to_le_bytes() == bytes)
+        && data[16] == 0
+        && data[17] == 2
+        && data[18..].iter().all(|b| *b == 0)
+}
+
+#[cfg(test)]
+mod hw_queue_tests {
+    use super::*;
+    #[test]
+    fn queue_metadata_admits_only_the_pointer_free_observed_form() {
+        let mut data = vec![0; 180];
+        for (i, word) in [0x4e564441u32, 0x10000, 180, 0x4e562a2a]
+            .into_iter()
+            .enumerate()
+        {
+            data[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        data[17] = 2;
+        assert!(inline_nvidia_hw_queue(&data));
+        for offset in [0, 4, 8, 12, 16, 17, 18, 24, 32, 64, 92, 120, 179] {
+            let mut invalid = data.clone();
+            invalid[offset] ^= 1;
+            assert!(!inline_nvidia_hw_queue(&invalid), "offset {offset}");
+        }
+        data[17] = 6;
+        assert!(!inline_nvidia_hw_queue(&data));
+        assert!(!inline_nvidia_hw_queue(&[]));
     }
 }

@@ -62,10 +62,10 @@ impl trames_memory::SyncCompletion for CompletionReceipt {
         }
     }
 }
-enum Plan {
+pub(super) enum Plan {
     Reserve(u64),
     Map(u64),
-    Free,
+    Status,
     Update(u64),
 }
 pub(super) struct Work {
@@ -110,7 +110,7 @@ impl Control {
                 at.checked_add(40).ok_or(Errno(14))?,
                 &result.fence.to_le_bytes(),
             ),
-            Plan::Free => {}
+            Plan::Status => {}
         }
         Ok(Some(u64::from(result.status)))
     }
@@ -124,7 +124,7 @@ pub(super) fn handles(operation: Operation) -> bool {
             | Operation::UpdateGpuVirtualAddress
     )
 }
-fn ranges(file: &File) -> Vec<Arc<dyn trames_platform::dxg::GpuRange>> {
+pub(super) fn ranges(file: &File) -> Vec<Arc<dyn trames_platform::dxg::GpuRange>> {
     let mut ranges = file.gpu_ranges.lock().unwrap();
     // Native empty() reads an atomic ownership flag; it never waits on a GPU
     // transaction. Actual interval lookup happens on the existing blocking pool.
@@ -172,7 +172,7 @@ pub(super) fn prepare(
                     base: u64_at(&input, 8),
                     size: u64_at(&input, 16),
                 },
-                Plan::Free,
+                Plan::Status,
             )
         }
         Operation::MapGpuVirtualAddress => {
@@ -286,6 +286,9 @@ pub(super) fn prepare(
         }
         _ => unreachable!(),
     };
+    submit(file, control, call, plan)
+}
+pub(super) fn submit(file: &File, control: &mut Control, call: GpuCall, plan: Plan) -> Result<u64> {
     if control.factory.is_some() && control.executor.is_none() {
         return Err(Errno(95));
     }

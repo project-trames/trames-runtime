@@ -27,6 +27,8 @@ type RawCall = unsafe extern "system" fn(*mut c_void) -> i32;
 mod allocations;
 #[path = "dxg_windows_gpuva.rs"]
 mod gpuva;
+#[path = "dxg_windows_submission.rs"]
+mod submission;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Info {
@@ -404,6 +406,9 @@ fn mapped_value(
     }))
 }
 impl Context for NativeContext {
+    fn create_hw_queue(self: Arc<Self>, flags: u32, data: &mut [u8]) -> Result<HwQueueInfo> {
+        submission::create(self, flags, data)
+    }
     fn control(&self, operation: Operation, data: &mut [u8]) -> Result<u32> {
         if data.len() != 8
             || !matches!(

@@ -34,6 +34,8 @@ minor, not a claim that Linux assigns dxgkrnl a stable device number.
 | Allocation/resource creation and destruction | Typed graph; nonshared standard existing heap with retained real anonymous RW sysmem; zero destroy flags |
 | Residency, priority, offer/reclaim, cache and allocation properties | Captured typed handles/arrays and native driver outputs |
 | Lock2 / Unlock2 | Existing-sysmem Lock2 returns its original guest VA; native Unlock2 |
+| HW queue creation/destruction and progress fence | Retained original context; actual native fence page; observed pointer-free NVIDIA 180-byte inline input |
+| Legacy/HW command submission and HW queue signal/wait | Typed captured handles and arrays; existing blocking pool; unknown vendor command metadata remains unsupported |
 | GPU VA reserve/map/update/free | Owned actual reservations; only complete reservations may be freed; existing blocking executor for potentially blocking native transactions |
 
 The [complete public inventory](dxg-public-abi.json) records all 67 encoded
@@ -41,7 +43,7 @@ requests in the pinned Linux header, their native symbol/signature route, family
 implementation state and translation dependencies. All 58 outer records available
 for comparison in SDK 10.0.22621 have the same size; nine special-signature,
 Linux-only or newer records were not compared. Size equality does not establish
-field or lifetime equivalence. There are currently 48 requests with experimental
+field or lifetime equivalence. There are currently 54 requests with experimental
 admitted implementations; that count does not claim every union variant works.
 
 Public bring-up proceeds from this full inventory and dependency graph. Implement
@@ -99,7 +101,8 @@ call. The small device/process index only associates opens with a process; each
 process has its own handle index. Existing workers and retained shared objects
 avoid the message and coordinator handoff costs of the retired design.
 
-GPU VA jobs can block on native queue pressure and per-reservation ownership.
+GPU VA and command/HW queue submission jobs can block on native queue pressure
+and per-reservation ownership.
 They use the existing file blocking executor and actual completion notification,
 returning the guest CPU slot. Only reservations referenced by an update are
 locked, in a stable order; unrelated adapter ranges remain independent. No
@@ -131,10 +134,11 @@ polling timer or service thread is introduced.
 
 ## Remaining CUDA integration
 
-Command/HW-queue submission, NT sharing, Linux sync_file interop, WDDM 3.2
-native fences, process queries, host virtualization sharing and vendor Escape
-forwarding remain pending (19 encoded requests). Allocation/residency and GPU VA
-now have experimental admitted variants. The inventory names their dependencies
+NT sharing, Linux sync_file interop, WDDM 3.2 native fences, process queries,
+host virtualization sharing and vendor Escape remain pending (13 encoded
+requests). Command/HW-queue submission now has admitted experimental variants.
+Unknown vendor command packets still require their own translation, including
+NVIDIA's sentinel Commands=1 inline submission form. The inventory names their dependencies
 explicitly. Do not pass an arbitrary private payload to a native driver after
 replacing only its outer pointer: the payload may contain
 nested pointers, handles, or GPU-PV-specific state. Establish the real calls from

@@ -20,6 +20,8 @@ mod allocations;
 mod gpuva;
 #[path = "dxg_events.rs"]
 mod notifications;
+#[path = "dxg_submission.rs"]
+mod submission;
 pub use allocations::NativeProgress;
 type StorageMaps = Arc<Mutex<BTreeMap<usize, Weak<SharedMapping>>>>;
 static STORAGE_MAPS: OnceLock<StorageMaps> = OnceLock::new();
@@ -99,6 +101,12 @@ enum Object {
         native: Arc<dyn PagingQueue>,
         mapping: Arc<OnceLock<Vec<MappingLease>>>,
     },
+    HwQueue {
+        context: u32,
+        device: u32,
+        native: Arc<dyn trames_platform::dxg::HwQueue>,
+        mapping: Arc<OnceLock<Vec<MappingLease>>>,
+    },
     Synchronization {
         parent: u32,
         native: Arc<dyn Synchronization>,
@@ -114,6 +122,7 @@ impl Object {
             | Self::PagingQueue { device, .. }
             | Self::Resource { device, .. } => Some(*device),
             Self::Allocation { parent, .. } => Some(*parent),
+            Self::HwQueue { context, .. } => Some(*context),
             Self::Synchronization { parent, .. } => Some(*parent),
         }
     }
@@ -122,6 +131,7 @@ struct MappingImport {
     native: Arc<dyn MappedMemory>,
     owner: Arc<OnceLock<Vec<MappingLease>>>,
     output: u64,
+    after: Vec<(u64, Vec<u8>)>,
 }
 /// Retained by the original ioctl across real user-copy waits, not recomputed.
 pub struct Control {
@@ -258,6 +268,9 @@ impl Control {
                 import.output,
                 &(address + native.offset() as u64).to_le_bytes(),
             );
+            for (address, bytes) in import.after {
+                output.push(address, bytes);
+            }
             self.cleanup = true;
         }
         if self.cleanup {
@@ -354,6 +367,7 @@ impl Control {
             native: info.memory,
             owner: mapping,
             output,
+            after: Vec::new(),
         });
         Ok((queue, fence))
     }
@@ -393,6 +407,7 @@ impl Control {
                 native,
                 owner: mapping.unwrap(),
                 output,
+                after: Vec::new(),
             });
         }
         Ok(id)
@@ -466,6 +481,7 @@ impl File {
                 .collect::<Vec<_>>()
         };
         control.cleanup |= removed.iter().any(|object| matches!(object, Object::PagingQueue { mapping, .. } if mapping.get().is_some())
+            || matches!(object, Object::HwQueue { mapping, .. } if mapping.get().is_some())
             || matches!(object, Object::Synchronization { mapping: Some(mapping), .. } if mapping.get().is_some()));
         drop(removed);
         Ok(())
@@ -507,6 +523,9 @@ impl File {
         };
         if allocations::handles(operation) {
             return allocations::prepare(self, control, operation, address, memory, output);
+        }
+        if submission::handles(operation) {
+            return submission::prepare(self, control, operation, address, memory, output);
         }
         if gpuva::handles(operation) {
             return gpuva::prepare(self, control, operation, address, memory);

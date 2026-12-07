@@ -224,8 +224,8 @@
       "native_symbol": "D3DKMTSubmitCommand",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained context/queue graph, real progress fence mapping; translated primary/sync arrays; GPU command addresses remain GPU addresses; private command schema.",
-      "implementation": "pending"
+      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 16,
@@ -352,8 +352,8 @@
       "native_symbol": "D3DKMTCreateHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained context/queue graph, real progress fence mapping; translated primary/sync arrays; GPU command addresses remain GPU addresses; private command schema.",
-      "implementation": "pending"
+      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 25,
@@ -384,8 +384,8 @@
       "native_symbol": "D3DKMTDestroyHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained context/queue graph, real progress fence mapping; translated primary/sync arrays; GPU command addresses remain GPU addresses; private command schema.",
-      "implementation": "pending"
+      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 28,
@@ -704,8 +704,8 @@
       "native_symbol": "D3DKMTSubmitCommandToHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained context/queue graph, real progress fence mapping; translated primary/sync arrays; GPU command addresses remain GPU addresses; private command schema.",
-      "implementation": "pending"
+      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 53,
@@ -720,8 +720,8 @@
       "native_symbol": "D3DKMTSubmitSignalSyncObjectsToHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained context/queue graph, real progress fence mapping; translated primary/sync arrays; GPU command addresses remain GPU addresses; private command schema.",
-      "implementation": "pending"
+      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 54,
@@ -736,8 +736,8 @@
       "native_symbol": "D3DKMTSubmitWaitForSyncObjectsToHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained context/queue graph, real progress fence mapping; translated primary/sync arrays; GPU command addresses remain GPU addresses; private command schema.",
-      "implementation": "pending"
+      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 55,

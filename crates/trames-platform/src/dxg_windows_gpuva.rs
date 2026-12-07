@@ -80,6 +80,7 @@ pub(super) fn execute(call: GpuCall) -> Result<GpuResult> {
     let mut buffer = [0u64; 13];
     let data = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), 104) };
     match call {
+        GpuCall::Submission(call) => submission::execute(call),
         GpuCall::Reserve(args) => {
             let function = api()
                 .public
@@ -255,6 +256,27 @@ pub(super) fn execute(call: GpuCall) -> Result<GpuResult> {
         }
         GpuCall::Update(args) => update(args, data),
     }
+}
+pub(super) fn with_range<T>(
+    candidates: &[Arc<dyn GpuRange>],
+    luid: u64,
+    address: u64,
+    size: u64,
+    effect: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let range = candidates
+        .iter()
+        .rev()
+        .find(|r| r.adapter_luid() == luid && r.contains(address, size))
+        .ok_or(22u32)?;
+    let range = (&**range as &dyn Any)
+        .downcast_ref::<NativeRange>()
+        .ok_or(22u32)?;
+    let held = range.ranges.lock().unwrap();
+    if !contains(&held, address, size) {
+        return Err(22);
+    }
+    effect()
 }
 fn update(args: GpuUpdate, data: &mut [u8]) -> Result<GpuResult> {
     let function = api()

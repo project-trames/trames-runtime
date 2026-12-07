@@ -51,6 +51,12 @@ impl Allocation for MockAllocation {}
 struct MockContext {
     _device: Arc<MockDevice>,
 }
+struct MockHwQueue {
+    _context: Arc<MockContext>,
+}
+impl trames_platform::dxg::HwQueue for MockHwQueue {}
+struct MockHwFence(Arc<MockHwQueue>);
+impl Synchronization for MockHwFence {}
 struct MockQueue {
     _device: Arc<MockDevice>,
 }
@@ -63,7 +69,7 @@ impl Synchronization for MockFence {}
 struct FencePage([u64; 512]);
 struct MockMapping {
     page: Box<FencePage>,
-    _queue: Arc<MockQueue>,
+    _queue: Arc<dyn Send + Sync>,
 }
 // SAFETY: this test provider owns one complete, stable initialized page until
 // every imported alias is retired. It performs no foreign writes.
@@ -84,7 +90,31 @@ unsafe impl MappedMemory for MockMapping {
         false
     }
 }
-impl Context for MockContext {}
+impl Context for MockContext {
+    fn create_hw_queue(
+        self: Arc<Self>,
+        flags: u32,
+        data: &mut [u8],
+    ) -> trames_platform::dxg::Result<trames_platform::dxg::HwQueueInfo> {
+        assert_eq!(flags, 1);
+        assert_eq!(data, b"original");
+        self._device.creates.fetch_add(1, Relaxed);
+        data.copy_from_slice(b"returned");
+        let queue = Arc::new(MockHwQueue { _context: self });
+        let mut page = Box::new(FencePage([0; 512]));
+        page.0[1] = 0x77;
+        Ok(trames_platform::dxg::HwQueueInfo {
+            status: 0x103,
+            queue: queue.clone(),
+            fence: Arc::new(MockHwFence(queue.clone())),
+            memory: Arc::new(MockMapping {
+                page,
+                _queue: queue,
+            }),
+            gpu_address: 0x88776655,
+        })
+    }
+}
 impl Device for MockDevice {
     fn create_allocation(
         self: Arc<Self>,
@@ -634,6 +664,315 @@ fn allocation_pins_original_input_once_and_cancels_unpublished_resource_graph() 
             .values()
             .any(|o| matches!(o, Object::Allocation { .. } | Object::Resource { .. })));
     }
+}
+
+fn prepare_test_context(file: &Arc<File>, memory: &mut Memory) -> (u32, u32) {
+    memory.write(0x1000, &96816u64.to_le_bytes()).unwrap();
+    file.ioctl(1, OPEN, 0x1000, memory).unwrap();
+    let mut device = [0; 64];
+    device[..4].copy_from_slice(&memory.read_array::<4>(0x1008).unwrap());
+    memory.write(0x1100, &device).unwrap();
+    file.ioctl(1, CREATE_DEVICE, 0x1100, memory).unwrap();
+    let device = memory.read_array::<4>(0x110c).unwrap();
+    let mut context = [0; 40];
+    context[..4].copy_from_slice(&device);
+    context[8..12].copy_from_slice(&1u32.to_le_bytes());
+    context[12..16].copy_from_slice(&0x14u32.to_le_bytes());
+    context[16..24].copy_from_slice(&0x1300u64.to_le_bytes());
+    context[24..28].copy_from_slice(&4u32.to_le_bytes());
+    context[28..32].copy_from_slice(&5u32.to_le_bytes());
+    memory.write(0x1200, &context).unwrap();
+    file.ioctl(1, CREATE_CONTEXT, 0x1200, memory).unwrap();
+    (
+        u32::from_le_bytes(device),
+        u32::from_le_bytes(memory.read_array::<4>(0x1220).unwrap()),
+    )
+}
+
+#[test]
+fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
+    for publish in [false, true] {
+        let (vfs, fd, count, mut memory) = setup();
+        let file = file(&vfs, fd);
+        let (_, context) = prepare_test_context(&file, &mut memory);
+        let creates = match file.objects.lock().unwrap().get(&context).unwrap() {
+            Object::Context { native, .. } => (&**native as &dyn std::any::Any)
+                .downcast_ref::<MockContext>()
+                .unwrap()
+                ._device
+                .creates
+                .clone(),
+            _ => unreachable!(),
+        };
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x2000, b"original").unwrap();
+        let mut input = [0; 48];
+        input[..4].copy_from_slice(&context.to_le_bytes());
+        input[4..8].copy_from_slice(&1u32.to_le_bytes());
+        input[8..12].copy_from_slice(&8u32.to_le_bytes());
+        input[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        memory.write(0x1400, &input).unwrap();
+        let mut control = Control::new(file.clone());
+        let mut output = CopiedOutput::default();
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut control,
+                1,
+                Operation::CreateHwQueue as u32,
+                0x1400,
+                &memory,
+                &mut output
+            ),
+            Ok(0x103)
+        );
+        assert_eq!(creates.load(Relaxed), 1);
+        memory.write(0x1410, &0x3000u64.to_le_bytes()).unwrap();
+        memory.unmap(0x2000, PAGE_SIZE).unwrap();
+        assert!(control.apply_mappings(&mut memory, &mut output).unwrap());
+        assert!(output.progress(&mut memory).is_err());
+        let cpu = u64::from_le_bytes(memory.read_array::<8>(0x1420).unwrap());
+        assert_eq!(memory.read_array::<8>(cpu).unwrap(), 0x77u64.to_le_bytes());
+        assert_eq!(
+            memory.read_array::<8>(0x1428).unwrap(),
+            0x88776655u64.to_le_bytes()
+        );
+        let handle = u32::from_le_bytes(memory.read_array::<4>(0x1418).unwrap());
+        let weak = match file.objects.lock().unwrap().get(&handle).unwrap() {
+            Object::HwQueue { native, .. } => Arc::downgrade(native),
+            _ => unreachable!(),
+        };
+        if publish {
+            memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            output.progress(&mut memory).unwrap();
+            assert_eq!(memory.read_array::<8>(0x2000).unwrap(), *b"returned");
+            control.finish();
+        } else {
+            drop(control);
+        }
+        assert_eq!(creates.load(Relaxed), 1);
+        file.ioctl(1, DESTROY_CONTEXT, 0x1220, &mut memory).unwrap();
+        memory.reap_mapping_cleanup().unwrap();
+        assert!(memory.read_array::<8>(cpu).is_err());
+        assert!(weak.upgrade().is_none());
+        assert!(!file.objects.lock().unwrap().contains_key(&handle));
+        file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+        file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
+        assert_eq!(count.load(Relaxed), 0);
+    }
+}
+
+#[test]
+fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_fd_reuse() {
+    use trames_platform::dxg::{CommandTarget, GpuCall, GpuResult, Submission};
+    type Job = (
+        Arc<dyn trames_memory::SyncResource>,
+        Box<dyn trames_memory::SyncCompletion>,
+    );
+    #[derive(Default)]
+    struct Executor(Mutex<Vec<Job>>);
+    impl trames_memory::SyncExecutor for Executor {
+        fn submit(
+            &self,
+            job: Arc<dyn trames_memory::SyncResource>,
+            done: Box<dyn trames_memory::SyncCompletion>,
+        ) {
+            self.0.lock().unwrap().push((job, done));
+        }
+    }
+    struct Buffer(Arc<dyn Device>);
+    impl Allocation for Buffer {}
+    struct Driver {
+        adapters: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Backend for Driver {
+        fn open(&self, luid: u64) -> trames_platform::dxg::Result<AdapterInfo> {
+            MockBackend(self.adapters.clone()).open(luid)
+        }
+        fn enumerate(&self, _: u64) -> trames_platform::dxg::Result<Vec<AdapterInfo>> {
+            Ok(Vec::new())
+        }
+        fn gpu(&self, call: GpuCall) -> trames_platform::dxg::Result<GpuResult> {
+            let GpuCall::Submission(call) = call else {
+                panic!("captured submission");
+            };
+            let index = self.calls.fetch_add(1, Relaxed);
+            match call {
+                Submission::Command(command) => {
+                    assert_eq!((command.address, command.length), (0x20000000, 64));
+                    assert_eq!(command.primaries.len(), 1);
+                    assert!((&*command.primaries[0] as &dyn std::any::Any).is::<Buffer>());
+                    if index == 0 {
+                        let CommandTarget::Contexts(contexts) = command.target else {
+                            panic!("original contexts");
+                        };
+                        assert_eq!(contexts.len(), 1);
+                        assert_eq!(command.flags, 1);
+                        assert_eq!(command.histories.len(), 1);
+                        assert_eq!(command.private, b"private");
+                        return Err(1); // Preserve the actual provider rejection.
+                    }
+                    let CommandTarget::Queue(queue) = command.target else {
+                        panic!("original HW queue");
+                    };
+                    assert!((&*queue as &dyn std::any::Any).is::<MockHwQueue>());
+                    assert_eq!(command.fence, 9);
+                    assert!(command.private.is_empty());
+                }
+                Submission::Synchronize(sync) => {
+                    assert_eq!(sync.wait, index == 3);
+                    assert_eq!(sync.flags, if sync.wait { 0 } else { 1 });
+                    assert_eq!(sync.queues.len(), 1);
+                    assert_eq!(sync.objects.len(), 1);
+                    assert_eq!(sync.values, [11]);
+                }
+            }
+            Ok(GpuResult {
+                status: 0x103,
+                address: 0,
+                fence: 0,
+                range: None,
+            })
+        }
+    }
+    let adapters = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut vfs = Vfs::default();
+    vfs.set_runtime_info(1, RuntimeInfo::default());
+    vfs.enable_dxg(Arc::new(Driver {
+        adapters: adapters.clone(),
+        calls: calls.clone(),
+    }))
+    .unwrap();
+    let fd = vfs.open_at(-100, b"/dev/dxg", 0, 0).unwrap();
+    let file = file(&vfs, fd);
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let (device, context) = prepare_test_context(&file, &mut memory);
+    memory.write(0x1600, b"original").unwrap();
+    let mut create = [0; 48];
+    create[..4].copy_from_slice(&context.to_le_bytes());
+    create[4..8].copy_from_slice(&1u32.to_le_bytes());
+    create[8..12].copy_from_slice(&8u32.to_le_bytes());
+    create[16..24].copy_from_slice(&0x1600u64.to_le_bytes());
+    memory.write(0x1400, &create).unwrap();
+    file.ioctl(1, Operation::CreateHwQueue as u32, 0x1400, &mut memory)
+        .unwrap();
+    let queue = memory.read_array::<4>(0x1418).unwrap();
+    let fence = memory.read_array::<4>(0x141c).unwrap();
+    let native_device = match file.objects.lock().unwrap().get(&device).unwrap() {
+        Object::Device(native) => native.clone(),
+        _ => unreachable!(),
+    };
+    let mut registration = Control::new(file.clone());
+    let allocation = registration
+        .insert_object(Object::Allocation {
+            device,
+            parent: device,
+            native: Arc::new(Buffer(native_device)),
+            sysmem: None,
+        })
+        .unwrap();
+    registration.finish();
+    memory.write(0x1800, b"private").unwrap();
+    memory.write(0x1810, &allocation.to_le_bytes()).unwrap();
+    memory.write(0x1814, &allocation.to_le_bytes()).unwrap();
+    memory.write(0x1820, &queue).unwrap();
+    memory.write(0x1824, &fence).unwrap();
+    memory.write(0x1828, &11u64.to_le_bytes()).unwrap();
+    let executor = Arc::new(Executor::default());
+    let operations = [
+        Operation::SubmitCommand,
+        Operation::SubmitCommandToHwQueue,
+        Operation::SubmitSignalSyncObjectsToHwQueue,
+        Operation::SubmitWaitForSyncObjectsToHwQueue,
+    ];
+    let mut controls = Vec::new();
+    for operation in operations {
+        let mut input = vec![0; ((operation as u32 >> 16) & 0x3fff) as usize];
+        match operation {
+            Operation::SubmitCommand => {
+                input[..8].copy_from_slice(&0x20000000u64.to_le_bytes());
+                input[8..12].copy_from_slice(&64u32.to_le_bytes());
+                input[12..16].copy_from_slice(&1u32.to_le_bytes());
+                input[24..28].copy_from_slice(&1u32.to_le_bytes());
+                input[28..32].copy_from_slice(&context.to_le_bytes());
+                input[288..296].copy_from_slice(&0x1800u64.to_le_bytes());
+                input[296..300].copy_from_slice(&7u32.to_le_bytes());
+                input[300..304].copy_from_slice(&1u32.to_le_bytes());
+                input[304..308].copy_from_slice(&allocation.to_le_bytes());
+                input[368..372].copy_from_slice(&1u32.to_le_bytes());
+                input[376..384].copy_from_slice(&0x1810u64.to_le_bytes());
+            }
+            Operation::SubmitCommandToHwQueue => {
+                input[..4].copy_from_slice(&queue);
+                input[8..16].copy_from_slice(&9u64.to_le_bytes());
+                input[16..24].copy_from_slice(&0x20000000u64.to_le_bytes());
+                input[24..28].copy_from_slice(&64u32.to_le_bytes());
+                input[40..44].copy_from_slice(&1u32.to_le_bytes());
+                input[48..56].copy_from_slice(&0x1814u64.to_le_bytes());
+            }
+            Operation::SubmitSignalSyncObjectsToHwQueue => {
+                input[..4].copy_from_slice(&1u32.to_le_bytes());
+                input[4..8].copy_from_slice(&1u32.to_le_bytes());
+                input[8..16].copy_from_slice(&0x1820u64.to_le_bytes());
+                input[16..20].copy_from_slice(&1u32.to_le_bytes());
+                input[24..32].copy_from_slice(&0x1824u64.to_le_bytes());
+                input[32..40].copy_from_slice(&0x1828u64.to_le_bytes());
+            }
+            _ => {
+                input[..4].copy_from_slice(&queue);
+                input[4..8].copy_from_slice(&1u32.to_le_bytes());
+                input[8..16].copy_from_slice(&0x1824u64.to_le_bytes());
+                input[16..24].copy_from_slice(&0x1828u64.to_le_bytes());
+            }
+        }
+        memory.write(0x1400, &input).unwrap();
+        let mut control = Control::with_factory(file.clone(), vfs.descriptor_factory())
+            .with_executor(Some(executor.clone()));
+        let mut output = CopiedOutput::default();
+        assert_eq!(
+            file.prepare_ioctl(
+                &mut control,
+                1,
+                operation as u32,
+                0x1400,
+                &memory,
+                &mut output
+            ),
+            Ok(0)
+        );
+        assert!(!control.completion_ready().unwrap());
+        controls.push((control, output));
+    }
+    assert_eq!(calls.load(Relaxed), 0);
+    memory.write(0x1800, &[0xff; 64]).unwrap();
+    file.ioctl(1, DESTROY_CONTEXT, 0x1220, &mut memory).unwrap();
+    file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
+    file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
+    for (index, (mut control, mut output)) in controls.into_iter().enumerate() {
+        let (job, receipt) = executor.0.lock().unwrap().remove(0);
+        let result = job.sync();
+        receipt.complete(result);
+        drop(job);
+        assert!(control.completion_ready().unwrap());
+        assert_eq!(
+            control.progress_device(&mut output),
+            if index == 0 {
+                Err(Errno(1))
+            } else {
+                Ok(Some(0x103))
+            }
+        );
+        assert_eq!(control.progress_device(&mut output), Ok(None));
+        control.finish();
+    }
+    assert_eq!(calls.load(Relaxed), 4);
+    memory.reap_mapping_cleanup().unwrap();
+    assert_eq!(adapters.load(Relaxed), 0);
+    assert_eq!(vfs.read(fd, 8).unwrap(), 99u64.to_le_bytes());
 }
 
 #[test]
