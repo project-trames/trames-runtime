@@ -18,6 +18,11 @@ enum Backend {
     General,
     Perf(Arc<trames_vfs::perf::Event>),
     Fuse(Arc<trames_vfs::fuse::Device>),
+    Dxg {
+        file: Arc<trames_vfs::dxg::File>,
+        control: trames_vfs::dxg::Control,
+        tgid: u32,
+    },
     Sync {
         file: Arc<trames_vfs::sync_file::File>,
         control: trames_vfs::sync_file::Control,
@@ -146,6 +151,17 @@ impl IoctlControl {
             };
             let control = trames_vfs::sync_file::Control::new(&file, factory, request)?;
             self.backend = Some(Backend::Sync { file, control });
+        } else if let Some(file) = self.file.as_ref().and_then(SharedFd::dxg_file) {
+            let Some(factory) = &self.factory else {
+                return Ok(false);
+            };
+            let tgid = factory.local_sender_credentials()[0];
+            let control = trames_vfs::dxg::Control::new(file.clone());
+            self.backend = Some(Backend::Dxg {
+                file,
+                control,
+                tgid,
+            });
         } else if let Some(event) = self.file.as_ref().and_then(SharedFd::perf_event) {
             self.backend = Some(Backend::Perf(event));
         } else if request == trames_vfs::fuse::CLONE
@@ -299,6 +315,18 @@ impl IoctlControl {
                         &view.reader,
                         view.output,
                     ),
+                    Backend::Dxg {
+                        file,
+                        control,
+                        tgid,
+                    } => file.prepare_ioctl(
+                        control,
+                        *tgid,
+                        self.args[1] as u32,
+                        self.args[2],
+                        &view.reader,
+                        view.output,
+                    ),
                     Backend::Perf(event) => {
                         if self.args[1] as u32 == 0x2405 {
                             let Some(factory) = &self.factory else {
@@ -377,6 +405,7 @@ impl IoctlControl {
         if value.is_ok() {
             match self.backend.take() {
                 Some(Backend::Sync { control, .. }) => return Step::Reply(control.finish()),
+                Some(Backend::Dxg { control, .. }) => control.finish(),
                 Some(Backend::Userfault(control)) => {
                     let value = control.finish();
                     if value.is_err() {

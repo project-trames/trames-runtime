@@ -2,6 +2,7 @@
 //! Shared virtual namespace; host IO is confined to an explicitly selected store.
 #![recursion_limit = "512"]
 pub mod binder;
+pub mod dxg;
 mod bpf;
 mod task_name;
 pub use task_name::TaskName;

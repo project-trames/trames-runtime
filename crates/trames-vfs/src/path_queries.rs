@@ -245,6 +245,7 @@ impl Vfs {
             pseudo.mount_policy = source.mount_policy.clone();
             pseudo.nr_open = source.nr_open.clone();
             pseudo.video_device = source.video_device.clone();
+            pseudo.dxg = source.dxg.clone();
         }
         view.query = Some(Authority {
             files: self
@@ -318,6 +319,7 @@ impl Vfs {
                 mount_policy: root.mount_policy.clone(),
                 nr_open: root.nr_open.clone(),
                 video_device: root.video_device.clone(),
+                dxg: root.dxg.clone(),
                 enabled: root.enabled,
                 runtime: root.runtime.clone(),
                 source: root.source.clone(),

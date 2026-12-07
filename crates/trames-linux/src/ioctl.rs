@@ -29,6 +29,14 @@ pub(crate) fn call_accepted(
     {
         return crate::direct::userfault::solo(file, a[1] as u32, a[2], memory);
     }
+    if let Some(file) = vfs
+        .fd_flags_snapshot()
+        .descriptor_control(a[0] as u32)?
+        .shared_file()
+        .dxg_file()
+    {
+        return file.ioctl(vfs.local_sender_credentials()[0], a[1] as u32, a[2], memory);
+    }
     if let Some(event) = vfs.perf_event(a[0] as u32)? {
         if a[1] as u32 == 0x2405 {
             let target = if a[2] == u64::MAX {

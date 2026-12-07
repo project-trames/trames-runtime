@@ -54,5 +54,7 @@ pub fn file_from_fd(fd: fd::OwnedFd) -> std::io::Result<std::fs::File> {
     Ok(fd.into())
 }
 
+pub mod dxg;
+
 mod notify;
 pub use notify::{notification, NotifyReceiver, NotifySender};

@@ -773,6 +773,10 @@ impl Vfs {
                         self.credentials.euid,
                     )))
                 }
+                Content::Device(pseudo::Device::Dxg) => {
+                    let devices = self.pseudo.borrow().dxg.get().cloned().ok_or(Errno(19))?;
+                    Some(events::SharedControl::Dxg(devices.open(self.lock_owner)))
+                }
                 Content::Device(pseudo::Device::SwSync) => {
                     Some(events::SharedControl::Sync(sync_file::File::timeline(
                         self.pseudo

@@ -58,6 +58,7 @@ pub(super) enum SharedControl {
     Tun(Arc<trames_net::tun::Connection>, UserNamespace),
     Sync(Arc<sync_file::File>),
     Binder(Arc<binder::Connection>),
+    Dxg(Arc<dxg::File>),
     Cgroup(Arc<cgroup::CgroupFile>),
     Uring(Arc<Uring>),
     Signal(Arc<SignalMask>),
@@ -105,7 +106,8 @@ impl SharedControl {
             | Self::MessageQueue(_)
             | Self::Tun(..)
             | Self::Cgroup(_)
-            | Self::Binder(_) => return None,
+            | Self::Binder(_)
+            | Self::Dxg(_) => return None,
             Self::Uring(ring) => Anonymous::Uring(ring.clone()),
             Self::Signal(mask) => Anonymous::Signal(mask.clone()),
             Self::Bpf(program) => Anonymous::Bpf(program.clone()),

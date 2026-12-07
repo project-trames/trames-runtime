@@ -1215,3 +1215,62 @@ fn bare_exit_invalidates_old_ioctl_receipts_and_releases_original_unused_slot_be
         );
     }
 }
+
+#[test]
+fn dxg_original_copyout_does_not_repeat_host_open_after_fd_reuse() {
+    use std::sync::atomic::AtomicUsize;
+    use trames_vfs::dxg::{Adapter, AdapterInfo, Backend};
+    struct Native(Arc<AtomicUsize>);
+    impl Adapter for Native {
+        fn query(&self, _: u32, _: &mut [u8]) -> Result<u32, u32> {
+            Ok(0)
+        }
+    }
+    impl Backend for Native {
+        fn enumerate(&self, _: u64) -> Result<Vec<AdapterInfo>, u32> {
+            Ok(Vec::new())
+        }
+        fn open(&self, luid: u64) -> Result<AdapterInfo, u32> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(AdapterInfo {
+                adapter: Arc::new(Native(self.0.clone())),
+                luid,
+                sources: 1,
+                present_move_regions: false,
+            })
+        }
+    }
+    let mut vfs = device_fs();
+    vfs.set_lock_owner(7);
+    let calls = Arc::new(AtomicUsize::new(0));
+    vfs.enable_dxg(Arc::new(Native(calls.clone()))).unwrap();
+    let fd = vfs.open_at(-100, b"/dev/dxg", 0, 0).unwrap();
+    let file = vfs
+        .fd_flags_snapshot()
+        .descriptor_control(fd)
+        .unwrap()
+        .shared_file()
+        .dxg_file()
+        .unwrap();
+    let source = source(&vfs);
+    let mut memory = Gate::new(false, true);
+    memory
+        .memory
+        .write_array(0x2ff8, 96816u64.to_le_bytes())
+        .unwrap();
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let pending = start(&source, args(fd, 0xc00c4701, 0x2ff8), &mut memory, &wake);
+    assert_eq!(calls.load(Relaxed), 1);
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.eventfd(0, 0).unwrap(), fd);
+    memory
+        .memory
+        .write_array(0x2ff8, 1u64.to_le_bytes())
+        .unwrap();
+    memory.write_wait.finish();
+    assert_eq!(value(source.resume(pending, &mut memory)), Ok(0));
+    assert_eq!(calls.load(Relaxed), 1);
+    let handle = memory.memory.read_array::<4>(0x3000).unwrap();
+    assert_eq!(file.ioctl(7, 0xc0044715, 0x3000, &mut memory), Ok(0));
+    assert_ne!(handle, [0; 4]);
+}

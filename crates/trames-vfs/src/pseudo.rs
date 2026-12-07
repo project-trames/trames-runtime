@@ -1049,6 +1049,7 @@ pub(super) struct PseudoFs {
     pub(super) nr_open: DescriptorCeiling,
     pub(super) boot_id: Arc<std::sync::OnceLock<Result<Vec<u8>>>>,
     pub(super) video_device: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) dxg: Arc<std::sync::OnceLock<Arc<dxg::Devices>>>,
     pub(super) enabled: bool,
     pub(super) runtime: RuntimeInfo,
     pub(super) source: Option<Arc<dyn proc_source::ProcSource>>,
@@ -1275,6 +1276,7 @@ pub(super) enum Device {
     SwSync,
     Binder(u8),
     Render,
+    Dxg,
     Unregistered(u32),
     Kmsg,
     Zero,
@@ -1312,6 +1314,7 @@ impl Device {
                 0xf200 => Self::SwSync,
                 0x502 => Self::Ptmx,
                 0xe280 => Self::Render,
+                0x0a7d => Self::Dxg,
                 0xf100..=0xf102 => Self::Binder((value - 0xf100) as u8),
                 _ => Self::Unregistered(value),
             }),
@@ -1325,6 +1328,8 @@ impl Device {
             Self::Binder(device) => 0xf100 + device as u64,
             Self::Unregistered(rdev) => rdev as u64,
             Self::Render => 0xe280,
+            // A namespace-local misc minor; Linux dxgkrnl also allocates one dynamically.
+            Self::Dxg => 0x0a7d,
             Self::Kmsg => 0x10b,
             Self::Zero => 0x105,
             Self::Full => 0x107,
@@ -1342,7 +1347,7 @@ impl Device {
         match self {
             Self::Fuse | Self::Tun | Self::Binder(_) | Self::SwSync => return Err(Errno(22)),
             Self::Unregistered(_) => return Err(Errno(6)),
-            Self::Render => return Err(Errno(22)),
+            Self::Render | Self::Dxg => return Err(Errno(22)),
             Self::Zero | Self::Full => {}
             Self::Random | Self::Urandom => getrandom::fill(&mut data).map_err(|_| Errno(5))?,
             Self::Kmsg => return Err(Errno(29)),
@@ -1357,7 +1362,7 @@ impl Device {
         match self {
             Self::Fuse | Self::Tun | Self::Binder(_) | Self::SwSync => Err(Errno(22)),
             Self::Unregistered(_) => Err(Errno(6)),
-            Self::Render => Err(Errno(22)),
+            Self::Render | Self::Dxg => Err(Errno(22)),
             Self::Full => Err(Errno(28)),
             Self::Kmsg => Err(Errno(29)),
             Self::Pts(_, _) => Err(Errno(11)),
@@ -2089,6 +2094,7 @@ impl Vfs {
                     | b"/dev/hwbinder"
                     | b"/dev/vndbinder"
                     | b"/dev/sw_sync"
+                    | b"/dev/dxg"
                     | b"/dev/vda"
                     | b"/dev/vda1"
                     | b"/dev/trames"
@@ -2183,6 +2189,7 @@ impl Vfs {
             b"/sys/devices/platform" | b"/sys/devices/platform/trames" |
             b"/sys/devices/platform/trames/drm" | b"/sys/devices/platform/trames/drm/renderD128" |
             b"/sys/bus" | b"/sys/bus/platform" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(directory()),
+            b"/dev/dxg" if self.pseudo.borrow().dxg.get().is_some() => return Ok(Some((Content::Device(Device::Dxg), 0o20666))),
             b"/dev/dri/renderD128" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(Some((Content::Device(Device::Render), 0o20666))),
             b"/sys/dev/char/226:128" | b"/sys/class/drm/renderD128" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(link(b"../../devices/platform/trames/drm/renderD128".to_vec())),
             b"/sys/devices/platform/trames/drm/renderD128/device" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(link(b"../..".to_vec())),
@@ -3246,6 +3253,9 @@ impl Vfs {
                 b"/sys/devices" => names.push(b"platform".to_vec()),
                 _ => {}
             }
+        }
+        if path == b"/dev" && self.pseudo.borrow().dxg.get().is_some() {
+            names.push(b"dxg".to_vec());
         }
         if path == b"/dev" && self.bridge.is_some() {
             names.push(b"trames".to_vec());

@@ -319,6 +319,7 @@ impl RingWaitOps for Ring {
     }
 }
 
-#[cfg(test)]
+// These native-fd fixtures use std::os::unix; portable ioctl tests run on Windows.
+#[cfg(all(test, unix))]
 #[path = "wait_tests.rs"]
 mod tests;

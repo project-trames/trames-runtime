@@ -704,6 +704,12 @@ impl SharedFd {
             _ => None,
         }
     }
+    pub fn dxg_file(&self) -> Option<Arc<dxg::File>> {
+        match &self.open.control {
+            Some(events::SharedControl::Dxg(file)) => Some(file.clone()),
+            _ => None,
+        }
+    }
     pub fn sync_file(&self) -> Option<Arc<sync_file::File>> {
         match &self.open.control {
             Some(events::SharedControl::Sync(file)) => Some(file.clone()),
