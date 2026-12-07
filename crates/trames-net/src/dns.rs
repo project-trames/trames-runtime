@@ -138,22 +138,43 @@ fn resolve_records(question: &Question) -> Response {
         {
             Response::Wire(packet)
         }
+        Err(error) if error.raw_os_error() == Some(9501) => {
+            // DNS_INFO_NO_RECORDS is NODATA, not a nonexistent name.
+            Response::Addresses(Vec::new(), 0)
+        }
+        Err(error) if error.raw_os_error() == Some(9003) => {
+            Response::Addresses(Vec::new(), 3)
+        }
         _ => Response::Addresses(Vec::new(), 2),
     }
 }
 #[cfg(windows)]
-fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
-    match trames_platform::dns::resolve_host(name, kind == 28) {
-        Ok(addresses) => (addresses, 0),
-        Err(error) => (
-            Vec::new(),
-            if matches!(error.raw_os_error(), Some(11001 | 11004)) {
-                3
-            } else {
-                2
-            },
-        ),
+fn resolve_addresses(question: &Question) -> Response {
+    match trames_platform::dns::resolve_host(&question.name, question.kind == 28) {
+        Ok(addresses) => address_response(addresses, 0),
+        Err(error) if error.raw_os_error() == Some(11004) => {
+            Response::Addresses(Vec::new(), 0)
+        }
+        Err(error) if error.raw_os_error() == Some(11001) => {
+            // WSAHOST_NOT_FOUND also means "no result for these parameters".
+            // An A-only host can produce it for AF_INET6. Only the original
+            // question's native DNS result can distinguish NODATA/NXDOMAIN;
+            // never query the unrelated family or invent a negative name.
+            resolve_records(question)
+        }
+        Err(_) => Response::Addresses(Vec::new(), 2),
     }
+}
+#[cfg(unix)]
+fn resolve_addresses(question: &Question) -> Response {
+    let (addresses, code) = resolve(&question.name, question.kind);
+    address_response(addresses, code)
+}
+fn address_response(mut addresses: Vec<IpAddr>, code: u8) -> Response {
+    addresses.sort();
+    addresses.dedup();
+    addresses.truncate(8);
+    Response::Addresses(addresses, code)
 }
 impl Resolver {
     pub fn new() -> Self {
@@ -176,11 +197,7 @@ impl Resolver {
                         complete,
                     } = job;
                     let response = if matches!(question.kind, 1 | 28) {
-                        let (mut addresses, code) = resolve(&question.name, question.kind);
-                        addresses.sort();
-                        addresses.dedup();
-                        addresses.truncate(8);
-                        Response::Addresses(addresses, code)
+                        resolve_addresses(&question)
                     } else {
                         resolve_records(&question)
                     };
