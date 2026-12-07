@@ -2,6 +2,8 @@
 //! Standard guest Wayland WSI over owned native GPU images. Resource readiness
 //! parks the original task without a service thread; presentation copies no pixels.
 use super::*;
+#[cfg(windows)]
+mod windows;
 use std::{
     io,
     sync::atomic::{AtomicU8, Ordering},
@@ -52,6 +54,8 @@ struct NativeImage {
     state: AtomicU8,
     budget: crate::Budget,
     bytes: u64,
+    #[cfg(windows)]
+    shared: Option<windows::Export>,
 }
 impl Drop for NativeImage {
     fn drop(&mut self) {
@@ -66,6 +70,8 @@ impl Drop for NativeImage {
 struct Completion {
     device: Arc<Device>,
     fence: vk::Fence,
+    #[cfg(windows)]
+    pool: Option<windows::Commands>,
 }
 impl Completion {
     fn ready(&self) -> std::result::Result<bool, vk::Result> {
@@ -76,6 +82,7 @@ impl Drop for Completion {
     fn drop(&mut self) {
         unsafe {
             self.device.native.destroy_fence(self.fence, None);
+
         }
     }
 }
@@ -84,6 +91,8 @@ struct Frame {
     completion: Arc<Completion>,
     mailbox: bool,
     _permit: trames_wayland::GpuPermit,
+    #[cfg(windows)]
+    shared: Arc<NativeImage>,
     #[cfg(target_os = "linux")]
     queue: trames_graphics::VulkanQueue,
 }
@@ -115,6 +124,14 @@ unsafe impl GpuImage for Frame {
                 layout: vk::ImageLayout::GENERAL.as_raw() as u32,
             })
         }
+    }
+    #[cfg(windows)]
+    fn win32_image(&self) -> Option<trames_graphics::Win32Image> {
+        self.shared.shared.as_ref().map(|e| e.info)
+    }
+    fn has_alpha(&self) -> bool {
+        // The virtual WSI profile exposes only COMPOSITE_ALPHA_OPAQUE.
+        false
     }
     fn ready(&self) -> io::Result<bool> {
         self.completion
@@ -384,8 +401,12 @@ impl NativeImage {
         height: u32,
         usage: u32,
     ) -> Result<Arc<Self>> {
+        Self::allocate_impl(backend, device, width, height, usage, false)
+    }
+    fn allocate_impl(backend: &Backend, device: Arc<Device>, width: u32, height: u32,
+        usage: u32, _shared: bool) -> Result<Arc<Self>> {
         let d = &device.native;
-        #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_vendor = "apple", windows)), allow(unused_mut))]
         let mut info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::B8G8R8A8_UNORM)
@@ -410,6 +431,13 @@ impl NativeImage {
         {
             info = info.push_next(&mut export);
         }
+        #[cfg(windows)]
+        { info.usage |= vk::ImageUsageFlags::TRANSFER_SRC; }
+        #[cfg(windows)]
+        let mut external = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        #[cfg(windows)]
+        if _shared { info = info.push_next(&mut external); }
         let raw = unsafe { d.create_image(&info, None) }?;
         let requirements = unsafe { d.get_image_memory_requirements(raw) };
         let types = device.memory_properties;
@@ -441,14 +469,15 @@ impl NativeImage {
             }
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
-        let memory = match unsafe {
-            d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(bytes)
-                    .memory_type_index(index),
-                None,
-            )
-        } {
+        #[allow(unused_mut)]
+        let mut allocation = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index);
+        #[cfg(windows)]
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        #[cfg(windows)]
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(raw);
+        #[cfg(windows)]
+        if _shared { allocation = allocation.push_next(&mut export).push_next(&mut dedicated); }
+        let memory = match unsafe { d.allocate_memory(&allocation, None) } {
             Ok(memory) => memory,
             Err(e) => {
                 unsafe {
@@ -466,7 +495,7 @@ impl NativeImage {
             backend.budget.release(bytes);
             return Err(e.into());
         }
-        #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_vendor = "apple", windows)), allow(unused_mut))]
         let mut image = Self {
             device: device.clone(),
             image: raw,
@@ -478,7 +507,11 @@ impl NativeImage {
             state: AtomicU8::new(0),
             budget: backend.budget.clone(),
             bytes,
+            #[cfg(windows)]
+            shared: None,
         };
+        #[cfg(windows)]
+        if _shared { image.shared = Some(windows::Export::new(&device, memory, bytes, index, width, height, info.usage)?); }
         #[cfg(target_vendor = "apple")]
         {
             let mut texture = vk::ExportMetalTextureInfoEXT::default()
@@ -673,6 +706,8 @@ impl Backend {
                     .gpu_budget
                     .reserve()
                     .ok_or(Failure::Vk(vk::Result::NOT_READY))?;
+                #[cfg(windows)]
+                let (shared, commands) = windows::snapshot(self, &device, queue, &chain.pool.images[a[3] as usize])?;
                 let completion = Arc::new(Completion {
                     device: device.clone(),
                     fence: unsafe {
@@ -680,11 +715,17 @@ impl Backend {
                             .native
                             .create_fence(&vk::FenceCreateInfo::default(), None)
                     }?,
+                    #[cfg(windows)]
+                    pool: Some(commands),
                 });
                 let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
                 let submit = vk::SubmitInfo::default()
                     .wait_semaphores(&waits)
                     .wait_dst_stage_mask(&stages);
+                #[cfg(windows)]
+                let commands = [completion.pool.as_ref().unwrap().raw];
+                #[cfg(windows)]
+                let submit = submit.command_buffers(&commands);
                 if let Err(e) = device.with_queue(queue, || unsafe {
                     device
                         .native
@@ -705,6 +746,8 @@ impl Backend {
                     completion,
                     mailbox: chain.mailbox,
                     _permit: permit,
+                    #[cfg(windows)]
+                    shared,
                     #[cfg(target_os = "linux")]
                     queue: device.queue_capability(queue),
                 });

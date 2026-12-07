@@ -38,6 +38,7 @@ pub(super) struct Allocation {
     pointer: usize,
     length: usize,
     storage: Storage,
+    mapping: std::sync::OnceLock<trames_memory::SharedMapping>,
     budget: crate::Budget,
 }
 enum Storage {
@@ -78,6 +79,7 @@ impl Allocation {
                 pointer: mapping.allocation_pointer() as usize,
                 length: mapping.allocation_len(),
                 storage: Storage::File(mapping),
+                mapping: Default::default(),
                 budget: budget.clone(),
             }))
         }
@@ -94,6 +96,7 @@ impl Allocation {
                 pointer,
                 length: _layout.size(),
                 storage: Storage::Host(_layout),
+                mapping: Default::default(),
                 budget: budget.clone(),
             }))
         }
@@ -117,6 +120,7 @@ impl Allocation {
             pointer: pointer as usize,
             length: size,
             storage: Storage::Native { memory, device },
+            mapping: Default::default(),
             budget: budget.clone(),
         })
     }
@@ -145,14 +149,21 @@ impl Allocation {
                 .with_external_revision(self.revision.clone())
                 .with_offset(offset);
         }
-        // SAFETY: the allocation is initialized stable host storage. Both native
-        // Vulkan objects and all guest mappings retain its Arc. Vulkan keeps its
-        // original application-owned CPU/GPU synchronization requirements.
-        unsafe {
-            trames_memory::SharedMapping::from_allocation(self.pointer(), self.len(), self.clone())
-        }
-        .with_external_revision(self.revision.clone())
-        .with_offset(offset)
+        // The private cached descriptor shares the byte-borrow domain across
+        // unmap/remap and aliases. It never escapes without retaining this Arc;
+        // keeping a strong self-owner inside the cache would create a cycle.
+        self.mapping
+            .get_or_init(|| {
+                // SAFETY: this private descriptor is stored inside the allocation.
+                // All escaped clones below retain its exact storage/budget owner.
+                unsafe {
+                    trames_memory::SharedMapping::from_allocation(self.pointer(), self.len(), ())
+                }
+            })
+            .clone()
+            .retaining(self.clone())
+            .with_external_revision(self.revision.clone())
+            .with_offset(offset)
     }
 }
 impl Drop for Allocation {
@@ -255,6 +266,22 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resource_remaps_share_original_borrow_domain_without_owner_cycle() {
+        let budget = crate::Budget::default();
+        let owner = Allocation::new(8192, 4096, &budget).unwrap();
+        let first = owner.mapping(0).unwrap();
+        let second = owner.mapping(0).unwrap();
+        let page = first.shared_page();
+        assert!(Arc::ptr_eq(&page, &second.shared_page()));
+        drop(owner);
+        assert!(budget.used() > 0);
+        drop(first);
+        drop(second);
+        assert!(budget.used() > 0);
+        drop(page);
+        assert_eq!(budget.used(), 0);
+    }
     #[test]
     fn generic_padding_owns_whole_granules_without_changing_other_contracts() {
         let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;

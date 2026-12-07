@@ -273,3 +273,21 @@ mod tests {
         assert_eq!(fence.kind(), FenceKind::Notification);
     }
 }
+
+/// An OPAQUE_WIN32 NT memory handle. The producing frame owns it and proves
+/// GPU completion before publication. Importers match the exact driver/device,
+/// allocation geometry and original image creation parameters.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct Win32Image {
+    pub handle: usize,
+    pub size: u64,
+    pub memory_type: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub device_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
+    pub luid: [u8; 8],
+}
