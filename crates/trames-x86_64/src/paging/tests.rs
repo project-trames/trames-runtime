@@ -59,6 +59,151 @@ fn leaf(tables: &Tables<Page>, va: u64) -> u64 {
         ((va >> 12) & 511) as usize,
     )
 }
+fn directory(tables: &Tables<Page>, va: u64) -> u64 {
+    read(
+        &tables.children[&(1, va >> 30)],
+        ((va >> 21) & 511) as usize,
+    )
+}
+#[test]
+fn large_user_extent_uses_one_pde_and_splits_without_changing_neighbors() {
+    let pool = Pool::new();
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        tables
+            .map_user_2m(0x400000, 0x200000, true, false, || pool.page())
+            .unwrap();
+        assert!(tables.is_user_2m(0x401000));
+        assert_eq!(directory(&tables, 0x400000), 0x200087 | NX);
+        assert_eq!(tables.user_pages(), 512);
+        assert_eq!(tables.table_pages(), 3);
+        assert!(!tables.children.contains_key(&(2, 0x400000 >> 21)));
+        // Emulate hardware A/D and a large-page PAT attribute before splitting.
+        write(&tables.children[&(1, 0)], 2, 0x200087 | NX | 0x60 | 0x1000);
+        tables
+            .map_user(0x403000, 0x900000, false, true, || pool.page())
+            .unwrap();
+        assert!(!tables.is_user_2m(0x400000));
+        assert_eq!(tables.table_pages(), 4);
+        assert_eq!(leaf(&tables, 0x403000), 0x900005);
+        for index in (0..512).filter(|&index| index != 3) {
+            assert_eq!(
+                leaf(&tables, 0x400000 + index * PAGE_SIZE),
+                (0x200000 + index * PAGE_SIZE) | NX | 0xe7
+            );
+        }
+        assert_eq!(tables.user_pages(), 512);
+    }
+}
+#[test]
+fn partial_large_unmap_retires_only_the_selected_leaf_and_retains_walk_owners() {
+    let pool = Pool::new();
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        tables
+            .map_user_2m(0x400000, 0x200000, true, false, || pool.page())
+            .unwrap();
+        assert!(tables
+            .unmap_user_range(0x401000, PAGE_SIZE, || pool.page())
+            .unwrap());
+        assert_eq!(tables.user_pages(), 511);
+        assert_eq!(leaf(&tables, 0x401000), 0);
+        assert_eq!(leaf(&tables, 0x400000), 0x200007 | NX);
+        assert_eq!(leaf(&tables, 0x402000), 0x202007 | NX);
+        assert!(!tables.contains_user_range(0x401000, PAGE_SIZE));
+        assert!(tables.contains_user_range(0x401000, PAGE_SIZE * 2));
+        tables
+            .unmap_user_range(0x400000, BLOCK_SIZE, || pool.page())
+            .unwrap();
+        assert_eq!(tables.user_pages(), 0);
+        assert_eq!(tables.retired_pages(), 3);
+        assert!(pool.dropped.borrow().is_empty());
+        tables.after_flush();
+        assert_eq!(pool.dropped.borrow().len(), 3);
+        assert_eq!(tables.table_pages(), 1);
+    }
+}
+#[test]
+fn failed_large_split_preserves_the_original_pde_and_whole_unmap_needs_no_allocation() {
+    let pool = Pool::new();
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        tables
+            .map_user_2m(0x400000, 0x200000, true, false, || pool.page())
+            .unwrap();
+        let before = directory(&tables, 0x400000);
+        pool.remaining.set(0);
+        assert!(tables
+            .unmap_user_range(0x401000, PAGE_SIZE, || pool.page())
+            .is_err());
+        assert!(tables
+            .map_user(0x402000, 0x900000, false, true, || pool.page())
+            .is_err());
+        assert_eq!(directory(&tables, 0x400000), before);
+        assert_eq!(tables.user_pages(), 512);
+        assert_eq!(tables.table_pages(), 3);
+        assert!(tables
+            .unmap_user_range(0x400000, BLOCK_SIZE, || pool.page())
+            .unwrap());
+        assert_eq!(tables.user_pages(), 0);
+        assert_eq!(tables.retired_pages(), 2);
+        assert!(pool.dropped.borrow().is_empty());
+        tables.after_flush();
+        assert_eq!(pool.dropped.borrow().len(), 2);
+    }
+}
+#[test]
+fn large_replacement_retires_old_pt_and_clear_keeps_supervisor_mappings() {
+    let pool = Pool::new();
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        tables
+            .map_supervisor(crate::monitor::VIRTUAL_BASE, 0x10000, false, true, || {
+                pool.page()
+            })
+            .unwrap();
+        tables
+            .map_user(0x401000, 0x900000, false, true, || pool.page())
+            .unwrap();
+        tables
+            .map_user_2m(0x400000, 0x200000, true, false, || pool.page())
+            .unwrap();
+        assert_eq!(tables.retired_pages(), 1);
+        assert!(pool.dropped.borrow().is_empty());
+        tables
+            .map_user(0x800000, 0xa00000, false, true, || pool.page())
+            .unwrap();
+        tables.clear_users();
+        assert_eq!(tables.user_pages(), 0);
+        assert_eq!(leaf(&tables, crate::monitor::VIRTUAL_BASE), 0x10001);
+        assert!(pool.dropped.borrow().is_empty());
+        tables.after_flush();
+        assert_eq!(tables.table_pages(), 4);
+    }
+}
+#[test]
+fn large_mapping_rejects_misalignment_and_physical_width_without_partial_admission() {
+    let pool = Pool::new();
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 20).unwrap();
+        assert!(tables
+            .map_user_2m(0x400000, 0, true, false, || pool.page())
+            .is_err());
+        assert_eq!(tables.user_pages(), 0);
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        for (va, gpa) in [
+            (0x401000, 0x200000),
+            (0x400000, 0x201000),
+            (0x400000, 1 << 36),
+        ] {
+            assert!(tables
+                .map_user_2m(va, gpa, true, false, || pool.page())
+                .is_err());
+        }
+        assert_eq!(tables.user_pages(), 0);
+        assert_eq!(tables.table_pages(), 1);
+    }
+}
 #[test]
 fn sparse_four_level_user_and_supervisor_mappings_have_independent_leaf_permissions() {
     let pool = Pool::new();

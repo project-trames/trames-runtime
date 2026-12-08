@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Four-level, 4 KiB, non-global x86 tables. Mapping policy stays in Memory.
+//! Four-level, 4 KiB/2 MiB, non-global x86 tables. Policy stays in Memory.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -8,8 +8,10 @@ use std::{
 use trames_execution::{GuestAbi, X86_64Abi};
 
 pub const PAGE_SIZE: u64 = 4096;
+pub const BLOCK_SIZE: u64 = 2 * 1024 * 1024;
 const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;
+const PS: u64 = 1 << 7;
 type Key = (u8, u64);
 
 /// A uniquely owned VM control page, with no OS/hypervisor handle in this API.
@@ -108,6 +110,18 @@ impl<P: TablePage> Tables<P> {
     pub fn contains_user(&self, va: u64) -> bool {
         self.users.contains(&va)
     }
+    pub fn contains_user_range(&self, va: u64, length: u64) -> bool {
+        self.users
+            .range(va..)
+            .next()
+            .is_some_and(|&at| at - va < length)
+    }
+    /// Read only while the transport's stopped-root contract holds.
+    pub fn is_user_2m(&self, va: u64) -> bool {
+        self.children.get(&(1, va >> 30)).is_some_and(|directory| {
+            read(directory, ((va >> 21) & 511) as usize) & (PS | 5) == PS | 5
+        })
+    }
     pub fn table_pages(&self) -> usize {
         1 + self.children.len() + self.retired.len()
     }
@@ -136,6 +150,73 @@ impl<P: TablePage> Tables<P> {
         self.users.insert(va);
         Ok(())
     }
+    /// Install one uniformly admitted 2 MiB user extent. Replacing an existing
+    /// PT retains that owner until after_flush, just like ordinary unmapping.
+    /// # Safety
+    /// Same stopped-root, RAM ownership and invalidation contract as map_user.
+    pub unsafe fn map_user_2m<E>(
+        &mut self,
+        va: u64,
+        gpa: u64,
+        writable: bool,
+        executable: bool,
+        allocate: impl FnMut() -> Result<P, E>,
+    ) -> Result<(), MapError<E>> {
+        if va >= X86_64Abi::ADDRESS_LIMIT || !va.is_multiple_of(BLOCK_SIZE) {
+            return Err(MapError::VirtualAddress(va));
+        }
+        if !gpa.is_multiple_of(BLOCK_SIZE)
+            || gpa
+                .checked_add(BLOCK_SIZE)
+                .is_none_or(|end| end > self.physical_limit)
+        {
+            return Err(MapError::PhysicalAddress(gpa));
+        }
+        let flags = 5 | PS | u64::from(writable) << 1 | if executable { 0 } else { NX };
+        self.map_at(va, gpa, flags, 21, allocate)?;
+        self.users
+            .extend((va..va + BLOCK_SIZE).step_by(PAGE_SIZE as usize));
+        Ok(())
+    }
+    /// Materialize the old large mapping as exact 4 KiB leaves. Allocation and
+    /// initialization complete before replacing the PDE; failure leaves it intact.
+    /// # Safety
+    /// Same stopped/invalidation contract as map_user. Invalidate the former
+    /// large translation before reentry, including when only one leaf changes.
+    pub unsafe fn split_user_2m<E>(
+        &mut self,
+        va: u64,
+        mut allocate: impl FnMut() -> Result<P, E>,
+    ) -> Result<bool, MapError<E>> {
+        if va >= X86_64Abi::ADDRESS_LIMIT || !va.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::VirtualAddress(va));
+        }
+        if !self.is_user_2m(va) {
+            return Ok(false);
+        }
+        let directory = &self.children[&(1, va >> 30)];
+        let index = ((va >> 21) & 511) as usize;
+        let old = read(directory, index);
+        let page = allocate().map_err(MapError::Storage)?;
+        physical(page.physical_address(), self.physical_limit)?;
+        let base = old & PHYSICAL & !(BLOCK_SIZE - 1);
+        // A/D, rights and cache attributes survive. Large PAT(bit12) becomes
+        // the ordinary PTE PAT(bit7); it is not part of the large physical base.
+        let flags = old & (NX | 0xf7f) | ((old >> 12) & 1) << 7;
+        for slot in 0..512 {
+            write(&page, slot, (base + slot as u64 * PAGE_SIZE) | flags);
+        }
+        let address = page.physical_address();
+        assert!(self.children.insert((2, va >> 21), page).is_none());
+        // Parent rights stay permissive so a subsequent single-leaf change
+        // can independently alter W/U/NX without changing its neighbors.
+        write(
+            &self.children[&(1, va >> 30)],
+            index,
+            address | 7 | (old & 0x20),
+        );
+        Ok(true)
+    }
     /// # Safety
     /// Same stopped/invalidation contract as map_user. Only canonical high-half
     /// control addresses are accepted; their leaves are supervisor-only.
@@ -159,12 +240,31 @@ impl<P: TablePage> Tables<P> {
         user: bool,
         writable: bool,
         executable: bool,
+        allocate: impl FnMut() -> Result<P, E>,
+    ) -> Result<(), MapError<E>> {
+        let flags =
+            1 | u64::from(writable) << 1 | u64::from(user) << 2 | if executable { 0 } else { NX };
+        self.map_at(va, gpa, flags, 12, allocate)
+    }
+    fn map_at<E>(
+        &mut self,
+        va: u64,
+        gpa: u64,
+        flags: u64,
+        leaf_shift: u32,
         mut allocate: impl FnMut() -> Result<P, E>,
     ) -> Result<(), MapError<E>> {
         physical(gpa, self.physical_limit)?;
+        if leaf_shift == 12 && self.is_user_2m(va) {
+            // SAFETY: inherited stopped root and invalidation requirement.
+            unsafe {
+                self.split_user_2m(va, &mut allocate)?;
+            }
+        }
         let mut parent = None;
         let mut added: Vec<(Key, Option<Key>, usize)> = Vec::new();
-        for (level, shift) in [39, 30, 21].into_iter().enumerate() {
+        let levels = if leaf_shift == 21 { 2 } else { 3 };
+        for (level, shift) in [39, 30, 21].into_iter().take(levels).enumerate() {
             let key = (level as u8, va >> shift);
             let index = ((va >> shift) & 511) as usize;
             if !self.children.contains_key(&key) {
@@ -194,47 +294,111 @@ impl<P: TablePage> Tables<P> {
             parent = Some(key);
         }
         let leaf = &self.children[&parent.unwrap()];
-        let flags =
-            1 | u64::from(writable) << 1 | u64::from(user) << 2 | if executable { 0 } else { NX };
-        write(leaf, ((va >> 12) & 511) as usize, gpa | flags);
+        write(leaf, ((va >> leaf_shift) & 511) as usize, gpa | flags);
+        if leaf_shift == 21 {
+            if let Some(old) = self.children.remove(&(2, va >> 21)) {
+                self.retired.push(old);
+            }
+        }
         Ok(())
     }
     /// # Safety
     /// Same stopped/invalidation contract as map_user. Empty tables are detached
     /// but retained until after_flush; stale hardware walks cannot use freed RAM.
+    /// This original 4 KiB API requires a split leaf; large-map clients use
+    /// unmap_user_range with their allocator for transparent partial splitting.
     pub unsafe fn unmap_user(&mut self, va: u64) -> bool {
+        assert!(
+            !self.is_user_2m(va),
+            "split a large leaf before single-page removal"
+        );
         if !self.users.remove(&va) {
             return false;
         }
-        let mut parent = None;
-        let mut path = Vec::new();
-        for (level, shift) in [39, 30, 21].into_iter().enumerate() {
-            let key = (level as u8, va >> shift);
-            path.push((key, parent, ((va >> shift) & 511) as usize));
-            parent = Some(key);
-        }
         write(
-            &self.children[&parent.unwrap()],
+            &self.children[&(2, va >> 21)],
             ((va >> 12) & 511) as usize,
             0,
         );
-        for (key, parent, index) in path.into_iter().rev() {
+        self.retire_empty(va, 2);
+        true
+    }
+    fn retire_empty(&mut self, va: u64, depth: usize) {
+        let shifts = [39, 30, 21];
+        for level in (0..=depth).rev() {
+            let key = (level as u8, va >> shifts[level]);
             if (0..512).any(|i| read(&self.children[&key], i) != 0) {
                 break;
             }
-            let table = parent.map_or(&self.root, |k| &self.children[&k]);
-            write(table, index, 0);
+            let table = if level == 0 {
+                &self.root
+            } else {
+                &self.children[&((level - 1) as u8, va >> shifts[level - 1])]
+            };
+            write(table, ((va >> shifts[level]) & 511) as usize, 0);
             self.retired.push(self.children.remove(&key).unwrap());
         }
-        true
+    }
+    fn unmap_2m(&mut self, va: u64) {
+        write(
+            &self.children[&(1, va >> 30)],
+            ((va >> 21) & 511) as usize,
+            0,
+        );
+        for address in (va..va + BLOCK_SIZE).step_by(PAGE_SIZE as usize) {
+            self.users.remove(&address);
+        }
+        self.retire_empty(va, 1);
+    }
+    /// # Safety
+    /// Same stopped/RAM/invalidation contract as map_user. Partial large leaves
+    /// split before removal; allocation failure keeps the unsplit mapping intact.
+    pub unsafe fn unmap_user_range<E>(
+        &mut self,
+        va: u64,
+        length: u64,
+        mut allocate: impl FnMut() -> Result<P, E>,
+    ) -> Result<bool, MapError<E>> {
+        let end = va.checked_add(length).ok_or(MapError::VirtualAddress(va))?;
+        if va >= X86_64Abi::ADDRESS_LIMIT
+            || end > X86_64Abi::ADDRESS_LIMIT
+            || !va.is_multiple_of(PAGE_SIZE)
+            || !length.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MapError::VirtualAddress(va));
+        }
+        let mut changed = false;
+        let mut address = va;
+        while address < end {
+            if self.is_user_2m(address) {
+                if address.is_multiple_of(BLOCK_SIZE) && end - address >= BLOCK_SIZE {
+                    self.unmap_2m(address);
+                    changed = true;
+                    address += BLOCK_SIZE;
+                    continue;
+                }
+                // SAFETY: inherited stopped root and allocator contract.
+                unsafe {
+                    self.split_user_2m(address, &mut allocate)?;
+                }
+            }
+            // SAFETY: no remaining large mapping at this address.
+            changed |= unsafe { self.unmap_user(address) };
+            address += PAGE_SIZE;
+        }
+        Ok(changed)
     }
     /// # Safety
     /// Same stopped/invalidation contract as unmap_user.
     pub unsafe fn clear_users(&mut self) {
-        let addresses: Vec<_> = self.users.iter().copied().collect();
-        for va in addresses {
-            unsafe {
-                self.unmap_user(va);
+        while let Some(&va) = self.users.first() {
+            if self.is_user_2m(va) {
+                self.unmap_2m(va & !(BLOCK_SIZE - 1));
+            } else {
+                // SAFETY: stopped root, removing one known ordinary leaf.
+                unsafe {
+                    self.unmap_user(va);
+                }
             }
         }
     }
