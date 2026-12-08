@@ -189,6 +189,16 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// parking, switching tasks, returning a fault, or completing a caught panic.
     /// Called even when entry/binding failed; default backends compile to a no-op.
     fn finish_execution(_: &mut Self::Engine) {}
+    /// Complete any worker-local deferred register state before observing or
+    /// replacing architectural state, cloning/migrating this task, or leaving
+    /// the assignment (including a caught panic). Ordinary execution methods
+    /// always return complete state. Software engines have nothing to do.
+    fn materialize_execution_state(
+        &mut self,
+        _: &mut Self::Engine,
+    ) -> Result<(), CpuFault<A>> {
+        Ok(())
+    }
     /// Bound this CPU entry with its existing timer; no auxiliary timer actor.
     fn set_execution_deadline(_: &mut Self::Engine, _: Option<std::time::Instant>) {}
     const FEATURES: A::Features;
@@ -305,6 +315,21 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         _precise: bool,
     ) -> SliceOutcome<A> {
         self.run_parallel(engine, memory, budget)
+    }
+    /// Explicit bounded worker contract: an ordinary syscall may keep FP/TLS
+    /// live in this same engine while the caller handles GPR-only operations.
+    /// The caller must materialize before any whole-state access and on every
+    /// assignment exit, before finish_execution. Never transfer an incomplete
+    /// task to another worker. Other outcomes and ordinary run APIs stay full.
+    /// Backends that do not defer state use their existing scheduled entry.
+    fn run_scheduled_deferred(
+        &mut self,
+        engine: &mut Self::Engine,
+        memory: &mut View,
+        budget: u64,
+        precise: bool,
+    ) -> SliceOutcome<A> {
+        self.run_scheduled(engine, memory, budget, precise)
     }
     /// Execute synchronous native calls inside the existing CPU entry. A
     /// deferred call returns the original pending HLT without retiring it.

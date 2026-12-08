@@ -4,7 +4,7 @@
 //! Task handoff uses retained views; admitted path metadata uses the common
 //! resolver and shared inode objects. Lifecycle and namespace changes still join.
 //! No queue lock spans interpreter or native execution.
-use crate::profile::{Cpu, SliceOutcome};
+use crate::profile::{execution_state, Cpu, SliceOutcome};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -607,7 +607,7 @@ impl<C: Cpu> Starter<C> {
                     let mut syscalls = 0;
                     let mut syscall_time = Duration::ZERO;
                     let mut resource_start = began;
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         loop {
                             if let Some(perf)=&perf_execution {
                                 perf.kernel(job.io.is_some() || job.retry.is_some()
@@ -635,6 +635,9 @@ impl<C: Cpu> Starter<C> {
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(state) = (!(snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending))).then(||snapshot.io_signals.take_trace_update()).flatten() {
+                                    if let Err(error) = work.cpu.materialize_execution_state(&mut engine) {
+                                        break SliceOutcome::Fault(error);
+                                    }
                                     work.cpu.restore_architectural_state(&state);
                                 }
                                 if epoch.is_some() && snapshot.io_signals.effective_affinity() & (1u64 << index) == 0 {
@@ -669,7 +672,7 @@ impl<C: Cpu> Starter<C> {
                                             _=>unreachable!("accepted AIO exit owns no structural import"),
                                         }
                                     }
-                                    if snapshot.io_signals.exit_stop_held() || snapshot.io_signals.trace_exit_stop(status, || work.cpu.architectural_state()) {
+                                    if snapshot.io_signals.exit_stop_held() || snapshot.io_signals.trace_exit_stop(status, || execution_state(&mut work.cpu, &mut engine)) {
                                         maintenance=true;break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     if let (Some(pending),Some(authority)) = (job.gpu_pending.as_mut(),work.gpu.as_ref()) {
@@ -696,7 +699,7 @@ impl<C: Cpu> Starter<C> {
                                         || call.file.as_ref().is_some_and(|file|!file.interruptible())
                                         || call.binder.as_ref().is_some_and(|binder|!binder.interruptible())
                                         || call.aio.as_ref().is_some_and(|aio|!aio.interruptible()));
-                                if !copying_control && snapshot.io_signals.trace_control_point(|| work.cpu.architectural_state()) {
+                                if !copying_control && snapshot.io_signals.trace_control_point(|| execution_state(&mut work.cpu, &mut engine)) {
                                     maintenance=true;break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(wake) = snapshot.io_wake.as_ref().filter(|s| s.ready()) { wake.reset(); }
@@ -707,7 +710,7 @@ impl<C: Cpu> Starter<C> {
                                 }
                                 if let Some(crate::run_queue::WaitState::Completion(wait)) = &job.waiting {
                                     if wait.release.finished() && !snapshot.io_signals.trace_stopped() {
-                                        let stopped = snapshot.io_signals.trace_vfork_done(&wait.release, || work.cpu.architectural_state());
+                                        let stopped = snapshot.io_signals.trace_vfork_done(&wait.release, || execution_state(&mut work.cpu, &mut engine));
                                         // The tracer can switch to SYSCALL at VFORK_DONE even
                                         // when it ran through the clone entry with CONT.
                                         if stopped { work.trace.observe_entry(); }
@@ -733,8 +736,8 @@ impl<C: Cpu> Starter<C> {
                                 // Completion producers may hold resource locks. Publish a return
                                 // stop here, on the owning worker, before the next signal or instruction.
                                 if !(snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)) && work.trace.take_return(|| !snapshot.io_signals.trace_stopped())
-                                    && (snapshot.io_signals.trace_syscall_stop(false,||work.cpu.architectural_state())
-                                        || snapshot.io_signals.trace_single_step() && crate::profile::syscall_step(&snapshot.io_signals, &work.cpu)) {
+                                    && (snapshot.io_signals.trace_syscall_stop(false,||execution_state(&mut work.cpu, &mut engine))
+                                        || snapshot.io_signals.trace_single_step() && crate::profile::syscall_step(&snapshot.io_signals, &mut work.cpu, &mut engine)) {
                                     maintenance=true;break SliceOutcome::Yield {instructions:0};
                                 }
                                 if let Some(crate::run_queue::WaitState::Child(wait)) = &job.waiting {
@@ -765,7 +768,7 @@ impl<C: Cpu> Starter<C> {
                                         job.waiting = None;
                                         continue;
                                     }
-                                    if sig!=9 && !stop_held && snapshot.io_signals.trace_point(sig,Some(shared),||work.cpu.architectural_state()) {
+                                    if sig!=9 && !stop_held && snapshot.io_signals.trace_point(sig,Some(shared),||execution_state(&mut work.cpu, &mut engine)) {
                                         maintenance=true;break SliceOutcome::Yield {instructions:0};
                                     }
                                     if action.handler == 0 && namespace_init && !matches!(sig, 9 | 19) || disposition == trames_kernel::signal::Disposition::Ignore {
@@ -791,6 +794,9 @@ impl<C: Cpu> Starter<C> {
                                     let uninterruptible = snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Namespace(_) | crate::run_queue::WaitState::Policy(_) | crate::run_queue::WaitState::Barrier(_) | crate::run_queue::WaitState::Page(_))) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Completion(wait)) if !wait.release.finished()) || job.pending_cpu.is_some() || job.gpu_pending.is_some() || job.io.as_ref().is_some_and(|io| io.file_pending().is_some_and(|f|!f.interruptible()) || io.aio.as_ref().is_some_and(|call|!call.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || matches!(io.number, 2 | 270 | 271))
                                         || job.retry.as_ref().is_some_and(|call| call.file.as_ref().is_some_and(|f|!f.interruptible()) || call.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || call.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || call.number == 2);
                                     if disposition == trames_kernel::signal::Disposition::Handler && !uninterruptible {
+                                        if let Err(error) = work.cpu.materialize_execution_state(&mut engine) {
+                                            break SliceOutcome::Fault(error);
+                                        }
                                         #[cfg(feature = "guest-amd64")]
                                         work.trace.resolve_pause_restart(&mut work.cpu, true);
                                         if let Some((action, info)) = snapshot.actions.take_handler(&snapshot.io_signals, sig, shared) {
@@ -822,6 +828,9 @@ impl<C: Cpu> Starter<C> {
                                     }
                                     let delivered = crate::profile::user(work.memory.as_deref_mut().expect("signal completion View"), |memory| delivery.progress(memory));
                                     if let Some(delivered) = delivered {
+                                        if let Err(error) = work.cpu.materialize_execution_state(&mut engine) {
+                                            break SliceOutcome::Fault(error);
+                                        }
                                         job.waiting = None;
                                         if delivered.completion.as_ref().is_some_and(|completion|completion.account_io) { syscalls += 1; }
                                         match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
@@ -844,6 +853,9 @@ impl<C: Cpu> Starter<C> {
                                         break SliceOutcome::Yield { instructions:0 };
                                     }
                                     job.waiting=None;
+                                    if let Err(error) = work.cpu.materialize_execution_state(&mut engine) {
+                                        break SliceOutcome::Fault(error);
+                                    }
                                     match snapshot.resume_io_frame(&mut work.cpu, work.memory.as_deref_mut().expect("original signal frame View")) {
                                         Ok((Some(fault), _)) => {
                                             parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
@@ -1104,7 +1116,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             #[cfg(feature = "guest-amd64")]
                             work.trace.resolve_pause_restart(&mut work.cpu, false);
                             let stepping = work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_single_step());
-                            if stepping && work.syscalls.as_ref().is_some_and(|s| crate::profile::pending_step(&s.io_signals, &work.cpu)) {
+                            if stepping && work.syscalls.as_ref().is_some_and(|s| crate::profile::pending_step(&s.io_signals, &mut work.cpu, &mut engine)) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
                             let budget = if stepping && C::EXACT_INSTRUCTIONS { credit.min(1) } else { credit };
@@ -1178,7 +1190,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     inline_continue = calls == 32 && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget);
                                     result
                                 } else {
-                                    work.cpu.run_scheduled(&mut engine, work.memory.as_deref_mut().expect("worker view"), budget,
+                                    work.cpu.run_scheduled_deferred(&mut engine, work.memory.as_deref_mut().expect("worker view"), budget,
                                         stepping || work.control.precise_budget() || perf_budget.is_some())
                                 };
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
@@ -1217,7 +1229,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             }
                             if stepping && (matches!(&result, SliceOutcome::Yield { instructions: 1 }) && C::EXACT_INSTRUCTIONS
                                 || matches!(&result, SliceOutcome::Fault(fault) if fault.is_single_step()))
-                                && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(|| work.cpu.architectural_state())) {
+                                && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(|| execution_state(&mut work.cpu, &mut engine))) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
                             if let (SliceOutcome::Fault(fault),Some(snapshot)) = (&result,work.syscalls.as_ref()) {
@@ -1234,7 +1246,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             }
                             if matches!(result, SliceOutcome::Syscall { .. }) {
                                 if stepping && fresh_entry { work.trace.observe_entry(); }
-                                if fresh_entry && work.syscalls.as_ref().is_some_and(|snapshot|snapshot.io_signals.trace_syscall_stop(true,||work.cpu.architectural_state())) {
+                                if fresh_entry && work.syscalls.as_ref().is_some_and(|snapshot|snapshot.io_signals.trace_syscall_stop(true,||execution_state(&mut work.cpu, &mut engine))) {
                                     // SVC has advanced PC. Keep the decoded entry pending until CONT;
                                     // retries of this entry must not execute or account the instruction again.
                                     work.trace.observe_entry();
@@ -1254,7 +1266,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 let mut memory = job.work.memory.take().expect("syscall View");
                                 let perf_control=perf_execution.is_none() && matches!(crate::profile::number(&job.work.cpu),241|29);
                                 if let Some(perf)=&perf_execution {perf.kernel(true);}
-                                let step = crate::syscall_dispatch::execute(&mut job, &mut *memory, epoch.as_deref(), index, resumed_policy, result);
+                                let step = crate::syscall_dispatch::execute_deferred(&mut job, &mut *memory, epoch.as_deref(), index, resumed_policy, result, &mut engine);
                                 // Own open/enable must attach before the next run.
                                 // Remote attachment is discovered at CPU boundaries.
                                 if perf_control {perf_execution=job.work.syscalls.as_ref().and_then(|snapshot|snapshot.perf_execution(index,job.work.cpu.program_counter()));}
@@ -1346,7 +1358,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                             instructions += 1;
                                             credit -= 1;
                                         }
-                                        if stepping && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(||work.cpu.architectural_state())) {
+                                        if stepping && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(||execution_state(&mut work.cpu, &mut engine))) {
                                             maintenance=true;break SliceOutcome::Yield {instructions:0};
                                         }
                                         continue;
@@ -1413,6 +1425,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                         }
                     }))
                     .ok();
+                    // Complete on the original engine even after a caught panic;
+                    // no parked/migrated task may carry an unobserved FP bank.
+                    if let Err(error) = job.work.cpu.materialize_execution_state(&mut engine) {
+                        outcome = Some(SliceOutcome::Fault(error));
+                    }
                     if let Some(epoch) = &epoch { epoch.unbind_execution(index); }
                     C::finish_execution(&mut engine);
                     let work = &mut job.work;

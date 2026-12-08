@@ -30,8 +30,31 @@ pub(crate) fn execute<C: Cpu>(
 ) -> Step {
     use trames_memory::UserAbi;
     crate::profile::GuestAbi::with_user(memory, |memory| {
-        execute_user(job, memory, epoch, index, resumed_policy, result)
+        execute_user(job, memory, epoch, index, resumed_policy, result, None)
     })
+}
+/// Only the worker holds a live deferred register bank. Original-mm custody
+/// and standalone tests continue through execute(), whose input is complete.
+#[inline(always)]
+pub(crate) fn execute_deferred<C: Cpu>(
+    job: &mut Job<C>,
+    memory: &mut impl CpuMemory,
+    epoch: Option<&Epoch<C>>,
+    index: usize,
+    resumed_policy: bool,
+    result: SliceOutcome,
+    engine: &mut C::Engine,
+) -> Step {
+    use trames_memory::UserAbi;
+    crate::profile::GuestAbi::with_user(memory, |memory| {
+        execute_user(job, memory, epoch, index, resumed_policy, result, Some(engine))
+    })
+}
+fn execution_state<C: Cpu>(cpu: &mut C, engine: &mut Option<&mut C::Engine>) -> trames_kernel::GuestState {
+    match engine.as_deref_mut() {
+        Some(engine) => crate::profile::execution_state(cpu, engine),
+        None => cpu.architectural_state(),
+    }
 }
 fn execute_user<C: Cpu>(
     job: &mut Job<C>,
@@ -40,6 +63,7 @@ fn execute_user<C: Cpu>(
     index: usize,
     resumed_policy: bool,
     result: SliceOutcome,
+    mut engine: Option<&mut C::Engine>,
 ) -> Step {
     let restart_wait = job.restart_wait.take();
     let work = &mut job.work;
@@ -87,7 +111,7 @@ fn execute_user<C: Cpu>(
                 if entry.action() == 0 {
                     if snapshot
                         .io_signals
-                        .trace_exit_stop(entry.fatal_signal(), || work.cpu.architectural_state())
+                        .trace_exit_stop(entry.fatal_signal(), || execution_state(&mut work.cpu, &mut engine))
                     {
                         job.seccomp_entry = Some(entry);
                         job.pending_cpu = Some(result);
@@ -151,7 +175,7 @@ fn execute_user<C: Cpu>(
                 },
                 |call| *call,
             );
-            let mut state = work.cpu.architectural_state();
+            let mut state = execution_state(&mut work.cpu, &mut engine);
             let completion = call.check(&mut state, memory);
             work.cpu.restore_architectural_state(&state);
             if let Some(value) = completion {
@@ -372,6 +396,11 @@ fn execute_user<C: Cpu>(
             .as_ref()
             .filter(|s| crate::profile::number(&work.cpu) == 139 && s.admit(&work.cpu))
         {
+            if let Some(engine) = engine.as_deref_mut() {
+                if let Err(error) = work.cpu.materialize_execution_state(engine) {
+                    break 'entry Some(SliceOutcome::Fault(error));
+                }
+            }
             match snapshot.return_io_signal(&mut work.cpu, memory) {
                 Ok(None) => work.trace.record(work.cpu.syscall_result()),
                 Ok(Some(fault)) => {
@@ -932,7 +961,7 @@ fn execute_user<C: Cpu>(
                     let status = (crate::profile::argument(&work.cpu, 0) as u8 as i32) << 8;
                     if snapshot
                         .io_signals
-                        .trace_exit_stop(status, || work.cpu.architectural_state())
+                        .trace_exit_stop(status, || execution_state(&mut work.cpu, &mut engine))
                     {
                         job.seccomp_entry = entry;
                         job.pending_cpu = Some(result);
