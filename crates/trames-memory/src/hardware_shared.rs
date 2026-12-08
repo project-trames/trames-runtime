@@ -1002,6 +1002,109 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn typed_scalar_hardware_atomics_keep_the_native_mapping_and_permissions() {
+        use crate::{AtomicOp, CpuMemory, Memory, Permissions};
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let storage = Arc::new(Storage {
+            bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+            borrows: AtomicUsize::new(0),
+        });
+        unsafe {
+            view.export_hardware_page(0x1000, crate::Access::Write, |_| Ok(storage.clone()))
+                .unwrap();
+        }
+        for len in [1, 2, 4, 8] {
+            let address = 0x1000 + len as u64 * 16;
+            let mut old = 0;
+            for op in [
+                AtomicOp::Swap(0xf1),
+                AtomicOp::Add(3),
+                AtomicOp::Clear(0x30),
+                AtomicOp::Xor(0x55),
+                AtomicOp::Set(0x80),
+                AtomicOp::SignedMax(3),
+                AtomicOp::SignedMin(u128::MAX),
+                AtomicOp::Max(0x11),
+                AtomicOp::Min(5),
+                AtomicOp::CompareExchange {
+                    expected: 6,
+                    replacement: 99,
+                },
+                AtomicOp::CompareExchange {
+                    expected: 5,
+                    replacement: 42,
+                },
+            ] {
+                assert_eq!(view.atomic_op(address, len, op).unwrap(), old);
+                old = op.apply(old, len).0;
+                let mut bytes = [0; 16];
+                view.read(address, &mut bytes[..len]).unwrap();
+                assert_eq!(u128::from_le_bytes(bytes), old);
+            }
+        }
+        assert_eq!(storage.borrows.load(Ordering::Relaxed), 0);
+        assert!(view.atomic_op(0x1001, 4, AtomicOp::Add(1)).is_err());
+        assert!(view.atomic_op(0x2000, 4, AtomicOp::Add(1)).is_err());
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(view.atomic_op(0x1000, 4, AtomicOp::Add(1)).is_err());
+        assert_eq!(storage.borrows.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn typed_hardware_atomic_competes_with_an_unlocked_native_actor() {
+        use crate::{AtomicOp, CpuMemory, Memory, Permissions};
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let storage = Arc::new(Storage {
+            bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+            borrows: AtomicUsize::new(0),
+        });
+        unsafe {
+            view.export_hardware_page(0x1000, crate::Access::Write, |_| Ok(storage.clone()))
+                .unwrap();
+        }
+        let actor = storage.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let ready = barrier.clone();
+        let native = std::thread::spawn(move || {
+            ready.wait();
+            for _ in 0..20_000 {
+                // Simulates the byte actor that never acquires SharedPage's
+                // host region guard, exactly like a running native vCPU.
+                unsafe {
+                    core::arch::asm!("lock add dword ptr [{pointer}], 1",
+                        pointer=in(reg) actor.pointer(), options(nostack));
+                }
+            }
+        });
+        barrier.wait();
+        for _ in 0..20_000 {
+            view.atomic_op(0x1000, 4, AtomicOp::Add(1)).unwrap();
+        }
+        native.join().unwrap();
+        assert_eq!(
+            view.read_array::<4>(0x1000).unwrap(),
+            40_000u32.to_le_bytes()
+        );
+        assert_eq!(storage.borrows.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn hardware_view_versions_separate_mapping_and_joined_publication() {
         use crate::{CpuMemory, Memory, Permissions};

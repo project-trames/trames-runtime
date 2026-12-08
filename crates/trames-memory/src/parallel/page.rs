@@ -1241,7 +1241,7 @@ pub(crate) struct RawGuard<'a> {
     pub(super) ownership: Guard<'a>,
 }
 impl RawGuard<'_> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(super) fn atomic(
         &mut self,
         offset: usize,
@@ -1285,7 +1285,7 @@ impl RawGuard<'_> {
         }
         self.publish_write(offset, len);
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn publish_write(&self, offset: usize, len: usize) {
         if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) =
             self.ownership.page().storage()

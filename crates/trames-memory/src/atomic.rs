@@ -55,6 +55,52 @@ impl AtomicOp {
         (next & mask, true)
     }
 }
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod hardware {
+    use super::AtomicOp;
+    use core::arch::asm;
+
+    /// Naturally aligned, retained canonical RAM; the caller holds its original
+    /// region guard. Only typed operations may retry, never an opaque callback.
+    /// 16-byte operations retain the original byte gate: CMPXCHG16B is optional.
+    pub(crate) unsafe fn update(pointer: *mut u8, len: usize, operation: AtomicOp) -> (u128, bool) {
+        let mut old = unsafe {
+            match len {
+                1 => u8::from_le_bytes(crate::raw::read_array(pointer)) as u128,
+                2 => u16::from_le_bytes(crate::raw::read_array(pointer)) as u128,
+                4 => u32::from_le_bytes(crate::raw::read_array(pointer)) as u128,
+                8 => u64::from_le_bytes(crate::raw::read_array(pointer)) as u128,
+                _ => unreachable!(),
+            }
+        };
+        loop {
+            let (new, written) = operation.apply(old, len);
+            let observed: u64;
+            let success: u8;
+            macro_rules! exchange {
+                ($width:literal, $register:literal) => {
+                    unsafe {
+                        asm!(concat!("lock cmpxchg ", $width, " ptr [{pointer}], {new:", $register, "}"),
+                            "sete {success}", pointer=in(reg) pointer, new=in(reg) new as u64,
+                            inout("rax") old as u64 => observed, success=out(reg_byte) success,
+                            options(nostack));
+                    }
+                };
+            }
+            match len {
+                1 => exchange!("byte", "l"),
+                2 => exchange!("word", "x"),
+                4 => exchange!("dword", "e"),
+                8 => exchange!("qword", "r"),
+                _ => unreachable!(),
+            }
+            if success != 0 {
+                return (old, written);
+            }
+            old = observed as u128 & (u128::MAX >> (128 - len * 8));
+        }
+    }
+}
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod hardware {
     use super::AtomicOp;

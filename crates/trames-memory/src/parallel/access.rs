@@ -1566,8 +1566,8 @@ impl CpuMemory for View {
         if !address.is_multiple_of(len as u64) {
             return Err(MemoryError::Alignment(address));
         }
-        #[cfg(target_arch = "aarch64")]
-        if self.hardware_mode {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if self.hardware_mode && (cfg!(target_arch = "aarch64") || len <= 8) {
             let address = self.user_pointer(address);
             self.check(address, len, Access::Read)?;
             let (frame, offset) = self.reached(address, len, Access::Write)?;

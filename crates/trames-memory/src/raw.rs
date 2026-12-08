@@ -40,8 +40,26 @@ pub(crate) unsafe fn copy(mut source: *const u8, mut destination: *mut u8, len: 
             }
             len % 64
         };
-        #[cfg(not(target_arch = "aarch64"))]
-        let remaining = len;
+        #[cfg(target_arch = "x86_64")]
+        let remaining = {
+            let blocks = len / 64;
+            if blocks != 0 {
+                // SSE2 is baseline amd64. Unaligned moves touch exactly these
+                // 64 bytes, without references, speculative tails or AVX state.
+                unsafe {
+                    asm!("2:",
+                        "movdqu xmm0, [{source}]", "movdqu xmm1, [{source} + 16]",
+                        "movdqu xmm2, [{source} + 32]", "movdqu xmm3, [{source} + 48]",
+                        "movdqu [{destination}], xmm0", "movdqu [{destination} + 16], xmm1",
+                        "movdqu [{destination} + 32], xmm2", "movdqu [{destination} + 48], xmm3",
+                        "add {source}, 64", "add {destination}, 64", "dec {blocks}", "jnz 2b",
+                        source=inout(reg) source, destination=inout(reg) destination,
+                        blocks=inout(reg) blocks => _,
+                        out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, options(nostack));
+                }
+            }
+            len % 64
+        };
         let words = remaining / 8;
         if words != 0 {
             #[cfg(target_arch = "aarch64")]
@@ -301,6 +319,106 @@ publication_word!(
 );
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    struct Guarded {
+        base: *mut u8,
+        size: usize,
+    }
+    #[cfg(any(unix, windows))]
+    impl Guarded {
+        fn new() -> Self {
+            let size = trames_platform::page_size();
+            #[cfg(unix)]
+            let base = unsafe {
+                let base = libc::mmap(
+                    std::ptr::null_mut(),
+                    size * 3,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                assert_ne!(base, libc::MAP_FAILED);
+                assert_eq!(
+                    libc::mprotect(
+                        base.cast::<u8>().add(size).cast(),
+                        size,
+                        libc::PROT_READ | libc::PROT_WRITE
+                    ),
+                    0
+                );
+                base.cast()
+            };
+            #[cfg(windows)]
+            let base = unsafe {
+                use windows_sys::Win32::System::Memory::*;
+                let base = VirtualAlloc(
+                    std::ptr::null(),
+                    size * 3,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_NOACCESS,
+                )
+                .cast::<u8>();
+                assert!(!base.is_null());
+                let mut previous = 0;
+                assert_ne!(
+                    VirtualProtect(base.add(size).cast(), size, PAGE_READWRITE, &mut previous),
+                    0
+                );
+                base
+            };
+            Self { base, size }
+        }
+        fn bytes(&self) -> *mut u8 {
+            self.base.wrapping_add(self.size)
+        }
+    }
+    #[cfg(any(unix, windows))]
+    impl Drop for Guarded {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            assert_eq!(unsafe { libc::munmap(self.base.cast(), self.size * 3) }, 0);
+            #[cfg(windows)]
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        self.base.cast(),
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    )
+                },
+                0
+            );
+        }
+    }
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn exact_copy_never_reads_or_writes_a_guard_page() {
+        let source = Guarded::new();
+        let destination = Guarded::new();
+        unsafe {
+            source.bytes().write_bytes(0x5a, source.size);
+        }
+        for len in (0..=257).chain([source.size - 1, source.size]) {
+            for input in [0, source.size - len] {
+                for output in [0, destination.size - len] {
+                    unsafe {
+                        destination.bytes().write_bytes(0x93, destination.size);
+                        super::copy(
+                            source.bytes().add(input),
+                            destination.bytes().add(output),
+                            len,
+                        );
+                        let bytes =
+                            std::slice::from_raw_parts(destination.bytes(), destination.size);
+                        assert!(bytes[..output].iter().all(|&x| x == 0x93));
+                        assert!(bytes[output..output + len].iter().all(|&x| x == 0x5a));
+                        assert!(bytes[output + len..].iter().all(|&x| x == 0x93));
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn exact_copies_preserve_unaligned_ranges_and_neighbors() {
         let source: Vec<u8> = (0..4352).map(|i| (i * 37) as u8).collect();
