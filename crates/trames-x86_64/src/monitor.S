@@ -45,9 +45,25 @@ resume:
     pushq mailbox+0x88(%rip)
     pushq $0x33
     pushq mailbox+0x80(%rip)
-    /* No PCID/PGE: joined mapping edits take effect before returning to user mode. */
+    /* Old transports leave protocol=0 and retain their unconditional CR3 flush.
+     * Opt-in transports request none=0, one INVLPG=1, or full=2. Unknown modes
+     * are conservative full flushes. Clear mode only after invalidation: the
+     * host must observe that acknowledgement before reclaiming old tables. */
+    cmpq $TLB_PROTOCOL_VERSION, mailbox+TLB_PROTOCOL_OFFSET(%rip)
+    jne tlb_full
+    cmpq $0, mailbox+TLB_MODE_OFFSET(%rip)
+    je tlb_done
+    cmpq $1, mailbox+TLB_MODE_OFFSET(%rip)
+    jne tlb_full
+    movq mailbox+TLB_ADDRESS_OFFSET(%rip), %rax
+    invlpg (%rax)
+    jmp tlb_ack
+tlb_full:
     movq %cr3, %rax
     movq %rax, %cr3
+tlb_ack:
+    movq $0, mailbox+TLB_MODE_OFFSET(%rip)
+tlb_done:
     movq mailbox+0x0(%rip), %rax
     movq mailbox+0x8(%rip), %rbx
     movq mailbox+0x10(%rip), %rcx

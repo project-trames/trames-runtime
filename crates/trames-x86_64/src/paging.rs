@@ -102,6 +102,12 @@ impl<P: TablePage> Tables<P> {
     pub fn user_pages(&self) -> usize {
         self.users.len()
     }
+    /// Metadata-only membership, including a stopped leaf awaiting replacement.
+    /// Transports use it to distinguish a non-present admission from a change
+    /// that requires invalidation; detached table ownership is checked separately.
+    pub fn contains_user(&self, va: u64) -> bool {
+        self.users.contains(&va)
+    }
     pub fn table_pages(&self) -> usize {
         1 + self.children.len() + self.retired.len()
     }
@@ -112,7 +118,9 @@ impl<P: TablePage> Tables<P> {
     /// # Safety
     /// All users of this root are stopped. Retain mapped user storage through
     /// removal/replacement and TLB invalidation. Before the next user entry,
-    /// flush CR3 with PCID/PGE disabled (or supply equivalent invalidation).
+    /// invalidate previously present translations and detached parents (CR3
+    /// without PCID/PGE, or equivalent). A fresh non-present leaf needs no
+    /// invalidation only if all preceding removals were already invalidated.
     pub unsafe fn map_user<E>(
         &mut self,
         va: u64,
