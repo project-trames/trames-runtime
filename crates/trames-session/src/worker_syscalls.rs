@@ -979,6 +979,7 @@ impl Snapshot {
         memory: &mut impl CpuMemory,
         index: usize,
     ) -> Result<bool, trames_memory::PageFault> {
+        cpu.set_processor(index as u32);
         // A signal may have been consumed by another reader after EINTR.
         // Restore its deferred mask only at an actual user return.
         if self.finish_wait_mask() {

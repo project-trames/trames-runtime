@@ -12,6 +12,7 @@ import subprocess
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--out', type=Path, required=True)
 parser.add_argument('--uapi', type=Path, help='NDK kernel UAPI include root (optional on Linux)')
+parser.add_argument('--skip-uapi', action='store_true', help='reuse unchanged UAPI checks; validate the changed ELF/code only')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 out = args.out.resolve()
@@ -33,11 +34,11 @@ def cstring(data, at):
 includes = []
 if args.uapi:
     includes = ['-isystem', args.uapi / 'x86_64-linux-android', '-isystem', args.uapi]
-for name in ['x86_64-signal', 'x86_64-syscall', 'x86_64-memory']:
+for name in ([] if args.skip_uapi else ['x86_64-signal', 'x86_64-syscall', 'x86_64-memory']):
     run('clang', '--target=x86_64-linux-gnu', '-ffreestanding', *includes,
         '-std=c11', '-Werror', '-c', root / f'tests/abi/{name}.c', '-o', out / f'{name}.o')
 run('clang', '--target=x86_64-linux-gnu', '-c', root / 'tests/abi/amd64-entry.S', '-o', out / 'entry.o')
-run('clang', '--target=x86_64-linux-gnu', '-c', root / 'crates/trames-linux/src/vdso/x86_64.S', '-o', out / 'vdso.o')
+run('python3', root / 'crates/trames-linux/src/vdso/rebuild.py', '--arch', 'x86_64', '--check', '--elf', out / 'vdso-native.elf')
 sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
 host = next(line[6:] for line in subprocess.check_output(['rustc', '-vV'], text=True).splitlines() if line.startswith('host: '))
 lld = Path(sysroot) / f'lib/rustlib/{host}/bin/rust-lld'
@@ -46,7 +47,7 @@ for kind, flags in [('exec', ['-static']), ('pie', ['-pie', '--no-dynamic-linker
     run('cargo', 'run', '--locked', '--offline', '-p', 'trames-linux', '--example', 'amd64-base-oracle', '--',
         out / f'{kind}.elf', out / 'vdso.elf', out / 'arm-vdso.elf')
 
-obj = (out / 'vdso.o').read_bytes()
+obj = (out / 'vdso-native.elf').read_bytes()
 shoff, shsize, shnum, stridx = integer(obj, 40), integer(obj, 58, 2), integer(obj, 60, 2), integer(obj, 62, 2)
 sections = [struct.unpack_from('<IIQQQQIIQQ', obj, shoff + i * shsize) for i in range(shnum)]
 strtab = sections[stridx]
@@ -74,25 +75,29 @@ for at in range(dynamic[2], dynamic[2] + dynamic[5], 16):
         break
     tags[tag] = value
 count = integer(vdso, file_offset(tags[4]) + 4, 4)
-assert count == 5
+assert count == 13
 strings = file_offset(tags[5])
 symbols = {}
 for i in range(1, count):
     at = file_offset(tags[6]) + i * tags[11]
     name, info, other, section, address, size = struct.unpack_from('<IBBHQQ', vdso, at)
     name = cstring(vdso, strings + name)
-    assert info == 0x12 and section != 0 and size == 8
+    assert info == 0x12 and section != 0 and size > 0
     assert integer(vdso, file_offset(tags[0x6ffffff0]) + i * 2, 2) == 2
     code = vdso[file_offset(address):file_offset(address) + size]
-    assert code == assembled[(i-1)*8:i*8], name
+    offset = address - text_section[3]
+    assert code == assembled[offset:offset + size], name
     symbols[name] = {'address': address, 'size': size, 'bytes': code.hex()}
-assert set(symbols) == {'__vdso_clock_gettime', '__vdso_clock_getres', '__vdso_gettimeofday', '__vdso_time'}
+standard = {'clock_gettime', 'clock_getres', 'gettimeofday', 'time', 'getcpu', 'getrandom'}
+assert set(symbols) == standard | {'__vdso_' + name for name in standard}
+for name in standard:
+    assert symbols[name] == symbols['__vdso_' + name]
 verdef = file_offset(tags[0x6ffffffc])
 assert integer(vdso, verdef + 4, 2) == 2
 aux = verdef + integer(vdso, verdef + 12, 4)
 version = cstring(vdso, strings + integer(vdso, aux, 4))
 assert version == 'LINUX_2.6'
-report = {'uapi': 'passed', 'ELF_EXEC_and_DYN_loading': 'passed', 'vdso_assembler_bytes': 'passed',
+report = {'uapi': 'not rerun' if args.skip_uapi else 'passed', 'ELF_EXEC_and_DYN_loading': 'passed', 'vdso_freestanding_code_bytes': 'passed',
           'version': version, 'symbols': symbols, 'guest_execution': False}
 (out / 'oracle.json').write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report, indent=2))

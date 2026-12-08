@@ -26,19 +26,41 @@ impl Clock {
         let Ok(_writer) = self.writer.try_lock() else {
             return;
         };
-        self.publish();
+        self.publish(true);
     }
-    fn publish(&self) {
-        let time = (self.sample)();
+    fn publish(&self, preserve_monotonic: bool) {
+        let mut time = (self.sample)();
         // The initialized shared file is page aligned and permanently retained.
         // Host writes are aligned atomic words; guest AArch64 uses the matching
         // seqlock loads. No Rust references to concurrently mutable bytes exist.
         let cell = |index| unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(index) };
+        let old_frequency = cell(2).load(Ordering::Relaxed);
+        let old_counter = cell(3).load(Ordering::Relaxed);
+        // Recalibration has a bounded sampling error. At the new counter it
+        // must not publish an earlier monotonic value than the previous affine
+        // clock. Explicit pause/resume notifications reset that affine clock;
+        // their elapsed counter interval is intentionally not charged.
+        if preserve_monotonic
+            && time.frequency != 0
+            && time.frequency == old_frequency
+            && time.counter >= old_counter
+        {
+            let prior = u128::from(cell(4).load(Ordering::Relaxed)) * 1_000_000_000
+                + u128::from(cell(5).load(Ordering::Relaxed))
+                + u128::from(time.counter - old_counter) * 1_000_000_000
+                    / u128::from(old_frequency);
+            let current = u128::from(time.seconds) * 1_000_000_000 + u128::from(time.nanos);
+            if current < prior {
+                time.seconds = (prior / 1_000_000_000) as u64;
+                time.nanos = (prior % 1_000_000_000) as u64;
+            }
+        }
         let sequence = cell(0).load(Ordering::Relaxed);
         cell(0).store(sequence.wrapping_add(1), Ordering::Relaxed);
         // Publish the odd sequence before any following data stores.
         std::sync::atomic::fence(Ordering::Release);
         cell(1).store(time.counter_includes_suspend as u64, Ordering::Relaxed);
+        cell(11).store(time.getcpu_lsl as u64, Ordering::Relaxed);
         for (index, value) in [
             time.frequency,
             time.counter,
@@ -60,7 +82,7 @@ impl Clock {
 impl trames_shared::monotonic::ClockObserver for Clock {
     fn clock_changed(&self) {
         let _guard = self.writer.lock().unwrap();
-        self.publish();
+        self.publish(false);
     }
 }
 impl PageBacking for Clock {
@@ -175,6 +197,53 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normal_refresh_cannot_rewind_monotonic_but_pause_observer_can_rebase() {
+        let mut memory = Memory::default();
+        let base = install(&mut memory).unwrap();
+        let source = Arc::new(Mutex::new(TimeBase {
+            frequency: 10_000_000,
+            counter: 100,
+            seconds: 5,
+            ..TimeBase::default()
+        }));
+        let samples = source.clone();
+        let clock = bind(
+            &mut memory,
+            base,
+            Arc::new(move || *samples.lock().unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        {
+            let mut sample = source.lock().unwrap();
+            sample.counter = 200;
+            sample.seconds = 4;
+        }
+        clock.refresh();
+        assert_eq!(
+            memory.read_array::<8>(base + DATA + 32).unwrap(),
+            5u64.to_le_bytes()
+        );
+        assert_eq!(
+            memory.read_array::<8>(base + DATA + 40).unwrap(),
+            10_000u64.to_le_bytes()
+        );
+        {
+            let mut sample = source.lock().unwrap();
+            sample.counter = 300;
+            sample.seconds = 2;
+        }
+        trames_shared::monotonic::ClockObserver::clock_changed(&*clock);
+        assert_eq!(
+            memory.read_array::<8>(base + DATA + 32).unwrap(),
+            2u64.to_le_bytes()
+        );
+        assert_eq!(
+            memory.read_array::<8>(base + DATA + 40).unwrap(),
+            0u64.to_le_bytes()
+        );
+    }
     #[test]
     fn forked_clock_aliases_keep_independent_mapping_commit_scopes() {
         use trames_memory::{parallel::Registry, CpuMemory};

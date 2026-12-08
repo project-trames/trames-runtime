@@ -7,18 +7,22 @@ use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[path = "vdso/code.rs"]
 mod code;
 mod live;
+#[path = "vdso/x86_64_code.rs"]
+mod x86_64_code;
 pub use live::{bind, Clock};
 pub const AUXV: u64 = 33; // AT_SYSINFO_EHDR
 pub const DATA: u64 = PAGE_SIZE;
 const MAGIC: [u8; 8] = *b"TRMCLK01";
 const DYNAMIC: usize = 0x180;
 const SYMTAB: usize = 0x280;
-const STRTAB: usize = 0x340;
-const HASH: usize = 0x480;
-const VERSYM: usize = 0x4e0;
-const VERDEF: usize = 0x500;
+const STRTAB: usize = 0x3c0;
+const HASH: usize = 0x540;
+const VERSYM: usize = 0x590;
+const VERDEF: usize = 0x5c0;
 #[derive(Clone, Copy, Default)]
 pub struct TimeBase {
+    /// Backend supplies the current Runtime slot through the DPL3 LSL selector.
+    pub getcpu_lsl: bool,
     pub counter_includes_suspend: bool,
     pub counter: u64,
     pub frequency: u64,
@@ -74,23 +78,13 @@ impl VdsoAbi for Aarch64Abi {
     }
 }
 impl VdsoAbi for X86_64Abi {
-    const PAGES: u64 = 1;
+    const PAGES: u64 = 2;
     const VERSION: &'static str = "LINUX_2.6";
-    const SYMBOLS: &'static [(&'static str, u64, u64)] = &[
-        ("__vdso_clock_gettime", 0x600, 8),
-        ("__vdso_clock_getres", 0x608, 8),
-        ("__vdso_gettimeofday", 0x610, 8),
-        ("__vdso_time", 0x618, 8),
-    ];
+    const SYMBOLS: &'static [(&'static str, u64, u64)] = x86_64_code::SYMBOLS;
     fn emit(bytes: &mut [u8]) {
-        // Baseline syscall stubs, mirrored by vdso/x86_64.S. No host clock
-        // instruction or calibration ABI until the KVM clock contract exists.
-        for (i, nr) in [228u32, 229, 96, 201].into_iter().enumerate() {
-            let at = 0x600 + i * 8;
-            bytes[at] = 0xb8; // mov imm32, %eax
-            bytes[at + 1..at + 5].copy_from_slice(&nr.to_le_bytes());
-            bytes[at + 5..at + 8].copy_from_slice(&[0x0f, 0x05, 0xc3]); // syscall; ret
-        }
+        assert!(0x600 + x86_64_code::CODE.len() <= PAGE_SIZE as usize);
+        bytes[0x600..0x600 + x86_64_code::CODE.len()].copy_from_slice(x86_64_code::CODE);
+        bytes[PAGE_SIZE as usize + 96..PAGE_SIZE as usize + 104].copy_from_slice(&MAGIC);
     }
     fn cached_image() -> &'static [u8] {
         static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -431,12 +425,12 @@ mod amd64_tests {
                 u64::from_le_bytes(x86[at + 8..at + 16].try_into().unwrap()),
                 *address
             );
-            assert_eq!(*size, 8);
+            assert!(*size > 0);
             assert!(x86.windows(name.len()).any(|v| v == name.as_bytes()));
-            assert_eq!(
-                &x86[*address as usize + 5..*address as usize + 8],
-                &[0x0f, 0x05, 0xc3]
-            );
+            assert!(*address >= 0x600 && address + size <= PAGE_SIZE);
+            if let Some(primary) = name.strip_prefix("__vdso_") {
+                assert!(X86_64Abi::SYMBOLS.contains(&(primary, *address, *size)));
+            }
         }
         let mut memory = Memory::default();
         let base = install_for::<X86_64Abi>(&mut memory).unwrap();
@@ -452,6 +446,28 @@ mod amd64_tests {
             .is_err());
         assert!(memory
             .check(base + PAGE_SIZE, 1, trames_memory::Access::Execute)
+            .is_err());
+        assert!(memory
+            .check(base + PAGE_SIZE, 1, trames_memory::Access::Read)
+            .is_ok());
+        let clock = bind(
+            &mut memory,
+            base,
+            std::sync::Arc::new(|| TimeBase {
+                getcpu_lsl: true,
+                frequency: 3_600_000_000,
+                ..TimeBase::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        clock.refresh();
+        assert_eq!(
+            memory.read_array::<8>(base + DATA + 88).unwrap(),
+            1u64.to_le_bytes()
+        );
+        assert!(memory
+            .check(base + DATA, 1, trames_memory::Access::Write)
             .is_err());
     }
 }

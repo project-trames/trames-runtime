@@ -100,7 +100,7 @@ pub enum SliceOutcome<A: ExecutionArchitecture = Aarch64Abi> {
     Fault(CpuFault<A>),
 }
 
-/// A backend counter with the same domain as the guest's CNTVCT_EL0.
+/// A backend counter in the guest architectural clock's domain (CNTVCT or TSC).
 /// The hardware backend must preserve this domain across vCPU migration/sleep.
 #[derive(Clone, Copy)]
 pub struct ClockSample {
@@ -155,6 +155,10 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// descriptor. Backends needing a second revocable file alias opt out at
     /// compile time; this never adds an ordinary memory-access check.
     const NATIVE_POINTER_IMPORTS: bool = true;
+    /// The amd64 vDSO can read the current Runtime slot through selector 0x4b.
+    const VDSO_GETCPU_LSL: bool = false;
+    /// Maximum host sampling window accepted for this backend's clock source.
+    const CLOCK_SAMPLE_MAX_DURATION: std::time::Duration = std::time::Duration::from_micros(1);
     /// Optional coherent counter for the common Linux monotonic clock vDSO.
     /// Without a counter the vDSO delegates clock reads to Linux syscalls.
     fn clock_sample() -> Option<ClockSample> {
@@ -231,6 +235,8 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// Exact engines use a one-instruction budget; hardware engines arm their
     /// architectural single-step exception through this task-local hook.
     fn set_single_step(&mut self, _enabled: bool) {}
+    /// Refresh the guest-visible Runtime slot before returning to user code.
+    fn set_processor(&mut self, _processor: u32) {}
     fn set_execution_options(&mut self, _: ExecutionOptions) {}
     /// Software backends can retire a reached RET without entering a new CPU
     /// slice. The caller has committed HLT and supplies remaining exact credit.
