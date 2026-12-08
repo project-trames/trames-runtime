@@ -4,6 +4,11 @@
 use super::*;
 use std::sync::Arc;
 
+/// Publication schema identity. Dirty commits alone do not change it; replacing
+/// or editing frame membership does. Contains no owner of guest RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardwarePublication(pub(crate) (u64, u64));
+
 /// A checked metadata index. It owns no guest bytes and cannot pin physical RAM.
 /// Reuse verifies VM, virtual/physical identity and current frame membership.
 #[derive(Clone, Debug)]

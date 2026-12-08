@@ -164,6 +164,15 @@ impl View {
             self.snapshot.hardware_writes.load(Ordering::Relaxed),
         )
     }
+    /// Identity of frame publication words/allocation-epoch owners. Joined
+    /// data commits retain it; frame membership edits advance its generation.
+    /// Structural/COW mapping validation remains independent.
+    pub fn hardware_publication(&self) -> crate::HardwarePublication {
+        crate::HardwarePublication(self.snapshot.hardware_publication)
+    }
+    pub fn hardware_publication_matches(&self, token: &crate::HardwarePublication) -> bool {
+        token.0 == self.snapshot.hardware_publication
+    }
     /// Deltas after a previously observed mapping token. None means history
     /// expired or a full snapshot replacement: revalidate the cached mappings.
     pub fn hardware_mapping_changes(&self, since: u64) -> Option<impl Iterator<Item = u64> + '_> {

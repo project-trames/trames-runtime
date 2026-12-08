@@ -286,6 +286,10 @@ mod tests {
             let mut memory = Memory::default();
             memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
             memory.write(0x1000, &[41; 4096]).unwrap();
+            // Exercise hardware relocation, as real hardware executors do.
+            // A Linux 4K software-MMU alias would otherwise rehome the page
+            // during pinning before reaching the hardware retirement contract.
+            memory.prepare_hardware().unwrap();
             let page = Arc::new(SharedPage::from_hardware(storage.clone()));
             unsafe {
                 memory

@@ -1012,12 +1012,14 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let original = view.hardware_view_version();
+        let publication = view.hardware_publication();
         view.write_array(0x1000, 19u64.to_le_bytes()).unwrap();
         assert_eq!(view.hardware_view_version(), original);
         drop(view);
         memory.commit_parallel().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         let joined = view.hardware_view_version();
+        assert!(view.hardware_publication_matches(&publication));
         assert_eq!(joined.0, original.0);
         assert_ne!(joined.1, original.1);
         drop(view);
@@ -1028,6 +1030,7 @@ mod tests {
         memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         assert_ne!(view.hardware_view_version().0, original.0);
+        assert!(!view.hardware_publication_matches(&publication));
     }
 
     #[test]

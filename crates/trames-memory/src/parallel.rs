@@ -442,6 +442,7 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
 }
 
 pub(super) struct Snapshot {
+    hardware_publication: (u64, u64),
     execution_state: Option<Arc<dyn ExecutionState>>,
     ic_epoch: Arc<AtomicU64>,
     va_limit: u64,

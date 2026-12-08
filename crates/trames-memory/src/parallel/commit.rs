@@ -592,6 +592,7 @@ impl Memory {
         );
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
+            hardware_publication: (crate::new_backing_identity(), 0),
             execution_state: self.execution_state.clone(),
             ic_epoch: self.ic_epoch.clone(),
             va_limit: self.va_limit(),

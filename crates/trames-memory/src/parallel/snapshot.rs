@@ -307,8 +307,15 @@ impl Snapshot {
         }
         self.note_anonymous_changes(ranges);
     }
+    fn publication_membership_changed(&mut self) {
+        match self.hardware_publication.1.checked_add(1) {
+            Some(revision) => self.hardware_publication.1 = revision,
+            None => self.hardware_publication = (crate::new_backing_identity(), 0),
+        }
+    }
     fn remove_frame(&mut self, base: u64) -> Option<Frame> {
         let index = self.pages.remove(&base)?;
+        self.publication_membership_changed();
         self.backings.syncs.remove(&base);
         let frame = self.frames.swap_remove(index);
         if let Some(moved) = self.frames.get(index) {
@@ -333,6 +340,7 @@ impl Snapshot {
         Some(frame)
     }
     fn insert_frame(&mut self, frame: Frame, backing: Option<&Backed>, futex: Option<(u64, u64)>) {
+        self.publication_membership_changed();
         let count = self.identities.entry(frame.bytes.identity).or_insert(0);
         self.alias_count += usize::from(*count == 1);
         *count += 1;

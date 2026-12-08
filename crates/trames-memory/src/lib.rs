@@ -21,7 +21,7 @@ pub use fault_accounting::{FaultCounts, FaultScope};
 mod page_fault_tests;
 pub use page_fault::{PageFault, PageWait};
 mod hardware;
-pub use hardware::{HardwarePageInfo, HardwareWriteFrame};
+pub use hardware::{HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
 mod hardware_shared;
 mod imported;
 pub mod layout;
