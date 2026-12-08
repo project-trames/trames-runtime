@@ -16,6 +16,8 @@ mod peer_close;
 pub mod socket_events;
 mod timer;
 pub use timer::{continuous_time, SleepTimer};
+mod clock_change;
+pub use clock_change::ClockChange;
 pub mod unix_net;
 pub use native_pipe::NativePipe;
 pub use peer_close::PeerClose;

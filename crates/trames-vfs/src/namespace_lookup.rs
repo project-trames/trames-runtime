@@ -810,10 +810,18 @@ impl Vfs {
                 #[cfg(not(all(feature = "hostfs", unix)))]
                 let anchored =
                     current.indexed_position.is_some() && self.path_native_work(&current);
-                let next = if let Some(part) = parts
-                    .front()
-                    .filter(|p| !anchored && p.as_slice() != b"." && p.as_slice() != b"..")
-                {
+                let next = if let Some(part) = parts.front().filter(|p| {
+                    // Scheduling advice cannot form a grandchild of an
+                    // unresolved indexed component. Let the ordinary node
+                    // lookup below report ENOENT/ENOTDIR first.
+                    !anchored
+                        && current
+                            .indexed_position
+                            .as_ref()
+                            .is_none_or(|position| position.known_node().is_some())
+                        && p.as_slice() != b"."
+                        && p.as_slice() != b".."
+                }) {
                     let mut next = current.clone();
                     if next != b"/" {
                         next.push(b'/');

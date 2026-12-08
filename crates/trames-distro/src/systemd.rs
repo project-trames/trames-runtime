@@ -137,6 +137,9 @@ pub struct Monitor {
     shutdown_sent: bool,
 }
 impl Monitor {
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
     pub fn subscribe(
         &self,
         signal: &std::sync::Arc<trames_vfs::IoSignal>,
@@ -171,7 +174,7 @@ impl Monitor {
         }
         if stopping && self.signals_ready && !self.shutdown_sent {
             self.shutdown_sent = true;
-            // AArch64 Linux glibc SIGRTMIN (34) + 3. Never a host signal.
+            // Linux glibc SIGRTMIN (34) + 3 on AArch64/amd64. Never a host signal.
             return Ok(Some(37));
         }
         Ok(None)

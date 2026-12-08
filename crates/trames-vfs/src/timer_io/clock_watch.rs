@@ -8,6 +8,8 @@ pub(super) struct ClockWatch {
     fd: OwnedFd,
     #[cfg(target_vendor = "apple")]
     token: i32,
+    #[cfg(windows)]
+    native: trames_platform::ClockChange,
 }
 #[cfg(target_vendor = "apple")]
 unsafe extern "C" {
@@ -54,7 +56,18 @@ impl ClockWatch {
             }
             Ok(Self { fd })
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                native: trames_platform::ClockChange::new().map_err(|_| Errno(5))?,
+            })
+        }
+        #[cfg(not(any(
+            windows,
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android"
+        )))]
         Err(Errno(95))
     }
     #[cfg(target_vendor = "apple")]
@@ -88,7 +101,16 @@ impl ClockWatch {
     pub fn fd(&self) -> Option<crate::HostFd> {
         #[cfg(unix)]
         return self.fd.as_fd().try_clone_to_owned().ok().map(Into::into);
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use trames_platform::fd::AsFd;
+            self.native
+                .as_fd()
+                .try_clone_to_owned()
+                .ok()
+                .map(|fd| crate::HostFd::retained(fd, self.native.lease()))
+        }
+        #[cfg(not(any(unix, windows)))]
         None
     }
     pub fn changed(&self) -> bool {
@@ -124,7 +146,11 @@ impl ClockWatch {
             }
             changed
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.native.changed()
+        }
+        #[cfg(not(any(unix, windows)))]
         false
     }
 }
@@ -180,6 +206,34 @@ mod tests {
             assert_eq!(timer.read(8), Err(Errno(125)));
             assert_eq!(timer.read(8), Err(Errno(11)));
             timer.update(Some((std::time::Duration::ZERO, None)));
+            assert!(timer.native_fds().is_empty());
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    #[test]
+    fn realtime_cancel_on_set_arms_and_disarms_on_existing_native_waits() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        for clock in [0, 8] {
+            let timer = crate::TimerFd::new(clock);
+            let target =
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_secs(60);
+            timer
+                .update_mode(Some((
+                    Duration::ZERO,
+                    Some(Instant::now() + Duration::from_secs(60)),
+                    Some(target),
+                )))
+                .unwrap();
+            assert!(!timer.native_fds().is_empty());
+            assert_eq!(timer.poll(1).0, 0);
+            assert_eq!(timer.read(8), Err(Errno(11)));
+            timer
+                .update_mode(Some((Duration::ZERO, None, None)))
+                .unwrap();
             assert!(timer.native_fds().is_empty());
         }
     }

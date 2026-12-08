@@ -2,6 +2,54 @@
 //! Retained metadata uses its accepted inode across contention and name/FD reuse.
 use super::*;
 
+#[test]
+fn missing_unix_socket_parent_keeps_enoent_across_tmpfs_and_symlink_paths() {
+    let mut v = Vfs::default();
+    v.set_runtime_info(1, RuntimeInfo::default());
+    for path in [b"/run".as_slice(), b"/var"] {
+        match v.mkdir_at(AT_FDCWD, path, 0o755) {
+            Ok(()) | Err(Errno(17)) => (),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    v.mount(None, b"/run", Some(b"tmpfs"), 0, None).unwrap();
+    v.symlink_at(b"/run", AT_FDCWD, b"/var/run").unwrap();
+    let file = v.open_at(AT_FDCWD, b"/run/not-directory", 0x42, 0o600).unwrap();
+    v.close(file).unwrap();
+    for (path, errno) in [
+        (b"/missing.sock".as_slice(), 2),
+        (b"/run/nscd/socket", 2),
+        (b"/var/run/nscd/socket", 2),
+        (b"/run/not-directory/socket", 20),
+    ] {
+        let fd = v.local_create(1, 0).unwrap();
+        let socket = v.descriptor_factory().local_operation(fd).unwrap().unwrap();
+        let mut address = vec![1, 0];
+        address.extend_from_slice(path);
+        address.push(0);
+        let reply = match v
+            .path_queries()
+            .namespace_attempt(NamespaceCall::LocalConnect {
+                socket,
+                address,
+                identity: [1, 0, 0],
+            }) {
+            NamespaceAttempt::Complete(reply) => reply,
+            NamespaceAttempt::Retained(work) => match work.run() {
+                FileOutcome::Complete(reply) => reply,
+                FileOutcome::Owner(work) => work.run_owner(&mut v),
+                _ => panic!("missing pathname must finish without an I/O wait"),
+            },
+        };
+        assert_eq!(
+            reply.result.err().map(|error| error.0),
+            Some(errno),
+            "path {path:?}"
+        );
+        v.close(fd).unwrap();
+    }
+}
+
 fn record(bit: u32) -> Vec<u8> {
     let mut bytes = vec![0; 20];
     bytes[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
