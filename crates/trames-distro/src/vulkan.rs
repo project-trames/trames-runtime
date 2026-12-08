@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Install app-owned graphics/video libraries before guest startup.
-use crate::{Errno, Error, Vfs, AT_FDCWD};
+use crate::{AT_FDCWD, Errno, Error, Vfs};
 use std::{
     io::Read,
     sync::atomic::{AtomicU64, Ordering},
@@ -8,6 +8,11 @@ use std::{
 static NEXT_STAGING: AtomicU64 = AtomicU64::new(1);
 const LIMIT: usize = 4 * 1024 * 1024;
 const GALLIUM_LIMIT: usize = 64 * 1024 * 1024;
+/// Only prepend this path while the guest graphics accelerator is enabled.
+/// The distro's normal EGL and Gallium remain usable when acceleration is off.
+pub const ZINK_LIBRARY_PATH: &str = "/usr/local/lib/trames/graphics";
+const ZINK_EGL: &[u8] = b"/usr/local/lib/trames/graphics/libEGL.so.1";
+const ZINK_GALLIUM: &[u8] = b"/usr/local/lib/trames/graphics/libgallium-25.1.9.so";
 const LIBRARY: &[u8] = b"/usr/lib/libtrames_vulkan_icd.so";
 const MANIFEST: &[u8] = b"/usr/share/vulkan/icd.d/trames.json";
 const JSON: &[u8] = br#"{"file_format_version":"1.0.0","ICD":{"api_version":"1.1.0","library_path":"/usr/lib/libtrames_vulkan_icd.so"}}"#;
@@ -33,6 +38,54 @@ pub fn prepare_vulkan_icd(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<boo
         "Vulkan ICD",
         |reader, vfs, _| install_vulkan_icd(reader, vfs),
     )
+}
+
+/// Optionally install the paired, app-owned Mesa libraries. Returns whether a
+/// complete pair is available, not whether its files changed. Incomplete pairs
+/// fail cold startup before any guest can load Mesa's private frontend ABI.
+pub fn prepare_zink(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Error> {
+    use crate::guest_assets::{BUNDLE_ARCH, GLIBC_LOADER, exists};
+    let libc = match (exists(vfs, GLIBC_LOADER)?, exists(vfs, crate::MUSL_LOADER)?) {
+        (true, false) => "glibc",
+        (false, true) => "musl",
+        _ => {
+            return Err(Error::Invalid(
+                "guest Mesa requires an unambiguous guest loader",
+            ));
+        }
+    };
+    let source = bundle.join(BUNDLE_ARCH).join(libc);
+    let bundled = (
+        source.join("libEGL.so.1").try_exists()?,
+        source.join("libgallium-25.1.9.so").try_exists()?,
+    );
+    if bundled.0 != bundled.1 {
+        return Err(Error::Invalid(
+            "guest Mesa bundle requires paired EGL and Gallium",
+        ));
+    }
+    if !bundled.0 {
+        match (exists(vfs, ZINK_EGL)?, exists(vfs, ZINK_GALLIUM)?) {
+            (false, false) => return Ok(false),
+            (true, true) => (),
+            _ => return Err(Error::Invalid("installed guest Mesa pair is incomplete")),
+        }
+    }
+    for (name, path, limit) in [
+        ("libEGL.so.1", ZINK_EGL, LIMIT),
+        ("libgallium-25.1.9.so", ZINK_GALLIUM, GALLIUM_LIMIT),
+    ] {
+        crate::guest_assets::prepare_with_limit(
+            bundle,
+            vfs,
+            name,
+            [path, path],
+            "Mesa EGL/Zink",
+            limit,
+            |reader, vfs, _| install_library(reader, vfs, path, limit),
+        )?;
+    }
+    Ok(true)
 }
 
 /// Validate before changing the namespace, keep identical inodes, and replace
@@ -121,7 +174,8 @@ fn install_library(
     path: &[u8],
     limit: usize,
 ) -> Result<bool, Error> {
-    install_library_for::<183>(reader, vfs, path, limit)
+    use trames_elf::GuestAbi;
+    install_library_for::<{ crate::SelectedAbi::ELF_MACHINE }>(reader, vfs, path, limit)
 }
 fn install_library_for<const MACHINE: u16>(
     reader: &mut impl Read,
@@ -243,11 +297,12 @@ pub(crate) fn replace_mode(
 mod tests {
     use super::*;
     fn library() -> Vec<u8> {
+        use trames_elf::GuestAbi;
         // Installation checks the same signed-bundle header as the embedding;
         // this fixture is never executed or passed to a native driver.
         let mut bytes = vec![0; 64];
         bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&crate::SelectedAbi::ELF_MACHINE.to_le_bytes());
         bytes
     }
     fn vulkan_library() -> Vec<u8> {
@@ -264,7 +319,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sdk_installers_follow_host_mount_chroot_and_directory_aliases() {
-        use std::os::unix::fs::{symlink, MetadataExt};
+        use std::os::unix::fs::{MetadataExt, symlink};
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -424,6 +479,71 @@ mod tests {
         assert!(install_zink_gallium(&mut b"invalid".as_slice(), &mut vfs).is_err());
         assert_eq!(read(&mut vfs, path), bytes);
         assert_eq!(read(&mut vfs, b"/usr/lib/libgallium-25.1.9.so"), apk);
+    }
+    #[test]
+    fn optional_mesa_pair_is_target_selected_bounded_and_separate_from_distro() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(std::env::temp_dir().join(format!(
+            "trames-mesa-pair-{}-{}",
+            std::process::id(),
+            NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
+        )));
+        let bundle = root.0.join(crate::guest_assets::BUNDLE_ARCH).join("musl");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let mut vfs = Vfs::default();
+        vfs.import_file(crate::MUSL_LOADER, library()).unwrap();
+        vfs.import_file(b"/usr/lib/libEGL.so.1", b"distro EGL".to_vec())
+            .unwrap();
+        assert!(!prepare_zink(&root.0, &mut vfs).unwrap());
+        let egl = library();
+        std::fs::write(bundle.join("libEGL.so.1"), &egl).unwrap();
+        assert!(prepare_zink(&root.0, &mut vfs).is_err());
+        assert!(!crate::guest_assets::exists(&mut vfs, ZINK_EGL).unwrap());
+        let mut gallium = library();
+        gallium.resize(LIMIT + 1, 0);
+        std::fs::write(bundle.join("libgallium-25.1.9.so"), &gallium).unwrap();
+        assert!(prepare_zink(&root.0, &mut vfs).unwrap());
+        assert_eq!(read(&mut vfs, ZINK_EGL), egl);
+        assert_eq!(read(&mut vfs, ZINK_GALLIUM), gallium);
+        let inode = vfs.stat_at(AT_FDCWD, ZINK_GALLIUM).unwrap();
+        assert!(prepare_zink(&root.0, &mut vfs).unwrap());
+        assert_eq!(
+            &inode[8..16],
+            &vfs.stat_at(AT_FDCWD, ZINK_GALLIUM).unwrap()[8..16]
+        );
+        std::fs::remove_file(bundle.join("libEGL.so.1")).unwrap();
+        std::fs::remove_file(bundle.join("libgallium-25.1.9.so")).unwrap();
+        assert!(prepare_zink(&root.0, &mut vfs).unwrap());
+        assert_eq!(read(&mut vfs, b"/usr/lib/libEGL.so.1"), b"distro EGL");
+        vfs.unlink_at(AT_FDCWD, ZINK_GALLIUM, false).unwrap();
+        assert!(prepare_zink(&root.0, &mut vfs).is_err());
+    }
+    #[test]
+    fn wrong_architecture_mesa_preserves_installed_pair() {
+        use trames_elf::GuestAbi;
+        let mut vfs = Vfs::default();
+        let bytes = library();
+        install_zink_egl(&mut bytes.as_slice(), &mut vfs).unwrap();
+        install_zink_gallium(&mut bytes.as_slice(), &mut vfs).unwrap();
+        let mut wrong = bytes.clone();
+        let other: u16 = if crate::SelectedAbi::ELF_MACHINE == 183 {
+            62
+        } else {
+            183
+        };
+        wrong[18..20].copy_from_slice(&other.to_le_bytes());
+        assert!(install_zink_egl(&mut wrong.as_slice(), &mut vfs).is_err());
+        assert!(install_zink_gallium(&mut wrong.as_slice(), &mut vfs).is_err());
+        assert_eq!(read(&mut vfs, b"/usr/local/lib/libEGL.so.1"), bytes);
+        assert_eq!(
+            read(&mut vfs, b"/usr/local/lib/libgallium-25.1.9.so"),
+            bytes
+        );
     }
     #[test]
     fn alsa_plugin_installs_for_musl_and_glibc_and_preserves_custom_asound_conf() {

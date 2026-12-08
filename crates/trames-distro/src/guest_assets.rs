@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold SDK selection and bounded reuse of an already installed guest library.
-use crate::{Error, Vfs, AT_FDCWD};
+use crate::{AT_FDCWD, Error, Vfs};
 use std::{
     fs::File,
     io::{self, Read},
@@ -46,13 +46,33 @@ pub(crate) fn prepare(
     description: &str,
     install: impl FnOnce(&mut Library, &mut Vfs, bool) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
+    prepare_with_limit(
+        bundle,
+        vfs,
+        name,
+        installed,
+        description,
+        4 * 1024 * 1024,
+        install,
+    )
+}
+
+pub(crate) fn prepare_with_limit(
+    bundle: &Path,
+    vfs: &mut Vfs,
+    name: &str,
+    installed: [&[u8]; 2],
+    description: &str,
+    limit: usize,
+    install: impl FnOnce(&mut Library, &mut Vfs, bool) -> Result<bool, Error>,
+) -> Result<bool, Error> {
     let glibc = match (exists(vfs, GLIBC_LOADER)?, exists(vfs, crate::MUSL_LOADER)?) {
         (true, false) => true,
         (false, true) => false,
         _ => {
             return Err(Error::Invalid(
                 "guest SDK requires an unambiguous glibc or musl guest loader",
-            ))
+            ));
         }
     };
     let source = bundle
@@ -81,7 +101,7 @@ pub(crate) fn prepare(
                     if chunk.is_empty() {
                         return Ok(bytes);
                     }
-                    if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                    if bytes.len() + chunk.len() > limit {
                         return Err(Error::Invalid("guest SDK exceeds size limit"));
                     }
                     bytes.extend_from_slice(&chunk);

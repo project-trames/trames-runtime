@@ -187,6 +187,14 @@ impl Drop for Allocation {
 }
 
 pub(super) fn host_buffer_importable(dev: &Device, usage: vk::BufferUsageFlags) -> bool {
+    if cfg!(windows) {
+        // HOST_ALLOCATION_EXT narrows NVIDIA's memoryTypeBits, excluding its
+        // CPU-visible device-local BAR heap. Do not impose an external-memory
+        // contract on an ordinary guest buffer. Windows keeps the driver's
+        // original allocation and can import its retained coherent mapping in
+        // MapMemory, without caller-owned external-host backing.
+        return false;
+    }
     if dev.host_alignment == 0 {
         return false;
     }

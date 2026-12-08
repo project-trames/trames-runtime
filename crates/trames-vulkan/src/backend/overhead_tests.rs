@@ -179,6 +179,7 @@ fn host_buffer_memory(
 }
 #[test]
 #[ignore = "requires a native Vulkan host pointer import driver"]
+#[cfg(not(windows))]
 fn hardware_dedicated_small_buffers_import_complete_granules_without_native_dedicated_info() {
     let (mut b, mut m, _) = setup();
     assert_ne!(b.device.as_ref().unwrap().host_alignment, 0);
@@ -1348,4 +1349,80 @@ fn pool_shared_buffer(use_tape: bool) {
         assert_eq!(read32(&m, 0x6000 + i * 4).unwrap(), 0x10203040 + i as u32);
     }
     call(&mut m, 18, &[dev, memory]);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a native Windows Vulkan driver; exercises the original BAR heap"]
+fn hardware_windows_buffers_preserve_native_memory_types_and_map_bar() {
+    let (mut b, mut m, _) = setup();
+    let device = b.device_id;
+    let native = b.device.as_ref().unwrap().clone();
+    for usage in [3, 0xff] {
+        let info = vk::BufferCreateInfo::default()
+            .size(1 << 20)
+            .usage(vk::BufferUsageFlags::from_raw(usage));
+        let original = unsafe { native.native.create_buffer(&info, None) }.unwrap();
+        let expected = unsafe { native.native.get_buffer_memory_requirements(original) };
+        unsafe { native.native.destroy_buffer(original, None) };
+        ok(
+            &mut b,
+            &mut m,
+            11,
+            &[device, 1 << 20, u64::from(usage), OUT],
+        );
+        let buffer = word(&m);
+        ok(&mut b, &mut m, 13, &[device, buffer, OUT]);
+        assert_eq!(word(&m), expected.size);
+        assert_eq!(m.read_u64(OUT + 8).unwrap(), expected.alignment);
+        assert_eq!(read32(&m, OUT + 16).unwrap(), expected.memory_type_bits);
+        let bar = (0..native.memory_properties.memory_type_count).find(|i| {
+            expected.memory_type_bits & (1 << i) != 0
+                && native.memory_properties.memory_types[*i as usize]
+                    .property_flags
+                    .contains(
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL
+                            | vk::MemoryPropertyFlags::HOST_VISIBLE,
+                    )
+        });
+        if let Some(ty) = bar {
+            ok(
+                &mut b,
+                &mut m,
+                14,
+                &[device, expected.size, u64::from(ty), OUT],
+            );
+            let memory = word(&m);
+            ok(&mut b, &mut m, 16, &[device, buffer, memory, 0]);
+            m.map(0x10000, expected.size, Permissions::RW).unwrap();
+            ok(
+                &mut b,
+                &mut m,
+                17,
+                &[
+                    device,
+                    memory,
+                    0,
+                    expected.size,
+                    0x10000,
+                    shared_memory::MAP_SHARED,
+                ],
+            );
+            m.write_array(0x10000, 0x1234_5678u64.to_le_bytes())
+                .unwrap();
+            let allocation = b.object(memory, Kind::Memory).unwrap();
+            let ptr = allocation.mapped.get() as *const u64;
+            if b.mappings[&memory].direct {
+                assert_eq!(unsafe { ptr.read_volatile() }, 0x1234_5678);
+            }
+            eprintln!(
+                "original BAR type={ty} bits={:#x} direct={}",
+                expected.memory_type_bits, b.mappings[&memory].direct
+            );
+            ok(&mut b, &mut m, 18, &[device, memory]);
+            m.unmap(0x10000, expected.size).unwrap();
+            ok(&mut b, &mut m, 15, &[device, memory]);
+        }
+        ok(&mut b, &mut m, 12, &[device, buffer]);
+    }
 }
