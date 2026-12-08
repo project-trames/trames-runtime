@@ -51,14 +51,14 @@ impl Default for MemoryLimits {
     }
 }
 impl MemoryLimits {
-    /// No product resident-byte quota: the guest architectural address ceiling
-    /// bounds accounting arithmetic. The host adapter supplies physical memory
-    /// reports and pressure reclamation. This allocates/reserves no RAM, does
+    /// No product resident-byte quota: the shared memory accounting ceiling
+    /// marks native paging independently of the selected guest VA ceiling.
+    /// The host adapter supplies physical memory reports and pressure reclamation. This allocates/reserves no RAM, does
     /// not raise independent descriptor limits, and changes no iPad defaults.
     pub const fn host_managed() -> Self {
         Self {
-            per_process: crate::profile::ADDRESS_LIMIT as usize,
-            total: crate::profile::ADDRESS_LIMIT as usize,
+            per_process: trames_memory::ADDRESS_LIMIT as usize,
+            total: trames_memory::ADDRESS_LIMIT as usize,
         }
     }
     pub fn is_host_managed(self) -> bool {
@@ -97,6 +97,11 @@ impl MemoryLimits {
         }
     }
     pub fn validate(self) -> Result<(), RuntimeError> {
+        // This is the shared accounting sentinel, not permission to map past
+        // the selected ABI's independent user VA ceiling (notably LP64 amd64).
+        if self.is_host_managed() {
+            return Ok(());
+        }
         if self.per_process == 0
             || self.total < self.per_process
             || self.total as u64 > crate::profile::ADDRESS_LIMIT
@@ -1474,3 +1479,66 @@ mod shared_memory_policy_tests {
 
 #[cfg(all(test, trames_interpreter_conformance))]
 mod compute_tests;
+
+#[cfg(test)]
+mod memory_policy_tests {
+    use super::*;
+
+    #[test]
+    fn host_managed_policy_uses_shared_accounting_with_the_selected_va_ceiling() {
+        let limits = MemoryLimits::host_managed();
+        limits.validate().unwrap();
+        let mut memory = Memory::new(limits.per_process);
+        // Hardware allocation ceilings are powers of two; the amd64 ABI also
+        // reserves its final page independently of the allocator's ceiling.
+        let va_limit = crate::profile::ADDRESS_LIMIT.next_power_of_two();
+        memory.set_va_limit(va_limit).unwrap();
+        memory
+            .map(
+                0x200000,
+                trames_memory::HARDWARE_MAPPING_CHUNK_SIZE,
+                trames_memory::Permissions::RW,
+            )
+            .unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(
+            view.hardware_ranges_enabled(),
+            "the selected ABI must not disable native anonymous ranges"
+        );
+        drop(view);
+        assert_eq!(memory.va_limit(), va_limit);
+        assert!(memory.find_free(va_limit, PAGE_SIZE).is_none());
+        assert_eq!(
+            memory.mapped_bytes(),
+            trames_memory::HARDWARE_MAPPING_CHUNK_SIZE as usize
+        );
+    }
+
+    #[test]
+    fn bounded_policy_keeps_its_original_quota_and_range_refusal() {
+        let limits = MemoryLimits {
+            per_process: 4 << 20,
+            total: 8 << 20,
+        };
+        limits.validate().unwrap();
+        assert!(!limits.is_host_managed());
+        let mut memory = Memory::new(limits.per_process);
+        memory
+            .map(
+                0x200000,
+                trames_memory::HARDWARE_MAPPING_CHUNK_SIZE,
+                trames_memory::Permissions::RW,
+            )
+            .unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(!view.hardware_ranges_enabled());
+    }
+}
