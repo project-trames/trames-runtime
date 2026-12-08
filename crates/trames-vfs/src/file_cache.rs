@@ -8,15 +8,16 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
 use trames_memory::{
-    CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, SharedPage, PAGE_SIZE,
+    CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, PAGE_SIZE, SharedPage,
 };
 
 const MAX_PAGES: usize = 256;
+const MISS_SCAN: usize = 32;
 
 #[derive(Clone)]
 pub(super) struct Contents {
@@ -121,6 +122,11 @@ impl Page {
 #[derive(Default)]
 pub(super) struct Cache {
     pages: RwLock<BTreeMap<u64, Arc<Page>>>,
+    // Only advanced under pages.write(). A retained mapped prefix must not
+    // restart the same reclaim search on every later mmap page admission.
+    reclaim_cursor: AtomicU64,
+    #[cfg(test)]
+    miss_probes: std::sync::atomic::AtomicUsize,
 }
 impl Cache {
     pub fn resident(&self, offset: u64) -> bool {
@@ -205,13 +211,30 @@ impl Cache {
             return page.clone();
         }
         let mut pages = self.pages.write().unwrap();
+        if let Some(page) = pages.get(&offset) {
+            return page.clone();
+        }
         let recycled = if pages.len() >= MAX_PAGES {
-            // A bounded per-file working set also applies to root-owned bytes.
-            // Mappings/pins may temporarily retain more; never evict them.
-            pages
-                .extract_if(.., |_, page| Self::evictable(page))
-                .next()
-                .and_then(|(_, page)| Page::recycled(page))
+            // The cache target already permits externally retained pages to
+            // exceed MAX_PAGES. Bound ordinary miss work too: scan forward,
+            // wrap once, and preserve the original clean/unpinned predicate.
+            // Actual cgroup pressure still uses the complete reclaim search.
+            let cursor = self.reclaim_cursor.load(Relaxed);
+            let mut next = cursor;
+            let victim = pages
+                .range(cursor..)
+                .chain(pages.range(..cursor))
+                .take(MISS_SCAN)
+                .find_map(|(&offset, page)| {
+                    next = offset.checked_add(PAGE_SIZE).unwrap_or(0);
+                    #[cfg(test)]
+                    self.miss_probes.fetch_add(1, Relaxed);
+                    Self::evictable(page).then_some(offset)
+                });
+            self.reclaim_cursor.store(next, Relaxed);
+            victim
+                .and_then(|offset| pages.remove(&offset))
+                .and_then(Page::recycled)
         } else {
             None
         };
@@ -500,5 +523,75 @@ mod tests {
         let mut value = [0; 1];
         pinned.bytes.copy_read(0, &mut value);
         assert_eq!(value, [7]);
+    }
+
+    #[test]
+    fn mapped_prefix_has_bounded_miss_work_and_reclaim_still_finds_a_distant_victim() {
+        const MAPPED: usize = 4096;
+        let group = MemoryCgroup::new(None);
+        group.set_limit(PAGE_SIZE as usize);
+        let (_, _scope) = enter(&group);
+        let cache = Arc::new(Cache::default());
+        let mut pins: Vec<_> = (0..MAPPED)
+            .map(|i| Some(cache.page(i as u64 * PAGE_SIZE).owners.clone()))
+            .collect();
+        assert_eq!(cache.pages.read().unwrap().len(), MAPPED);
+        assert!(cache.miss_probes.load(Relaxed) <= MAPPED * MISS_SCAN);
+
+        let victim = MAPPED / 2;
+        let old = cache
+            .load(victim as u64 * PAGE_SIZE, || {
+                Ok(vec![7; PAGE_SIZE as usize])
+            })
+            .unwrap();
+        let old_bytes = Arc::downgrade(&old.bytes);
+        drop(old);
+        pins[victim] = None;
+        cache.reclaim_cursor.store(0, Relaxed);
+        cache.miss_probes.store(0, Relaxed);
+        let current = cache
+            .load(MAPPED as u64 * PAGE_SIZE, || {
+                Ok(vec![9; PAGE_SIZE as usize])
+            })
+            .unwrap();
+        assert_eq!(cache.miss_probes.load(Relaxed), MISS_SCAN);
+        assert!(old_bytes.upgrade().is_none());
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        assert!(
+            !cache
+                .pages
+                .read()
+                .unwrap()
+                .contains_key(&(victim as u64 * PAGE_SIZE))
+        );
+        assert!(cache.pages.read().unwrap().contains_key(&0));
+        assert!(pins[0].is_some(), "mapped metadata cannot be recycled");
+        let mut byte = [0];
+        current.bytes.copy_read(0, &mut byte);
+        assert_eq!(byte, [9]);
+        drop(current);
+        assert_eq!(group.reclaim(PAGE_SIZE as usize), PAGE_SIZE as usize);
+        assert_eq!(group.current(), 0);
+    }
+
+    #[test]
+    fn miss_cursor_wraps_and_eventually_recycles_unpinned_metadata() {
+        let cache = Cache::default();
+        let pins: Vec<_> = (0..MAX_PAGES)
+            .map(|i| cache.page(i as u64 * PAGE_SIZE).owners.clone())
+            .collect();
+        let last = u64::MAX & !(PAGE_SIZE - 1);
+        drop(cache.page(last));
+        cache.reclaim_cursor.store(last, Relaxed);
+        let fresh = cache.page(MAX_PAGES as u64 * PAGE_SIZE);
+        assert!(!cache.pages.read().unwrap().contains_key(&last));
+        assert_eq!(cache.reclaim_cursor.load(Relaxed), 0);
+        assert!(cache.pages.read().unwrap().contains_key(&0));
+        drop(fresh);
+        drop(pins);
+        for i in 1..=MAX_PAGES {
+            drop(cache.page((MAX_PAGES + i) as u64 * PAGE_SIZE));
+        }
+        assert!(!cache.pages.read().unwrap().contains_key(&0));
     }
 }
