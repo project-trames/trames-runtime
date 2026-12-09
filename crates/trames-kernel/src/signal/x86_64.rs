@@ -4,7 +4,9 @@
 //! forces SIGSEGV on permanent failure; queue/disposition ownership stays shared.
 use super::*;
 use crate::user_copy::Copies;
-use trames_execution::{GuestAbi, SyscallEntry, X86_64Abi, X86_64FpState, X86_64UserState};
+use trames_execution::{
+    GuestAbi, SyscallEntry, X86_64Abi, X86_64AvxState, X86_64FpState, X86_64UserState,
+};
 use trames_memory::{MemoryError, PAGE_SIZE};
 
 pub const FRAME_SIZE: usize = 440;
@@ -14,6 +16,8 @@ pub const SIGMASK: usize = 304;
 pub const SIGINFO: usize = 312;
 const RESTORER: u64 = 0x0400_0000;
 const FIX_EFLAGS: u64 = 0x50dd5;
+const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 
 /// A hardware #PF first returns to the original Memory admission path. The
 /// hardware P bit cannot distinguish an unmapped VMA from PROT_NONE, a missing
@@ -225,18 +229,24 @@ pub fn prepare(
     }
     .ok_or(Errno(14))?;
     // FPU area aligned to 64 bytes; handler entry has RSP % 16 == 8.
-    let fp = top.checked_sub(512).ok_or(Errno(14))? & !63;
+    let fp_size = if state.avx.is_some() {
+        X86_64AvxState::XSAVE_SIZE + 4
+    } else {
+        512
+    };
+    let fp = top.checked_sub(fp_size as u64).ok_or(Errno(14))? & !63;
     let sp = (fp.checked_sub(FRAME_SIZE as u64).ok_or(Errno(14))? & !15)
         .checked_sub(8)
         .ok_or(Errno(14))?;
     if (use_alt || old.contains(state.regs.rsp)) && sp < old.sp {
         return Err(Errno(14));
     }
-    let len = (fp + 512 - sp) as usize;
+    let len = (fp + fp_size as u64 - sp) as usize;
     range(sp, len).map_err(|_| Errno(14))?;
     let mut bytes = vec![0; len];
     put(&mut bytes, 0, action.restorer);
-    put(&mut bytes, UCONTEXT, 6); // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
+    // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS, plus UC_FP_XSTATE if present.
+    put(&mut bytes, UCONTEXT, 6 | u64::from(state.avx.is_some()));
     bytes[24..48].copy_from_slice(&old.encode(state.regs.rsp));
     for (i, value) in gprs(state).into_iter().enumerate() {
         put(&mut bytes, MCONTEXT + i * 8, value);
@@ -253,9 +263,22 @@ pub fn prepare(
     if action.flags & 4 != 0 {
         write_siginfo(&mut bytes[SIGINFO..FRAME_SIZE], sig, info);
     }
-    let mut saved_fp = state.fp.clone();
-    saved_fp.sanitize();
-    bytes[(fp - sp) as usize..].copy_from_slice(&saved_fp.0);
+    let fp_at = (fp - sp) as usize;
+    if let Some(avx) = &state.avx {
+        bytes[fp_at..fp_at + X86_64AvxState::XSAVE_SIZE].copy_from_slice(&avx.to_xsave(&state.fp));
+        // Linux signal software bytes differ from the ptrace XCR0 mask.
+        bytes[fp_at + 464..fp_at + 468].copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
+        bytes[fp_at + 468..fp_at + 472].copy_from_slice(&(fp_size as u32).to_le_bytes());
+        put(&mut bytes, fp_at + 472, X86_64AvxState::XFEATURES);
+        bytes[fp_at + 480..fp_at + 484]
+            .copy_from_slice(&(X86_64AvxState::XSAVE_SIZE as u32).to_le_bytes());
+        bytes[fp_at + X86_64AvxState::XSAVE_SIZE..]
+            .copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
+    } else {
+        let mut saved_fp = state.fp.clone();
+        saved_fp.sanitize();
+        bytes[fp_at..].copy_from_slice(&saved_fp.0);
+    }
     let mut next = FrameState {
         actions: frame.actions.shared(),
         mask: frame.mask | action.mask,
@@ -280,6 +303,9 @@ pub fn prepare(
     state.cs = 0x33;
     state.ss = 0x2b;
     state.fp = Default::default();
+    if let Some(avx) = &mut state.avx {
+        avx.0.fill(0);
+    }
     Ok(PreparedFrame {
         frame: next,
         state,
@@ -291,7 +317,8 @@ pub fn prepare(
 
 /// Staged sigreturn. Completed mask/altstack/GPR effects survive a later fault,
 /// and copied input survives page waits. Callers publish the partial FrameState
-/// even on failure. Only baseline FXSAVE64 frames are currently supported.
+/// even on failure. Extended user state is decoded completely before replacing
+/// the FP bank; the original copy continuation retains late backing-page waits.
 pub struct Return {
     address: u64,
     flags: u64,
@@ -385,35 +412,24 @@ impl Return {
             self.stage = 3;
         }
         if self.stage == 3 {
-            // This profile has no compat-mode/GDT emulation or extended state.
+            // This profile has no compat-mode/GDT emulation.
             if state.cs != 0x33 || state.ss != 0x2b {
                 return Err(MemoryError::InvalidRange);
             }
-            let restored = (|| {
-                let mut fp = if self.fp == 0 {
-                    X86_64FpState::default()
-                } else {
-                    range(self.fp, 512)?;
-                    if self.fp & 15 != 0 {
-                        return Err(MemoryError::InvalidRange);
-                    }
-                    X86_64FpState(self.copies.read_array(memory, self.fp)?)
-                };
-                if !fp.valid()
-                    || u32::from_le_bytes(fp.0[464..468].try_into().unwrap()) == 0x4650_5853
-                {
-                    return Err(MemoryError::InvalidRange);
-                }
-                fp.sanitize();
-                Ok(fp)
-            })();
+            let restored = restore_fp(&self.copies, self.fp, state.avx.is_some(), memory);
             match restored {
-                Ok(fp) => state.fp = fp,
+                Ok((fp, avx)) => {
+                    state.fp = fp;
+                    state.avx = avx;
+                }
                 Err(error) => {
                     // Linux clears user FPU state after a permanent restore
                     // failure. A backing-page wait has not failed the syscall.
                     if !matches!(error, MemoryError::Pending(_)) {
                         state.fp = Default::default();
+                        if let Some(avx) = &mut state.avx {
+                            avx.0.fill(0);
+                        }
                     }
                     return Err(error);
                 }
@@ -424,6 +440,62 @@ impl Return {
         }
         Ok(self.result.unwrap())
     }
+}
+
+fn restore_fp(
+    copies: &Copies,
+    address: u64,
+    avx_profile: bool,
+    memory: &impl CpuMemory,
+) -> Result<(X86_64FpState, Option<X86_64AvxState>), MemoryError> {
+    let initial_avx = avx_profile.then(X86_64AvxState::default);
+    if address == 0 {
+        return Ok((X86_64FpState::default(), initial_avx));
+    }
+    range(address, 512)?;
+    if address & 15 != 0 {
+        return Err(MemoryError::InvalidRange);
+    }
+    let mut fp = X86_64FpState(copies.read_array(memory, address)?);
+    let magic = u32::from_le_bytes(fp.0[464..468].try_into().unwrap());
+    if magic == FP_XSTATE_MAGIC1 {
+        if !avx_profile {
+            return Err(MemoryError::InvalidRange);
+        }
+        let size = u32::from_le_bytes(fp.0[480..484].try_into().unwrap()) as usize;
+        let extended = u32::from_le_bytes(fp.0[468..472].try_into().unwrap()) as usize;
+        // Linux accepts an old FX-only copy if the software descriptor or
+        // trailing marker is invalid. Actual copy faults remain bad frames.
+        if (576..=X86_64AvxState::XSAVE_SIZE).contains(&size) && extended >= size + 4 {
+            range(address, size + 4)?;
+            let tail = u32::from_le_bytes(copies.read_array(memory, address + size as u64)?);
+            if tail == FP_XSTATE_MAGIC2 {
+                let requested = get(&fp.0, 472) & X86_64AvxState::XFEATURES;
+                let required = if requested & 4 != 0 {
+                    X86_64AvxState::XSAVE_SIZE
+                } else {
+                    576
+                };
+                if address & 63 != 0 || size < required {
+                    return Err(MemoryError::InvalidRange);
+                }
+                let mut bytes = [0; X86_64AvxState::XSAVE_SIZE];
+                bytes[..512].copy_from_slice(&fp.0);
+                bytes[512..576].copy_from_slice(&copies.read_array::<64>(memory, address + 512)?);
+                if requested & 4 != 0 {
+                    bytes[576..].copy_from_slice(&copies.read_array::<256>(memory, address + 576)?);
+                }
+                return X86_64AvxState::from_xsave(&bytes, requested)
+                    .map(|(fp, avx)| (fp, Some(avx)))
+                    .ok_or(MemoryError::InvalidRange);
+            }
+        }
+    }
+    if !fp.valid() {
+        return Err(MemoryError::InvalidRange);
+    }
+    fp.sanitize();
+    Ok((fp, initial_avx))
 }
 #[cfg(test)]
 mod tests;

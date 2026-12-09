@@ -27,7 +27,8 @@ impl ExecutionArchitecture for Aarch64Abi {
         }
     }
 }
-/// Baseline x87/SSE2 process feature profile. No XSAVE/AVX/CET advertisement.
+/// LP64 process feature marker. The backend supplies its optional CPUID/state
+/// profile; this type never reinterprets ARM HWCAP bits as x86 features.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct X86_64Features;
 impl ExecutionArchitecture for X86_64Abi {

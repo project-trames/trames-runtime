@@ -281,3 +281,47 @@ fn sysemu_entry_preserves_injected_result_and_skips_once_after_detach() {
     assert!(task.take_trace_syscall_skip());
     assert!(!task.take_trace_syscall_skip());
 }
+
+#[test]
+fn xstate_regset_reports_xcr0_preserves_legacy_upper_lanes_and_validates_before_installing() {
+    let mut state = crate::GuestState::default();
+    let mut memory = memory(832);
+    assert_eq!(
+        read_regset(&state, 0x202, 0x1000, &mut memory),
+        Err(Errno(19))
+    );
+    state.avx = Some(X86_64AvxState(core::array::from_fn(|i| (i * 7) as u8)));
+    state.fp.0[400..416].fill(0x55);
+    let original = state.clone();
+    read_regset(&state, 0x202, 0x1000, &mut memory).unwrap();
+    assert_eq!(memory.read_u64(0x1008).unwrap(), 832);
+    assert_eq!(memory.read_u64(0x1100 + 464).unwrap(), 7);
+    assert_eq!(memory.read_u64(0x1100 + 512).unwrap(), 7);
+    assert_eq!(
+        memory.read_array::<256>(0x1100 + 576).unwrap(),
+        original.avx.as_ref().unwrap().0
+    );
+    memory.write_array(0x1008, 576u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        write_regset(&mut state, 0x202, 0x1000, &mut memory),
+        Err(Errno(14))
+    );
+    assert_eq!(state, original);
+    memory.write_array(0x1008, 832u64.to_le_bytes()).unwrap();
+    memory.write_array(0x1100 + 540, [1u8]).unwrap();
+    assert_eq!(
+        write_regset(&mut state, 0x202, 0x1000, &mut memory),
+        Err(Errno(22))
+    );
+    assert_eq!(state, original);
+    memory.write_array(0x1100 + 540, [0u8]).unwrap();
+    memory.write(0x1100 + 576, &[0xa5; 256]).unwrap();
+    write_regset(&mut state, 0x202, 0x1000, &mut memory).unwrap();
+    assert_eq!(state.avx, Some(X86_64AvxState([0xa5; 256])));
+    memory.write_array(0x1008, 512u64.to_le_bytes()).unwrap();
+    read_regset(&state, 2, 0x1000, &mut memory).unwrap();
+    memory.write(0x1100 + 400, &[0x66; 16]).unwrap();
+    write_regset(&mut state, 2, 0x1000, &mut memory).unwrap();
+    assert_eq!(&state.fp.0[400..416], &[0x66; 16]);
+    assert_eq!(state.avx, Some(X86_64AvxState([0xa5; 256])));
+}

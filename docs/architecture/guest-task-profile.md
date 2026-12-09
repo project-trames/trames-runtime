@@ -22,13 +22,18 @@ ptrace 继续在原 tracee worker 停止，原 tracer 通过既有 wait 事件�
 audit arch、PC/SP、原始编号、六参数和结果。amd64 `orig_rax` 不与返回值 RAX 混淆。
 
 regset 编解码在编译期选择不同模块。ARM 的 PRSTATUS/TLS/FPSIMD 保持原布局；
-amd64 提供 216 字节 PRSTATUS 和 512 字节 baseline FXSAVE PRFPREG。GPR 逐 word
+amd64 提供 216 字节 PRSTATUS 和 512 字节 baseline FXSAVE PRFPREG。支持 AVX 的
+后端另提供 832 字节标准 NT_X86_XSTATE（x87/SSE/YMM，XCR0=7），保留原 FXSAVE
+前缀；512 字节 PRFPREG 写入不会改变 YMM 上半部。GPR 逐 word
 安装，后续无效字段或用户拷贝失败保留已完成的前缀；FP 只接受完整、MXCSR 有效的
 图像。ptrace 和信号入口使用所选 UserAbi 包装原 CpuMemory，amd64 指针不剥 ARM tag。
 
-本阶段仍使用硬件后端既有的 LP64/x87/SSE2、固定 CS/SS、零 TLS selector profile。
-compat-mode、非零 descriptor selector、NT、XSAVE/AVX regset 和旧 GETREGS 等请求
-尚未扩展；这里不声称已完成任意 amd64 debugger 兼容。
+LP64、固定 CS/SS 与零 TLS selector 约束仍由后端保持。任务现场的可选 AVX bank
+表示该执行 profile；WHPX 启用时，信号帧包含标准 XSAVE header、16 个 YMM 上半部
+及 Linux magic/size 字段，sigreturn 在既有分阶段恢复和 page wait 中完整验证。
+传统 KVM 测试后端保持原 FXSAVE profile，显式拒绝不能保存的 AVX 现场。
+compat-mode、非零 descriptor selector、NT 和旧 GETREGS 等请求尚未扩展；这里不声称
+已完成任意 amd64 debugger 兼容。
 ARM 专有的 syscall-completion step 和 pending-step API 不编入 amd64 profile；
 Session 的 amd64 syscall stop 使用通用 trace stop 接口；硬件单步与 debugger
 端到端验收仍待补齐。

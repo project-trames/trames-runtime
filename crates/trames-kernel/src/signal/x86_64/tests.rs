@@ -428,3 +428,146 @@ fn floating_exceptions_use_unmasked_status_and_linux_priority() {
         "masked status alone cannot invent SIGFPE"
     );
 }
+
+#[test]
+fn avx_signal_frame_has_standard_layout_and_restores_all_upper_lanes() {
+    let mut m = memory();
+    let mut f = frame();
+    let mut s = state();
+    s.avx = Some(X86_64AvxState(core::array::from_fn(|i| (i * 7) as u8)));
+    let original = s.clone();
+    let mut p = prepare(&f, &s, 10, Info::default(), action(), None).unwrap();
+    p.progress(&mut m).unwrap();
+    p.commit(&mut f, &mut s);
+    let sp = s.regs.rsp;
+    let fp = m.read_u64(sp + MCONTEXT as u64 + 184).unwrap();
+    assert_eq!(fp & 63, 0);
+    assert_eq!(m.read_u64(sp + UCONTEXT as u64).unwrap(), 7);
+    assert_eq!(
+        m.read_array::<4>(fp + 464).unwrap(),
+        FP_XSTATE_MAGIC1.to_le_bytes()
+    );
+    assert_eq!(m.read_array::<4>(fp + 468).unwrap(), 836u32.to_le_bytes());
+    assert_eq!(m.read_u64(fp + 472).unwrap(), 7);
+    assert_eq!(m.read_array::<4>(fp + 480).unwrap(), 832u32.to_le_bytes());
+    assert_eq!(m.read_u64(fp + 512).unwrap(), 7);
+    assert_eq!(m.read_array::<56>(fp + 520).unwrap(), [0; 56]);
+    assert_eq!(
+        m.read_array::<256>(fp + 576).unwrap(),
+        original.avx.as_ref().unwrap().0
+    );
+    assert_eq!(
+        m.read_array::<4>(fp + 832).unwrap(),
+        FP_XSTATE_MAGIC2.to_le_bytes()
+    );
+    assert_eq!(s.avx, Some(X86_64AvxState::default()));
+    s.avx.as_mut().unwrap().0.fill(0xee);
+    s.fp.0[400..416].fill(0x55);
+    s.regs.rsp += 8;
+    Return::new(s.regs.rsp)
+        .unwrap()
+        .progress(&mut f, &mut s, &m)
+        .unwrap();
+    assert_eq!(s, original);
+}
+
+#[test]
+fn avx_sigreturn_legacy_descriptor_fallback_restores_fx_and_initializes_upper_lanes() {
+    for (offset, value) in [(464, 0), (468, 0), (480, 512), (480, 1024), (832, 0)] {
+        let mut m = memory();
+        let mut f = frame();
+        let mut s = state();
+        s.avx = Some(X86_64AvxState([0x77; 256]));
+        let original_fp = s.fp.clone();
+        let mut p = prepare(&f, &s, 10, Info::default(), action(), None).unwrap();
+        p.progress(&mut m).unwrap();
+        p.commit(&mut f, &mut s);
+        let fp = m.read_u64(s.regs.rsp + MCONTEXT as u64 + 184).unwrap();
+        m.write_array(fp + offset, (value as u32).to_le_bytes())
+            .unwrap();
+        s.avx.as_mut().unwrap().0.fill(0xee);
+        s.regs.rsp += 8;
+        Return::new(s.regs.rsp)
+            .unwrap()
+            .progress(&mut f, &mut s, &m)
+            .unwrap();
+        assert_eq!(s.fp, original_fp, "fallback at {offset}");
+        assert_eq!(
+            s.avx,
+            Some(X86_64AvxState::default()),
+            "fallback at {offset}"
+        );
+    }
+}
+
+#[test]
+fn invalid_avx_headers_clear_the_complete_fp_bank_after_completed_scalar_restores() {
+    for (offset, value) in [(512, 0x80), (527, 0x80), (540, 1), (27, 0x80)] {
+        let mut m = memory();
+        let mut f = frame();
+        let mut s = state();
+        s.avx = Some(X86_64AvxState([0x77; 256]));
+        let mut p = prepare(&f, &s, 10, Info::default(), action(), Some(1 << 12)).unwrap();
+        p.progress(&mut m).unwrap();
+        p.commit(&mut f, &mut s);
+        let fp = m.read_u64(s.regs.rsp + MCONTEXT as u64 + 184).unwrap();
+        m.write_array(fp + offset, [value]).unwrap();
+        s.regs.r15 = 999;
+        s.orig_rax = 15;
+        s.fp.0[160..176].fill(0xee);
+        s.avx.as_mut().unwrap().0.fill(0xee);
+        s.regs.rsp += 8;
+        assert!(Return::new(s.regs.rsp)
+            .unwrap()
+            .progress(&mut f, &mut s, &m)
+            .is_err());
+        assert_eq!((s.regs.r15, s.regs.rax, s.orig_rax), (15, 42, u64::MAX));
+        assert_eq!(f.mask, 1 << 12);
+        assert_eq!(s.fp, X86_64FpState::default());
+        assert_eq!(s.avx, Some(X86_64AvxState::default()));
+    }
+}
+
+#[test]
+fn late_xstate_page_wait_keeps_the_accepted_prefix_and_does_not_partially_install_fp() {
+    for corrupt in [false, true] {
+        let mut s = state();
+        s.avx = Some(X86_64AvxState([0x77; 256]));
+        let original = s.clone();
+        let fp = (s.regs.rsp - 128 - 836) & !63;
+        let mut m = Faults::new(fp + 576);
+        let mut f = frame();
+        let mut p = prepare(&f, &s, 10, Info::default(), action(), Some(1 << 12)).unwrap();
+        p.progress(&mut m.memory).unwrap();
+        p.commit(&mut f, &mut s);
+        s.fp.0[160..176].fill(0xee);
+        s.avx.as_mut().unwrap().0.fill(0xee);
+        s.regs.rsp += 8;
+        let handler_fp = (s.fp.clone(), s.avx.clone());
+        let mut ret = Return::new(s.regs.rsp).unwrap();
+        assert!(matches!(
+            ret.progress(&mut f, &mut s, &m),
+            Err(MemoryError::Pending(_))
+        ));
+        assert_eq!((s.fp.clone(), s.avx.clone()), handler_fp);
+        assert_eq!((s.regs.rax, s.orig_rax, f.mask), (42, u64::MAX, 1 << 12));
+        // The complete FX prefix was already accepted before the trailing-page
+        // wait. A subsequent writer cannot replace it during this continuation.
+        m.memory
+            .write_array(fp + 24, u32::MAX.to_le_bytes())
+            .unwrap();
+        if corrupt {
+            m.memory.write_array(fp + 540, [1u8]).unwrap();
+        }
+        m.wait.finish();
+        let result = ret.progress(&mut f, &mut s, &m);
+        if corrupt {
+            assert!(result.is_err());
+            assert_eq!(s.fp, X86_64FpState::default());
+            assert_eq!(s.avx, Some(X86_64AvxState::default()));
+        } else {
+            assert_eq!(result, Ok(42));
+            assert_eq!((s.fp, s.avx), (original.fp, original.avx));
+        }
+    }
+}

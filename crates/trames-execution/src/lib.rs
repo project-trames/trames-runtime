@@ -265,7 +265,7 @@ mod sme_tests {
 }
 
 mod x86_64;
-pub use x86_64::{X86_64FpState, X86_64UserState};
+pub use x86_64::{X86_64AvxState, X86_64FpState, X86_64UserState};
 
 /// Shared process ABI placement for the loader's sigreturn trampoline and the
 /// signal handler's return register. The caller supplies its admitted VA bound.

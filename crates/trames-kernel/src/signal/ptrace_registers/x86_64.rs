@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux LP64 user_regs_struct and baseline NT_PRFPREG on the original tracee.
+//! Linux LP64 GPR, legacy FXSAVE, and standard user XSAVE tracee regsets.
 use super::*;
-use trames_execution::{GuestAbi, X86_64FpState};
+use trames_execution::{GuestAbi, X86_64AvxState, X86_64FpState};
 
-fn descriptor(kind: u64, iov: u64, memory: &impl CpuMemory) -> Result<(u64, usize), Errno> {
+fn descriptor(
+    state: &crate::GuestState,
+    kind: u64,
+    iov: u64,
+    memory: &impl CpuMemory,
+) -> Result<(u64, usize), Errno> {
     let size = match kind {
         1 => 216,
         2 => 512,
+        0x202 if state.avx.is_some() => X86_64AvxState::XSAVE_SIZE as u64,
+        0x202 => return Err(Errno(19)),
         _ => return Err(Errno(22)),
     };
     let desc = memory.read_array::<16>(iov).map_err(|_| Errno(14))?;
@@ -160,14 +167,19 @@ pub(super) fn read_regset(
     iov: u64,
     memory: &mut impl CpuMemory,
 ) -> Result<u64, Errno> {
-    let (base, len) = descriptor(kind, iov, memory)?;
-    let mut bytes = [0; 512];
+    let (base, len) = descriptor(state, kind, iov, memory)?;
+    let mut bytes = [0; X86_64AvxState::XSAVE_SIZE];
     if kind == 1 {
         for (out, word) in bytes.chunks_exact_mut(8).zip(words(state)) {
             out.copy_from_slice(&word.to_le_bytes());
         }
+    } else if kind == 2 {
+        bytes[..512].copy_from_slice(&state.fp.0);
     } else {
-        bytes.copy_from_slice(&state.fp.0);
+        bytes = state.avx.as_ref().unwrap().to_xsave(&state.fp);
+        // NT_X86_XSTATE exports XCR0 in the first software-reserved word;
+        // this is not the signal frame's magic/size descriptor.
+        bytes[464..472].copy_from_slice(&X86_64AvxState::XFEATURES.to_le_bytes());
     }
     if len != 0 {
         memory.write(base, &bytes[..len]).map_err(|_| Errno(14))?;
@@ -186,14 +198,14 @@ pub(super) fn write_regset(
     iov: u64,
     memory: &mut impl CpuMemory,
 ) -> Result<(), Errno> {
-    let (base, len) = descriptor(kind, iov, memory)?;
+    let (base, len) = descriptor(state, kind, iov, memory)?;
     if kind == 1 {
         for index in 0..len / 8 {
             let address = base.checked_add(index as u64 * 8).ok_or(Errno(14))?;
             let value = u64::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
             put_word(state, index, value)?;
         }
-    } else {
+    } else if kind == 2 {
         // Linux xfpregs_set accepts one complete FXSAVE image only, validates
         // MXCSR before modifying the tracee and preserves all 16 XMM banks.
         if len != 512 {
@@ -205,6 +217,16 @@ pub(super) fn write_regset(
         }
         fp.sanitize();
         state.fp = fp;
+        // Linux legacy FP writes do not reset the upper YMM component.
+    } else {
+        if len != X86_64AvxState::XSAVE_SIZE {
+            return Err(Errno(14));
+        }
+        let bytes = memory.read_array(base).map_err(|_| Errno(14))?;
+        let (fp, avx) =
+            X86_64AvxState::from_xsave(&bytes, X86_64AvxState::XFEATURES).ok_or(Errno(22))?;
+        state.fp = fp;
+        state.avx = Some(avx);
     }
     memory
         .write_array(

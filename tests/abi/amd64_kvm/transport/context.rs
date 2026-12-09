@@ -126,6 +126,7 @@ impl Vm {
             regs,
             orig_rax: self.ram.u64(0x80c8),
             fp: fp.guest()?,
+            avx: None,
             fs_base: special.fs.base,
             gs_base: special.gs.base,
             fs_selector: special.fs.selector,
@@ -143,7 +144,7 @@ impl Vm {
         if self.pending_io.get() {
             return Err("complete the old task's OUT before restoring user state".into());
         }
-        if !checkpoint::restorable(state) {
+        if !checkpoint::restorable(state) || state.avx.is_some() {
             return Err("user context is outside the bounded LP64 profile".into());
         }
         let mut special = Sregs::default();
