@@ -993,7 +993,7 @@ impl RuntimeInfo {
             {
                 // Virtual topology/counter values describe the guest, not the
                 // physical host. ISA selection is compiled into this crate.
-                writeln!(text, "vendor_id\t: TramesVMMCPU\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Trames AMD64\nstepping\t: 0\ncpu MHz\t\t: 0.000\ncache size\t: 0 KB\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {cpu}\ncpu cores\t: {}\napicid\t\t: {cpu}\ninitial apicid\t: {cpu}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 0\nwp\t\t: yes", self.cpu_count.max(1), self.cpu_count.max(1)).unwrap();
+                writeln!(text, "vendor_id\t: TramesVMMCPU\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Trames AMD64\nstepping\t: 0\ncpu MHz\t\t: {}.{:03}\ncache size\t: 0 KB\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {cpu}\ncpu cores\t: {}\napicid\t\t: {cpu}\ninitial apicid\t: {cpu}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 0\nwp\t\t: yes", self.cpu_counter_hz / 1_000_000, self.cpu_counter_hz % 1_000_000 / 1_000, self.cpu_count.max(1), self.cpu_count.max(1)).unwrap();
                 writeln!(text, "flags\t\t: {}\nbogomips\t: {}.{:02}\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 47 bits virtual\npower management:\n", self.cpu_features, hundredths / 100, hundredths % 100).unwrap();
             }
             #[cfg(not(feature = "guest-amd64"))]
@@ -3674,6 +3674,7 @@ mod guest_proc_abi_tests {
     fn proc_cpu_text_and_fd_flags_follow_the_compiled_guest_abi() {
         let info = RuntimeInfo {
             cpu_count: 2,
+            cpu_counter_hz: 3_600_125_000,
             ..Default::default()
         };
         let text = String::from_utf8(info.cpuinfo()).unwrap();
@@ -3682,6 +3683,7 @@ mod guest_proc_abi_tests {
         {
             assert!(text.contains("model name\t: Trames AMD64"));
             assert!(text.contains("vendor_id"));
+            assert!(text.contains("cpu MHz\t\t: 3600.125"));
             assert!(!text.contains("CPU architecture: 8"));
             assert_eq!(proc_open_flags(0x20000 | 0x4000 | 2), 0x8000 | 0x10000 | 2);
         }

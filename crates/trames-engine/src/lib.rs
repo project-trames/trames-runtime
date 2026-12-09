@@ -247,6 +247,11 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn set_single_step(&mut self, _enabled: bool) {}
     /// Refresh the guest-visible Runtime slot before returning to user code.
     fn set_processor(&mut self, _processor: u32) {}
+    /// Describe the same Runtime CPU set to instruction-level topology queries.
+    /// Existing backends keep their original per-slot behavior.
+    fn set_processor_topology(&mut self, processor: u32, _count: u32) {
+        self.set_processor(processor);
+    }
     fn set_execution_options(&mut self, _: ExecutionOptions) {}
     /// Software backends can retire a reached RET without entering a new CPU
     /// slice. The caller has committed HLT and supplies remaining exact credit.
