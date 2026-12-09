@@ -459,9 +459,13 @@ impl View {
     /// canonical RAM. No per-page byte/monitor counter or copyback is needed.
     /// Guest code stores retain their architectural IC/DC responsibility.
     pub fn mark_hardware_private_writes(&self) {
-        self.snapshot
-            .hardware_private_dirty
-            .store(true, Ordering::Relaxed);
+        // Monotonic while execution Views are live; only their joined commit
+        // clears this bit. Readers need no byte fence, and the common already
+        // dirty case must not bounce the snapshot's cache line between CPUs.
+        let dirty = &self.snapshot.hardware_private_dirty;
+        if !dirty.load(Ordering::Relaxed) {
+            dirty.store(true, Ordering::Relaxed);
+        }
     }
     pub(super) fn mark_hardware_frame(&self, frame: &Frame) {
         if let Some(epoch) = &frame.hardware_write_epoch {
