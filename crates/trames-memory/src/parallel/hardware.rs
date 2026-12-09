@@ -187,7 +187,7 @@ impl View {
     pub fn hardware_mapping_ranges(
         &self,
         since: u64,
-    ) -> Option<impl Iterator<Item = std::ops::Range<u64>> + '_> {
+    ) -> Option<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_> {
         let changes = &self.snapshot.hardware_changes;
         let cow = self.snapshot.account.cow_epoch();
         let start = if cow > self.snapshot.hardware_generation {
@@ -198,7 +198,9 @@ impl View {
         } else if since == self.snapshot.hardware_generation {
             changes.len()
         } else {
-            changes.iter().position(|change| change.before == since)?
+            // Active workers normally consume the newest entry. Search from
+            // that end; retaining more history must not penalize current views.
+            changes.iter().rposition(|change| change.before == since)?
         };
         Some(
             changes
@@ -496,7 +498,10 @@ impl View {
         self.snapshot.anonymous.native_allowed
     }
     /// Bind one untouched uniform anonymous chunk without creating its page
-    /// graph or touching its bytes. Only host-managed accounting can admit it.
+    /// graph or touching its bytes. Unlimited host-managed accounting can admit
+    /// it, including cgroups without a finite ancestor limit. A returned extent
+    /// is uniform private RW and belongs to the current COW epoch, so backends
+    /// may install it directly as a block without a second metadata lookup.
     ///
     /// # Safety
     /// Same hardware-only View/retained-storage contract as page exports. The

@@ -892,6 +892,55 @@ the conservative full-extent fallback. Changing a live native account to a small
 strict cap can still fail conservatively. Unchanged interpreter/iPad defaults never
 create hardware extents.
 
+Unlimited memory cgroups also admit native extents (2026-12-09). Membership and
+allocation ownership are distinct from limit enforcement: the current group and
+its ancestors must all have `memory.max = max` and `memory.high = max` to use this
+path. `CgroupMemoryTarget::controlled` and accepted-context capability queries
+test those limits; they do not discard the allocation's original cgroup binding.
+The existing joined Session dispatch changes the mm policy when a finite limit
+is observed. Userfault handling, bounded mm budgets and COW remain independent
+admission constraints.
+
+One `NativeCharge` records the original allocation owner. The mm account and the
+cgroup ancestor chain hold weak query indexes to that same record, so
+`resident_bytes`, `memory.current` and anonymous `memory.stat` use the provider's
+existing residency information without accounting work on guest loads/stores.
+Converting an extent page to an ordinary physical lease transfers the original
+owner once. An offset bitmap excludes transferred pages from native queries;
+subtracting a fixed byte count would be wrong when host residency changes.
+Nonresident bytes are retained because nonresident does not mean zero. They use
+ordinary page admission when reached. Fork withdraws the block's COW proof even
+when every retained page is cold, without inventing resident charges for those
+pages. This uses the existing physical lease and COW epoch, not a second
+Windows-specific memory model.
+
+Peak reporting uses a conservative capacity ceiling on the same native query
+index. When ordinary charges plus the ceiling cannot exceed the recorded peak,
+retirement needs no residency query or index scan. Admission raises the ceiling;
+the existing query/prune and clear paths lower it. Dead entries and transferred
+offsets may overstate this bound, never understate it. This avoids repeatedly
+querying every surviving extent while releasing a fully resident working set.
+Current RSS and cgroup current/stat queries still ask the provider for actual
+residency; partially populated extents are sampled whenever the peak can grow.
+
+The native store keeps storage, its accounting record and its admission COW
+epoch in one entry. `export_hardware_range` returns an extent only while that
+epoch still permits a uniform private RW block. Backends can use the returned
+proof directly instead of looking up and locking the same entry again. The
+incremental hardware mapping journal retains 512 generations and at most 4096
+intervals; persistent chunk stamps remain the fallback after history expires.
+The journal iterator can be reused for bulk and sparse bindings. Current workers
+find recent generations from the journal tail. WHPX intersects these intervals
+with its cached range index, withdrawing only changed leaves; it does not walk
+every admitted extent or query the journal once per extent. The full chunk-stamp
+scan remains confined to missing history and COW replacement.
+
+The common x86 page-table implementation uses its existing user-leaf membership
+index to detect empty low-half branches. It does not scan 512 hardware entries
+after each leaf removal. Supervisor mappings are confined to the high half;
+detached table pages still remain owned until the original TLB invalidation is
+acknowledged. No parallel occupancy counter or new reclamation worker is needed.
+
 An extent owns its bytes independently of the worker generation. Exact retirement
 tickets prune only intersecting extent keys. Retained Views and subpage/pin owners
 keep their legitimate allocations alive, and final release withdraws hardware

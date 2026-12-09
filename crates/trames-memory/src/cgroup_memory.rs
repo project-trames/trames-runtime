@@ -9,7 +9,9 @@ use std::{
         Arc, Weak,
     },
 };
+mod native;
 pub(super) mod reclaim;
+pub(super) use native::{NativeCharge, NativeUsage};
 mod reservation;
 mod writeback;
 pub use reservation::CgroupReservation;
@@ -76,6 +78,7 @@ pub struct MemoryCgroup {
     local: Events,
     events: Events,
     usage: Usage,
+    native: NativeUsage,
     reclaimers: parking_lot::Mutex<Vec<Weak<dyn CgroupReclaim>>>,
     observers: parking_lot::Mutex<Vec<(bool, Weak<dyn CgroupMemoryEvents>)>>,
     configuration: Arc<trames_shared::Readiness>,
@@ -92,13 +95,28 @@ impl MemoryCgroup {
             local: Events::default(),
             events: Events::default(),
             usage: Usage::default(),
+            native: NativeUsage::default(),
             reclaimers: Default::default(),
             observers: Default::default(),
             configuration: Arc::default(),
         })
     }
     pub fn current(&self) -> usize {
-        self.current.load(Relaxed)
+        self.current
+            .load(Relaxed)
+            .saturating_add(self.native.resident_bytes())
+    }
+    /// Membership alone does not require per-page admission. Ancestor limits
+    /// apply equally to descendants; querying this policy takes no hierarchy lock.
+    pub fn enforces_limit(&self) -> bool {
+        let mut cursor = Some(self);
+        while let Some(group) = cursor {
+            if group.limit() != usize::MAX || group.high() != usize::MAX {
+                return true;
+            }
+            cursor = group.parent.as_deref();
+        }
+        false
     }
     pub fn limit(&self) -> usize {
         self.limit.load(Relaxed)
@@ -129,7 +147,10 @@ impl MemoryCgroup {
     pub fn format_stat(&self) -> String {
         format!(
             "anon {}\nfile {}\nshmem {}\npgsteal {}\n",
-            self.usage.anon.load(Relaxed),
+            self.usage
+                .anon
+                .load(Relaxed)
+                .saturating_add(self.native.resident_bytes()),
             self.usage.file.load(Relaxed),
             self.usage.shmem.load(Relaxed),
             self.usage.reclaimed.load(Relaxed) / PAGE_SIZE as usize,
@@ -340,7 +361,11 @@ impl MemoryCgroup {
         let mut cursor = Some(self);
         while let Some(group) = cursor {
             let high = group.high();
-            let excess = group.current().saturating_add(bytes).saturating_sub(high);
+            let excess = if high == usize::MAX {
+                0
+            } else {
+                group.current().saturating_add(bytes).saturating_sub(high)
+            };
             if excess != 0 {
                 if let Some(wait) = group.pressure(excess) {
                     return Err(AdmissionError::Pending(crate::PageWait::resource(
@@ -387,7 +412,7 @@ impl MemoryCgroup {
         let mut high = false;
         let mut cursor = Some(self.as_ref());
         while let Some(group) = cursor {
-            if group.current() > group.high() {
+            if group.high() != usize::MAX && group.current() > group.high() {
                 group.event(|ev| &ev.high);
                 group.reclaim(group.current().saturating_sub(group.high()));
                 high |= group.current() > group.high();
@@ -399,7 +424,7 @@ impl MemoryCgroup {
     fn above_high(&self) -> bool {
         let mut cursor = Some(self);
         while let Some(group) = cursor {
-            if group.current() > group.high() {
+            if group.high() != usize::MAX && group.current() > group.high() {
                 return true;
             }
             cursor = group.parent.as_deref();
@@ -411,8 +436,16 @@ impl MemoryCgroup {
             parent.try_take(bytes)?;
         }
         let limit = self.limit();
+        // Existing extents remain charged while the next joined dispatch
+        // withdraws coarse mappings after a limit is installed.
+        let native = if limit == usize::MAX {
+            0
+        } else {
+            self.native.resident_bytes()
+        };
         let update = self.current.try_update(Relaxed, Relaxed, |used| {
-            used.checked_add(bytes).filter(|&next| next <= limit)
+            used.checked_add(bytes)
+                .filter(|&next| next <= limit.saturating_sub(native))
         });
         let Ok(_) = update else {
             if let Some(parent) = &self.parent {
@@ -522,7 +555,9 @@ impl Binding {
         match self {
             Self::Root => false,
             Self::Live(target) => target.controlled(),
-            Self::Frozen { group, .. } => group.is_some(),
+            Self::Frozen { group, .. } => {
+                group.as_ref().is_some_and(|group| group.enforces_limit())
+            }
         }
     }
     fn resolve(&self) -> Option<(Arc<CgroupMemoryTarget>, Option<Arc<MemoryCgroup>>)> {
@@ -638,7 +673,9 @@ impl CgroupMemoryTarget {
         let mut cursor = group.as_deref();
         let mut capacity = usize::MAX;
         while let Some(group) = cursor {
-            capacity = capacity.min(group.limit().saturating_sub(group.current()));
+            if group.limit() != usize::MAX {
+                capacity = capacity.min(group.limit().saturating_sub(group.current()));
+            }
             cursor = group.parent.as_deref();
         }
         capacity
@@ -654,7 +691,10 @@ impl CgroupMemoryTarget {
         changed
     }
     pub fn controlled(&self) -> bool {
-        self.current.read().is_some()
+        self.current
+            .read()
+            .as_ref()
+            .is_some_and(|group| group.enforces_limit())
     }
     pub fn scope(self: &Arc<Self>) -> CgroupMemoryScope {
         CgroupMemoryScope {
@@ -992,6 +1032,8 @@ mod tests {
         let root = CgroupMemoryContext::capture();
         let group = MemoryCgroup::new(None);
         target.set(Some(group.clone()));
+        assert!(!CgroupMemoryTarget::active());
+        group.set_high(4 * PAGE_SIZE as usize);
         assert!(CgroupMemoryTarget::active());
         let accepted = CgroupMemoryContext::capture();
         target.set(None);
@@ -1012,6 +1054,29 @@ mod tests {
         assert_eq!(group.current(), 0);
         target.set(Some(group));
         assert!(CgroupMemoryTarget::active());
+    }
+
+    #[test]
+    fn limit_gate_follows_ancestors_and_frozen_context_without_migration() {
+        let parent = MemoryCgroup::new(None);
+        let child = MemoryCgroup::new(Some(parent.clone()));
+        let target = Arc::new(CgroupMemoryTarget::default());
+        target.set(Some(child.clone()));
+        let _scope = target.scope();
+        let accepted = CgroupMemoryContext::capture();
+        assert!(!child.enforces_limit());
+        parent.set_limit(PAGE_SIZE as usize);
+        assert!(target.controlled());
+        {
+            let _accepted = accepted.enter();
+            assert!(CgroupMemoryTarget::active());
+        }
+        parent.set_limit(usize::MAX);
+        assert!(!target.controlled());
+        child.set_high(0);
+        assert!(target.controlled());
+        child.set_high(usize::MAX);
+        assert!(!target.controlled());
     }
 
     #[test]

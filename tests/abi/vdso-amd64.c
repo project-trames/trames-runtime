@@ -26,14 +26,18 @@ static u64 now(void){struct stamp t;sc(228,1,(long)&t,0,0,0,0);return ns(t);}
 static void *state(void){long p=sc(9,0,4096,params.prot,params.flags,-1,0);return p<0?(void*)0:(void*)p;}
 static int wait_ok(long child){int status=0;long got=sc(61,child,(long)&status,0,0,0,0);if(status)emit("child_status",status);return got==child && status==0;}
 static void finish(int code){sc(60,code,0,0,0,0,0);__builtin_unreachable();}
-static int deny_proof(void){
+static int deny_proof(int wall){
  void *opaque=state();unsigned char bytes[32];struct stamp t;u32 cpu,node;
  if(!opaque||random_bytes(bytes,16,0,opaque,params.size)!=16||gettime(1,&t)||getcpu(&cpu,&node,0))return 30;
- struct insn bpf[]={{0x20,0,0,0},{0x15,0,1,228},{0x06,0,0,0x50000|77},{0x15,0,1,309},{0x06,0,0,0x50000|77},{0x15,0,1,318},{0x06,0,0,0x50000|77},{0x06,0,0,0x7fff0000}};
+ struct insn bpf[]={{0x20,0,0,0},{0x15,0,1,228},{0x06,0,0,0x50000|77},{0x15,0,1,309},{0x06,0,0,0x50000|77},{0x15,0,1,318},{0x06,0,0,0x50000|77},{0x15,0,1,96},{0x06,0,0,0x50000|77},{0x15,0,1,201},{0x06,0,0,0x50000|77},{0x06,0,0,0x7fff0000}};
  struct program prog={sizeof(bpf)/sizeof(*bpf),bpf};
  if(sc(157,38,1,0,0,0,0)||sc(317,1,0,(long)&prog,0,0,0))return 31;
  if(sc(228,1,(long)&t,0,0,0,0)!=-77||sc(309,(long)&cpu,(long)&node,0,0,0,0)!=-77||sc(318,(long)bytes,16,0,0,0,0)!=-77)return 32;
- for(unsigned i=0;i<10000;i++)if(gettime(1,&t)||getcpu(&cpu,&node,0))return 33;
+ if(sc(96,(long)&t,0,0,0,0,0)!=-77||sc(201,0,0,0,0,0,0)!=-77)return 45;
+ for(unsigned i=0;i<10000;i++){
+  if(gettime(1,&t)||getcpu(&cpu,&node,0))return 33;
+  if(wall && (gettime(0,&t)||gettime(5,&t)||gettime(6,&t)||gettv(&t,0)||vdtime(0)<0))return 46;
+ }
  for(unsigned i=0;i<8;i++)if(random_bytes(bytes,16,0,opaque,params.size)!=16)return 34;
  return 0;
 }
@@ -70,7 +74,8 @@ int vdso_main(u64 *stack) {
   if(!child){u64 mask=1UL<<i;u32 cpu=99,node=99;if(sc(203,0,8,(long)&mask,0,0,0))finish(24);if(getcpu(&cpu,&node,0)||cpu!=i||node)finish(25);finish(0);}
   if(!wait_ok(child))return 26;
  }emit("runtime_slots",20);
- child=sc(57,0,0,0,0,0,0);if(child<0)return 27;if(!child)finish(deny_proof());if(!wait_ok(child))return 28;emit("denied_syscalls_fast_returns",10000);
+ child=sc(57,0,0,0,0,0,0);if(child<0)return 27;if(!child)finish(deny_proof(*(u64*)(base+4096+8)!=0));if(!wait_ok(child))return 28;emit("denied_syscalls_fast_returns",10000);
+ if(*(u64*)(base+4096+8))emit("wall_denied_syscalls_fast_returns",50000);
  // Fork peers retain the same read-only clock publication. One refreshes it
  // while another reads the architectural counter continuously.
  volatile u32 *done=(void*)sc(9,0,4096,3,0x21,-1,0);if((long)done<0)return 39;*done=0;
@@ -79,6 +84,11 @@ int vdso_main(u64 *stack) {
  u64 concurrent_last=0,reads=0;while(!*done){if(gettime(1,&t)||ns(t)<concurrent_last)return 42;concurrent_last=ns(t);if(++reads>=100000000)return 44;}
  if(!wait_ok(child)||!reads)return 43;emit("concurrent_refresh_reads",reads);sc(11,(long)done,4096,0,0,0,0);
  u64 started=now();u64 last=0;for(unsigned i=0;i<20000;i++){if(gettime(1,&t)||ns(t)<last)return 35;last=ns(t);}emit("clock_fast_20000_ns",now()-started);
+ if(*(u64*)(base+4096+8)){
+  started=now();for(unsigned i=0;i<20000;i++)if(gettime(0,&t)||gettv(&a,0))return 47;emit("wall_fast_40000_ns",now()-started);
+  sc(228,0,(long)&a,0,0,0,0);if(gettv(&t,0))return 48;sc(228,0,(long)&b,0,0,0,0);
+  u64 tv=(u64)t.sec*1000000000UL+t.ns*1000;if(tv+20000<ns(a)||tv>ns(b)+20000)return 49;
+ }
  started=now();for(unsigned i=0;i<1000;i++)if(sc(228,1,(long)&t,0,0,0,0))return 36;emit("clock_raw_1000_ns",now()-started);
  long delay[2]={0,350000000};sc(35,(long)delay,0,0,0,0,0);sc(228,1,(long)&a,0,0,0,0);if(gettime(1,&t))return 37;sc(228,1,(long)&b,0,0,0,0);if(ns(t)+10000<ns(a)||ns(t)>ns(b)+10000)return 38;emit("expired_snapshot_refresh",1);
  emit("passed",1);return 0;

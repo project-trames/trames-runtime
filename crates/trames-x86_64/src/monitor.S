@@ -34,6 +34,7 @@ syscall_entry:
     movq %r11, mailbox+0x88(%rip)
     leaq kernel_stack(%rip), %rsp
     cld
+    call save_context
     movb $1, %al
     jmp syscall_doorbell
 .org 0x200, 0x90
@@ -64,6 +65,7 @@ tlb_full:
 tlb_ack:
     movq $0, mailbox+TLB_MODE_OFFSET(%rip)
 tlb_done:
+    call restore_context
     movq mailbox+0x0(%rip), %rax
     movq mailbox+0x8(%rip), %rbx
     movq mailbox+0x10(%rip), %rcx
@@ -169,6 +171,11 @@ exception_entry:
     movq $-1, mailbox+0xc8(%rip)
     leaq kernel_stack(%rip), %rsp
     cld
+    movq $0, mailbox+CONTEXT_SAVED_OFFSET(%rip)
+    cmpq $14, mailbox+0xb8(%rip)
+    je exception_saved
+    call save_context
+exception_saved:
     movb $2, %al
     jmp exception_doorbell
 .org 0xa00, 0x90
@@ -189,4 +196,87 @@ internal_exception:
 kernel_fault_fixture:
     ud2
 
-.org 0x1000, 0
+.org CONTEXT_SAVE_OFFSET, 0x90
+/* The opt-in protocol leaves other transports' existing state ownership intact.
+ * All GPRs are already saved; calls run on the private kernel stack. */
+save_context:
+    testq $CONTEXT_ENABLED, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz save_done
+    xorl %eax, %eax
+    movw %fs, %ax
+    movq %rax, mailbox+FS_SELECTOR_OFFSET(%rip)
+    movw %gs, %ax
+    movq %rax, mailbox+GS_SELECTOR_OFFSET(%rip)
+    testq $CONTEXT_FSGSBASE, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz save_msr
+    rdfsbase %rax
+    movq %rax, mailbox+FS_BASE_OFFSET(%rip)
+    rdgsbase %rax
+    movq %rax, mailbox+GS_BASE_OFFSET(%rip)
+    jmp save_fp
+save_msr:
+    movl $0xc0000100, %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, mailbox+FS_BASE_OFFSET(%rip)
+    incl %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, mailbox+GS_BASE_OFFSET(%rip)
+save_fp:
+    testq $CONTEXT_XSAVE, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz save_legacy
+    movl $7, %eax
+    xorl %edx, %edx
+    xsave64 mailbox+XSAVE_OFFSET(%rip)
+    jmp save_complete
+save_legacy:
+    fxsave64 mailbox+XSAVE_OFFSET(%rip)
+save_complete:
+    movq $1, mailbox+CONTEXT_SAVED_OFFSET(%rip)
+save_done:
+    ret
+
+.org CONTEXT_RESTORE_OFFSET, 0x90
+restore_context:
+    testq $CONTEXT_ENABLED, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz restore_done
+    testq $CONTEXT_RESTORE_FP, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz restore_tls
+    testq $CONTEXT_XSAVE, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz restore_legacy
+    movl $7, %eax
+    xorl %edx, %edx
+    xrstor64 mailbox+XSAVE_OFFSET(%rip)
+    jmp restored_fp
+restore_legacy:
+    fxrstor64 mailbox+XSAVE_OFFSET(%rip)
+restored_fp:
+    andq $~CONTEXT_RESTORE_FP, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+restore_tls:
+    testq $CONTEXT_RESTORE_TLS, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz restore_done
+    movq mailbox+FS_BASE_OFFSET(%rip), %rax
+    testq $CONTEXT_FSGSBASE, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+    jz restore_msr
+    wrfsbase %rax
+    movq mailbox+GS_BASE_OFFSET(%rip), %rax
+    wrgsbase %rax
+    jmp restored_tls
+restore_msr:
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $0xc0000100, %ecx
+    wrmsr
+    movq mailbox+GS_BASE_OFFSET(%rip), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    incl %ecx
+    wrmsr
+restored_tls:
+    andq $~CONTEXT_RESTORE_TLS, mailbox+CONTEXT_CONTROL_OFFSET(%rip)
+restore_done:
+    ret
+.org CONTEXT_LIMIT_OFFSET, 0

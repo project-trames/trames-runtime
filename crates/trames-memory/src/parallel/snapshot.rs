@@ -267,7 +267,7 @@ impl Snapshot {
             before,
             ranges: merged,
         });
-        while self.hardware_changes.len() > 32
+        while self.hardware_changes.len() > 512
             || self
                 .hardware_changes
                 .iter()
@@ -739,7 +739,7 @@ mod tests {
         let unchanged = view.hardware_mapping_chunk_version(a).unwrap();
         let changed = view.hardware_mapping_chunk_version(b).unwrap();
         drop(view);
-        for i in 0..80 {
+        for i in 0..520 {
             memory
                 .protect(
                     b,
@@ -751,7 +751,11 @@ mod tests {
                     },
                 )
                 .unwrap();
-            drop(memory.parallel_view(&mut registry).unwrap());
+            let view = memory.parallel_view(&mut registry).unwrap();
+            if i == 511 {
+                assert_eq!(view.hardware_mapping_ranges(old).unwrap().count(), 512);
+            }
+            drop(view);
         }
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(view.hardware_mapping_ranges(old).is_none());

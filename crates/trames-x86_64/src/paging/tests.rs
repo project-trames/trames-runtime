@@ -10,6 +10,7 @@ struct Page {
     gpa: u64,
     bytes: Box<Bytes>,
     dropped: Rc<RefCell<Vec<u64>>>,
+    accesses: Rc<Cell<usize>>,
 }
 // SAFETY: distinct aligned owned UnsafeCell pages, initialized storage, no
 // escaped byte references and no hardware runs in these pure data tests.
@@ -18,6 +19,7 @@ unsafe impl TablePage for Page {
         self.gpa
     }
     fn pointer(&self) -> NonNull<u64> {
+        self.accesses.set(self.accesses.get() + 1);
         NonNull::new(self.bytes.0.get().cast()).unwrap()
     }
 }
@@ -30,6 +32,7 @@ struct Pool {
     next: Cell<u64>,
     remaining: Cell<usize>,
     dropped: Rc<RefCell<Vec<u64>>>,
+    accesses: Rc<Cell<usize>>,
 }
 impl Pool {
     fn new() -> Self {
@@ -37,6 +40,7 @@ impl Pool {
             next: Cell::new(0x1000),
             remaining: Cell::new(64),
             dropped: Rc::default(),
+            accesses: Rc::default(),
         }
     }
     fn page(&self) -> Result<Page, &'static str> {
@@ -50,6 +54,7 @@ impl Pool {
             gpa,
             bytes: Box::new(Bytes(UnsafeCell::new([u64::MAX; 512]))),
             dropped: self.dropped.clone(),
+            accesses: self.accesses.clone(),
         })
     }
 }
@@ -64,6 +69,55 @@ fn directory(tables: &Tables<Page>, va: u64) -> u64 {
         &tables.children[&(1, va >> 30)],
         ((va >> 21) & 511) as usize,
     )
+}
+#[test]
+fn ascending_teardown_uses_membership_and_preserves_neighbors_and_control_tables() {
+    let pool = Pool::new();
+    const BASE: u64 = 0x400000;
+    const OTHER: u64 = 0x800000;
+    const CONTROL: u64 = 0xffff_8000_0000_0000;
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        for offset in (0..BLOCK_SIZE).step_by(PAGE_SIZE as usize) {
+            tables
+                .map_user(BASE + offset, 0x200000 + offset, true, false, || {
+                    pool.page()
+                })
+                .unwrap();
+        }
+        tables
+            .map_user(OTHER, 0x900000, false, true, || pool.page())
+            .unwrap();
+        tables
+            .map_supervisor(CONTROL, 0xa00000, true, false, || pool.page())
+            .unwrap();
+        let accesses = pool.accesses.get();
+        for offset in (0..BLOCK_SIZE).step_by(PAGE_SIZE as usize) {
+            assert!(tables.unmap_user(BASE + offset));
+        }
+        assert!(
+            pool.accesses.get() - accesses < 512 * 4,
+            "removing 512 leaves must not rescan 512 PTEs after each removal"
+        );
+        assert_eq!(tables.user_pages(), 1);
+        assert_eq!(leaf(&tables, OTHER), 0x900005);
+        assert_eq!(leaf(&tables, CONTROL), 0xa00003 | NX);
+        assert_eq!(tables.retired_pages(), 1);
+        assert!(
+            pool.dropped.borrow().is_empty(),
+            "detached walks remain owned until invalidation"
+        );
+        assert!(tables.unmap_user(OTHER));
+        assert_eq!(tables.retired_pages(), 4);
+        assert_eq!(leaf(&tables, CONTROL), 0xa00003 | NX);
+        tables.after_flush();
+        assert_eq!(pool.dropped.borrow().len(), 4);
+        assert_eq!(
+            tables.table_pages(),
+            4,
+            "root and supervisor ancestors survive"
+        );
+    }
 }
 #[test]
 fn large_user_extent_uses_one_pde_and_splits_without_changing_neighbors() {

@@ -513,11 +513,13 @@ mod tests {
         assert_eq!(*output.lock().unwrap(), b"nativex\r\n");
     }
 
-    use std::{
-        os::fd::AsFd,
-        time::{Duration, Instant},
-    };
+    #[cfg(any(unix, trames_interpreter_conformance))]
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::{os::fd::AsFd, time::Instant};
+    #[cfg(unix)]
     struct ClosedInput<F: AsFd + Send + Sync>(F);
+    #[cfg(unix)]
     impl<F: AsFd + Send + Sync> trames_vfs::ConsoleIo for ClosedInput<F> {
         fn read(&self, _: usize) -> Result<Vec<u8>, Errno> {
             Ok(Vec::new())
@@ -536,13 +538,16 @@ mod tests {
             }
         }
     }
+    #[cfg(unix)]
     struct NoWrites;
+    #[cfg(unix)]
     impl Executor for NoWrites {
         fn write(&self, _: Write) {
             panic!("no output");
         }
     }
     #[test]
+    #[cfg(unix)]
     fn permanent_host_eof_does_not_keep_the_terminal_wait_readable() {
         let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(writer);
@@ -567,6 +572,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(unix)]
     fn immediately_ready_device_input_does_not_require_native_registration() {
         let (vfs, pair) = terminal();
         let mut host = Host {

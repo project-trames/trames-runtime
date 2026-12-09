@@ -40,7 +40,7 @@ struct Reclaimers {
     report: Option<std::sync::Weak<dyn crate::CgroupReclaim>>,
     groups: Vec<std::sync::Weak<crate::MemoryCgroup>>,
 }
-type NativeRanges = std::sync::Mutex<BTreeMap<usize, std::sync::Weak<dyn crate::HardwareRange>>>;
+type NativeRanges = crate::cgroup_memory::NativeUsage;
 pub(super) struct Account {
     local: Arc<Budget>,
     peak: AtomicUsize,
@@ -117,7 +117,13 @@ impl Account {
         }
     }
     pub(super) fn peak_bytes(&self) -> usize {
-        self.record_peak(self.resident_bytes())
+        let ordinary = self.local.used.load(Ordering::Relaxed);
+        let peak = self.peak.load(Ordering::Relaxed);
+        let native = self
+            .native
+            .get()
+            .and_then(|usage| usage.resident_bytes_above(peak.saturating_sub(ordinary)));
+        self.record_peak(ordinary.saturating_add(native.unwrap_or(0)))
     }
     pub(super) fn native_allowed(&self) -> bool {
         !CgroupMemoryTarget::active()
@@ -129,37 +135,21 @@ impl Account {
                 .as_ref()
                 .is_none_or(|b| b.limit.load(Ordering::Relaxed) >= ADDRESS_LIMIT as usize)
     }
-    pub(super) fn register_native(&self, range: &Arc<dyn crate::HardwareRange>) {
-        let mut native = self.native.get_or_init(Default::default).lock().unwrap();
-        native.insert(
-            Arc::as_ptr(range) as *const () as usize,
-            Arc::downgrade(range),
-        );
+    pub(super) fn register_native(
+        &self,
+        range: &Arc<dyn crate::HardwareRange>,
+    ) -> Arc<crate::cgroup_memory::NativeCharge> {
+        let charge = crate::cgroup_memory::NativeCharge::new(range);
+        self.native
+            .get_or_init(Default::default)
+            .register(&charge, range.len());
+        charge
     }
     fn has_native(&self) -> bool {
-        self.native.get().is_some_and(|ranges| {
-            ranges
-                .lock()
-                .unwrap()
-                .values()
-                .any(|r| r.strong_count() != 0)
-        })
+        self.native.get().is_some_and(NativeRanges::has_live)
     }
     fn native_resident(&self) -> usize {
-        let Some(native) = self.native.get() else {
-            return 0;
-        };
-        let ranges: Vec<_> = {
-            let mut ranges = native.lock().unwrap();
-            ranges.retain(|_, r| r.strong_count() != 0);
-            ranges
-                .values()
-                .filter_map(std::sync::Weak::upgrade)
-                .collect()
-        };
-        ranges.iter().fold(0usize, |total, range| {
-            total.saturating_add(range.resident_bytes())
-        })
+        self.native.get().map_or(0, NativeRanges::resident_bytes)
     }
     fn available(&self) -> usize {
         let local = self
@@ -243,6 +233,7 @@ pub(super) struct Charge {
 #[derive(Clone, Default)]
 struct Ownership {
     physical: Option<Arc<crate::cgroup_memory::PhysicalCharge>>,
+    native: Option<(Arc<crate::cgroup_memory::NativeCharge>, usize)>,
     cache: Option<(Arc<crate::cgroup_memory::SharedCharge>, bool)>,
 }
 impl Charge {
@@ -274,19 +265,21 @@ impl Charge {
         old: &Self,
         private: bool,
     ) -> Result<Arc<Self>, MemoryError> {
+        let native = old.state.load(Ordering::Relaxed) == 3;
+        old.materialize_native_owner()?;
         let mut owner = old.ownership.lock();
         let state = old.state.load(Ordering::Relaxed);
         let resident = old.resident();
         if resident {
             account.take(PAGE_SIZE as usize)?;
         }
-        let cow = private && matches!(state, 2 | 6) && owner.cache.is_none();
+        let cow = private && (native || matches!(state, 2 | 6)) && owner.cache.is_none();
         if cow && owner.physical.is_none() {
             owner.physical = Some(crate::cgroup_memory::PhysicalCharge::root());
         }
         Ok(Arc::new(Self {
             account: account.clone(),
-            state: AtomicU8::new(if cow {
+            state: AtomicU8::new(if cow && resident {
                 6
             } else if state == 5 {
                 5
@@ -302,7 +295,14 @@ impl Charge {
         }))
     }
     pub(super) fn fork_pending(&self) -> bool {
-        self.state.load(Ordering::Relaxed) == 6
+        match self.state.load(Ordering::Relaxed) {
+            6 => true,
+            // Even an untouched native extent needs its block proof withdrawn
+            // after fork: a later hardware store must not reach the child's
+            // retained zero bytes. This marker carries no resident charge.
+            0 => self.ownership.lock().physical.is_some(),
+            _ => false,
+        }
     }
     /// Called only after all child RSS admissions and fork policies succeeded.
     pub(super) fn commit_fork(&self) {
@@ -314,11 +314,18 @@ impl Charge {
             self.state.store(6, Ordering::Relaxed);
         }
     }
-    pub(super) fn native(account: &Arc<Account>) -> Arc<Self> {
+    pub(super) fn native(
+        account: &Arc<Account>,
+        native: &Arc<crate::cgroup_memory::NativeCharge>,
+        offset: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             account: account.clone(),
             state: AtomicU8::new(3),
-            ownership: Default::default(),
+            ownership: parking_lot::Mutex::new(Ownership {
+                native: Some((native.clone(), offset)),
+                ..Default::default()
+            }),
             major: AtomicBool::new(false),
         })
     }
@@ -333,12 +340,20 @@ impl Charge {
         Ok(())
     }
     fn materialize_native_owner(&self) -> Result<(), MemoryError> {
-        let _owner = self.ownership.lock();
+        if self.state.load(Ordering::Relaxed) != 3 {
+            return Ok(());
+        }
+        let mut owner = self.ownership.lock();
         if self.state.load(Ordering::Relaxed) == 3 {
-            // Coarse extents are admitted only outside memory cgroups. Existing
-            // populated granules remain root-owned when a task is moved later.
-            self.account.take(PAGE_SIZE as usize)?;
-            self.state.store(2, Ordering::Relaxed);
+            let (native, offset) = owner.native.as_ref().expect("native allocation owner");
+            let resident = native.page_resident(*offset)?;
+            if resident {
+                self.account.take(PAGE_SIZE as usize)?;
+            }
+            owner.physical = native.materialize(*offset, resident);
+            owner.native = None;
+            self.state
+                .store(if resident { 2 } else { 0 }, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -419,6 +434,7 @@ impl Charge {
     /// Replacing an RSS budget is not a physical page allocation or cgroup
     /// migration. Preserve the original page/cache lease through that rebinding.
     fn reaccount(account: &Arc<Account>, old: &Self) -> Result<Arc<Self>, MemoryError> {
+        old.materialize_native_owner()?;
         let owner = old.ownership.lock();
         let state = old.state.load(Ordering::Relaxed);
         if old.resident() {
@@ -446,7 +462,9 @@ impl Charge {
     fn take(&self, owner: &mut Ownership, write: bool) -> Result<(), MemoryError> {
         self.account.take(PAGE_SIZE as usize)?;
         let private = owner.cache.as_ref().is_some_and(|(_, private)| *private);
-        let physical = if private && write {
+        let physical = if let Some((native, offset)) = &owner.native {
+            Ok(native.materialize(*offset, true))
+        } else if private && write {
             // A private file fault first reaches the original cache page, then
             // creates its own page. Use the same leases for direct software,
             // native and worker/hardware paths, including a first-access write.
@@ -464,6 +482,7 @@ impl Charge {
         };
         match physical {
             Ok(charge) => {
+                owner.native = None;
                 if owner.cache.is_some() && !(private && write) {
                     self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
                     if let Some(physical) = &charge {
@@ -729,20 +748,14 @@ impl Memory {
         self.parallel_cache = None;
         for page in self.frames.iter_mut().flatten() {
             if page.charge.state.load(Ordering::Relaxed) == 3 {
-                if page
-                    .charge
-                    .page_resident(page.bytes.shared().map(AsRef::as_ref))?
-                    != 0
-                {
-                    page.charge.materialize_native_owner()?;
-                } else {
-                    page.bytes = Arc::new(PageBytes::Zero);
-                    page.charge = Charge::new(&self.account);
-                }
+                // Residency is not proof of zero content (the host may have
+                // paged bytes out). Preserve storage and transfer its observed
+                // resident charge once; cold pages take normal fault admission.
+                page.charge.materialize_native_owner()?;
             }
         }
         if let Some(native) = self.account.native.get() {
-            native.lock().unwrap().clear();
+            native.clear();
         }
         if let Some(value) = cgroup {
             self.account

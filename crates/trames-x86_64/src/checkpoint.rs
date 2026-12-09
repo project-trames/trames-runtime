@@ -31,10 +31,14 @@ pub fn location(rip: u64, cs: u16) -> Option<Location> {
         return None;
     }
     let offset = rip.checked_sub(monitor::VIRTUAL_BASE)?;
-    if offset == 0 || (monitor::RESUME_OFFSET..monitor::RETURN_LIMIT_OFFSET).contains(&offset) {
+    if offset == 0
+        || (monitor::RESUME_OFFSET..monitor::RETURN_LIMIT_OFFSET).contains(&offset)
+        || (monitor::CONTEXT_RESTORE_OFFSET..monitor::CONTEXT_LIMIT_OFFSET).contains(&offset)
+    {
         Some(Location::Restoring)
     } else if (monitor::SYSCALL_OFFSET..monitor::RESUME_OFFSET).contains(&offset)
         || (0x500..monitor::EXCEPTION_OFFSET).contains(&offset)
+        || (monitor::CONTEXT_SAVE_OFFSET..monitor::CONTEXT_RESTORE_OFFSET).contains(&offset)
     {
         Some(Location::Saving)
     } else if offset == monitor::EXCEPTION_OFFSET {
@@ -57,4 +61,46 @@ pub fn restorable(state: &X86_64UserState) -> bool {
             .all(|address| *address < X86_64Abi::ADDRESS_LIMIT)
         && state.regs.rflags & (0x3000 | 0x4000 | 0x20000) == 0
         && state.regs.rflags & 2 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_context_helpers_preserve_checkpoint_direction() {
+        for (start, end, expected) in [
+            (
+                monitor::CONTEXT_SAVE_OFFSET,
+                monitor::CONTEXT_RESTORE_OFFSET,
+                Location::Saving,
+            ),
+            (
+                monitor::CONTEXT_RESTORE_OFFSET,
+                monitor::CONTEXT_LIMIT_OFFSET,
+                Location::Restoring,
+            ),
+        ] {
+            for offset in start..end {
+                assert_eq!(
+                    location(monitor::VIRTUAL_BASE + offset, KERNEL_CS),
+                    Some(expected)
+                );
+                assert_eq!(location(monitor::VIRTUAL_BASE + offset, USER_CS), None);
+            }
+        }
+        assert_eq!(
+            location(
+                monitor::VIRTUAL_BASE + monitor::CONTEXT_LIMIT_OFFSET,
+                KERNEL_CS
+            ),
+            None
+        );
+        assert_eq!(
+            location(
+                monitor::VIRTUAL_BASE + monitor::KERNEL_FAULT_OFFSET,
+                KERNEL_CS
+            ),
+            None
+        );
+    }
 }

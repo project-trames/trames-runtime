@@ -159,6 +159,10 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     const VDSO_GETCPU_LSL: bool = false;
     /// Maximum host sampling window accepted for this backend's clock source.
     const CLOCK_SAMPLE_MAX_DURATION: std::time::Duration = std::time::Duration::from_micros(1);
+    /// The backend invalidates registered clock pages before host suspend and
+    /// rebases them on resume. clock_sample must be unavailable while suspended.
+    const CLOCK_SUSPEND_OBSERVED: bool = false;
+    fn observe_clock(_: std::sync::Arc<dyn trames_shared::monotonic::ClockObserver>) {}
     /// Optional coherent counter for the common Linux monotonic clock vDSO.
     /// Without a counter the vDSO delegates clock reads to Linux syscalls.
     fn clock_sample() -> Option<ClockSample> {
@@ -193,10 +197,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// replacing architectural state, cloning/migrating this task, or leaving
     /// the assignment (including a caught panic). Ordinary execution methods
     /// always return complete state. Software engines have nothing to do.
-    fn materialize_execution_state(
-        &mut self,
-        _: &mut Self::Engine,
-    ) -> Result<(), CpuFault<A>> {
+    fn materialize_execution_state(&mut self, _: &mut Self::Engine) -> Result<(), CpuFault<A>> {
         Ok(())
     }
     /// Bound this CPU entry with its existing timer; no auxiliary timer actor.

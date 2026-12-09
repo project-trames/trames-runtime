@@ -825,7 +825,9 @@ mod tests {
         let mut epoch = FileEpoch::default();
         let direct = epoch.capture(&v, true).get(fd).unwrap();
         let actor = Arc::new(CgroupMemoryTarget::default());
-        actor.set(Some(MemoryCgroup::new(None)));
+        let group = MemoryCgroup::new(None);
+        group.set_high(4096);
+        actor.set(Some(group.clone()));
         let scope = actor.scope();
         let mut cache = DiskReadCache::default();
         assert!(direct.read_reply(1, None, &mut cache).is_none());
@@ -833,9 +835,10 @@ mod tests {
         assert_eq!(original.0.open.file_position.snapshot(), 0);
         assert_eq!(original.0.open.file_position.lock().unwrap().pending, 0);
         assert_eq!(v.pread(fd, 4, 0).unwrap(), b"base");
-        drop(scope);
+        group.set_high(usize::MAX);
         assert_eq!(direct.read(1, None, &mut cache), Some(Ok(b"b".to_vec())));
         assert_eq!(original.0.open.file_position.snapshot(), 1);
+        drop(scope);
     }
     fn transfer_count(outcome: FileOutcome) -> u64 {
         let FileOutcome::Complete(reply) = outcome else {

@@ -33,7 +33,7 @@ fn sample<C: Cpu>(
                 width,
                 trames_linux::vdso::TimeBase {
                     getcpu_lsl: C::VDSO_GETCPU_LSL,
-                    counter_includes_suspend: counter.includes_suspend,
+                    counter_includes_suspend: counter.includes_suspend || C::CLOCK_SUSPEND_OBSERVED,
                     counter: counter.ticks,
                     frequency: counter.frequency,
                     seconds: elapsed.as_secs(),
@@ -84,6 +84,7 @@ pub(super) fn initialize<C: Cpu>(
     )?;
     if let Some(clock) = &linux.vdso_clock {
         linux.vfs.monotonic.observe(clock.clone());
+        C::observe_clock(clock.clone());
     }
     Ok(())
 }

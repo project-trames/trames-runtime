@@ -1161,7 +1161,7 @@ mod tests {
         );
         assert!(view.mark_hardware_frame_write(token.clone()).is_err());
         drop(view);
-        for round in 0..40 {
+        for round in 0..520 {
             memory
                 .protect(
                     0x2000,

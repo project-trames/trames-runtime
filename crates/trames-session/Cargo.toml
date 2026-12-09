@@ -30,8 +30,12 @@ trames-graphics = { path = "../trames-graphics" }
 workspace = true
 
 [dev-dependencies]
-trames-jit-v2 = { path = "../trames-jit-v2", features = ["native-aarch64"] }
 trames-wayland = { path = "../trames-wayland" }
+
+# Matches tests/preemption.rs::native; other hosts must not enable the ARM
+# native-memory feature merely to test the shared scheduler or memory policy.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dev-dependencies]
+trames-jit-v2 = { path = "../trames-jit-v2", features = ["native-aarch64"] }
 
 # Process conformance is compiled with the real interpreter by trames-core's
 # kernel-conformance target; this workspace never depends on an executor.

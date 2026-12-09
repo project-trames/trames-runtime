@@ -1,4 +1,4 @@
-# Shared AArch64 vDSO (2026-12-02)
+# Shared AArch64 and amd64 vDSO
 
 The common Linux image publishes versioned `LINUX_2.6.39` exports for
 `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday`,
@@ -69,3 +69,26 @@ Validation and known exclusions are recorded in the product repository's
 consumer alongside direct versioned export probes, fork/exec, expiry, signals,
 and signal-handler fork. The full image works across existing interpreter,
 software JIT, KVM and HVF interfaces; capabilities determine safe fast paths.
+
+## WHPX wall-clock lifecycle
+
+The amd64 image already exports versioned clock/gettimeofday/time/getcpu/getrandom
+entries and their unprefixed aliases. WHPX supplies the partition's calibrated
+TSC domain and uses the original Runtime host realtime/boottime samples. It does
+not turn the partition reference counter itself into a wall clock.
+
+An awake-only backend may enable wall extrapolation with
+`Cpu::CLOCK_SUSPEND_OBSERVED` only if it registers the original clock observer and
+makes its counter sample unavailable during host suspend. WHPX uses the public
+`PowerRegisterSuspendResumeNotification` callback, retained with its process-owned
+partition. Suspend sets the domain unavailable and synchronously publishes zero
+frequency to every live original clock page. Resume republishes host wall/boot
+samples using the same page and sequence. The existing guest pause observer still
+handles Runtime pause/resume separately. No polling loop, message pump, or new
+Runtime thread is involved. Other backends retain their previous counter policy.
+
+The 250 ms expiry, seqlock and syscall fallback continue to apply. Native tests
+exercise the registered callback and verify invalidation/rebase without sleeping
+the physical Windows computer; actual S3/S4 and arbitrary manual clock steps are
+not claimed as automated acceptance. Guest seccomp tests deny fallback syscalls
+to prove realtime/coarse/gettimeofday/time really use the fast entries.

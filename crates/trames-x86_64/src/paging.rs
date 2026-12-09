@@ -327,7 +327,12 @@ impl<P: TablePage> Tables<P> {
         let shifts = [39, 30, 21];
         for level in (0..=depth).rev() {
             let key = (level as u8, va >> shifts[level]);
-            if (0..512).any(|i| read(&self.children[&key], i) != 0) {
+            // Low-half branches contain only user leaves. Their existing
+            // membership index is authoritative for both 4 KiB and 2 MiB
+            // mappings, including after a split. Scanning the hardware table
+            // after every removal makes ascending teardown quadratic per PT.
+            let length = 1 << shifts[level];
+            if self.contains_user_range(va & !(length - 1), length) {
                 break;
             }
             let table = if level == 0 {

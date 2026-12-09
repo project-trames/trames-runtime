@@ -9,9 +9,20 @@ pub(super) struct Resident {
 }
 #[derive(Default)]
 struct NativeRanges {
-    ranges: BTreeMap<u64, Arc<dyn crate::HardwareRange>>,
+    ranges: BTreeMap<u64, NativeRange>,
     refused: BTreeSet<u64>,
-    block_epochs: BTreeMap<u64, u64>,
+}
+#[derive(Clone)]
+struct NativeRange {
+    storage: Arc<dyn crate::HardwareRange>,
+    charge: Arc<crate::cgroup_memory::NativeCharge>,
+    cow_epoch: u64,
+}
+impl std::ops::Deref for NativeRange {
+    type Target = dyn crate::HardwareRange;
+    fn deref(&self) -> &Self::Target {
+        self.storage.as_ref()
+    }
 }
 pub(super) struct Store {
     pages: [parking_lot::RwLock<BTreeMap<u64, Arc<Resident>>>; 64],
@@ -78,12 +89,16 @@ impl Store {
             .or_insert_with(|| {
                 if let Some((&start, range)) = range {
                     let storage = Arc::new(RangePage {
-                        range: range.clone(),
+                        range: range.storage.clone(),
                         offset: (base - start) as usize,
                     });
                     Arc::new(Resident {
                         bytes: Arc::new(SharedPage::from_hardware(storage)),
-                        charge: Charge::native(&self.account),
+                        charge: Charge::native(
+                            &self.account,
+                            &range.charge,
+                            (base - start) as usize,
+                        ),
                     })
                 } else {
                     Arc::new(Resident {
@@ -229,14 +244,11 @@ impl Store {
         // Only forks after this fresh range was admitted can introduce COW
         // obligations in its bytes. An older fork elsewhere in the mm must not
         // permanently disable blocks for subsequently allocated private RAM.
-        if native.block_epochs.get(&base).copied() != Some(self.account.cow_epoch()) {
-            return None;
-        }
         native
             .ranges
             .get(&base)
-            .filter(|r| r.len() == len && r.is_live())
-            .cloned()
+            .filter(|r| r.cow_epoch == self.account.cow_epoch() && r.len() == len && r.is_live())
+            .map(|r| r.storage.clone())
     }
 
     pub fn export_range(
@@ -254,7 +266,8 @@ impl Store {
         let mut native = native.lock().unwrap();
         if let Some(r) = native.ranges.get(&base).cloned() {
             if r.is_live() {
-                return Ok((r.len() == len).then_some(r));
+                return Ok((r.len() == len && r.cow_epoch == self.account.cow_epoch())
+                    .then_some(r.storage));
             }
             // The former VM is gone. Preserve only its populated subpages in
             // the canonical store, then retire the coarse owner. Rebinding
@@ -271,18 +284,17 @@ impl Store {
                     .entry(address)
                     .or_insert_with(|| {
                         let page = Arc::new(RangePage {
-                            range: r.clone(),
+                            range: r.storage.clone(),
                             offset,
                         });
                         Arc::new(Resident {
                             bytes: Arc::new(SharedPage::from_hardware(page)),
-                            charge: Charge::native(&self.account),
+                            charge: Charge::native(&self.account, &r.charge, offset),
                         })
                     });
             }
             self.account.peak_bytes();
             native.ranges.remove(&base);
-            native.block_epochs.remove(&base);
             native.refused.insert(base);
             return Ok(None);
         }
@@ -306,9 +318,15 @@ impl Store {
         {
             return Err(MemoryError::InvalidRange);
         }
-        self.account.register_native(&range);
-        native.block_epochs.insert(base, self.account.cow_epoch());
-        native.ranges.insert(base, range.clone());
+        let charge = self.account.register_native(&range);
+        native.ranges.insert(
+            base,
+            NativeRange {
+                storage: range.clone(),
+                charge,
+                cow_epoch: self.account.cow_epoch(),
+            },
+        );
         Ok(Some(range))
     }
 }
@@ -496,7 +514,6 @@ impl Anonymous {
                             sampled_account = Some(account);
                         }
                         native.ranges.remove(&base);
-                        native.block_epochs.remove(&base);
                     }
                 }
             }
@@ -1192,19 +1209,18 @@ mod native_tests {
     struct Native {
         pointer: usize,
         resident: AtomicUsize,
+        queries: AtomicUsize,
     }
     impl Native {
         fn new() -> Arc<Self> {
-            let layout = std::alloc::Layout::from_size_align(
-                HARDWARE_MAPPING_CHUNK_SIZE as usize,
-                PAGE_SIZE as usize,
-            )
-            .unwrap();
+            let length = HARDWARE_MAPPING_CHUNK_SIZE as usize;
+            let layout = std::alloc::Layout::from_size_align(length, PAGE_SIZE as usize).unwrap();
             let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
             assert!(!pointer.is_null());
             Arc::new(Self {
                 pointer: pointer as usize,
                 resident: AtomicUsize::new(0),
+                queries: AtomicUsize::new(0),
             })
         }
     }
@@ -1238,6 +1254,7 @@ mod native_tests {
             HARDWARE_MAPPING_CHUNK_SIZE as usize
         }
         fn resident_bytes(&self) -> usize {
+            self.queries.fetch_add(1, Ordering::Relaxed);
             self.resident.load(Ordering::Relaxed)
         }
         fn residency(&self, offset: usize, pages: &mut [u8]) -> Result<(), MemoryError> {
@@ -1258,6 +1275,250 @@ mod native_tests {
         m.prepare_hardware().unwrap();
         (m, r)
     }
+    #[test]
+    fn native_peak_ceiling_skips_queries_but_current_and_growth_stay_fresh() {
+        let group = crate::MemoryCgroup::new(None);
+        let target = Arc::new(crate::CgroupMemoryTarget::default());
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        unsafe { view.export_hardware_range(0x200000, || Ok(native.clone())) }
+            .unwrap()
+            .unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(memory.peak_resident_bytes(), 0);
+        native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        assert_eq!(memory.peak_resident_bytes(), PAGE_SIZE as usize);
+        native.resident.store(native.len(), Ordering::Relaxed);
+        assert_eq!(memory.peak_resident_bytes(), native.len());
+        let queries = native.queries.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            assert_eq!(memory.peak_resident_bytes(), native.len());
+        }
+        assert_eq!(native.queries.load(Ordering::Relaxed), queries);
+        native.resident.store(0, Ordering::Relaxed);
+        assert_eq!(memory.resident_bytes(), 0);
+        assert_eq!(group.current(), 0);
+        assert!(native.queries.load(Ordering::Relaxed) >= queries + 2);
+
+        memory
+            .map(0x400000, HARDWARE_MAPPING_CHUNK_SIZE, Permissions::RW)
+            .unwrap();
+        let second = Native::new();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        unsafe { view.export_hardware_range(0x400000, || Ok(second.clone())) }
+            .unwrap()
+            .unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        native.resident.store(native.len(), Ordering::Relaxed);
+        second.resident.store(second.len(), Ordering::Relaxed);
+        assert_eq!(memory.peak_resident_bytes(), native.len() + second.len());
+        assert_eq!(group.current(), native.len() + second.len());
+    }
+    #[test]
+    fn releasing_fully_resident_extents_does_not_rescan_all_survivors() {
+        let mut memory = Memory::new(ADDRESS_LIMIT as usize);
+        let length = HARDWARE_MAPPING_CHUNK_SIZE;
+        let owners: Vec<_> = (0..32)
+            .map(|i| {
+                memory
+                    .map(0x200000 + i * length, length, Permissions::RW)
+                    .unwrap();
+                let native = Native::new();
+                native.resident.store(native.len(), Ordering::Relaxed);
+                native
+            })
+            .collect();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        memory.prepare_hardware().unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        for (i, owner) in owners.iter().enumerate() {
+            unsafe {
+                view.export_hardware_range(0x200000 + i as u64 * length, || Ok(owner.clone()))
+            }
+            .unwrap()
+            .unwrap();
+        }
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let queries = || {
+            owners
+                .iter()
+                .map(|owner| owner.queries.load(Ordering::Relaxed))
+                .sum::<usize>()
+        };
+        let before = queries();
+        for i in 0..owners.len() {
+            memory.unmap(0x200000 + i as u64 * length, length).unwrap();
+            drop(memory.parallel_view(&mut registry).unwrap());
+            memory.commit_parallel().unwrap();
+        }
+        assert_eq!(memory.peak_resident_bytes(), owners.len() * length as usize);
+        assert_eq!(memory.resident_bytes(), 0);
+        assert!(
+            queries() - before <= owners.len(),
+            "one sample captures the peak before release"
+        );
+    }
+    #[test]
+    fn an_untouched_native_fork_withdraws_the_block_without_inventing_residency() {
+        let group = crate::MemoryCgroup::new(None);
+        let target = Arc::new(crate::CgroupMemoryTarget::default());
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        unsafe { view.export_hardware_range(0x200000, || Ok(Native::new())) }
+            .unwrap()
+            .unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let child = memory.clone();
+        assert_eq!(memory.resident_bytes(), 0);
+        assert_eq!(child.resident_bytes(), 0);
+        assert_eq!(group.current(), 0);
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(
+            unsafe { view.export_hardware_range(0x200000, || panic!("forked zero extent")) }
+                .unwrap()
+                .is_none()
+        );
+        view.write_array(0x203000, [41]).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(child.read_array::<1>(0x203000).unwrap(), [0]);
+        assert_eq!(memory.read_array::<1>(0x203000).unwrap(), [41]);
+        drop(child);
+        drop(memory);
+        assert_eq!(group.current(), 0);
+    }
+
+    #[test]
+    fn unlimited_cgroup_native_usage_survives_limit_changes_and_migration() {
+        let parent = crate::MemoryCgroup::new(None);
+        let original = crate::MemoryCgroup::new(Some(parent.clone()));
+        let other = crate::MemoryCgroup::new(None);
+        let target = Arc::new(crate::CgroupMemoryTarget::default());
+        target.set(Some(original.clone()));
+        let _scope = target.scope();
+        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(view.hardware_ranges_enabled());
+        unsafe {
+            view.export_hardware_range(0x200000, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+            native
+                .pointer()
+                .add(3 * PAGE_SIZE as usize)
+                .cast::<u64>()
+                .write(713);
+        }
+        native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        assert_eq!(original.current(), PAGE_SIZE as usize);
+        assert_eq!(parent.current(), PAGE_SIZE as usize);
+        assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+        assert!(original.format_stat().starts_with("anon 4096\n"));
+        target.set(Some(other.clone()));
+        assert_eq!(
+            other.current(),
+            0,
+            "migration does not move existing physical bytes"
+        );
+        parent.set_high(PAGE_SIZE as usize);
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.set_cgroup_controlled(true).unwrap();
+        assert_eq!(
+            memory.read_array::<8>(0x203000).unwrap(),
+            713u64.to_le_bytes()
+        );
+        assert_eq!(
+            original.current(),
+            PAGE_SIZE as usize,
+            "native-to-page transfer is counted once"
+        );
+        assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+        memory.write_array(0x204000, [42]).unwrap();
+        assert_eq!(other.current(), PAGE_SIZE as usize);
+        target.set(Some(original.clone()));
+        parent.set_high(usize::MAX);
+        parent.set_limit(PAGE_SIZE as usize);
+        assert_eq!(memory.write_array(0x205000, [42]), Err(MemoryError::Limit));
+        parent.set_limit(usize::MAX);
+        memory.set_cgroup_controlled(false).unwrap();
+        drop(memory);
+        assert_eq!(original.current(), 0);
+        assert_eq!(parent.current(), 0);
+        assert_eq!(other.current(), 0);
+    }
+
+    #[test]
+    fn unlimited_cgroup_native_fork_keeps_one_physical_charge_until_cow() {
+        let group = crate::MemoryCgroup::new(None);
+        let other = crate::MemoryCgroup::new(None);
+        let target = Arc::new(crate::CgroupMemoryTarget::default());
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        unsafe {
+            view.export_hardware_range(0x200000, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+            native
+                .pointer()
+                .add(3 * PAGE_SIZE as usize)
+                .cast::<u64>()
+                .write(713);
+        }
+        native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let mut child = memory.clone();
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+        assert_eq!(child.resident_bytes(), PAGE_SIZE as usize);
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(
+            unsafe { view.export_hardware_range(0x200000, || panic!("post-fork extent")) }
+                .unwrap()
+                .is_none()
+        );
+        drop(view);
+        target.set(Some(other.clone()));
+        child.write_array(0x203000, 919u64.to_le_bytes()).unwrap();
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        assert_eq!(other.current(), PAGE_SIZE as usize);
+        assert_eq!(
+            memory.read_array::<8>(0x203000).unwrap(),
+            713u64.to_le_bytes()
+        );
+        drop(memory);
+        assert_eq!(group.current(), 0);
+        assert_eq!(
+            child.read_array::<8>(0x203000).unwrap(),
+            919u64.to_le_bytes()
+        );
+        drop(child);
+        assert_eq!(other.current(), 0);
+    }
+
     #[test]
     fn cgroup_policy_preserves_populated_native_bytes_and_charges_only_new_pages() {
         let (mut m, mut registry) = setup(ADDRESS_LIMIT as usize);
