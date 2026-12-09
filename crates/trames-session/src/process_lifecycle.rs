@@ -297,6 +297,17 @@ impl<C: Cpu> Lifecycle<C> {
                 return;
             }
         };
+        for peer in &checkpoint.peers {
+            let task = self.tasks.handle(&peer.pid).expect("original paused task");
+            match custody.include(&task, &epoch.io_target) {
+                Ok(true) => {}
+                Ok(false) => unreachable!("paused original task is still live"),
+                Err(wait) => {
+                    epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                    return;
+                }
+            }
+        }
         if checkpoint.layout_only {
             self.release_layout_bytes(epoch, checkpoint, custody);
             return;
@@ -317,6 +328,9 @@ impl<C: Cpu> Lifecycle<C> {
         for job in &mut checkpoint.jobs {
             drop(job.work.memory.take());
             job.work.cpu.clear_exclusive();
+        }
+        for peer in &checkpoint.peers {
+            peer.retire_view();
         }
         if let Some(wait) = self.retire_checkpoint(epoch, &checkpoint.ids) {
             epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
@@ -598,11 +612,12 @@ impl<C: Cpu> Lifecycle<C> {
         // survives a backing-layout wait or cancellation with every child/image
         // already represented; no completed structural syscall can be replayed.
         self.capture_created(epoch, checkpoint, created);
-        let members: Vec<_> = checkpoint
+        let mut members: Vec<_> = checkpoint
             .jobs
             .iter()
             .map(|j| (j.work.pid, j.stats.worker))
             .collect();
+        members.extend(checkpoint.peers.iter().map(|peer| (peer.pid, peer.slot)));
         let Some(mut views) = dispatch::prepare_views(
             &self.tasks,
             registry,
@@ -619,6 +634,10 @@ impl<C: Cpu> Lifecycle<C> {
         };
         self.admit_private_views(&mut views, registry);
         for (pid, _, view) in views {
+            if let Some(peer) = checkpoint.peers.iter().find(|peer| peer.pid == pid) {
+                peer.prepare(view);
+                continue;
+            }
             checkpoint
                 .jobs
                 .iter_mut()

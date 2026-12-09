@@ -229,6 +229,8 @@ pub(super) struct HardwareChange {
     pub(super) before: u64,
     pub(super) ranges: Vec<std::ops::Range<u64>>,
 }
+const HARDWARE_HISTORY_ENTRIES: usize = 2048;
+const HARDWARE_HISTORY_RANGES: usize = 4096;
 impl Snapshot {
     fn note_anonymous_changes(&mut self, mut ranges: Vec<std::ops::Range<u64>>) {
         if !self.hardware || ranges.is_empty() {
@@ -259,23 +261,25 @@ impl Snapshot {
         }
         self.anonymous
             .note_changes(&merged, self.hardware_generation);
-        if merged.len() > 4096 {
+        if merged.len() > HARDWARE_HISTORY_RANGES {
             self.hardware_changes.clear();
+            self.hardware_change_ranges = 0;
+            self.hardware_reset = super::HardwareMappingReset::OversizedChange;
             return;
         }
+        self.hardware_change_ranges += merged.len();
         self.hardware_changes.push_back(HardwareChange {
             before,
             ranges: merged,
         });
-        while self.hardware_changes.len() > 512
-            || self
-                .hardware_changes
-                .iter()
-                .map(|c| c.ranges.len())
-                .sum::<usize>()
-                > 4096
+        // Track the bounded journal's own capacity as entries are added/removed.
+        // Recounting every retained interval on every edit would make a longer
+        // history increase the cost of every joined-mm checkpoint.
+        while self.hardware_changes.len() > HARDWARE_HISTORY_ENTRIES
+            || self.hardware_change_ranges > HARDWARE_HISTORY_RANGES
         {
-            self.hardware_changes.pop_front();
+            self.hardware_change_ranges -= self.hardware_changes.pop_front().unwrap().ranges.len();
+            self.hardware_reset = super::HardwareMappingReset::HistoryExpired;
         }
     }
     fn note_hardware_changes(
@@ -739,7 +743,7 @@ mod tests {
         let unchanged = view.hardware_mapping_chunk_version(a).unwrap();
         let changed = view.hardware_mapping_chunk_version(b).unwrap();
         drop(view);
-        for i in 0..520 {
+        for i in 0..HARDWARE_HISTORY_ENTRIES + 8 {
             memory
                 .protect(
                     b,
@@ -752,13 +756,19 @@ mod tests {
                 )
                 .unwrap();
             let view = memory.parallel_view(&mut registry).unwrap();
-            if i == 511 {
-                assert_eq!(view.hardware_mapping_ranges(old).unwrap().count(), 512);
+            if i + 1 == HARDWARE_HISTORY_ENTRIES {
+                assert_eq!(view.hardware_mapping_ranges(old).unwrap().count(), HARDWARE_HISTORY_ENTRIES);
             }
+            assert_eq!(view.snapshot.hardware_change_ranges,
+                view.snapshot.hardware_changes.iter().map(|change| change.ranges.len()).sum::<usize>());
             drop(view);
         }
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(view.hardware_mapping_ranges(old).is_none());
+        assert!(matches!(
+            view.hardware_mapping_delta(old),
+            Err(super::HardwareMappingReset::HistoryExpired)
+        ));
         assert_eq!(view.hardware_mapping_chunk_version(a), Some(unchanged));
         assert_ne!(view.hardware_mapping_chunk_version(b), Some(changed));
         drop(view);
@@ -814,6 +824,10 @@ mod tests {
         }
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(view.hardware_mapping_ranges(old).is_none());
+        assert!(matches!(
+            view.hardware_mapping_delta(old),
+            Err(super::HardwareMappingReset::OversizedChange)
+        ));
         for chunk in 0..17 {
             assert_eq!(
                 view.hardware_mapping_chunk_version(chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE),

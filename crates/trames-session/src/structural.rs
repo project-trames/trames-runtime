@@ -94,6 +94,19 @@ impl Call {
     }
 }
 impl Memory {
+    /// Original-mm edits with no task/image replacement or imported I/O work.
+    /// Provider coupling is checked separately by the original domain index.
+    pub fn shootdown(self) -> bool {
+        matches!(
+            self,
+            Self::Break
+                | Self::Unmap
+                | Self::Remap
+                | Self::Map
+                | Self::Protect
+                | Self::Advice { .. }
+        )
+    }
     pub fn number(self) -> u32 {
         match self {
             Self::Userfault => 282,

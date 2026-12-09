@@ -42,6 +42,31 @@ and caller-supplied extension auxv entries. Mac must not advertise the
 interpreter's larger emulated ISA. Hardware reports instruction count as
 unavailable; it does not invent an exact software instruction budget.
 
+## Same-worker mapping rendezvous
+
+`Cpu::run_scheduled_memory_pause` is an optional backend entry. Its default
+implementation uses the ordinary scheduled boundary. A supporting backend may
+call `MemoryPause` only after stopping guest execution and publishing writes;
+no guest byte borrow may cross the call. The callback transfers the actual old
+View to the existing mm checkpoint, while the Job, execution lease and vCPU
+stay on their original worker. Occupied slots remain counted as running.
+
+The checkpoint admits all returned callers and parked peers through original
+task custody, retires their old Views, commits the accepted batch, and prepares
+and admits every replacement View together. Only then does it wake peers outside
+scheduler locks. Before guest reentry the backend synchronizes its mappings and
+performs the required hardware TLB invalidation. No architectural register
+transport is needed for a successful pure mapping continuation.
+
+Only mapping operations without coupled backing commit domains use this path.
+Checkpoint upgrades, cancellation and resource waits abort the rendezvous and
+require complete architectural capture before ordinary redispatch. An aborted
+callback may leave the View absent; the backend must return without accessing
+guest memory. A prepared replacement is retained for the original returned Job.
+The WHPX implementation also requires a clean Ring 3 stop and preserves timer,
+debugger and signal fallback rules. No new service thread or polling loop is
+part of the protocol.
+
 ## External native completions
 
 An asynchronous native producer retains the actual eventfd object, independently

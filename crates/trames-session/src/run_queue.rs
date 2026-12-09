@@ -19,6 +19,7 @@ mod delivery;
 mod domains;
 #[cfg(all(test, trames_interpreter_conformance))]
 mod maintenance_tests;
+pub(crate) mod mm_pause;
 mod parked;
 mod preemption;
 pub(super) use delivery::{Delivered, Delivery};
@@ -1581,6 +1582,7 @@ impl<C: Cpu> Epoch<C> {
     fn notify(&self, q: &mut Queues<C>) {
         let mut wake = 0;
         if self.control.stopped() {
+            q.domains.abort_memory_waiters();
             wake = q.sleeping_slots;
         } else {
             for job in &q.ready {
@@ -2067,9 +2069,19 @@ impl<C: Cpu> Epoch<C> {
         let id = job.domain.as_ref().expect("registered VM").id;
         let mut q = self.queues.lock().unwrap();
         q.running -= 1;
-        q.domains.returned(job.work.pid);
+        if let Some(view) = q.domains.returned(job.work.pid) {
+            assert!(job.work.memory.is_none());
+            job.work.memory = Some(view);
+        }
         job.checkpoint = Some(outcome);
-        if job.structural_call().is_some_and(|call| call.task()) {
+        if job
+            .structural_call()
+            .and_then(|call| call.memory())
+            .is_some_and(|call| call.shootdown())
+            && q.domains.pause_mappings(id)
+        {
+            // Concurrent mapping callers join this same owned-mm batch.
+        } else if job.structural_call().is_some_and(|call| call.task()) {
             q.domains.pause_bytes(id);
         } else {
             q.domains.pause(BTreeSet::from([id]));
@@ -2200,6 +2212,11 @@ impl<C: Cpu> Epoch<C> {
         signal: Arc<trames_vfs::IoSignal>,
         subscriptions: Vec<trames_vfs::IoSubscription>,
     ) {
+        // Resource waits release execution slots. The CPUs cold-return while
+        // this checkpoint retains the original accepted requests.
+        for peer in &checkpoint.peers {
+            peer.abort();
+        }
         let mut q = self.queues.lock().unwrap();
         let deadline = subscriptions
             .iter()
@@ -2336,7 +2353,7 @@ impl<C: Cpu> Epoch<C> {
     }
     pub fn restore_checkpoint(&self, checkpoint: Checkpoint<C>, resume: bool) {
         let mut q = self.queues.lock().unwrap();
-        let jobs = q.domains.restore(checkpoint, resume);
+        let (jobs, peers) = q.domains.restore(checkpoint, resume);
         for mut job in jobs {
             job.rearm_signals();
             if job.waiting.as_ref().is_some_and(|w| w.woken()) {
@@ -2359,6 +2376,9 @@ impl<C: Cpu> Epoch<C> {
         self.capture_paused(&mut q);
         self.notify(&mut q);
         drop(q);
+        for peer in peers {
+            peer.resume();
+        }
         if let Some(starter) = self.starter.get() {
             for slot in self.additional_slots(self.active_slots(), starter.capacity()) {
                 let _ = self.activate(slot);
@@ -2730,7 +2750,10 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock().unwrap();
         job.rearm_signals();
         q.running -= 1;
-        q.domains.returned(job.work.pid);
+        if let Some(view) = q.domains.returned(job.work.pid) {
+            assert!(job.work.memory.is_none());
+            job.work.memory = Some(view);
+        }
         let pid = job.work.pid;
         if q.domains.paused(pid) {
             if waiting.is_some() {
@@ -2772,7 +2795,10 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock().unwrap();
         job.rearm_signals();
         q.running -= 1;
-        q.domains.returned(job.work.pid);
+        if let Some(view) = q.domains.returned(job.work.pid) {
+            assert!(job.work.memory.is_none());
+            job.work.memory = Some(view);
+        }
         if q.domains.paused(job.work.pid) {
             q.domains.hold(job);
             q.domains.notify_ready();
@@ -2831,7 +2857,10 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock().unwrap();
         job.rearm_signals();
         q.running -= 1;
-        q.domains.returned(pid);
+        if let Some(view) = q.domains.returned(pid) {
+            assert!(job.work.memory.is_none());
+            job.work.memory = Some(view);
+        }
         let ready = wait.ready();
         job.hardware_wait = Some(wait);
         if q.domains.paused(pid) {
@@ -2852,7 +2881,10 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock().unwrap();
         job.rearm_signals();
         q.running -= 1;
-        q.domains.returned(job.work.pid);
+        if let Some(view) = q.domains.returned(job.work.pid) {
+            assert!(job.work.memory.is_none());
+            job.work.memory = Some(view);
+        }
         job.stats.io_waits += 1;
         let ready = pending.signal.ready();
         job.io = Some(pending);
@@ -2875,7 +2907,10 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock().unwrap();
         job.rearm_signals();
         q.running -= 1;
-        q.domains.returned(job.work.pid);
+        if let Some(view) = q.domains.returned(job.work.pid) {
+            assert!(job.work.memory.is_none());
+            job.work.memory = Some(view);
+        }
         job.stats.gpu.waits += 1;
         let ready = !pending.waiting();
         job.gpu_pending = Some(pending);
@@ -2944,7 +2979,7 @@ impl<C: Cpu> Epoch<C> {
     pub fn finish(&self, done: Done<C>) {
         let mut q = self.queues.lock().unwrap();
         q.running -= 1;
-        q.domains.returned(done.pid);
+        let retired_view = q.domains.returned(done.pid);
         // A source exit can be the final active View of an already requested
         // mm checkpoint. Publish its quiescence without stopping other jobs.
         q.domains.notify_ready();
@@ -2967,6 +3002,7 @@ impl<C: Cpu> Epoch<C> {
         }
         self.notify(&mut q);
         drop(q);
+        drop(retired_view);
         if exited {
             if let Some(lifecycle) = self.lifecycle.get() {
                 lifecycle.notify_retirement();
@@ -3047,15 +3083,19 @@ impl<C: Cpu> Epoch<C> {
         let mut jobs: Vec<_> = q.ready.drain(..).collect();
         jobs.extend(std::mem::take(&mut q.parked).into_values());
         let waits = std::mem::take(&mut q.custody_waits);
+        let mut peers = Vec::new();
         let mut subscriptions = Vec::new();
         for wait in waits {
-            q.domains.restore(wait.checkpoint, false);
+            peers.extend(q.domains.restore(wait.checkpoint, false).1);
             subscriptions.extend(wait._subscriptions);
         }
         jobs.extend(q.domains.drain());
         let retired = std::mem::take(&mut q.retired);
         drop(q);
         drop(subscriptions);
+        for peer in peers {
+            peer.resume();
+        }
         // Final OFD release can notify another job in this same queue.
         done.extend(jobs.into_iter().map(|mut job| {
             let outcome = job

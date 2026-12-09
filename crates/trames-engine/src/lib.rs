@@ -9,6 +9,15 @@ use trames_memory::{parallel::View, Memory, MemoryError};
 mod native;
 pub use native::{DeferredNative, NativeCall, NativeHandler, NativeReturn};
 
+/// Mapping rendezvous on the original worker. The caller has published writes
+/// and stopped its CPU; no guest byte borrow may survive this callback. A true
+/// return replaces the old View with an admitted new one. On cancellation the
+/// View may be absent: the backend must fully capture CPU state and yield, and
+/// the worker must not access guest memory before ordinary redispatch.
+pub trait MemoryPause {
+    fn pause(&mut self, view: &mut Option<Box<View>>) -> bool;
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DecodeStats {
     pub lookups: u64,
@@ -336,6 +345,23 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         precise: bool,
     ) -> SliceOutcome<A> {
         self.run_scheduled(engine, memory, budget, precise)
+    }
+    /// Optional same-worker mapping pause. Ordinary engines keep the existing
+    /// run boundary; no incomplete architectural state can leave this call.
+    fn run_scheduled_memory_pause(
+        &mut self,
+        engine: &mut Self::Engine,
+        memory: &mut Option<Box<View>>,
+        budget: u64,
+        precise: bool,
+        _pause: &mut dyn MemoryPause,
+    ) -> SliceOutcome<A> {
+        self.run_scheduled_deferred(
+            engine,
+            memory.as_deref_mut().expect("execution View"),
+            budget,
+            precise,
+        )
     }
     /// Execute synchronous native calls inside the existing CPU entry. A
     /// deferred call returns the original pending HLT without retiring it.

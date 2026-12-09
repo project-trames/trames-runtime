@@ -2,6 +2,15 @@
 //! Hardware aliases retain the same region, atomic and dirty-byte protocol.
 use super::*;
 
+/// Why the bounded mapping journal cannot describe an older hardware view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HardwareMappingReset {
+    Cow,
+    Snapshot,
+    OversizedChange,
+    HistoryExpired,
+}
+
 impl Snapshot {
     pub(super) fn refresh_mmu_all(&mut self) {
         if self.hardware {
@@ -188,11 +197,19 @@ impl View {
         &self,
         since: u64,
     ) -> Option<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_> {
+        self.hardware_mapping_delta(since).ok()
+    }
+    /// Same journal lookup with a reason for full revalidation. Backends can
+    /// attribute an existing fallback without another scan or guest query.
+    pub fn hardware_mapping_delta(
+        &self,
+        since: u64,
+    ) -> Result<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_, HardwareMappingReset> {
         let changes = &self.snapshot.hardware_changes;
         let cow = self.snapshot.account.cow_epoch();
         let start = if cow > self.snapshot.hardware_generation {
             if since != cow {
-                return None;
+                return Err(HardwareMappingReset::Cow);
             }
             changes.len()
         } else if since == self.snapshot.hardware_generation {
@@ -200,14 +217,15 @@ impl View {
         } else {
             // Active workers normally consume the newest entry. Search from
             // that end; retaining more history must not penalize current views.
-            changes.iter().rposition(|change| change.before == since)?
-        };
-        Some(
             changes
                 .iter()
-                .skip(start)
-                .flat_map(|change| change.ranges.iter().cloned()),
-        )
+                .rposition(|change| change.before == since)
+                .ok_or(self.snapshot.hardware_reset)?
+        };
+        Ok(changes
+            .iter()
+            .skip(start)
+            .flat_map(|change| change.ranges.iter().cloned()))
     }
     /// Persistent metadata stamp for the 2MiB chunk containing `address`.
     /// Unlike the bounded interval journal this survives arbitrarily many joined

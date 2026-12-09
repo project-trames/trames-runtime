@@ -9,6 +9,7 @@ use commit::prepare_frame;
 #[cfg(test)]
 mod exclusive;
 mod hardware;
+pub use hardware::HardwareMappingReset;
 #[cfg(test)]
 mod layout_tests;
 mod native;
@@ -454,6 +455,8 @@ pub(super) struct Snapshot {
     hardware_generation: u64,
     hardware_chunks: BTreeMap<u64, u64>,
     hardware_changes: std::collections::VecDeque<snapshot::HardwareChange>,
+    hardware_change_ranges: usize,
+    hardware_reset: HardwareMappingReset,
     hardware_writes: AtomicU64,
     hardware_private_dirty: std::sync::atomic::AtomicBool,
     anonymous_dirty: Arc<std::sync::atomic::AtomicBool>,

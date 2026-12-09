@@ -608,6 +608,8 @@ impl Memory {
             hardware_generation,
             hardware_chunks,
             hardware_changes: Default::default(),
+            hardware_change_ranges: 0,
+            hardware_reset: super::HardwareMappingReset::Snapshot,
             hardware_writes: AtomicU64::new(0),
             hardware_private_dirty: std::sync::atomic::AtomicBool::new(false),
             anonymous_dirty: old

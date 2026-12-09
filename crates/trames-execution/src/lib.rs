@@ -219,6 +219,11 @@ pub struct ExecutionExit {
 /// become inert before its CPU is destroyed or its identifier can be reused.
 pub trait ExecutionInterrupt: Send + Sync {
     fn request_exit(&self);
+    /// Stop only for an original-mm mapping rendezvous. Backends without an
+    /// in-place resume contract retain their ordinary complete handoff.
+    fn request_memory_exit(&self) {
+        self.request_exit();
+    }
 }
 
 #[cfg(test)]

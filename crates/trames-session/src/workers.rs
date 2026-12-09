@@ -1190,8 +1190,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     inline_continue = calls == 32 && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget);
                                     result
                                 } else {
-                                    work.cpu.run_scheduled_deferred(&mut engine, work.memory.as_deref_mut().expect("worker view"), budget,
-                                        stepping || work.control.precise_budget() || perf_budget.is_some())
+                                    let mut pause = crate::run_queue::mm_pause::Pause {
+                                        epoch: epoch.as_deref(), domain: domain.as_ref(), pid: work.pid, slot: index,
+                                    };
+                                    work.cpu.run_scheduled_memory_pause(&mut engine, &mut work.memory, budget,
+                                        stepping || work.control.precise_budget() || perf_budget.is_some(), &mut pause)
                                 };
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
                                     perf_pacing.observe(*instructions,at.elapsed());
@@ -1433,7 +1436,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                     if let Some(epoch) = &epoch { epoch.unbind_execution(index); }
                     C::finish_execution(&mut engine);
                     let work = &mut job.work;
-                    if let Some(epoch) = epoch.as_ref().filter(|_|thread_exit.is_none() && !memory_policy_checkpoint) {
+                    if let Some(epoch) = epoch.as_ref().filter(|_|thread_exit.is_none() && !memory_policy_checkpoint && work.memory.is_some()) {
                         if job.uring.is_none() { job.uring = work.syscalls.as_ref().and_then(|snapshot| snapshot.direct.uring_background(work.pid, &epoch.io_target)); }
                         if let Some(ring) = &mut job.uring {
                             match crate::profile::user(work.memory.as_deref_mut().expect("source task View"), |memory| ring.progress(memory)) {
