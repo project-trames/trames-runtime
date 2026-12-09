@@ -838,7 +838,7 @@ impl Memory {
         } else {
             proc_maps::Origin::Other
         };
-        Arc::make_mut(&mut self.region_layout).origins.insert(
+        self.region_layout.write().origins.insert(
             address,
             proc_maps::Mapping {
                 end: address + len,
@@ -855,6 +855,7 @@ impl Memory {
                 name: None,
             },
         );
+        self.advance_layout_revision();
         let zero = Arc::new(PageBytes::Zero);
         for (i, (object, charge)) in objects.into_iter().zip(charges).enumerate() {
             let frame = self.pages[&(address + i as u64 * PAGE_SIZE)];
@@ -1063,14 +1064,15 @@ impl Memory {
                 None => source.object.next_page(offset)?,
             });
         }
-        let origins = self.region_layout.origins.moved(old, PAGE_SIZE, new, len);
+        let origins = self.region_layout.read().origins.moved(old, PAGE_SIZE, new, len);
         let policy = self.vma_policy.moved(old, PAGE_SIZE, new, len);
         let locks = self.locks.moved(old, PAGE_SIZE, new, len);
         let attachments = self.attachments.moved(old, PAGE_SIZE, new, len);
         self.map_backed(new, objects, true, permissions, false)?;
-        Arc::make_mut(&mut self.region_layout)
+        self.region_layout.write()
             .origins
             .extend(origins);
+        self.advance_layout_revision();
         self.attachments.0.extend(attachments);
         self.vma_policy.extend(policy);
         self.locks.finish_move(new, len, new, len, locks);
@@ -1099,7 +1101,7 @@ impl Memory {
             self.check_mapping_boundary(new)?;
             self.check_mapping_boundary(new + new_len)?;
         }
-        let origins = self.region_layout.origins.moved(old, old_len, new, new_len);
+        let origins = self.region_layout.read().origins.moved(old, old_len, new, new_len);
         let policy = self.vma_policy.moved(old, old_len, new, new_len);
         let moved_locks = self.locks.moved(old, old_len, new, new_len);
         let moved = self.attachments.moved(old, old_len, new, new_len);
@@ -1112,7 +1114,7 @@ impl Memory {
             .flatten();
         let restore = callback.as_ref().map(|_| {
             (
-                self.region_layout.origins.moved(old, old_len, old, new_len),
+                self.region_layout.read().origins.moved(old, old_len, old, new_len),
                 self.vma_policy.moved(old, old_len, old, new_len),
                 self.attachments.moved(old, old_len, old, new_len),
                 self.locks.moved(old, old_len, old, new_len),
@@ -1136,18 +1138,20 @@ impl Memory {
                 // surviving source pages, preserving that same failure boundary.
                 self.remap_inner(new, new_len, old, new_len, false)?;
                 let (origins, policy, attachments, locks) = restore.unwrap();
-                Arc::make_mut(&mut self.region_layout)
+                self.region_layout.write()
                     .origins
                     .extend(origins);
+                self.advance_layout_revision();
                 self.vma_policy.extend(policy);
                 self.attachments.0.extend(attachments);
                 self.locks.finish_move(old, old_len, old, new_len, locks);
                 return Err(error);
             }
         }
-        Arc::make_mut(&mut self.region_layout)
+        self.region_layout.write()
             .origins
             .extend(origins);
+        self.advance_layout_revision();
         self.attachments.0.extend(moved);
         self.locks
             .finish_move(old, old_len, new, new_len, moved_locks);

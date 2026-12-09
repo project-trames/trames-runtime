@@ -195,6 +195,9 @@ impl Default for CpuSchedule {
     }
 }
 impl CpuSchedule {
+    pub(crate) fn armed(&self) -> bool {
+        self.next_ns.load(Ordering::Relaxed) != u64::MAX
+    }
     fn publish(&self, entries: &Entries) {
         self.next_ns.store(
             entries.first_key_value().map_or(u64::MAX, |((d, _), _)| {
@@ -328,6 +331,8 @@ mod tests {
         group.register(&leader, 42);
         group.register(&peer, 43);
         peer.proc_view.account(Duration::from_nanos(2), 1);
+        assert!(!leader.has_cpu_deadline());
+        assert!(!peer.has_cpu_deadline());
         let mut ids = Vec::new();
         for clock in [2, 3] {
             timers
@@ -363,6 +368,8 @@ mod tests {
             assert_eq!(memory.read_array::<32>(0x1100).unwrap(), [0; 32]);
         }
         assert!(timers.next_deadline().is_none());
+        assert!(leader.has_cpu_deadline());
+        assert!(peer.has_cpu_deadline());
         leader.check_cpu_timers();
         assert_eq!(leader.process().bits(), 0);
         leader.proc_view.account(Duration::from_nanos(21), 0);

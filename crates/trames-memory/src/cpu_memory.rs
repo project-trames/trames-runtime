@@ -1209,10 +1209,10 @@ impl CpuMemory for Memory {
             return shared.borrow().mapped_at_or_after(address);
         }
         let address = address & 0x00ff_ffff_ffff_ffff;
-        self.region_layout
+        self.region_layout.read()
             .ranges
-            .last()
-            .is_some_and(|&(_, end, _)| address < end)
+            .last_key_value()
+            .is_some_and(|(_, (end, _))| address < *end)
     }
     fn async_faults_possible(&self) -> bool {
         self.account.pressure_possible()

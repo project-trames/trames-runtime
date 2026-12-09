@@ -1327,6 +1327,10 @@ pub(super) struct Epoch<C: Cpu> {
     queues: Mutex<Queues<C>>,
     changed: Condvar,
     slot_changed: [Condvar; 32],
+    #[cfg(all(test, trames_interpreter_conformance))]
+    host_waits: AtomicU64,
+    #[cfg(all(test, trames_interpreter_conformance))]
+    idle_wakes: AtomicU64,
     host_events: OnceLock<Result<Arc<trames_vfs::HostEvents>, Arc<std::io::Error>>>,
     host_error: OnceLock<Arc<std::io::Error>>,
     protocols: trames_shared::HostProtocols,
@@ -1389,6 +1393,10 @@ impl<C: Cpu> Epoch<C> {
             }),
             changed: Condvar::new(),
             slot_changed: std::array::from_fn(|_| Condvar::new()),
+            #[cfg(all(test, trames_interpreter_conformance))]
+            host_waits: AtomicU64::new(0),
+            #[cfg(all(test, trames_interpreter_conformance))]
+            idle_wakes: AtomicU64::new(0),
             host_events: OnceLock::new(),
             host_error: OnceLock::new(),
             protocols: Default::default(),
@@ -2632,7 +2640,10 @@ impl<C: Cpu> Epoch<C> {
                 };
                 q.host_waiting = true;
                 #[cfg(all(test, trames_interpreter_conformance))]
-                self.changed.notify_all();
+                {
+                    self.host_waits.fetch_add(1, Ordering::Relaxed);
+                    self.changed.notify_all();
+                }
                 events.arm();
                 // With runnable work this is one nonblocking dispatch at a
                 // scheduling boundary. Otherwise sleep until an actual event
@@ -2651,8 +2662,12 @@ impl<C: Cpu> Epoch<C> {
                 if let Err(error) = result {
                     let _ = self.host_error.set(Arc::new(error));
                     self.control.close(crate::execution_control::End::Failed);
+                    self.notify(&mut q);
                 }
-                self.notify(&mut q);
+                // Readiness callbacks already publish and notify their jobs.
+                // This executor observes queue/deadline changes on the next
+                // turn. Relaying an empty host return only wakes an idle peer,
+                // which can steal the wait and bounce the same notification.
                 continue;
             }
             if let Some(i) = available {
@@ -2737,6 +2752,8 @@ impl<C: Cpu> Epoch<C> {
             } else {
                 self.slot_changed[slot].wait(q).unwrap()
             };
+            #[cfg(all(test, trames_interpreter_conformance))]
+            self.idle_wakes.fetch_add(1, Ordering::Relaxed);
             q.sleeping_slots &= !(1 << slot);
         }
     }
@@ -4096,6 +4113,65 @@ mod tests {
         ));
         epoch.finish(running.finish(None, 0));
         assert_eq!(epoch.drain().len(), 1);
+    }
+    #[test]
+    fn empty_host_wake_does_not_relay_between_idle_executors() {
+        let (v, fd, _peer) = tcp();
+        let direct = trames_linux::DirectSyscalls::new(v.direct_descriptors())
+            .with_network(v.direct_network());
+        let epoch = Epoch::new(Arc::new(Control::new(100)));
+        tcp_wait(&epoch, &direct, fd, 1);
+        let mut workers = Vec::new();
+        for slot in 0..2 {
+            let e = epoch.clone();
+            workers.push(std::thread::spawn(move || assert!(e.take(slot).is_none())));
+            if slot == 0 {
+                await_host_wait(&epoch);
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut q = epoch.queues.lock().unwrap();
+        while q.sleeping_slots & 2 == 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "second executor never slept");
+            q = epoch.changed.wait_timeout(q, left).unwrap().0;
+        }
+        let before = epoch.host_waits.load(Ordering::Relaxed);
+        let idle_before = epoch.idle_wakes.load(Ordering::Relaxed);
+        // Interrupt the elected host wait without publishing a runnable task.
+        // One executor re-arms it; sleeping peers have no new work to observe.
+        epoch.host_events.get().unwrap().as_ref().unwrap().wake();
+        while epoch.host_waits.load(Ordering::Relaxed) == before {
+            let left = until.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "host wait did not re-arm");
+            q = epoch.changed.wait_timeout(q, left).unwrap().0;
+        }
+        let quiet_until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < quiet_until && epoch.host_waits.load(Ordering::Relaxed) <= before + 1
+        {
+            q = epoch
+                .changed
+                .wait_timeout(q, quiet_until.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .0;
+        }
+        let after = epoch.host_waits.load(Ordering::Relaxed);
+        let idle_after = epoch.idle_wakes.load(Ordering::Relaxed);
+        drop(q);
+        epoch.stop();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(epoch.drain().len(), 1);
+        assert_eq!(
+            after,
+            before + 1,
+            "empty wake must not start an idle notification relay"
+        );
+        assert_eq!(
+            idle_after, idle_before,
+            "empty host return must not wake an idle peer"
+        );
     }
     #[test]
     fn stop_wakes_host_wait_and_releases_pending_fd_leases() {

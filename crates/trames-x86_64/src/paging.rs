@@ -344,16 +344,23 @@ impl<P: TablePage> Tables<P> {
             self.retired.push(self.children.remove(&key).unwrap());
         }
     }
-    fn unmap_2m(&mut self, va: u64) {
+    fn unmap_block(&mut self, va: u64) -> bool {
+        if !self.contains_user_range(va, BLOCK_SIZE) {
+            return false;
+        }
         write(
             &self.children[&(1, va >> 30)],
             ((va >> 21) & 511) as usize,
             0,
         );
-        for address in (va..va + BLOCK_SIZE).step_by(PAGE_SIZE as usize) {
-            self.users.remove(&address);
+        self.users.extract_if(va..va + BLOCK_SIZE, |_| true).count();
+        if let Some(table) = self.children.remove(&(2, va >> 21)) {
+            // The PDE is detached. Retain the entire old PT until the same
+            // invalidation boundary as an individually removed final leaf.
+            self.retired.push(table);
         }
         self.retire_empty(va, 1);
+        true
     }
     /// # Safety
     /// Same stopped/RAM/invalidation contract as map_user. Partial large leaves
@@ -375,13 +382,12 @@ impl<P: TablePage> Tables<P> {
         let mut changed = false;
         let mut address = va;
         while address < end {
+            if address.is_multiple_of(BLOCK_SIZE) && end - address >= BLOCK_SIZE {
+                changed |= self.unmap_block(address);
+                address += BLOCK_SIZE;
+                continue;
+            }
             if self.is_user_2m(address) {
-                if address.is_multiple_of(BLOCK_SIZE) && end - address >= BLOCK_SIZE {
-                    self.unmap_2m(address);
-                    changed = true;
-                    address += BLOCK_SIZE;
-                    continue;
-                }
                 // SAFETY: inherited stopped root and allocator contract.
                 unsafe {
                     self.split_user_2m(address, &mut allocate)?;
@@ -397,14 +403,7 @@ impl<P: TablePage> Tables<P> {
     /// Same stopped/invalidation contract as unmap_user.
     pub unsafe fn clear_users(&mut self) {
         while let Some(&va) = self.users.first() {
-            if self.is_user_2m(va) {
-                self.unmap_2m(va & !(BLOCK_SIZE - 1));
-            } else {
-                // SAFETY: stopped root, removing one known ordinary leaf.
-                unsafe {
-                    self.unmap_user(va);
-                }
-            }
+            self.unmap_block(va & !(BLOCK_SIZE - 1));
         }
     }
     /// # Safety

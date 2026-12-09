@@ -71,6 +71,50 @@ fn directory(tables: &Tables<Page>, va: u64) -> u64 {
     )
 }
 #[test]
+fn whole_sparse_pt_detaches_without_leaf_walks_and_waits_for_invalidation() {
+    let pool = Pool::new();
+    const BASE: u64 = 0x400000;
+    const OTHER: u64 = BASE + BLOCK_SIZE;
+    const CONTROL: u64 = 0xffff_8000_0000_0000;
+    unsafe {
+        let mut tables = Tables::new(pool.page().unwrap(), 36).unwrap();
+        for offset in (0..BLOCK_SIZE).step_by(PAGE_SIZE as usize) {
+            tables
+                .map_user(BASE + offset, 0x200000 + offset, true, false, || {
+                    pool.page()
+                })
+                .unwrap();
+        }
+        tables
+            .map_user(OTHER, 0x900000, false, true, || pool.page())
+            .unwrap();
+        tables
+            .map_supervisor(CONTROL, 0xa00000, true, false, || pool.page())
+            .unwrap();
+        let accesses = pool.accesses.get();
+        assert!(tables
+            .unmap_user_range(BASE, BLOCK_SIZE, || pool.page())
+            .unwrap());
+        assert!(
+            pool.accesses.get() - accesses < 8,
+            "whole PT retirement must not walk 512 PTEs"
+        );
+        assert_eq!(tables.user_pages(), 1);
+        assert!(!tables.contains_user_range(BASE, BLOCK_SIZE));
+        assert_eq!(directory(&tables, BASE), 0);
+        assert_eq!(leaf(&tables, OTHER), 0x900005);
+        assert_eq!(leaf(&tables, CONTROL), 0xa00003 | NX);
+        assert_eq!(tables.retired_pages(), 1);
+        assert!(pool.dropped.borrow().is_empty());
+        assert!(!tables
+            .unmap_user_range(BASE, BLOCK_SIZE, || pool.page())
+            .unwrap());
+        tables.after_flush();
+        assert_eq!(pool.dropped.borrow().len(), 1);
+        assert_eq!(tables.retired_pages(), 0);
+    }
+}
+#[test]
 fn ascending_teardown_uses_membership_and_preserves_neighbors_and_control_tables() {
     let pool = Pool::new();
     const BASE: u64 = 0x400000;

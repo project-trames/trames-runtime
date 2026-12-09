@@ -1303,6 +1303,50 @@ mod tests {
         )
     }
     #[test]
+    fn slice_extension_rechecks_competitors_deadlines_domain_and_control() {
+        use trames_engine::MemoryPause;
+        let epoch = Epoch::new(Arc::new(Control::new(10000)));
+        let original = domain(7);
+        let allowed = || true;
+        let pause = super::super::mm_pause::Pause {
+            epoch: Some(&epoch),
+            domain: Some(&original),
+            pid: 1,
+            slot: 0,
+            continuation: &allowed,
+        };
+        assert!(pause.can_extend_slice());
+        epoch.ready_slots.store(1 << 1, Ordering::Relaxed);
+        assert!(
+            pause.can_extend_slice(),
+            "a task pinned elsewhere is not a competitor"
+        );
+        epoch.ready_slots.store(1, Ordering::Relaxed);
+        assert!(!pause.can_extend_slice());
+        epoch.ready_slots.store(0, Ordering::Relaxed);
+        original.pause();
+        assert!(!pause.can_extend_slice());
+        original.paused.store(false, Ordering::Relaxed);
+        let denied = || false;
+        assert!(!super::super::mm_pause::Pause {
+            epoch: Some(&epoch),
+            domain: Some(&original),
+            pid: 1,
+            slot: 0,
+            continuation: &denied
+        }
+        .can_extend_slice());
+        epoch.publish_deadline(Some(Instant::now()));
+        assert!(
+            !pause.can_extend_slice(),
+            "due maintenance wins at the quantum boundary"
+        );
+        epoch.next_deadline.store(u64::MAX, Ordering::Relaxed);
+        epoch.control.stop();
+        assert!(!pause.can_extend_slice());
+    }
+
+    #[test]
     fn mapping_pause_batches_callers_and_keeps_unrelated_mm_and_original_worker() {
         let epoch = Epoch::new(Arc::new(Control::new(10000)));
         let mut domains = Domains::<Cpu> {

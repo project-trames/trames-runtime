@@ -70,7 +70,8 @@ impl Memory {
         let mut total = Totals::default();
         let mut result = Ok(());
         let stack = self.image_ranges.map(|r| r.start_stack);
-        let text = self.region_layout.describe_maps(
+        let layout = self.region_layout.read();
+        let text = layout.describe_maps(
             stack,
             !rollup,
             root,
@@ -185,10 +186,10 @@ impl Memory {
         if !rollup {
             return Ok(text);
         }
-        let Some(first) = self.region_layout.ranges.first() else {
+        let Some(first) = layout.ranges.first_key_value() else {
             return Ok(text);
         };
-        let end = self.region_layout.ranges.last().unwrap().1;
+        let (_, &(end, _)) = layout.ranges.last_key_value().unwrap();
         let mut out = Vec::new();
         writeln!(
             out,

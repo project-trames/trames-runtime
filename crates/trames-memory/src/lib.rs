@@ -371,7 +371,7 @@ pub struct Memory {
     limit: usize,
     account: std::sync::Arc<Account>,
     report_cache: RefCell<Option<(u64, MemoryReport, std::sync::Arc<report::ReportOwner>)>>,
-    region_layout: Arc<report::RegionLayout>,
+    region_layout: Arc<parking_lot::RwLock<report::RegionLayout>>,
     image_ranges: Option<ImageRanges>,
     revision: u64,
     code_revision: u64,
@@ -523,7 +523,7 @@ impl Memory {
             limit: self.limit,
             account,
             report_cache: RefCell::new(None),
-            region_layout: self.region_layout.clone(),
+            region_layout: Arc::new(parking_lot::RwLock::new(self.region_layout.read().clone())),
             image_ranges: self.image_ranges,
             revision: self.revision,
             code_revision: self.code_revision,
@@ -553,7 +553,7 @@ impl Memory {
         if !excluded.is_empty() {
             for (&base, frame) in &self.pages {
                 if excluded.contains(frame) {
-                    Arc::make_mut(&mut cloned.region_layout).replace(base, base + PAGE_SIZE, None);
+                    cloned.region_layout.write().replace(base, base + PAGE_SIZE, None);
                 }
             }
             for frame in excluded {
@@ -817,7 +817,7 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().regions();
         }
-        self.region_layout.ranges.clone()
+        self.region_layout.read().regions()
     }
 
     // Independent oracle for compact layout tests; production reports never
@@ -1129,14 +1129,16 @@ impl Memory {
     }
 
     fn advance_mapping_revision(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
-        Arc::make_mut(&mut self.region_layout).replace(start, end, permissions);
+        self.region_layout.write().replace(start, end, permissions);
         self.advance_code_revision();
         self.advance_layout_revision();
     }
 
     fn advance_layout_revision(&mut self) {
         self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.region_layout.write().revision = self.layout_revision;
         if self.layout_revision == 0 {
+            self.invalidate_report_layout_cache();
             if let Some((generation, _, _)) = &mut *self.report_cache.borrow_mut() {
                 *generation = u64::MAX;
             }
@@ -1363,7 +1365,7 @@ impl Memory {
             return shared.borrow_mut().protect(address, len, permissions);
         }
         let end = Self::mapping_end(address, len)?;
-        self.region_layout
+        self.region_layout.read()
             .origins
             .check_vvar_protection(address, end, permissions)?;
         self.protect_range(address, end, permissions)
@@ -1375,7 +1377,7 @@ impl Memory {
             return shared.borrow_mut().update_vvar(address, bytes);
         }
         let end = Self::mapping_end(address, PAGE_SIZE)?;
-        if !self.region_layout.origins.vvar_at(address)
+        if !self.region_layout.read().origins.vvar_at(address)
             || self.check(address, 1, Access::Read).is_err()
         {
             return Ok(());

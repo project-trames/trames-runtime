@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Read-only mm metadata. Reports retain accounting and immutable layout, never
+//! Read-only mm metadata. Reports retain accounting and shared layout, never
 //! a guest byte actor, a Memory Arc, a physical page, or an execution View.
 use super::*;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -63,59 +63,117 @@ pub struct VmSizes {
     pub stack: u64,
 }
 struct Layout {
-    vm_sizes: OnceLock<VmSizes>,
-    virtual_bytes: u64,
-    regions: Arc<RegionLayout>,
+    regions: Arc<parking_lot::RwLock<RegionLayout>>,
     account: Arc<Account>,
-    maps: OnceLock<Arc<[u8]>>,
+    vm_sizes: std::sync::Mutex<Option<(u64, VmSizes)>>,
+    maps: std::sync::Mutex<Option<CachedMaps>>,
+}
+struct CachedMaps {
+    revision: u64,
+    stack: Option<u64>,
+    bytes: Arc<[u8]>,
+}
+impl Layout {
+    fn new(regions: Arc<parking_lot::RwLock<RegionLayout>>, account: Arc<Account>) -> Self {
+        Self {
+            regions,
+            account,
+            vm_sizes: Default::default(),
+            maps: Default::default(),
+        }
+    }
 }
 
-/// Immutable proc metadata, separate from resident pages and their ownership.
-/// Actual virtual edits replace only their interval. A published report/fork
-/// retains the previous compact value; it never retains a page or execution View.
+/// Proc metadata shared by one mm and its observers. Edits touch only overlapping
+/// intervals; only fork/retirement copies the layout. No guest bytes are retained.
 #[derive(Clone, Default)]
 pub(super) struct RegionLayout {
     pub(super) origins: proc_maps::Mappings,
-    pub(super) ranges: Vec<(u64, u64, Permissions)>,
+    pub(super) ranges: BTreeMap<u64, (u64, Permissions)>,
+    pub(super) revision: u64,
+    pub(super) virtual_bytes: u64,
 }
 impl RegionLayout {
+    pub(super) fn regions(&self) -> Vec<(u64, u64, Permissions)> {
+        self.ranges.iter().map(|(&a, &(b, p))| (a, b, p)).collect()
+    }
+    pub(super) fn overlapping(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> impl Iterator<Item = (u64, u64, Permissions)> + '_ {
+        let first = self
+            .ranges
+            .range(..=start)
+            .next_back()
+            .filter(|(_, (stop, _))| *stop > start)
+            .map_or(start, |(&a, _)| a);
+        self.ranges.range(first..end).map(|(&a, &(b, p))| (a, b, p))
+    }
+    fn insert(&mut self, mut start: u64, mut end: u64, permissions: Permissions) {
+        if let Some((&a, &(b, p))) = self.ranges.range(..start).next_back() {
+            if b == start && p == permissions {
+                self.ranges.remove(&a);
+                self.virtual_bytes -= b - a;
+                start = a;
+            }
+        }
+        if let Some(&(b, p)) = self.ranges.get(&end) {
+            if p == permissions {
+                self.ranges.remove(&end);
+                self.virtual_bytes -= b - end;
+                end = b;
+            }
+        }
+        self.virtual_bytes += end - start;
+        self.ranges.insert(start, (end, permissions));
+    }
     pub(super) fn replace(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
         if permissions.is_none() {
             self.origins.remove(start, end);
         }
-        let first = self.ranges.partition_point(|r| r.1 <= start);
-        let last = self.ranges.partition_point(|r| r.0 < end);
-        let mut replacement = Vec::with_capacity(5);
-        if first > 0 {
-            replacement.push(self.ranges[first - 1]);
-        }
-        if first < last && self.ranges[first].0 < start {
-            replacement.push((self.ranges[first].0, start, self.ranges[first].2));
-        }
-        if let Some(p) = permissions {
-            replacement.push((start, end, p));
-        }
-        if first < last && self.ranges[last - 1].1 > end {
-            replacement.push((end, self.ranges[last - 1].1, self.ranges[last - 1].2));
-        }
-        if last < self.ranges.len() {
-            replacement.push(self.ranges[last]);
-        }
-        let mut merged: Vec<(u64, u64, Permissions)> = Vec::with_capacity(replacement.len());
-        for r in replacement {
-            if let Some(previous) = merged.last_mut() {
-                if previous.1 == r.0 && previous.2 == r.2 {
-                    previous.1 = r.1;
-                    continue;
-                }
+        // At most the two boundary fragments survive; all interior entries are
+        // genuinely overlapped by this edit. Unrelated VMAs are never copied.
+        let mut cursor = self
+            .ranges
+            .range(..=start)
+            .next_back()
+            .filter(|(_, (stop, _))| *stop > start)
+            .map_or(start, |(&a, _)| a);
+        let mut left = None;
+        let mut right = None;
+        while let Some((&a, &(b, p))) = self.ranges.range(cursor..end).next() {
+            self.ranges.remove(&a);
+            self.virtual_bytes -= b - a;
+            if a < start {
+                left = Some((a, start, p));
             }
-            merged.push(r);
+            if b > end {
+                right = Some((end, b, p));
+            }
+            cursor = b;
+            if cursor >= end {
+                break;
+            }
         }
-        let stop = (last + 1).min(self.ranges.len());
-        self.ranges.splice(first.saturating_sub(1)..stop, merged);
+        for (a, b, p) in left
+            .into_iter()
+            .chain(permissions.map(|p| (start, end, p)))
+            .chain(right)
+        {
+            self.insert(a, b, p);
+        }
     }
 }
+
 impl Memory {
+    pub(super) fn invalidate_report_layout_cache(&self) {
+        if let Some((_, report, _)) = &*self.report_cache.borrow() {
+            let layout = report.0.state.read().unwrap().clone();
+            *layout.maps.lock().unwrap() = None;
+            *layout.vm_sizes.lock().unwrap() = None;
+        }
+    }
     /// Match an already-published original mm without rebuilding unrelated
     /// layout metadata during a pending reader's target lookup.
     pub fn has_memory_report(&self, report: &MemoryReport) -> bool {
@@ -169,15 +227,6 @@ impl Memory {
         self.image_ranges = Some(ranges);
         if let Some((_, report, _)) = &*self.report_cache.borrow() {
             *report.0.image.write().unwrap() = Some(ranges);
-            // Stack labeling changes the next maps snapshot even when permissions do not.
-            let mut state = report.0.state.write().unwrap();
-            *state = Arc::new(Layout {
-                vm_sizes: OnceLock::new(),
-                virtual_bytes: state.virtual_bytes,
-                regions: state.regions.clone(),
-                account: state.account.clone(),
-                maps: OnceLock::new(),
-            });
         }
     }
     /// Publish at actual mapping/accounting changes. Live residency is queried
@@ -187,20 +236,15 @@ impl Memory {
             return shared.borrow().memory_report();
         }
         let mut cache = self.report_cache.borrow_mut();
-        if let Some((generation, report, _)) = &*cache {
-            if *generation == self.layout_revision
-                && Arc::ptr_eq(&report.0.state.read().unwrap().account, &self.account)
-            {
+        if let Some((_, report, _)) = &*cache {
+            if Arc::ptr_eq(&report.0.state.read().unwrap().account, &self.account) {
                 return report.clone();
             }
         }
-        let layout = Arc::new(Layout {
-            vm_sizes: OnceLock::new(),
-            virtual_bytes: self.virtual_bytes(),
-            regions: self.region_layout.clone(),
-            account: self.account.clone(),
-            maps: OnceLock::new(),
-        });
+        let layout = Arc::new(Layout::new(
+            self.region_layout.clone(),
+            self.account.clone(),
+        ));
         let owner = cache.as_ref().map_or_else(
             || Arc::new(ReportOwner::default()),
             |(_, _, owner)| owner.clone(),
@@ -256,7 +300,16 @@ impl MemoryReport {
         self.0.state.read().unwrap().account.reclaim_generation()
     }
     pub(super) fn retire(&self) {
-        self.0.retired.store(true, Ordering::Relaxed);
+        if !self.0.retired.swap(true, Ordering::Relaxed) {
+            // A reopened image uses the live mm layout; retired proc handles
+            // keep their final metadata and cannot observe its later edits.
+            let mut state = self.0.state.write().unwrap();
+            let frozen = state.regions.read().clone();
+            *state = Arc::new(Layout::new(
+                Arc::new(parking_lot::RwLock::new(frozen)),
+                state.account.clone(),
+            ));
+        }
         if let Some(faults) = self.0.userfaults.get().and_then(std::sync::Weak::upgrade) {
             faults.remove(0, ADDRESS_LIMIT, true, None);
         }
@@ -278,7 +331,7 @@ impl MemoryReport {
         self.0.identity
     }
     pub fn virtual_bytes(&self) -> u64 {
-        self.0.state.read().unwrap().virtual_bytes
+        self.0.state.read().unwrap().regions.read().virtual_bytes
     }
     pub fn resident_bytes(&self) -> usize {
         {
@@ -293,17 +346,26 @@ impl MemoryReport {
     pub fn peak_with_residency(&self, resident: usize) -> usize {
         self.0.state.read().unwrap().account.record_peak(resident)
     }
-    /// Classify virtual ranges only on observation, once per published layout.
+    /// Classify virtual ranges only on observation, once per layout revision.
     pub fn vm_sizes(&self) -> VmSizes {
         let layout = self.0.state.read().unwrap().clone();
-        *layout.vm_sizes.get_or_init(|| layout.regions.vm_sizes())
+        let regions = layout.regions.read();
+        let mut cached = layout.vm_sizes.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_none_or(|(revision, _)| *revision != regions.revision)
+        {
+            *cached = Some((regions.revision, regions.vm_sizes()));
+        }
+        cached.as_ref().unwrap().1
     }
     pub fn maps_at_root(&self, root: Option<&MappingRoot>) -> Arc<[u8]> {
         let Some(root) = root else {
             return self.maps();
         };
         let layout = self.0.state.read().unwrap().clone();
-        layout.regions.describe_maps(
+        let regions = layout.regions.read();
+        regions.describe_maps(
             self.image_ranges().map(|r| r.start_stack),
             true,
             Some(root),
@@ -312,14 +374,20 @@ impl MemoryReport {
     }
     pub fn maps(&self) -> Arc<[u8]> {
         let layout = self.0.state.read().unwrap().clone();
-        layout
-            .maps
-            .get_or_init(|| {
-                layout
-                    .regions
-                    .maps(self.image_ranges().map(|r| r.start_stack))
-            })
-            .clone()
+        let stack = self.image_ranges().map(|r| r.start_stack);
+        let regions = layout.regions.read();
+        let mut cached = layout.maps.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_none_or(|entry| entry.revision != regions.revision || entry.stack != stack)
+        {
+            *cached = Some(CachedMaps {
+                revision: regions.revision,
+                stack,
+                bytes: regions.maps(stack),
+            });
+        }
+        cached.as_ref().unwrap().bytes.clone()
     }
 }
 
@@ -362,7 +430,7 @@ mod tests {
             assert_eq!(memory.regions(), expected);
             memory.memory_report();
             let layout = report.0.state.read().unwrap().clone();
-            assert_eq!(layout.regions.ranges, expected);
+            assert_eq!(layout.regions.read().regions(), expected);
             assert_eq!(
                 report.virtual_bytes(),
                 expected.iter().map(|r| r.1 - r.0).sum::<u64>()
@@ -376,7 +444,7 @@ mod tests {
         let huge = PAGE_SIZE * 1_048_576;
         memory.map(0x1000, huge, Permissions::RW).unwrap();
         let report = memory.memory_report();
-        let original = report.0.state.read().unwrap().clone();
+        let original = memory.regions();
         let maps = report.maps();
         let regions = memory.region_layout.clone();
         memory.write(0x1000, b"x").unwrap();
@@ -397,13 +465,73 @@ mod tests {
         );
         memory.reserve(0x1000, PAGE_SIZE, true).unwrap();
         memory.memory_report();
-        assert_eq!(
-            original.regions.ranges,
-            vec![(0x1000, 0x1000 + huge, Permissions::RW)]
-        );
+        assert_eq!(original, vec![(0x1000, 0x1000 + huge, Permissions::RW)]);
         assert_eq!(report.virtual_bytes(), huge);
         assert_eq!(memory.regions(), memory.regions_from_pages());
     }
+    #[test]
+    fn concurrent_report_reads_follow_live_layout_and_fork_remains_separate() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let report = memory.memory_report();
+        let regions = memory.region_layout.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let done = done.clone();
+            let report = report.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let maps = report.maps();
+                    let text = std::str::from_utf8(&maps).unwrap();
+                    assert!(text.contains("00001000-00002000"));
+                    assert!(matches!(report.virtual_bytes(), PAGE_SIZE | 8192));
+                    assert!(matches!(report.vm_sizes().data, PAGE_SIZE | 8192));
+                }
+            })
+        };
+        let mut fork = memory.clone();
+        let child = fork.memory_report();
+        for _ in 0..1000 {
+            memory.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+            assert!(memory.memory_report().same_resource(&report));
+            memory.unmap(0x4000, PAGE_SIZE).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(Arc::ptr_eq(&regions, &memory.region_layout));
+        assert!(!Arc::ptr_eq(&regions, &fork.region_layout));
+        fork.unmap(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(child.virtual_bytes(), 0);
+        assert_eq!(report.virtual_bytes(), PAGE_SIZE);
+    }
+
+    #[test]
+    #[ignore = "release-only 20k VMA timing; run explicitly on an idle host"]
+    fn fragmented_mapping_retirement_benchmark() {
+        let mut memory = Memory::default();
+        let report = memory.memory_report();
+        for i in 0..20_000 {
+            memory
+                .map((2 * i + 1) * PAGE_SIZE, PAGE_SIZE, Permissions::RW)
+                .unwrap();
+            memory.memory_report();
+        }
+        assert_eq!(memory.regions().len(), 20_000);
+        let start = std::time::Instant::now();
+        for i in 0..20_000 {
+            memory.unmap((2 * i + 1) * PAGE_SIZE, PAGE_SIZE).unwrap();
+            memory.memory_report();
+        }
+        let elapsed = start.elapsed();
+        eprintln!("20k fragmented munmap + report: {elapsed:?}");
+        assert_eq!(report.virtual_bytes(), 0);
+        assert!(memory.regions().is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "{elapsed:?}"
+        );
+    }
+
     #[test]
     #[ignore = "layout publication timing; run with --release --nocapture"]
     fn mapping_report_publication_benchmark() {
@@ -470,7 +598,8 @@ mod tests {
 
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         memory.memory_report();
-        assert!(!Arc::ptr_eq(&original, &report.0.state.read().unwrap()));
+        assert!(Arc::ptr_eq(&original, &report.0.state.read().unwrap()));
+        assert!(!Arc::ptr_eq(&maps, &report.maps()));
         assert!(String::from_utf8_lossy(&report.maps()).contains("r-xp"));
         memory.unmap(0x3000, PAGE_SIZE * 32).unwrap();
         memory.memory_report();
@@ -484,6 +613,8 @@ mod tests {
     fn mapping_generation_wrap_keeps_original_observers_and_updates_layout() {
         let mut memory = Memory::default();
         let report = memory.memory_report();
+        assert!(report.maps().is_empty());
+        assert_eq!(report.vm_sizes(), VmSizes::default());
         memory.layout_revision = u64::MAX;
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let current = memory.memory_report();
@@ -498,6 +629,7 @@ mod tests {
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let old = memory.memory_report();
+        let maps = old.maps();
         memory.retire_memory_report();
         assert!(!old.alive());
         memory.renew_memory_report();
@@ -507,6 +639,8 @@ mod tests {
         memory.unmap(0x1000, PAGE_SIZE).unwrap();
         memory.memory_report();
         assert_eq!(current.virtual_bytes(), 0);
+        assert!(current.maps().is_empty());
+        assert_eq!(old.maps(), maps);
         assert_eq!(
             old.virtual_bytes(),
             PAGE_SIZE,
@@ -663,8 +797,8 @@ mod tests {
         assert_eq!(report.resident_bytes(), 0);
         assert_eq!(
             report.virtual_bytes(),
-            PAGE_SIZE * 3,
-            "accepted immutable layout"
+            PAGE_SIZE * 2,
+            "shared layout reaches existing observers without republication"
         );
         let current = memory.memory_report();
         assert_eq!(current.virtual_bytes(), PAGE_SIZE * 2);

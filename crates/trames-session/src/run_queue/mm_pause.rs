@@ -97,8 +97,18 @@ pub(crate) struct Pause<'a, C: Cpu> {
     pub domain: Option<&'a Arc<Domain>>,
     pub pid: u32,
     pub slot: usize,
+    pub continuation: &'a dyn Fn() -> bool,
 }
 impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
+    fn can_extend_slice(&self) -> bool {
+        let (Some(epoch), Some(domain)) = (self.epoch, self.domain) else {
+            return false;
+        };
+        !epoch.control.stopped()
+            && !epoch.has_ready_for(self.slot)
+            && !domain.interrupted()
+            && (self.continuation)()
+    }
     fn pause(&mut self, view: &mut Option<Box<View>>) -> bool {
         let (Some(epoch), Some(domain)) = (self.epoch, self.domain) else {
             return false;

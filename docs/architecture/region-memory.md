@@ -1320,14 +1320,18 @@ guest-byte synchronization or per-access metadata scan is involved.
 
 ## Indexed layout and hardware publication metadata (2026-11-12)
 
-The immutable `MemoryReport` layout retains a compact interval value separately
-from resident page descriptors. Successful map/unmap/protect/reservation edits
-replace the affected interval and coalesce its neighbors. Publishing a proc
-report clones that value; it no longer walks every materialized page. Existing
-layout snapshots and forks preserve their previous value; live report handles
-receive the next published layout as before. Page-in, discard and byte writes
-do not manufacture virtual mappings or retain pages through reporting. The
-independent test-only page walker checks randomized edits against the index.
+The mm and its `MemoryReport` share a metadata-only `RegionLayout` through an
+object-level read/write lock. Its ordered interval tree tracks mapped virtual
+bytes incrementally. Virtual edits replace only overlapping intervals and
+coalesce equal neighbors; reporting neither copies the layout nor walks
+anonymous VMAs to recompute their total. Cold proc readers render under a read
+guard and cache maps/VmSizes by revision. Rendered maps bytes remain immutable.
+Fork copies the index once for the child; retirement freezes the old report's
+final metadata so a later rerun cannot change an old proc handle's observations.
+File provenance changes after remap also invalidate cold caches. Page-in,
+discard and byte writes do not manufacture virtual mappings or retain pages
+through reporting. The test-only page walker checks randomized edits against
+the index, alongside concurrent observer and fork-isolation regressions.
 
 Mac writable shared hardware bindings are grouped by root-frame bitmap word.
 The executor maintains membership when it installs, refreshes or retires actual

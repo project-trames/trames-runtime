@@ -749,6 +749,9 @@ mod tests {
             assert_eq!(memory.read_array::<32>(0x1100).unwrap(), [0; 32]);
         }
         assert!(timers.next_deadline().is_none());
+        assert!(leader.has_cpu_deadline());
+        assert!(peer.has_cpu_deadline(), "process CPU timers bind every peer's quantum");
+        assert!(!IoTask::default().has_cpu_deadline());
         assert!(!IoTask::default().lifecycle().cpu_intervals.armed());
         timers.clear_process(42, true);
         leader.proc_view.account(Duration::from_micros(4), 0);

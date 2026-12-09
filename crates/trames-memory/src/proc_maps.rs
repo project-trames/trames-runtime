@@ -236,12 +236,13 @@ impl Memory {
         if let Some(mm) = &self.shared {
             return mm.borrow_mut().report_write_only(start, len, enabled);
         }
-        if !enabled && self.region_layout.origins.0.is_none() {
+        if !enabled && self.region_layout.read().origins.0.is_none() {
             return;
         }
         let end = start + len;
         let mut edits = Vec::new();
         self.region_layout
+            .read()
             .origins
             .pieces(start, end, |lo, hi, entry| {
                 if entry.is_some_and(|(_, m)| m.write_only) != enabled {
@@ -255,10 +256,12 @@ impl Memory {
     }
     fn apply_proc_edits(&mut self, edits: Vec<(u64, Mapping)>) {
         if !edits.is_empty() {
-            let origins = &mut Arc::make_mut(&mut self.region_layout).origins;
+            let mut layout = self.region_layout.write();
+            let origins = &mut layout.origins;
             for (a, m) in edits {
                 origins.insert(a, m);
             }
+            drop(layout);
             self.advance_layout_revision();
         }
     }
@@ -268,7 +271,7 @@ impl Memory {
             return mm.borrow_mut().map_initial_stack(start, length);
         }
         self.map(start, length, Permissions::RW)?;
-        Arc::make_mut(&mut self.region_layout).origins.insert(
+        self.region_layout.write().origins.insert(
             start,
             Mapping {
                 origin: Origin::Stack,
@@ -292,7 +295,7 @@ impl Memory {
                 .record_image_file(start, length, offset, file);
         }
         let end = start.checked_add(length).expect("validated image range");
-        Arc::make_mut(&mut self.region_layout).origins.insert(
+        self.region_layout.write().origins.insert(
             start,
             Mapping {
                 offset,
@@ -317,9 +320,8 @@ impl Memory {
         let mut result = Ok(());
         let mut hole = None;
         let mut edits = Vec::new();
-        let layout = &self.region_layout;
-        let first = layout.ranges.partition_point(|r| r.1 <= start);
-        for &(a, b, _) in &layout.ranges[first..] {
+        let layout = self.region_layout.read();
+        for (a, b, _) in layout.overlapping(start, end) {
             if a >= end {
                 break;
             }
@@ -356,6 +358,7 @@ impl Memory {
                 break;
             }
         }
+        drop(layout);
         self.apply_proc_edits(edits);
         result?;
         if let Some(missing) = hole.or_else(|| (cursor != end).then_some(cursor)) {
@@ -367,7 +370,7 @@ impl Memory {
 impl super::report::RegionLayout {
     pub(super) fn vm_sizes(&self) -> super::report::VmSizes {
         let mut sizes = super::report::VmSizes::default();
-        for &(a, b, perm) in &self.ranges {
+        for (&a, &(b, perm)) in &self.ranges {
             self.origins.pieces(a, b, |start, end, entry| {
                 let mapping = entry.map(|(_, m)| m);
                 if mapping.is_some_and(|m| matches!(m.origin, Origin::Stack)) {
@@ -392,7 +395,7 @@ impl super::report::RegionLayout {
         mut visit: impl FnMut(&mut Vec<u8>, u64, u64, Permissions, Option<&Mapping>),
     ) -> Arc<[u8]> {
         let mut text = Vec::new();
-        for &(a, b, perm) in &self.ranges {
+        for (&a, &(b, perm)) in &self.ranges {
             self.origins.pieces(a, b, |start, end, entry| {
                 let m = entry.map(|(_, m)| m);
                 if headers {
@@ -476,6 +479,26 @@ impl super::report::RegionLayout {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unnamed_removal_does_not_copy_shared_origin_metadata() {
+        let mut mappings = Mappings::default();
+        mappings.insert(
+            0x1000,
+            Mapping {
+                origin: Origin::Stack,
+                ..Mapping::private(0x2000)
+            },
+        );
+        let previous = mappings.0.as_ref().unwrap().clone();
+        mappings.remove(0x4000, 0x5000);
+        assert!(Arc::ptr_eq(&previous, mappings.0.as_ref().unwrap()));
+        mappings.remove(0, 0x1000);
+        assert!(Arc::ptr_eq(&previous, mappings.0.as_ref().unwrap()));
+        mappings.remove(0x1000, 0x2000);
+        assert!(mappings.0.is_none());
+        assert_eq!(previous.len(), 1);
+    }
+
     use super::*;
 
     fn maps(mm: &Memory) -> String {

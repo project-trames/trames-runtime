@@ -1190,8 +1190,25 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     inline_continue = calls == 32 && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget);
                                     result
                                 } else {
+                                    let control = &work.control;
+                                    let snapshot = work.syscalls.as_ref();
+                                    let continuation = || {
+                                        !stepping && perf_budget.is_none() && !control.precise_budget()
+                                            && !barrier_pending.load(Ordering::Relaxed)
+                                            && snapshot.is_none_or(|s| {
+                                                let signals = &s.io_signals;
+                                                !s.quiesced() && signals.lifecycle().termination().is_none()
+                                                    && !signals.has_pending_frame()
+                                                    && !signals.trace_control_pending() && !signals.trace_single_step()
+                                                    && signals.effective_affinity() & (1u64 << index) != 0
+                                                    && !signals.has_cpu_deadline()
+                                                    && signals.next_delivery(!signals.mask()).is_none()
+                                                    && signals.cgroup().is_none_or(|task| !task.resource_limited() && !task.memory_controlled())
+                                            })
+                                    };
                                     let mut pause = crate::run_queue::mm_pause::Pause {
                                         epoch: epoch.as_deref(), domain: domain.as_ref(), pid: work.pid, slot: index,
+                                        continuation: &continuation,
                                     };
                                     work.cpu.run_scheduled_memory_pause(&mut engine, &mut work.memory, budget,
                                         stepping || work.control.precise_budget() || perf_budget.is_some(), &mut pause)

@@ -16,6 +16,11 @@ pub use native::{DeferredNative, NativeCall, NativeHandler, NativeReturn};
 /// the worker must not access guest memory before ordinary redispatch.
 pub trait MemoryPause {
     fn pause(&mut self, view: &mut Option<Box<View>>) -> bool;
+    /// Only at the backend's existing quantum boundary. False preserves the
+    /// ordinary handoff; true permits bounded same-worker user-mode renewal.
+    fn can_extend_slice(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug)]

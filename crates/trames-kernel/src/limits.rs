@@ -85,6 +85,9 @@ impl Limits {
             _ => {}
         }
     }
+    pub(crate) fn cpu_limited(&self) -> bool {
+        self.next_cpu_second.load(Ordering::Relaxed) != u64::MAX
+    }
     pub(crate) fn cpu_signal(&self, elapsed: impl FnOnce() -> std::time::Duration) -> Option<u32> {
         let threshold = self.next_cpu_second.load(Ordering::Relaxed);
         if threshold == u64::MAX {
@@ -317,7 +320,11 @@ mod tests {
             limits.cpu_signal(|| panic!("unlimited CPU time sampled")),
             None
         );
+        let signals = crate::signal::IoTask::default();
+        signals.bind_proc_limits(&limits);
+        assert!(!signals.has_cpu_deadline());
         limits.set(0, (0, 3));
+        assert!(signals.has_cpu_deadline());
         let child = limits.fork(&v);
         let at = |seconds| move || std::time::Duration::from_secs(seconds);
         assert_eq!(limits.cpu_signal(at(0)), Some(24));

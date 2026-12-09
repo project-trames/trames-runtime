@@ -8,7 +8,7 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().virtual_bytes();
         }
-        self.mapped_bytes() as u64 + self.reservations.iter().map(|(&a, &b)| b - a).sum::<u64>()
+        self.region_layout.read().virtual_bytes
     }
     pub fn validate_mapped(&self, address: u64, len: u64) -> Result<(), MemoryError> {
         if let Some(shared) = &self.shared {
