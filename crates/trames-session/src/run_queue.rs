@@ -1768,6 +1768,11 @@ impl<C: Cpu> Epoch<C> {
         preemption.arm(next);
         next
     }
+    /// Explicit sched_yield needs another eligible job or due maintenance, not
+    /// an unconditional round trip through the ready queue.
+    pub fn has_ready_for(&self, slot: usize) -> bool {
+        self.deadline_due() || self.ready_slots.load(Ordering::Relaxed) & (1u64 << slot) != 0
+    }
     pub fn should_yield(&self, slot: usize, began: Instant, progressed: bool) -> bool {
         // Handoff/retirement tests control scheduling explicitly; their result
         // must not depend on whether instrumentation takes 250 microseconds.

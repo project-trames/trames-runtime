@@ -921,7 +921,18 @@ the existing query/prune and clear paths lower it. Dead entries and transferred
 offsets may overstate this bound, never understate it. This avoids repeatedly
 querying every surviving extent while releasing a fully resident working set.
 Current RSS and cgroup current/stat queries still ask the provider for actual
-residency; partially populated extents are sampled whenever the peak can grow.
+residency. Historical native RSS is sampled: retirement samples after capacity
+changes reach the greater of 64 MiB and live native capacity, or before unmapping
+the mm's last native extent. This makes sparse teardown scans shrink geometrically
+rather than merely dividing their quadratic cost by a fixed sampling stride.
+Each retirement batch samples at most once; whole-store destruction only updates
+lifetime hints, leaving exit accounting to its existing explicit peak query.
+Other small retirements update relaxed accounting hints without enumerating
+surviving extents. An explicit peak query samples current residency as before;
+it cannot reconstruct an unsampled historical peak. Ordinary page accounting
+and finite memory-limit enforcement keep their existing semantics. The owner
+explicitly accepts approximate native high-water marks to avoid quadratic
+residency collection during sparse unmapping.
 
 The native store keeps storage, its accounting record and its admission COW
 epoch in one entry. `export_hardware_range` returns an extent only while that

@@ -2034,6 +2034,65 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
 }
 
 #[test]
+fn uncontended_sched_yield_keeps_one_assignment_per_execution_slot() {
+    for slots in [1, 20] {
+        let control = Arc::new(Control::new(u64::MAX));
+        let epoch = crate::run_queue::Epoch::unpreempted(control.clone());
+        let mut pool = Pool::new(slots);
+        for slot in 0..slots {
+            let pid = slot as u32 + 1;
+            let mut caller = work(
+                pid,
+                &[
+                    0xd2800f88, // mov x8,#124
+                    0xd4000001, // yield: svc #0
+                    0xf1000673, // subs x19,x19,#1
+                    0x54ffffc1, // b.ne yield
+                    0xd2800ba8, // mov x8,#93
+                    0xd2800000, // mov x0,#0
+                    0xd4000001, // exit(0)
+                ],
+                0,
+                control.clone(),
+            );
+            caller.cpu.set_x(19, 256);
+            let mut snapshot = syscall_snapshot();
+            let signals = trames_kernel::signal::Signals::default();
+            signals.io.scheduling.set_affinity(1 << slot);
+            signals.publish_policy(&trames_vfs::PidNamespace::default(), false);
+            snapshot.io_signals = signals.io.clone();
+            snapshot
+                .io_routes
+                .directory
+                .publish(&snapshot.io_signals, pid, pid, pid, 0, 0);
+            let vfs = trames_vfs::Vfs::default();
+            snapshot.exit_files = Some(vfs.file_table_owner());
+            caller.syscalls = Some(snapshot);
+            epoch.add(crate::run_queue::Job::new(caller, 1 << slot, slot, None));
+            pool.ensure(slot).unwrap();
+        }
+        for slot in 0..slots {
+            pool.launch(slot, epoch.clone()).unwrap();
+        }
+        for _ in 0..slots {
+            assert!(matches!(
+                pool.event_timeout(Duration::from_secs(5)).unwrap(),
+                Some(Event::EpochStopped(_))
+            ));
+        }
+        let results = epoch.drain();
+        assert_eq!(results.len(), slots);
+        for done in results {
+            assert_eq!(done.thread_exit, Some(0), "slots={slots} pid={} worker={} pc={:#x} x19={} calls={} assignments={} outcome={:?}", done.pid, done.worker, done.cpu.pc, done.cpu.x(19), done.syscalls, done.assignments, done.outcome);
+            assert_eq!(done.syscalls, 257);
+            assert_eq!(done.assignments, 1, "pid {} left its slot", done.pid);
+            assert_eq!(done.yields, 0, "no eligible guest competitor");
+            assert_eq!(done.worker, done.pid as usize - 1);
+        }
+    }
+}
+
+#[test]
 fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
     let mut memory = Memory::default();
     memory.map(0x1000, 3 * PAGE_SIZE, Permissions::RW).unwrap();

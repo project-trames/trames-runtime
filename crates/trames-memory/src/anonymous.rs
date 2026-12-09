@@ -29,6 +29,17 @@ pub(super) struct Store {
     account: Arc<Account>,
     native: Option<Mutex<NativeRanges>>,
 }
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(native) = &mut self.native {
+            // Teardown maintains lifetime hints without adding a whole-mm RSS
+            // query. Process accounting samples explicitly before destruction.
+            let native = native.get_mut().unwrap_or_else(|error| error.into_inner());
+            let bytes = native.ranges.values().map(|range| range.len()).sum();
+            self.account.note_native_retire(bytes);
+        }
+    }
+}
 fn store_shard(base: u64) -> usize {
     ((base >> 12) ^ (base >> 18)) as usize & 63
 }
@@ -293,7 +304,9 @@ impl Store {
                         })
                     });
             }
-            self.account.peak_bytes();
+            if self.account.note_native_retire(r.len()) {
+                self.account.peak_bytes();
+            }
             native.ranges.remove(&base);
             native.refused.insert(base);
             return Ok(None);
@@ -506,12 +519,12 @@ impl Anonymous {
                         .iter()
                         .any(|(_, r)| Arc::ptr_eq(&r.store, &change.store))
                     {
-                        // Observe hardware residency before the first native extent of
-                        // this mm disappears. Batched retirement samples the mm once.
-                        let account = Arc::as_ptr(&change.store.account);
-                        if sampled_account != Some(account) {
-                            change.store.account.peak_bytes();
-                            sampled_account = Some(account);
+                        let account = &change.store.account;
+                        if account.note_native_retire(len as usize)
+                            && sampled_account != Some(Arc::as_ptr(account))
+                        {
+                            account.peak_bytes();
+                            sampled_account = Some(Arc::as_ptr(account));
                         }
                         native.ranges.remove(&base);
                     }
@@ -1321,6 +1334,98 @@ mod native_tests {
         assert_eq!(memory.peak_resident_bytes(), native.len() + second.len());
         assert_eq!(group.current(), native.len() + second.len());
     }
+    #[test]
+    fn sparse_native_retirement_samples_capacity_without_quadratic_queries() {
+        sparse_native_retirement(false);
+    }
+
+    #[test]
+    fn bulk_sparse_native_retirement_samples_only_once() {
+        sparse_native_retirement(true);
+    }
+
+    fn sparse_native_retirement(bulk: bool) {
+        let mut memory = Memory::new(ADDRESS_LIMIT as usize);
+        let length = HARDWARE_MAPPING_CHUNK_SIZE;
+        let owners: Vec<_> = (0..128)
+            .map(|i| {
+                memory
+                    .map(0x200000 + i * length, length, Permissions::RW)
+                    .unwrap();
+                let native = Native::new();
+                native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+                native
+            })
+            .collect();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        memory.prepare_hardware().unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        for (i, owner) in owners.iter().enumerate() {
+            unsafe {
+                view.export_hardware_range(0x200000 + i as u64 * length, || Ok(owner.clone()))
+            }
+            .unwrap()
+            .unwrap();
+        }
+        drop(view);
+        memory.commit_parallel().unwrap();
+        if bulk {
+            memory
+                .unmap(0x200000, owners.len() as u64 * length)
+                .unwrap();
+            memory.commit_parallel().unwrap();
+        } else {
+            for i in 0..owners.len() {
+                memory.unmap(0x200000 + i as u64 * length, length).unwrap();
+                memory.commit_parallel().unwrap();
+            }
+        }
+        assert_eq!(memory.resident_bytes(), 0);
+        assert_eq!(
+            memory.peak_resident_bytes(),
+            owners.len() * PAGE_SIZE as usize
+        );
+        let queries: usize = owners
+            .iter()
+            .map(|owner| owner.queries.load(Ordering::Relaxed))
+            .sum();
+        assert!(
+            queries <= if bulk { owners.len() } else { 2 * owners.len() },
+            "sparse extents must not rescan every survivor: {queries}"
+        );
+    }
+
+    #[test]
+    fn last_native_extent_samples_unmap_but_not_unobserved_teardown() {
+        for unmap in [true, false] {
+            let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+            let native = Native::new();
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            unsafe { view.export_hardware_range(0x200000, || Ok(native.clone())) }
+                .unwrap()
+                .unwrap();
+            unsafe {
+                native.pointer().cast::<u64>().write(117);
+            }
+            native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+            drop(view);
+            memory.commit_parallel().unwrap();
+            if unmap {
+                memory.unmap(0x200000, HARDWARE_MAPPING_CHUNK_SIZE).unwrap();
+                memory.commit_parallel().unwrap();
+                assert_eq!(memory.peak_resident_bytes(), PAGE_SIZE as usize);
+                assert_eq!(memory.resident_bytes(), 0);
+            } else {
+                let queries = native.queries.load(Ordering::Relaxed);
+                drop(memory);
+                assert_eq!(native.queries.load(Ordering::Relaxed), queries);
+            }
+        }
+    }
+
     #[test]
     fn releasing_fully_resident_extents_does_not_rescan_all_survivors() {
         let mut memory = Memory::new(ADDRESS_LIMIT as usize);

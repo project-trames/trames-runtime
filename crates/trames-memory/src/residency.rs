@@ -40,7 +40,16 @@ struct Reclaimers {
     report: Option<std::sync::Weak<dyn crate::CgroupReclaim>>,
     groups: Vec<std::sync::Weak<crate::MemoryCgroup>>,
 }
-type NativeRanges = crate::cgroup_memory::NativeUsage;
+#[derive(Default)]
+struct NativeRanges {
+    usage: crate::cgroup_memory::NativeUsage,
+    // Extents still owned by this mm's anonymous stores. Query indexes may
+    // retain dead entries or transferred pages, so their capacity is not this
+    // lifetime count. Only admission/retirement changes these relaxed hints.
+    live_bytes: AtomicUsize,
+    changed_bytes: AtomicUsize,
+}
+const NATIVE_PEAK_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct Account {
     local: Arc<Budget>,
     peak: AtomicUsize,
@@ -119,11 +128,31 @@ impl Account {
     pub(super) fn peak_bytes(&self) -> usize {
         let ordinary = self.local.used.load(Ordering::Relaxed);
         let peak = self.peak.load(Ordering::Relaxed);
-        let native = self
-            .native
-            .get()
-            .and_then(|usage| usage.resident_bytes_above(peak.saturating_sub(ordinary)));
+        let native = self.native.get().and_then(|native| {
+            native.changed_bytes.store(0, Ordering::Relaxed);
+            native
+                .usage
+                .resident_bytes_above(peak.saturating_sub(ordinary))
+        });
         self.record_peak(ordinary.saturating_add(native.unwrap_or(0)))
+    }
+    /// Return whether this retirement batch should sample historical RSS.
+    /// Callers sample at most once per batch, before releasing its ranges.
+    /// Unobserved store destruction only updates these lifetime hints. Current
+    /// usage and quota queries continue using the original native usage index.
+    pub(super) fn note_native_retire(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let native = self.native.get().expect("registered native extent");
+        let live = native.live_bytes.fetch_sub(bytes, Ordering::Relaxed) - bytes;
+        let changed = native.changed_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        // A fixed stride still scans O(N²) survivors during a large sparse
+        // teardown. Charge each full scan against at least its live capacity:
+        // shrinking workloads sample geometrically, steady churn amortizes the
+        // scan over comparable admission/retirement work. Historical RSS is an
+        // accepted approximation; current and bounded usage stay unchanged.
+        live == 0 || changed >= NATIVE_PEAK_SAMPLE_BYTES.max(live)
     }
     pub(super) fn native_allowed(&self) -> bool {
         !CgroupMemoryTarget::active()
@@ -140,16 +169,23 @@ impl Account {
         range: &Arc<dyn crate::HardwareRange>,
     ) -> Arc<crate::cgroup_memory::NativeCharge> {
         let charge = crate::cgroup_memory::NativeCharge::new(range);
-        self.native
-            .get_or_init(Default::default)
-            .register(&charge, range.len());
+        let native = self.native.get_or_init(Default::default);
+        native.live_bytes.fetch_add(range.len(), Ordering::Relaxed);
+        native
+            .changed_bytes
+            .fetch_add(range.len(), Ordering::Relaxed);
+        native.usage.register(&charge, range.len());
         charge
     }
     fn has_native(&self) -> bool {
-        self.native.get().is_some_and(NativeRanges::has_live)
+        self.native
+            .get()
+            .is_some_and(|native| native.usage.has_live())
     }
     fn native_resident(&self) -> usize {
-        self.native.get().map_or(0, NativeRanges::resident_bytes)
+        self.native
+            .get()
+            .map_or(0, |native| native.usage.resident_bytes())
     }
     fn available(&self) -> usize {
         let local = self
@@ -755,7 +791,7 @@ impl Memory {
             }
         }
         if let Some(native) = self.account.native.get() {
-            native.clear();
+            native.usage.clear();
         }
         if let Some(value) = cgroup {
             self.account

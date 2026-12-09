@@ -47,10 +47,21 @@ pub(crate) fn execute_deferred<C: Cpu>(
 ) -> Step {
     use trames_memory::UserAbi;
     crate::profile::GuestAbi::with_user(memory, |memory| {
-        execute_user(job, memory, epoch, index, resumed_policy, result, Some(engine))
+        execute_user(
+            job,
+            memory,
+            epoch,
+            index,
+            resumed_policy,
+            result,
+            Some(engine),
+        )
     })
 }
-fn execution_state<C: Cpu>(cpu: &mut C, engine: &mut Option<&mut C::Engine>) -> trames_kernel::GuestState {
+fn execution_state<C: Cpu>(
+    cpu: &mut C,
+    engine: &mut Option<&mut C::Engine>,
+) -> trames_kernel::GuestState {
     match engine.as_deref_mut() {
         Some(engine) => crate::profile::execution_state(cpu, engine),
         None => cpu.architectural_state(),
@@ -111,7 +122,9 @@ fn execute_user<C: Cpu>(
                 if entry.action() == 0 {
                     if snapshot
                         .io_signals
-                        .trace_exit_stop(entry.fatal_signal(), || execution_state(&mut work.cpu, &mut engine))
+                        .trace_exit_stop(entry.fatal_signal(), || {
+                            execution_state(&mut work.cpu, &mut engine)
+                        })
                     {
                         job.seccomp_entry = Some(entry);
                         job.pending_cpu = Some(result);
@@ -1597,6 +1610,17 @@ fn execute_user<C: Cpu>(
                 if crate::profile::number(&work.cpu) == 124 {
                     work.trace.finish(&mut work.cpu, 0);
                     syscalls += 1;
+                    if !epoch.has_ready_for(index)
+                        && !work.control.stopped()
+                        && domain.is_none_or(|domain| !domain.interrupted())
+                        && !snapshot.io_signals.trace_single_step()
+                    {
+                        // Keep this assignment and its timer. The next worker
+                        // iteration still checks signals and memory policy before
+                        // reentering the CPU; no queue lock or task move is needed.
+                        std::thread::yield_now();
+                        break 'entry None;
+                    }
                     yielded = true;
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                 }
