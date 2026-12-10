@@ -5,13 +5,16 @@
 mod access;
 pub(super) mod anonymous;
 mod commit;
+mod edit;
 use commit::prepare_frame;
+pub use edit::AnonymousEdit;
 #[cfg(test)]
 mod exclusive;
 mod hardware;
 pub use hardware::HardwareMappingReset;
 #[cfg(test)]
 mod layout_tests;
+mod mapping;
 mod native;
 #[cfg(feature = "native-code")]
 mod native_shared;
@@ -480,10 +483,11 @@ pub(super) struct Snapshot {
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
     dirty_pages: Arc<[AtomicU64]>,
-    reservations: BTreeMap<u64, u64>,
+    reservations: parking_lot::RwLock<BTreeMap<u64, u64>>,
     code_epoch: Arc<AtomicU64>,
     users: Arc<Users>,
     tlb_epoch: AtomicU64,
+    mapping: mapping::Publication,
     tlbs: parking_lot::Mutex<Vec<translation::Retired>>,
     fast_reads: bool,
     striped_tlb_epoch: AtomicU64,
@@ -562,6 +566,7 @@ pub struct View {
     publication: Option<Arc<layout::Publication>>,
     translations: translation::Table,
     cached_tlb_epoch: u64,
+    mapping_actor: Arc<AtomicU64>,
     mmu_cache: mmu::Cache,
     hardware_chunks: [Cell<(u64, u64)>; 16],
     private_mode: PrivateMode,
@@ -570,6 +575,9 @@ pub struct View {
     raw_writes: std::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
     read_leases: std::cell::RefCell<BTreeMap<usize, Box<ReadLease>>>,
     interpreter_scope: Option<crate::InterpreterScope>,
+    // Cold borrowed metadata survives row collisions until the mutable scope
+    // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
+    scoped_frames: std::cell::RefCell<std::collections::HashMap<usize, Arc<Frame>>>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
@@ -589,7 +597,11 @@ impl Clone for View {
 impl Drop for View {
     fn drop(&mut self) {
         self.retire_raw_writes();
+        self.scoped_frames.get_mut().clear();
         self.retire_tlb();
+        self.mapping_actor.store(u64::MAX, Ordering::Release);
+        self.snapshot.mapping.unregister(&self.mapping_actor);
+        self.snapshot.mapping.reclaim();
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
                 idle.notify_atomic();
@@ -610,13 +622,15 @@ impl View {
         nodes: vma_policy::NodePolicies,
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
-        let cached_tlb_epoch = snapshot.tlb_epoch.load(Ordering::Relaxed);
+        let mapping_actor = snapshot.mapping.register(&snapshot.tlb_epoch);
+        let cached_tlb_epoch = mapping_actor.load(Ordering::Relaxed);
         let translations = snapshot.take_tlb();
         Self {
             snapshot,
             nodes,
             publication,
             cached_tlb_epoch,
+            mapping_actor,
             mmu_cache: mmu::Cache::default(),
             hardware_chunks: std::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
@@ -625,6 +639,7 @@ impl View {
             raw_writes: Default::default(),
             read_leases: Default::default(),
             interpreter_scope: None,
+            scoped_frames: Default::default(),
             translations,
         }
     }
@@ -760,6 +775,7 @@ impl View {
         if let Some(epoch) = reset_epoch {
             for view in views.iter_mut() {
                 view.cached_tlb_epoch = epoch;
+                view.mapping_actor.store(epoch, Ordering::Release);
             }
         }
         let mode = if views.len() == 1 {

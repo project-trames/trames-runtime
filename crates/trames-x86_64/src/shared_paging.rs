@@ -9,18 +9,18 @@
 //! withdrawal advance a generation; their old owners survive until the transport
 //! proves every possible user has flushed or stopped with mandatory preentry
 //! invalidation. This is an amd64 MMU implementation, not an ARM BBM protocol.
-use crate::paging::{BLOCK_SIZE, MapError, PAGE_SIZE, TablePage};
+use crate::paging::{MapError, TablePage, BLOCK_SIZE, PAGE_SIZE};
 use parking_lot::{Mutex, MutexGuard};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 use trames_execution::{GuestAbi, X86_64Abi};
-use trames_memory::{Access, HardwarePageInfo, HardwareRange, HardwareStorage, parallel::View};
+use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
 const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;
 const LARGE: u64 = 1 << 7;
@@ -342,6 +342,52 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     .sum::<usize>()
             })
             .sum()
+    }
+    /// Withdraw a live metadata interval with the mm's export/install writer
+    /// held. Tiny edits touch only their chunks; enormous holes inspect only
+    /// the bounded shard directories, never every virtual 2 MiB address.
+    pub fn invalidate_range<E>(
+        &self,
+        range: Range<u64>,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<usize, MapError<E>> {
+        address(range.start)?;
+        if range.end > X86_64Abi::ADDRESS_LIMIT || !range.end.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::VirtualAddress(range.end));
+        }
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let first = range.start >> 21;
+        let last = (range.end - 1) >> 21;
+        let mut removed = 0;
+        if last - first < SHARDS as u64 {
+            for key in first..=last {
+                removed += self
+                    .lock(key * BLOCK_SIZE)
+                    .invalidate(range.clone(), &mut alloc)?;
+            }
+        } else {
+            for mutex in &self.shards {
+                let mut shard = mutex.lock();
+                let keys: Vec<_> = shard
+                    .chunks
+                    .keys()
+                    .copied()
+                    .filter(|key| *key >= first && *key <= last)
+                    .collect();
+                for key in keys {
+                    let mut chunk = ChunkGuard {
+                        tables: self,
+                        shard,
+                        key,
+                    };
+                    removed += chunk.invalidate(range.clone(), &mut alloc)?;
+                    shard = chunk.shard;
+                }
+            }
+        }
+        Ok(removed)
     }
     /// Once per mm at the original joined preparation boundary. None denotes
     /// expired history/COW. No bytes are populated, charged or borrowed here.
@@ -768,9 +814,9 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
 mod tests {
     use super::*;
     use std::{
-        alloc::{Layout, alloc_zeroed, dealloc},
+        alloc::{alloc_zeroed, dealloc, Layout},
         ptr::NonNull,
-        sync::{Barrier, Weak, atomic::AtomicUsize},
+        sync::{atomic::AtomicUsize, Barrier, Weak},
         time::Duration,
     };
     use trames_memory::Permissions;
@@ -884,6 +930,43 @@ mod tests {
         }
     }
     #[test]
+    fn live_sparse_invalidation_skips_virtual_holes_and_retains_owners_until_flush() {
+        let pool = Pool::new();
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let ram = Ram::new(0x1000_0000, 4096);
+        let owner = Arc::downgrade(&ram);
+        for va in [0x4000, 1 << 44] {
+            tables
+                .lock(va)
+                .map_4k(va, ram.clone(), info(true), || pool.page())
+                .unwrap();
+        }
+        drop(ram);
+        assert_eq!(
+            tables
+                .invalidate_range(0..X86_64Abi::ADDRESS_LIMIT, || -> Result<Page, &str> {
+                    panic!("whole-chunk withdrawal does not allocate")
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(tables.mapped_pages(), 0);
+        assert!(owner.upgrade().is_some());
+        let generation = tables.tlb_generation();
+        assert_eq!(
+            tables
+                .invalidate_range(0..X86_64Abi::ADDRESS_LIMIT, || pool.page())
+                .unwrap(),
+            0
+        );
+        assert_eq!(tables.tlb_generation(), generation);
+        // SAFETY: metadata-only fake walkers; no native CPU ever used these tables.
+        unsafe {
+            tables.reclaim_up_to(generation);
+        }
+        assert!(owner.upgrade().is_none());
+    }
+    #[test]
     fn twenty_same_page_faults_admit_once_and_preserve_private_monitor() {
         let pool = Pool::new();
         let tables = SharedTables::<Page>::new(36).unwrap();
@@ -966,12 +1049,10 @@ mod tests {
             tables.reclaim_up_to(tables.tlb_generation());
         }
         assert_eq!(tables.retired_count(), 0);
-        assert!(
-            tables
-                .shards
-                .iter()
-                .all(|shard| shard.lock().chunks.is_empty())
-        );
+        assert!(tables
+            .shards
+            .iter()
+            .all(|shard| shard.lock().chunks.is_empty()));
     }
 
     #[test]
@@ -1083,14 +1164,12 @@ mod tests {
         let tables = SharedTables::<Page>::new(36).unwrap();
         let pool = Pool::new();
         let ram = Ram::new(0x1000_0000, 4096);
-        assert!(
-            tables
-                .lock(0)
-                .map_4k(0, ram.clone(), info(false), || Err::<Page, _>(
-                    "out of pages"
-                ))
-                .is_err()
-        );
+        assert!(tables
+            .lock(0)
+            .map_4k(0, ram.clone(), info(false), || Err::<Page, _>(
+                "out of pages"
+            ))
+            .is_err());
         assert_eq!(tables.mapped_pages(), 0);
         assert!(!tables.lock(0).satisfies(0, Access::Read));
         let last = X86_64Abi::ADDRESS_LIMIT - PAGE_SIZE;
@@ -1098,16 +1177,14 @@ mod tests {
             .lock(last)
             .map_4k(last, ram, info(false), || pool.page())
             .unwrap();
-        assert!(
-            tables
-                .lock(last)
-                .map_2m(
-                    last & !(BLOCK_SIZE - 1),
-                    Ram::new(0x2000_0000, BLOCK_SIZE as usize),
-                    || pool.page()
-                )
-                .is_err()
-        );
+        assert!(tables
+            .lock(last)
+            .map_2m(
+                last & !(BLOCK_SIZE - 1),
+                Ram::new(0x2000_0000, BLOCK_SIZE as usize),
+                || pool.page()
+            )
+            .is_err());
         let mut root = pool.page().unwrap();
         let mut version = 0;
         unsafe {
@@ -1154,11 +1231,9 @@ mod tests {
         assert_eq!(stats.examined, 32);
         assert_eq!(tables.mapped_pages(), 32);
         assert!(tables.lock(BLOCK_SIZE).satisfies(BLOCK_SIZE, Access::Read));
-        assert!(
-            !tables
-                .lock(BLOCK_SIZE + 16 * PAGE_SIZE)
-                .satisfies(BLOCK_SIZE + 16 * PAGE_SIZE, Access::Read)
-        );
+        assert!(!tables
+            .lock(BLOCK_SIZE + 16 * PAGE_SIZE)
+            .satisfies(BLOCK_SIZE + 16 * PAGE_SIZE, Access::Read));
         unsafe {
             tables.reclaim_up_to(tables.tlb_generation());
         }

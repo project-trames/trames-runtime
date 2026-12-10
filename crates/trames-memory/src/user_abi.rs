@@ -121,6 +121,7 @@ impl<M: UserMemoryAccess> UserMemoryAccess for X86_64UserMemory<'_, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
+    fn refresh_mappings(&mut self) { self.memory.refresh_mappings(); }
     #[inline(always)]
     fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
         Self::range(address, len)

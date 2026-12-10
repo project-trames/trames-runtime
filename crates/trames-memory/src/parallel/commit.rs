@@ -597,6 +597,7 @@ impl Memory {
             ic_epoch: self.ic_epoch.clone(),
             va_limit: self.va_limit(),
             tlb_epoch: AtomicU64::new(0),
+            mapping: Default::default(),
             tlbs: parking_lot::Mutex::new(Vec::new()),
             fast_reads: crate::acceleration::fast_paths(),
             striped_tlb_epoch: AtomicU64::new(u64::MAX),
@@ -657,7 +658,7 @@ impl Memory {
                     |c| c.snapshot.dirty_pages.clone(),
                 ),
             frames,
-            reservations: self.reservations.clone(),
+            reservations: parking_lot::RwLock::new(self.reservations.clone()),
             code_epoch: registry.code_epoch.clone(),
             users: self.parallel_users.clone(),
         };

@@ -189,6 +189,10 @@ unsafe fn page_span<M: CpuMemory + ?Sized, const DIRECT: bool>(
 }
 
 pub trait CpuMemory {
+    /// Begin a new CPU/native syscall access scope after ending all borrowed
+    /// capabilities. Frozen worker Views consume pending mapping publications;
+    /// original owners and providers without live edits have nothing to do.
+    fn refresh_mappings(&mut self) {}
     /// Automatic guest VA placement bound, used at cold ABI boundaries such as
     /// signal return. Custom providers retain the full architectural layout.
     fn guest_va_limit(&self) -> u64 {

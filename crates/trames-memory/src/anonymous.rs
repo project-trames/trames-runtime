@@ -400,7 +400,7 @@ pub(super) struct Range {
 }
 #[derive(Clone, Default)]
 pub(super) struct Anonymous {
-    pub live: Arc<crate::parallel::anonymous::Additions>,
+    pub live: Arc<crate::parallel::anonymous::Index>,
     pub ranges: BTreeMap<u64, Range>,
 }
 impl Anonymous {

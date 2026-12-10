@@ -337,7 +337,7 @@ impl View {
         } else if let Some(&i) = self.snapshot.pages.get(&address) {
             &self.snapshot.frames[i]
         } else {
-            self.snapshot.anonymous.retained(address)?
+            self.pin_frame(self.snapshot.anonymous.retained(address)?)
         };
         let retained = Self::retained_frame(frame)?;
         self.remember_hardware_frame(address, frame);
@@ -428,6 +428,7 @@ impl View {
                     back,
                     permissions,
                     &mut |base, frame| {
+                        let frame = self.pin_frame(frame);
                         let Some((owner, info)) = Self::retained_frame(frame) else {
                             return false;
                         };
@@ -469,10 +470,12 @@ impl View {
         let frame = if let Some(frame) = self.cached_hardware_frame(token.base) {
             frame
         } else if token.root == usize::MAX {
-            self.snapshot
-                .anonymous
-                .metadata(token.base)?
-                .ok_or(MemoryError::InvalidRange)?
+            self.pin_frame(
+                self.snapshot
+                    .anonymous
+                    .metadata(token.base)?
+                    .ok_or(MemoryError::InvalidRange)?,
+            )
         } else {
             let position = self
                 .snapshot
@@ -554,10 +557,12 @@ impl View {
         } else if let Some(&i) = self.snapshot.pages.get(&address) {
             &self.snapshot.frames[i]
         } else {
-            self.snapshot
-                .anonymous
-                .metadata(address)?
-                .ok_or(MemoryError::Unmapped(address))?
+            self.pin_frame(
+                self.snapshot
+                    .anonymous
+                    .metadata(address)?
+                    .ok_or(MemoryError::Unmapped(address))?,
+            )
         };
         let info = Self::hardware_info(frame)?;
         self.remember_hardware_frame(address, frame);

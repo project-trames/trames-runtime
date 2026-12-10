@@ -29,6 +29,7 @@ pub(crate) fn execute<C: Cpu>(
     result: SliceOutcome,
 ) -> Step {
     use trames_memory::UserAbi;
+    memory.refresh_mappings();
     crate::profile::GuestAbi::with_user(memory, |memory| {
         execute_user(job, memory, epoch, index, resumed_policy, result, None)
     })
@@ -46,6 +47,7 @@ pub(crate) fn execute_deferred<C: Cpu>(
     engine: &mut C::Engine,
 ) -> Step {
     use trames_memory::UserAbi;
+    memory.refresh_mappings();
     crate::profile::GuestAbi::with_user(memory, |memory| {
         execute_user(
             job,
@@ -1880,6 +1882,38 @@ fn execute_user<C: Cpu>(
                     }
                 }
             }
+            if !C::EXACT_INSTRUCTIONS
+                && epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
+                && snapshot.seccomp.mode() == 0
+                && matches!(crate::profile::number(&work.cpu), 215 | 226 | 233)
+            {
+                let number = crate::profile::number(&work.cpu);
+                let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                if number != 233 || args[2] as u32 == 4 {
+                    let task = work.task.as_ref().expect("original local mapping task");
+                    let began = Instant::now();
+                    match crate::process::lifecycle::mapping::concurrent(
+                        task, work.pid, number, args, &epoch.as_ref().unwrap().io_target,
+                    ) {
+                        Ok(None) => {},
+                        Ok(Some(value)) => {
+                            let elapsed = began.elapsed();
+                            job.stats.live_mapping_edits += 1;
+                            job.stats.live_mapping_time += elapsed;
+                            if snapshot.profile { syscall_time += elapsed; }
+                            work.trace.finish(&mut work.cpu, value);
+                            syscalls += 1;
+                            break 'entry None;
+                        }
+                        Err(wait) => {
+                            job.seccomp_entry = Some(snapshot.seccomp.entry_cpu(&work.cpu));
+                            job.pending_cpu = Some(result);
+                            parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        }
+                    }
+                }
+            }
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
                 && snapshot.seccomp.mode() == 0
                 && matches!(crate::profile::number(&work.cpu), 222 | 226)
@@ -1910,16 +1944,13 @@ fn execute_user<C: Cpu>(
                             )
                         };
                         match attempt {
-                            Ok(None) => {
-                                vm_checkpoint = true;
-                                break 'entry Some(result);
-                            }
+                            Ok(None) => {}
                             Ok(Some(value)) => {
                                 let elapsed = began.elapsed();
                                 if number == 222 {
                                     job.stats.additive_mmaps += 1;
                                 }
-                                job.stats.additive_time += elapsed;
+                                job.stats.live_mapping_time += elapsed;
                                 if snapshot.profile {
                                     syscall_time += elapsed;
                                 }
@@ -1935,7 +1966,7 @@ fn execute_user<C: Cpu>(
                             }
                         }
                     }
-                    unreachable!("local VM execution requires original task custody");
+                    if work.task.is_none() { unreachable!("local VM execution requires original task custody"); }
                 }
             }
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)

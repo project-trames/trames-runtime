@@ -1,6 +1,9 @@
-# Shared hardware user tables — v6 Stage 1
+# Shared hardware user tables and mapping publication
 
-Status: implementation under validation; no Stage 1 performance acceptance yet.
+Stage 1 passed correctness validation; its performance gates remain partially
+failed. See [the Stage 1 measurements](../validation/whpx-v6-stage1-20261211.md).
+Stage 2 below passed affected correctness checks; performance acceptance remains
+partial. See [its measurements and latency scope](../validation/whpx-v6-stage2-20261211.md).
 
 The Windows amd64 transport owns one `SharedSpace` per original Memory.
 Fork clears execution_state; CLONE_VM and frozen execution Views share it.
@@ -52,6 +55,58 @@ visible. The common private-RAM path sets the existing dirty bit without locking
 a publication collection. Shared providers conservatively publish the mm's
 registered writable memberships at exit.
 
-Stages 2–4 are not implemented by this change: concurrent destructive metadata
-edits, interpreter interval invalidation and HVF shared TTBR0 require their own
-validation and memory-lifetime proofs.
+## Concurrent anonymous edits — Stage 2
+
+Frozen anonymous VMAs and additive publications now use one execution index.
+The original Memory remains the Linux VMA authority; live edits reuse its
+ordinary validation and mutation rather than implementing a second Linux ABI.
+Only published anonymous ranges qualify. Explicit descriptors (including pins
+and small eagerly materialized mappings), executable mappings, userfault,
+pending cleanup, placement-changing NUMA unmaps and surviving older execution
+generations retain the original joined checkpoint.
+
+A per-mm RW gate spans a failed hardware lookup, export and PTE installation.
+Metadata edits take its writer. Guest instructions take neither side. The index
+has its own read custody through cold Frame creation; its writer excludes a late
+old Frame being inserted after the retirement set is collected. Readers of
+different chunks remain concurrent, with the existing 64 hardware shards.
+
+The writer changes the original VMA metadata, replaces the affected index
+neighborhood and withdraws affected hardware PTEs before releasing the gate.
+It always publishes a software mapping epoch and bounded eight-entry interval
+history. No removed Present PTE means no cancel or native TLB handshake.
+Otherwise the original VP interrupts request a same-CR3 flush. The initiator
+waits after releasing the mapping gate; peers resume their own guest without
+returning Views or taking scheduler queue custody. A peer that detached its old
+root and left the mm registry also qualifies, even if it is now running another
+mm. Hardware owners retire only behind this flush/reentry proof.
+The TLB-only handler does not scan software caches or reclaim Runtime Frames;
+those scopes consume their epoch on the next host access or failed PTE export.
+
+Software metadata has an additional ownership obligation: native functions and
+kernel copies can retain Frame pointers while the VP is stopped. Anonymous
+lookups return owning Arcs; no raw Range reference escapes the live index.
+Software TLB rows hold the exact anonymous Frame they name. A row replacement
+moves its old owner into the View's current borrow scope, so a safe `&Frame`
+borrow survives collisions until the next mutable scope boundary. Ordinary
+loads/stores retain their existing row access; these owners change only on cold
+lookup, row replacement and scope retirement.
+
+Active scopes acknowledge `Snapshot::tlb_epoch` after invalidating affected
+rows, ending old raw write grants and revoking dormant interpreter loans.
+History overflow clears the table. Joined epoch changes release stale spare-row
+owners before reclaiming quota. Instruction/data access scopes begin at CPU,
+syscall and native boundaries, including assignment reentry. Parking a worker
+ends its scope and removes it from the retirement quorum. Its dormant rows keep
+only their own exact Frames; a futex/I/O waiter cannot pin the whole process's
+retirement queue. Reentry consumes the interval history before guest accesses.
+
+Hardware and software acknowledgement are separate lifetime proofs. A stopped
+native VP behind a mandatory flush does not prove that a host native function
+has ended its Frame borrow. Conversely a software epoch acknowledgement does
+not invalidate a hardware TLB. Shared table retirement and Runtime Frame
+retirement retain their owners until their respective proofs hold.
+
+Stage 3 must still enable and validate concurrent edits for software engines,
+including their instruction poll and native continuation boundaries. HVF shared
+TTBR0, ARM BBM and the ETW-led Stage 4 work remain outstanding.

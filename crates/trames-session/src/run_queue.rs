@@ -729,7 +729,8 @@ pub(super) struct Stats {
     pub futex_requeues: u64,
     pub serviced_syscalls: u64,
     pub additive_mmaps: u64,
-    pub additive_time: Duration,
+    pub live_mapping_edits: u64,
+    pub live_mapping_time: Duration,
     pub service_wait: Duration,
     pub syscall_time: Duration,
     pub native: trames_accel::native::Metrics,
@@ -765,7 +766,8 @@ impl<C: Cpu> Done<C> {
             futex_requeues: std::mem::take(&mut self.futex_requeues),
             serviced_syscalls: std::mem::take(&mut self.serviced_syscalls),
             additive_mmaps: std::mem::take(&mut self.additive_mmaps),
-            additive_time: std::mem::take(&mut self.additive_time),
+            live_mapping_edits: std::mem::take(&mut self.live_mapping_edits),
+            live_mapping_time: std::mem::take(&mut self.live_mapping_time),
             service_wait: std::mem::take(&mut self.service_wait),
             syscall_time: std::mem::take(&mut self.syscall_time),
             native: std::mem::take(&mut self.native),
@@ -808,7 +810,8 @@ impl Stats {
         self.futex_requeues += other.futex_requeues;
         self.serviced_syscalls += other.serviced_syscalls;
         self.additive_mmaps += other.additive_mmaps;
-        self.additive_time += other.additive_time;
+        self.live_mapping_edits += other.live_mapping_edits;
+        self.live_mapping_time += other.live_mapping_time;
         self.service_wait += other.service_wait;
         self.syscall_time += other.syscall_time;
         self.assignments += other.assignments;
@@ -1271,7 +1274,8 @@ impl Stats {
             futex_requeues: self.futex_requeues,
             serviced_syscalls: self.serviced_syscalls,
             additive_mmaps: self.additive_mmaps,
-            additive_time: self.additive_time,
+            live_mapping_edits: self.live_mapping_edits,
+            live_mapping_time: self.live_mapping_time,
             service_wait: self.service_wait,
             syscall_time: self.syscall_time,
             native: self.native,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Frozen anonymous ranges with metadata allocated only for reached pages.
+//! Concurrent anonymous VMA index; metadata exists only for reached pages.
 use super::*;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicBool;
@@ -10,6 +10,7 @@ fn shard(base: u64) -> usize {
     ((base >> 12) ^ (base >> 18)) as usize & 63
 }
 
+#[derive(Clone)]
 struct Range {
     end: u64,
     permissions: Permissions,
@@ -18,8 +19,7 @@ struct Range {
     pages: Arc<FrameCache>,
 }
 pub(crate) struct Anonymous {
-    live: Arc<Additions>,
-    ranges: BTreeMap<u64, Range>,
+    live: Arc<Index>,
     code_epoch: Arc<AtomicU64>,
     hardware: bool,
     pub(super) native_allowed: bool,
@@ -34,15 +34,17 @@ pub(crate) struct Anonymous {
     #[cfg(feature = "native-code")]
     cpu: mmu::Lazy,
 }
-/// Insert-only range publication. Heap Range/Frame addresses stay owned
-/// until every Snapshot using this generation retires. There is no removal,
-/// permission edit or frame-cache pruning through this shared index.
+/// One execution index for frozen and subsequently published anonymous VMAs.
+/// Destructive live edits use gate.write(); failed translations/export/install
+/// use gate.read(). Published Range/Frame addresses retire through the Snapshot
+/// mapping epochs, independently of hardware TLB retirement.
 #[derive(Default)]
-pub(crate) struct Additions {
+pub(crate) struct Index {
     ranges: RwLock<BTreeMap<u64, Arc<Range>>>,
     non_empty: AtomicBool,
+    pub(super) gate: RwLock<()>,
 }
-impl Additions {
+impl Index {
     pub(crate) fn publish(&self, base: u64, source: &crate::anonymous::Range) {
         let range = Arc::new(Anonymous::freeze_range(source, None));
         let mut ranges = self.ranges.write();
@@ -53,19 +55,16 @@ impl Additions {
         drop(ranges);
         self.non_empty.store(true, Ordering::Release);
     }
-    fn range_entry(&self, address: u64) -> Option<(u64, &Range)> {
+    fn range_entry(&self, address: u64) -> Option<(u64, Arc<Range>)> {
         if !self.non_empty.load(Ordering::Acquire) {
             return None;
         }
         let ranges = self.ranges.read();
-        let (&base, range) = ranges
+        ranges
             .range(..=address)
             .next_back()
-            .filter(|(_, r)| address < r.end)?;
-        let pointer = Arc::as_ptr(range);
-        // SAFETY: this insert-only owner outlives the borrow. Inserts never
-        // move/remove heap allocations; no mutable Range/Frame reference exists.
-        Some((base, unsafe { &*pointer }))
+            .filter(|(_, r)| address < r.end)
+            .map(|(&base, range)| (base, range.clone()))
     }
     fn overlaps(&self, start: u64, end: u64) -> bool {
         if !self.non_empty.load(Ordering::Acquire) {
@@ -80,6 +79,103 @@ impl Additions {
     }
 }
 impl Anonymous {
+    pub(super) fn index(&self) -> &Arc<Index> {
+        &self.live
+    }
+
+    pub(super) fn published_changes(
+        &self,
+        source: &crate::anonymous::Anonymous,
+        changes: &[std::ops::Range<u64>],
+    ) -> bool {
+        changes.iter().all(|change| {
+            source
+                .overlapping(change.start, change.end)
+                .into_iter()
+                .all(|(base, range)| {
+                    let mut at = base.max(change.start);
+                    let end = range.end.min(change.end);
+                    while at < end {
+                        let Some(old) = self.range(at) else {
+                            return false;
+                        };
+                        if !Arc::ptr_eq(&old.store, &range.store)
+                            || old.permissions != range.page.permissions
+                            || old.code_revision != range.page.instruction_revision
+                        {
+                            return false;
+                        }
+                        at = end.min(old.end);
+                    }
+                    true
+                })
+        })
+    }
+
+    /// Writer held; replace only the affected VMA neighborhood. No tombstone
+    /// overlay and no second lookup domain: additive and destructive edits both
+    /// publish directly into this execution index.
+    pub(super) fn replace_live(
+        &self,
+        current: &crate::anonymous::Anonymous,
+        start: u64,
+        end: u64,
+    ) -> Vec<mapping::Owner> {
+        let mut lo = start;
+        let mut hi = end;
+        loop {
+            let previous = (lo, hi);
+            for (base, range) in self.overlapping(lo, hi) {
+                lo = lo.min(base);
+                hi = hi.max(range.end);
+            }
+            for (base, range) in current.overlapping(lo, hi) {
+                lo = lo.min(base);
+                hi = hi.max(range.end);
+            }
+            if previous == (lo, hi) {
+                break;
+            }
+        }
+        let previous = self.overlapping(lo, hi);
+        // Keep cache publication and index replacement in the same custody.
+        // A host/native Frame miss holds the read side through its insertion;
+        // no late old Frame can appear after the retirement set was collected.
+        let mut ranges = self.live.ranges.write();
+        let mut retired: Vec<mapping::Owner> = Vec::new();
+        let mut caches = BTreeSet::new();
+        for (_, range) in &previous {
+            if !caches.insert(Arc::as_ptr(&range.pages)) {
+                continue;
+            }
+            for shard in range.pages.iter() {
+                let mut frames = shard.write();
+                let addresses: Vec<_> = frames.range(start..end).map(|(&base, _)| base).collect();
+                for base in addresses {
+                    retired.push(frames.remove(&base).unwrap());
+                }
+            }
+        }
+        let replacements: Vec<_> = current
+            .overlapping(lo, hi)
+            .into_iter()
+            .map(|(base, range)| {
+                let old = previous
+                    .iter()
+                    .find(|(a, r)| *a <= base && base < r.end)
+                    .map(|(_, r)| r.as_ref());
+                (base, Arc::new(Self::freeze_range(range, old)))
+            })
+            .collect();
+        for (base, _) in previous {
+            retired.push(ranges.remove(&base).expect("original live range"));
+        }
+        ranges.extend(replacements);
+        self.live
+            .non_empty
+            .store(!ranges.is_empty(), Ordering::Release);
+        retired
+    }
     pub(super) fn frame_generation(&self) -> u64 {
         self.frame_generation.load(Ordering::Relaxed)
     }
@@ -132,9 +228,6 @@ impl Anonymous {
                 }
             }
         };
-        for item in self.ranges.values() {
-            range(item);
-        }
         for item in self.live.ranges.read().values() {
             range(item);
         }
@@ -148,15 +241,11 @@ impl Anonymous {
             .page(frame.base, frame.bytes.mutable()?, frame.permissions)
     }
     pub(super) fn mapped_at_or_after(&self, address: u64) -> bool {
-        self.ranges
+        self.live
+            .ranges
+            .read()
             .last_key_value()
-            .is_some_and(|(_, range)| address < range.end)
-            || self
-                .live
-                .ranges
-                .read()
-                .last_key_value()
-                .is_some_and(|(_, range)| address < range.end)
+            .is_some_and(|(_, r)| address < r.end)
     }
     fn freeze_range(source: &crate::anonymous::Range, previous: Option<&Range>) -> Range {
         #[cfg(test)]
@@ -182,7 +271,7 @@ impl Anonymous {
         }
     }
     pub(super) fn freeze(
-        memory: &Memory,
+        memory: &mut Memory,
         epoch: Arc<AtomicU64>,
         hardware: bool,
         _mmu: &mmu::Pool,
@@ -191,16 +280,23 @@ impl Anonymous {
             .anonymous
             .ranges
             .iter()
-            .map(|(&base, r)| (base, Self::freeze_range(r, None)))
+            .map(|(&base, r)| (base, Arc::new(Self::freeze_range(r, None))))
             .collect();
         let executable_ranges = ranges.values().filter(|r| r.permissions.execute).count();
+        // A full publication creates a new index; retained earlier Snapshots
+        // keep their own mapping generation. Incremental joined refresh below
+        // reuses unchanged caches instead.
+        memory.anonymous.live = Arc::new(Index {
+            non_empty: AtomicBool::new(!ranges.is_empty()),
+            ranges: RwLock::new(ranges),
+            gate: RwLock::new(()),
+        });
         Self {
             mmu: _mmu.clone(),
             space: memory.identity,
             #[cfg(feature = "native-code")]
             cpu: mmu::Lazy::default(),
             live: memory.anonymous.live.clone(),
-            ranges,
             executable_ranges,
             code_epoch: epoch,
             hardware,
@@ -211,14 +307,15 @@ impl Anonymous {
             chunks: RwLock::new(BTreeMap::new()),
         }
     }
-    fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, &Range)> {
+    fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, Arc<Range>)> {
+        let ranges = self.live.ranges.read();
         let mut out = Vec::new();
-        if let Some((&base, r)) = self.ranges.range(..start).next_back() {
+        if let Some((&base, r)) = ranges.range(..start).next_back() {
             if r.end > start {
-                out.push((base, r));
+                out.push((base, r.clone()));
             }
         }
-        out.extend(self.ranges.range(start..end).map(|(&base, r)| (base, r)));
+        out.extend(ranges.range(start..end).map(|(&base, r)| (base, r.clone())));
         out
     }
     // No current Snapshot View is live. Other generations retain their own
@@ -234,7 +331,23 @@ impl Anonymous {
         self.prune_against(current, changes);
         #[cfg(feature = "native-code")]
         self.cpu.prune();
-        self.live = current.live.clone();
+        if !Arc::ptr_eq(&self.live, &current.live) {
+            // This is the original unique, joined refresh only. Old generation
+            // owners remain independent; additive entries already in the new
+            // index win until the affected windows are reconciled below.
+            let old = self.live.ranges.read();
+            let mut next = current.live.ranges.write();
+            for (&base, range) in old.iter() {
+                next.entry(base).or_insert_with(|| range.clone());
+            }
+            current
+                .live
+                .non_empty
+                .store(!next.is_empty(), Ordering::Release);
+            drop(next);
+            drop(old);
+            self.live = current.live.clone();
+        }
         let mut windows: Vec<std::ops::Range<u64>> = Vec::new();
         for change in changes {
             if windows
@@ -274,21 +387,29 @@ impl Anonymous {
             let replacements: Vec<_> = current
                 .overlapping(window.start, window.end)
                 .into_iter()
-                .map(|(base, r)| (base, Self::freeze_range(r, self.base_range(base))))
+                .map(|(base, r)| {
+                    (
+                        base,
+                        Arc::new(Self::freeze_range(r, self.base_range(base).as_deref())),
+                    )
+                })
                 .collect();
-            let keys: Vec<_> = self
-                .ranges
+            let mut ranges = self.live.ranges.write();
+            let keys: Vec<_> = ranges
                 .range(window.clone())
                 .map(|(&base, _)| base)
                 .collect();
             for base in keys {
                 self.executable_ranges -=
-                    usize::from(self.ranges.remove(&base).unwrap().permissions.execute);
+                    usize::from(ranges.remove(&base).unwrap().permissions.execute);
             }
             for (base, r) in replacements {
                 self.executable_ranges += usize::from(r.permissions.execute);
-                self.ranges.insert(base, r);
+                ranges.insert(base, r);
             }
+            self.live
+                .non_empty
+                .store(!ranges.is_empty(), Ordering::Release);
         }
     }
     pub(super) fn hardware_block_range(
@@ -393,43 +514,23 @@ impl Anonymous {
             }
         }
     }
-    fn base_range(&self, address: u64) -> Option<&Range> {
-        self.ranges
-            .range(..=address)
-            .next_back()
-            .filter(|(_, r)| address < r.end)
-            .map(|(_, r)| r)
+    fn base_range(&self, address: u64) -> Option<Arc<Range>> {
+        self.range(address)
     }
-    fn range_entry(&self, address: u64) -> Option<(u64, &Range)> {
-        self.ranges
-            .range(..=address)
-            .next_back()
-            .filter(|(_, r)| address < r.end)
-            .map(|(&base, r)| (base, r))
-            .or_else(|| self.live.range_entry(address))
+    fn range_entry(&self, address: u64) -> Option<(u64, Arc<Range>)> {
+        self.live.range_entry(address)
     }
-    fn range(&self, address: u64) -> Option<&Range> {
+    fn range(&self, address: u64) -> Option<Arc<Range>> {
         self.range_entry(address).map(|(_, r)| r)
     }
     pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<std::ops::Range<u64>> {
-        let current = self
-            .ranges
+        let ranges = self.live.ranges.read();
+        ranges
             .range(..=start)
             .next_back()
             .filter(|(_, r)| start < r.end)
-            .or_else(|| self.ranges.range(start..end).next())
-            .map(|(&base, r)| base.max(start)..r.end.min(end));
-        if !self.live.non_empty.load(Ordering::Acquire) {
-            return current;
-        }
-        let live = self.live.ranges.read();
-        let added = live
-            .range(..=start)
-            .next_back()
-            .filter(|(_, r)| start < r.end)
-            .or_else(|| live.range(start..end).next())
-            .map(|(&base, r)| base.max(start)..r.end.min(end));
-        current.into_iter().chain(added).min_by_key(|r| r.start)
+            .or_else(|| ranges.range(start..end).next())
+            .map(|(&base, r)| base.max(start)..r.end.min(end))
     }
     pub(super) fn mapped_end(&self, address: u64) -> Option<u64> {
         Some(self.range(address)?.end)
@@ -446,35 +547,29 @@ impl Anonymous {
                 at = hi;
             } else {
                 // Explicit frames and PROT_NONE reservations are handled by the
-                // caller. Skip to the next sparse extent in either publication.
-                let next = self
-                    .ranges
-                    .range(at..end)
-                    .next()
-                    .map_or(end, |(&base, _)| base);
+                // caller. Skip to the next extent in the execution index.
                 at = self
                     .live
                     .ranges
                     .read()
-                    .range(at..next)
+                    .range(at..end)
                     .next()
-                    .map_or(next, |(&base, _)| base);
+                    .map_or(end, |(&base, _)| base);
             }
         }
         Ok(())
     }
     pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.base_range(start).is_some()
-            || self.ranges.range(start..end).next().is_some()
-            || self.live.overlaps(start, end)
+        self.live.overlaps(start, end)
     }
     pub(super) fn executable(&self) -> bool {
         self.executable_ranges != 0
     }
-    pub(super) fn retained(&self, address: u64) -> Option<&Frame> {
-        self.retained_in(self.range(address)?, address)
+    pub(super) fn retained(&self, address: u64) -> Option<Arc<Frame>> {
+        let range = self.range(address)?;
+        self.retained_in(&range, address)
     }
-    fn retained_in<'a>(&'a self, range: &'a Range, address: u64) -> Option<&'a Frame> {
+    fn retained_in(&self, range: &Range, address: u64) -> Option<Arc<Frame>> {
         if let Some(frame) = Self::cached_in(range, address) {
             return Some(frame);
         }
@@ -482,7 +577,18 @@ impl Anonymous {
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
-        self.get_in(range, address, None).ok().flatten()
+        let ranges = self.live.ranges.read();
+        let (_, current) = ranges
+            .range(..=address)
+            .next_back()
+            .filter(|(_, r)| address < r.end)?;
+        if !Arc::ptr_eq(&range.store, &current.store)
+            || range.permissions != current.permissions
+            || range.code_revision != current.code_revision
+        {
+            return None;
+        }
+        self.get_in(current, address, None).ok().flatten()
     }
     /// Visit one direction with one range lookup per contiguous anonymous span.
     /// The retained frame cache releases its shard lock before calling the visitor.
@@ -492,7 +598,7 @@ impl Anonymous {
         mut end: u64,
         back: bool,
         permissions: Permissions,
-        visit: &mut impl FnMut(u64, &Frame) -> bool,
+        visit: &mut impl FnMut(u64, Arc<Frame>) -> bool,
     ) -> bool {
         while start < end {
             let address = if back { end - PAGE_SIZE } else { start };
@@ -507,7 +613,7 @@ impl Anonymous {
             let mut at = if back { hi } else { lo };
             while if back { at > lo } else { at < hi } {
                 let address = if back { at - PAGE_SIZE } else { at };
-                let Some(frame) = self.retained_in(range, address) else {
+                let Some(frame) = self.retained_in(&range, address) else {
                     return false;
                 };
                 if !visit(address, frame) {
@@ -523,40 +629,45 @@ impl Anonymous {
         }
         true
     }
-    pub(super) fn cached(&self, address: u64) -> Option<&Frame> {
-        Self::cached_in(self.range(address)?, address)
+    pub(super) fn cached(&self, address: u64) -> Option<Arc<Frame>> {
+        let range = self.range(address)?;
+        Self::cached_in(&range, address)
     }
-    fn cached_in(r: &Range, address: u64) -> Option<&Frame> {
-        let shard = shard(address);
-        let pointer = Arc::as_ptr(r.pages[shard].read().get(&address)?);
-        // SAFETY: the frozen range owns every Arc until Snapshot teardown or a
-        // unique joined replacement. Inserts never move/remove its Frame heap
-        // objects. No mutable reference to a published Frame is constructed.
-        Some(unsafe { &*pointer })
+    fn cached_in(r: &Range, address: u64) -> Option<Arc<Frame>> {
+        r.pages[shard(address)].read().get(&address).cloned()
     }
-    pub(super) fn get(&self, address: u64, access: Access) -> Result<Option<&Frame>, MemoryError> {
+    pub(super) fn get(
+        &self,
+        address: u64,
+        access: Access,
+    ) -> Result<Option<Arc<Frame>>, MemoryError> {
         self.get_inner(address, Some(access))
     }
-    pub(crate) fn metadata(&self, address: u64) -> Result<Option<&Frame>, MemoryError> {
+    pub(crate) fn metadata(&self, address: u64) -> Result<Option<Arc<Frame>>, MemoryError> {
         self.get_inner(address, None)
     }
     fn get_inner(
         &self,
         address: u64,
         access: Option<Access>,
-    ) -> Result<Option<&Frame>, MemoryError> {
+    ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let Some(r) = self.range(base) else {
+        let ranges = self.live.ranges.read();
+        let Some((_, r)) = ranges
+            .range(..=base)
+            .next_back()
+            .filter(|(_, r)| base < r.end)
+        else {
             return Ok(None);
         };
         self.get_in(r, address, access)
     }
-    fn get_in<'a>(
-        &'a self,
-        r: &'a Range,
+    fn get_in(
+        &self,
+        r: &Range,
         address: u64,
         access: Option<Access>,
-    ) -> Result<Option<&'a Frame>, MemoryError> {
+    ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         if let Some(access) = access {
             if !r.permissions.allows(access) {
@@ -565,10 +676,7 @@ impl Anonymous {
         }
         let shard = shard(base);
         if let Some(frame) = r.pages[shard].read().get(&base) {
-            let pointer = Arc::as_ptr(frame);
-            // SAFETY: immutable Snapshot ownership retains this insert-only
-            // Frame cache; pruning requires no live View and bumps tlb_epoch.
-            return Ok(Some(unsafe { &*pointer }));
+            return Ok(Some(frame.clone()));
         }
         let mut pages = r.pages[shard].write();
         let frame = pages.entry(base).or_insert_with(|| {
@@ -655,10 +763,7 @@ impl Anonymous {
             }
             frame
         });
-        let pointer = Arc::as_ptr(frame);
-        drop(pages);
-        // SAFETY: same retained immutable-frame ownership proof as cached().
-        Ok(Some(unsafe { &*pointer }))
+        Ok(Some(frame.clone()))
     }
 }
 impl Snapshot {
@@ -666,8 +771,8 @@ impl Snapshot {
     pub(super) fn frame_token(&self, token: usize) -> &Frame {
         if token & crate::anonymous::TOKEN != 0 {
             // SAFETY: pointers name this Snapshot's fixed-capacity explicit Frame
-            // chunks or insertion-only anonymous cache. Epoch invalidation
-            // precedes every joined move/replacement; live Views pin both.
+            // chunks or the anonymous cache. Live mapping retirement pins
+            // withdrawn Frames until every View has invalidated old tokens.
             unsafe { &*((token & !crate::anonymous::TOKEN) as *const Frame) }
         } else {
             &self.frames[token]
@@ -768,7 +873,8 @@ mod tests {
         memory.unmap(base + 64 * PAGE_SIZE, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         let anonymous = &view.snapshot.anonymous;
-        let ranges: Vec<_> = anonymous.ranges.values().collect();
+        let index = anonymous.live.ranges.read();
+        let ranges: Vec<_> = index.values().collect();
         assert_eq!(ranges.len(), 2);
         assert!(Arc::ptr_eq(&ranges[0].pages, &ranges[1].pages));
         let mut visited = Vec::new();

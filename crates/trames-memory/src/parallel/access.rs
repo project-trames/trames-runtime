@@ -289,6 +289,7 @@ impl View {
         let base = address & !(PAGE_SIZE - 1);
         let Some(&index) = self.snapshot.pages.get(&base) else {
             if let Some(frame) = self.snapshot.anonymous.get(address, access)? {
+                let frame = self.pin_frame(frame);
                 if let Some(faults) = &self.snapshot.userfaults {
                     faults.check(address, access)?;
                 }
@@ -322,6 +323,7 @@ impl View {
             if self
                 .snapshot
                 .reservations
+                .read()
                 .range(..=address)
                 .next_back()
                 .is_some_and(|(_, end)| address < *end)
@@ -666,6 +668,7 @@ impl View {
 }
 
 impl CpuMemory for View {
+    fn refresh_mappings(&mut self) { View::refresh_mappings(self); }
     fn guest_va_limit(&self) -> u64 {
         self.snapshot.va_limit
     }
@@ -1126,6 +1129,7 @@ impl CpuMemory for View {
             || self
                 .snapshot
                 .reservations
+                .read()
                 .last_key_value()
                 .is_some_and(|(_, &end)| address < end)
             || self.snapshot.anonymous.mapped_at_or_after(address)
@@ -1264,6 +1268,7 @@ impl CpuMemory for View {
             || self
                 .snapshot
                 .reservations
+                .read()
                 .range(..=address)
                 .next_back()
                 .is_some_and(|(_, end)| address < *end)

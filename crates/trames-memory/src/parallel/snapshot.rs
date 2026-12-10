@@ -706,7 +706,7 @@ impl Memory {
             snapshot.backing_revision = backing_revision;
         }
         if self.parallel_reservations_dirty {
-            snapshot.reservations = self.reservations.clone();
+            *snapshot.reservations.get_mut() = self.reservations.clone();
             self.parallel_reservations_dirty = false;
         }
         cache.source_revision = self.revision;

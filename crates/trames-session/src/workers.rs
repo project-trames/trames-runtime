@@ -156,7 +156,8 @@ pub(super) struct Done<C: Cpu> {
     pub futex_requeues: u64,
     pub serviced_syscalls: u64,
     pub additive_mmaps: u64,
-    pub additive_time: Duration,
+    pub live_mapping_edits: u64,
+    pub live_mapping_time: Duration,
     pub service_wait: Duration,
     pub syscall_time: Duration,
     pub native: trames_accel::native::Metrics,
@@ -571,6 +572,7 @@ impl<C: Cpu> Starter<C> {
                     let Some(mut job) = (if let Some(epoch) = &epoch { epoch.take_with_engine(index, &mut engine) } else { single.take() }) else { break };
                     let domain = job.domain.clone();
                     let work = &mut job.work;
+                    if let Some(memory) = work.memory.as_deref_mut() { memory.refresh_mappings(); }
                     work.trace.flush();
                     let mut parked = None;
                     let mut parked_hardware = None;
@@ -1219,6 +1221,8 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 chunks += 1;
                                 result
                             };
+                            // CPU loans ended before host syscall/native/fault handling.
+                            if let Some(memory) = work.memory.as_deref_mut() { memory.refresh_mappings(); }
                             if perf_execution.is_none() {perf_execution=work.syscalls.as_ref().and_then(|snapshot|snapshot.perf_execution(index,work.cpu.program_counter()));}
                             if let (Some(snapshot),Some(perf))=(&work.syscalls,perf_execution.as_mut()) {
                                 perf.boundary(work.cpu.program_counter(),snapshot.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,false);
@@ -1552,6 +1556,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                     }
                     if thread_exit.is_some() { job.work.trace.replaced(); }
                     job.work.trace.suspend();
+                    if let Some(memory) = job.work.memory.as_deref_mut() { memory.park_mappings(); }
                     // The same allocation retains CPU, translations and View;
                     // only its Box pointer enters the shared queues.
                     if let Some(epoch) = &epoch {

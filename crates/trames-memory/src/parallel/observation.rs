@@ -33,6 +33,7 @@ impl View {
             } else if let Some(&stop) = self
                 .snapshot
                 .reservations
+                .read()
                 .range(..=at)
                 .next_back()
                 .map(|(_, end)| end)

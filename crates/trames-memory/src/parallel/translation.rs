@@ -91,13 +91,15 @@ impl Entry {
 }
 #[derive(Default)]
 pub(super) struct Table {
-    entries: Box<[Cell<Translation>]>,
+    pub(super) entries: Box<[Cell<Translation>]>,
+    owners: std::cell::RefCell<Vec<Option<Arc<Frame>>>>,
 }
 impl Table {
     fn new(slots: usize) -> Self {
         assert!(slots.is_power_of_two() && (256..=4096).contains(&slots));
         Self {
             entries: (0..slots).map(|_| Cell::new(Translation::EMPTY)).collect(),
+            owners: std::cell::RefCell::new((0..slots).map(|_| None).collect()),
         }
     }
     #[inline(always)]
@@ -109,6 +111,11 @@ impl Table {
     }
     fn clear(&mut self) {
         self.entries.fill(Cell::new(Translation::EMPTY));
+        self.owners.get_mut().fill(None);
+    }
+    fn replace_owner(&self, base: u64, owner: Option<Arc<Frame>>) -> Option<Arc<Frame>> {
+        let slot = ((base >> 12) ^ (base >> 22)) as usize & (self.entries.len() - 1);
+        std::mem::replace(&mut self.owners.borrow_mut()[slot], owner)
     }
 }
 pub(super) struct Retired {
@@ -122,6 +129,13 @@ impl Snapshot {
         *epoch = epoch.wrapping_add(1);
         if *epoch == 0 {
             self.tlbs.get_mut().clear();
+        } else {
+            // This Snapshot is uniquely joined. Spare rows cannot be read
+            // before take_tlb sees the changed epoch and clears their tags.
+            // Release their old exact owners now, before quota reclamation.
+            for spare in self.tlbs.get_mut() {
+                spare.table.owners.get_mut().fill(None);
+            }
         }
     }
     /// # Safety
@@ -153,10 +167,35 @@ impl Snapshot {
     }
 }
 impl View {
+    /// Pin a cold anonymous metadata borrow through this access scope. An
+    /// immutable borrow can outlive a collision in its software TLB row.
+    pub(super) fn pin_frame(&self, frame: Arc<Frame>) -> &Frame {
+        let pointer = Arc::as_ptr(&frame);
+        self.scoped_frames
+            .borrow_mut()
+            .entry(pointer as usize)
+            .or_insert(frame);
+        // SAFETY: heap allocation is owned by scoped_frames until the next
+        // mutable boundary. No outstanding safe &Frame can cross that boundary.
+        unsafe { &*pointer }
+    }
     pub(super) fn install_translation(&self, mut entry: Translation) {
         let base = entry.tag & !(PAGE_SIZE - 1);
         let row = self.translations.entry(base);
         let old = row.get();
+        if old.frame != entry.frame || old.tag & Translation::VALID == 0 {
+            let owner = (entry.frame & crate::anonymous::TOKEN != 0)
+                .then(|| {
+                    self.scoped_frames
+                        .borrow()
+                        .get(&(entry.frame & !crate::anonymous::TOKEN))
+                        .cloned()
+                })
+                .flatten();
+            if let Some(previous) = self.translations.replace_owner(base, owner) {
+                self.pin_frame(previous);
+            }
+        }
         if old.cpu & Translation::WRITE_GRANT != 0 {
             if old.matches(base, Translation::VALID) {
                 entry.cpu |= Translation::WRITE_GRANT;
@@ -167,7 +206,10 @@ impl View {
         row.set(entry);
     }
     pub(super) fn retire_tlb(&mut self) {
-        let table = std::mem::take(&mut self.translations); // empty Box allocates nothing
+        let mut table = std::mem::take(&mut self.translations); // empty Box allocates nothing
+        if self.hardware_mode {
+            table.clear();
+        }
         let mut spare = self.snapshot.tlbs.lock();
         if spare.len() < 64 {
             spare.push(Retired {
@@ -182,12 +224,16 @@ impl View {
         let row = self.translations.entry(base);
         if row.get().matches(base, Translation::VALID) {
             row.set(Translation::EMPTY);
+            if let Some(owner) = self.translations.replace_owner(base, None) {
+                self.pin_frame(owner);
+            }
         }
     }
     pub(super) fn clear_tlb(&mut self) {
         self.interpreter_scope = None;
         self.retire_raw_writes();
         self.translations.clear();
+        self.scoped_frames.get_mut().clear();
     }
 }
 

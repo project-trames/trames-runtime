@@ -160,36 +160,79 @@ impl Linux {
         a: [u64; 6],
         memory: &mut Memory,
     ) -> Result<u64, Errno> {
-        let start = A::mapping_address(a[0]);
-        if number == 215 {
-            let len = Self::page_length(a[1])?;
-            if !start.is_multiple_of(PAGE_SIZE) || !A::mapping_fits(start, len) {
-                return Err(Errno(22));
+        let Some((start, len, edit)) = Self::anonymous_edit_args::<A>(number, a)? else {
+            return Ok(0);
+        };
+        match edit {
+            trames_memory::parallel::AnonymousEdit::Unmap => memory.unmap(start, len),
+            trames_memory::parallel::AnonymousEdit::Protect(permissions) => {
+                memory.protect(start, len, permissions)
             }
-            memory.unmap(start, len).map_err(Self::memory_errno)?;
-        } else {
-            if a[2] & !7 != 0 {
-                return Err(Errno(22));
-            }
-            if a[1] == 0 {
-                return if start.is_multiple_of(PAGE_SIZE) {
-                    Ok(0)
-                } else {
-                    Err(Errno(22))
-                };
-            }
-            let len = Self::page_length(a[1]).map_err(|_| Errno(12))?;
-            if !start.is_multiple_of(PAGE_SIZE) {
-                return Err(Errno(22));
-            }
-            if !A::mapping_fits(start, len) {
-                return Err(Errno(12));
-            }
-            memory
-                .protect(start, len, A::permissions(a[2]))
-                .map_err(Self::memory_errno)?;
+            trames_memory::parallel::AnonymousEdit::Discard => memory.discard(start, len),
+        }
+        .map_err(Self::memory_errno)?;
+        if number == 226 {
             memory.report_write_only(start, len, A::report_no_read(a[2]));
         }
         Ok(0)
+    }
+
+    /// Same ABI preflight for joined and concurrent original-mm edits.
+    fn anonymous_edit_args<A: LinuxMemoryAbi>(
+        number: u32,
+        a: [u64; 6],
+    ) -> Result<Option<(u64, u64, trames_memory::parallel::AnonymousEdit)>, Errno> {
+        use trames_memory::parallel::AnonymousEdit;
+        let start = A::mapping_address(a[0]);
+        if number == 226 && a[2] & !7 != 0 {
+            return Err(Errno(22));
+        }
+        if number == 233 && !start.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno(22));
+        }
+        if number != 215 && a[1] == 0 {
+            return if start.is_multiple_of(PAGE_SIZE) {
+                Ok(None)
+            } else {
+                Err(Errno(22))
+            };
+        }
+        let len = Self::page_length(a[1])
+            .map_err(|error| if number == 226 { Errno(12) } else { error })?;
+        if !start.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno(22));
+        }
+        if !A::mapping_fits(start, len) {
+            return Err(Errno(if number == 215 { 22 } else { 12 }));
+        }
+        let edit = match number {
+            215 => AnonymousEdit::Unmap,
+            226 => AnonymousEdit::Protect(A::permissions(a[2])),
+            233 => AnonymousEdit::Discard,
+            _ => unreachable!("original anonymous mapping call"),
+        };
+        Ok(Some((start, len, edit)))
+    }
+
+    pub fn mapping_live_for<A: LinuxMemoryAbi>(
+        &mut self,
+        number: u32,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Option<Result<u64, Errno>> {
+        if !matches!(number, 215 | 226) && !(number == 233 && a[2] as u32 == 4) {
+            return None;
+        }
+        let parsed = match Self::anonymous_edit_args::<A>(number, a) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return Some(Ok(0)),
+            Err(error) => return Some(Err(error)),
+        };
+        let (start, len, edit) = parsed;
+        let result = memory.edit_anonymous_live(start, len, edit)?;
+        if result.is_ok() && number == 226 {
+            memory.report_write_only(start, len, A::report_no_read(a[2]));
+        }
+        Some(result.map(|()| 0).map_err(Self::memory_errno))
     }
 }

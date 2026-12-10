@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Original-mm anonymous edits; complex mappings keep joined custody.
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+pub enum AnonymousEdit {
+    Unmap,
+    Protect(Permissions),
+    Discard,
+}
+
+impl View {
+    /// Covers cold metadata lookup and PTE installation. End the closure
+    /// before waiting for any TLB acknowledgement.
+    pub fn with_mapping_read<R>(&mut self, run: impl FnOnce(&Self) -> R) -> R {
+        let snapshot = self.snapshot.clone();
+        let _guard = snapshot.anonymous.index().gate.read();
+        self.refresh_mappings();
+        run(self)
+    }
+}
+
+impl Memory {
+    /// None declines before effects. File/custom mappings, pins materialized
+    /// into explicit descriptors, userfaults and older retained generations
+    /// continue through the original complete checkpoint.
+    pub fn edit_anonymous_live(
+        &mut self,
+        address: u64,
+        len: u64,
+        edit: AnonymousEdit,
+    ) -> Option<Result<(), MemoryError>> {
+        if let Some(root) = &self.shared {
+            return root.borrow_mut().edit_anonymous_live(address, len, edit);
+        }
+        let end = Self::mapping_end(address, len).ok()?;
+        let state = self
+            .execution_state
+            .clone()
+            .filter(|state| state.concurrent_mappings())?;
+        let snapshot = self.parallel_cache.as_ref()?.snapshot.clone();
+        let cache = self.parallel_cache.as_ref()?;
+        if !snapshot.hardware
+            || !Arc::ptr_eq(snapshot.anonymous.index(), &self.anonymous.live)
+            || !snapshot.mapping.covers(&self.parallel_users)
+            || self.userfaults.is_some()
+            || self.mapping_cleanup_pending()
+            || !self.parallel_mappings.is_empty()
+            || !self.parallel_dirty.is_empty()
+            || self.parallel_reservations_dirty
+            || cache.source_fork_epoch != self.fork_epoch.get()
+            || (cache.source_revision != self.revision && !self.parallel_anonymous_dirty)
+            || !snapshot
+                .anonymous
+                .published_changes(&self.anonymous, &self.parallel_anonymous_changes)
+            || self.pages.range(address..end).next().is_some()
+            || self.locks.overlaps(address, end)
+            || self
+                .anonymous
+                .overlapping(address, end)
+                .iter()
+                .any(|(_, r)| r.page.permissions.execute)
+            || matches!(edit, AnonymousEdit::Protect(p) if p.execute)
+        {
+            return None;
+        }
+        // Unmapping a placement-bound VMA changes the old View's immutable
+        // NUMA policy too. Other cold fork/dump flags remain original-mm owned.
+        if matches!(edit, AnonymousEdit::Unmap) && self.vma_policy.nodes.overlaps(address, end) {
+            return None;
+        }
+
+        let index = self.anonymous.live.clone();
+        let writer = index.gate.write();
+        // Reuse the complete original VMA validation and mutation, including
+        // split budgets, proc layout, origins and Linux errno. Its normal
+        // retire_sparse detaches the publication for joined edits. This scope
+        // alone restores the same live index and publishes its replacement
+        // before releasing the writer; no new View can be constructed through
+        // this exclusively owned original Memory in between.
+        let result = match edit {
+            AnonymousEdit::Unmap => self.unmap(address, len),
+            AnonymousEdit::Protect(permissions) => self.protect(address, len, permissions),
+            AnonymousEdit::Discard => self.discard(address, len),
+        };
+        self.anonymous.live = index.clone();
+        if let Err(error) = result {
+            return Some(Err(error));
+        }
+        let retired = snapshot
+            .anonymous
+            .replace_live(&self.anonymous, address, end);
+        if matches!(edit, AnonymousEdit::Unmap | AnonymousEdit::Protect(_)) {
+            let mut reserved = snapshot.reservations.write();
+            let mut old = vma_policy::Ranges(std::mem::take(&mut *reserved));
+            old.remove(address, end);
+            *reserved = old.0;
+        }
+        // Withdraw the old hardware mappings while export/install is excluded.
+        // Their independent strong owners stay in the backend retirement queue.
+        let generation = state.invalidate_mappings(address..end);
+        let change = address..end;
+        snapshot
+            .anonymous
+            .note_changes(std::slice::from_ref(&change), new_backing_identity());
+        snapshot
+            .mapping
+            .publish(&snapshot.tlb_epoch, change, retired);
+        // Canonical residents may now leave the source index. Old software
+        // Frames and hardware PTE owners still pin their physical allocations.
+        self.anonymous.prune(&self.anonymous_retired);
+        self.anonymous_retired.clear();
+        self.parallel_anonymous_dirty = false;
+        self.parallel_reservations_dirty = false;
+        self.parallel_anonymous_changes.clear();
+        self.parallel_cache.as_mut().unwrap().source_revision = self.revision;
+        drop(writer);
+        // Never wait with the writer held: an interrupted peer can be in its
+        // original page-fault path and must acquire the read side to finish.
+        let result = generation.and_then(|generation| state.complete_mapping_edit(generation));
+        snapshot.mapping.reclaim();
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Default)]
+    struct Backend {
+        edits: AtomicU64,
+        completions: AtomicU64,
+    }
+    impl ExecutionState for Backend {
+        fn invalidate_instructions(&self) {}
+        fn concurrent_mappings(&self) -> bool {
+            true
+        }
+        fn invalidate_mappings(&self, _: std::ops::Range<u64>) -> Result<u64, MemoryError> {
+            Ok(self.edits.fetch_add(1, Ordering::Relaxed) + 1)
+        }
+        fn complete_mapping_edit(&self, _: u64) -> Result<(), MemoryError> {
+            self.completions.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    const BASE: u64 = 0x1000_0000;
+    fn source() -> (Memory, Registry, Arc<Backend>) {
+        let mut memory = Memory::default();
+        memory.map(BASE, 2 * 1024 * 1024, Permissions::RW).unwrap();
+        let backend = Arc::new(Backend::default());
+        memory.set_execution_state(backend.clone());
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        (memory, registry, backend)
+    }
+    #[test]
+    fn destructive_edits_reuse_the_same_index_and_view_and_revoke_cached_frames() {
+        let (mut memory, mut registry, backend) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let original = view.snapshot.clone();
+        view.write_array(BASE, 73u64.to_le_bytes()).unwrap();
+        view.write_array(BASE + PAGE_SIZE, 91u64.to_le_bytes())
+            .unwrap();
+        memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::R))
+            .unwrap()
+            .unwrap();
+        view.refresh_mappings();
+        assert_eq!(view.read_u64(BASE), Ok(73));
+        assert!(matches!(
+            view.write_array(BASE, [0; 8]),
+            Err(MemoryError::Permission { .. })
+        ));
+        memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
+        view.refresh_mappings();
+        assert_eq!(view.read_u64(BASE), Ok(0));
+        assert_eq!(view.read_u64(BASE + PAGE_SIZE), Ok(91));
+        memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Unmap)
+            .unwrap()
+            .unwrap();
+        view.refresh_mappings();
+        assert_eq!(view.read_u64(BASE), Err(MemoryError::Unmapped(BASE)));
+        let resumed = memory.parallel_view(&mut registry).unwrap();
+        assert!(Arc::ptr_eq(&original, &resumed.snapshot));
+        assert_eq!(registry.metrics.full_rebuilds, 1);
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 3);
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 3);
+    }
+    #[test]
+    fn old_frame_owners_survive_until_every_access_scope_has_advanced() {
+        let (mut memory, mut registry, _) = source();
+        let mut a = memory.parallel_view(&mut registry).unwrap();
+        a.enable_hardware();
+        let mut b = a.clone();
+        a.write_array(BASE, 17u64.to_le_bytes()).unwrap();
+        assert_eq!(b.read_u64(BASE), Ok(17));
+        let old = Arc::downgrade(&a.frame(BASE, Access::Read).unwrap().bytes);
+        memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
+        assert!(old.upgrade().is_some());
+        a.refresh_mappings();
+        assert!(old.upgrade().is_some());
+        assert_eq!(b.read_u64(BASE), Ok(17)); // already admitted old native scope
+        b.refresh_mappings();
+        assert!(old.upgrade().is_none());
+        assert_eq!(b.read_u64(BASE), Ok(0));
+    }
+    #[test]
+    fn complex_or_older_generations_decline_without_effects() {
+        let (mut memory, mut registry, _) = source();
+        memory
+            .map(BASE - PAGE_SIZE, PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert!(memory
+            .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)
+            .is_none());
+        // Force an original destructive edit while a prior generation survives.
+        memory.unmap(BASE, PAGE_SIZE).unwrap();
+        let next = memory.parallel_view(&mut registry).unwrap();
+        assert!(!Arc::ptr_eq(&view.snapshot, &next.snapshot));
+        assert!(memory
+            .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
+            .is_none());
+        assert!(memory.check(BASE + PAGE_SIZE, 1, Access::Read).is_ok());
+    }
+    #[test]
+    fn unpublished_source_changes_cannot_be_mistaken_for_live_additions() {
+        let (mut memory, mut registry, _) = source();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        memory
+            .map(BASE + 4 * 1024 * 1024, 2 * 1024 * 1024, Permissions::RW)
+            .unwrap();
+        assert!(memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .is_none());
+        assert!(view.check(BASE, 1, Access::Read).is_ok());
+        drop(view);
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert!(view.check(BASE + 4 * 1024 * 1024, 1, Access::Read).is_ok());
+    }
+    #[test]
+    fn twenty_fault_export_scopes_can_progress_at_once() {
+        let (mut memory, mut registry, _) = source();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let entered = Arc::new(std::sync::Barrier::new(20));
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for i in 0..20 {
+                let mut view = view.clone();
+                let entered = entered.clone();
+                workers.push(scope.spawn(move || {
+                    view.with_mapping_read(|view| {
+                        entered.wait();
+                        assert_eq!(view.read_array::<8>(BASE + i * PAGE_SIZE), Ok([0; 8]));
+                    })
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+    }
+    #[test]
+    fn parked_actor_pins_only_cached_frames_and_cold_reads_stay_owned_across_collisions() {
+        let (mut memory, mut registry, _) = source();
+        memory
+            .map(BASE + 2 * 1024 * 1024, 8 * 1024 * 1024, Permissions::RW)
+            .unwrap();
+        let mut active = memory.parallel_view(&mut registry).unwrap();
+        active.enable_hardware();
+        let mut parked = active.clone();
+        parked.read_array::<8>(BASE).unwrap();
+        active.read_array::<8>(BASE + PAGE_SIZE).unwrap();
+        let cached = Arc::downgrade(&parked.frame(BASE, Access::Read).unwrap().bytes);
+        let unrelated =
+            Arc::downgrade(&active.frame(BASE + PAGE_SIZE, Access::Read).unwrap().bytes);
+        parked.park_mappings();
+        memory
+            .edit_anonymous_live(BASE, 2 * PAGE_SIZE, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
+        active.refresh_mappings();
+        assert!(
+            unrelated.upgrade().is_none(),
+            "parked task retained unrelated frames"
+        );
+        assert!(
+            cached.upgrade().is_some(),
+            "dormant row lost its exact owner"
+        );
+        parked.refresh_mappings();
+        assert!(cached.upgrade().is_none());
+        assert_eq!(parked.read_array::<8>(BASE).unwrap(), [0; 8]);
+        // A cold borrow can outlive replacement of its row in a safe shared
+        // View borrow. The row's old owner moves to scoped_frames on collision.
+        let frame = parked.frame(BASE, Access::Read).unwrap();
+        let old = Arc::downgrade(&frame.bytes);
+        let slot = parked.translations.entry(BASE) as *const _;
+        let collision = (BASE + PAGE_SIZE..BASE + 10 * 1024 * 1024)
+            .step_by(PAGE_SIZE as usize)
+            .find(|&at| std::ptr::eq(parked.translations.entry(at), slot))
+            .unwrap();
+        parked.read_array::<8>(collision).unwrap();
+        memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.base, BASE);
+        assert!(old.upgrade().is_some());
+        parked.refresh_mappings();
+        active.refresh_mappings();
+        assert!(old.upgrade().is_none());
+    }
+}

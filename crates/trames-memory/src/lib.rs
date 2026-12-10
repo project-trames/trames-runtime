@@ -339,6 +339,18 @@ impl Translation {
 /// The state must not own Memory or its execution snapshots.
 pub trait ExecutionState: std::any::Any + Send + Sync {
     fn invalidate_instructions(&self);
+    /// Backends opt in only after implementing live PTE withdrawal and the
+    /// mandatory reentry/flush handshake. Software engines opt in separately.
+    fn concurrent_mappings(&self) -> bool { false }
+    /// Called with the original mm's mapping writer held. Withdraw mappings;
+    /// retain their hardware owners until complete_mapping_edit proves a flush.
+    fn invalidate_mappings(&self, _: std::ops::Range<u64>) -> Result<u64, MemoryError> {
+        unreachable!("backend did not opt into concurrent mappings")
+    }
+    /// Called after releasing the mapping writer, so peers can finish faults.
+    fn complete_mapping_edit(&self, _: u64) -> Result<(), MemoryError> {
+        unreachable!("backend did not opt into concurrent mappings")
+    }
 }
 
 pub struct Memory {
