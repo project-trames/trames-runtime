@@ -3,6 +3,7 @@
 use super::*;
 pub(super) enum TailExit {
     Page(u64),
+    Budget(u64),
     Stop(SliceOutcome),
 }
 // The provider loan is owned by run(); erased callbacks reborrow it only for
@@ -686,9 +687,7 @@ extern "rust-preserve-none" fn tail_boundary(
     if (!state.cooperative || backward || external) && count >= rem {
         cpu.pc = target;
         cpu.condition_flags = flags;
-        return TailExit::Stop(SliceOutcome::Yield {
-            instructions: state.retired,
-        });
+        return TailExit::Budget(state.retired);
     }
     if target & 3 != 0 {
         cpu.pc = target;
@@ -1367,9 +1366,7 @@ extern "rust-preserve-none" fn tail_exact_drain(
         cpu.pc = next_pc;
         cpu.condition_flags = flags;
         if remaining == 0 {
-            return TailExit::Stop(SliceOutcome::Yield {
-                instructions: state.retired,
-            });
+            return TailExit::Budget(state.retired);
         }
         if next_pc & !4095 != unsafe { (*state.page).base } || next_pc & 3 != 0 {
             return TailExit::Page(state.retired);
@@ -1431,9 +1428,7 @@ extern "rust-preserve-none" fn tail_exact_drain(
             cpu.pc = next_pc;
             cpu.condition_flags = flags;
             if remaining == 0 {
-                return TailExit::Stop(SliceOutcome::Yield {
-                    instructions: state.retired,
-                });
+                return TailExit::Budget(state.retired);
             }
             return TailExit::Page(state.retired);
         }

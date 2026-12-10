@@ -1091,7 +1091,10 @@ mod tests {
             cpu.set_x(1, 0x2001);
             let revision = memory.instruction_revision();
             cpu.step(&mut memory).unwrap();
-            assert_eq!(memory.instruction_revision(), revision);
+            // IC IVAU publishes instruction invalidation; data cache operations
+            // retain the epoch. This assertion predates the backend icache hook.
+            let after = revision + u64::from(instruction & !31 == 0xd50b7520);
+            assert_eq!(memory.instruction_revision(), after);
             cpu.pc = 0x1000;
             cpu.set_x(1, 0x3000);
             assert!(matches!(
@@ -1099,6 +1102,7 @@ mod tests {
                 Err(CpuFault::Memory { .. })
             ));
             assert_eq!(cpu.pc, 0x1000);
+            assert_eq!(memory.instruction_revision(), after);
         }
     }
 }
@@ -1292,6 +1296,9 @@ impl trames_engine::Cpu for Cpu {
         counter::sample()
     }
     const EXACT_INSTRUCTIONS: bool = true;
+    fn prepare_hardware_memory(memory: &mut trames_memory::Memory, _: &mut trames_memory::parallel::Registry) -> Result<(), trames_memory::MemoryError> {
+        memory.prepare_interpreter_mappings()
+    }
     fn new(pc: u64, sp: u64) -> Self {
         Self::new(pc, sp)
     }

@@ -40,7 +40,7 @@ impl Memory {
             .filter(|state| state.concurrent_mappings())?;
         let snapshot = self.parallel_cache.as_ref()?.snapshot.clone();
         let cache = self.parallel_cache.as_ref()?;
-        if !snapshot.hardware
+        if (!snapshot.hardware && !state.software_mappings())
             || !Arc::ptr_eq(snapshot.anonymous.index(), &self.anonymous.live)
             || !snapshot.mapping.covers(&self.parallel_users)
             || self.userfaults.is_some()
@@ -69,6 +69,13 @@ impl Memory {
         if matches!(edit, AnonymousEdit::Unmap) && self.vma_policy.nodes.overlaps(address, end) {
             return None;
         }
+        if state.software_mappings()
+            && matches!(edit, AnonymousEdit::Protect(p) if !snapshot.anonymous.permits_software_protect(address, end, p))
+        {
+            // Immutable private read borrows were admitted before this cohort.
+            // A permission upgrade needs the original complete idle admission.
+            return None;
+        }
 
         let index = self.anonymous.live.clone();
         let writer = index.gate.write();
@@ -87,9 +94,12 @@ impl Memory {
         if let Err(error) = result {
             return Some(Err(error));
         }
-        let retired = snapshot
-            .anonymous
-            .replace_live(&self.anonymous, address, end);
+        let retired = snapshot.anonymous.replace_live(
+            &self.anonymous,
+            address,
+            end,
+            state.software_mappings() && matches!(edit, AnonymousEdit::Protect(_)),
+        );
         if matches!(edit, AnonymousEdit::Unmap | AnonymousEdit::Protect(_)) {
             let mut reserved = snapshot.reservations.write();
             let mut old = vma_policy::Ranges(std::mem::take(&mut *reserved));
@@ -220,16 +230,20 @@ mod tests {
             .map(BASE - PAGE_SIZE, PAGE_SIZE, Permissions::RW)
             .unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(memory
-            .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)
-            .is_none());
+        assert!(
+            memory
+                .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)
+                .is_none()
+        );
         // Force an original destructive edit while a prior generation survives.
         memory.unmap(BASE, PAGE_SIZE).unwrap();
         let next = memory.parallel_view(&mut registry).unwrap();
         assert!(!Arc::ptr_eq(&view.snapshot, &next.snapshot));
-        assert!(memory
-            .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
-            .is_none());
+        assert!(
+            memory
+                .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
+                .is_none()
+        );
         assert!(memory.check(BASE + PAGE_SIZE, 1, Access::Read).is_ok());
     }
     #[test]
@@ -239,9 +253,11 @@ mod tests {
         memory
             .map(BASE + 4 * 1024 * 1024, 2 * 1024 * 1024, Permissions::RW)
             .unwrap();
-        assert!(memory
-            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
-            .is_none());
+        assert!(
+            memory
+                .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+                .is_none()
+        );
         assert!(view.check(BASE, 1, Access::Read).is_ok());
         drop(view);
         let view = memory.parallel_view(&mut registry).unwrap();

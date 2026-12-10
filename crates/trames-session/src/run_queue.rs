@@ -880,11 +880,14 @@ impl<C: Cpu> Job<C> {
             .then(|| crate::profile::number(&self.work.cpu))
     }
     pub fn new(
-        work: Work<C>,
+        mut work: Work<C>,
         affinity: u64,
         last_cpu: usize,
         waiting: Option<WaitState>,
     ) -> Box<Self> {
+        // A queued/blocked job is not an admitted byte-access scope. In
+        // particular it must not hold the sole worker's mapping issuer hostage.
+        if let Some(memory) = work.memory.as_deref_mut() { memory.park_mappings(); }
         let before = work.cpu.decode_stats();
         Box::new(Self {
             sleep_stop_generation: work

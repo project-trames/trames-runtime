@@ -276,9 +276,9 @@ impl View {
         let base = address & !(PAGE_SIZE - 1);
         let cached = self.translations.entry(base).get();
         if cached.matches(base, Translation::access_bit(access)) {
-            // SAFETY: a view's snapshot owns an immutable frame slab and page
-            // table. Only successfully checked frames populate this view's
-            // private TLB. Snapshot refresh creates a new view with empty TLB.
+            // SAFETY: explicit frame slabs are stable. Anonymous row owners and
+            // live publication retirement retain their exact Frame until this
+            // View revokes old entries at its mutable access-scope boundary.
             return Ok(self.snapshot.frame_token(cached.frame));
         }
         self.frame_slow(address, access)
@@ -669,6 +669,23 @@ impl View {
 
 impl CpuMemory for View {
     fn refresh_mappings(&mut self) { View::refresh_mappings(self); }
+    fn interpreter_mapping_epoch(&self) -> Option<u64> {
+        self.software_mapping_edits().then(|| self.snapshot.tlb_epoch.load(Ordering::Acquire))
+    }
+    fn refresh_interpreter_mappings(
+        &mut self,
+        previous: u64,
+        invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
+    ) -> u64 {
+        let snapshot = self.snapshot.clone();
+        let _reader = snapshot.anonymous.index().gate.read();
+        let epoch = snapshot.tlb_epoch.load(Ordering::Acquire);
+        let changes = snapshot.mapping.since(previous, epoch);
+        invalidate(changes.as_deref());
+        self.refresh_mappings();
+        epoch
+    }
+    fn finish_mapping_edit(&mut self) { View::finish_mapping_edit(self); }
     fn guest_va_limit(&self) -> u64 {
         self.snapshot.va_limit
     }
@@ -696,7 +713,8 @@ impl CpuMemory for View {
     }
 
     fn interpreter_scope(&self) -> Option<crate::InterpreterScope> {
-        // Stable private/raw RAM cannot move within this admitted View lifetime.
+        // Stable private/raw RAM survives the admitted lifetime and, for live
+        // providers, the CPU's bounded mapping-epoch reconciliation.
         // Raw loans exclude read-charged backings and unstable writable zeros;
         // metadata readers keep their live accounting/guards. Clones and new
         // cohort admissions revoke both kinds of cached access.
@@ -729,7 +747,7 @@ impl CpuMemory for View {
             frame.bytes.mutable().map(|storage| {
                 let key = Arc::as_ptr(storage) as usize;
                 let mut leases = self.read_leases.borrow_mut();
-                let reader = leases.entry(key).or_default();
+                let reader = leases.entry((frame.base, key)).or_default();
                 std::ptr::NonNull::from(reader.as_ref())
             })
         } else {

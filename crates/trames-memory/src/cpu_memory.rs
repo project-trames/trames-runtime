@@ -56,7 +56,8 @@ pub struct InterpreterPage {
 
 /// Opaque identity of one View's admitted software execution lifetime.
 /// Equality permits reusing stable read addresses on re-entry, never a write
-/// grant or a dereference while the provider is not borrowed. It owns no bytes.
+/// grant or a dereference while the provider is not borrowed. Live providers
+/// additionally require mapping-epoch reconciliation. It owns no bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterpreterScope(u64);
 impl InterpreterScope {
@@ -193,6 +194,19 @@ pub trait CpuMemory {
     /// capabilities. Frozen worker Views consume pending mapping publications;
     /// original owners and providers without live edits have nothing to do.
     fn refresh_mappings(&mut self) {}
+    /// None keeps legacy embeddings unchanged. Poll only at bounded instruction
+    /// or native boundaries, never on individual guest loads/stores.
+    fn interpreter_mapping_epoch(&self) -> Option<u64> { None }
+    /// End CPU write grants before calling. The callback discards affected
+    /// dormant loans (None means all) before the provider acknowledges/reclaims.
+    /// Its mapping read gate keeps publication stable throughout this operation.
+    fn refresh_interpreter_mappings(
+        &mut self,
+        _previous: u64,
+        _invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
+    ) -> u64 { 0 }
+    /// Finish a live mapping syscall after ending this CPU's old access scope.
+    fn finish_mapping_edit(&mut self) {}
     /// Automatic guest VA placement bound, used at cold ABI boundaries such as
     /// signal return. Custom providers retain the full architectural layout.
     fn guest_va_limit(&self) -> u64 {
@@ -219,8 +233,9 @@ pub trait CpuMemory {
         false
     }
     /// Revalidate dormant stable read addresses once at CPU entry. Returning the
-    /// same scope guarantees unchanged storage, read permission and admitted
-    /// ownership for stable byte loans. Page-reader metadata stays live in the
+    /// same scope, after reconciling interpreter_mapping_epoch when present,
+    /// guarantees storage, permission and admitted ownership for surviving
+    /// byte loans. Page-reader metadata stays live in the
     /// same scope, but its accessor still checks dynamic residency/byte storage.
     /// A different View, storage backend admission or ownership transition must
     /// use a different scope.
@@ -232,12 +247,15 @@ pub trait CpuMemory {
     /// the complete operand lies in this 4KiB page before using either pointer.
     /// # Safety
     /// End all write grants before leaving this slice. Read pointers may remain
-    /// dormant only when interpreter_scope can revalidate them at next entry;
+    /// dormant only when interpreter_scope and the optional mapping epoch can
+    /// revalidate them at next entry;
     /// never dereference them outside a live CPU borrow. Discard all loans before
     /// invoking an arbitrary callback,
     /// or executing an exclusive operation. Before any checked access discard
     /// unstable loans; stable loans survive only ordinary scalar accesses and
-    /// immutable instruction fetch. Never lend executable pages for writing.
+    /// immutable instruction fetch. Live providers also require bounded mapping
+    /// polls; end write grants before their invalidation callback/acknowledgement.
+    /// Never lend executable pages for writing.
     unsafe fn interpreter_page(&mut self, _address: u64, _write: bool) -> Option<InterpreterPage> {
         None
     }

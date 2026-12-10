@@ -1882,8 +1882,7 @@ fn execute_user<C: Cpu>(
                     }
                 }
             }
-            if !C::EXACT_INSTRUCTIONS
-                && epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
+            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
                 && snapshot.seccomp.mode() == 0
                 && matches!(crate::profile::number(&work.cpu), 215 | 226 | 233)
             {
@@ -1897,6 +1896,7 @@ fn execute_user<C: Cpu>(
                     ) {
                         Ok(None) => {},
                         Ok(Some(value)) => {
+                            memory.finish_mapping_edit();
                             let elapsed = began.elapsed();
                             job.stats.live_mapping_edits += 1;
                             job.stats.live_mapping_time += elapsed;

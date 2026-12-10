@@ -2,8 +2,8 @@
 //! Concurrent anonymous VMA index; metadata exists only for reached pages.
 use super::*;
 use parking_lot::RwLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 type FrameCache = [parking_lot::RwLock<BTreeMap<u64, Arc<Frame>>>; 64];
 fn shard(base: u64) -> usize {
@@ -17,6 +17,9 @@ struct Range {
     code_revision: u64,
     store: Arc<crate::anonymous::Store>,
     pages: Arc<FrameCache>,
+    // A live cohort that has admitted writable bytes must never turn a later
+    // read-only descriptor into an unguarded immutable Rust byte borrow.
+    mutable_cohort: bool,
 }
 pub(crate) struct Anonymous {
     live: Arc<Index>,
@@ -79,6 +82,18 @@ impl Index {
     }
 }
 impl Anonymous {
+    pub(super) fn permits_software_protect(
+        &self,
+        start: u64,
+        end: u64,
+        permissions: Permissions,
+    ) -> bool {
+        !permissions.write
+            || self
+                .overlapping(start, end)
+                .iter()
+                .all(|(_, r)| r.mutable_cohort)
+    }
     pub(super) fn index(&self) -> &Arc<Index> {
         &self.live
     }
@@ -120,6 +135,7 @@ impl Anonymous {
         current: &crate::anonymous::Anonymous,
         start: u64,
         end: u64,
+        preserve_frames: bool,
     ) -> Vec<mapping::Owner> {
         let mut lo = start;
         let mut hi = end;
@@ -144,6 +160,7 @@ impl Anonymous {
         let mut ranges = self.live.ranges.write();
         let mut retired: Vec<mapping::Owner> = Vec::new();
         let mut caches = BTreeSet::new();
+        let mut old_frames = Vec::new();
         for (_, range) in &previous {
             if !caches.insert(Arc::as_ptr(&range.pages)) {
                 continue;
@@ -152,7 +169,11 @@ impl Anonymous {
                 let mut frames = shard.write();
                 let addresses: Vec<_> = frames.range(start..end).map(|(&base, _)| base).collect();
                 for base in addresses {
-                    retired.push(frames.remove(&base).unwrap());
+                    let frame = frames.remove(&base).unwrap();
+                    if preserve_frames {
+                        old_frames.push(frame.clone());
+                    }
+                    retired.push(frame);
                 }
             }
         }
@@ -167,6 +188,17 @@ impl Anonymous {
                 (base, Arc::new(Self::freeze_range(range, old)))
             })
             .collect();
+        for frame in old_frames {
+            if let Some((_, range)) = replacements
+                .iter()
+                .find(|(base, range)| *base <= frame.base && frame.base < range.end)
+            {
+                let next = Arc::new(frame.with_permissions(range.permissions));
+                range.pages[shard(frame.base)]
+                    .write()
+                    .insert(frame.base, next);
+            }
+        }
         for (base, _) in previous {
             retired.push(ranges.remove(&base).expect("original live range"));
         }
@@ -255,6 +287,10 @@ impl Anonymous {
             permissions: source.page.permissions,
             code_revision: source.page.instruction_revision,
             store: source.store.clone(),
+            mutable_cohort: source.page.permissions.write
+                || previous.is_some_and(|old| {
+                    old.mutable_cohort && Arc::ptr_eq(&old.store, &source.store)
+                }),
             pages: previous
                 .filter(|old| {
                     old.end >= source.end
@@ -746,7 +782,7 @@ impl Anonymous {
                 dynamic_code: r.permissions.execute && r.permissions.write,
                 private_access: if private {
                     PrivateMode::Exclusive as u8
-                        | if !r.permissions.write {
+                        | if !r.mutable_cohort {
                             PrivateMode::ReadOnly as u8
                         } else {
                             0
@@ -849,13 +885,15 @@ mod tests {
         memory.unmap(base, 256 * PAGE_SIZE).unwrap();
         memory.reclaim_unused();
         if let Some(cache) = &memory.parallel_cache {
-            assert!(cache
-                .snapshot
-                .anonymous
-                .pending_frames
-                .lock()
-                .unwrap()
-                .is_empty());
+            assert!(
+                cache
+                    .snapshot
+                    .anonymous
+                    .pending_frames
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
     #[test]

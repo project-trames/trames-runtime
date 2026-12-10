@@ -342,6 +342,8 @@ pub trait ExecutionState: std::any::Any + Send + Sync {
     /// Backends opt in only after implementing live PTE withdrawal and the
     /// mandatory reentry/flush handshake. Software engines opt in separately.
     fn concurrent_mappings(&self) -> bool { false }
+    /// Software execution acknowledges revoked capabilities at bounded polls.
+    fn software_mappings(&self) -> bool { false }
     /// Called with the original mm's mapping writer held. Withdraw mappings;
     /// retain their hardware owners until complete_mapping_edit proves a flush.
     fn invalidate_mappings(&self, _: std::ops::Range<u64>) -> Result<u64, MemoryError> {

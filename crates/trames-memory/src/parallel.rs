@@ -346,6 +346,30 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// Same VM/storage, changed software permissions. Retain the old storage
+    /// protocol and private bits: an old raw writer or guarded reader can still
+    /// finish its admitted scope. In particular do not infer physical sharing
+    /// from the additional old-cohort Arcs, or promote RW -> R to Rust immutability.
+    fn with_permissions(&self, permissions: Permissions) -> Self {
+        Self {
+            bytes: self.bytes.clone(), charge: self.charge.clone(), base: self.base,
+            root_frame: self.root_frame, permissions, private_access: self.private_access,
+            direct: self.direct, backed: self.backed, has_backing: self.has_backing,
+            dynamic_code: false, code_revision: self.code_revision,
+            data_revision: AtomicU64::new(self.data_revision.load(Ordering::Relaxed)),
+            backing_version: AtomicU64::new(self.backing_version.load(Ordering::Relaxed)),
+            native_retryable: std::sync::atomic::AtomicBool::new(permissions.write),
+            native_one_shot: std::sync::atomic::AtomicBool::new(true),
+            native_live_private: std::sync::atomic::AtomicBool::new(false),
+            proc_anonymous: std::sync::atomic::AtomicBool::new(true),
+            hardware_shared_export: self.hardware_shared_export,
+            hardware_track_writes: self.hardware_track_writes,
+            hardware_write_epoch: self.hardware_write_epoch.clone(),
+            backing_domain: self.backing_domain, error: self.error.clone(), write_error: self.write_error.clone(),
+            #[cfg(feature = "native-code")]
+            lazy_cpu: std::sync::OnceLock::new(),
+        }
+    }
     /// # Safety
     /// Every actor of this VM is idle under try_private_epoch's original contract.
     unsafe fn prepare_stripes(&self) -> bool {
@@ -573,7 +597,7 @@ pub struct View {
     hardware_mode: bool,
     raw_enabled: bool,
     raw_writes: std::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
-    read_leases: std::cell::RefCell<BTreeMap<usize, Box<ReadLease>>>,
+    read_leases: std::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
     interpreter_scope: Option<crate::InterpreterScope>,
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
@@ -662,9 +686,12 @@ impl View {
     /// # Safety
     /// Until this View returns/drops, at most one thread may access its private
     /// byte storage/monitor metadata at a time. The caller must not clone the
-    /// View, dispatch another CPU in this VM, fork/mutate mappings, or access
+    /// View, dispatch another CPU in this VM, fork, or access
     /// coordinator private bytes concurrently. A stopped caller may transfer
     /// this very View to a service thread and back, after ending its borrows.
+    /// Mapping changes require joined custody, except edit_anonymous_live on an
+    /// opted-in software backend with bounded loan-revocation polls and syscall
+    /// completion through finish_mapping_edit.
     /// Shared/custom backings and physically shared fork pages never qualify.
     pub unsafe fn try_exclusive_private(&mut self) -> bool {
         self.interpreter_scope = None;
@@ -688,11 +715,14 @@ impl View {
     ///
     /// # Safety
     /// Every coordinator Memory handle of this VM must be controlled by the
-    /// caller. No coordinate byte/monitor access, mapping change, fork or View
+    /// caller. No coordinate byte/monitor access, fork or View
     /// cloning may occur until all these Views are dropped. Parked service
     /// actors may move their caller's same View, after ending scoped borrows.
     /// This set must contain every execution actor of the VM. Admission checks
     /// identical snapshots and the all-generations View count, not host aliases.
+    /// Mapping edits use joined custody or the same explicitly admitted live
+    /// protocol described by try_exclusive_private; arbitrary source edits are
+    /// still forbidden. The live index retains the cohort's storage protocol.
     pub unsafe fn try_private_epoch(views: &mut [&mut Self]) -> bool {
         unsafe { Self::admit_epoch::<false>(views) }
     }

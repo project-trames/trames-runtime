@@ -1138,7 +1138,9 @@ mod tests {
                 k.processes.insert(1, p);
                 k.processes.insert(2, peer);
                 for _ in 0..128 {
-                    let limit = k.instructions + 1_000_000;
+                    // This functional matrix requires >100 calls, not a million
+                    // traced instructions per case; retain its assertions below.
+                    let limit = k.instructions + 8192;
                     assert!(k
                         .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
                         .unwrap());

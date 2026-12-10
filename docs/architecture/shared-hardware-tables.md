@@ -107,6 +107,43 @@ has ended its Frame borrow. Conversely a software epoch acknowledgement does
 not invalidate a hardware TLB. Shared table retirement and Runtime Frame
 retirement retain their owners until their respective proofs hold.
 
-Stage 3 must still enable and validate concurrent edits for software engines,
-including their instruction poll and native continuation boundaries. HVF shared
+## Software execution — Stage 3
+
+The interpreter opts into the same original-mm edit/publication contract through
+software execution state. `hardware == false` still creates no hardware tables.
+Initial admission preserves any older external/service Views and their pending
+writeback Snapshot; it defers while that Snapshot is shared, then attaches state
+in place at a unique idle boundary. It never discards an older dirty Snapshot.
+
+CPU entry and the existing 65,536-instruction boundary reconcile mapping epochs,
+including direct embeddings with an unbounded outer instruction budget. The
+dispatcher distinguishes budget exhaustion from an actual guest yield. There
+is no per-load/store mapping poll. An unchanged epoch takes no mapping lock.
+On change, CPU DataTlb write grants end first; under the mm read gate, its affected
+byte/metadata loans are revoked before View refresh acknowledges the generation.
+This gate prevents an acknowledgement of a newer publication than the CPU has
+invalidated. Unaffected read rows and per-address read leases survive; eight
+missing journal generations invalidate the entire scope. Native continuations
+keep the same actor active until all of their borrowed memory operations end.
+
+Software mapping syscall completion ends the issuer's scope and waits on the
+original publication Condvar until every running scope has advanced. Queued,
+futex and I/O jobs are parked before publication into the scheduler; they do not
+block this quorum or consume a new service thread. Reentry activates and checks
+the current epoch before using dormant CPU rows. Parked rows/read leases retain
+their exact owners only; no unchanged-scope byte pointer is used before CPU
+reconciliation. This covers both a single worker with queued peers and twenty
+simultaneously running actors.
+
+Permission replacement preserves the old Frame's canonical bytes, raw/guarded
+storage protocol and private-access bits. A mutable anonymous cohort does not
+gain Rust immutable-borrow privileges merely because mprotect temporarily makes
+it read-only. Cold frames in those ranges follow the same rule. Originally
+immutable anonymous cohorts still require joined admission for a write upgrade;
+external pins, code, file/custom mappings and other complex cases retain their
+existing fallback. This avoids mixing an old raw writer with a new guarded or
+unguarded Rust byte borrow. Fork and arbitrary original-owner byte access remain
+subject to the original complete-cohort custody.
+
+See [Stage 3 validation](../validation/whpx-v6-stage3-20261211.md). HVF shared
 TTBR0, ARM BBM and the ETW-led Stage 4 work remain outstanding.

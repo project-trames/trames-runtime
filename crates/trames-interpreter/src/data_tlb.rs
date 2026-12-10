@@ -48,6 +48,7 @@ pub(super) struct DataTlb {
     stable: Cell<bool>,
     frozen: Cell<bool>,
     scope: Cell<Option<InterpreterScope>>,
+    mapping_epoch: Cell<u64>,
     declined: [Cell<u64>; DECLINED_SLOTS * 2],
     #[cfg(test)]
     pub declines: Cell<usize>,
@@ -88,6 +89,7 @@ impl Default for DataTlb {
             stable: Cell::new(false),
             frozen: Cell::new(false),
             scope: Cell::new(None),
+            mapping_epoch: Cell::new(0),
             declined: std::array::from_fn(|_| Cell::new(EMPTY)),
             #[cfg(test)]
             declines: Cell::new(0),
@@ -107,6 +109,33 @@ impl Default for DataTlb {
     }
 }
 impl DataTlb {
+    /// Bounded CPU boundary. End all write grants while their provider is live;
+    /// then invalidate only revoked rows before Memory can reclaim their owners.
+    pub fn poll_mappings(&self, memory: &mut impl trames_memory::CpuMemory) {
+        let Some(epoch) = memory.interpreter_mapping_epoch() else { return; };
+        if epoch == self.mapping_epoch.get() { return; }
+        self.end_writes();
+        let epoch = memory.refresh_interpreter_mappings(self.mapping_epoch.get(), |ranges| {
+            let Some(ranges) = ranges else { self.clear(); return; };
+            let affected = |base| ranges.iter().any(|range| range.contains(&base));
+            self.filled.borrow_mut().retain(|&slot| {
+                let row = &self.rows[slot as usize];
+                if affected(row.get().tag) { row.set(Entry::EMPTY); false } else { true }
+            });
+            self.read_filled.borrow_mut().retain(|&slot| {
+                let row = &self.reads[slot as usize];
+                if affected(row.get().base) { row.set(ReadEntry::EMPTY); false } else { true }
+            });
+            self.clear_declined();
+        });
+        self.mapping_epoch.set(epoch);
+        // A joined admission or journal gap also revokes provider-wide loans.
+        let scope = memory.interpreter_scope();
+        if self.frozen.get() && self.scope.get() != scope {
+            self.clear();
+            self.scope.set(scope);
+        }
+    }
     // Returned pointers may be used only inside the current Loan, whose entry
     // revalidates dormant read rows before dispatch. Outside a slice those rows
     // can contain dangling pointer values; clear/Drop never dereference them.
@@ -405,6 +434,42 @@ impl Drop for DataTlb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_mapping_poll_preserves_unaffected_rows_and_guarded_reader_leases() {
+        use trames_memory::{CpuMemory, Memory, Permissions, parallel::{AnonymousEdit, View}};
+        let base = 0x1000_0000;
+        let mut memory = Memory::default();
+        memory.map(base, 2 * 1024 * 1024, Permissions::RW).unwrap();
+        memory.prepare_interpreter_mappings().unwrap();
+        let mut view = memory.parallel_view(&mut Default::default()).unwrap();
+        let mut peer = view.clone();
+        assert!(unsafe { View::try_private_epoch(&mut [&mut view, &mut peer]) });
+        peer.park_mappings();
+        view.write_array(base, [23; 8]).unwrap();
+        view.write_array(base + 4096, [71; 8]).unwrap();
+        let data = Rc::new(DataTlb::default());
+        {
+            let _loan = DataTlb::borrow(&data, true, view.interpreter_scope());
+            for address in [base, base + 4096] {
+                let reader = unsafe { view.interpreter_read(address) }.unwrap();
+                data.admit_read(address, reader);
+            }
+        }
+        view.park_mappings();
+        memory.edit_anonymous_live(base, 4096, AnonymousEdit::Discard).unwrap().unwrap();
+        // Exactly the worker ordering: first admit the View; dormant CPU rows
+        // remain inert until poll/borrow below.
+        view.refresh_mappings();
+        data.poll_mappings(&mut view);
+        let _loan = DataTlb::borrow(&data, true, view.interpreter_scope());
+        assert!(!data.has_read(base));
+        assert!(data.has_read(base + 4096));
+        assert_eq!(data.with_read(base + 4096, 8, |pointer| unsafe { pointer.cast::<u64>().read_unaligned() }), Some(u64::from_le_bytes([71; 8])));
+        assert_eq!(view.read_array::<8>(base).unwrap(), [0; 8]);
+        for _ in 0..9 { memory.edit_anonymous_live(base, 4096, AnonymousEdit::Discard).unwrap().unwrap(); }
+        data.poll_mappings(&mut view);
+        assert!(!data.has_read(base + 4096), "history overflow must revoke every dormant pointer");
+    }
     #[test]
     fn retained_reads_end_write_observation_and_clear_on_unwind() {
         use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

@@ -1,7 +1,95 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::tests::{kernel, process};
 use super::*;
-use trames_memory::{Permissions, PAGE_SIZE};
+use trames_memory::{MemoryError, PAGE_SIZE, Permissions};
+
+#[test]
+fn software_anonymous_edits_keep_concurrent_cohorts_without_mapping_checkpoints() {
+    const BASE: u64 = 0x1000_0000;
+    const SPAN: u64 = 2 * 1024 * 1024;
+    for (actors, slots) in [(4, 1), (12, 4), (20, 20)] {
+        for (number, arg) in [(215u64, 0), (226, 1), (233, 4)] {
+            let mut k = kernel();
+            k.cpu_count = actors;
+            k.workers = crate::workers::Pool::new(slots);
+            k.per_cpu = vec![Duration::ZERO; actors];
+            k.profile_syscalls = true;
+            let mut memory = Memory::default();
+            memory.map(0x1000, 8 * PAGE_SIZE, Permissions::RW).unwrap();
+            let words = [
+                0xd2800e31u32,
+                0xf9000291, // MOV x17,#113; STR x17,[x20]
+                0xaa1403e0u32,
+                0xaa1503e1,
+                0xaa1603e2, // caller arguments
+                0xd4000001,
+                0xaa0003f3, // syscall; result -> x19
+                0xd2820000,
+                0xd2801001,
+                0xd2800002, // futex(0x1000, WAIT_PRIVATE, 0)
+                0xd2800003,
+                0xd2800c48,
+                0xd4000001,
+                0x14000000,
+            ];
+            memory
+                .write(
+                    0x4000,
+                    &words
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            memory.protect(0x4000, PAGE_SIZE, Permissions::RX).unwrap();
+            for id in 1..=actors {
+                let address = BASE + id as u64 * SPAN;
+                memory.map(address, SPAN, Permissions::RW).unwrap();
+            }
+            for id in 1..=actors {
+                let mut p = process();
+                p.tgid = id as u32;
+                p.vm_id = 1;
+                p.memory = memory.share();
+                p.signals.io.scheduling.set_affinity((1 << slots) - 1);
+                p.cpu.set_x(20, BASE + id as u64 * SPAN);
+                p.cpu.set_x(21, PAGE_SIZE);
+                p.cpu.set_x(22, arg);
+                p.cpu.set_x(8, number);
+                p.cpu.set_x(19, u64::MAX);
+                k.processes.insert(id as u32, p);
+            }
+            drop(memory);
+            assert!(
+                k.parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
+                    .unwrap()
+            );
+            assert_eq!(
+                k.vm_checkpoint_groups, 0,
+                "number={number} actors={actors} slots={slots}"
+            );
+            assert_eq!(k.vm_local_syscalls, actors as u64);
+            assert_eq!(k.service_requests, 0);
+            for (id, p) in k.processes.iter() {
+                assert_eq!(p.cpu.x(19), 0, "pid={id} number={number}");
+                assert!(matches!(p.state, State::Futex { .. }));
+                let address = BASE + id as u64 * SPAN;
+                match number {
+                    215 => assert_eq!(
+                        p.memory.check(address, 1, trames_memory::Access::Read),
+                        Err(MemoryError::Unmapped(address))
+                    ),
+                    226 => assert!(matches!(
+                        p.memory.check(address, 1, trames_memory::Access::Write),
+                        Err(MemoryError::Permission { .. })
+                    )),
+                    233 => assert_eq!(p.memory.read_array::<8>(address).unwrap(), [0; 8]),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn memory_observations_keep_shared_mm_cohorts_without_mapping_checkpoints() {
@@ -83,9 +171,10 @@ fn memory_observations_keep_shared_mm_cohorts_without_mapping_checkpoints() {
                 k.processes.insert(id as u32, p);
             }
             drop(memory);
-            assert!(k
-                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
-                .unwrap());
+            assert!(
+                k.parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
+                    .unwrap()
+            );
             assert!(k.worker_syscalls > 0);
             assert_eq!(k.worker_syscalls, k.syscalls);
             assert_eq!(k.parallel_rounds, 1);

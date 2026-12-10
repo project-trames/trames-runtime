@@ -4,8 +4,8 @@
 mod preemption;
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -16,6 +16,27 @@ impl trames_engine::ExecutionInterrupt for Interrupt {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
+enum ExecutionRequest {
+    Control(Arc<dyn trames_engine::ExecutionInterrupt>),
+}
+type ExitRequests = Vec<ExecutionRequest>;
+// The standalone harness mirrors the real caller: collect under custody and
+// dispatch physical interrupts only after the planning method returns.
+fn service(
+    slots: &mut preemption::Slots,
+    now: Instant,
+    ready: impl Iterator<Item = u64>,
+    active: u64,
+    maintenance: bool,
+) -> Option<Instant> {
+    let mut exits = Vec::new();
+    let maintenance = maintenance.then(|| slots.oldest(active)).flatten();
+    let next = slots.service(now, ready, active, maintenance, &mut exits);
+    for ExecutionRequest::Control(interrupt) in exits {
+        interrupt.request_exit();
+    }
+    next
+}
 #[test]
 fn demand_interrupts_only_needed_eligible_expired_assignments() {
     let now = Instant::now();
@@ -25,9 +46,9 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
     for (slot, token) in tokens.iter().enumerate() {
         slots.bind(slot, old, token.clone());
     }
-    assert!(slots.service(now, std::iter::empty(), 7, false).is_none());
+    assert!(service(&mut slots, now, std::iter::empty(), 7, false).is_none());
     assert!(tokens.iter().all(|t| t.0.load(Ordering::Relaxed) == 0));
-    slots.service(now, [7].into_iter(), 7, false);
+    service(&mut slots, now, [7].into_iter(), 7, false);
     assert_eq!(
         tokens
             .iter()
@@ -35,7 +56,7 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
             .sum::<usize>(),
         1
     );
-    slots.service(now, [7].into_iter(), 7, false);
+    service(&mut slots, now, [7].into_iter(), 7, false);
     assert_eq!(
         tokens
             .iter()
@@ -45,7 +66,7 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
         "one inflight return covers one waiter"
     );
     slots.unbind(0);
-    slots.service(now, [7].into_iter(), 7, false);
+    service(&mut slots, now, [7].into_iter(), 7, false);
     assert_eq!(
         tokens
             .iter()
@@ -54,7 +75,7 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
         1,
         "idle capacity covers the waiter"
     );
-    slots.service(now, [1].into_iter(), 6, false);
+    service(&mut slots, now, [1].into_iter(), 6, false);
     assert_eq!(
         tokens
             .iter()
@@ -70,18 +91,18 @@ fn quantum_deadline_is_demand_driven_and_maintenance_is_one_shot() {
     let token = Arc::new(Interrupt::default());
     let mut slots = preemption::Slots::default();
     slots.bind(0, now, token.clone());
-    let at = slots.service(now, [1].into_iter(), 1, false).unwrap();
+    let at = service(&mut slots, now, [1].into_iter(), 1, false).unwrap();
     assert_eq!(
         at,
         now + Duration::from_nanos(trames_kernel::scheduling::FAIR_QUANTUM_NS)
     );
     assert_eq!(token.0.load(Ordering::Relaxed), 0);
-    slots.service(at, [1].into_iter(), 1, false);
+    service(&mut slots, at, [1].into_iter(), 1, false);
     assert_eq!(token.0.load(Ordering::Relaxed), 1);
     slots.unbind(0);
     slots.bind(0, at, token.clone());
-    slots.service(at, std::iter::empty(), 1, true);
-    slots.service(at, std::iter::empty(), 1, true);
+    service(&mut slots, at, std::iter::empty(), 1, true);
+    service(&mut slots, at, std::iter::empty(), 1, true);
     assert_eq!(token.0.load(Ordering::Relaxed), 2);
 }
 #[test]

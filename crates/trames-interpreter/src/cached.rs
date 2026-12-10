@@ -1118,6 +1118,9 @@ impl Cpu {
         handler: &mut H,
     ) -> SliceOutcome {
         // Initialize once per execution slice, outside hot code-page lookups.
+        // All prior CPU loans ended before entry. Dormant read rows are inert
+        // until poll_mappings/borrow revalidate them below.
+        memory.refresh_mappings();
         if cache.slots.is_empty() && budget != 0 {
             cache.slots.resize_with(SLOTS, || None);
             cache.recent.resize(SETS, 0);
@@ -1137,6 +1140,7 @@ impl Cpu {
                 None
             };
         let _loan = data.as_ref().map(|data| {
+            data.poll_mappings(memory);
             DataTlb::borrow(
                 data,
                 memory.interpreter_stable(),
@@ -1156,6 +1160,11 @@ impl Cpu {
     ) -> SliceOutcome {
         let mut executed = 0;
         let mut native_calls = 0;
+        // Same bounded instruction poll as the session worker, including direct
+        // embeddings with an unbounded outer budget. No per-access epoch check.
+        const MAPPING_POLL: u64 = 65_536;
+        let live_mappings = memory.interpreter_mapping_epoch().is_some();
+        let mut next_poll = if live_mappings { MAPPING_POLL } else { u64::MAX };
         while executed < budget {
             if self.pc & 3 != 0 {
                 return self.slice_fault(
@@ -1186,11 +1195,21 @@ impl Cpu {
                 memory,
                 page,
                 cache,
-                (budget - executed, executed),
+                (budget.min(next_poll).saturating_sub(executed), executed),
                 data,
                 cooperative,
             ) {
                 TailExit::Page(count) => executed = count,
+                TailExit::Budget(count) => {
+                    executed = count;
+                    if live_mappings && executed >= next_poll && executed < budget {
+                        if let Some(data) = data { data.poll_mappings(memory); }
+                        else { memory.refresh_mappings(); }
+                        next_poll = executed.saturating_add(MAPPING_POLL);
+                    } else {
+                        return SliceOutcome::Yield { instructions: executed };
+                    }
+                }
                 TailExit::Stop(outcome) => {
                     let SliceOutcome::NativeCall {
                         instructions,
@@ -1885,6 +1904,46 @@ unsafe fn store_value<const N: usize>(p: *mut u8, value: u128) {
 use trames_memory::Memory;
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unbounded_cached_cpu_polls_live_unmap_with_and_without_data_loans() {
+        use trames_memory::{Access, CpuMemory, Memory, MemoryError, Permissions, parallel::{AnonymousEdit, View}};
+        const BASE: u64 = 0x1000_0000;
+        for data_tlb in [true, false] {
+            let mut memory = Memory::default();
+            memory.map(0x1000, 4096, Permissions::RW).unwrap();
+            // LDR x0,[x1]; STR x0,[x2]; B back. The independent flag proves
+            // instructions are running inside the unbounded outer entry.
+            for (i, word) in [0xf9400020u32, 0xf9000040, 0x17fffffe].into_iter().enumerate() {
+                memory.write_array(0x1000 + i as u64 * 4, word.to_le_bytes()).unwrap();
+            }
+            memory.protect(0x1000, 4096, Permissions::RX).unwrap();
+            memory.map(BASE, 2 * 1024 * 1024, Permissions::RW).unwrap();
+            memory.prepare_interpreter_mappings().unwrap();
+            let mut reader = memory.parallel_view(&mut Default::default()).unwrap();
+            let mut issuer = reader.clone();
+            assert!(unsafe { View::try_shared_raw_epoch(&mut [&mut reader, &mut issuer]) });
+            issuer.write_array(BASE, 71u64.to_le_bytes()).unwrap();
+            let (tx, done) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut cpu = super::Cpu::new(0x1000, 0);
+                cpu.set_interpreter_data_tlb(data_tlb);
+                cpu.set_x(1, BASE);
+                cpu.set_x(2, BASE + 4096);
+                let outcome = cpu.run_with_engine(&mut Default::default(), &mut reader, u64::MAX);
+                tx.send(outcome).unwrap();
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while issuer.read_array::<8>(BASE + 4096).unwrap() != 71u64.to_le_bytes() {
+                assert!(std::time::Instant::now() < deadline, "CPU never entered its loop");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            memory.edit_anonymous_live(BASE, 4096, AnonymousEdit::Unmap).unwrap().unwrap();
+            issuer.finish_mapping_edit();
+            assert_eq!(issuer.check(BASE, 1, Access::Read), Err(MemoryError::Unmapped(BASE)));
+            assert!(matches!(done.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), super::SliceOutcome::Fault(super::CpuFault::Memory { error: MemoryError::Unmapped(BASE), .. })));
+            worker.join().unwrap();
+        }
+    }
     use super::*;
     use crate::Flags;
     use trames_memory::Permissions;

@@ -541,7 +541,7 @@ mod tests {
                 cooperative,
             );
             match result {
-                dispatch::TailExit::Stop(SliceOutcome::Yield { instructions })
+                dispatch::TailExit::Budget(instructions)
                     if budget == 1023 =>
                 {
                     assert_eq!(instructions, 1023);
