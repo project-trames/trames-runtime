@@ -2,6 +2,9 @@
 //! Architectural state at kernel/executor boundaries; no decoder or host VM.
 #![no_std]
 
+/// Native run admission and interruption reasons shared by hardware transports.
+pub mod run_request;
+
 mod syscall;
 pub use syscall::{Aarch64Abi, GuestAbi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
 mod syscall_registers;
