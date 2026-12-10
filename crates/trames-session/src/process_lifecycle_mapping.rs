@@ -25,6 +25,27 @@ pub(crate) fn additive<C: Cpu>(
     Ok(Some(result.unwrap_or_else(super::super::error)))
 }
 
+pub(crate) fn additive_protect<C: Cpu>(
+    task: &tasks::Handle<C>,
+    pid: u32,
+    args: [u64; 6],
+    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+) -> Result<Option<u64>, tasks::AdmissionWait> {
+    let _permit = tasks::admit_one(task, pid, target)?.expect("original additive task");
+    let p = &mut *task.write();
+    p.linux.vfs.sync_task_namespaces();
+    p.linux.vfs.set_process_context(pid);
+    p.linux.vfs.set_lock_owner(p.tgid);
+    let Some(result) = p
+        .linux
+        .mprotect_additive_for::<crate::profile::GuestAbi>(args, &mut p.memory)
+    else {
+        return Ok(None);
+    };
+    p.memory.memory_report();
+    Ok(Some(result.unwrap_or_else(super::super::error)))
+}
+
 impl<C: Cpu> Lifecycle<C> {
     pub(super) fn wait_mapping_borrowers(
         &self,

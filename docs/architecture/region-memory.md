@@ -962,12 +962,29 @@ inside a retained 2 MiB extent.
 
 New private-anonymous RW mmap requests may publish an append-only range index
 while same-mm peers keep running. Linux reuses the original mmap validation and
-address allocator on the existing coordinator; the requesting task returns its
-execution slot through the existing queue. No resource-service thread or polling
-bus is added. The publication index owns insertion-stable Range/Frame allocations.
+address allocator under original task custody on the requesting executor. A
+successful addition retains its assignment; real custody/resource waits return
+the execution slot through the existing queue. No resource-service thread or
+polling bus is added. The publication index owns insertion-stable Range/Frame allocations.
 Old Views consult it only after a cold lookup misses their frozen index; existing
 TLB entries and byte accesses are unchanged. Published entries are never replaced,
 pruned, or permission-edited in place.
+
+Pure anonymous PROT_NONE reservations may also commit R/RW through this
+append-only index (2026-12-10). Full reservation coverage, address and split
+limits are checked before publication; old pages/anonymous bytes, execute or
+write-only changes, userfault, locked ranges and pending cleanup retain joined
+custody. VMA policy at the original addresses is preserved. Old Views resolve
+live anonymous additions before their frozen reservation permission errors;
+there is no old successful translation to revoke. Permission withdrawal still
+rotates generations under the original joined boundary.
+
+Hardware metadata range/neighbor queries use explicit-page cursors and one
+anonymous range resolution per span. They load no source bytes and introduce no
+byte borrow, residency charge or COW. Range/cache locks are released before the
+backend visitor. WHPX hole batching acts only on its cached sparse span, with
+bulk-range retirement handled separately and the existing amd64 ABI limit
+bounding the final user chunk.
 
 Destructive generations rotate that publication owner. Retained Views keep their
 old immutable index and bytes; current snapshots receive the new owner. Shared

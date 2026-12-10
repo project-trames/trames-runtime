@@ -117,14 +117,15 @@ impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
             return false;
         }
         let paused = {
-            let mut q = epoch.queues.lock().unwrap();
+            let mut q = epoch.queues.lock();
             if epoch.control.stopped() || !q.domains.can_pause_memory(self.pid, self.slot) {
                 return false;
             }
             let paused = Paused::new(self.pid, self.slot, view.take().expect("running View"));
             q.domains.pause_memory_worker(paused.clone());
-            q.domains.notify_ready();
-            epoch.notify(&mut q);
+            if q.domains.notify_ready() {
+                epoch.notify(&mut q);
+            }
             paused
         };
         *view = paused.wait();

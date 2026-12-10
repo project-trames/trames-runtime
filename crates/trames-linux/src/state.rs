@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
+use super::{MAX_WRITE, OutputFd, SyscallOutcome, errno, io_errno};
 use crate::LinuxMemoryAbi;
 use trames_execution::{Aarch64Abi, Registers};
 use trames_memory::{
-    Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
+    ADDRESS_LIMIT, Access, CpuMemory, Memory, MemoryError, PAGE_SIZE, Permissions, UserMemoryAccess,
 };
-use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
+use trames_vfs::{Errno, FdKind, MAX_PATH, Vfs};
 
 type Result<T> = std::result::Result<T, Errno>;
 pub(crate) struct VectorImport {
@@ -1151,6 +1151,34 @@ impl Linux {
     pub fn mmap_is_additive(a: [u64; 6]) -> bool {
         a[2] == 3 && a[3] & 0x23 == 0x22 && a[3] & (0x10 | 0x2000 | 0x100000) == 0
     }
+    pub fn mprotect_is_additive(a: [u64; 6]) -> bool {
+        matches!(a[2], 1 | 3) && a[1] != 0
+    }
+    pub fn mprotect_additive_for<A: LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut Memory,
+    ) -> Option<Result<u64>> {
+        if !Self::mprotect_is_additive(a) {
+            return None;
+        }
+        let start = A::mapping_address(a[0]);
+        if !start.is_multiple_of(PAGE_SIZE) {
+            return Some(Err(Errno(22)));
+        }
+        let len = match Self::page_length(a[1]) {
+            Ok(len) if A::mapping_fits(start, len) => len,
+            _ => return Some(Err(Errno(12))),
+        };
+        match memory.protect_additive(start, len, A::permissions(a[2])) {
+            Ok(true) => {
+                memory.report_write_only(start, len, A::report_no_read(a[2]));
+                Some(Ok(0))
+            }
+            Ok(false) => None,
+            Err(error) => Some(Err(Self::memory_errno(error))),
+        }
+    }
     /// Pure new private-anonymous ownership; reuse the ordinary mmap ABI
     /// validation/address allocator, publishing only after the full preflight.
     pub fn mmap_additive(&mut self, a: [u64; 6], memory: &mut Memory) -> Option<Result<u64>> {
@@ -2237,6 +2265,50 @@ impl Linux {
 mod tests {
     use super::*;
     use trames_vfs::O_NONBLOCK;
+    #[test]
+    fn additive_mprotect_keeps_both_mapping_abis_and_fallback_errors() {
+        fn check<A: LinuxMemoryAbi>() {
+            let mut linux = Linux::new(0);
+            let mut memory = Memory::default();
+            memory.reserve(0x200000, 3 * PAGE_SIZE, false).unwrap();
+            let args = |address, len, prot| [address, len, prot, 0, 0, 0];
+            assert_eq!(
+                linux.mprotect_additive_for::<A>(args(0x200001, PAGE_SIZE, 3), &mut memory),
+                Some(Err(Errno(22)))
+            );
+            assert_eq!(
+                linux.mprotect_additive_for::<A>(args(0x200000, u64::MAX, 3), &mut memory),
+                Some(Err(Errno(12)))
+            );
+            for prot in [0, 2, 4, 5, 7, 0x1003] {
+                assert!(
+                    linux
+                        .mprotect_additive_for::<A>(args(0x200000, PAGE_SIZE, prot), &mut memory)
+                        .is_none()
+                );
+            }
+            assert_eq!(
+                linux.mprotect_additive_for::<A>(args(0x200000, PAGE_SIZE - 1, 1), &mut memory),
+                Some(Ok(0))
+            );
+            assert_eq!(
+                linux.mprotect_additive_for::<A>(args(0x201000, PAGE_SIZE, 3), &mut memory),
+                Some(Ok(0))
+            );
+            memory.write(0x201000, b"ok").unwrap();
+            assert!(
+                linux
+                    .mprotect_additive_for::<A>(args(0x201000, 3 * PAGE_SIZE, 3), &mut memory)
+                    .is_none()
+            );
+            assert_eq!(
+                linux.mapping_control::<A>(226, args(0x201000, 3 * PAGE_SIZE, 3), &mut memory),
+                Err(Errno(12))
+            );
+        }
+        check::<trames_execution::Aarch64Abi>();
+        check::<trames_execution::X86_64Abi>();
+    }
     #[test]
     fn thread_exit_registration_accepts_unmapped_addresses_and_keeps_original_task_identity() {
         let mut l = Linux::new(0);

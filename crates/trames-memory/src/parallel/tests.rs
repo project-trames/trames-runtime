@@ -749,3 +749,194 @@ fn raw_epoch_promotes_logical_zeros_without_charging_or_retaining_zero_byte_loan
         Some(91u64.to_le_bytes())
     );
 }
+
+#[test]
+fn additive_protection_reaches_live_views_then_revocation_requires_joined_custody() {
+    const BASE: u64 = 0x200000;
+    const LEN: u64 = 0x200000;
+    for permissions in [Permissions::R, Permissions::RW] {
+        let mut memory = Memory::new(ADDRESS_LIMIT as usize);
+        memory.reserve(BASE, LEN, false).unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(matches!(
+            view.read_array::<1>(BASE),
+            Err(MemoryError::Permission { .. })
+        ));
+        let entered = Barrier::new(2);
+        let published = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                entered.wait();
+                published.wait();
+                assert_eq!(view.read_array::<1>(BASE).unwrap(), [0]);
+                assert_eq!(
+                    view.hardware_page_info(BASE).unwrap().permissions,
+                    permissions
+                );
+                if permissions.write {
+                    view.write(BASE, b"peer").unwrap();
+                    view.write(BASE + LEN - 4, b"tail").unwrap();
+                } else {
+                    assert!(matches!(
+                        view.write(BASE, b"x"),
+                        Err(MemoryError::Permission { .. })
+                    ));
+                }
+            });
+            entered.wait();
+            assert!(memory.protect_additive(BASE, LEN, permissions).unwrap());
+            assert_eq!(memory.virtual_bytes(), LEN);
+            published.wait();
+        });
+        if permissions.write {
+            let mut owner = memory.parallel_view(&mut registry).unwrap();
+            assert_eq!(owner.read_array::<4>(BASE).unwrap(), *b"peer");
+            assert_eq!(owner.read_array::<4>(BASE + LEN - 4).unwrap(), *b"tail");
+            owner.write(BASE, b"next").unwrap();
+            assert_eq!(view.read_array::<4>(BASE).unwrap(), *b"next");
+            drop(owner);
+        }
+        assert!(!memory
+            .protect_additive(BASE, LEN, Permissions::NONE)
+            .unwrap());
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.protect(BASE, LEN, Permissions::NONE).unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert!(matches!(
+            view.read_array::<1>(BASE),
+            Err(MemoryError::Permission { .. })
+        ));
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.unmap(BASE, LEN).unwrap();
+        memory.reserve(BASE, LEN, false).unwrap();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        assert!(memory.protect_additive(BASE, LEN, Permissions::RW).unwrap());
+        assert_eq!(
+            view.read_array::<4>(BASE).unwrap(),
+            [0; 4],
+            "fresh publication after joined retirement"
+        );
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.unmap(BASE, LEN).unwrap();
+        assert_eq!(memory.virtual_bytes(), 0);
+        assert_eq!(memory.resident_bytes(), 0);
+    }
+}
+
+#[test]
+fn additive_protection_preflights_holes_permissions_locks_and_reservation_split_limits() {
+    const BASE: u64 = 0x200000;
+    let mut memory = Memory::new(ADDRESS_LIMIT as usize);
+    memory.reserve(BASE, 3 * PAGE_SIZE, false).unwrap();
+    for permissions in [
+        Permissions::NONE,
+        Permissions::RX,
+        Permissions {
+            read: false,
+            write: true,
+            execute: false,
+        },
+    ] {
+        assert!(!memory
+            .protect_additive(BASE, PAGE_SIZE, permissions)
+            .unwrap());
+    }
+    assert!(!memory
+        .protect_additive(BASE + 1, PAGE_SIZE, Permissions::RW)
+        .unwrap());
+    assert!(!memory
+        .protect_additive(BASE, 4 * PAGE_SIZE, Permissions::RW)
+        .unwrap());
+    memory.set_range_lock(BASE, PAGE_SIZE, Some(true)).unwrap();
+    assert!(!memory
+        .protect_additive(BASE, PAGE_SIZE, Permissions::RW)
+        .unwrap());
+    memory.set_range_lock(BASE, PAGE_SIZE, None).unwrap();
+    for index in 1..MAX_RESERVATIONS {
+        memory
+            .reserve(BASE + (index as u64 * 4) * PAGE_SIZE, PAGE_SIZE, false)
+            .unwrap();
+    }
+    let bytes = memory.virtual_bytes();
+    let revision = memory.revision;
+    assert_eq!(
+        memory.protect_additive(BASE + PAGE_SIZE, PAGE_SIZE, Permissions::RW),
+        Err(MemoryError::Limit)
+    );
+    assert_eq!(memory.virtual_bytes(), bytes);
+    assert_eq!(memory.revision, revision);
+    assert!(memory.is_reserved(BASE, 3 * PAGE_SIZE));
+    assert!(
+        memory
+            .protect_additive(BASE, PAGE_SIZE, Permissions::RW)
+            .unwrap(),
+        "an edge conversion needs no extra reservation"
+    );
+}
+
+#[test]
+fn additive_protection_preserves_compatible_fork_and_numa_policies() {
+    let mut memory = Memory::default();
+    let base = 0x200000;
+    memory.reserve(base, 3 * PAGE_SIZE, false).unwrap();
+    memory.advise_fork(base, PAGE_SIZE, 10).unwrap();
+    memory.bind_numa_policy(base, 3 * PAGE_SIZE, 2).unwrap();
+    assert!(memory
+        .protect_additive(base, 3 * PAGE_SIZE, Permissions::RW)
+        .unwrap());
+    assert_eq!(memory.numa_mode_at(base), 2);
+    let child = memory.try_fork().unwrap();
+    assert!(child.is_free(base, PAGE_SIZE));
+    assert!(!child.is_free(base + PAGE_SIZE, PAGE_SIZE));
+}
+
+#[test]
+fn next_mapped_range_skips_reservations_and_holes_but_sees_live_commits() {
+    const BASE: u64 = 0x200000;
+    const LEN: u64 = 0x200000;
+    let mut memory = Memory::default();
+    memory.reserve(BASE, LEN, false).unwrap();
+    memory.map(BASE + LEN, LEN, Permissions::RW).unwrap();
+    let view = memory.parallel_view(&mut Default::default()).unwrap();
+    assert_eq!(view.next_mapped_range(BASE, BASE + LEN), None);
+    assert_eq!(
+        view.next_mapped_range(BASE, BASE + 3 * LEN),
+        Some(BASE + LEN..BASE + 2 * LEN)
+    );
+    let commit = BASE + 128 * PAGE_SIZE;
+    assert!(memory
+        .protect_additive(commit, 4 * PAGE_SIZE, Permissions::RW)
+        .unwrap());
+    memory
+        .map_anonymous_live(BASE + 3 * LEN, 2 * PAGE_SIZE)
+        .unwrap();
+    assert_eq!(
+        view.next_mapped_range(BASE, BASE + LEN),
+        Some(commit..commit + 4 * PAGE_SIZE)
+    );
+    assert_eq!(
+        view.next_mapped_range(commit + 4 * PAGE_SIZE, BASE + LEN),
+        None
+    );
+    assert_eq!(
+        view.next_mapped_range(BASE + 2 * LEN, BASE + 4 * LEN),
+        Some(BASE + 3 * LEN..BASE + 3 * LEN + 2 * PAGE_SIZE)
+    );
+    assert_eq!(
+        view.next_mapped_range(commit + 7, commit + 19),
+        Some(commit + 7..commit + 19)
+    );
+    assert_eq!(view.next_mapped_range(BASE, BASE), None);
+    assert_eq!(
+        memory.resident_bytes(),
+        0,
+        "queries never instantiate bytes"
+    );
+}

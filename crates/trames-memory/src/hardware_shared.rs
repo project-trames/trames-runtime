@@ -1446,4 +1446,84 @@ mod tests {
             assert_eq!(called.load(Ordering::Relaxed), 1);
         }
     }
+    #[test]
+    fn retained_neighbor_batches_preserve_order_overrides_permissions_and_live_gaps() {
+        use crate::{Access, Memory, Permissions};
+        const BASE: u64 = 0x200000;
+        let mut memory = Memory::default();
+        memory.map(BASE, 8 * PAGE_SIZE, Permissions::RW).unwrap();
+        let _pin = memory.pin_rw(BASE + 2 * PAGE_SIZE, 1).unwrap();
+        memory
+            .protect(BASE + 3 * PAGE_SIZE, PAGE_SIZE, Permissions::R)
+            .unwrap();
+        memory.unmap(BASE + 5 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        memory
+            .map_anonymous_live(BASE + 8 * PAGE_SIZE, 2 * PAGE_SIZE)
+            .unwrap();
+        let mut owners = std::collections::BTreeMap::new();
+        for index in [0, 1, 2, 3, 6, 7, 8, 9] {
+            let owner = Arc::new(Storage {
+                bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+                borrows: AtomicUsize::new(0),
+            });
+            let address = BASE + index * PAGE_SIZE;
+            // SAFETY: hardware-only View, fresh original canonical storage.
+            unsafe {
+                view.export_hardware_page(
+                    address,
+                    if index == 3 {
+                        Access::Read
+                    } else {
+                        Access::Write
+                    },
+                    |_| Ok(owner.clone()),
+                )
+            }
+            .unwrap();
+            owners.insert(address, owner);
+        }
+        let resident = memory.resident_bytes();
+        let collect = |lo: u64, hi: u64, back, permissions, limit| {
+            let mut addresses = Vec::new();
+            view.retained_hardware_neighbors(
+                BASE + lo * PAGE_SIZE,
+                BASE + hi * PAGE_SIZE,
+                back,
+                permissions,
+                |address, owner, info| {
+                    assert_eq!(owner.pointer(), owners[&address].pointer());
+                    let (single, expected) = view.retained_hardware_page(address).unwrap();
+                    assert_eq!(single.pointer(), owner.pointer());
+                    assert_eq!(info, expected);
+                    if permissions.write {
+                        view.hardware_write_frame(address).unwrap();
+                    }
+                    addresses.push((address - BASE) / PAGE_SIZE);
+                    addresses.len() < limit
+                },
+            );
+            addresses
+        };
+        assert_eq!(collect(0, 3, false, Permissions::RW, 99), [0, 1, 2]);
+        assert_eq!(collect(0, 3, true, Permissions::RW, 99), [2, 1, 0]);
+        assert_eq!(collect(0, 4, false, Permissions::RW, 99), [0, 1, 2]);
+        assert!(collect(0, 4, true, Permissions::RW, 99).is_empty());
+        assert_eq!(collect(3, 4, false, Permissions::R, 99), [3]);
+        assert!(collect(4, 10, false, Permissions::RW, 99).is_empty());
+        assert_eq!(collect(4, 10, true, Permissions::RW, 99), [9, 8, 7, 6]);
+        assert_eq!(collect(6, 10, false, Permissions::RW, 99), [6, 7, 8, 9]);
+        assert_eq!(collect(6, 10, false, Permissions::RW, 2), [6, 7]);
+        assert_eq!(memory.resident_bytes(), resident);
+        assert!(
+            owners
+                .values()
+                .all(|owner| owner.borrows.load(Ordering::Relaxed) == 0),
+            "no hardware byte gate is entered by metadata batching"
+        );
+    }
 }

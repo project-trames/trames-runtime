@@ -3,7 +3,7 @@
 use super::{tests::job, *};
 use std::sync::mpsc;
 use trames_cpu::Cpu;
-use trames_memory::{Memory, Permissions, PAGE_SIZE};
+use trames_memory::{Memory, PAGE_SIZE, Permissions};
 type TestEpoch = super::Epoch<Cpu>;
 
 struct ProtocolGate {
@@ -52,11 +52,11 @@ fn widths() -> Vec<usize> {
 fn sleeping(epoch: &TestEpoch, slots: usize) {
     let mask = (1u64 << slots) - 1;
     let until = Instant::now() + Duration::from_secs(2);
-    let mut q = epoch.queues.lock().unwrap();
+    let mut q = epoch.queues.lock();
     while q.sleeping_slots & mask != mask {
         let left = until.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "workers did not register their waits");
-        q = epoch.changed.wait_timeout(q, left).unwrap().0;
+        epoch.changed.wait_for(&mut q, left);
     }
 }
 
@@ -75,7 +75,7 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                     true,
                 );
                 epoch.bind_session(true);
-                epoch.queues.lock().unwrap().idle_notified = true;
+                epoch.queues.lock().idle_notified = true;
                 let (entered, entrance) = mpsc::sync_channel(1);
                 let (release, resume) = mpsc::channel();
                 epoch.protocols.register(
@@ -144,7 +144,7 @@ fn new_ready_admission_wakes_already_active_idle_slots() {
     for slots in widths() {
         let (events, _) = mpsc::channel();
         let epoch = TestEpoch::with_events(Arc::new(Control::new(1000)), events, true);
-        epoch.queues.lock().unwrap().idle_notified = true;
+        epoch.queues.lock().idle_notified = true;
         let (done, returned) = mpsc::channel();
         let threads: Vec<_> = (0..slots)
             .map(|slot| {
@@ -191,7 +191,7 @@ fn new_ready_admission_wakes_already_active_idle_slots() {
 fn new_deadline_interrupts_an_indefinite_idle_wait() {
     let (events, _) = mpsc::channel();
     let epoch = TestEpoch::with_events(Arc::new(Control::new(1000)), events, true);
-    epoch.queues.lock().unwrap().idle_notified = true;
+    epoch.queues.lock().idle_notified = true;
     let (done, returned) = mpsc::channel();
     let e = epoch.clone();
     let worker = std::thread::spawn(move || {
@@ -277,7 +277,7 @@ fn unlocked_timer_delivery_observes_completion_before_sleep() {
         let epoch =
             TestEpoch::with_events(Arc::new(Control::with_budget(1000, true)), events, true);
         epoch.bind_session(true);
-        epoch.queues.lock().unwrap().idle_notified = true;
+        epoch.queues.lock().idle_notified = true;
         let timers = Arc::new(trames_kernel::timers::Timers::default());
         epoch.bind_timers(timers.clone());
         let directory = trames_kernel::signal::IoDirectory::default();

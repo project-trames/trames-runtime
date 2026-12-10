@@ -121,6 +121,7 @@ impl Domain {
         })
     }
     pub fn barrier(&self, request: &Arc<crate::barrier::Request>, caller: usize) {
+        let mut exits = Vec::new();
         let mut active = self.interrupts.lock().unwrap();
         for (&slot, running) in active.iter_mut() {
             if slot == caller {
@@ -130,18 +131,20 @@ impl Domain {
             running.barriers.push(request.clone());
             running.pending.store(true, Ordering::Relaxed);
             if let Some(interrupt) = &running.interrupt {
-                interrupt.request_exit();
+                exits.push(ExecutionRequest::Control(interrupt.clone()));
             }
         }
+        drop(active);
+        dispatch_exits(exits);
     }
-    fn pause(&self) {
+    fn pause(&self, exits: &mut ExitRequests) {
         self.paused.store(true, Ordering::Relaxed);
-        self.interrupt();
+        self.interrupt(exits);
     }
     pub fn interrupted(&self) -> bool {
         self.paused() || self.host_pause.load(Ordering::Relaxed)
     }
-    fn interrupt(&self) {
+    fn interrupt(&self, exits: &mut ExitRequests) {
         self.memory_pause.store(false, Ordering::Relaxed);
         // A CPU published before pause is kicked, including a not-yet-entered
         // CPU (the backend must latch the request). A later binder cannot enter.
@@ -151,7 +154,7 @@ impl Domain {
             }
             active.pending.store(true, Ordering::Relaxed);
             if let Some(interrupt) = &active.interrupt {
-                interrupt.request_exit();
+                exits.push(ExecutionRequest::Control(interrupt.clone()));
             }
         }
     }
@@ -161,13 +164,13 @@ impl Domain {
     pub fn memory_pause_requested(&self) -> bool {
         self.memory_pause.load(Ordering::Relaxed)
     }
-    fn pause_mappings(&self) {
+    fn pause_mappings(&self, exits: &mut ExitRequests) {
         self.memory_pause.store(true, Ordering::Relaxed);
         self.paused.store(true, Ordering::Relaxed);
         for active in self.interrupts.lock().unwrap().values() {
             active.pending.store(true, Ordering::Relaxed);
             if let Some(interrupt) = &active.interrupt {
-                interrupt.request_memory_exit();
+                exits.push(ExecutionRequest::Memory(interrupt.clone()));
             }
         }
     }
@@ -214,6 +217,7 @@ pub(super) struct Domains<C: Cpu> {
     entries: BTreeMap<u64, Entry<C>>,
     tasks: BTreeMap<u32, u64>,
     retired: Vec<u64>,
+    ready_checkpoints: BTreeSet<u64>,
     #[cfg(all(test, trames_interpreter_conformance))]
     pub events: Option<Sender<crate::workers::Event<C>>>,
     pub source_lifecycle: bool,
@@ -235,7 +239,7 @@ pub(crate) struct Checkpoint<C: Cpu> {
 }
 impl<C: Cpu> Domains<C> {
     pub fn barrier_domains(&self, original: u64, scope: crate::barrier::Scope) -> Vec<Arc<Domain>> {
-        use crate::barrier::{Scope, REGISTER_GLOBAL};
+        use crate::barrier::{REGISTER_GLOBAL, Scope};
         match scope {
             Scope::Private => vec![self.entries[&original].domain.clone()],
             Scope::Global => self
@@ -257,9 +261,9 @@ impl<C: Cpu> Domains<C> {
                 .collect(),
         }
     }
-    pub fn interrupt_host_pause(&self) {
+    pub fn interrupt_host_pause(&self, exits: &mut ExitRequests) {
         for entry in self.entries.values() {
-            entry.domain.interrupt();
+            entry.domain.interrupt(exits);
         }
     }
     pub fn new(_events: Option<Sender<crate::workers::Event<C>>>) -> Self {
@@ -269,13 +273,13 @@ impl<C: Cpu> Domains<C> {
             ..Self::default()
         }
     }
-    pub fn register(&mut self, job: &mut Job<C>) {
+    pub fn register(&mut self, job: &mut Job<C>, exits: &mut ExitRequests) {
         let view = job.work.memory.as_deref().expect("cohort view");
         let id = trames_memory::CpuMemory::instruction_identity(view).0;
         let pending = view.layout_requested();
         self.register_metadata(job, id, view.commit_domains());
         if pending {
-            self.pause_layouts(job.work.pid);
+            self.pause_layouts(job.work.pid, exits);
         }
     }
     pub fn register_waiting(&mut self, job: &mut Job<C>, id: u64) {
@@ -324,6 +328,7 @@ impl<C: Cpu> Domains<C> {
             assert!(entry.jobs.is_empty());
             if !entry.owned {
                 self.entries.remove(&id);
+                self.ready_checkpoints.remove(&id);
                 if self.source_lifecycle {
                     self.retired.push(id);
                 }
@@ -343,6 +348,12 @@ impl<C: Cpu> Domains<C> {
     pub fn contains(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
     }
+    pub fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+    pub fn has_ready_checkpoint(&self) -> bool {
+        !self.ready_checkpoints.is_empty()
+    }
     pub fn take_retired(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.retired)
     }
@@ -357,7 +368,7 @@ impl<C: Cpu> Domains<C> {
             .get(&id)
             .is_none_or(|entry| entry.owned && !entry.source_owned)
     }
-    pub fn pause_bytes(&mut self, id: u64) {
+    pub fn pause_bytes(&mut self, id: u64, exits: &mut ExitRequests) {
         let entry = self.entries.get_mut(&id).unwrap();
         if entry.domain.memory_pause_requested() {
             entry.abort_memory();
@@ -371,22 +382,22 @@ impl<C: Cpu> Domains<C> {
             entry.mm_only = true;
             entry.requested = Some(Instant::now());
             entry.quiescent = None;
-            entry.domain.pause();
+            entry.domain.pause(exits);
         }
     }
-    pub fn pause_proc_reads(&mut self, pid: u32) -> bool {
+    pub fn pause_proc_reads(&mut self, pid: u32, exits: &mut ExitRequests) -> bool {
         let Some(&id) = self.tasks.get(&pid) else {
             return false;
         };
-        self.pause_bytes(id);
+        self.pause_bytes(id, exits);
         self.entries.get_mut(&id).unwrap().proc_reads = true;
         true
     }
-    pub fn pause_layouts(&mut self, pid: u32) -> bool {
+    pub fn pause_layouts(&mut self, pid: u32, exits: &mut ExitRequests) -> bool {
         let Some(&id) = self.tasks.get(&pid) else {
             return false;
         };
-        self.pause_bytes(id);
+        self.pause_bytes(id, exits);
         self.entries.get_mut(&id).unwrap().layouts = true;
         true
     }
@@ -414,7 +425,7 @@ impl<C: Cpu> Domains<C> {
         entry.parked.remove(&pid).unwrap().take_prepared()
     }
 
-    pub fn pause_mappings(&mut self, id: u64) -> bool {
+    pub fn pause_mappings(&mut self, id: u64, exits: &mut ExitRequests) -> bool {
         let entry = self.entries.get_mut(&id).unwrap();
         if !entry.keys.is_empty()
             || entry.owned
@@ -426,7 +437,7 @@ impl<C: Cpu> Domains<C> {
             entry.mm_only = true;
             entry.requested = Some(Instant::now());
             entry.quiescent = None;
-            entry.domain.pause_mappings();
+            entry.domain.pause_mappings(exits);
         }
         true
     }
@@ -483,7 +494,7 @@ impl<C: Cpu> Domains<C> {
             }
         }
     }
-    pub fn pause(&mut self, ids: BTreeSet<u64>) {
+    pub fn pause(&mut self, ids: BTreeSet<u64>, exits: &mut ExitRequests) {
         for id in self.closure(ids) {
             let entry = self.entries.get_mut(&id).unwrap();
             entry.mm_only = false;
@@ -491,9 +502,9 @@ impl<C: Cpu> Domains<C> {
             if !entry.domain.paused() {
                 entry.requested = Some(Instant::now());
                 entry.quiescent = None;
-                entry.domain.pause();
+                entry.domain.pause(exits);
             } else {
-                entry.domain.interrupt();
+                entry.domain.interrupt(exits);
             }
         }
     }
@@ -508,7 +519,7 @@ impl<C: Cpu> Domains<C> {
             entry.abort_memory();
         }
     }
-    pub fn notify_ready(&mut self) {
+    pub fn notify_ready(&mut self) -> bool {
         let ready: Vec<_> = self
             .entries
             .iter()
@@ -517,9 +528,11 @@ impl<C: Cpu> Domains<C> {
                     .then_some(id)
             })
             .collect();
+        let changed = !ready.is_empty();
         for id in ready {
             let entry = self.entries.get_mut(&id).unwrap();
             entry.notified = true;
+            self.ready_checkpoints.insert(id);
             entry.quiescent = Some(Instant::now());
             #[cfg(all(test, trames_interpreter_conformance))]
             let ids = if entry.mm_only {
@@ -534,6 +547,7 @@ impl<C: Cpu> Domains<C> {
                 }
             }
         }
+        changed
     }
     fn source_group(&self, _ids: &BTreeSet<u64>) -> bool {
         #[cfg(all(test, trames_interpreter_conformance))]
@@ -568,6 +582,7 @@ impl<C: Cpu> Domains<C> {
         })?;
         let entry = self.entries.get_mut(&id).unwrap();
         entry.owned = true;
+        self.ready_checkpoints.remove(&id);
         entry.source_owned = true;
         entry.layouts = false;
         let jobs = std::mem::take(&mut entry.jobs);
@@ -634,6 +649,7 @@ impl<C: Cpu> Domains<C> {
             for id in &ids {
                 let entry = self.entries.get_mut(id).unwrap();
                 entry.owned = true;
+                self.ready_checkpoints.remove(id);
                 entry.source_owned = source;
                 jobs.append(&mut entry.jobs);
                 peers.extend(entry.parked.values().cloned());
@@ -661,7 +677,12 @@ impl<C: Cpu> Domains<C> {
         }
         None
     }
-    pub fn admit(&mut self, checkpoint: &mut Checkpoint<C>, job: Box<Job<C>>) {
+    pub fn admit(
+        &mut self,
+        checkpoint: &mut Checkpoint<C>,
+        job: Box<Job<C>>,
+        exits: &mut ExitRequests,
+    ) {
         let id = self.tasks[&job.work.pid];
         let entry = self.entries.get_mut(&id).unwrap();
         if checkpoint.ids.insert(id) {
@@ -669,7 +690,7 @@ impl<C: Cpu> Domains<C> {
             assert_eq!(entry.running, 0);
 
             assert!(entry.jobs.is_empty());
-            entry.domain.pause();
+            entry.domain.pause(exits);
             entry.owned = true;
             entry.source_owned = checkpoint.source_owned;
             entry.mm_only = checkpoint.mm_only;
@@ -688,6 +709,7 @@ impl<C: Cpu> Domains<C> {
         &mut self,
         checkpoint: Checkpoint<C>,
         resume: bool,
+        exits: &mut ExitRequests,
     ) -> (Vec<Box<Job<C>>>, Vec<Arc<Paused>>) {
         let Checkpoint::<C> {
             mut ids,
@@ -733,6 +755,7 @@ impl<C: Cpu> Domains<C> {
             entry.owned = false;
             entry.source_owned = false;
             entry.notified = false;
+            self.ready_checkpoints.remove(id);
         }
         ids.retain(|id| {
             if self.entries[id].members != 0 {
@@ -768,7 +791,7 @@ impl<C: Cpu> Domains<C> {
             .iter()
             .any(|id| !ids.contains(id) && self.entries[id].domain.paused())
         {
-            self.pause(closure);
+            self.pause(closure, exits);
             return (Vec::new(), peers);
         }
         for peer in &peers {
@@ -807,6 +830,13 @@ impl<C: Cpu> Domains<C> {
 
 #[cfg(all(test, trames_interpreter_conformance))]
 mod tests {
+    fn send<R>(publish: impl FnOnce(&mut ExitRequests) -> R) -> R {
+        let mut exits = Vec::new();
+        let result = publish(&mut exits);
+        dispatch_exits(exits);
+        result
+    }
+
     use trames_cpu::Cpu;
     type Work = crate::workers::Work<Cpu>;
     type Epoch = crate::run_queue::Epoch<Cpu>;
@@ -814,7 +844,7 @@ mod tests {
 
     use super::*;
     use trames_memory::{
-        CpuMemory, Memory, MemoryError, PageBacking, Permissions, SharedPage, PAGE_SIZE,
+        CpuMemory, Memory, MemoryError, PAGE_SIZE, PageBacking, Permissions, SharedPage,
     };
     use trames_vfs::Errno;
 
@@ -903,7 +933,7 @@ mod tests {
         drop(native);
         assert_eq!(request.finish(), Some(0));
         drop((late, first, other));
-        original.pause();
+        send(|exits| original.pause(exits));
         let scope = original.enter_scoped(0);
         let request = crate::barrier::Request::new();
         original.barrier(&request, 1);
@@ -1001,7 +1031,7 @@ mod tests {
         let interrupt = Arc::new(Interrupt(Default::default()));
         let guard = domain.enter(0, Arc::new(AtomicBool::new(false))).unwrap();
         assert!(guard.bind_interrupt(interrupt.clone()));
-        domain.pause();
+        send(|exits| domain.pause(exits));
         assert_eq!(interrupt.0.load(Ordering::Relaxed), 1);
         assert!(domain.enter(1, Arc::new(AtomicBool::new(false))).is_none());
         drop(guard);
@@ -1009,7 +1039,7 @@ mod tests {
         let guard = domain.enter(0, Arc::new(AtomicBool::new(false))).unwrap();
         assert!(guard.bind_interrupt(interrupt.clone()));
         drop(guard);
-        domain.pause();
+        send(|exits| domain.pause(exits));
         assert_eq!(interrupt.0.load(Ordering::Relaxed), 1);
     }
     #[test]
@@ -1023,7 +1053,7 @@ mod tests {
                 &epoch,
             ));
             let (original, view) = {
-                let q = epoch.queues.lock().unwrap();
+                let q = epoch.queues.lock();
                 (
                     (&*q.ready[0]) as *const Job as usize,
                     q.ready[0].work.memory.as_deref().unwrap() as *const _ as usize,
@@ -1038,7 +1068,7 @@ mod tests {
             );
             epoch.add(second);
             {
-                let q = epoch.queues.lock().unwrap();
+                let q = epoch.queues.lock();
                 assert_eq!(q.ready.len(), 2);
                 assert!(q
                     .ready
@@ -1080,7 +1110,7 @@ mod tests {
         let original = domain(1);
         let guard = original.enter(0, Arc::new(AtomicBool::new(false))).unwrap();
         original.host_pause.store(true, Ordering::Relaxed);
-        original.interrupt();
+        send(|exits| original.interrupt(exits));
         assert!(guard.pending());
         let interrupt = Arc::new(Interrupt(Default::default()));
         assert!(!guard.bind_interrupt(interrupt.clone()));
@@ -1101,11 +1131,11 @@ mod tests {
         let resumed = original.enter(0, Arc::new(AtomicBool::new(false))).unwrap();
         assert!(resumed.bind_interrupt(interrupt.clone()));
         original.host_pause.store(true, Ordering::Relaxed);
-        original.interrupt();
+        send(|exits| original.interrupt(exits));
         assert!(resumed.pending());
         assert_eq!(interrupt.0.load(Ordering::Relaxed), 1);
         drop(resumed);
-        original.pause();
+        send(|exits| original.pause(exits));
         original.host_pause.store(false, Ordering::Relaxed);
         assert!(
             original.paused(),
@@ -1324,7 +1354,7 @@ mod tests {
         epoch.ready_slots.store(1, Ordering::Relaxed);
         assert!(!pause.can_extend_slice());
         epoch.ready_slots.store(0, Ordering::Relaxed);
-        original.pause();
+        send(|exits| original.pause(exits));
         assert!(!pause.can_extend_slice());
         original.paused.store(false, Ordering::Relaxed);
         let denied = || false;
@@ -1372,7 +1402,7 @@ mod tests {
             &epoch,
         );
         for job in [&mut caller, &mut peer, &mut foreign] {
-            domains.register(job);
+            send(|exits| domains.register(job, exits));
             domains.running(job.work.pid);
         }
         let original = peer.domain.clone().unwrap();
@@ -1382,9 +1412,9 @@ mod tests {
         let guard = original.bind_interrupt(1, kick.clone()).unwrap();
         let other = unrelated.bind_interrupt(2, other_kick.clone()).unwrap();
         assert!(domains.returned(1).is_none());
-        assert!(domains.pause_mappings(original.id));
+        assert!(send(|exits| domains.pause_mappings(original.id, exits)));
         domains.hold(caller);
-        assert!(domains.pause_mappings(original.id)); // another caller joins, no second broadcast
+        assert!(send(|exits| domains.pause_mappings(original.id, exits))); // another caller joins, no second broadcast
         assert_eq!(kick.0.load(Ordering::Relaxed), 1);
         assert_eq!(other_kick.0.load(Ordering::Relaxed), 0);
         assert!(!unrelated.paused());
@@ -1404,7 +1434,7 @@ mod tests {
         checkpoint.jobs[0].work.memory =
             Some(Box::new(memory.parallel_view(&mut registry).unwrap()));
         paused.prepare(Box::new(memory.parallel_view(&mut registry).unwrap()));
-        let (ready, wake) = domains.restore(checkpoint, true);
+        let (ready, wake) = send(|exits| domains.restore(checkpoint, true, exits));
         assert_eq!(ready.len(), 1);
         assert!(!guard.pending());
         assert_eq!(domains.entries[&original.id].running, 1);
@@ -1440,20 +1470,20 @@ mod tests {
                 Box::new(memory.parallel_view(&mut registry).unwrap()),
                 &epoch,
             );
-            domains.register(&mut peer);
+            send(|exits| domains.register(&mut peer, exits));
             domains.running(1);
             let original = peer.domain.clone().unwrap();
             let guard = original
                 .bind_interrupt(0, Arc::new(Interrupt(Default::default())))
                 .unwrap();
-            assert!(domains.pause_mappings(original.id));
+            assert!(send(|exits| domains.pause_mappings(original.id, exits)));
             let paused = Paused::new(1, 0, peer.work.memory.take().unwrap());
             domains.pause_memory_worker(paused.clone());
             assert!(domains.suspended(original.id));
             match reason {
-                0 => domains.pause_bytes(original.id), // fork / proc / layout
-                1 => domains.pause(BTreeSet::from([original.id])), // closure / signal
-                _ => domains.abort_memory_waiters(),   // stop
+                0 => send(|exits| domains.pause_bytes(original.id, exits)), // fork / proc / layout
+                1 => send(|exits| domains.pause(BTreeSet::from([original.id]), exits)), // closure / signal
+                _ => domains.abort_memory_waiters(),                                    // stop
             }
             assert!(!domains.suspended(original.id));
             assert!(domains.take(false).is_none());

@@ -65,8 +65,8 @@ mod native_exclusive;
 #[cfg(feature = "native-code")]
 mod ordered;
 pub mod parallel;
-pub use parallel::page::MutablePage as SharedPage;
 pub use parallel::InterpreterRead;
+pub use parallel::page::MutablePage as SharedPage;
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
 mod native_buffer;
@@ -79,7 +79,7 @@ pub mod userfault;
 pub use mm_control::{ControlError, MmControl};
 mod process_transfer;
 mod raw;
-pub use process_transfer::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
+pub use process_transfer::{TRANSFER_WINDOW, TransferError, TransferRequest, TransferTarget};
 mod read_export;
 pub use read_export::MemoryRead;
 mod proc_maps;
@@ -105,8 +105,8 @@ mod user_copy;
 mod vma_policy;
 use backing::Backed;
 pub use backing::{
-    backing_changed, backing_invalidated, external_memory_changed, MappingRemap, PageBacking,
-    PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
+    MappingRemap, PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
+    backing_changed, backing_invalidated, external_memory_changed,
 };
 pub use cpu_memory::{
     CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, InterpreterScope, PageWriter,
@@ -122,8 +122,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 pub use user_copy::{CopiedInput, CopiedOutput};
@@ -1355,6 +1355,75 @@ impl Memory {
         Ok(())
     }
 
+    /// Commit pure anonymous PROT_NONE reservations without revoking any live
+    /// translation. Destructive/file/executable changes retain joined custody.
+    pub fn protect_additive(
+        &mut self,
+        address: u64,
+        len: u64,
+        permissions: Permissions,
+    ) -> Result<bool, MemoryError> {
+        if let Some(shared) = &self.shared {
+            return shared
+                .borrow_mut()
+                .protect_additive(address, len, permissions);
+        }
+        if !permissions.read
+            || permissions.execute
+            || len == 0
+            || !address.is_multiple_of(PAGE_SIZE)
+            || !len.is_multiple_of(PAGE_SIZE)
+        {
+            return Ok(false);
+        }
+        let Ok(end) = Self::mapping_end(address, len) else {
+            return Ok(false);
+        };
+        if end > self.va_limit
+            || self.userfaults.is_some()
+            || self.mapping_cleanup_pending()
+            || self.pages.range(address..end).next().is_some()
+            || self.anonymous.overlaps(address, end)
+            || self.locks.overlaps(address, end)
+            || self.anonymous.ranges.len() >= MAX_PAGE_DESCRIPTORS
+        {
+            return Ok(false);
+        }
+        let mut at = address;
+        while at < end {
+            let Some(stop) = self.reserved_end(at) else {
+                return Ok(false);
+            };
+            at = stop.min(end);
+        }
+        self.region_layout
+            .read()
+            .origins
+            .check_vvar_protection(address, end, permissions)?;
+        self.attachments.check_protect(address, end, permissions)?;
+        // Fork, dump and NUMA policy belongs to these original VMA addresses.
+        // Committing ordinary anonymous bytes preserves that policy unchanged.
+        // Reservation split limits are checked before any publication/effects.
+        self.remove_reservations(address, end)?;
+        self.parallel_reservations_dirty = true;
+        self.invalidate_proc_reads(address, end);
+        self.advance_mapping_revision(address, end, Some(permissions));
+        self.anonymous.insert(
+            address,
+            end,
+            self.anonymous_page(permissions),
+            &self.account,
+        );
+        self.note_anonymous_change(address, end);
+        if self.has_parallel_users() {
+            self.anonymous
+                .live
+                .publish(address, &self.anonymous.ranges[&address]);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_translations();
+        Ok(true)
+    }
     pub fn protect(
         &mut self,
         address: u64,

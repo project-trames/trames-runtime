@@ -288,16 +288,6 @@ impl View {
     pub(super) fn frame_slow(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let Some(&index) = self.snapshot.pages.get(&base) else {
-            if !self.snapshot.reservations.is_empty()
-                && self
-                    .snapshot
-                    .reservations
-                    .range(..=address)
-                    .next_back()
-                    .is_some_and(|(_, end)| address < *end)
-            {
-                return Err(MemoryError::Permission { address, access });
-            }
             if let Some(frame) = self.snapshot.anonymous.get(address, access)? {
                 if let Some(faults) = &self.snapshot.userfaults {
                     faults.check(address, access)?;
@@ -326,6 +316,17 @@ impl View {
                 }
                 self.install_translation(entry);
                 return Ok(frame);
+            }
+            // A live anonymous addition may commit an old PROT_NONE snapshot
+            // reservation. Only an actual anonymous miss consults that snapshot.
+            if self
+                .snapshot
+                .reservations
+                .range(..=address)
+                .next_back()
+                .is_some_and(|(_, end)| address < *end)
+            {
+                return Err(MemoryError::Permission { address, access });
             }
             return Err(MemoryError::Unmapped(address));
         };

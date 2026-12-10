@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Demand-driven physical interruption. The existing queue mutex owns these
-//! assignment tokens and the deadline armed by the embedding host wait.
+//! Demand-driven physical interruption. A separate object mutex owns
+//! queue -> preemption lock order publishes assignment demand and host deadlines.
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -114,12 +114,22 @@ impl Slots {
     pub fn arm(&mut self, deadline: Option<Instant>) {
         self.armed_deadline = deadline;
     }
+    pub fn oldest(&self, active: u64) -> Option<usize> {
+        self.running
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| active & (1 << slot) != 0)
+            .filter_map(|(slot, r)| r.as_ref().map(|r| (slot, r.began)))
+            .min_by_key(|(_, began)| *began)
+            .map(|(slot, _)| slot)
+    }
     pub fn service(
         &mut self,
         now: Instant,
         ready: impl Iterator<Item = u64>,
         active: u64,
-        maintenance: bool,
+        maintenance: Option<usize>,
+        exits: &mut super::ExitRequests,
     ) -> Option<Instant> {
         let mut candidates = self.candidates(ready, active);
         let quantum = Duration::from_nanos(trames_kernel::scheduling::FAIR_QUANTUM_NS);
@@ -131,22 +141,17 @@ impl Slots {
             let at = r.began + quantum;
             if at <= now {
                 r.requested = true;
-                r.interrupt.request_exit();
+                exits.push(super::ExecutionRequest::Control(r.interrupt.clone()));
             } else {
                 next = Some(next.map_or(at, |old: Instant| old.min(at)));
             }
         }
-        if maintenance && active != 0 && self.live() & active == active && self.requested() == 0 {
-            if let Some(r) = self
-                .running
-                .iter_mut()
-                .enumerate()
-                .filter(|(slot, _)| active & (1 << slot) != 0)
-                .filter_map(|(_, r)| r.as_mut())
-                .min_by_key(|r| r.began)
-            {
+        if let Some(slot) = maintenance
+            .filter(|_| active != 0 && self.live() & active == active && self.requested() == 0)
+        {
+            if let Some(r) = self.running.get_mut(slot).and_then(Option::as_mut) {
                 r.requested = true;
-                r.interrupt.request_exit();
+                exits.push(super::ExecutionRequest::Control(r.interrupt.clone()));
             }
         }
         next

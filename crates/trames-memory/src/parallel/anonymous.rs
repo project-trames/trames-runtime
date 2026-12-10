@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Frozen anonymous ranges with metadata allocated only for reached pages.
 use super::*;
+use parking_lot::RwLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 type FrameCache = [parking_lot::RwLock<BTreeMap<u64, Arc<Frame>>>; 64];
@@ -25,7 +27,7 @@ pub(crate) struct Anonymous {
     frame_generation: AtomicU64,
     pending_enabled: std::sync::atomic::AtomicBool,
     pending_frames: Mutex<Vec<Weak<Frame>>>,
-    chunks: Mutex<BTreeMap<u64, u64>>,
+    chunks: RwLock<BTreeMap<u64, u64>>,
     executable_ranges: usize,
     mmu: mmu::Pool,
     space: u64,
@@ -37,30 +39,39 @@ pub(crate) struct Anonymous {
 /// permission edit or frame-cache pruning through this shared index.
 #[derive(Default)]
 pub(crate) struct Additions {
-    ranges: Mutex<BTreeMap<u64, Arc<Range>>>,
+    ranges: RwLock<BTreeMap<u64, Arc<Range>>>,
+    non_empty: AtomicBool,
 }
 impl Additions {
     pub(crate) fn publish(&self, base: u64, source: &crate::anonymous::Range) {
         let range = Arc::new(Anonymous::freeze_range(source, None));
-        let mut ranges = self.ranges.lock().unwrap();
+        let mut ranges = self.ranges.write();
         assert!(
             ranges.insert(base, range).is_none(),
             "additions never replace a live range"
         );
+        drop(ranges);
+        self.non_empty.store(true, Ordering::Release);
     }
-    fn range(&self, address: u64) -> Option<&Range> {
-        let ranges = self.ranges.lock().unwrap();
-        let (_, range) = ranges
+    fn range_entry(&self, address: u64) -> Option<(u64, &Range)> {
+        if !self.non_empty.load(Ordering::Acquire) {
+            return None;
+        }
+        let ranges = self.ranges.read();
+        let (&base, range) = ranges
             .range(..=address)
             .next_back()
             .filter(|(_, r)| address < r.end)?;
         let pointer = Arc::as_ptr(range);
         // SAFETY: this insert-only owner outlives the borrow. Inserts never
         // move/remove heap allocations; no mutable Range/Frame reference exists.
-        Some(unsafe { &*pointer })
+        Some((base, unsafe { &*pointer }))
     }
     fn overlaps(&self, start: u64, end: u64) -> bool {
-        let ranges = self.ranges.lock().unwrap();
+        if !self.non_empty.load(Ordering::Acquire) {
+            return false;
+        }
+        let ranges = self.ranges.read();
         ranges
             .range(..=start)
             .next_back()
@@ -124,7 +135,7 @@ impl Anonymous {
         for item in self.ranges.values() {
             range(item);
         }
-        for item in self.live.ranges.lock().unwrap().values() {
+        for item in self.live.ranges.read().values() {
             range(item);
         }
     }
@@ -143,8 +154,7 @@ impl Anonymous {
             || self
                 .live
                 .ranges
-                .lock()
-                .unwrap()
+                .read()
                 .last_key_value()
                 .is_some_and(|(_, range)| address < range.end)
     }
@@ -198,7 +208,7 @@ impl Anonymous {
             frame_generation: AtomicU64::new(0),
             pending_enabled: std::sync::atomic::AtomicBool::new(false),
             pending_frames: Default::default(),
-            chunks: Mutex::new(BTreeMap::new()),
+            chunks: RwLock::new(BTreeMap::new()),
         }
     }
     fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, &Range)> {
@@ -311,18 +321,17 @@ impl Anonymous {
         let result = r.store.export_range(base, len, allocate)?;
         if result.is_some() {
             self.chunks
-                .lock()
-                .unwrap()
+                .write()
                 .entry(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)
                 .or_insert_with(new_backing_identity);
         }
         Ok(result)
     }
     pub(super) fn chunk_version(&self, chunk: u64) -> Option<u64> {
-        self.chunks.lock().unwrap().get(&chunk).copied()
+        self.chunks.read().get(&chunk).copied()
     }
     pub(super) fn note_changes(&self, ranges: &[std::ops::Range<u64>], generation: u64) {
-        let mut chunks = self.chunks.lock().unwrap();
+        let mut chunks = self.chunks.write();
         for range in ranges {
             let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
             let last = (range.end - 1) / crate::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -391,9 +400,36 @@ impl Anonymous {
             .filter(|(_, r)| address < r.end)
             .map(|(_, r)| r)
     }
+    fn range_entry(&self, address: u64) -> Option<(u64, &Range)> {
+        self.ranges
+            .range(..=address)
+            .next_back()
+            .filter(|(_, r)| address < r.end)
+            .map(|(&base, r)| (base, r))
+            .or_else(|| self.live.range_entry(address))
+    }
     fn range(&self, address: u64) -> Option<&Range> {
-        self.base_range(address)
-            .or_else(|| self.live.range(address))
+        self.range_entry(address).map(|(_, r)| r)
+    }
+    pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<std::ops::Range<u64>> {
+        let current = self
+            .ranges
+            .range(..=start)
+            .next_back()
+            .filter(|(_, r)| start < r.end)
+            .or_else(|| self.ranges.range(start..end).next())
+            .map(|(&base, r)| base.max(start)..r.end.min(end));
+        if !self.live.non_empty.load(Ordering::Acquire) {
+            return current;
+        }
+        let live = self.live.ranges.read();
+        let added = live
+            .range(..=start)
+            .next_back()
+            .filter(|(_, r)| start < r.end)
+            .or_else(|| live.range(start..end).next())
+            .map(|(&base, r)| base.max(start)..r.end.min(end));
+        current.into_iter().chain(added).min_by_key(|r| r.start)
     }
     pub(super) fn mapped_end(&self, address: u64) -> Option<u64> {
         Some(self.range(address)?.end)
@@ -419,8 +455,7 @@ impl Anonymous {
                 at = self
                     .live
                     .ranges
-                    .lock()
-                    .unwrap()
+                    .read()
                     .range(at..next)
                     .next()
                     .map_or(next, |(&base, _)| base);
@@ -437,17 +472,61 @@ impl Anonymous {
         self.executable_ranges != 0
     }
     pub(super) fn retained(&self, address: u64) -> Option<&Frame> {
-        if let Some(frame) = self.cached(address) {
+        self.retained_in(self.range(address)?, address)
+    }
+    fn retained_in<'a>(&'a self, range: &'a Range, address: u64) -> Option<&'a Frame> {
+        if let Some(frame) = Self::cached_in(range, address) {
             return Some(frame);
         }
-        let resident = self.range(address)?.store.lookup(address)?;
+        let resident = range.store.lookup(address)?;
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
-        self.metadata(address).ok().flatten()
+        self.get_in(range, address, None).ok().flatten()
+    }
+    /// Visit one direction with one range lookup per contiguous anonymous span.
+    /// The retained frame cache releases its shard lock before calling the visitor.
+    pub(super) fn retained_neighbors(
+        &self,
+        mut start: u64,
+        mut end: u64,
+        back: bool,
+        permissions: Permissions,
+        visit: &mut impl FnMut(u64, &Frame) -> bool,
+    ) -> bool {
+        while start < end {
+            let address = if back { end - PAGE_SIZE } else { start };
+            let Some((base, range)) = self.range_entry(address) else {
+                return false;
+            };
+            if range.permissions != permissions {
+                return false;
+            }
+            let lo = start.max(base);
+            let hi = end.min(range.end);
+            let mut at = if back { hi } else { lo };
+            while if back { at > lo } else { at < hi } {
+                let address = if back { at - PAGE_SIZE } else { at };
+                let Some(frame) = self.retained_in(range, address) else {
+                    return false;
+                };
+                if !visit(address, frame) {
+                    return false;
+                }
+                at = if back { address } else { address + PAGE_SIZE };
+            }
+            if back {
+                end = lo;
+            } else {
+                start = hi;
+            }
+        }
+        true
     }
     pub(super) fn cached(&self, address: u64) -> Option<&Frame> {
-        let r = self.range(address)?;
+        Self::cached_in(self.range(address)?, address)
+    }
+    fn cached_in(r: &Range, address: u64) -> Option<&Frame> {
         let shard = shard(address);
         let pointer = Arc::as_ptr(r.pages[shard].read().get(&address)?);
         // SAFETY: the frozen range owns every Arc until Snapshot teardown or a
@@ -470,6 +549,15 @@ impl Anonymous {
         let Some(r) = self.range(base) else {
             return Ok(None);
         };
+        self.get_in(r, address, access)
+    }
+    fn get_in<'a>(
+        &'a self,
+        r: &'a Range,
+        address: u64,
+        access: Option<Access>,
+    ) -> Result<Option<&'a Frame>, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
         if let Some(access) = access {
             if !r.permissions.allows(access) {
                 return Err(MemoryError::Permission { address, access });
@@ -491,8 +579,7 @@ impl Anonymous {
             }
             if self.hardware {
                 self.chunks
-                    .lock()
-                    .unwrap()
+                    .write()
                     .entry(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)
                     .or_insert_with(new_backing_identity);
             }

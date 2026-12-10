@@ -182,6 +182,30 @@ impl View {
     pub fn hardware_publication_matches(&self, token: &crate::HardwarePublication) -> bool {
         token.0 == self.snapshot.hardware_publication
     }
+    /// Next mapped metadata interval, without materializing bytes or querying
+    /// each page in an unmapped hole. Pure PROT_NONE reservations have no frame.
+    pub fn next_mapped_range(&self, start: u64, end: u64) -> Option<std::ops::Range<u64>> {
+        if start >= end {
+            return None;
+        }
+        let anonymous = self.snapshot.anonymous.next_mapped_range(start, end);
+        let mut pages = self.snapshot.pages.range((start & !(PAGE_SIZE - 1))..end);
+        let Some((&base, _)) = pages.next() else {
+            return anonymous;
+        };
+        let lo = base.max(start);
+        if anonymous.as_ref().is_some_and(|r| r.start <= lo) {
+            return anonymous;
+        }
+        let mut stop = base + PAGE_SIZE;
+        for (&next, _) in pages {
+            if next != stop || stop >= end {
+                break;
+            }
+            stop += PAGE_SIZE;
+        }
+        Some(lo..stop.min(end))
+    }
     /// Deltas after a previously observed mapping token. None means history
     /// expired or a full snapshot replacement: revalidate the cached mappings.
     pub fn hardware_mapping_changes(&self, since: u64) -> Option<impl Iterator<Item = u64> + '_> {
@@ -283,6 +307,9 @@ impl View {
                 debug_assert_eq!(pointer & crate::anonymous::TOKEN, 0);
                 pointer | crate::anonymous::TOKEN
             });
+        self.remember_hardware_token(address, frame, token);
+    }
+    fn remember_hardware_token(&self, address: u64, frame: &Frame, token: usize) {
         let mut permissions = frame.permissions;
         if frame.write_error.is_some() {
             permissions.write = false;
@@ -312,6 +339,13 @@ impl View {
         } else {
             self.snapshot.anonymous.retained(address)?
         };
+        let retained = Self::retained_frame(frame)?;
+        self.remember_hardware_frame(address, frame);
+        Some(retained)
+    }
+    fn retained_frame(
+        frame: &Frame,
+    ) -> Option<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo)> {
         if frame.error.is_some() || !frame.charge.resident() || !frame.hardware_shared_export {
             return None;
         }
@@ -319,10 +353,94 @@ impl View {
             .bytes
             .mutable()
             .or_else(|| frame.bytes.hardware_constant.get())?;
-        let storage = page.retained_hardware()?;
-        let info = Self::hardware_info(frame).ok()?;
-        self.remember_hardware_frame(address, frame);
-        Some((storage, info))
+        Some((page.retained_hardware()?, Self::hardware_info(frame).ok()?))
+    }
+    /// Retained neighbors in address order or reverse order, stopping at the
+    /// first absent/changed frame. Bounds are page-aligned backend intervals.
+    /// No IO, byte borrow, RAM charge or COW occurs.
+    /// Explicit frames use a BTree cursor; anonymous spans resolve their range
+    /// once. No range/cache lock is held across the hardware visitor.
+    pub fn retained_hardware_neighbors(
+        &self,
+        start: u64,
+        end: u64,
+        back: bool,
+        permissions: Permissions,
+        mut visit: impl FnMut(u64, &Arc<dyn crate::HardwareStorage>, HardwarePageInfo) -> bool,
+    ) {
+        if !self.hardware_mode {
+            return;
+        }
+        let mut cursor = if back { end } else { start };
+        while if back { cursor > start } else { cursor < end } {
+            let address = if back { cursor - PAGE_SIZE } else { cursor };
+            let mut pages =
+                self.snapshot
+                    .pages
+                    .range(if back { start..cursor } else { cursor..end });
+            let mut next = if back {
+                pages.next_back()
+            } else {
+                pages.next()
+            };
+            if next.is_some_and(|(&base, _)| base == address) {
+                while let Some((&base, &index)) = next {
+                    let expected = if back { cursor - PAGE_SIZE } else { cursor };
+                    if base != expected {
+                        break;
+                    }
+                    let frame = &self.snapshot.frames[index];
+                    if frame.permissions != permissions {
+                        return;
+                    }
+                    let Some((owner, info)) = Self::retained_frame(frame) else {
+                        return;
+                    };
+                    self.remember_hardware_token(base, frame, index);
+                    if !visit(base, &owner, info) {
+                        return;
+                    }
+                    cursor = if back { base } else { base + PAGE_SIZE };
+                    next = if back {
+                        pages.next_back()
+                    } else {
+                        pages.next()
+                    };
+                }
+            } else {
+                // Explicit frames override anonymous metadata (e.g. original
+                // pins). Stop this anonymous span before the next such frame.
+                let limit = next.map_or(if back { start } else { end }, |(&base, _)| {
+                    if back {
+                        base + PAGE_SIZE
+                    } else {
+                        base
+                    }
+                });
+                let (lo, hi) = if back {
+                    (limit, cursor)
+                } else {
+                    (cursor, limit)
+                };
+                if !self.snapshot.anonymous.retained_neighbors(
+                    lo,
+                    hi,
+                    back,
+                    permissions,
+                    &mut |base, frame| {
+                        let Some((owner, info)) = Self::retained_frame(frame) else {
+                            return false;
+                        };
+                        let token = frame as *const Frame as usize | crate::anonymous::TOKEN;
+                        self.remember_hardware_token(base, frame, token);
+                        visit(base, &owner, info)
+                    },
+                ) {
+                    return;
+                }
+                cursor = limit;
+            }
+        }
     }
     pub fn hardware_write_frame(
         &self,

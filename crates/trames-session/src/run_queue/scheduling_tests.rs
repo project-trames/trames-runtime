@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Real queue/I/O contracts on every host. No guest instruction emulation.
+use super::*;
+use trames_execution::{ArchitecturalState, ExecutionArchitecture};
+use trames_memory::{Memory, Permissions};
+type Abi = crate::profile::GuestAbi;
+type State = <Abi as ExecutionArchitecture>::State;
+#[derive(Default, Clone)]
+struct Fixture<const EXACT: bool>(State);
+#[cfg(not(feature = "guest-amd64"))]
+impl<const E: bool> trames_execution::Registers for Fixture<E> {
+    fn x(&self, n: usize) -> u64 {
+        self.0.x(n)
+    }
+    fn set_x(&mut self, n: usize, value: u64) {
+        self.0.set_x(n, value);
+    }
+    fn pc(&self) -> u64 {
+        self.0.pc
+    }
+}
+#[cfg(feature = "guest-amd64")]
+impl<const E: bool> trames_execution::X86_64RegisterFile for Fixture<E> {
+    fn general_registers(&self) -> &trames_execution::X86_64Registers {
+        &self.0.regs
+    }
+    fn general_registers_mut(&mut self) -> &mut trames_execution::X86_64Registers {
+        &mut self.0.regs
+    }
+    fn original_syscall(&self) -> u64 {
+        self.0.orig_rax
+    }
+    fn set_original_syscall(&mut self, n: u64) {
+        self.0.orig_rax = n;
+    }
+}
+impl<const E: bool> trames_engine::Cpu<Abi> for Fixture<E> {
+    type Engine = ();
+    #[cfg(not(feature = "guest-amd64"))]
+    const FEATURES: trames_execution::Features = trames_execution::Features {
+        hwcap: 0,
+        hwcap2: 0,
+    };
+    #[cfg(feature = "guest-amd64")]
+    const FEATURES: trames_execution::X86_64Features = trames_execution::X86_64Features;
+    const FEATURE_NAMES: &'static str = "scheduler contract";
+    const EXACT_INSTRUCTIONS: bool = E;
+    fn new(pc: u64, sp: u64) -> Self {
+        Self(Abi::initial_state(pc, sp))
+    }
+    fn sp(&self) -> u64 {
+        self.0.stack_pointer()
+    }
+    fn set_sp(&mut self, value: u64) {
+        self.0.set_stack_pointer(value);
+    }
+    fn set_pc(&mut self, value: u64) {
+        self.0.set_program_counter(value);
+    }
+    fn set_tls(&mut self, value: u64) {
+        self.0.set_thread_pointer(value);
+    }
+    fn architectural_state(&self) -> State {
+        self.0.clone()
+    }
+    fn restore_architectural_state(&mut self, state: &State) {
+        self.0.clone_from(state);
+    }
+    fn set_native_calls(&mut self, _: bool) {}
+    fn set_vulkan_calls(&mut self, _: bool) {}
+    fn clear_exclusive(&mut self) {}
+    fn fault_retired(&self) -> u64 {
+        0
+    }
+    fn decode_stats(&self) -> DecodeStats {
+        Default::default()
+    }
+    fn run(&mut self, _: &mut (), _: &mut Memory, _: u64) -> SliceOutcome {
+        panic!("not an execution backend")
+    }
+    fn run_parallel(
+        &mut self,
+        _: &mut (),
+        _: &mut trames_memory::parallel::View,
+        _: u64,
+    ) -> SliceOutcome {
+        panic!("not an execution backend")
+    }
+}
+fn epoch<const E: bool>(active: u64) -> Arc<Epoch<Fixture<E>>> {
+    let epoch = Epoch::configured(Arc::new(Control::with_budget(u64::MAX, false)), None, true);
+    epoch.active_slots.store(active, Ordering::Relaxed);
+    epoch
+}
+fn job<const E: bool>(
+    pid: u32,
+    epoch: &Arc<Epoch<Fixture<E>>>,
+    memory: &mut Memory,
+) -> Box<Job<Fixture<E>>> {
+    Job::new(
+        Work {
+            task: None,
+            audio: None,
+            gpu: None,
+            pid,
+            cpu: Fixture::default(),
+            memory: Some(Box::new(
+                memory.parallel_view(&mut Default::default()).unwrap(),
+            )),
+            control: epoch.control.clone(),
+            trace: Default::default(),
+            syscalls: None,
+        },
+        epoch.active_slots(),
+        0,
+        None,
+    )
+}
+fn memory() -> Memory {
+    let mut m = Memory::default();
+    m.map(0x1000, 4096, Permissions::RW).unwrap();
+    m
+}
+fn coverage<const E: bool>() {
+    let e = epoch::<E>(15);
+    let mut m = memory();
+    e.add(job(1, &e, &mut m));
+    let busy = e.take_with_engine(0, &mut ()).unwrap();
+    e.queues.lock().sleeping_slots = 14;
+    for pid in 2..=4 {
+        e.add(job(pid, &e, &mut m));
+        assert!(
+            !e.has_ready_for(0),
+            "an awake or sleeping free worker covers this job"
+        );
+    }
+    e.add(job(5, &e, &mut m));
+    assert!(e.has_ready_for(0));
+    e.park_hardware(busy, Arc::new(trames_memory::HardwareWait::default()));
+    assert!(!e.has_ready_for(0));
+}
+#[test]
+fn idle_workers_cover_ready_jobs_one_to_one_in_exact_and_native_schedules() {
+    coverage::<false>();
+    coverage::<true>();
+}
+#[test]
+fn pinned_ready_job_requires_its_busy_worker_without_waking_unrelated_sleepers() {
+    let e = epoch::<false>(15);
+    let mut m = memory();
+    e.add(job(1, &e, &mut m));
+    let _busy = e.take_with_engine(0, &mut ()).unwrap();
+    e.queues.lock().sleeping_slots = 14;
+    let mut pinned = job(2, &e, &mut m);
+    pinned.affinity = 1;
+    e.add(pinned);
+    assert!(e.has_ready_for(0));
+    assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 0);
+}
+#[test]
+fn one_notified_idle_worker_covers_repeated_maintenance_without_io_relay() {
+    for (host_waiting, completing) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+        let e = epoch::<false>(31);
+        let mut m = memory();
+        e.add(job(1, &e, &mut m));
+        let _busy = e.take_with_engine(0, &mut ()).unwrap();
+        let events = <Epoch<Fixture<false>> as trames_vfs::IoWake>::host_events(&e)
+            .unwrap()
+            .unwrap();
+        events.arm();
+        let mut q = e.queues.lock();
+        q.host_waiting = host_waiting;
+        q.completing = completing;
+        // Slot 1 may own host I/O; the next slot may be occupied by a
+        // queue-external completion. Neither can cover this maintenance.
+        q.sleeping_slots = 31 & !((1 << (1 + usize::from(host_waiting) + completing)) - 1);
+        e.publish_deadline(Instant::now().checked_sub(Duration::from_millis(1)));
+        for _ in 0..8 {
+            e.notify(&mut q);
+        }
+        assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 1);
+        assert_eq!(e.wake_traffic[1].load(Ordering::Relaxed), 0);
+        assert_eq!(
+            q.sleeping_slots.count_ones() as usize,
+            3 - usize::from(host_waiting) - completing
+        );
+        events.disarm();
+    }
+}
+#[test]
+fn an_already_timely_sleeper_covers_a_later_deadline() {
+    let e = epoch::<false>(7);
+    let mut m = memory();
+    e.add(job(1, &e, &mut m));
+    let _busy = e.take_with_engine(0, &mut ()).unwrap();
+    let mut q = e.queues.lock();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    q.sleeping_slots = 6;
+    q.sleep_deadlines[1] = Some(deadline);
+    // Slot 2 has no timeout, but slot 1 already services this timer on time.
+    e.publish_deadline(Some(deadline));
+    e.notify(&mut q);
+    assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 0);
+    e.publish_deadline(Some(deadline - Duration::from_millis(1)));
+    e.notify(&mut q);
+    assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 1);
+}
+#[test]
+fn incomplete_checkpoint_does_not_wake_idle_workers_or_unarmed_host_io() {
+    use std::net::{Ipv4Addr, TcpListener};
+    let e = epoch::<false>(15);
+    let mut m = memory();
+    e.add(job(1, &e, &mut m));
+    e.add(job(2, &e, &mut m));
+    let first = e.take_with_engine(0, &mut ()).unwrap();
+    let _peer = e.take_with_engine(1, &mut ()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut v = trames_vfs::Vfs::default();
+    v.configure_network(trames_vfs::NetworkMode::Loopback)
+        .unwrap();
+    let fd = v.socket(2, 1, 0).unwrap();
+    let socket = v.socket_fd(fd).unwrap();
+    assert!(matches!(
+        socket.connect(listener.local_addr().unwrap()),
+        Ok(()) | Err(trames_net::NetError(115))
+    ));
+    let _host = listener.accept().unwrap().0;
+    assert_eq!(socket.connect_complete(), Ok(true));
+    let direct =
+        trames_linux::DirectSyscalls::new(v.direct_descriptors()).with_network(v.direct_network());
+    let mut other = memory();
+    e.add(job(3, &e, &mut other));
+    let mut io = e.take_with_engine(2, &mut ()).unwrap();
+    let Some(trames_linux::IoAttempt::Blocked(pending)) = direct.start(
+        63,
+        [fd as u64, 0x1000, 1, 0, 0, 0],
+        io.work.memory.as_deref_mut().unwrap(),
+        3,
+        &e.io_target,
+        None,
+    ) else {
+        panic!("TCP must park without data");
+    };
+    assert!(pending.external_wait());
+    e.park_io(io, pending);
+    assert_eq!(
+        e.wake_traffic[1].load(Ordering::Relaxed),
+        0,
+        "external work cannot wake an unarmed host wait"
+    );
+    let events = <Epoch<Fixture<false>> as trames_vfs::IoWake>::host_events(&e)
+        .unwrap()
+        .unwrap();
+    {
+        let mut q = e.queues.lock();
+        q.host_waiting = true;
+        events.arm();
+        q.sleeping_slots = 8;
+    }
+    e.checkpoint(first, SliceOutcome::Syscall { instructions: 0 });
+    assert_eq!(
+        e.wake_traffic[0].load(Ordering::Relaxed),
+        0,
+        "a non-quiescent checkpoint has no work for an idle peer"
+    );
+    assert_eq!(e.wake_traffic[1].load(Ordering::Relaxed), 0);
+    events.disarm();
+}
+#[derive(Default)]
+struct Interrupt(AtomicU64);
+impl trames_engine::ExecutionInterrupt for Interrupt {
+    fn request_exit(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+fn maintenance(native_first: bool) {
+    let e = epoch::<false>(15);
+    let mut m = memory();
+    e.add(job(9, &e, &mut m));
+    let sleeper = e.take_with_engine(0, &mut ()).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(10);
+    e.park(
+        sleeper,
+        Some(WaitState::Sleep {
+            deadline,
+            remaining: 0,
+        }),
+    );
+    let mut jobs = Vec::new();
+    let mut interrupts = Vec::new();
+    for slot in 0..4 {
+        e.add(job(slot as u32 + 1, &e, &mut m));
+        jobs.push(Some(e.take_with_engine(slot, &mut ()).unwrap()));
+        let interrupt = Arc::new(Interrupt::default());
+        e.bind_execution(slot, Instant::now(), interrupt.clone());
+        interrupts.push(interrupt);
+    }
+    std::thread::sleep(Duration::from_millis(12));
+    if native_first {
+        e.preemption_deadline();
+    }
+    let barrier = std::sync::Barrier::new(4);
+    let chosen = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4)
+            .map(|slot| {
+                let e = &e;
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    e.has_ready_for(slot)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(chosen.iter().filter(|&&yes| yes).count(), 1);
+    let owner = chosen.iter().position(|&yes| yes).unwrap();
+    e.preemption_deadline();
+    assert_eq!(
+        interrupts
+            .iter()
+            .map(|i| i.0.load(Ordering::Relaxed))
+            .sum::<u64>(),
+        1
+    );
+    assert_eq!(interrupts[owner].0.load(Ordering::Relaxed), 1);
+    e.unbind_execution(owner);
+    e.park_hardware(
+        jobs[owner].take().unwrap(),
+        Arc::new(trames_memory::HardwareWait::default()),
+    );
+    let expired = e.take_with_engine(owner, &mut ()).unwrap();
+    assert_eq!(expired.work.pid, 9);
+    assert_eq!(e.maintenance_slot.load(Ordering::Relaxed), u64::MAX);
+    for slot in 0..4 {
+        assert!(!e.has_ready_for(slot));
+    }
+}
+
+#[test]
+fn due_timer_elects_one_worker_and_native_preemption_uses_that_same_owner() {
+    maintenance(false);
+}
+#[test]
+fn native_timer_still_services_due_work_without_any_cooperative_poll() {
+    maintenance(true);
+}
+
+#[test]
+fn physical_mapping_and_control_cancels_run_after_queue_and_preemption_unlock() {
+    struct Unlocked {
+        epoch: Weak<Epoch<Fixture<false>>>,
+        calls: AtomicU64,
+    }
+    impl trames_engine::ExecutionInterrupt for Unlocked {
+        fn request_exit(&self) {
+            let epoch = self.epoch.upgrade().unwrap();
+            assert!(
+                epoch.queues.try_lock().is_some(),
+                "native cancel holds no queue mutex"
+            );
+            assert!(
+                epoch.preemption_slots.try_lock().is_some(),
+                "native cancel holds no slot mutex"
+            );
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        fn request_memory_exit(&self) {
+            self.request_exit();
+        }
+    }
+    let epoch = epoch::<false>(3);
+    let mut memory = memory();
+    epoch.add(job(1, &epoch, &mut memory));
+    epoch.add(job(2, &epoch, &mut memory));
+    let caller = epoch.take_with_engine(0, &mut ()).unwrap();
+    let peer = epoch.take_with_engine(1, &mut ()).unwrap();
+    let interrupt = Arc::new(Unlocked {
+        epoch: Arc::downgrade(&epoch),
+        calls: AtomicU64::new(0),
+    });
+    let domain = peer.domain.as_ref().unwrap();
+    let lease = domain
+        .enter(1, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .unwrap();
+    assert!(lease.bind_interrupt(interrupt.clone()));
+    // One actual mapping request publishes paused/pending before dispatching.
+    let mut exits = Vec::new();
+    {
+        let mut q = epoch.queues.lock();
+        assert!(q.domains.pause_mappings(domain.id, &mut exits));
+        assert!(lease.pending());
+        assert_eq!(interrupt.calls.load(Ordering::Relaxed), 0);
+    }
+    dispatch_exits(exits);
+    assert_eq!(interrupt.calls.load(Ordering::Relaxed), 1);
+    epoch.pause_host(true);
+    assert_eq!(interrupt.calls.load(Ordering::Relaxed), 2);
+    drop(lease);
+    epoch.park(peer, None);
+    epoch.park(caller, None);
+}

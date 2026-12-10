@@ -1882,44 +1882,61 @@ fn execute_user<C: Cpu>(
             }
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
                 && snapshot.seccomp.mode() == 0
-                && crate::profile::number(&work.cpu) == 222
-                && trames_linux::Linux::mmap_is_additive(std::array::from_fn(|i| {
-                    crate::profile::argument(&work.cpu, i)
-                }))
+                && matches!(crate::profile::number(&work.cpu), 222 | 226)
             {
-                if let Some(task) = &work.task {
-                    let began = Instant::now();
-                    let attempt = crate::process::lifecycle::mapping::additive(
-                        task,
-                        work.pid,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
-                        &epoch.as_ref().unwrap().io_target,
-                    );
-                    match attempt {
-                        Ok(None) => {
-                            vm_checkpoint = true;
-                            break 'entry Some(result);
-                        }
-                        Ok(Some(value)) => {
-                            let elapsed = began.elapsed();
-                            job.stats.additive_mmaps += 1;
-                            job.stats.additive_time += elapsed;
-                            if snapshot.profile {
-                                syscall_time += elapsed;
+                let number = crate::profile::number(&work.cpu);
+                let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                let additive = if number == 222 {
+                    trames_linux::Linux::mmap_is_additive(args)
+                } else {
+                    trames_linux::Linux::mprotect_is_additive(args)
+                };
+                if additive {
+                    if let Some(task) = &work.task {
+                        let began = Instant::now();
+                        let attempt = if number == 222 {
+                            crate::process::lifecycle::mapping::additive(
+                                task,
+                                work.pid,
+                                args,
+                                &epoch.as_ref().unwrap().io_target,
+                            )
+                        } else {
+                            crate::process::lifecycle::mapping::additive_protect(
+                                task,
+                                work.pid,
+                                args,
+                                &epoch.as_ref().unwrap().io_target,
+                            )
+                        };
+                        match attempt {
+                            Ok(None) => {
+                                vm_checkpoint = true;
+                                break 'entry Some(result);
                             }
-                            work.trace.finish(&mut work.cpu, value);
-                            syscalls += 1;
-                            break 'entry None;
-                        }
-                        Err(wait) => {
-                            job.seccomp_entry = Some(snapshot.seccomp.entry_cpu(&work.cpu));
-                            job.pending_cpu = Some(result);
-                            parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                            Ok(Some(value)) => {
+                                let elapsed = began.elapsed();
+                                if number == 222 {
+                                    job.stats.additive_mmaps += 1;
+                                }
+                                job.stats.additive_time += elapsed;
+                                if snapshot.profile {
+                                    syscall_time += elapsed;
+                                }
+                                work.trace.finish(&mut work.cpu, value);
+                                syscalls += 1;
+                                break 'entry None;
+                            }
+                            Err(wait) => {
+                                job.seccomp_entry = Some(snapshot.seccomp.entry_cpu(&work.cpu));
+                                job.pending_cpu = Some(result);
+                                parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                            }
                         }
                     }
+                    unreachable!("local VM execution requires original task custody");
                 }
-                unreachable!("local VM execution requires original task custody");
             }
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
                 && crate::structural::Call::from_cpu(&work.cpu).is_some()

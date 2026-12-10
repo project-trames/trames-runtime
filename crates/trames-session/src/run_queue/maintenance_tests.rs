@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use trames_cpu::Cpu;
-use trames_memory::{Memory, Permissions, PAGE_SIZE};
+use trames_memory::{Memory, PAGE_SIZE, Permissions};
 
 struct Publication {
     epoch: Weak<Epoch<Cpu>>,
@@ -20,11 +20,11 @@ impl Publication {
         }
         // This callback is the real interval after consuming the event source
         // and before publishing its result. A peer may acquire the queue here.
-        let mut q = epoch.queues.lock().unwrap();
+        let mut q = epoch.queues.lock();
         q.idle_probe = q.idle_probe.wrapping_add(1);
         q.idle_notified = true;
         let observed = q.idle_probe;
-        assert!(!epoch.close_idle(&mut q, observed, false));
+        assert!(!super::tests::close_idle(&epoch, &mut q, observed, false));
         drop(q);
         self.observed.store(true, Ordering::Relaxed);
         epoch.control.close(crate::execution_control::End::Exited);
@@ -103,7 +103,7 @@ fn consumed_timer_remains_live_until_its_original_signal_callback_returns() {
     assert!(timers.due());
     assert!(epoch.take(0).is_none());
     assert!(publication.observed.load(Ordering::Relaxed));
-    assert_eq!(epoch.queues.lock().unwrap().completing, 0);
+    assert_eq!(epoch.queues.lock().completing, 0);
     assert_eq!(
         epoch.control.end(),
         Some(crate::execution_control::End::Exited)
@@ -123,7 +123,7 @@ fn original_protocol_progress_remains_live_until_its_callback_returns() {
     trames_vfs::IoWake::register_protocol(epoch.as_ref(), protocol).unwrap();
     assert!(epoch.take(0).is_none());
     assert!(publication.observed.load(Ordering::Relaxed));
-    assert_eq!(epoch.queues.lock().unwrap().completing, 0);
+    assert_eq!(epoch.queues.lock().completing, 0);
     assert_eq!(
         epoch.control.end(),
         Some(crate::execution_control::End::Exited)
