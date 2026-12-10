@@ -12,10 +12,20 @@ use std::{
 
 pub(super) trait Wake: Send + Sync {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool;
+    /// Accepted tickets stay with the original executor; return only those
+    /// needing the original unbound-ready handoff.
+    fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>>;
+}
+struct WakeBatch {
+    target: Arc<dyn Wake>,
+    tickets: Vec<Arc<Ticket>>,
 }
 impl<C: crate::profile::Cpu> Wake for crate::run_queue::Epoch<C> {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool {
         self.wake(ticket)
+    }
+    fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>> {
+        self.wake_many(tickets)
     }
 }
 pub(super) type Key = (u64, u64, u64);
@@ -565,6 +575,8 @@ impl Futexes {
         // Scheduler callbacks run after unlocking all buckets and keys.
         let woken = selected.len() as u64;
         let mut unbound = Vec::new();
+        let batch = selected.len() > 1;
+        let mut groups: Vec<WakeBatch> = Vec::new();
         for ticket in selected {
             let ticket = match ticket.decision.original.get() {
                 Some(original) => match original.upgrade() {
@@ -580,9 +592,25 @@ impl Futexes {
                 .unwrap()
                 .as_ref()
                 .and_then(Weak::upgrade);
-            if !target.is_some_and(|epoch| epoch.wake(&ticket)) {
+            if let Some(target) = target {
+                if batch {
+                    if let Some(group) = groups
+                        .iter_mut()
+                        .find(|group| Arc::ptr_eq(&group.target, &target))
+                    {
+                        group.tickets.push(ticket);
+                    } else {
+                        groups.push(WakeBatch { target, tickets: vec![ticket] });
+                    }
+                } else if !target.wake(&ticket) {
+                    unbound.push(ticket);
+                }
+            } else {
                 unbound.push(ticket);
             }
+        }
+        for group in groups {
+            unbound.extend(group.target.wake_many(&group.tickets));
         }
         if !unbound.is_empty() {
             let target = {
@@ -1029,6 +1057,105 @@ impl Authority {
 #[cfg(all(test, trames_interpreter_conformance))]
 mod tests {
     use super::*;
+    struct BatchWake {
+        table: Weak<Inner>,
+        singles: std::sync::atomic::AtomicUsize,
+        batches: Mutex<Vec<Vec<u32>>>,
+        reject: u32,
+    }
+    impl Wake for BatchWake {
+        fn wake(&self, ticket: &Arc<Ticket>) -> bool {
+            self.singles.fetch_add(1, Ordering::Relaxed);
+            ticket.pid != self.reject
+        }
+        fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>> {
+            let table = self.table.upgrade().unwrap();
+            assert!(table.queues.iter().all(|q| q.try_lock().is_ok()));
+            assert!(table.ready.try_lock().is_ok());
+            self.batches
+                .lock()
+                .unwrap()
+                .push(tickets.iter().map(|ticket| ticket.pid).collect());
+            tickets
+                .iter()
+                .filter(|ticket| ticket.pid == self.reject)
+                .cloned()
+                .collect()
+        }
+    }
+    fn batch_target(table: &Futexes, reject: u32) -> (Arc<BatchWake>, Weak<dyn Wake>) {
+        let wake = Arc::new(BatchWake {
+            table: Arc::downgrade(&table.0),
+            singles: Default::default(),
+            batches: Default::default(),
+            reject,
+        });
+        let target: Arc<dyn Wake> = wake.clone();
+        (wake, Arc::downgrade(&target))
+    }
+    #[test]
+    fn broadcast_groups_original_targets_and_hands_rejected_or_expired_tickets_off_once() {
+        let table = Futexes::default();
+        let key = (0, 9, 0x1000);
+        let (a, ta) = batch_target(&table, 3);
+        let (b, tb) = batch_target(&table, 0);
+        let (expired, te) = batch_target(&table, 0);
+        drop(expired);
+        let mut waits = Vec::new();
+        for (pid, target) in [
+            (1, Some(ta.clone())),
+            (2, Some(tb.clone())),
+            (3, Some(ta.clone())),
+            (4, Some(tb)),
+            (5, Some(te)),
+            (6, None),
+        ] {
+            waits.push(
+                table
+                    .wait_target(key, pid, 1, target, || Ok::<_, ()>(()))
+                    .unwrap(),
+            );
+        }
+        // Vector wait members must publish their original ticket, including
+        // its selected-member return value, rather than a second runnable job.
+        let vector = table
+            .wait_vector(&[key, (0, 9, 0x2000)], 7, Some(ta), || Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(table.wake(key, u32::MAX, u32::MAX), 7);
+        assert_eq!(*a.batches.lock().unwrap(), vec![vec![1, 3, 7]]);
+        assert_eq!(*b.batches.lock().unwrap(), vec![vec![2, 4]]);
+        assert_eq!(a.singles.load(Ordering::Relaxed), 0);
+        assert_eq!(b.singles.load(Ordering::Relaxed), 0);
+        assert!(vector.woken());
+        assert_eq!(vector.value(), 0);
+        let mut ready = Vec::new();
+        table.take_ready(&mut ready);
+        let mut pids: Vec<_> = ready.iter().map(|ticket| ticket.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![3, 5, 6]);
+        assert_eq!(table.wake(key, u32::MAX, u32::MAX), 0);
+        assert_eq!(table.wake((0, 9, 0x2000), u32::MAX, u32::MAX), 0);
+        drop(vector);
+        drop(waits);
+        empty(&table);
+    }
+    #[test]
+    fn single_wake_uses_original_direct_target_without_broadcast_grouping() {
+        let table = Futexes::default();
+        let key = (0, 9, 0x1000);
+        let (wake, target) = batch_target(&table, 0);
+        let wait = table
+            .wait_target(key, 1, 1, Some(target), || Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(table.wake(key, 1, 1), 1);
+        assert_eq!(wake.singles.load(Ordering::Relaxed), 1);
+        assert!(wake.batches.lock().unwrap().is_empty());
+        let mut ready = Vec::new();
+        table.take_ready(&mut ready);
+        assert!(ready.is_empty());
+        drop(wait);
+        empty(&table);
+    }
     #[test]
     fn vector_wait_keeps_one_original_wake_and_cancels_all_members_after_requeue() {
         let table = Futexes::default();

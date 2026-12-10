@@ -2571,27 +2571,40 @@ impl<C: Cpu> Epoch<C> {
         }
     }
     pub fn wake(&self, ticket: &Arc<Ticket>) -> bool {
+        self.wake_many(std::slice::from_ref(ticket)).is_empty()
+    }
+    /// One original queue custody/notification for a futex broadcast. Wake may
+    /// precede park; its already-claimed ticket is then consumed by park below.
+    pub fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>> {
         let mut exits = Vec::new();
         let mut q = self.queues.lock();
-        if self.control.stopped() || !q.members.contains(&ticket.pid) {
-            return false;
+        if self.control.stopped() {
+            return tickets.to_vec();
         }
-        if q.parked.get(&ticket.pid).is_some_and(|job| {
-            job.waiting
-                .as_ref()
-                .is_some_and(|w| w.matches_ticket(ticket))
-        }) {
-            let mut job = q.parked.remove(&ticket.pid).unwrap();
-            job.work.trace.finish(&mut job.work.cpu, ticket.value());
-            job.waiting = None;
-            job.stats.resumes += 1;
-            self.ready(&mut q, job, &mut exits);
+        let mut unbound = Vec::new();
+        let mut changed = false;
+        for ticket in tickets {
+            if !q.members.contains(&ticket.pid) {
+                unbound.push(ticket.clone());
+                continue;
+            }
+            if q.parked.get(&ticket.pid).is_some_and(|job| {
+                job.waiting.as_ref().is_some_and(|w| w.matches_ticket(ticket))
+            }) {
+                let mut job = q.parked.remove(&ticket.pid).unwrap();
+                job.work.trace.finish(&mut job.work.cpu, ticket.value());
+                job.waiting = None;
+                job.stats.resumes += 1;
+                self.ready(&mut q, job, &mut exits);
+                changed = true;
+            }
+        }
+        if changed {
             self.notify(&mut q); // affinity can require a particular worker
         }
-        // Wake may precede park. The ticket CAS is then consumed by park below.
         drop(q);
         dispatch_exits(exits);
-        true
+        unbound
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take(&self, slot: usize) -> Option<Box<Job<C>>> {
@@ -4595,6 +4608,105 @@ mod tests {
         // Old callbacks cannot resurrect a stopped cohort or retain a View.
         vfs.write(write, b"y").unwrap();
         assert!(epoch.take(0).is_none());
+    }
+    #[test]
+    fn futex_broadcast_resumes_parked_and_not_yet_parked_jobs_exactly_once() {
+        let table = crate::futex::Futexes::default();
+        let epoch = Epoch::new(Arc::new(Control::new(100)));
+        let target: std::sync::Weak<dyn crate::futex::Wake> = Arc::downgrade(&epoch) as _;
+        let key = (0, 1, 0x1000);
+        for pid in 1..=20 {
+            epoch.add(job(pid, &epoch));
+        }
+        for _ in 0..19 {
+            let running = epoch.take(0).unwrap();
+            let wait = table
+                .wait_target(key, running.work.pid, 1, Some(target.clone()), || {
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            epoch.park(
+                running,
+                Some(WaitState::Futex {
+                    wait,
+                    deadline: None,
+                }),
+            );
+        }
+        let running = epoch.take(0).unwrap();
+        let wait = table
+            .wait_target(key, running.work.pid, 1, Some(target), || Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(table.wake(key, u32::MAX, u32::MAX), 20);
+        assert_eq!(epoch.queues.lock().ready.len(), 19);
+        epoch.park(
+            running,
+            Some(WaitState::Futex {
+                wait,
+                deadline: None,
+            }),
+        );
+        assert_eq!(epoch.queues.lock().ready.len(), 20);
+        let mut resumed = std::collections::BTreeSet::new();
+        for _ in 0..20 {
+            let running = epoch.take(0).unwrap();
+            assert_eq!(running.stats.resumes, 1);
+            assert!(resumed.insert(running.work.pid));
+            assert!(running.waiting.is_none());
+            epoch.park(
+                running,
+                Some(WaitState::Sleep {
+                    deadline: Instant::now() + Duration::from_secs(3600),
+                    remaining: 0,
+                }),
+            );
+        }
+        assert_eq!(resumed.len(), 20);
+        assert_eq!(table.wake(key, u32::MAX, u32::MAX), 0);
+        let mut unbound = Vec::new();
+        table.take_ready(&mut unbound);
+        assert!(unbound.is_empty());
+        epoch.stop();
+        assert_eq!(epoch.drain().len(), 20);
+    }
+    #[test]
+    fn futex_broadcast_hands_foreign_and_stopped_owner_tickets_to_original_ready_hub() {
+        for stopped in [false, true] {
+            let table = crate::futex::Futexes::default();
+            let epoch = Epoch::new(Arc::new(Control::new(100)));
+            epoch.add(job(1, &epoch));
+            let running = epoch.take(0).unwrap();
+            let target: std::sync::Weak<dyn crate::futex::Wake> = Arc::downgrade(&epoch) as _;
+            let key = (0, 1, 0x1000);
+            let wait = table
+                .wait_target(key, 1, 1, Some(target.clone()), || Ok::<_, ()>(()))
+                .unwrap();
+            let foreign = table
+                .wait_target(key, 99, 1, Some(target), || Ok::<_, ()>(()))
+                .unwrap();
+            epoch.park(
+                running,
+                Some(WaitState::Futex {
+                    wait,
+                    deadline: None,
+                }),
+            );
+            if stopped {
+                epoch.stop();
+            }
+            assert_eq!(table.wake(key, u32::MAX, u32::MAX), 2);
+            assert_eq!(epoch.queues.lock().ready.len(), usize::from(!stopped));
+            let mut unbound = Vec::new();
+            table.take_ready(&mut unbound);
+            assert_eq!(
+                unbound.iter().map(|ticket| ticket.pid).collect::<Vec<_>>(),
+                if stopped { vec![1, 99] } else { vec![99] }
+            );
+            assert!(foreign.woken());
+            assert_eq!(table.wake(key, u32::MAX, u32::MAX), 0);
+            epoch.stop();
+            assert_eq!(epoch.drain().len(), 1);
+        }
     }
     #[test]
     fn wake_before_park_is_retained_and_cancellation_drops_blocked_leases() {

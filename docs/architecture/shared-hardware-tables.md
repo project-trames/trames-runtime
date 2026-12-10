@@ -147,3 +147,20 @@ subject to the original complete-cohort custody.
 
 See [Stage 3 validation](../validation/whpx-v6-stage3-20261211.md). HVF shared
 TTBR0, ARM BBM and the ETW-led Stage 4 work remain outstanding.
+
+## Stage 4 status
+
+The Stage 4B scheduler broadcast groups original futex tickets per executor and
+uses one queue custody and notification-planning pass per group. The independent
+physical WHP OUT probe shows RIP remains at OUT on direct reentry; the existing
+explicit completion is required and the monitor is unchanged. Correctness passed,
+but neither formal run reaches the v6 multi/width targets. See the complete
+[measurements and collector limitations](../validation/whpx-v6-stage4b-20261211.md).
+
+The HVF starting layout needed correction before any user root could be shared:
+its monitor/context previously lived in TTBR0 with TTBR1 walks disabled. Mac's
+validated `b20e0d7` prerequisite moves them to each CPU's own upper-canonical
+TTBR1 root. This does not yet implement shared TTBR0 or opt HVF into concurrent
+mapping edits. ARM BBM, per-mm retirement and the flush/admission proof remain
+required before that opt-in; the amd64 leaf replacement rule cannot be reused
+as an ARM valid-to-valid update.
