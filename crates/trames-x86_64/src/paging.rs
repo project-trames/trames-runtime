@@ -101,6 +101,12 @@ impl<P: TablePage> Tables<P> {
     pub fn root_address(&self) -> u64 {
         self.root.physical_address()
     }
+    /// Private root storage for a transport using shared user tables. The
+    /// caller must never mix private user mappings with shared user entries.
+    /// Supervisor table ownership remains with this stopped private root.
+    pub fn root_page(&mut self) -> &mut P {
+        &mut self.root
+    }
     pub fn user_pages(&self) -> usize {
         self.users.len()
     }

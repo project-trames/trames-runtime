@@ -792,6 +792,19 @@ impl Memory {
         self.execution_state = Some(state);
         self.parallel_cache = None;
     }
+    /// Initialize backend ownership once under the original mm custody. Fork
+    /// clears this state; CLONE_VM delegates to the same original Memory.
+    pub fn get_or_init_execution_state<T: ExecutionState, E>(
+        &mut self,
+        init: impl FnOnce() -> Result<Arc<T>, E>,
+    ) -> Result<Arc<T>, E> {
+        if let Some(state) = self.execution_state::<T>() {
+            return Ok(state);
+        }
+        let state = init()?;
+        self.set_execution_state(state.clone());
+        Ok(state)
+    }
     pub fn invalidate_instruction_cache(&mut self) {
         if let Some(shared) = &self.shared {
             shared.borrow_mut().invalidate_instruction_cache();
@@ -1892,6 +1905,23 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+#[test]
+fn execution_state_initializes_once_across_clone_vm_but_not_fork() {
+    struct State;
+    impl crate::ExecutionState for State { fn invalidate_instructions(&self) {} }
+    let mut memory = crate::Memory::default();
+    let state = memory.get_or_init_execution_state(|| Ok::<_, ()>(std::sync::Arc::new(State))).unwrap();
+    let mut same = memory.share();
+    let again = same.get_or_init_execution_state(|| -> Result<std::sync::Arc<State>, ()> { panic!("CLONE_VM must reuse its original backend") }).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&state, &again));
+    let child = same.try_fork().unwrap();
+    assert!(child.execution_state::<State>().is_none());
+    let mut other = crate::Memory::default();
+    assert!(other.get_or_init_execution_state(|| Err::<std::sync::Arc<State>, _>(())).is_err());
+    assert!(other.execution_state::<State>().is_none());
+}
+
     #[test]
     fn page_code_tokens_preserve_unrelated_code_and_track_wrap_shared_and_failed_writes() {
         let mut memory = Memory::default();

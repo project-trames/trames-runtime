@@ -1,0 +1,1203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-mm user tables; each CPU retains its private supervisor PML4 half.
+//!
+//! Hardware contract: Intel SDM Vol.3A §§4.8, 4.10.4.2–4.10.4.3. Aligned
+//! 64-bit atomic entries are shared with hardware A/D updates. No Rust byte
+//! references alias walkers. Children are initialized before Release publication
+//! of a present parent; x86 TSO orders those stores for hardware walkers. Fresh
+//! non-present admission needs no invalidation. Replacements, size changes and
+//! withdrawal advance a generation; their old owners survive until the transport
+//! proves every possible user has flushed or stopped with mandatory preentry
+//! invalidation. This is an amd64 MMU implementation, not an ARM BBM protocol.
+use crate::paging::{BLOCK_SIZE, MapError, PAGE_SIZE, TablePage};
+use parking_lot::{Mutex, MutexGuard};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use trames_execution::{GuestAbi, X86_64Abi};
+use trames_memory::{Access, HardwarePageInfo, HardwareRange, HardwareStorage, parallel::View};
+const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
+const NX: u64 = 1 << 63;
+const LARGE: u64 = 1 << 7;
+const SHARDS: usize = 64;
+fn entry(page: &impl TablePage, index: usize) -> &AtomicU64 {
+    // SAFETY: TablePage guarantees stable aligned storage. All software accesses
+    // here are atomic. No &u64 or byte reference aliases a hardware walker.
+    assert!(index < 512);
+    unsafe { &*page.pointer().as_ptr().add(index).cast::<AtomicU64>() }
+}
+fn zero(page: &impl TablePage) {
+    for index in 0..512 {
+        entry(page, index).store(0, Ordering::Relaxed);
+    }
+}
+fn physical<E>(address: u64, limit: u64) -> Result<(), MapError<E>> {
+    if address & !PHYSICAL != 0 || address >= limit {
+        Err(MapError::PhysicalAddress(address))
+    } else {
+        Ok(())
+    }
+}
+fn address<E>(va: u64) -> Result<(), MapError<E>> {
+    if va >= X86_64Abi::ADDRESS_LIMIT || !va.is_multiple_of(PAGE_SIZE) {
+        Err(MapError::VirtualAddress(va))
+    } else {
+        Ok(())
+    }
+}
+fn flags(info: HardwarePageInfo) -> u64 {
+    5 | (u64::from(info.writable) << 1) | if info.permissions.execute { 0 } else { NX }
+}
+struct Upper<P> {
+    pdpts: [Option<P>; 256],
+    pds: BTreeMap<u64, Arc<P>>,
+}
+enum Backing {
+    Page(Arc<dyn HardwareStorage>),
+    Range(Arc<dyn HardwareRange>, usize),
+}
+struct Leaf {
+    backing: Backing,
+    info: Option<HardwarePageInfo>,
+    flags: u64,
+}
+impl Leaf {
+    fn physical(&self) -> u64 {
+        match &self.backing {
+            Backing::Page(p) => p.physical_address(),
+            Backing::Range(p, n) => p.physical_address() + *n as u64,
+        }
+    }
+    fn live(&self) -> bool {
+        match &self.backing {
+            Backing::Page(p) => p.is_live(),
+            Backing::Range(p, _) => p.is_live(),
+        }
+    }
+}
+enum Mapping<P> {
+    Large {
+        owner: Arc<dyn HardwareRange>,
+        flags: u64,
+    },
+    Small {
+        pt: P,
+        leaves: Box<[Option<Leaf>; 512]>,
+        count: u16,
+    },
+}
+struct Chunk<P> {
+    version: Option<u64>,
+    directory: Arc<P>,
+    mapping: Option<Mapping<P>>,
+}
+struct Shard<P> {
+    chunks: HashMap<u64, Chunk<P>>,
+}
+enum Retired<P> {
+    Leaf(Leaf),
+    Mapping(Mapping<P>),
+}
+/// Shared lower-half page tables. Upper levels grow monotonically. Lock order
+/// is chunk shard -> upper -> retired, never the reverse. Retirement drops
+/// provider/control owners outside its lock.
+pub struct SharedTables<P: TablePage + Send + Sync> {
+    pml4: [AtomicU64; 256],
+    pml4_version: AtomicU64,
+    upper: Mutex<Upper<P>>,
+    shards: [Mutex<Shard<P>>; SHARDS],
+    tlb_generation: AtomicU64,
+    retired: Mutex<VecDeque<(u64, Retired<P>)>>,
+    physical_limit: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapResult {
+    Installed,
+    AlreadyPresent,
+    Replaced,
+}
+#[derive(Default, Debug)]
+pub struct SyncStats {
+    pub retired: usize,
+    pub chunks: usize,
+    pub examined: usize,
+    pub changed: usize,
+}
+/// Retained metadata for diagnostics and native lease tests; never a byte borrow.
+pub struct Binding {
+    pub owner: Arc<dyn HardwareStorage>,
+    pub range: Option<Arc<dyn HardwareRange>>,
+    pub info: Option<HardwarePageInfo>,
+    pub physical: u64,
+    pub large: bool,
+}
+/// Holds one 2 MiB shard from the race check through Runtime admission.
+pub struct ChunkGuard<'a, P: TablePage + Send + Sync> {
+    tables: &'a SharedTables<P>,
+    shard: MutexGuard<'a, Shard<P>>,
+    key: u64,
+}
+impl<P: TablePage + Send + Sync> SharedTables<P> {
+    pub fn new(physical_bits: u8) -> Result<Self, MapError<std::convert::Infallible>> {
+        if !(12..=52).contains(&physical_bits) {
+            return Err(MapError::PhysicalAddress(u64::from(physical_bits)));
+        }
+        Ok(Self {
+            pml4: std::array::from_fn(|_| AtomicU64::new(0)),
+            pml4_version: AtomicU64::new(1),
+            upper: Mutex::new(Upper {
+                pdpts: std::array::from_fn(|_| None),
+                pds: BTreeMap::new(),
+            }),
+            shards: std::array::from_fn(|_| {
+                Mutex::new(Shard {
+                    chunks: HashMap::new(),
+                })
+            }),
+            tlb_generation: AtomicU64::new(0),
+            retired: Mutex::new(VecDeque::new()),
+            physical_limit: 1 << physical_bits,
+        })
+    }
+    pub fn pml4_version(&self) -> u64 {
+        self.pml4_version.load(Ordering::Acquire)
+    }
+    pub fn tlb_generation(&self) -> u64 {
+        self.tlb_generation.load(Ordering::Acquire)
+    }
+    /// # Safety
+    /// The private root's CPU is stopped. On a new mm reset synced_version to
+    /// zero and invalidate old translations before dropping the old mm lease.
+    pub unsafe fn sync_root(&self, root: &mut impl TablePage, synced_version: &mut u64) -> bool {
+        let version = self.pml4_version();
+        if version == *synced_version {
+            return false;
+        }
+        for (i, pte) in self.pml4.iter().enumerate() {
+            entry(root, i).store(pte.load(Ordering::Acquire), Ordering::Release);
+        }
+        *synced_version = version;
+        true
+    }
+    pub fn lock(&self, va: u64) -> ChunkGuard<'_, P> {
+        let key = va >> 21;
+        ChunkGuard {
+            tables: self,
+            shard: self.shards[key as usize & 63].lock(),
+            key,
+        }
+    }
+    fn directory<E>(
+        &self,
+        va: u64,
+        alloc: &mut impl FnMut() -> Result<P, E>,
+    ) -> Result<Arc<P>, MapError<E>> {
+        let mut upper = self.upper.lock();
+        let key = va >> 30;
+        if let Some(pd) = upper.pds.get(&key) {
+            return Ok(pd.clone());
+        }
+        let slot = (va >> 39) as usize;
+        if upper.pdpts[slot].is_none() {
+            let page = alloc().map_err(MapError::Storage)?;
+            physical(page.physical_address(), self.physical_limit)?;
+            zero(&page);
+            let gpa = page.physical_address();
+            upper.pdpts[slot] = Some(page);
+            self.pml4[slot].store(gpa | 7, Ordering::Release);
+            self.pml4_version.fetch_add(1, Ordering::Release);
+        }
+        let page = alloc().map_err(MapError::Storage)?;
+        physical(page.physical_address(), self.physical_limit)?;
+        zero(&page);
+        let page = Arc::new(page);
+        let gpa = page.physical_address();
+        upper.pds.insert(key, page.clone());
+        entry(
+            upper.pdpts[slot].as_ref().unwrap(),
+            ((va >> 30) & 511) as usize,
+        )
+        .store(gpa | 7, Ordering::Release);
+        Ok(page)
+    }
+    fn retire(&self, items: impl IntoIterator<Item = Retired<P>>) {
+        let mut retired = self.retired.lock();
+        // Assign generations under this lock so different shards cannot append
+        // generations out of order. Old owners remain retained locally meanwhile.
+        let generation = self.tlb_generation.fetch_add(1, Ordering::Release) + 1;
+        retired.extend(items.into_iter().map(|item| (generation, item)));
+    }
+    /// # Safety
+    /// All possible users of generations <= acked completed full TLB/walk-cache
+    /// invalidation, or are stopped and cannot enter before that invalidation.
+    pub unsafe fn reclaim_up_to(&self, acked: u64) -> usize {
+        let mut retired = self.retired.lock();
+        let mut ready = Vec::new();
+        while retired
+            .front()
+            .is_some_and(|(generation, _)| *generation <= acked)
+        {
+            ready.push(retired.pop_front().unwrap().1);
+        }
+        drop(retired);
+        let count = ready.len();
+        for item in ready {
+            match item {
+                Retired::Leaf(leaf) => drop(leaf),
+                Retired::Mapping(mapping) => drop(mapping),
+            }
+        }
+        count
+    }
+    pub fn retired_count(&self) -> usize {
+        self.retired.lock().len()
+    }
+    pub fn binding(&self, va: u64) -> Option<Binding> {
+        let guard = self.lock(va);
+        let chunk = guard.shard.chunks.get(&guard.key)?;
+        match chunk.mapping.as_ref()? {
+            Mapping::Large { owner, .. } => Some(Binding {
+                owner: owner.clone(),
+                range: Some(owner.clone()),
+                info: None,
+                physical: owner.physical_address() + (va & (BLOCK_SIZE - 1)),
+                large: true,
+            }),
+            Mapping::Small { leaves, .. } => {
+                let leaf = leaves[((va >> 12) & 511) as usize].as_ref()?;
+                let owner: Arc<dyn HardwareStorage> = match &leaf.backing {
+                    Backing::Page(owner) => owner.clone(),
+                    Backing::Range(owner, _) => owner.clone(),
+                };
+                let range = match &leaf.backing {
+                    Backing::Range(owner, _) => Some(owner.clone()),
+                    _ => None,
+                };
+                Some(Binding {
+                    owner,
+                    range,
+                    info: leaf.info,
+                    physical: leaf.physical(),
+                    large: false,
+                })
+            }
+        }
+    }
+    /// Cold diagnostic enumeration. Production fault/synchronization paths use
+    /// chunk guards and bounded ranges, never this complete snapshot.
+    pub fn bindings(&self) -> Vec<(u64, Binding)> {
+        let mut addresses = Vec::new();
+        for shard in &self.shards {
+            for (&key, chunk) in &shard.lock().chunks {
+                match &chunk.mapping {
+                    Some(Mapping::Large { .. }) => addresses.extend(
+                        (key * BLOCK_SIZE..(key + 1) * BLOCK_SIZE).step_by(PAGE_SIZE as usize),
+                    ),
+                    Some(Mapping::Small { leaves, .. }) => addresses.extend(
+                        leaves
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.is_some())
+                            .map(|(i, _)| key * BLOCK_SIZE + i as u64 * PAGE_SIZE),
+                    ),
+                    None => (),
+                }
+            }
+        }
+        addresses
+            .into_iter()
+            .filter_map(|va| self.binding(va).map(|binding| (va, binding)))
+            .collect()
+    }
+    pub fn chunk_pages(&self, va: u64) -> usize {
+        let guard = self.lock(va);
+        match guard
+            .shard
+            .chunks
+            .get(&guard.key)
+            .and_then(|c| c.mapping.as_ref())
+        {
+            Some(Mapping::Large { .. }) => 512,
+            Some(Mapping::Small { count, .. }) => usize::from(*count),
+            None => 0,
+        }
+    }
+    pub fn mapped_pages(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                s.lock()
+                    .chunks
+                    .values()
+                    .map(|c| match &c.mapping {
+                        None => 0,
+                        Some(Mapping::Large { .. }) => 512,
+                        Some(Mapping::Small { count, .. }) => usize::from(*count),
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+    /// Once per mm at the original joined preparation boundary. None denotes
+    /// expired history/COW. No bytes are populated, charged or borrowed here.
+    pub fn sync_changes<E>(
+        &self,
+        memory: &View,
+        changes: Option<&[Range<u64>]>,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<SyncStats, MapError<E>> {
+        let mut stats = SyncStats::default();
+        for (shard_index, mutex) in self.shards.iter().enumerate() {
+            let mut shard = mutex.lock();
+            let mut keys = Vec::new();
+            match changes {
+                None => keys.extend(shard.chunks.keys().copied()),
+                Some(ranges) => {
+                    for range in ranges {
+                        if range.is_empty() {
+                            continue;
+                        }
+                        let first = range.start >> 21;
+                        let last = (range.end - 1) >> 21;
+                        if (last - first) / (SHARDS as u64) < shard.chunks.len() as u64 {
+                            let begin = first + ((shard_index as u64).wrapping_sub(first) & 63);
+                            for key in (begin..=last).step_by(SHARDS) {
+                                if shard.chunks.contains_key(&key) {
+                                    keys.push(key);
+                                }
+                            }
+                        } else {
+                            keys.extend(
+                                shard
+                                    .chunks
+                                    .keys()
+                                    .copied()
+                                    .filter(|k| *k >= first && *k <= last),
+                            );
+                        }
+                    }
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                let base = key * BLOCK_SIZE;
+                let chunk = shard.chunks.get_mut(&key).unwrap();
+                if chunk.mapping.is_none() {
+                    continue;
+                }
+                let current_version = memory.hardware_mapping_chunk_version(base);
+                if current_version.is_none() {
+                    let count = match chunk.mapping.as_ref().unwrap() {
+                        Mapping::Large { .. } => 512,
+                        Mapping::Small { count, .. } => usize::from(*count),
+                    };
+                    entry(chunk.directory.as_ref(), (key & 511) as usize).swap(0, Ordering::AcqRel);
+                    self.retire([Retired::Mapping(chunk.mapping.take().unwrap())]);
+                    stats.changed += count;
+                    stats.retired += 1;
+                    shard.chunks.remove(&key);
+                    continue;
+                }
+                if changes.is_none() && chunk.version == current_version {
+                    continue;
+                }
+                stats.chunks += 1;
+                if let Some(Mapping::Large { owner, .. }) = &chunk.mapping {
+                    if owner.is_live()
+                        && memory
+                            .hardware_block_range(base)
+                            .is_some_and(|current| Arc::ptr_eq(owner, &current))
+                    {
+                        chunk.version = current_version;
+                        continue;
+                    }
+                    let whole = changes.is_none_or(|ranges| {
+                        ranges
+                            .iter()
+                            .any(|r| r.start <= base && r.end >= base + BLOCK_SIZE)
+                    });
+                    if whole || !owner.is_live() {
+                        entry(chunk.directory.as_ref(), (key & 511) as usize)
+                            .swap(0, Ordering::AcqRel);
+                        self.retire([Retired::Mapping(chunk.mapping.take().unwrap())]);
+                        stats.changed += 512;
+                        stats.retired += 1;
+                        shard.chunks.remove(&key);
+                        continue;
+                    }
+                    self.split(chunk, key, &mut alloc)?;
+                }
+                let Some(Mapping::Small { pt, leaves, count }) = &mut chunk.mapping else {
+                    continue;
+                };
+                // Metadata intervals skip unmapped holes without asking Runtime
+                // for per-leaf permissions/storage. Cached PTEs in those holes
+                // are still atomically withdrawn and their owners retired.
+                let mapped = changes.is_none().then(|| {
+                    let mut ranges = Vec::new();
+                    let end = (base + BLOCK_SIZE).min(X86_64Abi::ADDRESS_LIMIT);
+                    let mut cursor = base;
+                    while let Some(range) = memory.next_mapped_range(cursor, end) {
+                        cursor = range.end;
+                        ranges.push(range);
+                        if cursor == end {
+                            break;
+                        }
+                    }
+                    ranges
+                });
+                for (i, leaf) in leaves.iter_mut().enumerate() {
+                    let va = base + i as u64 * PAGE_SIZE;
+                    if changes
+                        .is_some_and(|ranges| !ranges.iter().any(|r| r.start <= va && va < r.end))
+                    {
+                        continue;
+                    }
+                    let Some(old) = leaf.as_mut() else {
+                        continue;
+                    };
+                    let current = if mapped
+                        .as_ref()
+                        .is_none_or(|ranges| ranges.iter().any(|r| r.contains(&va)))
+                    {
+                        stats.examined += 1;
+                        memory.retained_hardware_page(va)
+                    } else {
+                        None
+                    };
+                    if let Some((storage, info)) = current {
+                        if old.live()
+                            && storage.physical_address() == old.physical()
+                            && info.permissions.read
+                        {
+                            let new = flags(info);
+                            if old.flags != new {
+                                entry(pt, i).swap(old.physical() | new, Ordering::AcqRel);
+                                self.retire([]);
+                                stats.changed += 1;
+                            }
+                            old.info = Some(info);
+                            old.flags = new;
+                            continue;
+                        }
+                    }
+                    entry(pt, i).swap(0, Ordering::AcqRel);
+                    self.retire([Retired::Leaf(leaf.take().unwrap())]);
+                    *count -= 1;
+                    stats.changed += 1;
+                }
+                if *count == 0 {
+                    entry(chunk.directory.as_ref(), (key & 511) as usize).swap(0, Ordering::AcqRel);
+                    self.retire([Retired::Mapping(chunk.mapping.take().unwrap())]);
+                    stats.retired += 1;
+                    shard.chunks.remove(&key);
+                } else {
+                    chunk.version = current_version;
+                }
+            }
+        }
+        Ok(stats)
+    }
+    fn split<E>(
+        &self,
+        chunk: &mut Chunk<P>,
+        key: u64,
+        alloc: &mut impl FnMut() -> Result<P, E>,
+    ) -> Result<(), MapError<E>> {
+        let Some(Mapping::Large { owner, flags }) = &chunk.mapping else {
+            return Ok(());
+        };
+        let pt = alloc().map_err(MapError::Storage)?;
+        physical(pt.physical_address(), self.physical_limit)?;
+        // Large PAT(bit12) becomes small PAT(bit7). Preserve the A/D snapshot;
+        // these bits are not used for Runtime residency or dirty accounting.
+        let old = entry(chunk.directory.as_ref(), (key & 511) as usize).load(Ordering::Acquire);
+        let leaf_flags = (*flags | (old & 0x60)) & !LARGE | ((old >> 12) & 1) << 7;
+        let leaves = Box::new(std::array::from_fn(|i| {
+            let offset = i * PAGE_SIZE as usize;
+            entry(&pt, i).store(
+                (owner.physical_address() + offset as u64) | leaf_flags,
+                Ordering::Relaxed,
+            );
+            Some(Leaf {
+                backing: Backing::Range(owner.clone(), offset),
+                flags: leaf_flags,
+                info: None,
+            })
+        }));
+        let gpa = pt.physical_address();
+        let old = chunk
+            .mapping
+            .replace(Mapping::Small {
+                pt,
+                leaves,
+                count: 512,
+            })
+            .unwrap();
+        entry(chunk.directory.as_ref(), (key & 511) as usize).store(gpa | 7, Ordering::Release);
+        self.retire([Retired::Mapping(old)]);
+        Ok(())
+    }
+}
+impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
+    pub fn permissions_match(
+        &self,
+        va: u64,
+        permissions: trames_memory::Permissions,
+    ) -> Option<bool> {
+        let chunk = self.shard.chunks.get(&self.key)?;
+        match chunk.mapping.as_ref()? {
+            Mapping::Large { .. } => Some(permissions.write),
+            Mapping::Small { leaves, .. } => {
+                let leaf = leaves[((va >> 12) & 511) as usize].as_ref()?;
+                Some(
+                    leaf.info
+                        .map_or(permissions == trames_memory::Permissions::RW, |i| {
+                            i.permissions == permissions
+                        }),
+                )
+            }
+        }
+    }
+    /// Only after the caller has reconciled this frozen View's other leaves.
+    pub fn set_version(&mut self, version: Option<u64>) {
+        if let Some(chunk) = self.shard.chunks.get_mut(&self.key) {
+            chunk.version = version;
+        }
+    }
+    pub fn satisfies(&self, va: u64, access: Access) -> bool {
+        assert_eq!(va >> 21, self.key);
+        let Some(chunk) = self.shard.chunks.get(&self.key) else {
+            return false;
+        };
+        let bits = match &chunk.mapping {
+            Some(Mapping::Large { owner, flags }) if owner.is_live() => *flags,
+            Some(Mapping::Small { leaves, .. }) => match &leaves[((va >> 12) & 511) as usize] {
+                Some(leaf) if leaf.live() => leaf.flags,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        match access {
+            Access::Read => true,
+            Access::Write => bits & 2 != 0,
+            Access::Execute => bits & NX == 0,
+        }
+    }
+    fn chunk<E>(
+        &mut self,
+        alloc: &mut impl FnMut() -> Result<P, E>,
+    ) -> Result<&mut Chunk<P>, MapError<E>> {
+        if !self.shard.chunks.contains_key(&self.key) {
+            let directory = self.tables.directory(self.key * BLOCK_SIZE, alloc)?;
+            self.shard.chunks.insert(
+                self.key,
+                Chunk {
+                    version: None,
+                    directory,
+                    mapping: None,
+                },
+            );
+        }
+        Ok(self.shard.chunks.get_mut(&self.key).unwrap())
+    }
+    pub fn map_4k<E>(
+        &mut self,
+        va: u64,
+        storage: Arc<dyn HardwareStorage>,
+        info: HardwarePageInfo,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<MapResult, MapError<E>> {
+        address(va)?;
+        assert_eq!(va >> 21, self.key);
+        physical(storage.physical_address(), self.tables.physical_limit)?;
+        let tables = self.tables;
+        let key = self.key;
+        let chunk = self.chunk(&mut alloc)?;
+        tables.split(chunk, key, &mut alloc)?;
+        if chunk.mapping.is_none() {
+            let pt = alloc().map_err(MapError::Storage)?;
+            physical(pt.physical_address(), tables.physical_limit)?;
+            zero(&pt);
+            let gpa = pt.physical_address();
+            chunk.mapping = Some(Mapping::Small {
+                pt,
+                leaves: Box::new(std::array::from_fn(|_| None)),
+                count: 0,
+            });
+            entry(chunk.directory.as_ref(), (key & 511) as usize).store(gpa | 7, Ordering::Release);
+        }
+        let Mapping::Small { pt, leaves, count } = chunk.mapping.as_mut().unwrap() else {
+            unreachable!()
+        };
+        let index = ((va >> 12) & 511) as usize;
+        let new_flags = flags(info);
+        let gpa = storage.physical_address();
+        if leaves[index]
+            .as_ref()
+            .is_some_and(|old| old.physical() == gpa && old.flags == new_flags)
+        {
+            leaves[index].as_mut().unwrap().info = Some(info);
+            return Ok(MapResult::AlreadyPresent);
+        }
+        let leaf = Leaf {
+            backing: Backing::Page(storage),
+            info: Some(info),
+            flags: new_flags,
+        };
+        // Atomic replacement cannot tear with hardware A/D updates. Leaf
+        // metadata is protected by this chunk's shard, never an mm-wide lock.
+        let old = leaves[index].replace(leaf);
+        if let Some(old) = old {
+            entry(pt, index).swap(gpa | new_flags, Ordering::AcqRel);
+            tables.retire([Retired::Leaf(old)]);
+            Ok(MapResult::Replaced)
+        } else {
+            entry(pt, index).store(gpa | new_flags, Ordering::Release);
+            *count += 1;
+            Ok(MapResult::Installed)
+        }
+    }
+    pub fn map_2m<E>(
+        &mut self,
+        va: u64,
+        owner: Arc<dyn HardwareRange>,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<MapResult, MapError<E>> {
+        address(va)?;
+        assert_eq!(va >> 21, self.key);
+        if !va.is_multiple_of(BLOCK_SIZE) || va + BLOCK_SIZE > X86_64Abi::ADDRESS_LIMIT {
+            return Err(MapError::VirtualAddress(va));
+        }
+        let gpa = owner.physical_address();
+        physical(gpa, self.tables.physical_limit)?;
+        if !gpa.is_multiple_of(BLOCK_SIZE)
+            || owner.len() < BLOCK_SIZE as usize
+            || gpa + BLOCK_SIZE > self.tables.physical_limit
+        {
+            return Err(MapError::PhysicalAddress(gpa));
+        }
+        let tables = self.tables;
+        let key = self.key;
+        let chunk = self.chunk(&mut alloc)?;
+        if matches!(&chunk.mapping, Some(Mapping::Large { owner: old, .. }) if Arc::ptr_eq(old, &owner))
+        {
+            return Ok(MapResult::AlreadyPresent);
+        }
+        let old = chunk.mapping.replace(Mapping::Large {
+            owner,
+            flags: 7 | NX | LARGE,
+        });
+        if let Some(old) = old {
+            entry(chunk.directory.as_ref(), (key & 511) as usize)
+                .swap(gpa | 7 | NX | LARGE, Ordering::AcqRel);
+            tables.retire([Retired::Mapping(old)]);
+            Ok(MapResult::Replaced)
+        } else {
+            entry(chunk.directory.as_ref(), (key & 511) as usize)
+                .store(gpa | 7 | NX | LARGE, Ordering::Release);
+            Ok(MapResult::Installed)
+        }
+    }
+    pub fn invalidate<E>(
+        &mut self,
+        range: Range<u64>,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<usize, MapError<E>> {
+        address(range.start)?;
+        if range.end > X86_64Abi::ADDRESS_LIMIT || !range.end.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::VirtualAddress(range.end));
+        }
+        let Some(chunk) = self.shard.chunks.get_mut(&self.key) else {
+            return Ok(0);
+        };
+        let base = self.key * BLOCK_SIZE;
+        let lo = range.start.max(base);
+        let hi = range.end.min(base + BLOCK_SIZE);
+        if lo >= hi {
+            return Ok(0);
+        }
+        if lo == base && hi == base + BLOCK_SIZE {
+            let Some(mapping) = chunk.mapping.take() else {
+                return Ok(0);
+            };
+            let count = match &mapping {
+                Mapping::Large { .. } => 512,
+                Mapping::Small { count, .. } => usize::from(*count),
+            };
+            entry(chunk.directory.as_ref(), (self.key & 511) as usize).swap(0, Ordering::AcqRel);
+            self.tables.retire([Retired::Mapping(mapping)]);
+            self.shard.chunks.remove(&self.key);
+            return Ok(count);
+        }
+        self.tables.split(chunk, self.key, &mut alloc)?;
+        let Some(Mapping::Small { pt, leaves, count }) = &mut chunk.mapping else {
+            return Ok(0);
+        };
+        let mut retired = Vec::new();
+        for va in (lo..hi).step_by(PAGE_SIZE as usize) {
+            let index = ((va >> 12) & 511) as usize;
+            if let Some(leaf) = leaves[index].take() {
+                entry(pt, index).swap(0, Ordering::AcqRel);
+                retired.push(Retired::Leaf(leaf));
+                *count -= 1;
+            }
+        }
+        let removed = retired.len();
+        if *count == 0 {
+            entry(chunk.directory.as_ref(), (self.key & 511) as usize).swap(0, Ordering::AcqRel);
+            retired.push(Retired::Mapping(chunk.mapping.take().unwrap()));
+        }
+        if removed != 0 {
+            self.tables.retire(retired);
+        }
+        if chunk.mapping.is_none() {
+            self.shard.chunks.remove(&self.key);
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        alloc::{Layout, alloc_zeroed, dealloc},
+        ptr::NonNull,
+        sync::{Barrier, Weak, atomic::AtomicUsize},
+        time::Duration,
+    };
+    use trames_memory::Permissions;
+    #[repr(C, align(4096))]
+    struct Words([AtomicU64; 512]);
+    struct Page {
+        words: Arc<Words>,
+        gpa: u64,
+    }
+    // SAFETY: distinct initialized aligned atomic storage retained by this owner.
+    unsafe impl TablePage for Page {
+        fn physical_address(&self) -> u64 {
+            self.gpa
+        }
+        fn pointer(&self) -> NonNull<u64> {
+            NonNull::new(self.words.0.as_ptr().cast_mut().cast()).unwrap()
+        }
+    }
+    struct Pool {
+        next: AtomicU64,
+        pages: Mutex<HashMap<u64, Weak<Words>>>,
+    }
+    impl Pool {
+        fn new() -> Self {
+            Self {
+                next: AtomicU64::new(0x1000),
+                pages: Mutex::new(HashMap::new()),
+            }
+        }
+        fn page(&self) -> Result<Page, &'static str> {
+            let gpa = self.next.fetch_add(PAGE_SIZE, Ordering::Relaxed);
+            let words = Arc::new(Words(std::array::from_fn(|_| AtomicU64::new(0))));
+            self.pages.lock().insert(gpa, Arc::downgrade(&words));
+            Ok(Page { words, gpa })
+        }
+        fn walk(&self, root: &Page, va: u64) -> Option<(u64, u64)> {
+            let mut word = entry(root, ((va >> 39) & 511) as usize).load(Ordering::Acquire);
+            for shift in [30, 21, 12] {
+                if word & 1 == 0 {
+                    return None;
+                }
+                let page = self.pages.lock().get(&(word & PHYSICAL))?.upgrade()?;
+                word = page.0[((va >> shift) & 511) as usize].load(Ordering::Acquire);
+                if shift == 21 && word & LARGE != 0 {
+                    return Some((
+                        (word & PHYSICAL & !(BLOCK_SIZE - 1)) | (va & (BLOCK_SIZE - 1)),
+                        word,
+                    ));
+                }
+            }
+            (word & 1 != 0).then_some(((word & PHYSICAL) | (va & 4095), word))
+        }
+    }
+    struct Ram {
+        ptr: NonNull<u8>,
+        gpa: u64,
+        size: usize,
+    }
+    // SAFETY: initialized allocation exclusively exercised as metadata in these
+    // tests; no byte reference, unsynchronized host writer or hardware execution.
+    unsafe impl Send for Ram {}
+    unsafe impl Sync for Ram {}
+    unsafe impl HardwareStorage for Ram {
+        fn pointer(&self) -> *mut u8 {
+            self.ptr.as_ptr()
+        }
+        fn physical_address(&self) -> u64 {
+            self.gpa
+        }
+        fn begin_host_access(&self) {}
+        fn end_host_access(&self) {}
+    }
+    unsafe impl HardwareRange for Ram {
+        fn len(&self) -> usize {
+            self.size
+        }
+        fn resident_bytes(&self) -> usize {
+            self.size
+        }
+    }
+    impl Ram {
+        fn new(gpa: u64, size: usize) -> Arc<Self> {
+            let layout = Layout::from_size_align(size, 4096).unwrap();
+            // SAFETY: nonzero valid layout, owner releases exactly this layout.
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).unwrap();
+            Arc::new(Self { ptr, gpa, size })
+        }
+    }
+    impl Drop for Ram {
+        fn drop(&mut self) {
+            unsafe {
+                dealloc(
+                    self.ptr.as_ptr(),
+                    Layout::from_size_align(self.size, 4096).unwrap(),
+                )
+            };
+        }
+    }
+    fn info(write: bool) -> HardwarePageInfo {
+        HardwarePageInfo {
+            permissions: if write {
+                Permissions::RW
+            } else {
+                Permissions::R
+            },
+            storage_id: 1,
+            backing_version: 0,
+            instruction_revision: (0, 0),
+            exclusive: true,
+            writable: write,
+        }
+    }
+    #[test]
+    fn twenty_same_page_faults_admit_once_and_preserve_private_monitor() {
+        let pool = Pool::new();
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let ram = Ram::new(0x1000_0000, 4096);
+        let barrier = Barrier::new(20);
+        let admits = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..20 {
+                s.spawn(|| {
+                    barrier.wait();
+                    let mut chunk = tables.lock(0x400000);
+                    if !chunk.satisfies(0x400000, Access::Write) {
+                        admits.fetch_add(1, Ordering::Relaxed);
+                        chunk
+                            .map_4k(0x400000, ram.clone(), info(true), || pool.page())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(admits.load(Ordering::Relaxed), 1);
+        assert_eq!(tables.mapped_pages(), 1);
+        assert_eq!(tables.tlb_generation(), 0);
+        let mut root = pool.page().unwrap();
+        entry(&root, 256).store(0xa55a, Ordering::Relaxed);
+        let mut version = 0;
+        unsafe {
+            assert!(tables.sync_root(&mut root, &mut version));
+            assert!(!tables.sync_root(&mut root, &mut version));
+        }
+        assert_eq!(entry(&root, 256).load(Ordering::Relaxed), 0xa55a);
+        assert_eq!(pool.walk(&root, 0x400123).unwrap().0, ram.gpa + 0x123);
+    }
+    #[test]
+    fn all_sixty_four_shards_mix_large_and_small_edits_and_reclaim() {
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let pool = Pool::new();
+        let start = Barrier::new(64);
+        std::thread::scope(|scope| {
+            for index in 0..64u64 {
+                let tables = &tables;
+                let pool = &pool;
+                let start = &start;
+                scope.spawn(move || {
+                    let base = index * BLOCK_SIZE;
+                    let ram = Ram::new(0x1_0000_0000 + base, BLOCK_SIZE as usize);
+                    start.wait();
+                    let mut chunk = tables.lock(base);
+                    chunk.map_2m(base, ram.clone(), || pool.page()).unwrap();
+                    assert_eq!(
+                        chunk
+                            .invalidate(base + PAGE_SIZE..base + 2 * PAGE_SIZE, || pool.page())
+                            .unwrap(),
+                        1
+                    );
+                    assert!(chunk.satisfies(base, Access::Write));
+                    assert!(!chunk.satisfies(base + PAGE_SIZE, Access::Read));
+                    chunk
+                        .map_4k(
+                            base + PAGE_SIZE,
+                            Ram::new(0x2_0000_0000 + base, 4096),
+                            info(false),
+                            || pool.page(),
+                        )
+                        .unwrap();
+                    assert!(!chunk.satisfies(base + PAGE_SIZE, Access::Write));
+                    chunk.map_2m(base, ram, || pool.page()).unwrap();
+                    assert_eq!(
+                        chunk
+                            .invalidate(base..base + BLOCK_SIZE, || pool.page())
+                            .unwrap(),
+                        512
+                    );
+                });
+            }
+        });
+        assert_eq!(tables.mapped_pages(), 0);
+        assert!(tables.retired_count() >= 64 * 4);
+        unsafe {
+            tables.reclaim_up_to(tables.tlb_generation());
+        }
+        assert_eq!(tables.retired_count(), 0);
+        assert!(
+            tables
+                .shards
+                .iter()
+                .all(|shard| shard.lock().chunks.is_empty())
+        );
+    }
+
+    #[test]
+    fn independent_shards_do_not_serialize_fault_admission() {
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = tables.lock(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _other = tables.lock(BLOCK_SIZE);
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("another 2 MiB shard must not wait for the held shard");
+            drop(held);
+        });
+    }
+    #[test]
+    fn split_partial_unmap_and_promotion_retain_every_old_owner_until_ack() {
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let pool = Pool::new();
+        let ram = Ram::new(0x2000_0000, BLOCK_SIZE as usize);
+        let weak = Arc::downgrade(&ram);
+        tables
+            .lock(0)
+            .map_2m(0, ram.clone(), || pool.page())
+            .unwrap();
+        let mut root = pool.page().unwrap();
+        let mut version = 0;
+        unsafe {
+            tables.sync_root(&mut root, &mut version);
+        }
+        assert_eq!(
+            tables
+                .lock(4096)
+                .invalidate(4096..8192, || pool.page())
+                .unwrap(),
+            1
+        );
+        assert!(pool.walk(&root, 4096).is_none());
+        assert_eq!(pool.walk(&root, 8192).unwrap().0, ram.gpa + 8192);
+        assert_eq!(tables.mapped_pages(), 511);
+        assert!(tables.tlb_generation() > 0);
+        drop(ram);
+        unsafe {
+            tables.reclaim_up_to(0);
+        }
+        assert!(weak.upgrade().is_some());
+        tables
+            .lock(0)
+            .invalidate(0..BLOCK_SIZE, || pool.page())
+            .unwrap();
+        assert!(
+            weak.upgrade().is_some(),
+            "withdrawal must not drop hardware storage before ack"
+        );
+        unsafe {
+            tables.reclaim_up_to(tables.tlb_generation());
+        }
+        assert!(weak.upgrade().is_none());
+        assert!(pool.walk(&root, 8192).is_none());
+        let small = Ram::new(0x1000_0000, 4096);
+        let old = Arc::downgrade(&small);
+        tables
+            .lock(0)
+            .map_4k(0, small.clone(), info(true), || pool.page())
+            .unwrap();
+        drop(small);
+        let large = Ram::new(0x3000_0000, BLOCK_SIZE as usize);
+        tables.lock(0).map_2m(0, large, || pool.page()).unwrap();
+        assert!(old.upgrade().is_some());
+        unsafe {
+            tables.reclaim_up_to(tables.tlb_generation());
+        }
+        assert!(old.upgrade().is_none());
+        assert_eq!(pool.walk(&root, 0x7123).unwrap().0, 0x3000_7123);
+    }
+    #[test]
+    fn different_mm_root_sync_clears_low_half_without_touching_high_half() {
+        let a = SharedTables::<Page>::new(36).unwrap();
+        let b = SharedTables::<Page>::new(36).unwrap();
+        let pool = Pool::new();
+        a.lock(0)
+            .map_4k(0, Ram::new(0x1000_0000, 4096), info(false), || pool.page())
+            .unwrap();
+        let high = 1 << 39;
+        b.lock(high)
+            .map_4k(high, Ram::new(0x1000_1000, 4096), info(true), || {
+                pool.page()
+            })
+            .unwrap();
+        let mut root = pool.page().unwrap();
+        entry(&root, 511).store(1234, Ordering::Relaxed);
+        let mut version = 0;
+        unsafe {
+            a.sync_root(&mut root, &mut version);
+        }
+        assert!(pool.walk(&root, 0).is_some());
+        version = 0;
+        unsafe {
+            b.sync_root(&mut root, &mut version);
+        }
+        assert!(pool.walk(&root, 0).is_none());
+        assert!(pool.walk(&root, high).is_some());
+        assert_eq!(entry(&root, 511).load(Ordering::Relaxed), 1234);
+    }
+    #[test]
+    fn allocation_failure_is_unpublished_and_last_user_page_excludes_large_leaf() {
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let pool = Pool::new();
+        let ram = Ram::new(0x1000_0000, 4096);
+        assert!(
+            tables
+                .lock(0)
+                .map_4k(0, ram.clone(), info(false), || Err::<Page, _>(
+                    "out of pages"
+                ))
+                .is_err()
+        );
+        assert_eq!(tables.mapped_pages(), 0);
+        assert!(!tables.lock(0).satisfies(0, Access::Read));
+        let last = X86_64Abi::ADDRESS_LIMIT - PAGE_SIZE;
+        tables
+            .lock(last)
+            .map_4k(last, ram, info(false), || pool.page())
+            .unwrap();
+        assert!(
+            tables
+                .lock(last)
+                .map_2m(
+                    last & !(BLOCK_SIZE - 1),
+                    Ram::new(0x2000_0000, BLOCK_SIZE as usize),
+                    || pool.page()
+                )
+                .is_err()
+        );
+        let mut root = pool.page().unwrap();
+        let mut version = 0;
+        unsafe {
+            tables.sync_root(&mut root, &mut version);
+        }
+        assert!(pool.walk(&root, last).is_some());
+        assert!(pool.walk(&root, X86_64Abi::ADDRESS_LIMIT).is_none());
+    }
+    #[test]
+    fn expired_history_withdraws_holes_without_querying_each_missing_frame() {
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let pool = Pool::new();
+        let mut memory = trames_memory::Memory::default();
+        memory.map(BLOCK_SIZE, BLOCK_SIZE, Permissions::RW).unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        for i in 0..512u64 {
+            let va = BLOCK_SIZE + i * PAGE_SIZE;
+            // SAFETY: exclusive hardware-mode fixture, initialized retained RAM,
+            // no native walker or concurrent byte actor exists in this test.
+            let (storage, metadata) = unsafe {
+                view.export_hardware_page(va, Access::Read, |_| {
+                    Ok(Ram::new(0x1000_0000 + i * PAGE_SIZE, 4096))
+                })
+            }
+            .unwrap();
+            tables
+                .lock(va)
+                .map_4k(va, storage, metadata, || pool.page())
+                .unwrap();
+        }
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory
+            .unmap(BLOCK_SIZE + 16 * PAGE_SIZE, 480 * PAGE_SIZE)
+            .unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let stats = tables.sync_changes(&view, None, || pool.page()).unwrap();
+        assert_eq!(stats.examined, 32);
+        assert_eq!(tables.mapped_pages(), 32);
+        assert!(tables.lock(BLOCK_SIZE).satisfies(BLOCK_SIZE, Access::Read));
+        assert!(
+            !tables
+                .lock(BLOCK_SIZE + 16 * PAGE_SIZE)
+                .satisfies(BLOCK_SIZE + 16 * PAGE_SIZE, Access::Read)
+        );
+        unsafe {
+            tables.reclaim_up_to(tables.tlb_generation());
+        }
+        assert_eq!(tables.retired_count(), 0);
+    }
+
+    #[test]
+    fn permission_replacement_advances_generation_but_absent_unmap_does_not() {
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let pool = Pool::new();
+        let ram = Ram::new(0x1000_0000, 4096);
+        tables
+            .lock(0)
+            .map_4k(0, ram.clone(), info(true), || pool.page())
+            .unwrap();
+        assert_eq!(
+            tables
+                .lock(0)
+                .map_4k(0, ram.clone(), info(true), || pool.page())
+                .unwrap(),
+            MapResult::AlreadyPresent
+        );
+        assert_eq!(tables.tlb_generation(), 0);
+        assert_eq!(
+            tables
+                .lock(0)
+                .map_4k(0, ram, info(false), || pool.page())
+                .unwrap(),
+            MapResult::Replaced
+        );
+        assert_eq!(tables.tlb_generation(), 1);
+        assert!(!tables.lock(0).satisfies(0, Access::Write));
+        assert_eq!(
+            tables
+                .lock(BLOCK_SIZE)
+                .invalidate(BLOCK_SIZE..BLOCK_SIZE + PAGE_SIZE, || pool.page())
+                .unwrap(),
+            0
+        );
+        assert_eq!(tables.tlb_generation(), 1);
+    }
+}

@@ -4,6 +4,7 @@
 pub mod checkpoint;
 pub mod native;
 pub mod paging;
+pub mod shared_paging;
 pub mod monitor {
     include!(concat!(env!("OUT_DIR"), "/layout.rs"));
     pub const MAILBOX_ADDRESS: u64 = VIRTUAL_BASE + MAILBOX_OFFSET;
