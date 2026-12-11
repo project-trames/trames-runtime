@@ -57,7 +57,7 @@ fn image(start: *const u8, end: *const u8) -> Result<Memory> {
     memory
         .protect(DATA + PAGE as u64, PAGE as u64, Permissions::R)
         .map_err(memory_error)?;
-    memory.prepare_hardware().map_err(memory_error)?;
+    SharedSpace::prepare(&mut memory, &mut Registry::default()).map_err(memory_error)?;
     Ok(memory)
 }
 fn memory_error(error: MemoryError) -> Error {
@@ -140,7 +140,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         executor.machine.restore(&state)?;
         executor.synchronize(&view).map_err(fault_error)?;
         executor
-            .map_page(&view, CODE, Access::Execute, &state)
+            .map_page(&mut view, CODE, Access::Execute, &state)
             .map_err(fault_error)?;
         let resume = CODE
             + offset(

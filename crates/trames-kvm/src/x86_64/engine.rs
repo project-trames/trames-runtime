@@ -1,40 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original Runtime memory admission/publication, with a worker-local amd64 CPU.
-use super::machine::{AddressSpace as Root, Event, Machine};
+use super::{
+    machine::{Event, Machine},
+    space::SharedSpace,
+};
 use crate::{
     deadline::{Deadline, Interrupt, Timer},
     storage::{Vm, PAGE},
-    writes::Writes,
     Error, Result,
 };
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{GuestAbi, X86_64Abi, X86_64Exception, X86_64UserState};
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{
-    parallel::View, Access, CpuMemory, HardwarePageInfo, HardwareStorage, HardwareWait, MemoryError,
-};
+use trames_memory::{parallel::View, Access, CpuMemory, HardwareWait, MemoryError};
 use trames_x86_64::checkpoint::{self, Location};
 type Fault = CpuFault<X86_64Abi>;
 type Outcome = SliceOutcome<X86_64Abi>;
-struct Page {
-    owner: Weak<dyn HardwareStorage>,
-    info: HardwarePageInfo,
-}
-// Match the existing ARM worker cache bounds; these retain weak RAM references.
-const CACHED_SPACES: usize = 32;
-const CACHED_PAGES: usize = 131072;
-struct AddressSpace {
-    root: Root,
-    pages: BTreeMap<u64, Page>,
-    writes: Writes,
-    version: Option<(u64, u64)>,
-    used: u64,
-}
 pub(crate) struct Executor {
     machine: Machine,
     vm: Arc<Vm>,
@@ -43,14 +28,11 @@ pub(crate) struct Executor {
     assignment: bool,
     budget: Option<(Instant, Deadline)>,
     deadline: Option<Instant>,
-    pages: BTreeMap<u64, Page>,
-    writes: Writes,
-    memory_id: u64,
-    spaces: BTreeMap<u64, AddressSpace>,
-    clock: u64,
+    current_space: Option<Arc<SharedSpace>>,
+    synced_pml4_version: u64,
+    acked_tlb_gen: u64,
     #[cfg(test)]
     shadow_faults: usize,
-    version: Option<(u64, u64)>,
     wait: Option<Arc<HardwareWait>>,
 }
 impl Executor {
@@ -67,14 +49,11 @@ impl Executor {
             assignment: false,
             budget: None,
             deadline: None,
-            pages: BTreeMap::new(),
-            writes: Writes::default(),
-            memory_id: 0,
-            spaces: BTreeMap::new(),
-            clock: 0,
+            current_space: None,
+            synced_pml4_version: 0,
+            acked_tlb_gen: 0,
             #[cfg(test)]
             shadow_faults: 0,
-            version: None,
             wait: None,
         })
     }
@@ -100,12 +79,9 @@ impl Executor {
         self.wait.take()
     }
     pub fn mapped_bytes(&self) -> usize {
-        self.pages
-            .values()
-            .chain(self.spaces.values().flat_map(|space| space.pages.values()))
-            .filter(|p| p.owner.strong_count() != 0)
-            .count()
-            * PAGE
+        self.current_space
+            .as_ref()
+            .map_or(0, |s| s.tables.mapped_pages() * PAGE)
     }
     pub fn slot_count(&self) -> usize {
         self.vm.slot_count()
@@ -113,165 +89,150 @@ impl Executor {
     fn host(error: impl std::fmt::Display) -> Fault {
         Fault::Host(error.to_string())
     }
-    fn memory(state: &X86_64UserState, error: MemoryError) -> Fault {
+    fn memory(pc: u64, error: MemoryError) -> Fault {
         match error {
             MemoryError::BackingIo(95) | MemoryError::InvalidRange => {
                 Self::host(format!("amd64 memory admission: {error}"))
             }
-            _ => Fault::Memory {
-                pc: state.regs.rip,
-                error,
-            },
+            _ => Fault::Memory { pc, error },
         }
+    }
+    fn space(&self) -> &Arc<SharedSpace> {
+        self.current_space.as_ref().expect("prepared hardware mm")
     }
     fn synchronize(&mut self, memory: &View) -> std::result::Result<(), Fault> {
-        let id = memory.instruction_identity().0;
-        let version = memory.hardware_view_version();
-        if self.memory_id != id {
-            if self.memory_id != 0 {
-                let next = match self.spaces.remove(&id) {
-                    Some(space) => space,
-                    None => AddressSpace {
-                        root: self.machine.new_address_space().map_err(Self::host)?,
-                        pages: BTreeMap::new(),
-                        writes: Writes::default(),
-                        version: None,
-                        used: 0,
-                    },
-                };
-                let root = self
-                    .machine
-                    .switch_address_space(next.root)
-                    .map_err(Self::host)?;
-                self.clock = self.clock.wrapping_add(1);
-                let old = AddressSpace {
-                    root,
-                    pages: std::mem::replace(&mut self.pages, next.pages),
-                    writes: std::mem::replace(&mut self.writes, next.writes),
-                    version: std::mem::replace(&mut self.version, next.version),
-                    used: self.clock,
-                };
-                self.spaces.insert(self.memory_id, old);
+        let space = memory
+            .execution_state::<SharedSpace>()
+            .ok_or_else(|| Self::host("missing prepared KVM SharedSpace"))?;
+        space.ensure_prepared(memory).map_err(Self::host)?;
+        let slot = self.machine.id as usize;
+        if self
+            .current_space
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &space))
+        {
+            self.machine.detach_shared().map_err(Self::host)?;
+            if let Some(old) = self.current_space.take() {
+                old.unregister(slot);
             }
-            self.memory_id = id;
-            // Reconcile the original mapping journal below before reentry.
-            // Unchanged cached roots keep their canonical bindings and version.
-            while self.spaces.len() + 1 > CACHED_SPACES
-                || self.pages.len()
-                    + self
-                        .spaces
-                        .values()
-                        .map(|space| space.pages.len())
-                        .sum::<usize>()
-                    > CACHED_PAGES
+            self.synced_pml4_version = 0;
+            space.register(slot, &self.interrupt);
+            self.current_space = Some(space.clone());
+            self.machine
+                .sync_shared_root(&space.tables, &mut self.synced_pml4_version)
+                .map_err(Self::host)?;
+            self.machine.invalidate_shared().map_err(Self::host)?;
+            self.acked_tlb_gen = space.tables.tlb_generation();
+            space.acknowledge(slot, self.acked_tlb_gen);
+        } else {
+            if self
+                .machine
+                .sync_shared_root(&space.tables, &mut self.synced_pml4_version)
+                .map_err(Self::host)?
             {
-                let Some((&oldest, _)) = self.spaces.iter().min_by_key(|(_, space)| space.used)
-                else {
-                    break;
-                };
-                let old = self.spaces.remove(&oldest).unwrap();
-                self.machine.retire_address_space(old.root);
+                self.machine.invalidate_shared().map_err(Self::host)?;
             }
+            self.service_shared().map_err(Self::host)?;
         }
-        if self.version.map(|v| v.0) != Some(version.0) {
-            let addresses: Vec<_> = if let Some(ranges) = self
-                .version
-                .and_then(|v| memory.hardware_mapping_ranges(v.0))
-            {
-                let mut selected = std::collections::BTreeSet::new();
-                for range in ranges {
-                    selected.extend(self.pages.range(range.start..range.end).map(|(&va, _)| va));
-                }
-                selected.into_iter().collect()
-            } else {
-                self.pages.keys().copied().collect()
-            };
-            for va in addresses {
-                let page = &self.pages[&va];
-                if let Some((owner, info)) = page
-                    .owner
-                    .upgrade()
-                    .filter(|owner| owner.is_live())
-                    .zip(memory.hardware_page_info(va).ok())
-                {
-                    if info == page.info {
-                        continue;
-                    }
-                    // Mapping-only changes can keep the original canonical
-                    // physical page. Reuse requires Memory's exact nonzero
-                    // storage identity and backing version, not just a VMA or
-                    // GPA. This never faults in/charges an unaccessed page.
-                    if info.storage_id != 0
-                        && info.storage_id == page.info.storage_id
-                        && info.backing_version == page.info.backing_version
-                        && info.permissions.read
-                    {
-                        let write = info
-                            .writable
-                            .then(|| memory.hardware_write_frame(va))
-                            .transpose()
-                            .map_err(Self::host)?;
-                        if info.permissions.execute {
-                            self.vm
-                                .publish_code(owner.physical_address(), owner.pointer())
-                                .map_err(Self::host)?;
-                        }
-                        self.machine
-                            .map(
-                                va,
-                                Some((
-                                    owner.physical_address(),
-                                    info.writable,
-                                    info.permissions.execute,
-                                )),
-                            )
-                            .map_err(Self::host)?;
-                        self.writes.replace(va, write);
-                        self.pages.get_mut(&va).unwrap().info = info;
-                        continue;
-                    }
-                }
-                self.machine.map(va, None).map_err(Self::host)?;
-                self.pages.remove(&va);
-                self.writes.replace(va, None);
-            }
-        }
-        if self.version != Some(version) {
-            // Joined publication epochs changed. Re-acquire only the original
-            // Runtime write tokens; they retain metadata, not old guest RAM.
-            let mut writes = Writes::default();
-            for (&va, page) in &self.pages {
-                if page.info.writable {
-                    writes.replace(
-                        va,
-                        Some(memory.hardware_write_frame(va).map_err(Self::host)?),
-                    );
-                }
-            }
-            self.writes = writes;
-            self.writes.publish(memory).map_err(Self::host)?;
-        }
-        self.version = Some(version);
         Ok(())
     }
+    fn service_shared(&mut self) -> Result<()> {
+        let requested = self.interrupt.requests.take_tlb();
+        let Some(space) = self.current_space.as_ref() else {
+            return Ok(());
+        };
+        space.check()?;
+        let generation = space.tables.tlb_generation();
+        if requested || generation != self.acked_tlb_gen {
+            self.machine.invalidate_shared()?;
+            self.acked_tlb_gen = generation;
+            space.acknowledge(self.machine.id as usize, generation);
+        }
+        Ok(())
+    }
+    fn finish_mapping(&mut self, before: u64) -> std::result::Result<(), Fault> {
+        let space = self.space().clone();
+        self.machine
+            .sync_shared_root(&space.tables, &mut self.synced_pml4_version)
+            .map_err(Self::host)?;
+        let generation = space.tables.tlb_generation();
+        if generation != before {
+            let peers = space
+                .request_peers(self.machine.id as usize, generation)
+                .map_err(Self::host)?;
+            space
+                .wait_peers(&peers, generation, || self.service_shared())
+                .map_err(Self::host)?;
+            // All registered peers acknowledged or stopped behind their latched
+            // TLB request. Native reentry must flush before using this root.
+            unsafe {
+                space.tables.reclaim_up_to(generation);
+            }
+        }
+        self.service_shared().map_err(Self::host)
+    }
     fn map_page(
+        &mut self,
+        memory: &mut View,
+        address: u64,
+        access: Access,
+        state: &X86_64UserState,
+    ) -> std::result::Result<(), Fault> {
+        let space = self.space().clone();
+        let mut before = 0;
+        memory.with_mapping_read(|memory| {
+            before = space.tables.tlb_generation();
+            self.install_page(memory, address, access, state.regs.rip)
+        })?;
+        self.finish_mapping(before)
+    }
+    fn install_page(
         &mut self,
         memory: &View,
         address: u64,
         access: Access,
-        state: &X86_64UserState,
+        pc: u64,
     ) -> std::result::Result<(), Fault> {
         #[cfg(test)]
         {
             self.shadow_faults += 1;
         }
         let va = address & !4095;
+        let space = self.space().clone();
+        if self
+            .machine
+            .sync_shared_root(&space.tables, &mut self.synced_pml4_version)
+            .map_err(Self::host)?
+        {
+            self.machine.invalidate_shared().map_err(Self::host)?;
+            return Ok(());
+        }
+        let mut chunk = space.tables.lock(va);
+        if chunk.satisfies(va, access) {
+            return Ok(());
+        }
+        let vm = &self.vm;
+        // Range admission precedes single-page materialization: otherwise check
+        // would populate a 4KiB backing and permanently defeat 2MiB eligibility.
+        if memory.hardware_ranges_enabled() && !matches!(access, Access::Execute) {
+            if let Some(range) = unsafe { memory.export_hardware_range(va, || vm.range()) }
+                .map_err(|error| Self::memory(pc, error))?
+            {
+                chunk
+                    .map_2m(
+                        va & !(trames_memory::HARDWARE_MAPPING_CHUNK_SIZE - 1),
+                        range,
+                        || vm.control_page(),
+                    )
+                    .map_err(Self::host)?;
+                chunk.set_version(memory.hardware_mapping_chunk_version(va));
+                memory.mark_hardware_private_writes();
+                return Ok(());
+            }
+        }
         memory
             .check(address, 1, access)
-            .map_err(|error| Self::memory(state, error))?;
-        let vm = &self.vm;
-        // SAFETY: caller owns the original hardware View. Canonical backing,
-        // COW, providers and all host leases remain Runtime/storage-owned.
+            .map_err(|error| Self::memory(pc, error))?;
         let (owner, info) = unsafe {
             memory.export_hardware_page_with_mapping(
                 va,
@@ -280,56 +241,25 @@ impl Executor {
                 |mapping| vm.import(mapping),
             )
         }
-        .map_err(|error| Self::memory(state, error))?;
+        .map_err(|error| Self::memory(pc, error))?;
         if !info.permissions.read {
-            return Err(Self::host(
-                "amd64 cannot map a Runtime page without read permission",
-            ));
-        }
-        let permitted = match access {
-            Access::Read => true,
-            Access::Write => info.writable,
-            Access::Execute => info.permissions.execute,
-        };
-        if permitted
-            && self.pages.get(&va).is_some_and(|page| {
-                page.info == info
-                    && page.owner.upgrade().is_some_and(|previous| {
-                        previous.physical_address() == owner.physical_address()
-                    })
-            })
-        {
-            return Err(Self::host(
-                "amd64 fault on an already current hardware mapping",
-            ));
-        }
-        if info.permissions.execute {
-            vm.publish_code(owner.physical_address(), owner.pointer())
-                .map_err(Self::host)?;
+            return Err(Self::host("amd64 mapping requires read permission"));
         }
         let write = info
             .writable
             .then(|| memory.hardware_write_frame(va))
             .transpose()
-            .map_err(|error| Self::memory(state, error))?;
-        self.machine
-            .map(
-                va,
-                Some((
-                    owner.physical_address(),
-                    info.writable,
-                    info.permissions.execute,
-                )),
-            )
+            .map_err(|error| Self::memory(pc, error))?;
+        if info.permissions.execute {
+            vm.publish_code(owner.physical_address(), owner.pointer())
+                .map_err(Self::host)?;
+        }
+        // Membership must be visible BEFORE a sibling can write the new PTE.
+        space.record_write(va, write);
+        chunk
+            .map_4k(va, owner, info, || vm.control_page())
             .map_err(Self::host)?;
-        self.writes.replace(va, write);
-        self.pages.insert(
-            va,
-            Page {
-                owner: Arc::downgrade(&owner),
-                info,
-            },
-        );
+        chunk.set_version(memory.hardware_mapping_chunk_version(va));
         Ok(())
     }
     fn immediate(&mut self, value: u8) {
@@ -413,6 +343,7 @@ impl Executor {
             state.orig_rax,
         );
         let result = (|| -> std::result::Result<Outcome, Fault> {
+            memory.refresh_mappings();
             let retained = self.budget.take();
             let now = Instant::now();
             if quantum.is_zero()
@@ -481,13 +412,35 @@ impl Executor {
                 );
             }
             let mut lease_retry = None;
+            let interrupt = self.interrupt.clone();
             loop {
-                if self.interrupt.take_request() {
-                    self.immediate(1);
+                // Clear before admission, never after a request could have
+                // observed RUNNING and delivered its signal.
+                self.immediate(0);
+                self.service_shared().map_err(Self::host)?;
+                let cancelled = interrupt.take_request() || Instant::now() >= end;
+                let event = if cancelled {
+                    Ok(Event::Interrupted)
+                } else if let Some(running) = interrupt.requests.enter() {
+                    let event = self.machine.event();
+                    drop(running);
+                    self.space().notify();
+                    event
+                } else {
+                    continue;
+                };
+                self.immediate(0);
+                if matches!(event, Ok(Event::Interrupted))
+                    && !cancelled
+                    && Instant::now() < end
+                    && interrupt.requests.peek() == trames_execution::run_request::TLB
+                {
+                    self.service_shared().map_err(Self::host)?;
+                    memory.refresh_mappings();
+                    continue;
                 }
-                let event = self.machine.event();
                 // Publish all stores even on a subsequent CPU/transport error.
-                self.writes.publish(memory).map_err(Self::host)?;
+                self.space().publish(memory).map_err(Self::host)?;
                 let event = event.map_err(Self::host)?;
                 let mailbox = match event {
                     Event::Doorbell(value) => {
@@ -632,6 +585,12 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.finish_assignment();
+        // No View is retained here. Detach the private root before the mm's
+        // final strong owner can disappear or this stopped fd can be reused.
+        let _ = self.machine.detach_shared();
+        if let Some(space) = self.current_space.take() {
+            space.unregister(self.machine.id as usize);
+        }
         self.interrupt.retire();
     }
 }

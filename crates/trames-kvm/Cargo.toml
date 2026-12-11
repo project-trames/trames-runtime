@@ -17,6 +17,7 @@ trames-memory = { path = "../trames-memory" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.190"
+parking_lot = "=0.12.5"
 kvm-bindings = { version = "=0.14.2", features = ["fam-wrappers"] }
 kvm-ioctls = "=0.25.1"
 

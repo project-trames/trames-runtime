@@ -19,7 +19,10 @@ pub trait TlbInterrupt: Send + Sync {
 
 /// Registered on mm switches, never on ordinary guest accesses. Callers detach
 /// and invalidate a previous root before unregistering its CPU. Acknowledgement
-/// follows the backend's real architectural flush, not merely a native exit.
+/// requires native invalidation, or a kernel-enforced invalidation barrier
+/// before any subsequent guest walk. A native exit/cancellation alone is not
+/// such a barrier. KVM's changed-CR3 SET_SREGS path installs this mandatory
+/// kernel entry barrier; ARM transports must execute their EL1 TLBI instead.
 pub struct TlbDomain<I: TlbInterrupt> {
     cpus: RwLock<[Weak<I>; 64]>,
     acknowledgements: [AtomicU64; 64],

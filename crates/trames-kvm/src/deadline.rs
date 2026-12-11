@@ -258,19 +258,23 @@ pub(crate) struct Interrupt {
     // Opaque pthread identity, never dereferenced. usize is Send on musl too;
     // retirement still holds the original mutex across pthread_kill.
     owner: std::sync::Mutex<Option<usize>>,
-    requested: std::sync::atomic::AtomicBool,
+    pub requests: trames_execution::run_request::Requests,
     signal: i32,
+    #[cfg(test)]
+    pub tlb_kicks: std::sync::atomic::AtomicUsize,
 }
 impl Interrupt {
     pub fn new() -> Result<std::sync::Arc<Self>> {
         Ok(std::sync::Arc::new(Self {
             owner: std::sync::Mutex::new(Some(unsafe { libc::pthread_self() } as usize)),
-            requested: std::sync::atomic::AtomicBool::new(false),
+            requests: Default::default(),
+            #[cfg(test)]
+            tlb_kicks: Default::default(),
             signal: reserved_signal(SignalKind::Kick)?,
         }))
     }
     pub fn take_request(&self) -> bool {
-        self.requested.swap(false, Ordering::AcqRel)
+        self.requests.take_scheduler() != 0
     }
     pub fn retire(&self) {
         *self.owner.lock().unwrap() = None;
@@ -280,13 +284,39 @@ impl trames_execution::ExecutionInterrupt for Interrupt {
     fn request_exit(&self) {
         let owner = self.owner.lock().unwrap();
         if let Some(thread) = *owner {
-            self.requested.store(true, Ordering::Release);
+            self.requests
+                .request(trames_execution::run_request::ORDINARY);
             // The retained live owner prevents pthread identifier reuse until
             // this call completes. The thread-local signal handler owns the byte.
             unsafe {
                 libc::pthread_kill(thread as libc::pthread_t, self.signal);
             }
         }
+    }
+}
+
+impl trames_memory::TlbInterrupt for Interrupt {
+    type Error = Error;
+    fn request_tlb(&self) -> Result<bool> {
+        let owner = self.owner.lock().unwrap();
+        let running = self.requests.request_tlb();
+        if running {
+            if let Some(thread) = *owner {
+                #[cfg(test)]
+                self.tlb_kicks.fetch_add(1, Ordering::Relaxed);
+                let error = unsafe { libc::pthread_kill(thread as libc::pthread_t, self.signal) };
+                if error != 0 {
+                    return Err(Error::context(
+                        "KVM TLB kick",
+                        std::io::Error::from_raw_os_error(error),
+                    ));
+                }
+            }
+        }
+        Ok(running)
+    }
+    fn running(&self) -> bool {
+        self.requests.running()
     }
 }
 

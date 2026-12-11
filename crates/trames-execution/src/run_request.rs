@@ -19,6 +19,12 @@ impl Requests {
             .fetch_and(RUNNING, core::sync::atomic::Ordering::Acquire)
             & !RUNNING
     }
+    /// Consume scheduler reasons without losing an independent TLB barrier.
+    pub fn take_scheduler(&self) -> u8 {
+        self.0
+            .fetch_and(!(ORDINARY | MEMORY), core::sync::atomic::Ordering::Acquire)
+            & (ORDINARY | MEMORY)
+    }
     // Unlike scheduler hints this bit publishes preceding PTE/generation writes.
     pub fn request_tlb(&self) -> bool {
         self.0.fetch_or(TLB, core::sync::atomic::Ordering::Release) & RUNNING != 0
@@ -55,6 +61,17 @@ impl Drop for Running<'_> {
 mod tests {
     extern crate std;
     use super::*;
+    #[test]
+    fn scheduler_consumption_preserves_a_mandatory_tlb_barrier() {
+        let r = Requests::default();
+        r.request_tlb();
+        r.request(ORDINARY | MEMORY);
+        assert_eq!(r.take_scheduler(), ORDINARY | MEMORY);
+        assert_eq!(r.peek(), TLB);
+        assert!(r.enter().is_none());
+        assert!(r.take_tlb());
+        assert!(r.enter().is_some());
+    }
     #[test]
     fn stopped_memory_request_blocks_entry_without_a_native_kick() {
         let r = Requests::default();

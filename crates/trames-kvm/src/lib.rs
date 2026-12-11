@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 //! KVM execution transport. Linux semantics belong to the shared runtime.
 use serde::Serialize;
 use std::{fmt, time::Duration};
@@ -36,11 +37,6 @@ mod mailbox;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 mod storage;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-mod writes;
 
 #[derive(Debug)]
 pub struct Error(pub(crate) String);

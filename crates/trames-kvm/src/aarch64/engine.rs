@@ -5,7 +5,6 @@ use crate::{
     deadline::{Deadline, Timer},
     mailbox::Mailbox,
     storage::{Allocation, Vm, PAGE},
-    writes::Writes,
     Aarch64State, Error, Result,
 };
 use kvm_bindings::*;
@@ -20,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use trames_execution::{ExecutionExit, ExitReason, InstructionCount};
+use trames_memory::HardwareWrites as Writes;
 use trames_memory::{
     parallel::View, Access, CpuMemory, HardwarePageInfo, HardwareRange, HardwareStorage,
     HardwareWait, MemoryError,
@@ -705,7 +705,7 @@ impl Executor {
             // expired history still supplies every cached address above.
             let refresh: std::collections::BTreeSet<_> = addresses
                 .into_iter()
-                .chain(self.writes.bindings.keys().copied())
+                .chain(self.writes.addresses())
                 .collect();
             let mut writes = Writes::default();
             for va in refresh {
@@ -1394,7 +1394,7 @@ mod hardware_checkpoints {
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.pages.len(), COUNT);
         assert!(executor.pages.values().all(|p| p.info.writable));
-        assert!(executor.writes.bindings.is_empty());
+        assert!(executor.writes.is_empty());
         drop(view);
         memory.protect(BASE, PAGE as u64, Permissions::R).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();

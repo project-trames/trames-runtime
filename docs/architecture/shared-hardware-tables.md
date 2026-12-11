@@ -164,3 +164,55 @@ TTBR1 root. This does not yet implement shared TTBR0 or opt HVF into concurrent
 mapping edits. ARM BBM, per-mm retirement and the flush/admission proof remain
 required before that opt-in; the amd64 leaf replacement rule cannot be reused
 as an ARM valid-to-valid update.
+
+## KVM promotion and amd64 shared tables — 2026-12-11
+
+The earlier Stage3/4 status above is historical. HVF's subsequently validated
+shared ARM tables now live in `trames-aarch64::shared_tables`, reused by HVF;
+`trames-kvm` itself is now an independent Linux-gated Runtime crate. See
+[the extraction](../validation/kvm-v6-stage0-20261211.md) and
+[the promotion](../validation/kvm-v6-stage1-20261211.md).
+
+KVM amd64 now owns one `SharedSpace` per original mm, with common amd64 tables,
+HardwareWrites and TlbDomain. Workers retain that space while their private low
+PML4 half references it. The private supervisor half and monitor are immutable.
+A mapping read gate covers admission and shard installation, never peer waits;
+publication tokens precede writable descriptors. No-Present edits return0 and
+issue no request. Empty private write publication takes no object lock.
+
+Native entry uses the common Requests byte and existing thread-directed kick
+signal. immediate_exit is cleared before admission; a racing request either
+prevents admission or signals that admitted run. Pure TLB cancellation installs
+a native invalidation barrier and resumes without full user register capture,
+View return or scheduler mm queues. Software scopes refresh independently so
+withdrawn Frame owners can retire without claiming a hardware ACK proves the
+end of a software byte loan. Explicit scheduler kicks retain the original
+non-SA_RESTART host-I/O cancellation even outside native RUNNING; pure TLB kicks
+remain restricted to admitted runs.
+
+For KVM amd64, a native invalidation ACK is an irrevocable **kernel entry
+barrier**, not an assertion that a descheduled physical CPU has already flushed.
+Linux's same-CR3 SET_SREGS does not force an MMU reset. While stopped, KVM reads
+actual SREGS (preserving interrupted user/monitor mode and TLS), sets CR3=0 and
+restores the original value. Changed CR3 installs KVM_REQ_TLB_FLUSH_GUEST; KVM
+services that request before a subsequent guest walk. Neither immediate_exit
+nor ordinary restore removes it. No guest instruction executes with zero CR3,
+and no GPR/XSAVE bank is transferred on this path. This kernel-enforced barrier
+has the same retirement implication as a stopped CPU's mandatory flush latch;
+merely returning from KVM_RUN without installing it is insufficient.
+
+Switch/drop clears the private lower root, installs the barrier, unregisters
+the old domain slot and only then releases its strong mm owner. The VM pools
+actual stopped vCPU FDs: KVM IDs survive FD close and cannot be recreated in a
+live VM. New owners rebuild private controls, avoid post-RUN CPUID installation
+and clear inherited events using valid kernel flags. Failed/unusable IDs are
+not recycled. FD/control pool allocations contain Weak<Vm>, so they cannot
+keep the owning Rust VM alive cyclically. Walker pages are separate zeroed
+control allocations, never guest anonymous memory or Rust byte slices.
+
+ARM KVM still uses its old lower tables at this checkpoint. It must reuse the
+common ARM tables, preserve its private upper controls and execute real EL1
+TLBI with authenticated, fully completed SMCCC/MMIO exits before joining this
+concurrent mapping protocol. No ARM hardware execution is claimed here.
+[Stage2 evidence and unmet latency targets](../validation/kvm-v6-stage2-20261211.md)
+separate correctness, performance and hardware coverage.

@@ -2,6 +2,8 @@
 //! Canonical memfd RAM. Only the KVM alias is revoked during host byte borrows.
 use crate::{Error, Result};
 use kvm_bindings::*;
+#[cfg(target_arch = "x86_64")]
+use kvm_ioctls::VcpuFd;
 use kvm_ioctls::{Kvm, VmFd};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,8 +34,19 @@ pub(crate) struct Vm {
     arenas: Mutex<Vec<Weak<Arena>>>,
     imports: Mutex<BTreeMap<(u64, u64, u64), Weak<ImportedChunk>>>,
     slots: Mutex<BTreeSet<u32>>,
+    #[cfg(target_arch = "aarch64")]
     cpus: Mutex<BTreeSet<u64>>,
+    #[cfg(target_arch = "x86_64")]
+    cpus: Mutex<Cpus>,
+    #[cfg(target_arch = "x86_64")]
+    control_free: Mutex<Vec<Arc<Allocation>>>,
     leases: Mutex<Leases>,
+}
+#[cfg(target_arch = "x86_64")]
+#[derive(Default)]
+struct Cpus {
+    next: u64,
+    free: Vec<(u64, VcpuFd)>,
 }
 #[derive(Default)]
 struct Leases {
@@ -73,12 +86,18 @@ impl Vm {
             arenas: Mutex::new(Vec::new()),
             imports: Mutex::new(BTreeMap::new()),
             slots: Mutex::new((0..maximum as u32).collect()),
+            #[cfg(target_arch = "aarch64")]
             cpus: Mutex::new(BTreeSet::new()),
+            #[cfg(target_arch = "x86_64")]
+            cpus: Mutex::new(Cpus::default()),
+            #[cfg(target_arch = "x86_64")]
+            control_free: Mutex::new(Vec::new()),
             leases: Mutex::new(Leases::default()),
         });
         *current = Arc::downgrade(&vm);
         Ok(vm)
     }
+    #[cfg(target_arch = "aarch64")]
     pub fn cpu_id(&self) -> Result<u64> {
         let mut ids = self.cpus.lock().unwrap();
         let id = (0..self.kvm.get_max_vcpus() as u64)
@@ -87,8 +106,44 @@ impl Vm {
         ids.insert(id);
         Ok(id)
     }
+    #[cfg(target_arch = "aarch64")]
     pub fn release_cpu(&self, id: u64) {
         self.cpus.lock().unwrap().remove(&id);
+    }
+    // KVM retains an ID until VM destruction, even after its FD is closed.
+    // Pool the stopped FD, never recreate a released ID in a live VM.
+    #[cfg(target_arch = "x86_64")]
+    pub fn acquire_cpu(&self) -> Result<(u64, VcpuFd, bool)> {
+        let mut cpus = self.cpus.lock().unwrap();
+        if let Some(cpu) = cpus.free.pop() {
+            return Ok((cpu.0, cpu.1, false));
+        }
+        let id = cpus.next;
+        if id >= (self.kvm.get_max_vcpus() as u64).min(64) {
+            return Err(Error("KVM vCPU capacity exhausted".into()));
+        }
+        let cpu = self
+            .fd
+            .create_vcpu(id)
+            .map_err(|e| Error::context("create KVM worker", e))?;
+        cpus.next += 1;
+        Ok((id, cpu, true))
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn return_cpu(&self, id: u64, cpu: VcpuFd) {
+        self.cpus.lock().unwrap().free.push((id, cpu));
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn control_page(self: &Arc<Self>) -> Result<ControlPage> {
+        let cached = self.control_free.lock().unwrap().pop();
+        let allocation = match cached {
+            Some(page) => page,
+            None => self.allocate(PAGE)?,
+        };
+        Ok(ControlPage {
+            allocation: Some(allocation),
+            vm: Arc::downgrade(self),
+        })
     }
     pub fn allocate(self: &Arc<Self>, length: usize) -> Result<Arc<Allocation>> {
         assert!(length > 0 && length.is_multiple_of(PAGE) && length <= ARENA);
@@ -132,7 +187,6 @@ impl Vm {
         }
         Ok(allocation)
     }
-    #[cfg(target_arch = "aarch64")]
     pub fn range(self: &Arc<Self>) -> std::result::Result<Arc<dyn HardwareRange>, MemoryError> {
         self.allocate(trames_memory::HARDWARE_MAPPING_CHUNK_SIZE as usize)
             .map(|a| a as Arc<dyn HardwareRange>)
@@ -206,6 +260,45 @@ impl Vm {
         }
         publish(pointer, PAGE);
         Ok(())
+    }
+}
+/// Dedicated zeroed walker memory: never a pageable guest allocation or a
+/// Rust byte slice. Table implementations expose only raw atomic descriptors.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct ControlPage {
+    allocation: Option<Arc<Allocation>>,
+    vm: Weak<Vm>,
+}
+#[cfg(target_arch = "x86_64")]
+impl ControlPage {
+    fn allocation(&self) -> &Allocation {
+        self.allocation.as_ref().unwrap()
+    }
+}
+#[cfg(target_arch = "x86_64")]
+unsafe impl trames_x86_64::paging::TablePage for ControlPage {
+    fn physical_address(&self) -> u64 {
+        self.allocation().gpa()
+    }
+    fn pointer(&self) -> NonNull<u64> {
+        NonNull::new(self.allocation().pointer().cast()).unwrap()
+    }
+}
+#[cfg(target_arch = "x86_64")]
+impl Drop for ControlPage {
+    fn drop(&mut self) {
+        let allocation = self.allocation.take().unwrap();
+        // Only the shared table's post-TLB retirement drops this page. No
+        // walker can retain it; zero before publishing it back to the pool.
+        unsafe {
+            ptr::write_bytes(allocation.pointer(), 0, PAGE);
+        }
+        if let Some(vm) = self.vm.upgrade() {
+            let mut free = vm.control_free.lock().unwrap();
+            if free.len() < 256 {
+                free.push(allocation);
+            }
+        }
     }
 }
 struct Mapping {
@@ -597,9 +690,10 @@ impl Drop for Allocation {
         let hosts = self.hosts.get_mut().unwrap();
         assert_eq!(hosts.whole, 0);
         assert!(hosts.pages.is_empty());
-        // No live frame/host-borrow owner remains. Stopped roots retain weak
-        // aliases and withdraw dead owners before reentry. Keep this extent
-        // occupied until punching it; claim() cannot expose old bytes.
+        // No live frame/host-borrow or shared-table owner remains. Hardware
+        // bindings must detach/retire behind their preentry TLB barrier before
+        // releasing the final owner. Keep the extent occupied until punching
+        // it; claim() cannot expose old bytes.
         // Dropping the last arena releases its remaining retired memfd pages.
         let mut pool = self.arena.allocated.lock().unwrap();
         pool.retired.push((self.offset, self.length));

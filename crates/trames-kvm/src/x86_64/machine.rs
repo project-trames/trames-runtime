@@ -99,19 +99,18 @@ pub(crate) enum Event {
     Interrupted,
     Lease,
 }
-/// Worker-private root; canonical guest allocations remain Runtime-owned.
-pub(super) struct AddressSpace(Tables<Page>);
 pub(crate) struct Machine {
-    // Drop closes the CPU before any private controls/tables and releases its id.
+    // Drop returns the stopped FD; its next owner rebuilds private controls.
     pub cpu: ManuallyDrop<VcpuFd>,
-    id: u64,
+    pub(super) id: u64,
     vm: Arc<Vm>,
     control: Arc<Allocation>,
     tables: Tables<Page>,
-    retired_spaces: Vec<AddressSpace>,
     pub run: *mut kvm_run,
     run_size: usize,
     pending_io: bool,
+    #[cfg(test)]
+    pub captures: usize,
     xsave: Xsave,
     xsave2: bool,
     _local: PhantomData<Rc<()>>,
@@ -201,14 +200,21 @@ impl Machine {
             .kvm
             .get_vcpu_mmap_size()
             .map_err(|e| Error::context("KVM run mapping size", e))?;
-        let id = vm.cpu_id()?;
+        let (id, mut cpu, fresh) = vm.acquire_cpu()?;
         let result = (|| {
-            let mut cpu = vm
-                .fd
-                .create_vcpu(id)
-                .map_err(|e| Error::context("create amd64 worker", e))?;
-            cpu.set_cpuid2(&super::features::baseline(&vm.kvm)?)
-                .map_err(|e| Error::context("install baseline CPUID", e))?;
+            if fresh {
+                cpu.set_cpuid2(&super::features::baseline(&vm.kvm)?)
+                    .map_err(|e| Error::context("install baseline CPUID", e))?;
+            }
+            let flags = cpu
+                .get_vcpu_events()
+                .map_err(|e| Error::context("read pooled worker events", e))?
+                .flags;
+            cpu.set_vcpu_events(&kvm_vcpu_events {
+                flags,
+                ..Default::default()
+            })
+            .map_err(|e| Error::context("reset worker events", e))?;
             let mut special = cpu
                 .get_sregs()
                 .map_err(|e| Error::context("read initial amd64 controls", e))?;
@@ -280,12 +286,13 @@ impl Machine {
             })
             .map_err(|e| Error::context("initialize monitor", e))?;
             let run = cpu.get_kvm_run() as *mut kvm_run;
-            Ok((cpu, run))
+            Ok(run)
         })();
-        let (cpu, run) = match result {
-            Ok(cpu) => cpu,
+        let run = match result {
+            Ok(run) => run,
             Err(error) => {
-                vm.release_cpu(id);
+                // Failed initialization quarantines this consumed KVM ID.
+                // Its FD cannot be safely reused with unknown pending state.
                 return Err(error);
             }
         };
@@ -295,10 +302,11 @@ impl Machine {
             vm,
             control,
             tables,
-            retired_spaces: Vec::new(),
             run,
             run_size,
             pending_io: false,
+            #[cfg(test)]
+            captures: 0,
             xsave,
             xsave2,
             _local: PhantomData,
@@ -332,48 +340,47 @@ impl Machine {
         }
         Ok(tables)
     }
-    pub(super) fn new_address_space(&self) -> Result<AddressSpace> {
-        Self::new_tables(&self.vm, &self.control).map(AddressSpace)
+    pub(super) fn sync_shared_root(
+        &mut self,
+        tables: &trames_x86_64::shared_paging::SharedTables<crate::storage::ControlPage>,
+        version: &mut u64,
+    ) -> Result<bool> {
+        // This worker alone edits its private low PML4 half while stopped;
+        // shared L3 owners remain in the mm until detachment and flush.
+        Ok(unsafe { tables.sync_root(self.tables.root_page(), version) })
     }
-    pub(super) fn switch_address_space(&mut self, next: AddressSpace) -> Result<AddressSpace> {
-        if self.pending_io
-            || !matches!(
-                self.location()?,
-                Some(Location::Restoring | Location::Exception)
-            )
-        {
-            return Err(Error("normalize context before root switch".into()));
+    pub(super) fn invalidate_shared(&self) -> Result<()> {
+        if self.pending_io {
+            return Err(Error("complete OUT before CR3 invalidation".into()));
         }
-        let mut special = self
+        let special = self
             .cpu
             .get_sregs()
-            .map_err(|e| Error::context("read root controls", e))?;
-        special.cr3 = next.0.root_address();
-        // PCID/PGE are disabled. The monitor also reloads CR3 before user entry;
-        // evicted roots remain owned until that flush is positively observed.
+            .map_err(|e| Error::context("read live TLB controls", e))?;
+        let mut parked = special;
+        parked.cr3 = 0; // legal but never executed; all live roots are above GPA_BASE
+                        // Linux's same-value SET_SREGS does NOT force an MMU reset. Two
+                        // different CR3s enqueue KVM_REQ_TLB_FLUSH_GUEST, processed before any
+                        // subsequent guest instruction (v6.14 x86.c __set_sregs_common).
+        self.cpu
+            .set_sregs(&parked)
+            .map_err(|e| Error::context("invalidate KVM CR3", e))?;
         self.cpu
             .set_sregs(&special)
-            .map_err(|e| Error::context("switch amd64 root", e))?;
-        Ok(AddressSpace(std::mem::replace(&mut self.tables, next.0)))
+            .map_err(|e| Error::context("restore live TLB controls", e))
     }
-    pub(super) fn retire_address_space(&mut self, space: AddressSpace) {
-        self.retired_spaces.push(space);
-    }
-    fn after_flush(&mut self) {
-        // SAFETY: called only at a completed user exit or an interrupted CPL3
-        // checkpoint, both after the monitor's unconditional CR3 reload.
-        unsafe {
-            self.tables.after_flush();
+    pub(super) fn detach_shared(&mut self) -> Result<()> {
+        let root = self.tables.root_page();
+        for i in 0..256 {
+            unsafe {
+                root.pointer().as_ptr().add(i).write(0);
+            }
         }
-        self.retired_spaces.clear();
+        self.invalidate_shared()
     }
     #[cfg(test)]
     pub(super) fn root_address(&self) -> u64 {
         self.tables.root_address()
-    }
-    #[cfg(test)]
-    pub(super) fn retired_space_count(&self) -> usize {
-        self.retired_spaces.len()
     }
     fn read<T: Copy>(&self, at: usize) -> T {
         assert!(at + size_of::<T>() <= 0xc000);
@@ -512,6 +519,10 @@ impl Machine {
             .map_err(|e| Error::context("reset complete user return", e))
     }
     pub fn capture(&mut self, location: Location) -> Result<X86_64UserState> {
+        #[cfg(test)]
+        {
+            self.captures += 1;
+        }
         if self.pending_io {
             return Err(Error("complete OUT before checkpoint".into()));
         }
@@ -568,9 +579,6 @@ impl Machine {
         }
         fp.sanitize();
         let exception = location == Location::Exception;
-        if location == Location::User {
-            self.after_flush();
-        }
         Ok(X86_64UserState {
             regs,
             orig_rax: if location == Location::User {
@@ -602,26 +610,6 @@ impl Machine {
     }
     pub fn debug_status(&self) -> u64 {
         self.read(0x80c0)
-    }
-    pub fn map(&mut self, va: u64, physical: Option<(u64, bool, bool)>) -> Result<()> {
-        if self.pending_io
-            || !matches!(
-                self.location()?,
-                Some(Location::Restoring | Location::Exception)
-            )
-        {
-            return Err(Error("normalize context before page-table edits".into()));
-        }
-        unsafe {
-            if let Some((gpa, w, x)) = physical {
-                self.tables
-                    .map_user(va, gpa, w, x, || self.vm.allocate(PAGE).map(Page))
-                    .map_err(|e| Error::context("map amd64 user page", e))?;
-            } else {
-                self.tables.unmap_user(va);
-            }
-        }
-        Ok(())
     }
     pub fn event(&mut self) -> Result<Event> {
         if self.pending_io {
@@ -676,7 +664,6 @@ impl Machine {
         if self.regs()?.rip != monitor::VIRTUAL_BASE + expected {
             return Err(Error("unexpected OUT continuation".into()));
         }
-        self.after_flush();
         Ok(Event::Doorbell(value))
     }
     fn complete_io(&mut self) -> Result<()> {
@@ -697,9 +684,15 @@ impl Machine {
 }
 impl Drop for Machine {
     fn drop(&mut self) {
-        unsafe {
-            ManuallyDrop::drop(&mut self.cpu);
+        // The fd is reusable only after emulation completed. A failed transport
+        // is quarantined until VM destruction, never handed to a new executor.
+        if self.pending_io && self.complete_io().is_err() {
+            unsafe {
+                ManuallyDrop::drop(&mut self.cpu);
+            }
+            return;
         }
-        self.vm.release_cpu(self.id);
+        let cpu = unsafe { ManuallyDrop::take(&mut self.cpu) };
+        self.vm.return_cpu(self.id, cpu);
     }
 }
