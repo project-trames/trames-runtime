@@ -82,7 +82,7 @@ impl Switch {
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Identity {
     pub name: String,
     pub uuid: String,
@@ -90,7 +90,7 @@ pub struct Identity {
     pub kind: crate::boot::Target,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Resources {
     pub cpus: CpuCount,
     pub memory: String,
@@ -127,21 +127,20 @@ pub fn memory_mib(value: &str) -> Result<Option<u64>> {
     Ok(Some(bytes.div_ceil(1 << 20)))
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Network {
     pub mode: NetworkMode,
     pub bridge: Option<String>,
     pub publish: Vec<Publish>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Publish {
     pub protocol: String,
     pub host: std::net::SocketAddr,
     pub guest: u16,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Components {
     pub vulkan: Switch,
     pub vaapi: Switch,
@@ -173,12 +172,12 @@ pub enum Init {
     Android,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Boot {
     pub mode: Init,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Session {
     pub user: String,
     #[serde(default)]
@@ -321,7 +320,7 @@ pub fn resolve_login(vfs: &mut trames_vfs::Vfs, session: &Session) -> ResolvedLo
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Display {
     pub windows: bool,
 }
@@ -331,7 +330,6 @@ impl Default for Display {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Mount {
     pub target: String,
     pub share: Option<String>,
@@ -340,7 +338,7 @@ pub struct Mount {
     pub readonly: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Capability {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -355,7 +353,7 @@ impl Default for Capability {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Interop {
     pub host_ui: Capability,
     pub host_cli: Capability,
@@ -382,7 +380,7 @@ impl Default for Interop {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Image {
     pub distribution: String,
     pub source: Option<String>,
@@ -398,7 +396,7 @@ impl Default for Image {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Flags {
     /// Collect optional JIT cold-boundary counters.
     pub jit_stats: bool,
@@ -421,7 +419,7 @@ impl Default for Flags {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Manifest {
     pub version: u32,
     pub environment: Identity,
@@ -607,7 +605,7 @@ impl Manifest {
 /// Guest kernel policy initialized before task admission. These are the same
 /// resources exposed by proc sysctl; declaring them grants no native authority.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Kernel {
     pub sysctl: BTreeMap<String, u32>,
 }
@@ -944,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn removed_jit_switches_are_rejected_instead_of_silently_ignored() {
+    fn retired_jit_switches_are_ignored_without_changing_current_execution_flags() {
         for name in [
             "cooperative",
             "regions",
@@ -954,9 +952,11 @@ mod tests {
             "shared_memory",
             "shared_batches",
         ] {
-            assert!(
-                decode::<Manifest>(&format!("[flags]\njit_{name} = false\n")).is_err(),
-                "{name}"
+            let parsed = decode::<Manifest>(&format!("[flags]\njit_{name} = false\n")).unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed.flags).unwrap(),
+                serde_json::to_value(Flags::default()).unwrap(),
+                "retired {name} must not alter the current execution model"
             );
         }
     }
@@ -1010,11 +1010,31 @@ mod tests {
         let m = Manifest::parse("").unwrap();
         assert_eq!(m.network.mode, NetworkMode::Host);
         assert_eq!(m.resources.cpus.resolve(12).unwrap(), 12);
-        assert!(Manifest::parse("unknown = 1").is_err());
+        assert!(Manifest::parse("unknown = 1").is_ok());
         assert!(Manifest::parse("[resources]\ncpus=0").is_err());
         assert!(Manifest::parse("[network]\nmode='bridge'").is_err());
         assert!(Manifest::parse("[environment]\ntype='android'").is_err());
         assert!(Manifest::parse(&encode(&m).unwrap()).is_ok());
+    }
+    #[test]
+    fn retired_configuration_fields_are_ignored_without_relaxing_values_or_host_grants() {
+        let text = include_str!("../../../tests/acceptance/fixtures/legacy-profile.toml");
+        let parsed = Manifest::parse(text).unwrap();
+        assert_eq!(parsed.resources.cpus.resolve(20).unwrap(), 20);
+        assert_eq!(parsed.network.mode, NetworkMode::Host);
+        assert!(!parsed.interop.ports.enabled);
+        let inherited = Manifest::with_defaults(text, &Manifest::default()).unwrap();
+        assert_eq!(encode(&parsed).unwrap(), encode(&inherited).unwrap());
+        for invalid in [
+            "[resources]\ncpus=0",
+            "[network]\nmode='typo'",
+            "[resources\ncpus=2",
+        ] {
+            assert!(Manifest::parse(invalid).is_err());
+        }
+        assert!(decode::<Authorization>("environment_uuid='x'\nunknown=1").is_err());
+        assert!(decode::<Grant>("portz=true").is_err());
+        assert!(decode::<Grant>("ports='yes'").is_err());
     }
     #[test]
     fn task_capacity_manifest_and_cli_share_the_live_resource_and_reject_unknown_configuration() {
@@ -1085,7 +1105,15 @@ mod tests {
         assert_eq!(value.boot.mode, Init::Android);
         assert_eq!(value.environment.uuid, defaults.environment.uuid);
         assert_eq!(value.resources.cpus.resolve(12).unwrap(), 2);
-        assert!(Manifest::with_defaults("[resources]\ntypo=2", &defaults).is_err());
+        assert_eq!(
+            Manifest::with_defaults("[resources]\ntypo=2", &defaults)
+                .unwrap()
+                .resources
+                .cpus
+                .resolve(12)
+                .unwrap(),
+            12
+        );
         let mut vfs = trames_vfs::Vfs::default();
         assert!(guest(&mut vfs, &defaults).unwrap().is_none());
         vfs.import_reader(

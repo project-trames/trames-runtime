@@ -1,0 +1,14 @@
+# An older profile may retain fields removed by a newer product.
+version = 1
+retired_ui_layout = "legacy"
+[resources]
+cpus = "all"
+retired_scheduler_hint = 4
+[network]
+mode = "host"
+retired_bridge_backend = "old"
+[interop.ports]
+enabled = false
+retired_default_port = 8080
+[retired_launcher]
+layout = "tabs"

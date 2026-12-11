@@ -23,7 +23,7 @@ pub struct Instance {
     pub sha256: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CliConfig {
     pub version: u32,
     pub default_environment: String,
