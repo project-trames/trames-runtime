@@ -8,12 +8,12 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex, RwLock,
     },
 };
 use trames_memory::{
-    CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, PAGE_SIZE, SharedPage,
+    CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, SharedPage, PAGE_SIZE,
 };
 
 const MAX_PAGES: usize = 256;
@@ -557,13 +557,11 @@ mod tests {
         assert_eq!(cache.miss_probes.load(Relaxed), MISS_SCAN);
         assert!(old_bytes.upgrade().is_none());
         assert_eq!(group.current(), PAGE_SIZE as usize);
-        assert!(
-            !cache
-                .pages
-                .read()
-                .unwrap()
-                .contains_key(&(victim as u64 * PAGE_SIZE))
-        );
+        assert!(!cache
+            .pages
+            .read()
+            .unwrap()
+            .contains_key(&(victim as u64 * PAGE_SIZE)));
         assert!(cache.pages.read().unwrap().contains_key(&0));
         assert!(pins[0].is_some(), "mapped metadata cannot be recycled");
         let mut byte = [0];

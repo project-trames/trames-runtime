@@ -541,9 +541,7 @@ mod tests {
                 cooperative,
             );
             match result {
-                dispatch::TailExit::Budget(instructions)
-                    if budget == 1023 =>
-                {
+                dispatch::TailExit::Budget(instructions) if budget == 1023 => {
                     assert_eq!(instructions, 1023);
                     assert_eq!(cpu.pc, 0x1ffc);
                 }

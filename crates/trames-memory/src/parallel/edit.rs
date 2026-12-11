@@ -230,20 +230,16 @@ mod tests {
             .map(BASE - PAGE_SIZE, PAGE_SIZE, Permissions::RW)
             .unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(
-            memory
-                .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)
-                .is_none()
-        );
+        assert!(memory
+            .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)
+            .is_none());
         // Force an original destructive edit while a prior generation survives.
         memory.unmap(BASE, PAGE_SIZE).unwrap();
         let next = memory.parallel_view(&mut registry).unwrap();
         assert!(!Arc::ptr_eq(&view.snapshot, &next.snapshot));
-        assert!(
-            memory
-                .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
-                .is_none()
-        );
+        assert!(memory
+            .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
+            .is_none());
         assert!(memory.check(BASE + PAGE_SIZE, 1, Access::Read).is_ok());
     }
     #[test]
@@ -253,11 +249,9 @@ mod tests {
         memory
             .map(BASE + 4 * 1024 * 1024, 2 * 1024 * 1024, Permissions::RW)
             .unwrap();
-        assert!(
-            memory
-                .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
-                .is_none()
-        );
+        assert!(memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .is_none());
         assert!(view.check(BASE, 1, Access::Read).is_ok());
         drop(view);
         let view = memory.parallel_view(&mut registry).unwrap();

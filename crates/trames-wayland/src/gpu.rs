@@ -15,7 +15,9 @@ pub unsafe trait GpuImage: Send + Sync {
     fn native_handle(&self) -> trames_graphics::NativeHandle;
     /// Borrowed Windows external-memory capability, retained by this frame.
     #[cfg(windows)]
-    fn win32_image(&self) -> Option<trames_graphics::Win32Image> { None }
+    fn win32_image(&self) -> Option<trames_graphics::Win32Image> {
+        None
+    }
     fn ready(&self) -> io::Result<bool>;
     /// Native image and queue retain separate leases: retaining a device must
     /// not pin a swapchain slot after the presenter's own GPU reads finish.

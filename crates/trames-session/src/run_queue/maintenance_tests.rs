@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use trames_cpu::Cpu;
-use trames_memory::{Memory, PAGE_SIZE, Permissions};
+use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
 struct Publication {
     epoch: Weak<Epoch<Cpu>>,

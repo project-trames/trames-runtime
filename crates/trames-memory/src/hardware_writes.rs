@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{HardwareWriteFrame, MemoryError, parallel::View};
+use crate::{parallel::View, HardwareWriteFrame, MemoryError};
 use std::{collections::HashMap, sync::Arc};
 /// Current writable bindings, with the same joined-epoch publication contract
 /// as native execution. Backend object locks serialize binding edits; publication
@@ -97,7 +97,7 @@ impl HardwareWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Memory, parallel::Registry};
+    use crate::{parallel::Registry, Memory};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     #[test]
     fn repeated_token_refresh_keeps_groups_but_changed_epoch_is_replaced() {

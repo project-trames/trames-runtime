@@ -1830,17 +1830,21 @@ impl Backend {
                 // permits explicit adapter acceptance without changing guest ABI.
                 devices.retain(|p| unsafe { instance.native.get_physical_device_properties(*p) }.device_type != vk::PhysicalDeviceType::CPU);
                 if let Ok(name) = std::env::var("TRAMES_VULKAN_DEVICE") {
-                    let name=name.to_lowercase();
+                    let name = name.to_lowercase();
                     devices.retain(|p| {
-                        let info=unsafe { instance.native.get_physical_device_properties(*p) };
-                        unsafe { std::ffi::CStr::from_ptr(info.device_name.as_ptr()) }.to_string_lossy().to_lowercase().contains(&name)
+                        let info = unsafe { instance.native.get_physical_device_properties(*p) };
+                        unsafe { std::ffi::CStr::from_ptr(info.device_name.as_ptr()) }
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains(&name)
                     });
                 }
                 devices.sort_by_key(|p| {
-                    match unsafe { instance.native.get_physical_device_properties(*p) }.device_type {
-                        vk::PhysicalDeviceType::DISCRETE_GPU=>0,
-                        vk::PhysicalDeviceType::INTEGRATED_GPU=>1,
-                        _=>2,
+                    match unsafe { instance.native.get_physical_device_properties(*p) }.device_type
+                    {
+                        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                        _ => 2,
                     }
                 });
             }

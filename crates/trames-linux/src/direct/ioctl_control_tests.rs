@@ -1351,7 +1351,7 @@ fn dxg_query_keeps_native_response_and_status_across_partial_copyout_and_fd_reus
 #[test]
 fn dxg_cpu_wait_parks_on_original_native_event_without_repeating_effect_after_fd_reuse() {
     use std::sync::atomic::AtomicUsize;
-    use trames_platform::{NotifyReceiver, fd::AsFd};
+    use trames_platform::{fd::AsFd, NotifyReceiver};
     use trames_vfs::dxg::{
         Adapter, AdapterInfo, Backend, Completion, Device, SyncArgs, SyncCall, SyncInfo,
         Synchronization,

@@ -9,8 +9,8 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -887,7 +887,9 @@ impl<C: Cpu> Job<C> {
     ) -> Box<Self> {
         // A queued/blocked job is not an admitted byte-access scope. In
         // particular it must not hold the sole worker's mapping issuer hostage.
-        if let Some(memory) = work.memory.as_deref_mut() { memory.park_mappings(); }
+        if let Some(memory) = work.memory.as_deref_mut() {
+            memory.park_mappings();
+        }
         let before = work.cpu.decode_stats();
         Box::new(Self {
             sleep_stop_generation: work
@@ -2589,7 +2591,9 @@ impl<C: Cpu> Epoch<C> {
                 continue;
             }
             if q.parked.get(&ticket.pid).is_some_and(|job| {
-                job.waiting.as_ref().is_some_and(|w| w.matches_ticket(ticket))
+                job.waiting
+                    .as_ref()
+                    .is_some_and(|w| w.matches_ticket(ticket))
             }) {
                 let mut job = q.parked.remove(&ticket.pid).unwrap();
                 job.work.trace.finish(&mut job.work.cpu, ticket.value());
@@ -3538,7 +3542,7 @@ mod tests {
     type Job = crate::run_queue::Job<Cpu>;
 
     use super::*;
-    use trames_memory::{CpuMemory, Memory, PAGE_SIZE, Permissions};
+    use trames_memory::{CpuMemory, Memory, Permissions, PAGE_SIZE};
     #[test]
     fn cancelled_control_binding_notifies_after_releasing_its_original_receipt_lock() {
         struct Wake {

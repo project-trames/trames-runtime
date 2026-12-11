@@ -212,14 +212,21 @@ pub(crate) fn dispatch_untraced<C: Cpu>(
 /// Trace closures are evaluated only when a real stop needs a snapshot. Keep
 /// materialization inside the closure so a concurrent attach cannot observe a
 /// stale FP bank, without adding a register read to untraced syscall returns.
-pub(crate) fn execution_state<C: Cpu>(cpu: &mut C, engine: &mut C::Engine) -> trames_kernel::GuestState {
+pub(crate) fn execution_state<C: Cpu>(
+    cpu: &mut C,
+    engine: &mut C::Engine,
+) -> trames_kernel::GuestState {
     cpu.materialize_execution_state(engine)
         .expect("materialize stopped CPU before architectural observation");
     cpu.architectural_state()
 }
 
 #[inline(always)]
-pub(crate) fn syscall_step<C: Cpu>(task: &trames_kernel::signal::IoTask, cpu: &mut C, engine: &mut C::Engine) -> bool {
+pub(crate) fn syscall_step<C: Cpu>(
+    task: &trames_kernel::signal::IoTask,
+    cpu: &mut C,
+    engine: &mut C::Engine,
+) -> bool {
     #[cfg(not(feature = "guest-amd64"))]
     {
         task.trace_syscall_step_stop(|| execution_state(cpu, engine))
@@ -230,7 +237,11 @@ pub(crate) fn syscall_step<C: Cpu>(task: &trames_kernel::signal::IoTask, cpu: &m
     }
 }
 #[inline(always)]
-pub(crate) fn pending_step<C: Cpu>(task: &trames_kernel::signal::IoTask, cpu: &mut C, engine: &mut C::Engine) -> bool {
+pub(crate) fn pending_step<C: Cpu>(
+    task: &trames_kernel::signal::IoTask,
+    cpu: &mut C,
+    engine: &mut C::Engine,
+) -> bool {
     #[cfg(not(feature = "guest-amd64"))]
     {
         task.trace_pending_step_stop(|| execution_state(cpu, engine))

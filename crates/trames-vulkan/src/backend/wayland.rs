@@ -82,7 +82,6 @@ impl Drop for Completion {
     fn drop(&mut self) {
         unsafe {
             self.device.native.destroy_fence(self.fence, None);
-
         }
     }
 }
@@ -403,8 +402,14 @@ impl NativeImage {
     ) -> Result<Arc<Self>> {
         Self::allocate_impl(backend, device, width, height, usage, false)
     }
-    fn allocate_impl(backend: &Backend, device: Arc<Device>, width: u32, height: u32,
-        usage: u32, _shared: bool) -> Result<Arc<Self>> {
+    fn allocate_impl(
+        backend: &Backend,
+        device: Arc<Device>,
+        width: u32,
+        height: u32,
+        usage: u32,
+        _shared: bool,
+    ) -> Result<Arc<Self>> {
         let d = &device.native;
         #[cfg_attr(not(any(target_vendor = "apple", windows)), allow(unused_mut))]
         let mut info = vk::ImageCreateInfo::default()
@@ -432,12 +437,16 @@ impl NativeImage {
             info = info.push_next(&mut export);
         }
         #[cfg(windows)]
-        { info.usage |= vk::ImageUsageFlags::TRANSFER_SRC; }
+        {
+            info.usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
         #[cfg(windows)]
         let mut external = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
         #[cfg(windows)]
-        if _shared { info = info.push_next(&mut external); }
+        if _shared {
+            info = info.push_next(&mut external);
+        }
         let raw = unsafe { d.create_image(&info, None) }?;
         let requirements = unsafe { d.get_image_memory_requirements(raw) };
         let types = device.memory_properties;
@@ -470,13 +479,18 @@ impl NativeImage {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
         #[allow(unused_mut)]
-        let mut allocation = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index);
+        let mut allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(bytes)
+            .memory_type_index(index);
         #[cfg(windows)]
-        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        let mut export = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
         #[cfg(windows)]
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(raw);
         #[cfg(windows)]
-        if _shared { allocation = allocation.push_next(&mut export).push_next(&mut dedicated); }
+        if _shared {
+            allocation = allocation.push_next(&mut export).push_next(&mut dedicated);
+        }
         let memory = match unsafe { d.allocate_memory(&allocation, None) } {
             Ok(memory) => memory,
             Err(e) => {
@@ -511,7 +525,11 @@ impl NativeImage {
             shared: None,
         };
         #[cfg(windows)]
-        if _shared { image.shared = Some(windows::Export::new(&device, memory, bytes, index, width, height, info.usage)?); }
+        if _shared {
+            image.shared = Some(windows::Export::new(
+                &device, memory, bytes, index, width, height, info.usage,
+            )?);
+        }
         #[cfg(target_vendor = "apple")]
         {
             let mut texture = vk::ExportMetalTextureInfoEXT::default()
@@ -707,7 +725,8 @@ impl Backend {
                     .reserve()
                     .ok_or(Failure::Vk(vk::Result::NOT_READY))?;
                 #[cfg(windows)]
-                let (shared, commands) = windows::snapshot(self, &device, queue, &chain.pool.images[a[3] as usize])?;
+                let (shared, commands) =
+                    windows::snapshot(self, &device, queue, &chain.pool.images[a[3] as usize])?;
                 let completion = Arc::new(Completion {
                     device: device.clone(),
                     fence: unsafe {

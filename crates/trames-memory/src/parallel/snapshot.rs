@@ -757,10 +757,19 @@ mod tests {
                 .unwrap();
             let view = memory.parallel_view(&mut registry).unwrap();
             if i + 1 == HARDWARE_HISTORY_ENTRIES {
-                assert_eq!(view.hardware_mapping_ranges(old).unwrap().count(), HARDWARE_HISTORY_ENTRIES);
+                assert_eq!(
+                    view.hardware_mapping_ranges(old).unwrap().count(),
+                    HARDWARE_HISTORY_ENTRIES
+                );
             }
-            assert_eq!(view.snapshot.hardware_change_ranges,
-                view.snapshot.hardware_changes.iter().map(|change| change.ranges.len()).sum::<usize>());
+            assert_eq!(
+                view.snapshot.hardware_change_ranges,
+                view.snapshot
+                    .hardware_changes
+                    .iter()
+                    .map(|change| change.ranges.len())
+                    .sum::<usize>()
+            );
             drop(view);
         }
         let view = memory.parallel_view(&mut registry).unwrap();

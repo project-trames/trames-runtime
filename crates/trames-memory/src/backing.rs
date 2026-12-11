@@ -1064,14 +1064,16 @@ impl Memory {
                 None => source.object.next_page(offset)?,
             });
         }
-        let origins = self.region_layout.read().origins.moved(old, PAGE_SIZE, new, len);
+        let origins = self
+            .region_layout
+            .read()
+            .origins
+            .moved(old, PAGE_SIZE, new, len);
         let policy = self.vma_policy.moved(old, PAGE_SIZE, new, len);
         let locks = self.locks.moved(old, PAGE_SIZE, new, len);
         let attachments = self.attachments.moved(old, PAGE_SIZE, new, len);
         self.map_backed(new, objects, true, permissions, false)?;
-        self.region_layout.write()
-            .origins
-            .extend(origins);
+        self.region_layout.write().origins.extend(origins);
         self.advance_layout_revision();
         self.attachments.0.extend(attachments);
         self.vma_policy.extend(policy);
@@ -1101,7 +1103,11 @@ impl Memory {
             self.check_mapping_boundary(new)?;
             self.check_mapping_boundary(new + new_len)?;
         }
-        let origins = self.region_layout.read().origins.moved(old, old_len, new, new_len);
+        let origins = self
+            .region_layout
+            .read()
+            .origins
+            .moved(old, old_len, new, new_len);
         let policy = self.vma_policy.moved(old, old_len, new, new_len);
         let moved_locks = self.locks.moved(old, old_len, new, new_len);
         let moved = self.attachments.moved(old, old_len, new, new_len);
@@ -1114,7 +1120,10 @@ impl Memory {
             .flatten();
         let restore = callback.as_ref().map(|_| {
             (
-                self.region_layout.read().origins.moved(old, old_len, old, new_len),
+                self.region_layout
+                    .read()
+                    .origins
+                    .moved(old, old_len, old, new_len),
                 self.vma_policy.moved(old, old_len, old, new_len),
                 self.attachments.moved(old, old_len, old, new_len),
                 self.locks.moved(old, old_len, old, new_len),
@@ -1138,9 +1147,7 @@ impl Memory {
                 // surviving source pages, preserving that same failure boundary.
                 self.remap_inner(new, new_len, old, new_len, false)?;
                 let (origins, policy, attachments, locks) = restore.unwrap();
-                self.region_layout.write()
-                    .origins
-                    .extend(origins);
+                self.region_layout.write().origins.extend(origins);
                 self.advance_layout_revision();
                 self.vma_policy.extend(policy);
                 self.attachments.0.extend(attachments);
@@ -1148,9 +1155,7 @@ impl Memory {
                 return Err(error);
             }
         }
-        self.region_layout.write()
-            .origins
-            .extend(origins);
+        self.region_layout.write().origins.extend(origins);
         self.advance_layout_revision();
         self.attachments.0.extend(moved);
         self.locks

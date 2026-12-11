@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold SDK selection and bounded reuse of an already installed guest library.
-use crate::{AT_FDCWD, Error, Vfs};
+use crate::{Error, Vfs, AT_FDCWD};
 use std::{
     fs::File,
     io::{self, Read},

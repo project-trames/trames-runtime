@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{MAX_WRITE, OutputFd, SyscallOutcome, errno, io_errno};
+use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
 use crate::LinuxMemoryAbi;
 use trames_execution::{Aarch64Abi, Registers};
 use trames_memory::{
-    ADDRESS_LIMIT, Access, CpuMemory, Memory, MemoryError, PAGE_SIZE, Permissions, UserMemoryAccess,
+    Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
 };
-use trames_vfs::{Errno, FdKind, MAX_PATH, Vfs};
+use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
 
 type Result<T> = std::result::Result<T, Errno>;
 pub(crate) struct VectorImport {
@@ -2266,11 +2266,9 @@ mod tests {
                 Some(Err(Errno(12)))
             );
             for prot in [0, 2, 4, 5, 7, 0x1003] {
-                assert!(
-                    linux
-                        .mprotect_additive_for::<A>(args(0x200000, PAGE_SIZE, prot), &mut memory)
-                        .is_none()
-                );
+                assert!(linux
+                    .mprotect_additive_for::<A>(args(0x200000, PAGE_SIZE, prot), &mut memory)
+                    .is_none());
             }
             assert_eq!(
                 linux.mprotect_additive_for::<A>(args(0x200000, PAGE_SIZE - 1, 1), &mut memory),
@@ -2281,11 +2279,9 @@ mod tests {
                 Some(Ok(0))
             );
             memory.write(0x201000, b"ok").unwrap();
-            assert!(
-                linux
-                    .mprotect_additive_for::<A>(args(0x201000, 3 * PAGE_SIZE, 3), &mut memory)
-                    .is_none()
-            );
+            assert!(linux
+                .mprotect_additive_for::<A>(args(0x201000, 3 * PAGE_SIZE, 3), &mut memory)
+                .is_none());
             assert_eq!(
                 linux.mapping_control::<A>(226, args(0x201000, 3 * PAGE_SIZE, 3), &mut memory),
                 Err(Errno(12))

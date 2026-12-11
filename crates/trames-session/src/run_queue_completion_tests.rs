@@ -3,7 +3,7 @@
 use super::{tests::job, *};
 use std::sync::mpsc;
 use trames_cpu::Cpu;
-use trames_memory::{Memory, PAGE_SIZE, Permissions};
+use trames_memory::{Memory, Permissions, PAGE_SIZE};
 type TestEpoch = super::Epoch<Cpu>;
 
 struct ProtocolGate {

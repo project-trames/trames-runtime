@@ -69,8 +69,8 @@ mod native_exclusive;
 #[cfg(feature = "native-code")]
 mod ordered;
 pub mod parallel;
-pub use parallel::InterpreterRead;
 pub use parallel::page::MutablePage as SharedPage;
+pub use parallel::InterpreterRead;
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
 mod native_buffer;
@@ -83,7 +83,7 @@ pub mod userfault;
 pub use mm_control::{ControlError, MmControl};
 mod process_transfer;
 mod raw;
-pub use process_transfer::{TRANSFER_WINDOW, TransferError, TransferRequest, TransferTarget};
+pub use process_transfer::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
 mod read_export;
 pub use read_export::MemoryRead;
 mod proc_maps;
@@ -109,8 +109,8 @@ mod user_copy;
 mod vma_policy;
 use backing::Backed;
 pub use backing::{
-    MappingRemap, PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
-    backing_changed, backing_invalidated, external_memory_changed,
+    backing_changed, backing_invalidated, external_memory_changed, MappingRemap, PageBacking,
+    PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
 };
 pub use cpu_memory::{
     CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, InterpreterScope, PageWriter,
@@ -126,8 +126,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 pub use user_copy::{CopiedInput, CopiedOutput};
@@ -345,9 +345,13 @@ pub trait ExecutionState: std::any::Any + Send + Sync {
     fn invalidate_instructions(&self);
     /// Backends opt in only after implementing live PTE withdrawal and the
     /// mandatory reentry/flush handshake. Software engines opt in separately.
-    fn concurrent_mappings(&self) -> bool { false }
+    fn concurrent_mappings(&self) -> bool {
+        false
+    }
     /// Software execution acknowledges revoked capabilities at bounded polls.
-    fn software_mappings(&self) -> bool { false }
+    fn software_mappings(&self) -> bool {
+        false
+    }
     /// Called with the original mm's mapping writer held. Withdraw mappings;
     /// retain their hardware owners until complete_mapping_edit proves a flush.
     fn invalidate_mappings(&self, _: std::ops::Range<u64>) -> Result<u64, MemoryError> {
@@ -571,7 +575,10 @@ impl Memory {
         if !excluded.is_empty() {
             for (&base, frame) in &self.pages {
                 if excluded.contains(frame) {
-                    cloned.region_layout.write().replace(base, base + PAGE_SIZE, None);
+                    cloned
+                        .region_layout
+                        .write()
+                        .replace(base, base + PAGE_SIZE, None);
                 }
             }
             for frame in excluded {
@@ -1465,7 +1472,8 @@ impl Memory {
             return shared.borrow_mut().protect(address, len, permissions);
         }
         let end = Self::mapping_end(address, len)?;
-        self.region_layout.read()
+        self.region_layout
+            .read()
             .origins
             .check_vvar_protection(address, end, permissions)?;
         self.protect_range(address, end, permissions)
@@ -1924,21 +1932,31 @@ impl Memory {
 mod tests {
     use super::*;
 
-#[test]
-fn execution_state_initializes_once_across_clone_vm_but_not_fork() {
-    struct State;
-    impl crate::ExecutionState for State { fn invalidate_instructions(&self) {} }
-    let mut memory = crate::Memory::default();
-    let state = memory.get_or_init_execution_state(|| Ok::<_, ()>(std::sync::Arc::new(State))).unwrap();
-    let mut same = memory.share();
-    let again = same.get_or_init_execution_state(|| -> Result<std::sync::Arc<State>, ()> { panic!("CLONE_VM must reuse its original backend") }).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&state, &again));
-    let child = same.try_fork().unwrap();
-    assert!(child.execution_state::<State>().is_none());
-    let mut other = crate::Memory::default();
-    assert!(other.get_or_init_execution_state(|| Err::<std::sync::Arc<State>, _>(())).is_err());
-    assert!(other.execution_state::<State>().is_none());
-}
+    #[test]
+    fn execution_state_initializes_once_across_clone_vm_but_not_fork() {
+        struct State;
+        impl crate::ExecutionState for State {
+            fn invalidate_instructions(&self) {}
+        }
+        let mut memory = crate::Memory::default();
+        let state = memory
+            .get_or_init_execution_state(|| Ok::<_, ()>(std::sync::Arc::new(State)))
+            .unwrap();
+        let mut same = memory.share();
+        let again = same
+            .get_or_init_execution_state(|| -> Result<std::sync::Arc<State>, ()> {
+                panic!("CLONE_VM must reuse its original backend")
+            })
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&state, &again));
+        let child = same.try_fork().unwrap();
+        assert!(child.execution_state::<State>().is_none());
+        let mut other = crate::Memory::default();
+        assert!(other
+            .get_or_init_execution_state(|| Err::<std::sync::Arc<State>, _>(()))
+            .is_err());
+        assert!(other.execution_state::<State>().is_none());
+    }
 
     #[test]
     fn page_code_tokens_preserve_unrelated_code_and_track_wrap_shared_and_failed_writes() {

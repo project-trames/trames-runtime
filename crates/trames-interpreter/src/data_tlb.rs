@@ -112,19 +112,36 @@ impl DataTlb {
     /// Bounded CPU boundary. End all write grants while their provider is live;
     /// then invalidate only revoked rows before Memory can reclaim their owners.
     pub fn poll_mappings(&self, memory: &mut impl trames_memory::CpuMemory) {
-        let Some(epoch) = memory.interpreter_mapping_epoch() else { return; };
-        if epoch == self.mapping_epoch.get() { return; }
+        let Some(epoch) = memory.interpreter_mapping_epoch() else {
+            return;
+        };
+        if epoch == self.mapping_epoch.get() {
+            return;
+        }
         self.end_writes();
         let epoch = memory.refresh_interpreter_mappings(self.mapping_epoch.get(), |ranges| {
-            let Some(ranges) = ranges else { self.clear(); return; };
+            let Some(ranges) = ranges else {
+                self.clear();
+                return;
+            };
             let affected = |base| ranges.iter().any(|range| range.contains(&base));
             self.filled.borrow_mut().retain(|&slot| {
                 let row = &self.rows[slot as usize];
-                if affected(row.get().tag) { row.set(Entry::EMPTY); false } else { true }
+                if affected(row.get().tag) {
+                    row.set(Entry::EMPTY);
+                    false
+                } else {
+                    true
+                }
             });
             self.read_filled.borrow_mut().retain(|&slot| {
                 let row = &self.reads[slot as usize];
-                if affected(row.get().base) { row.set(ReadEntry::EMPTY); false } else { true }
+                if affected(row.get().base) {
+                    row.set(ReadEntry::EMPTY);
+                    false
+                } else {
+                    true
+                }
             });
             self.clear_declined();
         });
@@ -436,7 +453,10 @@ mod tests {
     use super::*;
     #[test]
     fn concurrent_mapping_poll_preserves_unaffected_rows_and_guarded_reader_leases() {
-        use trames_memory::{CpuMemory, Memory, Permissions, parallel::{AnonymousEdit, View}};
+        use trames_memory::{
+            parallel::{AnonymousEdit, View},
+            CpuMemory, Memory, Permissions,
+        };
         let base = 0x1000_0000;
         let mut memory = Memory::default();
         memory.map(base, 2 * 1024 * 1024, Permissions::RW).unwrap();
@@ -456,7 +476,10 @@ mod tests {
             }
         }
         view.park_mappings();
-        memory.edit_anonymous_live(base, 4096, AnonymousEdit::Discard).unwrap().unwrap();
+        memory
+            .edit_anonymous_live(base, 4096, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
         // Exactly the worker ordering: first admit the View; dormant CPU rows
         // remain inert until poll/borrow below.
         view.refresh_mappings();
@@ -464,11 +487,24 @@ mod tests {
         let _loan = DataTlb::borrow(&data, true, view.interpreter_scope());
         assert!(!data.has_read(base));
         assert!(data.has_read(base + 4096));
-        assert_eq!(data.with_read(base + 4096, 8, |pointer| unsafe { pointer.cast::<u64>().read_unaligned() }), Some(u64::from_le_bytes([71; 8])));
+        assert_eq!(
+            data.with_read(base + 4096, 8, |pointer| unsafe {
+                pointer.cast::<u64>().read_unaligned()
+            }),
+            Some(u64::from_le_bytes([71; 8]))
+        );
         assert_eq!(view.read_array::<8>(base).unwrap(), [0; 8]);
-        for _ in 0..9 { memory.edit_anonymous_live(base, 4096, AnonymousEdit::Discard).unwrap().unwrap(); }
+        for _ in 0..9 {
+            memory
+                .edit_anonymous_live(base, 4096, AnonymousEdit::Discard)
+                .unwrap()
+                .unwrap();
+        }
         data.poll_mappings(&mut view);
-        assert!(!data.has_read(base + 4096), "history overflow must revoke every dormant pointer");
+        assert!(
+            !data.has_read(base + 4096),
+            "history overflow must revoke every dormant pointer"
+        );
     }
     #[test]
     fn retained_reads_end_write_observation_and_clear_on_unwind() {

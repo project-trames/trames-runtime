@@ -64,7 +64,8 @@ impl Ranges {
 pub(super) struct NodePolicies(Option<Arc<BTreeMap<u32, Ranges>>>);
 impl NodePolicies {
     pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.ranges().any(|(_, ranges)| ranges.pieces(start, end).next().is_some())
+        self.ranges()
+            .any(|(_, ranges)| ranges.pieces(start, end).next().is_some())
     }
     fn ranges(&self) -> impl Iterator<Item = (&u32, &Ranges)> {
         self.0.iter().flat_map(|policies| policies.iter())

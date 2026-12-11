@@ -600,7 +600,10 @@ impl Futexes {
                     {
                         group.tickets.push(ticket);
                     } else {
-                        groups.push(WakeBatch { target, tickets: vec![ticket] });
+                        groups.push(WakeBatch {
+                            target,
+                            tickets: vec![ticket],
+                        });
                     }
                 } else if !target.wake(&ticket) {
                     unbound.push(ticket);

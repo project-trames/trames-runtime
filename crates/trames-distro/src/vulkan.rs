@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Install app-owned graphics/video libraries before guest startup.
-use crate::{AT_FDCWD, Errno, Error, Vfs};
+use crate::{Errno, Error, Vfs, AT_FDCWD};
 use std::{
     io::Read,
     sync::atomic::{AtomicU64, Ordering},
@@ -44,7 +44,7 @@ pub fn prepare_vulkan_icd(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<boo
 /// complete pair is available, not whether its files changed. Incomplete pairs
 /// fail cold startup before any guest can load Mesa's private frontend ABI.
 pub fn prepare_zink(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Error> {
-    use crate::guest_assets::{BUNDLE_ARCH, GLIBC_LOADER, exists};
+    use crate::guest_assets::{exists, BUNDLE_ARCH, GLIBC_LOADER};
     let libc = match (exists(vfs, GLIBC_LOADER)?, exists(vfs, crate::MUSL_LOADER)?) {
         (true, false) => "glibc",
         (false, true) => "musl",
@@ -319,7 +319,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sdk_installers_follow_host_mount_chroot_and_directory_aliases() {
-        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::os::unix::fs::{symlink, MetadataExt};
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {

@@ -2,8 +2,8 @@
 //! Concurrent anonymous VMA index; metadata exists only for reached pages.
 use super::*;
 use parking_lot::RwLock;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 
 type FrameCache = [parking_lot::RwLock<BTreeMap<u64, Arc<Frame>>>; 64];
 fn shard(base: u64) -> usize {
@@ -885,15 +885,13 @@ mod tests {
         memory.unmap(base, 256 * PAGE_SIZE).unwrap();
         memory.reclaim_unused();
         if let Some(cache) = &memory.parallel_cache {
-            assert!(
-                cache
-                    .snapshot
-                    .anonymous
-                    .pending_frames
-                    .lock()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(cache
+                .snapshot
+                .anonymous
+                .pending_frames
+                .lock()
+                .unwrap()
+                .is_empty());
         }
     }
     #[test]

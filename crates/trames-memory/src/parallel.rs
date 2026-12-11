@@ -352,10 +352,17 @@ impl Frame {
     /// from the additional old-cohort Arcs, or promote RW -> R to Rust immutability.
     fn with_permissions(&self, permissions: Permissions) -> Self {
         Self {
-            bytes: self.bytes.clone(), charge: self.charge.clone(), base: self.base,
-            root_frame: self.root_frame, permissions, private_access: self.private_access,
-            direct: self.direct, backed: self.backed, has_backing: self.has_backing,
-            dynamic_code: false, code_revision: self.code_revision,
+            bytes: self.bytes.clone(),
+            charge: self.charge.clone(),
+            base: self.base,
+            root_frame: self.root_frame,
+            permissions,
+            private_access: self.private_access,
+            direct: self.direct,
+            backed: self.backed,
+            has_backing: self.has_backing,
+            dynamic_code: false,
+            code_revision: self.code_revision,
             data_revision: AtomicU64::new(self.data_revision.load(Ordering::Relaxed)),
             backing_version: AtomicU64::new(self.backing_version.load(Ordering::Relaxed)),
             native_retryable: std::sync::atomic::AtomicBool::new(permissions.write),
@@ -365,7 +372,9 @@ impl Frame {
             hardware_shared_export: self.hardware_shared_export,
             hardware_track_writes: self.hardware_track_writes,
             hardware_write_epoch: self.hardware_write_epoch.clone(),
-            backing_domain: self.backing_domain, error: self.error.clone(), write_error: self.write_error.clone(),
+            backing_domain: self.backing_domain,
+            error: self.error.clone(),
+            write_error: self.write_error.clone(),
             #[cfg(feature = "native-code")]
             lazy_cpu: std::sync::OnceLock::new(),
         }

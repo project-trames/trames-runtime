@@ -750,7 +750,10 @@ mod tests {
         }
         assert!(timers.next_deadline().is_none());
         assert!(leader.has_cpu_deadline());
-        assert!(peer.has_cpu_deadline(), "process CPU timers bind every peer's quantum");
+        assert!(
+            peer.has_cpu_deadline(),
+            "process CPU timers bind every peer's quantum"
+        );
         assert!(!IoTask::default().has_cpu_deadline());
         assert!(!IoTask::default().lifecycle().cpu_intervals.armed());
         timers.clear_process(42, true);

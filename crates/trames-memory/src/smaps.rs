@@ -71,117 +71,112 @@ impl Memory {
         let mut result = Ok(());
         let stack = self.image_ranges.map(|r| r.start_stack);
         let layout = self.region_layout.read();
-        let text = layout.describe_maps(
-            stack,
-            !rollup,
-            root,
-            |out, start, end, perm, mapping| {
+        let text = layout.describe_maps(stack, !rollup, root, |out, start, end, perm, mapping| {
+            if result.is_err() {
+                return;
+            }
+            let mut area = Totals::default();
+            let locked = self.locks.overlaps(start, end);
+            for (a, r) in self.anonymous.overlapping(start, end) {
+                let lo = a.max(start);
+                let hi = r.end.min(end);
+                result = r.store.visit_resident(lo, hi, |base| {
+                    let owners = self
+                        .sparse_pages
+                        .borrow()
+                        .get(&base)
+                        .map_or(1, |p| Arc::strong_count(&p.bytes));
+                    area.page(
+                        owners,
+                        true,
+                        true,
+                        locked && self.locks.overlaps(base, base + PAGE_SIZE),
+                    );
+                });
                 if result.is_err() {
                     return;
                 }
-                let mut area = Totals::default();
-                let locked = self.locks.overlaps(start, end);
-                for (a, r) in self.anonymous.overlapping(start, end) {
-                    let lo = a.max(start);
-                    let hi = r.end.min(end);
-                    result = r.store.visit_resident(lo, hi, |base| {
-                        let owners = self
-                            .sparse_pages
-                            .borrow()
-                            .get(&base)
-                            .map_or(1, |p| Arc::strong_count(&p.bytes));
-                        area.page(
-                            owners,
-                            true,
-                            true,
-                            locked && self.locks.overlaps(base, base + PAGE_SIZE),
-                        );
-                    });
-                    if result.is_err() {
+            }
+            for (&base, &index) in self.pages.range(start..end) {
+                let p = self.frames[index].as_ref().expect("mapped frame");
+                if p.check_backing(base).is_err() {
+                    continue;
+                }
+                match p.charge.page_resident(p.bytes.shared().map(Arc::as_ref)) {
+                    Ok(0) => continue,
+                    Err(e) => {
+                        result = Err(e);
                         return;
                     }
+                    _ => {}
                 }
-                for (&base, &index) in self.pages.range(start..end) {
-                    let p = self.frames[index].as_ref().expect("mapped frame");
-                    if p.check_backing(base).is_err() {
-                        continue;
-                    }
-                    match p.charge.page_resident(p.bytes.shared().map(Arc::as_ref)) {
-                        Ok(0) => continue,
-                        Err(e) => {
-                            result = Err(e);
-                            return;
-                        }
-                        _ => {}
-                    }
-                    let (owners, dirty, anon) = match &p.backing {
-                        Some(b) if !b.private_copy => {
-                            let pending = self.worker_dirty_backing(base);
-                            if pending == Some(true) && !b.shared {
-                                (1, true, true)
-                            } else {
-                                (
-                                    b.object
-                                        .mapped_residents()
-                                        .map_or(1, |m| m.resident_count().max(1)),
-                                    b.object.proc_dirty() || pending == Some(false),
-                                    false,
-                                )
-                            }
-                        }
-                        _ => (Arc::strong_count(&p.bytes), true, true),
-                    };
-                    area.page(
-                        owners,
-                        dirty,
-                        anon,
-                        locked && self.locks.overlaps(base, base + PAGE_SIZE),
-                    );
-                }
-                if rollup {
-                    total.add(&area);
-                } else {
-                    writeln!(
-                        out,
-                        "Size: {} kB\nKernelPageSize: {} kB\nMMUPageSize: {} kB",
-                        (end - start) / 1024,
-                        PAGE_SIZE / 1024,
-                        PAGE_SIZE / 1024
-                    )
-                    .unwrap();
-                    area.write(out);
-                    let shared = mapping.is_some_and(|m| m.shared);
-                    let may_write = mapping.is_none_or(|m| m.may_write);
-                    out.extend_from_slice(b"VmFlags:");
-                    for (flag, on) in [
-                        ("rd", perm.read && !mapping.is_some_and(|m| m.write_only)),
-                        ("wr", perm.write),
-                        ("ex", perm.execute),
-                        ("sh", shared && may_write),
-                        ("mr", true),
-                        ("mw", may_write),
-                        ("me", mapping.is_none_or(|m| m.may_execute)),
-                        ("ms", shared),
-                        ("lo", locked),
-                        ("dd", !self.mapping_dumpable(start)),
-                        (
-                            "dc",
-                            self.vma_policy.nofork.contains(start)
-                                || self
-                                    .page_for_access_unchecked(start)
-                                    .and_then(|p| p.backing.as_ref())
-                                    .is_some_and(|b| !b.object.inherit_on_fork()),
-                        ),
-                        ("de", !self.mapping_expandable(start)),
-                    ] {
-                        if on {
-                            write!(out, " {flag}").unwrap();
+                let (owners, dirty, anon) = match &p.backing {
+                    Some(b) if !b.private_copy => {
+                        let pending = self.worker_dirty_backing(base);
+                        if pending == Some(true) && !b.shared {
+                            (1, true, true)
+                        } else {
+                            (
+                                b.object
+                                    .mapped_residents()
+                                    .map_or(1, |m| m.resident_count().max(1)),
+                                b.object.proc_dirty() || pending == Some(false),
+                                false,
+                            )
                         }
                     }
-                    out.push(b'\n');
+                    _ => (Arc::strong_count(&p.bytes), true, true),
+                };
+                area.page(
+                    owners,
+                    dirty,
+                    anon,
+                    locked && self.locks.overlaps(base, base + PAGE_SIZE),
+                );
+            }
+            if rollup {
+                total.add(&area);
+            } else {
+                writeln!(
+                    out,
+                    "Size: {} kB\nKernelPageSize: {} kB\nMMUPageSize: {} kB",
+                    (end - start) / 1024,
+                    PAGE_SIZE / 1024,
+                    PAGE_SIZE / 1024
+                )
+                .unwrap();
+                area.write(out);
+                let shared = mapping.is_some_and(|m| m.shared);
+                let may_write = mapping.is_none_or(|m| m.may_write);
+                out.extend_from_slice(b"VmFlags:");
+                for (flag, on) in [
+                    ("rd", perm.read && !mapping.is_some_and(|m| m.write_only)),
+                    ("wr", perm.write),
+                    ("ex", perm.execute),
+                    ("sh", shared && may_write),
+                    ("mr", true),
+                    ("mw", may_write),
+                    ("me", mapping.is_none_or(|m| m.may_execute)),
+                    ("ms", shared),
+                    ("lo", locked),
+                    ("dd", !self.mapping_dumpable(start)),
+                    (
+                        "dc",
+                        self.vma_policy.nofork.contains(start)
+                            || self
+                                .page_for_access_unchecked(start)
+                                .and_then(|p| p.backing.as_ref())
+                                .is_some_and(|b| !b.object.inherit_on_fork()),
+                    ),
+                    ("de", !self.mapping_expandable(start)),
+                ] {
+                    if on {
+                        write!(out, " {flag}").unwrap();
+                    }
                 }
-            },
-        );
+                out.push(b'\n');
+            }
+        });
         result?;
         if !rollup {
             return Ok(text);

@@ -14,7 +14,9 @@ fn missing_unix_socket_parent_keeps_enoent_across_tmpfs_and_symlink_paths() {
     }
     v.mount(None, b"/run", Some(b"tmpfs"), 0, None).unwrap();
     v.symlink_at(b"/run", AT_FDCWD, b"/var/run").unwrap();
-    let file = v.open_at(AT_FDCWD, b"/run/not-directory", 0x42, 0o600).unwrap();
+    let file = v
+        .open_at(AT_FDCWD, b"/run/not-directory", 0x42, 0o600)
+        .unwrap();
     v.close(file).unwrap();
     for (path, errno) in [
         (b"/missing.sock".as_slice(), 2),

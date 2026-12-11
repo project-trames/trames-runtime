@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::tests::{kernel, process};
 use super::*;
-use trames_memory::{MemoryError, PAGE_SIZE, Permissions};
+use trames_memory::{MemoryError, Permissions, PAGE_SIZE};
 
 #[test]
 fn software_anonymous_edits_keep_concurrent_cohorts_without_mapping_checkpoints() {
@@ -60,10 +60,9 @@ fn software_anonymous_edits_keep_concurrent_cohorts_without_mapping_checkpoints(
                 k.processes.insert(id as u32, p);
             }
             drop(memory);
-            assert!(
-                k.parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
-                    .unwrap()
-            );
+            assert!(k
+                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
+                .unwrap());
             assert_eq!(
                 k.vm_checkpoint_groups, 0,
                 "number={number} actors={actors} slots={slots}"
@@ -171,10 +170,9 @@ fn memory_observations_keep_shared_mm_cohorts_without_mapping_checkpoints() {
                 k.processes.insert(id as u32, p);
             }
             drop(memory);
-            assert!(
-                k.parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
-                    .unwrap()
-            );
+            assert!(k
+                .parallel_epoch(&mut trames_linux::CapturedOutput::default(), u64::MAX, true)
+                .unwrap());
             assert!(k.worker_syscalls > 0);
             assert_eq!(k.worker_syscalls, k.syscalls);
             assert_eq!(k.parallel_rounds, 1);

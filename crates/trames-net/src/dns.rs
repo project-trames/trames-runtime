@@ -142,9 +142,7 @@ fn resolve_records(question: &Question) -> Response {
             // DNS_INFO_NO_RECORDS is NODATA, not a nonexistent name.
             Response::Addresses(Vec::new(), 0)
         }
-        Err(error) if error.raw_os_error() == Some(9003) => {
-            Response::Addresses(Vec::new(), 3)
-        }
+        Err(error) if error.raw_os_error() == Some(9003) => Response::Addresses(Vec::new(), 3),
         _ => Response::Addresses(Vec::new(), 2),
     }
 }
@@ -152,9 +150,7 @@ fn resolve_records(question: &Question) -> Response {
 fn resolve_addresses(question: &Question) -> Response {
     match trames_platform::dns::resolve_host(&question.name, question.kind == 28) {
         Ok(addresses) => address_response(addresses, 0),
-        Err(error) if error.raw_os_error() == Some(11004) => {
-            Response::Addresses(Vec::new(), 0)
-        }
+        Err(error) if error.raw_os_error() == Some(11004) => Response::Addresses(Vec::new(), 0),
         Err(error) if error.raw_os_error() == Some(11001) => {
             // WSAHOST_NOT_FOUND also means "no result for these parameters".
             // An A-only host can produce it for AF_INET6. Only the original

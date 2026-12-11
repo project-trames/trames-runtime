@@ -239,7 +239,7 @@ pub(crate) struct Checkpoint<C: Cpu> {
 }
 impl<C: Cpu> Domains<C> {
     pub fn barrier_domains(&self, original: u64, scope: crate::barrier::Scope) -> Vec<Arc<Domain>> {
-        use crate::barrier::{REGISTER_GLOBAL, Scope};
+        use crate::barrier::{Scope, REGISTER_GLOBAL};
         match scope {
             Scope::Private => vec![self.entries[&original].domain.clone()],
             Scope::Global => self
@@ -844,7 +844,7 @@ mod tests {
 
     use super::*;
     use trames_memory::{
-        CpuMemory, Memory, MemoryError, PAGE_SIZE, PageBacking, Permissions, SharedPage,
+        CpuMemory, Memory, MemoryError, PageBacking, Permissions, SharedPage, PAGE_SIZE,
     };
     use trames_vfs::Errno;
 

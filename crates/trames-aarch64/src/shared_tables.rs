@@ -15,12 +15,12 @@ use std::{
     ops::Range,
     ptr::NonNull,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 use trames_execution::{Aarch64Abi, GuestAbi};
-use trames_memory::{Access, HardwarePageInfo, HardwareRange, HardwareStorage, parallel::View};
+use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
 pub const PAGE: u64 = 4096;
 pub const BLOCK: u64 = 1 << 21;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
@@ -787,8 +787,8 @@ impl<P: TablePage> Guard<'_, P> {
 mod tests {
     use super::*;
     use std::{
-        alloc::{Layout, alloc_zeroed, dealloc},
-        sync::{Barrier, Weak, atomic::AtomicUsize},
+        alloc::{alloc_zeroed, dealloc, Layout},
+        sync::{atomic::AtomicUsize, Barrier, Weak},
     };
     use trames_memory::Permissions;
     #[repr(C, align(4096))]

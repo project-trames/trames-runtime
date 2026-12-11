@@ -11,7 +11,9 @@ pub struct HardwarePublication(pub(crate) (u64, u64));
 impl HardwarePublication {
     /// Immutable schema token for a backend's once-per-mm preparation check.
     /// This owns no Snapshot or guest storage and cannot extend their lifetime.
-    pub fn identity(self) -> (u64, u64) { self.0 }
+    pub fn identity(self) -> (u64, u64) {
+        self.0
+    }
 }
 
 /// A checked metadata index. It owns no guest bytes and cannot pin physical RAM.

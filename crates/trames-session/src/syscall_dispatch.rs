@@ -1892,15 +1892,21 @@ fn execute_user<C: Cpu>(
                     let task = work.task.as_ref().expect("original local mapping task");
                     let began = Instant::now();
                     match crate::process::lifecycle::mapping::concurrent(
-                        task, work.pid, number, args, &epoch.as_ref().unwrap().io_target,
+                        task,
+                        work.pid,
+                        number,
+                        args,
+                        &epoch.as_ref().unwrap().io_target,
                     ) {
-                        Ok(None) => {},
+                        Ok(None) => {}
                         Ok(Some(value)) => {
                             memory.finish_mapping_edit();
                             let elapsed = began.elapsed();
                             job.stats.live_mapping_edits += 1;
                             job.stats.live_mapping_time += elapsed;
-                            if snapshot.profile { syscall_time += elapsed; }
+                            if snapshot.profile {
+                                syscall_time += elapsed;
+                            }
                             work.trace.finish(&mut work.cpu, value);
                             syscalls += 1;
                             break 'entry None;
@@ -1966,7 +1972,9 @@ fn execute_user<C: Cpu>(
                             }
                         }
                     }
-                    if work.task.is_none() { unreachable!("local VM execution requires original task custody"); }
+                    if work.task.is_none() {
+                        unreachable!("local VM execution requires original task custody");
+                    }
                 }
             }
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)

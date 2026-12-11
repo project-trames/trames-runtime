@@ -668,9 +668,12 @@ impl View {
 }
 
 impl CpuMemory for View {
-    fn refresh_mappings(&mut self) { View::refresh_mappings(self); }
+    fn refresh_mappings(&mut self) {
+        View::refresh_mappings(self);
+    }
     fn interpreter_mapping_epoch(&self) -> Option<u64> {
-        self.software_mapping_edits().then(|| self.snapshot.tlb_epoch.load(Ordering::Acquire))
+        self.software_mapping_edits()
+            .then(|| self.snapshot.tlb_epoch.load(Ordering::Acquire))
     }
     fn refresh_interpreter_mappings(
         &mut self,
@@ -685,7 +688,9 @@ impl CpuMemory for View {
         self.refresh_mappings();
         epoch
     }
-    fn finish_mapping_edit(&mut self) { View::finish_mapping_edit(self); }
+    fn finish_mapping_edit(&mut self) {
+        View::finish_mapping_edit(self);
+    }
     fn guest_va_limit(&self) -> u64 {
         self.snapshot.va_limit
     }

@@ -27,10 +27,10 @@ use std::{
     io::{self, Read},
 };
 pub use timezone::synchronize_timezone;
-use trames_vfs::{AT_FDCWD, Errno, MAX_PATH, Vfs};
+use trames_vfs::{Errno, Vfs, AT_FDCWD, MAX_PATH};
 pub use vulkan::{
-    ZINK_LIBRARY_PATH, install_alsa_plugin, install_vaapi_driver, install_video_codec,
-    install_vulkan_icd, install_zink_egl, install_zink_gallium, prepare_vulkan_icd, prepare_zink,
+    install_alsa_plugin, install_vaapi_driver, install_video_codec, install_vulkan_icd,
+    install_zink_egl, install_zink_gallium, prepare_vulkan_icd, prepare_zink, ZINK_LIBRARY_PATH,
 };
 pub use xwayland::{install_xwayland_launcher, install_xwayland_native};
 #[cfg(not(feature = "guest-amd64"))]

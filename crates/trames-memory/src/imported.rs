@@ -174,7 +174,7 @@ impl Memory {
 mod tests {
     use super::*;
     use std::{
-        alloc::{Layout, alloc_zeroed, dealloc},
+        alloc::{alloc_zeroed, dealloc, Layout},
         sync::atomic::{AtomicUsize, Ordering},
     };
     struct Owner {
@@ -282,10 +282,10 @@ mod tests {
         assert!(memory.protect(0x10000, PAGE_SIZE, Permissions::RW).is_err());
         // Even direct safe SharedPage consumers cannot create mutable references
         // into physically read-only native memory.
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| page.copy_write(0, &[1])))
-                .is_err()
-        );
+        assert!(std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| page.copy_write(0, &[1]))
+        )
+        .is_err());
         assert_eq!(unsafe { pointer.read_volatile() }, 23);
         drop(page);
         drop(lease);
@@ -302,11 +302,9 @@ mod tests {
         memory.map(0x10000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
         memory.write(0x10000, &[23]).unwrap();
         memory.protect(0x11000, PAGE_SIZE, Permissions::R).unwrap();
-        assert!(
-            memory
-                .import_mapping(0x10000, 2 * PAGE_SIZE, mapping.clone())
-                .is_err()
-        );
+        assert!(memory
+            .import_mapping(0x10000, 2 * PAGE_SIZE, mapping.clone())
+            .is_err());
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [23]);
         assert!(memory.import_mapping(0x10001, PAGE_SIZE, mapping).is_err());
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [23]);
@@ -379,11 +377,9 @@ mod tests {
         let reservation = view.exclusive_read(0x20000, &mut bytes).unwrap();
         view.mark_hardware_frame_write(first).unwrap();
         assert_eq!(revision.load(Ordering::Relaxed), 1);
-        assert!(
-            !view
-                .exclusive_write(0x20000, &bytes, Some(reservation))
-                .unwrap()
-        );
+        assert!(!view
+            .exclusive_write(0x20000, &bytes, Some(reservation))
+            .unwrap());
         view.write_array(0x10000, [37]).unwrap();
         assert_eq!(view.read_array::<1>(0x20000).unwrap(), [37]);
         drop(view);

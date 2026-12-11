@@ -127,10 +127,18 @@ impl IoTask {
     /// at each quantum. This observes existing atomic scheduling metadata only.
     pub fn has_cpu_deadline(&self) -> bool {
         let group = self.lifecycle();
-        self.posix_timers.get().is_some_and(|schedule| schedule.armed())
-            || group.posix_timers.get().is_some_and(|schedule| schedule.armed())
+        self.posix_timers
+            .get()
+            .is_some_and(|schedule| schedule.armed())
+            || group
+                .posix_timers
+                .get()
+                .is_some_and(|schedule| schedule.armed())
             || group.cpu_intervals.armed()
-            || self.proc_limits.get().is_some_and(|limits| limits.cpu_limited())
+            || self
+                .proc_limits
+                .get()
+                .is_some_and(|limits| limits.cpu_limited())
     }
     pub fn check_cpu_timers(&self) {
         let group = self.lifecycle();

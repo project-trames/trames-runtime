@@ -397,15 +397,13 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert!(
-            memory
-                .edit_anonymous_live(
-                    base + 4 * 1024 * 1024,
-                    PAGE_SIZE,
-                    AnonymousEdit::Protect(Permissions::RW)
-                )
-                .is_none()
-        );
+        assert!(memory
+            .edit_anonymous_live(
+                base + 4 * 1024 * 1024,
+                PAGE_SIZE,
+                AnonymousEdit::Protect(Permissions::RW)
+            )
+            .is_none());
     }
 
     #[test]

@@ -467,9 +467,11 @@ impl UserfaultFile {
         let file = self.clone();
         self.report.submit_control(move |memory| {
             if !memory
-                .region_layout.read()
+                .region_layout
+                .read()
                 .overlapping(start, end)
-                .next().is_some()
+                .next()
+                .is_some()
             {
                 return Err(22);
             }

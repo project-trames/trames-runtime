@@ -2,8 +2,8 @@
 //! Resource notifications, independent of the scheduler and descriptor tables.
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock, Weak,
 };
 use std::time::Instant;
 

@@ -1296,7 +1296,10 @@ impl trames_engine::Cpu for Cpu {
         counter::sample()
     }
     const EXACT_INSTRUCTIONS: bool = true;
-    fn prepare_hardware_memory(memory: &mut trames_memory::Memory, _: &mut trames_memory::parallel::Registry) -> Result<(), trames_memory::MemoryError> {
+    fn prepare_hardware_memory(
+        memory: &mut trames_memory::Memory,
+        _: &mut trames_memory::parallel::Registry,
+    ) -> Result<(), trames_memory::MemoryError> {
         memory.prepare_interpreter_mappings()
     }
     fn new(pc: u64, sp: u64) -> Self {

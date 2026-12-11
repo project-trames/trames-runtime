@@ -121,12 +121,23 @@ impl<M: UserMemoryAccess> UserMemoryAccess for X86_64UserMemory<'_, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
-    fn refresh_mappings(&mut self) { self.memory.refresh_mappings(); }
-    fn interpreter_mapping_epoch(&self) -> Option<u64> { self.memory.interpreter_mapping_epoch() }
-    fn refresh_interpreter_mappings(&mut self, previous: u64, invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>)) -> u64 {
-        self.memory.refresh_interpreter_mappings(previous, invalidate)
+    fn refresh_mappings(&mut self) {
+        self.memory.refresh_mappings();
     }
-    fn finish_mapping_edit(&mut self) { self.memory.finish_mapping_edit(); }
+    fn interpreter_mapping_epoch(&self) -> Option<u64> {
+        self.memory.interpreter_mapping_epoch()
+    }
+    fn refresh_interpreter_mappings(
+        &mut self,
+        previous: u64,
+        invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
+    ) -> u64 {
+        self.memory
+            .refresh_interpreter_mappings(previous, invalidate)
+    }
+    fn finish_mapping_edit(&mut self) {
+        self.memory.finish_mapping_edit();
+    }
     #[inline(always)]
     fn check_user_range(&self, address: u64, len: usize) -> Result<(), MemoryError> {
         Self::range(address, len)

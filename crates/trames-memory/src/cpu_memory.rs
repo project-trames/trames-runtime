@@ -196,7 +196,9 @@ pub trait CpuMemory {
     fn refresh_mappings(&mut self) {}
     /// None keeps legacy embeddings unchanged. Poll only at bounded instruction
     /// or native boundaries, never on individual guest loads/stores.
-    fn interpreter_mapping_epoch(&self) -> Option<u64> { None }
+    fn interpreter_mapping_epoch(&self) -> Option<u64> {
+        None
+    }
     /// End CPU write grants before calling. The callback discards affected
     /// dormant loans (None means all) before the provider acknowledges/reclaims.
     /// Its mapping read gate keeps publication stable throughout this operation.
@@ -204,7 +206,9 @@ pub trait CpuMemory {
         &mut self,
         _previous: u64,
         _invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
-    ) -> u64 { 0 }
+    ) -> u64 {
+        0
+    }
     /// Finish a live mapping syscall after ending this CPU's old access scope.
     fn finish_mapping_edit(&mut self) {}
     /// Automatic guest VA placement bound, used at cold ABI boundaries such as
@@ -1231,7 +1235,8 @@ impl CpuMemory for Memory {
             return shared.borrow().mapped_at_or_after(address);
         }
         let address = address & 0x00ff_ffff_ffff_ffff;
-        self.region_layout.read()
+        self.region_layout
+            .read()
             .ranges
             .last_key_value()
             .is_some_and(|(_, (end, _))| address < *end)
