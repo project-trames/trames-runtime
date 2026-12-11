@@ -17,6 +17,7 @@ impl Compositor {
             return;
         }
         self.state.server_decorations = enabled;
+        self.state.gtk_decorations.configure(enabled);
         let windows: Vec<_> = self
             .state
             .surfaces
@@ -163,6 +164,7 @@ mod tests {
     struct Wire {
         compositor: Compositor,
         stream: UnixStream,
+        legacy_name: u32,
     }
     impl Wire {
         fn send(&mut self, id: u32, opcode: u32, words: &[u32]) -> Vec<Vec<u32>> {
@@ -212,7 +214,11 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let mut wire = Self { compositor, stream };
+            let mut wire = Self {
+                compositor,
+                stream,
+                legacy_name: 0,
+            };
             let packets = wire.send(1, 1, &[2]);
             let mut globals = BTreeMap::new();
             for packet in packets {
@@ -229,6 +235,7 @@ mod tests {
                     );
                 }
             }
+            wire.legacy_name = globals["org_kde_kwin_server_decoration_manager"];
             for (interface, version, id) in [
                 ("wl_compositor", 6, 3),
                 ("xdg_wm_base", 3, 4),
@@ -339,5 +346,49 @@ mod tests {
             }
             assert_error(&w.send(5, 1, &[12, 9]), 0);
         }
+    }
+    fn bind_legacy(w: &mut Wire) -> Vec<Vec<u32>> {
+        let mut words = vec![w.legacy_name];
+        words.extend(string("org_kde_kwin_server_decoration_manager"));
+        words.extend([1, 10]);
+        w.send(2, 0, &words)
+    }
+    #[test]
+    fn gtk3_default_mode_shares_native_policy_but_preserves_explicit_client_and_popup_modes() {
+        for server_side in [false, true] {
+            let mut w = Wire::new(server_side);
+            let mode = if server_side { 2 } else { 1 };
+            assert_eq!(bind_legacy(&mut w), vec![vec![10, 12 << 16, mode]]);
+            assert_eq!(w.send(10, 0, &[11, 7]), vec![vec![11, 12 << 16, mode]]);
+            for (request, expected) in [(0, 0), (1, 1), (2, mode)] {
+                assert_eq!(
+                    w.send(11, 1, &[request]),
+                    vec![vec![11, 12 << 16, expected]]
+                );
+            }
+            w.compositor.server_side_decorations(!server_side);
+            w.compositor.dispatch().unwrap();
+            let next = if server_side { 1 } else { 2 };
+            assert_eq!(
+                w.drain(),
+                vec![vec![10, 12 << 16, next], vec![11, 12 << 16, next]]
+            );
+            w.send(11, 1, &[1]);
+            w.compositor.server_side_decorations(server_side);
+            w.compositor.dispatch().unwrap();
+            assert_eq!(
+                w.drain(),
+                vec![vec![10, 12 << 16, mode], vec![11, 12 << 16, 1]]
+            );
+            w.send(11, 0, &[]);
+            assert_eq!(w.send(10, 0, &[12, 7]), vec![vec![12, 12 << 16, mode]]);
+        }
+    }
+    #[test]
+    fn gtk3_invalid_mode_is_rejected() {
+        let mut w = Wire::new(true);
+        bind_legacy(&mut w);
+        w.send(10, 0, &[11, 7]);
+        assert_error(&w.send(11, 1, &[3]), 0);
     }
 }

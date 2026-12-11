@@ -7,6 +7,10 @@ use trames_platform::unix_net::UnixStream;
 use wayland_server::{backend::ClientData, Display, Resource};
 mod android;
 mod decoration;
+mod decoration_gtk;
+/// Firefox's GTK backend otherwise forces CSD even on native-decorated desktops.
+/// Keep this with the compositor policy; no user browser profile is modified.
+pub const NATIVE_DECORATION_ENV: &str = "MOZ_GTK_TITLEBAR_DECORATION=none";
 mod frame;
 mod gpu;
 mod icon;
@@ -67,6 +71,7 @@ struct State {
     viewport: (u32, u32),
     native_windows: bool,
     server_decorations: bool,
+    gtk_decorations: decoration_gtk::Decorations,
     outputs: output::Outputs,
     monitors: monitors::Monitors,
     seat: input::Seat,
@@ -87,6 +92,7 @@ impl Default for State {
             viewport: (1024, 768),
             native_windows: false,
             server_decorations: false,
+            gtk_decorations: Default::default(),
             outputs: Default::default(),
             monitors: Default::default(),
             seat: Default::default(),

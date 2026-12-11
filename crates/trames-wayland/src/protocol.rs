@@ -25,6 +25,7 @@ impl State {
         crate::viewport::globals(handle);
         crate::shell::globals(handle);
         crate::decoration::globals(handle);
+        crate::decoration_gtk::globals(handle);
         crate::icon::globals(handle);
         crate::input::globals(handle);
         crate::selection::globals(handle);
