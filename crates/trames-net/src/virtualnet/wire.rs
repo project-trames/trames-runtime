@@ -50,7 +50,7 @@ impl AsFd for WireWait {
 }
 #[cfg(unix)]
 impl WireWait {
-    fn new() -> io::Result<Arc<Self>> {
+    pub fn new() -> io::Result<Arc<Self>> {
         let events = HostEvents::new()?;
         let fd = events.event_fd()?;
         Ok(Arc::new(Self {
@@ -62,7 +62,7 @@ impl WireWait {
     pub(crate) fn drain(&self) {
         let _ = self.events.wait(Some(Instant::now()));
     }
-    pub(super) fn wake(&self) {
+    pub fn wake(&self) {
         self.events.arm();
         self.events.wake();
     }
@@ -343,16 +343,15 @@ pub(super) struct Wire {
     pub wait: Arc<WireWait>,
     pub path: PathBuf,
     pub id: u8,
-    pub nat: bool,
     incoming: Vec<Inbound>,
     outgoing: BTreeMap<u8, Outbound>,
 }
 impl Wire {
     #[cfg(test)]
-    pub fn bind(path: PathBuf, id: u8, nat: bool) -> io::Result<Self> {
-        Self::bind_named(path, id, nat, None)
+    pub fn bind(path: PathBuf, id: u8) -> io::Result<Self> {
+        Self::bind_named(path, id, None)
     }
-    pub fn bind_named(path: PathBuf, id: u8, nat: bool, name: Option<&str>) -> io::Result<Self> {
+    pub fn bind_named(path: PathBuf, id: u8, name: Option<&str>) -> io::Result<Self> {
         let listener = Arc::new(UnixListener::bind(&path)?);
         let result = (|| {
             let discovery = super::discovery::Discovery::bind(path.parent().unwrap(), id, name)?;
@@ -366,7 +365,6 @@ impl Wire {
                 wait,
                 path: path.clone(),
                 id,
-                nat,
                 incoming: vec![],
                 outgoing: BTreeMap::new(),
             })
@@ -400,7 +398,7 @@ impl Wire {
         });
         dropped
     }
-    pub fn receive(&mut self, limit: usize) -> Vec<(u8, Frame)> {
+    pub(super) fn receive_into(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>) {
         #[cfg(windows)]
         self.wait.drain();
         // Active callers already attempt nonblocking socket I/O. Consult the
@@ -432,10 +430,19 @@ impl Wire {
         if notified && self.incoming.len() < 254 {
             let _ = self.accept.rearm();
         }
-        let mut out = vec![];
         self.incoming
-            .retain_mut(|rx| rx.receive(self.id, limit, &mut out).is_ok());
+            .retain_mut(|rx| rx.receive(self.id, limit, out).is_ok());
+    }
+    #[cfg(test)]
+    pub fn receive(&mut self, limit: usize) -> Vec<(u8, Frame)> {
+        let mut out = Vec::new();
+        self.receive_into(limit, &mut out);
         out
+    }
+    pub(super) fn close(&mut self) {
+        self.incoming.clear();
+        self.outgoing.clear();
+        let _ = std::fs::remove_file(&self.path);
     }
     pub fn runnable(&self) -> bool {
         self.accept.signal.ready() && self.incoming.len() < 254
@@ -463,8 +470,8 @@ mod tests {
     fn blocked_stream_preserves_order_frames_and_actual_writable_wakeup() {
         let dir = std::env::temp_dir().join(format!("tn-wire-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let mut a = Wire::bind(dir.join("p2"), 2, false).unwrap();
-        let mut b = Wire::bind(dir.join("p3"), 3, false).unwrap();
+        let mut a = Wire::bind(dir.join("p2"), 2).unwrap();
+        let mut b = Wire::bind(dir.join("p3"), 3).unwrap();
         for n in 0u32..800 {
             let mut data = vec![0x5a; 1400];
             data[..4].copy_from_slice(&n.to_le_bytes());
@@ -505,7 +512,7 @@ mod tests {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!("tn-bad-wire-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let mut b = Wire::bind(dir.join("p3"), 3, false).unwrap();
+        let mut b = Wire::bind(dir.join("p3"), 3).unwrap();
         let mut client = UnixStream::connect(dir.join("p3")).unwrap();
         client
             .write_all(&[b'T', b'L', b'2', 1, 2, 0, 0, 0, 255, 255, 255, 255])

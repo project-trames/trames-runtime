@@ -370,7 +370,7 @@ impl Device for Port {
         c
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Tuple {
     pub source: SocketAddr,
     pub destination: SocketAddr,

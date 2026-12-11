@@ -69,6 +69,45 @@ pub const MSG_TRUNC: u32 = 0x20;
 pub const MSG_DONTWAIT: u32 = 0x40;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 
+/// One level sample per fabric transaction, rather than one poll/recv per idle
+/// gateway flow per packet round. Scheduler sleep/wakeup remains in HostEvents.
+pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
+    if sockets.is_empty() {
+        return Vec::new();
+    }
+    let mut fds: Vec<_> = sockets
+        .iter()
+        .map(|(s, wanted)| {
+            let mut flags = PollFlags::empty();
+            if wanted & 1 != 0 {
+                flags |= PollFlags::POLLIN;
+            }
+            if wanted & 4 != 0 {
+                flags |= PollFlags::POLLOUT;
+            }
+            PollFd::new(s.native.as_fd(), flags)
+        })
+        .collect();
+    if poll(&mut fds, PollTimeout::ZERO).is_err() {
+        return vec![8; sockets.len()];
+    }
+    fds.iter()
+        .map(|fd| {
+            let flags = fd.revents().unwrap_or(PollFlags::empty());
+            [
+                (PollFlags::POLLIN, 1),
+                (PollFlags::POLLOUT, 4),
+                (PollFlags::POLLERR, 8),
+                (PollFlags::POLLHUP, 16),
+                (PollFlags::POLLNVAL, 32),
+            ]
+            .into_iter()
+            .filter(|(flag, _)| flags.contains(*flag))
+            .fold(0, |out, (_, bit)| out | bit)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetError(pub u32);
 impl std::fmt::Display for NetError {
@@ -106,16 +145,19 @@ pub fn wait_with_fds(
         })
         .collect();
     let mut unique: Vec<(Arc<Socket>, u16)> = Vec::new();
+    let mut positions = std::collections::HashMap::new();
     for (socket, events) in sockets {
         if socket.dns_peer.get() {
             continue;
         }
-        if let Some((_, interest)) = unique.iter_mut().find(|(s, _)| Arc::ptr_eq(s, socket)) {
+        if let Some(&index) = positions.get(&Arc::as_ptr(socket)) {
+            let (_, interest): &mut (Arc<Socket>, u16) = &mut unique[index];
             *interest |= events;
         } else {
-            if unique.len() == 1024 {
+            if unique.len() == 16384 {
                 return Err(NetError(22));
             }
+            positions.insert(Arc::as_ptr(socket), unique.len());
             unique.push((socket.clone(), *events));
         }
     }
@@ -213,9 +255,12 @@ impl Network {
         self.0.mode
     }
     pub fn new(mode: NetworkMode) -> Self {
+        Self::with_socket_limit(mode, MAX_SOCKETS)
+    }
+    pub(crate) fn with_socket_limit(mode: NetworkMode, limit: usize) -> Self {
         Self(Arc::new(Namespace {
             mode,
-            sockets: Arc::default(),
+            sockets: Arc::new(Quota::with_limit(limit)),
             dns: direct_dns::Service::new(mode),
             interfaces: Mutex::new(None),
             links: Arc::default(),

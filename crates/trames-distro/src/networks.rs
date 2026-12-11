@@ -265,6 +265,28 @@ mod tests {
         assert!(nets.arguments(&c, &Grant::allowed()).is_err());
         assert_eq!(fs::read(&endpoint).unwrap(), b"keep");
         fs::remove_file(endpoint).unwrap();
+        // Exercise the real Winsock AF_UNIX directory entry as well as Unix
+        // sockets. A stopped/crashed endpoint must be recognized without opening
+        // it as a regular file, and can then be rebound at the same stable ID.
+        let endpoint = Path::new(&first[1]).join("p2");
+        let listener = trames_platform::local_net::UnixListener::bind(&endpoint).unwrap();
+        assert!(
+            crate::host_fs::is_socket(&endpoint, &fs::symlink_metadata(&endpoint).unwrap())
+                .unwrap()
+        );
+        drop(listener);
+        nets.arguments(&c, &Grant::allowed()).unwrap();
+        let listener = trames_platform::local_net::UnixListener::bind(&endpoint).unwrap();
+        drop(listener);
+        fs::remove_file(&endpoint).unwrap();
+        fs::create_dir(&endpoint).unwrap();
+        assert!(
+            !crate::host_fs::is_socket(&endpoint, &fs::symlink_metadata(&endpoint).unwrap())
+                .unwrap()
+        );
+        assert!(nets.arguments(&c, &Grant::allowed()).is_err());
+        assert!(endpoint.is_dir());
+        fs::remove_dir(&endpoint).unwrap();
         drop(owner);
         nets.dispatch(&args(&["remove", "lan"])).unwrap();
         fs::remove_dir_all(root).unwrap();

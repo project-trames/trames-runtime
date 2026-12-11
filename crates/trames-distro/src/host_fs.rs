@@ -63,7 +63,28 @@ pub(crate) fn is_socket(path: &Path, metadata: &std::fs::Metadata) -> io::Result
     }
     #[cfg(windows)]
     {
-        let _ = metadata;
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+        // Winsock AF_UNIX names are reparse points which cannot reliably be
+        // opened for file I/O. Query their own directory entry, never a target.
+        if metadata.is_dir() {
+            return Ok(false);
+        }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut entry = WIN32_FIND_DATAW::default();
+            let handle = unsafe { FindFirstFileW(path.as_ptr(), &mut entry) };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                FindClose(handle);
+            }
+            return Ok(entry.dwReserved0 == 0x80000023);
+        }
+        if !metadata.is_file() {
+            return Ok(false);
+        }
         match trames_platform::local_record::socket_key(path) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),

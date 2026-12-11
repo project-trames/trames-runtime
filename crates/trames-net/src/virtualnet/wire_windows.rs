@@ -66,7 +66,7 @@ pub struct WireWait {
     target: Arc<dyn IoWake>,
 }
 impl WireWait {
-    pub(super) fn new() -> io::Result<Arc<Self>> {
+    pub fn new() -> io::Result<Arc<Self>> {
         let (receiver, notify) = trames_platform::notification()?;
         let target: Arc<dyn IoWake> = Arc::new(NoWake);
         Ok(Arc::new(Self {
@@ -97,7 +97,7 @@ impl WireWait {
             source.drain();
         }
     }
-    pub(crate) fn wake(&self) {
+    pub fn wake(&self) {
         let _ = self.notify.notify();
     }
     pub(super) fn subscribe(&self, fd: WaitFd, write: bool) -> io::Result<Interest> {

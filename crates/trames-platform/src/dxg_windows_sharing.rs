@@ -8,7 +8,7 @@ use std::os::windows::io::AsRawHandle;
 pub(super) type ShareCall =
     unsafe extern "system" fn(u32, *const u32, *mut c_void, u32, *mut *mut c_void) -> i32;
 pub(super) fn load(module: *mut c_void) -> Option<ShareCall> {
-    let function = unsafe { GetProcAddress(module, b"D3DKMTShareObjects\0".as_ptr()) }?;
+    let function = unsafe { GetProcAddress(module, c"D3DKMTShareObjects".as_ptr().cast()) }?;
     Some(unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, ShareCall>(function)
     })

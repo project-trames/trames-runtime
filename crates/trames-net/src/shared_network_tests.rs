@@ -179,7 +179,7 @@ fn independent_virtual_udp_operations_progress_on_the_same_fabric() {
 
 #[test]
 fn separate_fabrics_exchange_packets_and_isolate_named_links() {
-    let directory = std::path::PathBuf::from(format!("/tmp/trames-link-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("trames-link-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let a = Fabric::new().unwrap();
     let b = Fabric::new().unwrap();
@@ -209,6 +209,116 @@ fn separate_fabrics_exchange_packets_and_isolate_named_links() {
     isolated.bind("0.0.0.0:32001".parse().unwrap()).unwrap();
     assert!(matches!(isolated.recv(64, 0), Err(NetError(11))));
     drop((sources, isolated, nc, c, rx, tx, nb, na, a, b));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn separate_fabrics_transfer_8mib_tcp_and_64_fragmented_udp_records_over_real_wire() {
+    #[track_caller]
+    fn until<T>(s: &Arc<Socket>, mut f: impl FnMut() -> Result<T>) -> T {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match f() {
+                Ok(v) => return v,
+                Err(NetError(11 | 115)) => (),
+                Err(e) => panic!("{e}"),
+            }
+            assert!(std::time::Instant::now() < end, "wire transfer timed out");
+            wait(&[(s.clone(), 5)], Duration::from_millis(2)).unwrap();
+        }
+    }
+    let directory = std::env::temp_dir().join(format!("trames-wire-bulk-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let a = Fabric::new().unwrap();
+    let b = Fabric::new().unwrap();
+    a.attach(&directory, 2, false).unwrap();
+    b.attach(&directory, 3, false).unwrap();
+    let na = Network::virtual_network(&a, 2, NetworkMode::Outbound).unwrap();
+    let nb = Network::virtual_network(&b, 3, NetworkMode::Outbound).unwrap();
+    let listener = nb.socket(2, 1, 0).unwrap();
+    listener.bind("0.0.0.0:32002".parse().unwrap()).unwrap();
+    listener.listen(4).unwrap();
+    let rx = nb.socket(2, 2, 0).unwrap();
+    rx.bind("0.0.0.0:32003".parse().unwrap()).unwrap();
+    let payload: Vec<_> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let (finished, completion) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let bytes = &payload;
+        let listener = &listener;
+        let rx = &rx;
+        scope.spawn(move || {
+            let accepted = until(listener, || listener.accept()).0;
+            eprintln!("wire server accepted");
+            let mut got = Vec::new();
+            while got.len() < bytes.len() {
+                got.extend(until(&accepted, || accepted.recv(65536, 0)).data);
+            }
+            assert_eq!(&got, bytes);
+            eprintln!("wire server received {}", got.len());
+            let mut sent = 0;
+            while sent < got.len() {
+                sent += until(&accepted, || {
+                    accepted.send(&got[sent..(sent + 65536).min(got.len())], 0, None)
+                });
+            }
+            eprintln!("wire server sent {}", sent);
+            for i in 0..64 {
+                let r = until(rx, || rx.recv(60000, 0));
+                assert_eq!(r.data.len(), 60000);
+                assert!(r.data.iter().all(|b| *b == i));
+                assert_eq!(until(rx, || rx.send(&r.data, 0, r.address)), 60000);
+            }
+            // Standalone library tests have no Runtime executor. Keep driving
+            // the original server fabric until the final UDP fragments drain.
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            while completion.try_recv().is_err() {
+                assert!(std::time::Instant::now() < end);
+                wait(&[(rx.clone(), 1)], Duration::from_millis(2)).unwrap();
+            }
+        });
+        let client = na.socket(2, 1, 0).unwrap();
+        assert_eq!(
+            client.connect("10.0.0.3:32002".parse().unwrap()),
+            Err(NetError(115))
+        );
+        until(&client, || {
+            if client.connect_complete()? {
+                Ok(())
+            } else {
+                Err(NetError(11))
+            }
+        });
+        eprintln!("wire client connected");
+        let mut sent = 0;
+        while sent < payload.len() {
+            sent += until(&client, || {
+                client.send(&payload[sent..(sent + 65536).min(payload.len())], 0, None)
+            });
+        }
+        eprintln!("wire client sent {}", sent);
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            got.extend(until(&client, || client.recv(65536, 0)).data);
+        }
+        assert_eq!(got, payload);
+        eprintln!("wire client received {}", got.len());
+        let tx = na.socket(2, 2, 0).unwrap();
+        for i in 0..64 {
+            let bytes = vec![i; 60000];
+            assert_eq!(
+                until(&tx, || tx.send(
+                    &bytes,
+                    0,
+                    Some("10.0.0.3:32003".parse().unwrap())
+                )),
+                60000
+            );
+            assert_eq!(until(&tx, || tx.recv(60000, 0)).data, bytes);
+        }
+        finished.send(()).unwrap();
+    });
+    drop((listener, rx, nb, na, a, b));
+    assert!(!directory.join("p2").exists() && !directory.join("p3").exists());
     std::fs::remove_dir_all(directory).unwrap();
 }
 

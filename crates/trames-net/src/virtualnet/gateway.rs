@@ -6,7 +6,14 @@ use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
     IpProtocol, IpRepr, Ipv4Repr, Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
 };
-const FLOWS: usize = 64;
+const FLOWS: usize = 4096;
+const GATEWAY_BUFFER: usize = 256 * 1024;
+fn gateway_tcp_socket() -> tcp::Socket<'static> {
+    tcp_socket_with_buffers(GATEWAY_BUFFER, GATEWAY_BUFFER)
+}
+#[cfg(test)]
+#[path = "gateway_capacity_tests.rs"]
+mod capacity_tests;
 fn set_tcp_class(socket: &native::Socket, class: u8) -> Result<()> {
     let (level, name) = if socket.get_option(1, 39)? == 2 {
         (0, 1)
@@ -23,6 +30,9 @@ struct TcpFlow {
     handle: Option<SocketHandle>,
     syn: Option<Vec<u8>>,
     owner: Weak<SocketMeta>,
+    ready: u16,
+    #[cfg(test)]
+    io_attempts: usize,
     native_eof: bool,
     write_shutdown: bool,
     last: Instant,
@@ -34,6 +44,9 @@ struct UdpFlow {
     native: Arc<native::Socket>,
     owner: Weak<SocketMeta>,
     pending: Option<Vec<u8>>,
+    ready: u16,
+    #[cfg(test)]
+    io_attempts: usize,
     last: Instant,
 }
 struct DnsTcp {
@@ -82,8 +95,10 @@ pub(super) struct Gateway {
     pub mappings: BTreeMap<IpAddr, IpAddr>,
     routed: BTreeMap<crate::conntrack::Key, RoutedFlow>,
     native: native::Network,
-    tcp: Vec<TcpFlow>,
-    udp: Vec<UdpFlow>,
+    tcp: flows::Flows<TcpFlow>,
+    udp: flows::Flows<UdpFlow>,
+    published_native: native::Network,
+    pub rejected: u64,
     udp_handles: BTreeMap<SocketAddr, SocketHandle>,
     dns_udp: Vec<SocketHandle>,
     dns_tcp: Vec<DnsTcp>,
@@ -104,7 +119,7 @@ impl Gateway {
             let mut u = udp_socket();
             u.bind(endpoint(address)).unwrap();
             dns_udp.push(node.sockets.add(u));
-            for _ in 0..2 {
+            for _ in 0..16 {
                 let mut t = tcp_socket();
                 t.listen(endpoint(address)).unwrap();
                 dns_tcp.push(DnsTcp {
@@ -123,9 +138,11 @@ impl Gateway {
             node,
             mappings: BTreeMap::new(),
             routed: BTreeMap::new(),
-            native: native::Network::new(NetworkMode::Outbound),
-            tcp: Vec::new(),
-            udp: Vec::new(),
+            native: native::Network::with_socket_limit(NetworkMode::Outbound, FLOWS),
+            published_native: native::Network::with_socket_limit(NetworkMode::Full, FLOWS),
+            rejected: 0,
+            tcp: flows::Flows::default(),
+            udp: flows::Flows::default(),
             udp_handles: BTreeMap::new(),
             dns_udp,
             dns_tcp,
@@ -142,7 +159,8 @@ impl Gateway {
         view: crate::netdev::View,
         input: u32,
     ) -> bool {
-        if self.routed.len() >= 128 && !self.routed.contains_key(&wire) {
+        if self.routed.len() >= FLOWS && !self.routed.contains_key(&wire) {
+            self.rejected += 1;
             return false;
         }
         self.routed.insert(
@@ -238,8 +256,9 @@ impl Gateway {
             if !t.verify_checksum(&ip(tuple.source.ip()), &ip(dest.ip())) {
                 return false;
             }
-            if !self.tcp.iter().any(|f| f.node == key && f.tuple == tuple) && t.syn() && !t.ack() {
+            if self.tcp.find(key, tuple).is_none() && t.syn() && !t.ack() {
                 if self.flow_count() >= FLOWS {
+                    self.rejected += 1;
                     return false;
                 }
                 let owner = self.owner(nodes, key, tuple, 1);
@@ -272,25 +291,29 @@ impl Gateway {
                         return true;
                     }
                 }
-                self.tcp.push(TcpFlow {
-                    node: key,
+                self.tcp.insert(
+                    key,
                     tuple,
-                    native,
-                    traffic_class,
-                    handle: None,
-                    syn: Some(p),
-                    owner,
-                    native_eof: false,
-                    write_shutdown: false,
-                    last: Instant::now(),
-                });
+                    TcpFlow {
+                        node: key,
+                        tuple,
+                        native,
+                        traffic_class,
+                        handle: None,
+                        syn: Some(p),
+                        owner,
+                        #[cfg(test)]
+                        io_attempts: 0,
+                        ready: 5,
+                        native_eof: false,
+                        write_shutdown: false,
+                        last: Instant::now(),
+                    },
+                );
                 return true;
             }
-            if let Some(f) = self
-                .tcp
-                .iter_mut()
-                .find(|f| f.node == key && f.tuple == tuple)
-            {
+            if let Some(index) = self.tcp.find(key, tuple) {
+                let f = &mut self.tcp[index];
                 if f.traffic_class != traffic_class {
                     if set_tcp_class(&f.native, traffic_class).is_err() {
                         return false;
@@ -305,6 +328,7 @@ impl Gateway {
         } else if h.protocol == 17 {
             if h.first && !self.udp_handles.contains_key(&dest) {
                 if self.udp_handles.len() >= FLOWS {
+                    self.rejected += 1;
                     return false;
                 }
                 let mut u = udp_socket();
@@ -381,7 +405,7 @@ impl Gateway {
         // This endpoint is explicitly authorized by the host embedder. Its
         // requested bind address follows host policy; ordinary guest egress
         // continues using the separate outbound-only network above.
-        let native = native::Network::new(NetworkMode::Full).socket(
+        let native = self.published_native.socket(
             if host.is_ipv4() { 2 } else { 10 },
             kind,
             if kind == 1 { 6 } else { 17 },
@@ -414,6 +438,7 @@ impl Gateway {
         Ok(())
     }
     fn service_published(&mut self, now: smoltcp::time::Instant, nodes: &BTreeMap<u64, Box<Node>>) {
+        let mut flow_count = self.flow_count();
         for port in &mut self.published {
             let Some((&key, node)) = nodes.iter().find(|(_, n)| {
                 port.guest.ip() == IpAddr::V4(v4(n.id)) || port.guest.ip() == IpAddr::V6(v6(n.id))
@@ -422,7 +447,8 @@ impl Gateway {
             };
             for _ in 0..8 {
                 if port.kind == 1 {
-                    if self.tcp.len() >= FLOWS {
+                    if flow_count >= FLOWS {
+                        self.rejected += 1;
                         break;
                     }
                     let (native, _) = match port.native.accept() {
@@ -432,20 +458,37 @@ impl Gateway {
                     if native.set_option(1, 10, 1).is_err() {
                         continue;
                     }
-                    let local = SocketAddr::new(
-                        if port.guest.is_ipv4() {
-                            v4(1).into()
+                    // A long-lived publication may survive the ephemeral
+                    // counter wrapping. Never reuse an active tuple/flow slot.
+                    let local = loop {
+                        let local = SocketAddr::new(
+                            if port.guest.is_ipv4() {
+                                v4(1).into()
+                            } else {
+                                v6(1).into()
+                            },
+                            self.next_port,
+                        );
+                        self.next_port = if self.next_port == 60000 {
+                            40000
                         } else {
-                            v6(1).into()
-                        },
-                        self.next_port,
-                    );
-                    self.next_port = if self.next_port == 60000 {
-                        40000
-                    } else {
-                        self.next_port + 1
+                            self.next_port + 1
+                        };
+                        if self
+                            .tcp
+                            .find(
+                                key,
+                                Tuple {
+                                    source: port.guest,
+                                    destination: local,
+                                },
+                            )
+                            .is_none()
+                        {
+                            break local;
+                        }
                     };
-                    let mut t = tcp_socket();
+                    let mut t = gateway_tcp_socket();
                     if t.connect(
                         self.node.iface.context(),
                         endpoint(port.guest),
@@ -471,21 +514,30 @@ impl Gateway {
                         })
                         .map(|s| Arc::downgrade(&s))
                         .unwrap_or_default();
-                    self.tcp.push(TcpFlow {
-                        node: key,
-                        tuple: Tuple {
-                            source: port.guest,
-                            destination: local,
+                    let tuple = Tuple {
+                        source: port.guest,
+                        destination: local,
+                    };
+                    self.tcp.insert(
+                        key,
+                        tuple,
+                        TcpFlow {
+                            node: key,
+                            tuple,
+                            native,
+                            traffic_class: 0,
+                            handle: Some(handle),
+                            syn: None,
+                            owner,
+                            #[cfg(test)]
+                            io_attempts: 0,
+                            ready: 5,
+                            native_eof: false,
+                            write_shutdown: false,
+                            last: Instant::now(),
                         },
-                        native,
-                        traffic_class: 0,
-                        handle: Some(handle),
-                        syn: None,
-                        owner,
-                        native_eof: false,
-                        write_shutdown: false,
-                        last: Instant::now(),
-                    });
+                    );
+                    flow_count += 1;
                 } else {
                     let received = match port.native.recv(65535, 0) {
                         Ok(r) => r,
@@ -497,7 +549,8 @@ impl Gateway {
                     let handle = if let Some(h) = port.peers.get(&peer) {
                         *h
                     } else {
-                        if port.peers.len() >= 64 {
+                        if port.peers.len() >= 1024 {
+                            self.rejected += 1;
                             continue;
                         }
                         let local = SocketAddr::new(
@@ -542,6 +595,22 @@ impl Gateway {
         }
         let _ = now;
     }
+    pub fn sample_native(&mut self) {
+        let sockets: Vec<_> = self
+            .tcp
+            .iter()
+            .map(|f| (&f.native, 5))
+            .chain(self.udp.iter().map(|f| (&f.native, 5)))
+            .collect();
+        let ready = native::ready_many(&sockets);
+        let mut ready = ready.into_iter();
+        for (_, f) in self.tcp.entries_mut() {
+            f.ready = ready.next().unwrap();
+        }
+        for (_, f) in self.udp.entries_mut() {
+            f.ready = ready.next().unwrap();
+        }
+    }
     pub fn service(&mut self, now: smoltcp::time::Instant, nodes: &BTreeMap<u64, Box<Node>>) {
         self.routed.retain(|_, r| {
             nodes.contains_key(&r.node) && r.last.elapsed() < Duration::from_secs(600)
@@ -550,7 +619,7 @@ impl Gateway {
         self.icmp_service(nodes);
         let mut gone = Vec::new();
         let mut failures = Vec::new();
-        for (index, flow) in self.tcp.iter_mut().enumerate() {
+        for (index, flow) in self.tcp.entries_mut() {
             // A live guest socket may be idle or hold a closed receive window
             // while unpacking a large response. Its lifetime belongs to the
             // socket/protocol, not a gateway activity timer. Bound only orphans.
@@ -561,8 +630,18 @@ impl Gateway {
                 continue;
             }
             if flow.handle.is_none() {
+                if flow.ready & (4 | 8 | 16 | 32) == 0 {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    flow.io_attempts += 1;
+                }
                 match flow.native.connect_complete() {
-                    Ok(false) => continue,
+                    Ok(false) => {
+                        flow.ready &= !4;
+                        continue;
+                    }
                     Err(e) => {
                         if let Some(s) = flow.owner.upgrade() {
                             let mut state = s.state.borrow_mut();
@@ -577,7 +656,7 @@ impl Gateway {
                     }
                     Ok(true) => {}
                 }
-                let mut t = tcp_socket();
+                let mut t = gateway_tcp_socket();
                 if t.listen(endpoint(flow.tuple.destination)).is_err() {
                     gone.push(index);
                     continue;
@@ -605,14 +684,20 @@ impl Gateway {
                 gone.push(index);
                 continue;
             }
-            if t.can_recv() {
+            if t.can_recv() && flow.ready & (4 | 8 | 16 | 32) != 0 {
                 let mark = t.urgent_offset();
                 let limit = match mark {
                     Some(0) => 1,
                     Some(n) => n,
-                    None => BUFFER,
+                    None => GATEWAY_BUFFER,
                 };
-                let data = t.peek(t.recv_queue().min(BUFFER).min(limit)).unwrap();
+                let data = t
+                    .peek(t.recv_queue().min(GATEWAY_BUFFER).min(limit))
+                    .unwrap();
+                #[cfg(test)]
+                {
+                    flow.io_attempts += 1;
+                }
                 match flow
                     .native
                     .send(data, if mark == Some(0) { MSG_OOB } else { 0 }, None)
@@ -621,7 +706,7 @@ impl Gateway {
                         let _ = t.recv(|_| (n, ()));
                         flow.last = Instant::now();
                     }
-                    Err(NetError(11)) => {}
+                    Err(NetError(11)) => flow.ready &= !4,
                     Err(_) => {
                         t.abort();
                         gone.push(index);
@@ -634,13 +719,9 @@ impl Gateway {
                 flow.write_shutdown = true;
             }
             let room = t.send_capacity() - t.send_queue();
-            if !flow.native_eof && t.may_send() && room > 0 {
+            if !flow.native_eof && t.may_send() && room > 0 && flow.ready & (1 | 8 | 16 | 32) != 0 {
                 // The native endpoint reads urgent bytes inline. A normal read
                 // before a pending mark stops at it; relay the marked byte alone.
-                let events = flow.native.poll(1).unwrap_or(8);
-                if events == 0 {
-                    continue;
-                }
                 let at_mark = match flow.native.at_mark() {
                     Ok(mark) => mark,
                     #[cfg(windows)]
@@ -653,7 +734,11 @@ impl Gateway {
                     }
                     Err(_) => false,
                 };
-                let count = if at_mark { 1 } else { room.min(BUFFER) };
+                let count = if at_mark { 1 } else { room.min(GATEWAY_BUFFER) };
+                #[cfg(test)]
+                {
+                    flow.io_attempts += 1;
+                }
                 match flow.native.recv(count, 0) {
                     Ok(r) => {
                         if r.data.is_empty() {
@@ -668,7 +753,7 @@ impl Gateway {
                             flow.last = Instant::now();
                         }
                     }
-                    Err(NetError(11)) => {}
+                    Err(NetError(11)) => flow.ready &= !1,
                     Err(_) => {
                         t.abort();
                         gone.push(index);
@@ -725,14 +810,11 @@ impl Gateway {
                 let Some(node) = node else {
                     continue;
                 };
-                let position = if let Some(index) = self
-                    .udp
-                    .iter()
-                    .position(|f| f.node == node && f.tuple == tuple)
-                {
+                let position = if let Some(index) = self.udp.find(node, tuple) {
                     index
                 } else {
                     if self.flow_count() >= FLOWS {
+                        self.rejected += 1;
                         continue;
                     }
                     let owner = self.owner(nodes, node, tuple, 2);
@@ -755,19 +837,29 @@ impl Gateway {
                     if native.connect(actual).is_err() {
                         continue;
                     }
-                    self.udp.push(UdpFlow {
+                    self.udp.insert(
                         node,
                         tuple,
-                        native,
-                        owner,
-                        pending: None,
-                        last: Instant::now(),
-                    });
-                    self.udp.len() - 1
+                        UdpFlow {
+                            node,
+                            tuple,
+                            native,
+                            owner,
+                            pending: None,
+                            #[cfg(test)]
+                            io_attempts: 0,
+                            ready: 5,
+                            last: Instant::now(),
+                        },
+                    )
                 };
                 let flow = &mut self.udp[position];
                 if flow.pending.is_some() {
                     continue;
+                }
+                #[cfg(test)]
+                {
+                    flow.io_attempts += 1;
                 }
                 match flow.native.send(&data, 0, None) {
                     Ok(_) => flow.last = Instant::now(),
@@ -783,10 +875,18 @@ impl Gateway {
             {
                 return false;
             }
-            if let Some(data) = f.pending.take() {
+            if f.pending.is_some() && f.ready & (4 | 8 | 16 | 32) != 0 {
+                let data = f.pending.take().unwrap();
+                #[cfg(test)]
+                {
+                    f.io_attempts += 1;
+                }
                 match f.native.send(&data, 0, None) {
                     Ok(_) => f.last = Instant::now(),
-                    Err(NetError(11)) => f.pending = Some(data),
+                    Err(NetError(11)) => {
+                        f.pending = Some(data);
+                        f.ready &= !4;
+                    }
                     Err(_) => return false,
                 }
             }
@@ -794,8 +894,12 @@ impl Gateway {
                 return false;
             };
             let u = self.node.sockets.get_mut::<udp::Socket>(h);
-            if u.can_send() {
+            if u.can_send() && f.ready & (1 | 8 | 16 | 32) != 0 {
                 for _ in 0..4 {
+                    #[cfg(test)]
+                    {
+                        f.io_attempts += 1;
+                    }
                     match f.native.recv(65535, 0) {
                         Ok(r) => {
                             if u.send_slice(&r.data, endpoint(f.tuple.source)).is_err() {
@@ -803,18 +907,23 @@ impl Gateway {
                             }
                             f.last = Instant::now();
                         }
-                        Err(NetError(11)) => break,
+                        Err(NetError(11)) => {
+                            f.ready &= !1;
+                            break;
+                        }
                         Err(_) => return false,
                     }
                 }
             }
             true
         });
+        let destinations: std::collections::HashSet<_> =
+            self.udp.iter().map(|f| f.tuple.destination).collect();
         let unused: Vec<_> = self
             .udp_handles
             .keys()
             .filter(|a| {
-                !self.udp.iter().any(|f| f.tuple.destination == **a)
+                !destinations.contains(*a)
                     && !self
                         .node
                         .sockets
@@ -843,7 +952,7 @@ impl Gateway {
                 .iter()
                 .map(|f| (f.native.clone(), if f.pending.is_some() { 5 } else { 1 })),
         );
-        for f in &self.tcp {
+        for f in self.tcp.iter() {
             let events = if let Some(h) = f.handle {
                 let t = self.node.sockets.get::<tcp::Socket>(h);
                 (if !f.native_eof && t.may_send() && t.send_queue() < t.send_capacity() {
@@ -858,7 +967,7 @@ impl Gateway {
                 waiters.push((f.native.clone(), events));
             }
         }
-        for f in &self.udp {
+        for f in self.udp.iter() {
             let mut events = if f.pending.is_some() { 4 } else { 0 };
             if self
                 .udp_handles
@@ -875,7 +984,7 @@ impl Gateway {
     }
     pub fn close_node(&mut self, key: u64) {
         self.routed.retain(|_, r| r.node != key);
-        self.tcp.retain(|f| {
+        self.tcp.retain_mut(|f| {
             if f.node == key {
                 let _ = f.native.shutdown(2);
                 if let Some(h) = f.handle {
@@ -886,7 +995,7 @@ impl Gateway {
                 true
             }
         });
-        self.udp.retain(|f| f.node != key);
+        self.udp.retain_mut(|f| f.node != key);
         self.icmp.retain(|f| f.node != key);
         self.pending_dns
             .retain(|p| !matches!(p.to,ReplyTo::Udp{node,..} if node==key));
@@ -1137,7 +1246,10 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn until<T>(socket: &Arc<crate::Socket>, mut operation: impl FnMut() -> Result<T>) -> T {
+    pub(super) fn until<T>(
+        socket: &Arc<crate::Socket>,
+        mut operation: impl FnMut() -> Result<T>,
+    ) -> T {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             match operation() {
@@ -1260,7 +1372,9 @@ mod tests {
     fn live_tcp_backpressure_survives_idle_sweep_and_orphan_is_reaped() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let payload: Vec<_> = (0..3 * BUFFER + 17).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<_> = (0..3 * GATEWAY_BUFFER + 17)
+            .map(|i| (i % 251) as u8)
+            .collect();
         let (release, released) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let bytes = &payload;
@@ -1335,7 +1449,7 @@ mod tests {
             assert_eq!(&received[payload.len()..], b"tail");
             drop(client);
             let mut inner = fabric.0.borrow_mut();
-            for flow in &mut inner.gateway.tcp {
+            for (_, flow) in inner.gateway.tcp.entries_mut() {
                 flow.last -= Duration::from_secs(31);
             }
             inner.tick();

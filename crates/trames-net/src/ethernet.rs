@@ -23,7 +23,7 @@ pub(crate) enum PacketType {
 
 pub(crate) type Mac = [u8; 6];
 #[derive(Clone, Debug)]
-pub(crate) struct Frame(pub Arc<[u8]>, pub u32);
+pub struct Frame(pub Arc<[u8]>, pub u32);
 impl Frame {
     pub fn with_mark(mut self, mark: u32) -> Self {
         self.1 = mark;
@@ -80,7 +80,7 @@ impl Frame {
     pub fn payload(&self) -> &[u8] {
         &self.0[if self.vlan().is_some() { 18 } else { 14 }..]
     }
-    pub fn ingress_type(&self, local: bool) -> PacketType {
+    pub(crate) fn ingress_type(&self, local: bool) -> PacketType {
         if self.destination() == [255; 6] {
             PacketType::Broadcast
         } else if self.multicast() {

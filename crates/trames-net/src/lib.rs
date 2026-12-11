@@ -42,13 +42,16 @@ pub mod tun;
 pub use netdev::{Address as DeviceAddress, Device, DeviceKind, Ipv4Ingress, Route as DeviceRoute};
 mod virtualnet;
 use crate::shared_state::Cell;
+pub use ethernet::Frame as EthernetFrame;
 pub use native::{
     decode_address, encode_address, DirectControl, DirectTcp, NetError, NetworkMode, Received,
     TcpLease, TcpPoll, MAX_BUFFER, MAX_SOCKETS, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB,
     MSG_PEEK, MSG_TRUNC,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-pub use virtualnet::{Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait};
+pub use virtualnet::{
+    ExternalLink, Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait,
+};
 type Result<T> = std::result::Result<T, NetError>;
 fn parse_linger(value: &[u8]) -> Result<Option<Duration>> {
     let bytes = value.get(..8).ok_or(NetError(22))?;

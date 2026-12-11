@@ -156,29 +156,13 @@ impl Inner {
         }
         if let Some(link) = &mut self.external {
             let known = self.ethernet_switch.lookup(0, frame.destination(), 30000);
-            if !frame.multicast() {
-                if let Some(peer) = known {
-                    if !link.enqueue(peer as u8, frame) {
-                        self.stats.dropped += 1;
-                    }
-                    return;
-                }
-            }
-            if let Ok(entries) = std::fs::read_dir(link.path.parent().unwrap()) {
-                for entry in entries.flatten() {
-                    if let Some(peer) = entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|n| n.strip_prefix('p'))
-                        .and_then(|n| n.parse::<u8>().ok())
-                        .filter(|p| *p != link.id && (2..=254).contains(p))
-                    {
-                        if !link.enqueue(peer, frame.clone()) {
-                            self.stats.dropped += 1;
-                        }
-                    }
-                }
-            }
+            self.stats.dropped += link.send(
+                (!frame.multicast())
+                    .then_some(known)
+                    .flatten()
+                    .map(|peer| peer as u8),
+                frame,
+            ) as u64;
             return;
         }
         self.ethernet_switch
@@ -207,8 +191,9 @@ impl Inner {
         let Some(link) = &mut self.external else {
             return;
         };
-        let packets = link.receive(64);
-        let id = link.id;
+        let mut packets = Vec::new();
+        link.receive(64, &mut packets);
+        let id = link.local_id();
         for (peer, frame) in &packets {
             self.ethernet_switch
                 .learn(0, frame.source(), u32::from(*peer), 30000);

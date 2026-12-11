@@ -10,7 +10,10 @@ mod ethernet;
 mod multicast;
 mod wire;
 pub use wire::{WireSource, WireWait};
+mod flows;
 mod gateway;
+mod link;
+pub use link::ExternalLink;
 #[cfg(test)]
 mod icmp_tests;
 pub(crate) mod packet;
@@ -45,7 +48,7 @@ fn tcp_errno(failure: tcp::Failure) -> u32 {
     }
 }
 const BUFFER: usize = 65536;
-const MAX_ENVIRONMENTS: usize = 16;
+const MAX_ENVIRONMENTS: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkInfo {
     pub id: u8,
@@ -63,6 +66,8 @@ pub struct NetworkStats {
     pub dropped: u64,
     pub corrupted: u64,
     pub native_flows: usize,
+    /// Flow/route/peer admissions rejected by the gateway resource bounds.
+    pub gateway_rejected: u64,
     pub stack_sockets: usize,
     pub environments: usize,
 }
@@ -102,7 +107,7 @@ struct Inner {
     stats: NetworkStats,
     drop_every: u32,
     corrupt_every: u32,
-    external: Option<wire::Wire>,
+    external: Option<link::External>,
     revision: u64,
 }
 struct DetachedTcp {
@@ -709,11 +714,28 @@ impl Fabric {
             return Err(NetError(16));
         }
         let path = directory.join(format!("p{id}"));
-        inner.external = Some(
-            wire::Wire::bind_named(path, id, nat, name)
-                .map_err(|e| NetError(e.raw_os_error().unwrap_or(5) as u32))?,
-        );
+        inner.external = Some(link::External {
+            link: Box::new(
+                wire::Wire::bind_named(path, id, name)
+                    .map_err(|e| NetError(e.raw_os_error().unwrap_or(5) as u32))?,
+            ),
+            nat,
+        });
         inner.gateway.discovery = Some(directory.to_owned());
+        Ok(())
+    }
+    /// Attach a trusted host-provided uplink without filesystem discovery.
+    /// NAT policy belongs to the attachment, independent of L2 transport.
+    pub fn attach_link(&self, uplink: Box<dyn ExternalLink>, nat: bool) -> Result<()> {
+        let uplink = link::External { link: uplink, nat };
+        if !(2..=254).contains(&uplink.local_id()) {
+            return Err(NetError(22));
+        }
+        let mut inner = self.0.borrow_mut();
+        if inner.external.is_some() {
+            return Err(NetError(16));
+        }
+        inner.external = Some(uplink);
         Ok(())
     }
     pub(crate) fn bind_driver(&self, changed: &Arc<trames_shared::Readiness>) {
@@ -735,7 +757,7 @@ impl Fabric {
         let mut inner = self.0.borrow_mut();
         inner.driver_maintenance = true;
         if let Some(wire) = &inner.external {
-            wire.wait.drain();
+            wire.waiter().drain();
         }
         inner.tick();
     }
@@ -744,7 +766,7 @@ impl Fabric {
         let now = inner.now();
         if !inner.ethernet.is_empty()
             || !inner.injected.is_empty()
-            || inner.external.as_ref().is_some_and(wire::Wire::runnable)
+            || inner.external.as_ref().is_some_and(|e| e.has_pending())
             || inner.nodes.values().any(|n| n.dirty)
         {
             return Some(Duration::ZERO);
@@ -795,14 +817,14 @@ impl Fabric {
         next
     }
     pub(super) fn external_waiter(&self) -> Option<Arc<WireWait>> {
-        self.0.borrow().external.as_ref().map(|e| e.wait.clone())
+        self.0.borrow().external.as_ref().map(|e| e.waiter())
     }
     pub fn publish(&self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<()> {
         let mut i = self.0.borrow_mut();
         i.gateway.publish(host, guest, kind)?;
         i.revision = i.revision.wrapping_add(1);
         if let Some(link) = &i.external {
-            link.wait.wake();
+            link.waiter().wake();
         }
         Ok(())
     }
@@ -811,7 +833,7 @@ impl Fabric {
         i.gateway.unpublish(host, kind)?;
         i.revision = i.revision.wrapping_add(1);
         if let Some(link) = &i.external {
-            link.wait.wake();
+            link.waiter().wake();
         }
         Ok(())
     }
@@ -845,6 +867,7 @@ impl Fabric {
         let mut s = i.stats;
         s.environments = i.nodes.len();
         s.native_flows = i.gateway.flow_count();
+        s.gateway_rejected = i.gateway.rejected;
         s.stack_sockets = i.handles();
         s
     }
@@ -903,7 +926,7 @@ impl Fabric {
         loopback_up: std::sync::Arc<crate::netdev::Loopback>,
     ) -> Result<Network> {
         let mut i = self.0.borrow_mut();
-        if i.nodes.len() >= 128 {
+        if i.nodes.len() >= MAX_ENVIRONMENTS {
             return Err(NetError(28));
         }
         let key = i.next_node;
@@ -945,7 +968,7 @@ impl Fabric {
     pub(super) fn tick(&self) {
         let mut inner = self.0.borrow_mut();
         if let Some(wire) = &inner.external {
-            wire.wait.drain();
+            wire.waiter().drain();
         }
         // Control operations mutate socket sets/topology through this entry.
         // Data operations mark only their original node; never poll all nodes
@@ -1031,6 +1054,7 @@ impl Inner {
             node.configure_dynamic();
             node.registry.retain(|s| s.strong_count() != 0);
         }
+        self.gateway.sample_native();
         self.receive_external();
         self.pump_ethernet();
         // Bound work per scheduler slice even when a peer produces data continuously.
