@@ -1060,7 +1060,8 @@ impl Inner {
         // Bound work per scheduler slice even when a peer produces data continuously.
         for round in 0..32 {
             self.pump_ethernet();
-            self.gateway.service(now, &self.nodes);
+            let egress = self.external.as_ref().is_none_or(|link| link.nat);
+            self.gateway.service(now, &self.nodes, egress);
             let mut packets: Vec<_> = self
                 .injected
                 .drain(..)

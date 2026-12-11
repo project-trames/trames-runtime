@@ -611,7 +611,12 @@ impl Gateway {
             f.ready = ready.next().unwrap();
         }
     }
-    pub fn service(&mut self, now: smoltcp::time::Instant, nodes: &BTreeMap<u64, Box<Node>>) {
+    pub fn service(
+        &mut self,
+        now: smoltcp::time::Instant,
+        nodes: &BTreeMap<u64, Box<Node>>,
+        egress: bool,
+    ) {
         self.routed.retain(|_, r| {
             nodes.contains_key(&r.node) && r.last.elapsed() < Duration::from_secs(600)
         });
@@ -939,7 +944,7 @@ impl Gateway {
                 self.node.sockets.remove(h);
             }
         }
-        self.dns_service(nodes);
+        self.dns_service(nodes, egress);
     }
     pub fn waiters(&self) -> Vec<(Arc<native::Socket>, u16)> {
         let mut waiters: Vec<_> = self
@@ -1018,7 +1023,13 @@ impl Gateway {
             }
         }
     }
-    fn dns_query(&mut self, packet: Vec<u8>, to: ReplyTo, nodes: &BTreeMap<u64, Box<Node>>) {
+    fn dns_query(
+        &mut self,
+        packet: Vec<u8>,
+        to: ReplyTo,
+        nodes: &BTreeMap<u64, Box<Node>>,
+        egress: bool,
+    ) {
         let limit = if matches!(to, ReplyTo::Udp { .. }) {
             512
         } else {
@@ -1058,13 +1069,14 @@ impl Gateway {
                     Vec::new()
                 },
             )
-        } else if q.name.ends_with(".trames") {
-            Some(
-                self.discovery
-                    .as_ref()
-                    .and_then(|dir| super::discovery::resolve(dir, &q.name))
-                    .map_or_else(Vec::new, |id| vec![v4(id).into(), v6(id).into()]),
-            )
+        } else if q.name.ends_with(".trames") || !q.name.contains('.') {
+            // Resolve live, network-scoped short names before the host search
+            // domains. An unknown short name retains the native DNS fallback.
+            self.discovery
+                .as_ref()
+                .and_then(|dir| super::discovery::resolve(dir, &q.name))
+                .map(|id| vec![v4(id).into(), v6(id).into()])
+                .or_else(|| q.name.ends_with(".trames").then(Vec::new))
         } else {
             None
         };
@@ -1073,6 +1085,10 @@ impl Gateway {
                 &to,
                 dns::answer(&packet, &ips, if ips.is_empty() { 3 } else { 0 }, limit),
             );
+            return;
+        }
+        if !egress {
+            self.dns_reply(&to, dns::answer(&packet, &[], 5, limit));
             return;
         }
         if self.pending_dns.len() >= 8 {
@@ -1095,7 +1111,7 @@ impl Gateway {
             self.dns_reply(&to, dns::answer(&packet, &[], 2, limit));
         }
     }
-    fn dns_service(&mut self, nodes: &BTreeMap<u64, Box<Node>>) {
+    fn dns_service(&mut self, nodes: &BTreeMap<u64, Box<Node>>, egress: bool) {
         let mut queries = Vec::new();
         for &h in &self.dns_udp {
             for _ in 0..16 {
@@ -1196,7 +1212,7 @@ impl Gateway {
             }
         }
         for (q, to) in queries {
-            self.dns_query(q, to, nodes);
+            self.dns_query(q, to, nodes, egress);
         }
         while let Some((token, response)) = self.resolver.result() {
             if let Some(index) = self.pending_dns.iter().position(|p| p.token == token) {

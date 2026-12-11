@@ -116,7 +116,9 @@ fn active(dir: &Path, key: &str) -> Option<u8> {
         .then_some(id)
 }
 pub(super) fn resolve(dir: &Path, name: &str) -> Option<u8> {
-    let stem = name.strip_suffix(".trames")?;
+    let stem = name
+        .strip_suffix(".trames")
+        .or_else(|| (!name.contains('.')).then_some(name))?;
     // Qualified human names also cover labels reserved for the legacy numeric aliases.
     if let Some(name) = stem.strip_suffix(".env") {
         active(dir, &format!("name-{}", label(name).ok()?))
@@ -138,7 +140,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let socket = UnixListener::bind(root.join("p2")).unwrap();
         let live = Discovery::bind(&root, 2, Some("DB")).unwrap();
-        for name in ["db.trames", "db.env.trames", "env2.trames"] {
+        for name in ["db", "env2", "db.trames", "db.env.trames", "env2.trames"] {
             assert_eq!(resolve(&root, name), Some(2));
         }
         let other = UnixListener::bind(root.join("p3")).unwrap();

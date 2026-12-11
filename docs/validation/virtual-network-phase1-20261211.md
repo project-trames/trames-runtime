@@ -112,3 +112,24 @@ separate end-to-end verification.
 
 No Stage 1C/1D completion, application networking, throughput improvement, Windows
 Dev installation or Stable update is claimed by this shared-library record.
+
+
+## Stage 1C shared DNS follow-up
+
+Short member names now resolve within the same live discovery network, alongside
+`.trames` / `.env.trames` aliases. Unknown short names retain host DNS fallback
+on NAT-enabled attachments. Internal attachments pass their existing NAT policy
+into DNS service and refuse external questions (DNS RCODE 5), rather than silently
+forwarding them to the host resolver. Local names and gateway DNS remain usable.
+There is no second permission store, worker, proxy or timer.
+
+A real two-Fabric internal network verifies both members' short and qualified
+names for IPv4 and IPv6 and verifies public questions are refused. All network
+unit tests pass: Apple 228, Linux amd64 229, Windows amd64 232. Apple 15 and Windows
+14 virtual integration cases also pass; Windows' separate 32-reconnect handle
+census passes. Linux's unchanged 15-case virtual integration result is reused.
+Strict Clippy passes on all three targets. The earlier distro/platform results
+remain applicable because those sources and interfaces did not change.
+
+[DNS raw logs and exact source hashes](virtual-network-phase1-20261211/dns-evidence.zip)
+/ [SHA-256](virtual-network-phase1-20261211/dns-evidence.sha256).

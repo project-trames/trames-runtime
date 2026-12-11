@@ -3,6 +3,67 @@ use super::*;
 use std::io::{Read, Write};
 
 #[test]
+fn internal_dns_resolves_both_live_members_by_short_and_qualified_names() {
+    let directory = std::env::temp_dir().join(format!("tn-short-dns-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let a = Fabric::new().unwrap();
+    let b = Fabric::new().unwrap();
+    a.attach_named(&directory, 2, false, Some("alpha")).unwrap();
+    b.attach_named(&directory, 3, false, Some("bravo")).unwrap();
+    let na = crate::Network::virtual_network(&a, 2, NetworkMode::Outbound).unwrap();
+    let nb = crate::Network::virtual_network(&b, 3, NetworkMode::Outbound).unwrap();
+    for (n, name, id) in [(&na, "bravo", 3), (&nb, "alpha", 2)] {
+        let socket = n.socket(2, 2, 0).unwrap();
+        for name in [
+            name.to_owned(),
+            format!("{name}.trames"),
+            format!("{name}.env.trames"),
+        ] {
+            for kind in [1u16, 28] {
+                let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+                for label in name.split('.') {
+                    query.push(label.len() as u8);
+                    query.extend_from_slice(label.as_bytes());
+                }
+                query.push(0);
+                query.extend_from_slice(&kind.to_be_bytes());
+                query.extend_from_slice(&1u16.to_be_bytes());
+                assert_eq!(
+                    socket.send(&query, 0, Some("10.0.0.1:53".parse().unwrap())),
+                    Ok(query.len())
+                );
+                let reply = tests::until(&socket, || socket.recv(1024, 0)).data;
+                assert_eq!(&reply[..2], &query[..2]);
+                assert_eq!(reply[3] & 15, 0);
+                assert_eq!(&reply[6..8], &[0, 1]);
+                let expected = if kind == 1 {
+                    v4(id).octets().to_vec()
+                } else {
+                    v6(id).octets().to_vec()
+                };
+                assert!(
+                    reply.ends_with(&expected),
+                    "wrong member address for {name}"
+                );
+            }
+        }
+    }
+    let dns = na.socket(2, 2, 0).unwrap();
+    let query = b"\x12\x34\x01\x00\x00\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+    dns.send(query, 0, Some("10.0.0.1:53".parse().unwrap()))
+        .unwrap();
+    let reply = tests::until(&dns, || dns.recv(1024, 0)).data;
+    assert_eq!(
+        reply[3] & 15,
+        5,
+        "internal DNS must not forward public questions to the host resolver"
+    );
+    assert_eq!(&reply[6..8], &[0, 0]);
+    drop((dns, na, nb, a, b));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn tcp_256_and_udp_128_flows_share_one_gateway_without_native_quota_failures() {
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
