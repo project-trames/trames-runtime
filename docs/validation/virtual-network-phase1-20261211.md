@@ -133,3 +133,41 @@ remain applicable because those sources and interfaces did not change.
 
 [DNS raw logs and exact source hashes](virtual-network-phase1-20261211/dns-evidence.zip)
 / [SHA-256](virtual-network-phase1-20261211/dns-evidence.sha256).
+
+## Windows product / real Linux ABI follow-up (2026-12-12)
+
+Installed Dev, production Runtime `5b9b199d`, reusing the existing Alpine and CTS
+images (shell boot for this acceptance; both configured for all host cores):
+
+- Bridge IPv4/IPv6 addresses and default route, external DNS and native ICMP pass.
+- HTTPS downloaded the pinned Debian artifact, 29,842,182 bytes; SHA-256
+  `40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861`.
+- Two independent guest/backend processes: short / `.trames` / `.env.trames`
+  DNS in both directions returns exact A/AAAA addresses; 8 MiB TCP with every
+  byte checked and 64 × 60,000-byte UDP exact round trips pass on NAT and internal
+  bridges. Internal public/host TCP and external DNS are refused.
+- 256 simultaneously live NAT TCP connections, 65,536 bytes each echoed and fully
+  verified; host oracle independently observed peak active = 256, no failures.
+  The guest's 3.219165 s includes connection setup and is a functional result,
+  not the final steady-state throughput baseline.
+- Host publication fails closed without the independent ports grant. With request
+  and grant enabled, actual host HTTP (65,536 bytes) and UDP (60,000 bytes) match;
+  both listeners can immediately be rebound after the guest stops.
+- A held native process handle verifies the owned Dev backend's executable and
+  creation time before deliberate termination. The actual NTFS `p2` AF_UNIX
+  reparse point remains; restart removes it, retains member ID 2, and resumes
+  full TCP/UDP communication with the second running guest.
+- Host/none regressions and installed-Dev CLI binary/EOF/backpressure tests pass.
+  The static Linux fixture is `tests/fixtures/network-phase1.rs`.
+
+Original environment/config/grant TOML bytes were restored, task network profiles
+removed, and all Dev guests stopped. Stable configuration bytes also match the
+initial snapshot. Stable program files changed during an independent installation
+at `2026-12-11T15:29:12Z`, sourced from `trames-win-stable-stage`, still pinned to
+Runtime `aa993e62`; therefore **whole-run Stable hash invariance is not claimed**.
+This acceptance only installed Dev and did not revert that independent install.
+
+Windows product source, native zero-warning WinUI build, cold protocol cases,
+real guest logs and wizard screenshots are recorded in the paired Windows
+repository's `docs/validation/windows-virtual-network-phase1-20261212.md`.
+Three-platform golden throughput/RTT baselines remain a separate outstanding gate.
