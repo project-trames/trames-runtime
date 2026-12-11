@@ -8,12 +8,17 @@ use smoltcp::wire::{
 };
 const FLOWS: usize = 4096;
 const GATEWAY_BUFFER: usize = 256 * 1024;
-fn gateway_tcp_socket() -> tcp::Socket<'static> {
-    tcp_socket_with_buffers(GATEWAY_BUFFER, GATEWAY_BUFFER)
+fn gateway_tcp_socket(#[cfg(test)] buffer: usize) -> tcp::Socket<'static> {
+    #[cfg(not(test))]
+    let buffer = GATEWAY_BUFFER;
+    tcp_socket_with_buffers(buffer, buffer)
 }
 #[cfg(test)]
 #[path = "gateway_capacity_tests.rs"]
 mod capacity_tests;
+#[cfg(test)]
+#[path = "gateway_wan_benchmark.rs"]
+mod wan_benchmark;
 fn set_tcp_class(socket: &native::Socket, class: u8) -> Result<()> {
     let (level, name) = if socket.get_option(1, 39)? == 2 {
         (0, 1)
@@ -99,6 +104,8 @@ pub(super) struct Gateway {
     udp: flows::Flows<UdpFlow>,
     published_native: native::Network,
     pub rejected: u64,
+    #[cfg(test)]
+    pub(super) benchmark_tcp_buffer: usize,
     udp_handles: BTreeMap<SocketAddr, SocketHandle>,
     dns_udp: Vec<SocketHandle>,
     dns_tcp: Vec<DnsTcp>,
@@ -141,6 +148,8 @@ impl Gateway {
             native: native::Network::with_socket_limit(NetworkMode::Outbound, FLOWS),
             published_native: native::Network::with_socket_limit(NetworkMode::Full, FLOWS),
             rejected: 0,
+            #[cfg(test)]
+            benchmark_tcp_buffer: GATEWAY_BUFFER,
             tcp: flows::Flows::default(),
             udp: flows::Flows::default(),
             udp_handles: BTreeMap::new(),
@@ -488,7 +497,10 @@ impl Gateway {
                             break local;
                         }
                     };
-                    let mut t = gateway_tcp_socket();
+                    let mut t = gateway_tcp_socket(
+                        #[cfg(test)]
+                        self.benchmark_tcp_buffer,
+                    );
                     if t.connect(
                         self.node.iface.context(),
                         endpoint(port.guest),
@@ -661,7 +673,10 @@ impl Gateway {
                     }
                     Ok(true) => {}
                 }
-                let mut t = gateway_tcp_socket();
+                let mut t = gateway_tcp_socket(
+                    #[cfg(test)]
+                    self.benchmark_tcp_buffer,
+                );
                 if t.listen(endpoint(flow.tuple.destination)).is_err() {
                     gone.push(index);
                     continue;

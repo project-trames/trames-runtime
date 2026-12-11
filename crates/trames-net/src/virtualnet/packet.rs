@@ -37,6 +37,12 @@ const FRAGMENT_BYTES: usize = 512 * 1024;
 pub(crate) struct Port {
     pub rx: VecDeque<(Vec<u8>, u32, u32)>,
     pub tx: VecDeque<(Vec<u8>, Option<IpAddr>, u32)>,
+    // Benchmark-only propagation, absent from production builds. The caller
+    // drives the existing fabric; no timer or background thread is introduced.
+    #[cfg(test)]
+    pub(super) propagation: Duration,
+    #[cfg(test)]
+    delayed: VecDeque<(Instant, Vec<u8>, u32)>,
     next_raw_id: u16,
     serial: u32,
     fragments: Vec<Fragments>,
@@ -356,6 +362,19 @@ impl Device for Port {
     fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Rx, Tx<'_>)> {
         if self.tx.len() == QUEUE {
             return None;
+        }
+        #[cfg(test)]
+        if !self.propagation.is_zero() {
+            let now = Instant::now();
+            while let Some((packet, index, _)) = self.rx.pop_front() {
+                self.delayed
+                    .push_back((now + self.propagation, packet, index));
+            }
+            if !self.delayed.front().is_some_and(|(due, _, _)| *due <= now) {
+                return None;
+            }
+            let (_, packet, index) = self.delayed.pop_front().unwrap();
+            return Some((Rx(packet, index), Tx(self, 0)));
         }
         let (p, index, _) = self.rx.pop_front()?;
         Some((Rx(p, index), Tx(self, 0)))

@@ -10,6 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod ethernet_process;
 use trames_net::{Fabric, NetError, Network, NetworkMode, Socket};
 use trames_shared::{HostProtocol, IoSignal, IoWake};
 
@@ -19,6 +20,8 @@ enum Path {
     Native,
     Ethernet,
     Link,
+    Process,
+    Gateway,
 }
 impl Path {
     fn name(self) -> &'static str {
@@ -27,6 +30,8 @@ impl Path {
             Self::Native => "trames_native",
             Self::Ethernet => "internal_ethernet",
             Self::Link => "internal_unix_link",
+            Self::Process => "cross_process_wire",
+            Self::Gateway => "gateway_nat",
         }
     }
 }
@@ -74,6 +79,7 @@ impl Context {
                 }
                 fabrics.push(f);
             }
+            Path::Process | Path::Gateway => unreachable!("separate-process constructor"),
             Path::Link => {
                 let dir =
                     std::env::temp_dir().join(format!("tnbench-{}-{serial}", std::process::id()));
@@ -159,15 +165,13 @@ impl Endpoint {
             Self::Runtime(s) => net_result(s.recv(bytes.len(), 0)).map(|r| {
                 assert!(!r.truncated);
                 if !r.data.is_empty() {
-                    assert_eq!(r.data[0], 0x5a);
-                    assert_eq!(*r.data.last().unwrap(), 0x5a);
+                    assert!(r.data.iter().all(|byte| *byte == 0x5a));
                 }
                 r.data.len()
             }),
         }?;
         if !matches!(self, Self::Runtime(_)) && n != 0 {
-            assert_eq!(bytes[0], 0x5a);
-            assert_eq!(bytes[n - 1], 0x5a);
+            assert!(bytes[..n].iter().all(|byte| *byte == 0x5a));
         }
         Ok(n)
     }
@@ -559,6 +563,10 @@ fn row(case: Case, ctx: &Arc<Context>, sample: usize, seconds: f64, iterations: 
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--wire-child") {
+        ethernet_process::child(&args[1..]);
+        return;
+    }
     let samples = args.first().map_or(3, |s| s.parse::<usize>().unwrap());
     let seconds = args.get(1).map_or(0.5, |s| s.parse::<f64>().unwrap());
     let iterations = args.get(2).map_or(2000, |s| s.parse::<usize>().unwrap());
@@ -603,7 +611,14 @@ fn main() {
     println!(
         "path,protocol,test,payload_bytes,flows,sample,seconds,sent_bytes,received_bytes,sent_units,received_units,p50_us,p99_us,status"
     );
-    let paths = [Path::Bsd, Path::Native, Path::Ethernet, Path::Link];
+    let paths = [
+        Path::Bsd,
+        Path::Native,
+        Path::Ethernet,
+        Path::Link,
+        Path::Process,
+    ];
+    let mut failed = false;
     let mut serial = 0;
     for case in cases {
         for sample in 0..samples {
@@ -629,11 +644,19 @@ fn main() {
                     case.flows,
                     sample
                 );
-                let ctx = Context::new(path, serial);
+                if path == Path::Process && case.kind == "burst" {
+                    continue;
+                }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    row(case, &ctx, sample, seconds, iterations)
+                    if path == Path::Process {
+                        ethernet_process::row(case, sample, seconds, iterations, serial, false);
+                    } else {
+                        let ctx = Context::new(path, serial);
+                        row(case, &ctx, sample, seconds, iterations);
+                    }
                 }));
                 if result.is_err() {
+                    failed = true;
                     println!(
                         "{},{},{},{},{},{},0,0,0,0,0,0,0,failed",
                         path.name(),
@@ -646,5 +669,27 @@ fn main() {
                 }
             }
         }
+    }
+    if filter.is_empty() || filter == "gateway_nat:tcp:bulk:256" {
+        for sample in 0..samples {
+            serial += 1;
+            ethernet_process::row(
+                Case {
+                    protocol: Protocol::Tcp,
+                    kind: "bulk",
+                    size: 65536,
+                    flows: 256,
+                    window: 4,
+                },
+                sample,
+                seconds,
+                iterations,
+                serial,
+                true,
+            );
+        }
+    }
+    if failed {
+        std::process::exit(1);
     }
 }

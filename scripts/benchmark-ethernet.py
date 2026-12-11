@@ -20,7 +20,10 @@ parser.add_argument('samples', nargs='?', type=int, default=3, help='samples per
 parser.add_argument('seconds', nargs='?', type=float, default=0.5, help='bulk-send window per sample')
 parser.add_argument('rtt_iterations', nargs='?', type=int, default=2000, help='timed echoes per RTT sample')
 parser.add_argument('--filter', default='', help='optional path:protocol:test:flows case key')
-parser.add_argument('--check-only', action='store_true', help='run Clippy without measurements')
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument('--check-only', action='store_true', help='run Clippy without measurements')
+mode.add_argument('--build-only', action='store_true', help='build and print the executable path without running')
+parser.add_argument('--target', help='optional Rust build target (use --build-only when cross-compiling)')
 args = parser.parse_args()
 if args.samples < 1 or args.rtt_iterations < 1 or not math.isfinite(args.seconds) or args.seconds <= 0:
     parser.error('samples, seconds and rtt_iterations must be positive finite values')
@@ -40,12 +43,22 @@ with tempfile.TemporaryDirectory(prefix='trames-ethernet-bench-') as tmp:
     )
     shutil.copy2(root / 'Cargo.lock', project / 'Cargo.lock')
     shutil.copy2(root / 'tests/fixtures/ethernet-throughput.rs', project / 'src/main.rs')
+    shutil.copy2(root / 'tests/fixtures/ethernet-process.rs', project / 'src/ethernet_process.rs')
     env = dict(os.environ)
     env.setdefault('CARGO_TARGET_DIR', str(root / 'target'))
     common = ['--manifest-path', str(project / 'Cargo.toml'), '--release', '--offline']
+    if args.target:
+        common += ['--target', args.target]
     if args.check_only or os.environ.get('TRAMES_BENCH_CLIPPY') == '1':
         subprocess.run(['cargo', 'clippy', *common, '--', '-D', 'warnings'],
                        cwd=root, env=env, check=True)
-    if not args.check_only:
+    if args.build_only:
+        subprocess.run(['cargo', 'build', *common], cwd=root, env=env, check=True)
+        target = Path(env['CARGO_TARGET_DIR'])
+        if args.target:
+            target /= args.target
+        suffix = '.exe' if 'windows' in (args.target or os.environ.get('OS', '').lower()) else ''
+        print(target / 'release' / ('trames-ethernet-bench' + suffix))
+    elif not args.check_only:
         subprocess.run(['cargo', 'run', *common, '--', str(args.samples), str(args.seconds),
                         str(args.rtt_iterations), args.filter], cwd=root, env=env, check=True)

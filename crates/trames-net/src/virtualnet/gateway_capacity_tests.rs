@@ -163,7 +163,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
     let now = smoltcp::time::Instant::ZERO;
     let mut a = make_node(1, now).unwrap();
     let mut b = make_node(2, now).unwrap();
-    let mut client = gateway_tcp_socket();
+    let mut client = gateway_tcp_socket(GATEWAY_BUFFER);
     client
         .connect(
             a.iface.context(),
@@ -172,7 +172,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
         )
         .unwrap();
     let client = a.sockets.add(client);
-    let mut listener = gateway_tcp_socket();
+    let mut listener = gateway_tcp_socket(GATEWAY_BUFFER);
     listener.listen(8080).unwrap();
     b.sockets.add(listener);
     let mut mss = 0;

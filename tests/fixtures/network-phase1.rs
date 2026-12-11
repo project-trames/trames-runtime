@@ -181,6 +181,23 @@ fn main() {
                 }
             }
         }
+        "udp-probe" => {
+            let address: SocketAddr = args[1].parse().unwrap();
+            let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket.connect(address).unwrap();
+            socket.send(b"phase1-isolation").unwrap();
+            let mut data = [0; 64];
+            match socket.recv(&mut data) {
+                Ok(n) => assert_eq!(&data[..n], b"phase1-isolation"),
+                Err(e) => {
+                    eprintln!("REJECTED {e}");
+                    std::process::exit(77);
+                }
+            }
+        }
         _ => panic!("unknown fixture mode"),
     }
 }

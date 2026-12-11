@@ -171,3 +171,82 @@ Windows product source, native zero-warning WinUI build, cold protocol cases,
 real guest logs and wizard screenshots are recorded in the paired Windows
 repository's `docs/validation/windows-virtual-network-phase1-20261212.md`.
 Three-platform golden throughput/RTT baselines remain a separate outstanding gate.
+
+## Golden baselines completed (2026-12-12)
+
+All three physical hosts ran the same release benchmark executable sources:
+Apple M6 / 12 logical CPUs, Linux J4105 / 4 logical CPUs, Windows i7-12700K /
+20 logical CPUs. No affinity or core limit was applied. Three samples per case,
+0.5 s bulk sending, 64 warm-up echoes + 1,000 timed echoes for RTT. There are
+135 records per host, **405/405 status `ok`**, and every TCP record drains to the
+exact sent byte count. Every received payload byte is checked inside the timed
+workload, including TCP and fragmented UDP; these integrity-enabled figures
+should only be compared with the same harness revision.
+
+The existing `internal_unix_link` remains two Fabrics in one process and is
+labelled accurately. New `cross_process_wire` forks an independent executable
+with its own Fabric/namespace, real private Wire socket, and data workers. Native
+TCP control only coordinates setup/start/end and never carries benchmark data.
+Child teardown retains/drives its Fabric until the parent consumes the final TCP
+ACK. Existing burst cases retain their original four paths. The fifth path adds
+TCP/UDP RTT, 1/4-flow TCP and 1,400-byte UDP, 64-byte UDP and 60,000-byte UDP bulk.
+
+The additional `gateway_nat` case opens **all 256 TCP flows before timing**,
+asserts the shared gateway actually contains 256 native flows, then transfers
+and checks all bytes against an independent native receiver process. Its figures
+include draining accepted data; they are not connection-establishment timings.
+The oracle/benchmark workers belong to the test executable, not the Runtime.
+
+| Host | 256-flow NAT median Gbps | 64 KiB / 50 ms median Mbps | 256 KiB / 50 ms median Mbps | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Mac | 0.508 | 4.867 | 14.987 | 3.08× |
+| Linux | 0.079 | 5.487 | 9.796 | 1.79× |
+| Windows | 0.207 | 6.035 | 13.974 | 2.32× |
+
+WAN comparison delays real TCP/IP data **and ACK packets** by 25 ms on each
+smoltcp ingress leg of the existing Gateway NAT path. Historical 64 KiB and current
+256 KiB gateway sockets are created before SYN negotiation; guest buffers remain
+256 KiB for both controls. Each case warms 512 KiB, transfers 4 MiB with full
+native receiver verification, and waits for the receiver's completion record.
+Measured handshakes are 51.1–53.6 ms except one Windows sample at 62.7 ms. The
+one-millisecond test driver sleep is unchanged on Windows; no global timer
+resolution, firewall or host traffic shaping is changed. Sample variability is
+retained in raw data; medians are not theoretical window/RTT limits.
+
+Propagation queues, the historical buffer selector, and the WAN benchmark are
+all `cfg(test)`: there is no production timer, thread, profiling hook, or delay
+branch. Strict Clippy for owned network code and the benchmark passes on all
+three targets. Post-facility unit regressions: Apple 228, Linux 229, Windows 232
+passed; the explicitly invoked WAN performance test is normally ignored. The
+unmodified integration/distro/platform results above are reused. Timing and
+full-byte integrity checks are test-only; no high-frequency collection is added
+to production network paths.
+
+Reproduce from the Runtime root:
+
+```sh
+python3 scripts/benchmark-ethernet.py 3 0.5 1000 > matrix.csv
+cargo test --locked --release -p trames-net phase1_gateway_wan_benchmark -- \
+  --ignored --nocapture --test-threads=1
+```
+
+Cross-build with `--build-only --target x86_64-unknown-linux-gnu`, copy the printed
+executable to matching hardware and pass `3 0.5 1000`. On Windows initialize the
+product's `scripts/native-build-env.ps1` first; archive native stderr directly
+rather than PowerShell's terminating native-error redirection.
+
+`golden-evidence.zip` contains all raw CSVs, WAN raw logs, per-case median/loss/
+RTT JSON, CPU/OS/toolchain metadata, strict-check/regression logs, and source
+hashes. Launcher hashes distinguish the added build-only/cross-target options;
+benchmark/data-path sources are identical across hosts. SHA-256 is recorded in
+`golden-evidence.sha256`. This is a library/loopback baseline, not physical-NIC
+or guest-CPU throughput. It supplies the Phase 2 A/B reference; no Phase 2
+repository/protocol engine was created.
+
+Additional Windows isolation gate: the same **listening** host TCP and UDP
+oracles succeed from NAT, then receive zero packets/connections from the internal
+bridge. The new `udp-probe` fixture mode supplies this positive/negative control.
+Real WinUI network create/select, port edit, TOML preview, validated save and
+network deletion also pass. Exact TOML restoration and stopped Dev state are
+verified again afterward; the independent Stable installation exception above
+is preserved explicitly.
