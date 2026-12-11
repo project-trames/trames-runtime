@@ -30,7 +30,14 @@ for path in (root / 'crates/trames-linux/src').rglob('*.rs'):
 linux = (root / 'crates/trames-linux/src/lib.rs').read_text()
 assert not re.search(r'fn host_memory\(', linux)
 workers = production((source / 'workers.rs').read_text())
-assert 'crate::syscall_dispatch::execute(' in workers
+assert 'crate::syscall_dispatch::execute_deferred(' in workers
+# Workers retain their native register owner; cold original-mm custody passes
+# a complete input bank. Both entry adapters must keep the same syscall body.
+dispatch = production((source / 'syscall_dispatch.rs').read_text())
+entries = dispatch.split('fn execution_state<', 1)[0]
+assert entries.count('execute_user(') == 2
+assert 'result, None)' in entries and 'Some(engine),' in entries
+assert dispatch.count('fn execute_user<') == 1
 process = production((source / 'process.rs').read_text())
 assert 'source execution cannot return guest work to the host' in process
 mode = process.split('enum ExecutionMode {', 1)[1].split('}', 1)[0]

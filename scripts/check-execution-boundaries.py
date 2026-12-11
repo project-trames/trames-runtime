@@ -3,10 +3,11 @@
 """Reject interpreter or platform dependencies in the common Linux runtime."""
 import json
 import subprocess
+import sys
 from pathlib import Path
 
-subprocess.run(["python3", str(Path(__file__).with_name("check-session-completion.py"))], check=True)
-subprocess.run(["python3", str(Path(__file__).with_name("check-host-execution.py"))], check=True)
+subprocess.run([sys.executable, str(Path(__file__).with_name("check-session-completion.py"))], check=True)
+subprocess.run([sys.executable, str(Path(__file__).with_name("check-host-execution.py"))], check=True)
 
 metadata = json.loads(subprocess.check_output(
     ['cargo', 'metadata', '--format-version', '1', '--locked'], text=True))
@@ -25,7 +26,7 @@ def closure(name):
                        if any(k['kind'] is None for k in d['dep_kinds']))
     return {names[i] for i in found}
 
-for name in ['trames-platform', 'trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session', 'trames-hvf', 'trames-mac']:
+for name in ['trames-platform', 'trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session', 'trames-hvf', 'trames-mac', 'trames-whpx', 'trames-windows', 'trames-win-gpu']:
     if name not in ids:
         continue
     forbidden = closure(name) & {'trames-cpu', 'trames-compute', 'trames-interpreter', 'trames-host-compute', 'trames-jit', 'trames-jit-v2', 'trames-core', 'trames-ffi'}
@@ -34,7 +35,10 @@ if 'trames-host' in ids:
     assert not closure('trames-host') & {'trames-cli-common', 'trames-hvf', 'trames-mac'}, 'host transports must remain independent of CLI/product/CPU backends'
 assert closure('trames-execution') == {'trames-execution'}
 if 'trames-x86_64' in ids:
-    assert closure('trames-x86_64') == {'trames-x86_64', 'trames-execution'}
+    # Shared MMU tables retain canonical Memory owners. They may depend on the
+    # common memory layer, never the Linux dispatcher or a product transport.
+    architecture = {name for name in closure('trames-x86_64') if name.startswith('trames-')}
+    assert architecture == {'trames-x86_64', 'trames-execution', 'trames-memory', 'trames-platform', 'trames-shared'}, architecture
 for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session']:
     if name not in ids:
         continue
@@ -49,9 +53,13 @@ if 'trames-core' in members:
 elif 'trames-mac' in members:
     assert members == {'trames-hvf', 'trames-mac'}
     assert {'trames-hvf', 'trames-linux', 'trames-kernel'} <= closure('trames-mac')
+elif 'trames-windows' in members:
+    assert members == {'trames-whpx', 'trames-windows', 'trames-win-gpu'}
+    assert {'trames-whpx', 'trames-x86_64', 'trames-linux', 'trames-kernel'} <= closure('trames-windows')
+    assert not closure('trames-windows') & {'trames-hvf', 'trames-mac'}
 else:
     assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64'}, members
-print('Project boundaries verified: standalone common runtime, iPad interpreter composition, Mac hardware composition')
+print('Project boundaries verified: common runtime, interpreter and native product compositions')
 
 assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'
 assert not (Path(__file__).resolve().parents[1] / 'crates/trames-jit').exists()
