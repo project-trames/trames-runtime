@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 //! Four workers, identical native/JIT words; one shared hardware View cohort.
 #[cfg(not(all(
     feature = "native-aarch64",

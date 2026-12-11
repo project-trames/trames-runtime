@@ -68,7 +68,9 @@ struct MockHwQueue {
     _context: Arc<MockContext>,
 }
 impl trames_platform::dxg::HwQueue for MockHwQueue {}
-struct MockHwFence(Arc<MockHwQueue>);
+struct MockHwFence {
+    _queue: Arc<MockHwQueue>,
+}
 impl Synchronization for MockHwFence {}
 struct MockQueue {
     _device: Arc<MockDevice>,
@@ -160,7 +162,9 @@ impl Context for MockContext {
         Ok(trames_platform::dxg::HwQueueInfo {
             status: 0x103,
             queue: queue.clone(),
-            fence: Arc::new(MockHwFence(queue.clone())),
+            fence: Arc::new(MockHwFence {
+                _queue: queue.clone(),
+            }),
             memory: Arc::new(MockMapping {
                 page: Arc::from(page),
                 _queue: queue,
@@ -1265,7 +1269,9 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
             self.0.lock().unwrap().push((job, done));
         }
     }
-    struct Buffer(Arc<dyn Device>);
+    struct Buffer {
+        _device: Arc<dyn Device>,
+    }
     impl Allocation for Buffer {}
     struct Driver {
         adapters: Arc<AtomicUsize>,
@@ -1355,7 +1361,9 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
         .insert_object(Object::Allocation {
             device,
             parent: device,
-            native: Arc::new(Buffer(native_device)),
+            native: Arc::new(Buffer {
+                _device: native_device,
+            }),
             sysmem: None,
         })
         .unwrap();

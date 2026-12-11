@@ -55,9 +55,7 @@ impl Control {
                     Err(trames_memory::MemoryError::Pending(fault)) => {
                         return Ok(NativeProgress::Page(fault))
                     }
-                    Err(trames_memory::MemoryError::BackingIo(error)) => {
-                        return Err(Errno(error as u32))
-                    }
+                    Err(trames_memory::MemoryError::BackingIo(error)) => return Err(Errno(error)),
                     Err(_) => return Err(Errno(14)),
                 }
             }

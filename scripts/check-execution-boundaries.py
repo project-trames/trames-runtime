@@ -26,7 +26,7 @@ def closure(name):
                        if any(k['kind'] is None for k in d['dep_kinds']))
     return {names[i] for i in found}
 
-for name in ['trames-platform', 'trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session', 'trames-hvf', 'trames-mac', 'trames-whpx', 'trames-windows', 'trames-win-gpu']:
+for name in ['trames-kvm', 'trames-platform', 'trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session', 'trames-hvf', 'trames-mac', 'trames-whpx', 'trames-windows', 'trames-win-gpu', 'trames-linux-app']:
     if name not in ids:
         continue
     forbidden = closure(name) & {'trames-cpu', 'trames-compute', 'trames-interpreter', 'trames-host-compute', 'trames-jit', 'trames-jit-v2', 'trames-core', 'trames-ffi'}
@@ -44,6 +44,12 @@ for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'tr
     if name not in ids:
         continue
     assert not closure(name) & {'trames-hvf', 'trames-mac'}, (name, 'depends on a hardware/product transport')
+if 'trames-kvm' in ids:
+    forbidden = {'trames-interpreter', 'trames-jit-v2', 'trames-hvf', 'trames-whpx', 'trames-session', 'trames-core', 'trames-cli-common'}
+    assert not closure('trames-kvm') & forbidden, ('KVM transport depends on an interpreter/product/dispatcher', closure('trames-kvm') & forbidden)
+for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-session', 'trames-host', 'trames-core']:
+    if name in ids:
+        assert 'trames-kvm' not in closure(name), (name, 'depends on KVM transport')
 members = {names[i] for i in metadata['workspace_members']}
 common = {'trames-platform', 'trames-engine', 'trames-session', 'trames-native', 'trames-accel', 'trames-vulkan', 'trames-video', 'trames-audio', 'trames-graphics', 'trames-execution', 'trames-kernel', 'trames-memory', 'trames-elf', 'trames-linux', 'trames-vfs', 'trames-net', 'trames-distro', 'trames-bridge', 'trames-shared', 'trames-wayland', 'trames-control', 'trames-host'}
 if 'trames-core' in members:
@@ -54,12 +60,16 @@ if 'trames-core' in members:
 elif 'trames-mac' in members:
     assert members == {'trames-hvf', 'trames-mac'}
     assert {'trames-hvf', 'trames-linux', 'trames-kernel'} <= closure('trames-mac')
+elif 'trames-linux-app' in members:
+    assert members == {'trames-linux-app'}
+    assert {'trames-kvm', 'trames-linux', 'trames-kernel', 'trames-session'} <= closure('trames-linux-app')
+    assert not closure('trames-linux-app') & {'trames-hvf', 'trames-mac', 'trames-whpx', 'trames-windows'}
 elif 'trames-windows' in members:
     assert members == {'trames-whpx', 'trames-windows', 'trames-win-gpu'}
     assert {'trames-whpx', 'trames-x86_64', 'trames-linux', 'trames-kernel'} <= closure('trames-windows')
     assert not closure('trames-windows') & {'trames-hvf', 'trames-mac'}
 else:
-    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64', 'trames-aarch64'}, members
+    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64', 'trames-aarch64', 'trames-kvm'}, members
 print('Project boundaries verified: common runtime, interpreter and native product compositions')
 
 assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'

@@ -318,6 +318,16 @@ pub fn vector_integer(
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+    fn fused_available() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("fma")
+        }
+    }
     #[test]
     fn concurrent_scopes_keep_each_threads_status_and_rounding() {
         let gate = std::sync::Arc::new(std::sync::Barrier::new(4));
@@ -383,6 +393,11 @@ mod tests {
             (FloatOp::Sqrt, 2.0),
             (FloatOp::Fma, 9.0),
         ] {
+            if matches!(op, FloatOp::Fma) && !fused_available() {
+                assert_eq!(scalar(32, op, 0, 0, 0), None);
+                assert_eq!(scalar(64, op, 0, 0, 0), None);
+                continue;
+            }
             let output = scalar(
                 32,
                 op,
@@ -417,9 +432,9 @@ mod tests {
                 4.0f64.to_bits() as u128 | (2.0f64.to_bits() as u128) << 64,
                 2.0f64.to_bits() as u128 | (3.0f64.to_bits() as u128) << 64,
                 9.0f64.to_bits() as u128 | (7.0f64.to_bits() as u128) << 64
-            )
-            .unwrap(),
-            1.0f64.to_bits() as u128 | (1.0f64.to_bits() as u128) << 64
+            ),
+            fused_available()
+                .then_some(1.0f64.to_bits() as u128 | (1.0f64.to_bits() as u128) << 64)
         );
     }
 
@@ -442,13 +457,13 @@ mod tests {
                 f64::INFINITY.to_bits()
             };
             set_status(0);
-            let output = scalar(bits, FloatOp::ReciprocalSqrtStep, inf, 0, 0).unwrap();
+            let output = scalar(bits, FloatOp::ReciprocalSqrtStep, inf, 0, 0);
             let expected = if bits == 32 {
                 1.5f32.to_bits() as u64
             } else {
                 1.5f64.to_bits()
             };
-            assert_eq!(output, expected);
+            assert_eq!(output, fused_available().then_some(expected));
             assert_eq!(status() & 1, 0);
             let (a, b) = if bits == 32 {
                 (2.0f32.to_bits() as u64, 0.5f32.to_bits() as u64)
@@ -461,8 +476,8 @@ mod tests {
                 1.0f64.to_bits()
             };
             assert_eq!(
-                scalar(bits, FloatOp::ReciprocalSqrtStep, a, b, 0).unwrap(),
-                expected
+                scalar(bits, FloatOp::ReciprocalSqrtStep, a, b, 0),
+                fused_available().then_some(expected)
             );
         }
     }

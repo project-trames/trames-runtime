@@ -1,0 +1,72 @@
+[package]
+name = "trames-kvm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+guest-amd64 = ["trames-kernel/guest-amd64"]
+
+[dependencies]
+trames-execution = { path = "../trames-execution" }
+serde = { version = "=1.0.229", features = ["derive"] }
+trames-engine = { path = "../trames-engine" }
+trames-memory = { path = "../trames-memory" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.190"
+kvm-bindings = { version = "=0.14.2", features = ["fam-wrappers"] }
+kvm-ioctls = "=0.25.1"
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+trames-accel = { path = "../trames-accel" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+trames-x86_64 = { path = "../trames-x86_64" }
+trames-kernel = { path = "../trames-kernel" }
+
+[lints]
+workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+trames-graphics = { path = "../trames-graphics" }
+trames-vulkan = { path = "../trames-vulkan" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+trames-linux-abi = { package = "trames-linux", path = "../trames-linux" }
+trames-elf = { path = "../trames-elf" }
+trames-session = { path = "../trames-session" }
+trames-vfs = { path = "../trames-vfs" }
+trames-distro = { path = "../trames-distro" }
+
+[[example]]
+name = "amd64-rootfs"
+path = "examples/amd64-rootfs.rs"
+required-features = ["guest-amd64"]
+
+[[example]]
+name = "amd64-session"
+path = "examples/amd64-session.rs"
+required-features = ["guest-amd64"]
+
+[[example]]
+name = "amd64-shared-syscalls"
+path = "examples/amd64-shared-syscalls.rs"
+required-features = ["guest-amd64"]
+
+[[example]]
+name = "amd64-runtime"
+path = "examples/amd64-runtime.rs"
+required-features = ["guest-amd64"]
+
+[[example]]
+name = "amd64-legacy-syscalls"
+path = "examples/amd64-legacy-syscalls.rs"
+required-features = ["guest-amd64"]
+
+[[example]]
+name = "amd64-store"
+path = "examples/amd64-store.rs"
+required-features = ["guest-amd64"]

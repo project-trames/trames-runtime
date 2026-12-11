@@ -502,6 +502,19 @@ Selected: MIT
 Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/js-sys/js-sys-0.3.107.crate!LICENSE-APACHE)
 Original notice: sha256:378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397 (https://static.crates.io/crates/js-sys/js-sys-0.3.107.crate!LICENSE-MIT)
 
+kvm-bindings 0.14.2
+Source: https://github.com/rust-vmm/rust-vmm
+Declared: Apache-2.0
+Selected: Apache-2.0
+Original notice: sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 (https://static.crates.io/crates/kvm-bindings/kvm-bindings-0.14.2.crate!LICENSE)
+
+kvm-ioctls 0.25.1
+Source: https://github.com/rust-vmm/rust-vmm
+Declared: Apache-2.0 OR MIT
+Selected: MIT
+Original notice: sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 (https://static.crates.io/crates/kvm-ioctls/kvm-ioctls-0.25.1.crate!LICENSE-APACHE)
+Original notice: sha256:6ae314acf8e015716cdfbed46fdc6ded0a599411b8b98cd61c87f9940f85ffc7 (https://static.crates.io/crates/kvm-ioctls/kvm-ioctls-0.25.1.crate!LICENSE-MIT)
+
 libc 0.2.189
 Source: https://github.com/rust-lang/libc
 Declared: MIT OR Apache-2.0
@@ -1045,6 +1058,12 @@ Declared: MIT/Apache-2.0
 Selected: MIT
 Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/version_check/version_check-0.9.5.crate!LICENSE-APACHE)
 Original notice: sha256:b7e650f3fce5c53249d1cdc608b54df156a97edd636cf9d23498d0cfe7aec63e (https://static.crates.io/crates/version_check/version_check-0.9.5.crate!LICENSE-MIT)
+
+vmm-sys-util 0.15.0
+Source: https://github.com/rust-vmm/vmm-sys-util
+Declared: BSD-3-Clause
+Selected: BSD-3-Clause
+Original notice: sha256:a6d3ebd1c2f37d4fd83d0676621f695fc0cc2d8c6e646cdbb831b46e0650c208 (https://static.crates.io/crates/vmm-sys-util/vmm-sys-util-0.15.0.crate!LICENSE-BSD-3-Clause)
 
 wasi 0.11.1+wasi-snapshot-preview1
 Source: https://github.com/bytecodealliance/wasi
@@ -5449,6 +5468,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
+===== sha256:6ae314acf8e015716cdfbed46fdc6ded0a599411b8b98cd61c87f9940f85ffc7 =====
+Applies to: kvm-ioctls 0.25.1
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+
 ===== sha256:6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6 =====
 Applies to: anstream 1.0.0, anstyle 1.0.14, anstyle-parse 1.0.0, anstyle-query 1.1.5, anstyle-wincon 3.0.11, colorchoice 1.0.5, env_filter 2.0.0, env_logger 0.11.11, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, serde_spanned 1.1.3, toml 1.2.1+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_parser 1.1.5+spec-1.1.0, toml_writer 1.2.0+spec-1.1.0
 
@@ -7712,6 +7760,38 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
+===== sha256:a6d3ebd1c2f37d4fd83d0676621f695fc0cc2d8c6e646cdbb831b46e0650c208 =====
+Applies to: vmm-sys-util 0.15.0
+
+// Copyright 2017 The Chromium OS Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
 ===== sha256:a72561f47c1f665535930f606739d9098a6186802d5e2e8ec491faf00f4add5b =====
 Applies to: x11rb 0.13.2, x11rb-protocol 0.13.2
 
@@ -9248,7 +9328,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ===== sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 =====
-Applies to: encoding_rs 0.8.42, ext4-view 1.0.0, multiversion_no_op 1.0.0, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.1, zeroize_derive 1.5.0
+Applies to: encoding_rs 0.8.42, ext4-view 1.0.0, kvm-bindings 0.14.2, kvm-ioctls 0.25.1, multiversion_no_op 1.0.0, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.1, zeroize_derive 1.5.0
 
 
                                  Apache License

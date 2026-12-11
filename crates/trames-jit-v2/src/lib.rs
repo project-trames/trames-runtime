@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 //! Android AArch64 JIT v2. Precise execution always uses the reference engine.
 //! Executable mappings and assembly are absent on Apple and non-AArch64 hosts.
 use std::sync::{

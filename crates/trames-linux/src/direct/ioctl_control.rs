@@ -7,6 +7,8 @@ use trames_vfs::{DescriptorFactory, PathQueries, SharedFd, TerminalIo, TerminalT
 #[path = "ioctl_control_tests.rs"]
 mod tests;
 
+// Keep original resumable controls inline without a per-ioctl allocation.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Userfault(super::userfault::Control),
     Direct,

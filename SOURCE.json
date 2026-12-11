@@ -21,5 +21,11 @@
     "source_commit": "6e3a87ef108500f81a69afbdcfa1b8f691d69495",
     "source_path": "crates/trames-hvf/src/shared_tables.rs",
     "description": "Single shared platform-independent ARM BBM implementation; visibility and downstream diagnostic access only."
+  },
+  "kvm_transport_migration": {
+    "source_repository": "https://github.com/project-trames/trames-linux",
+    "source_commit": "92a967d5dd3c4f0c2c4175b52a20b914ef6a6acd",
+    "source_path": "crates/trames-kvm",
+    "description": "Complete tracked CPU transport/examples/tests promoted; unpublished local video WIP excluded and preserved."
   }
 }

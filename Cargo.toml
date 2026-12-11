@@ -19,6 +19,7 @@ members = [
     "crates/trames-execution",
     "crates/trames-x86_64",
     "crates/trames-aarch64",
+    "crates/trames-kvm",
     "crates/trames-kernel",
     "crates/trames-memory",
     "crates/trames-elf",

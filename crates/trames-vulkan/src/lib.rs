@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 //! Experimental Vulkan compute, graphics and native display over an independent NativeCall.
 pub const PROFILE: u64 = 0x0001_0006;
 pub const AUXV_KEY: u64 = 0x5452_0008;

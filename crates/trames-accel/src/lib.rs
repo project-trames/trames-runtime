@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 //! Signed-in, pure accelerators. Disabled calls have no effect and can fall back.
 pub mod allocator;
 pub mod bionic;

@@ -90,6 +90,8 @@ that every entry is linked into each product. Project-owned packages are exclude
 | jiff-static | 0.2.35 | Unlicense OR MIT | MIT | Auxiliary only |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | MIT | Main |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | MIT | Main |
+| kvm-bindings | 0.14.2 | Apache-2.0 | Apache-2.0 | Main |
+| kvm-ioctls | 0.25.1 | Apache-2.0 OR MIT | MIT | Main |
 | libc | 0.2.189 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | libc | 0.2.190 | MIT OR Apache-2.0 | MIT | Main |
 | libloading | 0.8.9 | ISC | ISC | Main |
@@ -166,6 +168,7 @@ that every entry is linked into each product. Project-owned packages are exclude
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT | MIT | Auxiliary only |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 | MIT | Main |
 | version_check | 0.9.5 | MIT/Apache-2.0 | MIT | Main |
+| vmm-sys-util | 0.15.0 | BSD-3-Clause | BSD-3-Clause | Main |
 | wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | MIT | Main |
 | wasip2 | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | MIT | Main |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 | MIT | Main |

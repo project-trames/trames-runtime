@@ -578,7 +578,7 @@ mod tests {
         let pins: Vec<_> = (0..MAX_PAGES)
             .map(|i| cache.page(i as u64 * PAGE_SIZE).owners.clone())
             .collect();
-        let last = u64::MAX & !(PAGE_SIZE - 1);
+        let last = !(PAGE_SIZE - 1);
         drop(cache.page(last));
         cache.reclaim_cursor.store(last, Relaxed);
         let fresh = cache.page(MAX_PAGES as u64 * PAGE_SIZE);
