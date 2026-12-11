@@ -201,6 +201,32 @@
 .global \name\()_mmio_return
 \name\()_mmio_return:
     b \name\()_resume
+.if \high
+// Private maintenance: no saved guest/mailbox bank is loaded before TLBI.
+.global \name\()_flush_begin
+\name\()_flush_begin:
+    dsb ishst
+    mrs x0, ttbr0_el1
+    and x0, x0, #0xffff000000000000
+    tlbi aside1is, x0
+    dsb ish
+    isb
+    ldr x0, [sp, #840]
+    cbz x0, .Lflush_mmio_\@
+    movz x0, #0x5452
+    movk x0, #0x8600, lsl #16
+    hvc #0
+.global \name\()_flush_hvc_return
+\name\()_flush_hvc_return:
+    b \name\()_flush_begin
+.Lflush_mmio_\@:
+    movn x1, #0x2fff
+    mov w0, #1
+    str w0, [x1]
+.global \name\()_flush_mmio_return
+\name\()_flush_mmio_return:
+    b \name\()_flush_begin
+.endif
 .global \name\()_vectors_end
 \name\()_vectors_end:
 

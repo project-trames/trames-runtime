@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Worker-local vCPU and sparse stage-1 tables, with canonical runtime RAM.
 use super::machine::{core_register, set, system_register};
+use super::space::SharedSpace;
 use crate::{
     deadline::{Deadline, Timer},
     mailbox::Mailbox,
-    storage::{Allocation, Vm, PAGE},
+    storage::{Allocation, ControlPage, NativeCpu, Vm, PAGE},
     Aarch64State, Error, Result,
 };
 use kvm_bindings::*;
@@ -15,14 +16,13 @@ use std::{
     os::fd::AsRawFd,
     ptr,
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use trames_aarch64::shared_tables::{Map, TablePage};
 use trames_execution::{ExecutionExit, ExitReason, InstructionCount};
-use trames_memory::HardwareWrites as Writes;
 use trames_memory::{
-    parallel::View, Access, CpuMemory, HardwarePageInfo, HardwareRange, HardwareStorage,
-    HardwareWait, MemoryError,
+    parallel::View, Access, CpuMemory, HardwareStorage, HardwareWait, MemoryError,
 };
 
 const BLOCK: u64 = trames_memory::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -44,6 +44,9 @@ unsafe extern "C" {
     static trames_engine_saving: u8;
     static trames_engine_hvc_return: u8;
     static trames_engine_mmio_return: u8;
+    static trames_engine_flush_begin: u8;
+    static trames_engine_flush_hvc_return: u8;
+    static trames_engine_flush_mmio_return: u8;
 }
 // Architecture-owned VM profile; generic RAM ownership contains no ARM
 // register/SMCCC constants. Future guest architectures supply their own setup.
@@ -101,131 +104,49 @@ fn get(cpu: &VcpuFd, id: u64) -> Result<u64> {
         .map_err(|e| Error::context("read stopped KVM state", e))?;
     Ok(u64::from_ne_bytes(bytes))
 }
-struct Tables {
+/// Immutable private upper controls, retained with the actual native FD.
+/// They have no Arc<Vm>; the VM pool therefore cannot own itself cyclically.
+pub(crate) struct PrivateControls {
+    upper: UpperTables,
+    mailbox: Arc<Allocation>,
+    _vectors: Arc<Allocation>,
+    empty: ControlPage,
+}
+struct UpperTables {
     root: Arc<Allocation>,
     children: BTreeMap<(u8, u64), Arc<Allocation>>,
 }
-impl Tables {
+impl UpperTables {
     fn new(vm: &Arc<Vm>) -> Result<Self> {
         Ok(Self {
             root: vm.allocate(PAGE)?,
             children: BTreeMap::new(),
         })
     }
-    fn pte(&mut self, vm: &Arc<Vm>, va: u64, descriptor: u64) -> Result<()> {
-        self.leaf(vm, va, descriptor, false)
-    }
-    fn block(&mut self, vm: &Arc<Vm>, va: u64, descriptor: u64) -> Result<()> {
-        self.leaf(vm, va, descriptor, true)
-    }
-    fn leaf(&mut self, vm: &Arc<Vm>, va: u64, descriptor: u64, block: bool) -> Result<()> {
+    fn map(&mut self, vm: &Arc<Vm>, va: u64, descriptor: u64) -> Result<()> {
         let mut table = self.root.clone();
-        let mut path = Vec::with_capacity(3);
-        let shifts: &[u32] = if block { &[39, 30] } else { &[39, 30, 21] };
-        for (level, &shift) in shifts.iter().enumerate() {
+        for (level, shift) in [39, 30, 21].into_iter().enumerate() {
             let key = (level as u8, va >> shift);
-            let child = if let Some(a) = self.children.get(&key) {
-                a.clone()
+            let child = if let Some(page) = self.children.get(&key) {
+                page.clone()
             } else {
-                if descriptor == 0 {
-                    return Ok(());
-                }
-                let a = vm.allocate(PAGE)?;
-                write(&table, ((va >> shift) & 511) as usize * 8, a.gpa() | 3);
-                self.children.insert(key, a.clone());
-                a
+                let page = vm.allocate(PAGE)?;
+                write(&table, ((va >> shift) & 511) as usize * 8, page.gpa() | 3);
+                self.children.insert(key, page.clone());
+                page
             };
-            path.push((table, key, ((va >> shift) & 511) as usize * 8));
             table = child;
         }
-        write(
-            &table,
-            ((va >> if block { 21 } else { 12 }) & 511) as usize * 8,
-            descriptor,
-        );
-        if descriptor == 0 {
-            for (parent, key, index) in path.into_iter().rev() {
-                if (0..512).any(|i| read::<u64>(&table, i * 8) != 0) {
-                    break;
-                }
-                write(&parent, index, 0u64);
-                self.children.remove(&key);
-                table = parent;
-            }
-        }
+        write(&table, ((va >> 12) & 511) as usize * 8, descriptor);
         Ok(())
     }
 }
-struct Page {
-    owner: Weak<dyn HardwareStorage>,
-    info: HardwarePageInfo,
-}
-// Match the existing HVF ownership model: stopped roots retain translation
-// metadata and weak physical aliases, never the lifetime of a retired mm/RAM.
-const CACHED_SPACES: usize = 32;
-// Several original Node processes exceed a 128MiB translation working set.
-// Bound weak leaf metadata at 512MiB of guest addresses; this does not retain
-// retired guest physical RAM. Root count and ASID ownership remain unchanged.
-const CACHED_PAGES: usize = 131072;
-struct AddressSpace {
-    version: Option<(u64, u64)>,
-    tables: Tables,
-    pages: BTreeMap<u64, Page>,
-    blocks: BTreeMap<u64, Weak<dyn HardwareRange>>,
-    writes: Writes,
-    asid: u16,
-    used: u64,
-}
-#[derive(Clone, Copy)]
-pub(crate) enum Event {
-    Mailbox,
-    Interrupted,
-    Lease,
-}
-
-pub(crate) struct Executor {
-    // Field order closes vCPU before private controls/canonical owners and VM.
-    pub(crate) cpu: std::mem::ManuallyDrop<VcpuFd>,
-    tables: Tables,
-    _upper: Tables,
-    mailbox: Arc<Allocation>,
-    _vectors: Arc<Allocation>,
-    pages: BTreeMap<u64, Page>,
-    blocks: BTreeMap<u64, Weak<dyn HardwareRange>>,
-    writes: Writes,
-    vm: Arc<Vm>,
-    id: u64,
-    run: *mut kvm_run,
-    interrupt: Arc<crate::deadline::Interrupt>,
-    timer: Timer,
-    assignment: bool,
-    budget: Option<(Instant, Deadline)>,
-    memory_id: u64,
-    asid: u16,
-    asid_base: u16,
-    asid_count: u16,
-    spaces: BTreeMap<u64, AddressSpace>,
-    clock: u64,
-    version: Option<(u64, u64)>,
-    invalidate: u64,
-    wait: Option<Arc<HardwareWait>>,
-    ready: bool,
-    stepping: bool,
-    #[cfg(test)]
-    mapping_inspections: usize,
-    #[cfg(test)]
-    write_frame_inspections: usize,
-    run_calls: u64,
-    resume_resets: u64,
-    _local: PhantomData<Rc<()>>,
-}
-impl Executor {
-    pub fn new() -> Result<Self> {
-        let vm = Vm::shared()?;
-        let tables = Tables::new(&vm)?;
-        let mut upper = Tables::new(&vm)?;
+impl PrivateControls {
+    fn new(vm: &Arc<Vm>) -> Result<Self> {
+        let mut upper = UpperTables::new(vm)?;
         let vectors = vm.allocate(PAGE)?;
         let mailbox = vm.allocate(PAGE)?;
+        write(&mailbox, 840, u64::from(vm.smccc));
         let length = offset(&raw const trames_engine_vectors_end) as usize;
         if length > PAGE {
             return Err(Error("EL1 adapter exceeds 4KiB".into()));
@@ -238,46 +159,108 @@ impl Executor {
             );
         }
         vectors.publish();
-        upper.pte(&vm, VECTOR, vectors.gpa() | NORMAL | (2 << 6) | UXN | 3)?;
-        upper.pte(&vm, MAILBOX, mailbox.gpa() | NORMAL | PXN | UXN | 3)?;
-        upper.pte(
-            &vm,
+        upper.map(vm, VECTOR, vectors.gpa() | NORMAL | (2 << 6) | UXN | 3)?;
+        upper.map(vm, MAILBOX, mailbox.gpa() | NORMAL | PXN | UXN | 3)?;
+        upper.map(
+            vm,
             DOORBELL,
             DOORBELL_GPA | (1 << 10) | (1 << 11) | (1 << 2) | PXN | UXN | 3,
         )?;
-        let id = vm.cpu_id()?;
-        let result = (|| {
-            let mut cpu = vm
-                .fd
-                .create_vcpu(id)
-                .map_err(|e| Error::context("create worker vCPU", e))?;
+        Ok(Self {
+            upper,
+            mailbox,
+            _vectors: vectors,
+            empty: vm.control_page()?,
+        })
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Event {
+    Mailbox,
+    Interrupted,
+    Lease,
+}
+
+pub(crate) struct Executor {
+    // Field order closes vCPU before private controls/canonical owners and VM.
+    pub(crate) cpu: std::mem::ManuallyDrop<VcpuFd>,
+    controls: Option<PrivateControls>,
+    current_space: Option<Arc<SharedSpace>>,
+    acked_tlb_gen: u64,
+    instruction_identity: Option<(u64, u64, u64)>,
+    healthy: bool,
+    pending_mmio: bool,
+    vm: Arc<Vm>,
+    id: u64,
+    run: *mut kvm_run,
+    interrupt: Arc<crate::deadline::Interrupt>,
+    timer: Timer,
+    assignment: bool,
+    budget: Option<(Instant, Deadline)>,
+    asid: u16,
+    invalidate: u64,
+    wait: Option<Arc<HardwareWait>>,
+    ready: bool,
+    stepping: bool,
+    #[cfg(test)]
+    mapping_inspections: usize,
+    #[cfg(test)]
+    write_frame_inspections: usize,
+    #[cfg(test)]
+    captures: std::cell::Cell<usize>,
+    run_calls: u64,
+    resume_resets: u64,
+    _local: PhantomData<Rc<()>>,
+}
+impl std::ops::Deref for Executor {
+    type Target = PrivateControls;
+    fn deref(&self) -> &Self::Target {
+        self.controls.as_ref().expect("live private CPU controls")
+    }
+}
+impl Executor {
+    pub fn new() -> Result<Self> {
+        let vm = Vm::shared()?;
+        let NativeCpu {
+            id,
+            mut cpu,
+            fresh,
+            controls,
+        } = vm.acquire_cpu()?;
+        let controls = match controls {
+            Some(c) => c,
+            None => PrivateControls::new(&vm)?,
+        };
+        if fresh {
             let mut target = kvm_vcpu_init::default();
             vm.fd
                 .get_preferred_target(&mut target)
                 .map_err(|e| Error::context("vCPU target", e))?;
             cpu.vcpu_init(&target)
                 .map_err(|e| Error::context("init worker vCPU", e))?;
+        }
+        let result = (|| {
             super::features::validate(&cpu)?;
             let asid_bits = match (get(&cpu, system_register(3, 0, 0, 7, 0))? >> 4) & 15 {
                 0 => 8,
                 2 => 16,
                 value => return Err(Error(format!("unsupported KVM ASID width {value}"))),
             };
-            let asid_count = if asid_bits == 16 {
-                CACHED_SPACES as u64
-            } else {
-                8
-            };
-            let asid_base = id * asid_count;
-            if asid_base + asid_count > 1u64 << asid_bits {
-                return Err(Error(format!("KVM {asid_bits}-bit ASID banks exhausted")));
+            // One lifetime ASID per native CPU, not a private per-mm LRU bank.
+            let asid = id + 1;
+            if asid >= 1u64 << asid_bits {
+                return Err(Error("KVM ASID capacity exhausted".into()));
             }
             set(
                 &cpu,
                 system_register(3, 0, 2, 0, 0),
-                tables.root.gpa() | (asid_base << 48),
+                controls.empty.physical_address() | (asid << 48),
             )?;
-            set(&cpu, system_register(3, 0, 2, 0, 1), upper.root.gpa())?;
+            set(
+                &cpu,
+                system_register(3, 0, 2, 0, 1),
+                controls.upper.root.gpa(),
+            )?;
             // 48-bit lower/upper VA, independent 4KiB granules, 40-bit IPA.
             set(
                 &cpu,
@@ -306,40 +289,19 @@ impl Executor {
             )?;
             set(&cpu, system_register(3, 0, 1, 0, 0), super::USER_SCTLR)?;
             let run = cpu.get_kvm_run() as *mut kvm_run;
-            Ok((cpu, run, asid_base as u16, asid_count as u16))
+            Ok((run, asid as u16))
         })();
-        let (cpu, run, asid_base, asid_count) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                vm.release_cpu(id);
-                return Err(e);
-            }
-        };
-        let interrupt = match crate::deadline::Interrupt::new() {
-            Ok(handle) => handle,
-            Err(error) => {
-                drop(cpu);
-                vm.release_cpu(id);
-                return Err(error);
-            }
-        };
-        let timer = match Timer::new() {
-            Ok(timer) => timer,
-            Err(error) => {
-                drop(cpu);
-                vm.release_cpu(id);
-                return Err(error);
-            }
-        };
+        let (run, asid) = result?;
+        let interrupt = crate::deadline::Interrupt::new()?;
+        let timer = Timer::new()?;
         Ok(Self {
             cpu: std::mem::ManuallyDrop::new(cpu),
-            tables,
-            _upper: upper,
-            mailbox,
-            _vectors: vectors,
-            pages: BTreeMap::new(),
-            blocks: BTreeMap::new(),
-            writes: Writes::default(),
+            controls: Some(controls),
+            current_space: None,
+            acked_tlb_gen: 0,
+            instruction_identity: None,
+            healthy: true,
+            pending_mmio: false,
             vm,
             id,
             run,
@@ -347,13 +309,7 @@ impl Executor {
             timer,
             assignment: false,
             budget: None,
-            memory_id: 0,
-            asid: asid_base,
-            asid_base,
-            asid_count,
-            spaces: BTreeMap::new(),
-            clock: 0,
-            version: None,
+            asid,
             invalidate: 3,
             wait: None,
             ready: false,
@@ -362,6 +318,8 @@ impl Executor {
             mapping_inspections: 0,
             #[cfg(test)]
             write_frame_inspections: 0,
+            #[cfg(test)]
+            captures: Default::default(),
             run_calls: 0,
             resume_resets: 0,
             _local: PhantomData,
@@ -394,12 +352,9 @@ impl Executor {
         self.wait.take()
     }
     pub fn mapped_bytes(&self) -> usize {
-        self.pages
-            .values()
-            .chain(self.spaces.values().flat_map(|s| s.pages.values()))
-            .filter(|page| page.owner.strong_count() != 0)
-            .count()
-            * PAGE
+        self.current_space
+            .as_ref()
+            .map_or(0, |s| s.tables.mapped_pages() * PAGE)
     }
     pub fn slot_count(&self) -> usize {
         self.vm.slot_count()
@@ -414,19 +369,23 @@ impl Executor {
         }
     }
     pub(crate) fn event(&mut self) -> Result<Event> {
-        if self.interrupt.take_request() {
-            unsafe {
-                (&raw mut (*self.run).immediate_exit).write_volatile(1);
-            }
+        if !self.healthy {
+            return Err(Error("quarantined ARM KVM CPU".into()));
         }
         self.ready = false;
         match self.raw_run() {
             Err(e) if e.raw_os_error() == Some(libc::EINTR) => return Ok(Event::Interrupted),
             Err(e) if e.raw_os_error() == Some(libc::EFAULT) => return Ok(Event::Lease),
-            Err(e) => return Err(Error::context("worker KVM_RUN", e)),
+            Err(e) => {
+                self.healthy = false;
+                return Err(Error::context("worker KVM_RUN", e));
+            }
             Ok(()) => {}
         }
         let reason = unsafe { (&raw const (*self.run).exit_reason).read_volatile() };
+        if reason == KVM_EXIT_MMIO {
+            self.pending_mmio = true;
+        }
         let valid = match reason {
             KVM_EXIT_HYPERCALL if self.vm.smccc => unsafe {
                 (&raw const (*self.run).__bindgen_anon_1.hypercall.nr).read_volatile() == FUNCTION
@@ -442,10 +401,12 @@ impl Executor {
             _ => false,
         };
         if !valid {
+            self.healthy = false;
             return Err(Error(format!("unexpected worker KVM exit {reason}")));
         }
         let m: Mailbox = read(&self.mailbox, 0);
         if m.complete != 1 || m.event == 3 {
+            self.healthy = false;
             return Err(Error(format!(
                 "private EL1 fault: event={} ESR={:#x} FAR={:#x}",
                 m.event, m.syndrome, m.address
@@ -456,19 +417,139 @@ impl Executor {
         // completed before the task can park/migrate. Keep that extra RUN only
         // on the compatibility transport, with immediate_exit preventing EL0.
         if !self.vm.smccc {
-            unsafe {
-                (&raw mut (*self.run).immediate_exit).write_volatile(1);
-            }
-            match self.raw_run() {
-                Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
-                other => return Err(Error(format!("KVM pending exit completion: {other:?}"))),
-            }
-            unsafe {
-                (&raw mut (*self.run).immediate_exit).write_volatile(0);
-            }
+            self.pending_mmio = true;
+            self.complete_mmio()?;
         }
         self.ready = true;
         Ok(Event::Mailbox)
+    }
+    fn complete_mmio(&mut self) -> Result<()> {
+        if !self.pending_mmio {
+            return Ok(());
+        }
+        unsafe {
+            (&raw mut (*self.run).immediate_exit).write_volatile(1);
+        }
+        let result = self.raw_run();
+        unsafe {
+            (&raw mut (*self.run).immediate_exit).write_volatile(0);
+        }
+        match result {
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
+                self.pending_mmio = false;
+                Ok(())
+            }
+            other => {
+                self.healthy = false;
+                Err(Error(format!("KVM pending MMIO completion: {other:?}")))
+            }
+        }
+    }
+    /// No user/mailbox bank is read. x0/x1 are the only assembly scratch regs;
+    /// SP_EL0 is untouched and SP_EL1 is the retained private mailbox throughout
+    /// this profile. Restoring exact PC/PSTATE also handles interrupted EL1 save.
+    fn flush_native(&mut self) -> Result<()> {
+        if !self.healthy || self.pending_mmio {
+            return Err(Error(
+                "ARM maintenance requires a complete stopped exit".into(),
+            ));
+        }
+        let result = (|| {
+            let pc = core_register(std::mem::offset_of!(kvm_regs, regs.pc));
+            let ps = core_register(std::mem::offset_of!(kvm_regs, regs.pstate));
+            let x0 = core_register(std::mem::offset_of!(kvm_regs, regs.regs));
+            let x1 = core_register(std::mem::offset_of!(kvm_regs, regs.regs) + 8);
+            let saved = [
+                get(&self.cpu, pc)?,
+                get(&self.cpu, ps)?,
+                get(&self.cpu, x0)?,
+                get(&self.cpu, x1)?,
+            ];
+            if !matches!(saved[1] & 15, 0 | 5) {
+                return Err(Error("maintenance outside EL0/EL1h profile".into()));
+            }
+            // Cold root changes have no assignment timer. Hot TLB requests
+            // retain the original arm and budget; never nest/replace its guard.
+            let _cold = if self.timer.is_active() {
+                None
+            } else {
+                Some(unsafe {
+                    self.timer.arm(
+                        &raw mut (*self.run).immediate_exit,
+                        Duration::from_millis(50),
+                    )
+                }?)
+            };
+            set(
+                &self.cpu,
+                pc,
+                VECTOR + offset(&raw const trames_engine_flush_begin),
+            )?;
+            set(&self.cpu, ps, 0x3c5)?;
+            let mut complete = false;
+            for _ in 0..16 {
+                unsafe {
+                    (&raw mut (*self.run).immediate_exit).write_volatile(0);
+                }
+                match self.raw_run() {
+                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                    Err(e) => return Err(Error::context("ARM native TLBI", e)),
+                    Ok(()) => {}
+                }
+                let reason = unsafe { (&raw const (*self.run).exit_reason).read_volatile() };
+                if reason == KVM_EXIT_INTR {
+                    continue;
+                }
+                let valid = if self.vm.smccc && reason == KVM_EXIT_HYPERCALL {
+                    unsafe {
+                        (&raw const (*self.run).__bindgen_anon_1.hypercall.nr).read_volatile()
+                            == FUNCTION
+                    }
+                } else if !self.vm.smccc && reason == KVM_EXIT_MMIO {
+                    self.pending_mmio = true;
+                    let m =
+                        unsafe { (&raw const (*self.run).__bindgen_anon_1.mmio).read_volatile() };
+                    m.phys_addr == DOORBELL_GPA
+                        && m.is_write == 1
+                        && m.len == 4
+                        && m.data[..4] == [1, 0, 0, 0]
+                } else {
+                    false
+                };
+                if !valid {
+                    return Err(Error(format!("unexpected ARM TLBI exit {reason}")));
+                }
+                // Complete STR while PC still names the private continuation;
+                // KVM must never advance the interrupted PC restored below.
+                self.complete_mmio()?;
+                let expected = VECTOR
+                    + offset(if self.vm.smccc {
+                        &raw const trames_engine_flush_hvc_return
+                    } else {
+                        &raw const trames_engine_flush_mmio_return
+                    });
+                if get(&self.cpu, pc)? != expected || get(&self.cpu, ps)? & 15 != 5 {
+                    return Err(Error("unauthenticated ARM TLBI continuation".into()));
+                }
+                complete = true;
+                break;
+            }
+            if !complete {
+                return Err(Error("ARM TLBI did not reach its bounded doorbell".into()));
+            }
+            set(&self.cpu, x0, saved[2])?;
+            set(&self.cpu, x1, saved[3])?;
+            set(&self.cpu, pc, saved[0])?;
+            set(&self.cpu, ps, saved[1])?;
+            unsafe {
+                (&raw mut (*self.run).immediate_exit).write_volatile(0);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.healthy = false;
+        }
+        result
     }
     fn start(&mut self, state: &Aarch64State) -> Result<()> {
         // Only a completed notification proves that the saved control bank is
@@ -481,6 +562,7 @@ impl Executor {
         } else {
             0
         };
+        let invalidate = std::mem::take(&mut self.invalidate);
         write(
             &self.mailbox,
             0,
@@ -488,7 +570,7 @@ impl Executor {
                 state: state.clone(),
                 transport: u64::from(self.vm.smccc),
                 context: u64::from(self.asid) << 48,
-                invalidate: std::mem::take(&mut self.invalidate),
+                invalidate,
                 fp_unchanged,
                 ..Default::default()
             },
@@ -532,217 +614,119 @@ impl Executor {
         )
     }
 
-    fn flags(info: HardwarePageInfo) -> u64 {
-        let mut f = NORMAL | PXN | 3 | (1 << 6);
-        if !info.writable {
-            f |= 1 << 7;
-        }
-        if !info.permissions.execute {
-            f |= UXN;
-        }
-        f
+    fn space(&self) -> &Arc<SharedSpace> {
+        self.current_space.as_ref().expect("prepared ARM mm")
+    }
+    fn select_root(&self, root: u64) -> Result<()> {
+        set(
+            &self.cpu,
+            system_register(3, 0, 2, 0, 0),
+            root | (u64::from(self.asid) << 48),
+        )
     }
     fn synchronize(&mut self, memory: &View) -> std::result::Result<(), super::EngineError> {
-        let id = memory.instruction_identity().0;
-        let version = memory.hardware_view_version();
-        if self.memory_id != id {
-            let next = match self.spaces.remove(&id) {
-                Some(space) => space,
-                None => {
-                    // Each worker owns a disjoint bank. Reuse never changes its
-                    // private mailbox/vector physical identity, so the restore
-                    // can read maintenance flags before invalidating that ASID.
-                    let asid = if self.memory_id == 0 {
-                        self.asid
-                    } else if let Some(asid) = (0..self.asid_count)
-                        .map(|i| self.asid_base + i)
-                        .find(|&asid| {
-                            asid != self.asid
-                                && !self.spaces.values().any(|space| space.asid == asid)
-                        })
-                    {
-                        asid
-                    } else {
-                        let oldest = *self
-                            .spaces
-                            .iter()
-                            .min_by_key(|(_, space)| space.used)
-                            .expect("ASID bank has inactive roots")
-                            .0;
-                        self.spaces.remove(&oldest).unwrap().asid
-                    };
-                    // A retired root may have used this ASID on any host CPU.
-                    // Architectural maintenance completes before any EL0 entry.
-                    self.invalidate |= 3;
-                    AddressSpace {
-                        version: None,
-                        tables: Tables::new(&self.vm)?,
-                        pages: BTreeMap::new(),
-                        blocks: BTreeMap::new(),
-                        writes: Writes::default(),
-                        asid,
-                        used: 0,
-                    }
-                }
-            };
-            set(
-                &self.cpu,
-                system_register(3, 0, 2, 0, 0),
-                next.tables.root.gpa() | (u64::from(next.asid) << 48),
-            )?;
-            self.clock = self.clock.wrapping_add(1);
-            let old = AddressSpace {
-                version: std::mem::replace(&mut self.version, next.version),
-                tables: std::mem::replace(&mut self.tables, next.tables),
-                pages: std::mem::replace(&mut self.pages, next.pages),
-                blocks: std::mem::replace(&mut self.blocks, next.blocks),
-                writes: std::mem::replace(&mut self.writes, next.writes),
-                asid: std::mem::replace(&mut self.asid, next.asid),
-                used: self.clock,
-            };
-            if self.memory_id != 0 {
-                self.spaces.insert(self.memory_id, old);
-            }
-            self.memory_id = id;
-            // Mapping/COW/source retirement advances Runtime's mapping token.
-            // Revalidate its journal below, including expired weak owners. An
-            // unchanged cached root still has the same canonical bindings;
-            // scanning every leaf here makes each task switch O(working set).
-            self.invalidate |= 1;
-            while self.spaces.len() + 1 > CACHED_SPACES
-                || self.pages.len()
-                    + self.blocks.len() * (BLOCK as usize / PAGE)
-                    + self
-                        .spaces
-                        .values()
-                        .map(|s| s.pages.len() + s.blocks.len() * (BLOCK as usize / PAGE))
-                        .sum::<usize>()
-                    > CACHED_PAGES
-            {
-                let Some((&oldest, _)) = self.spaces.iter().min_by_key(|(_, space)| space.used)
-                else {
-                    break;
-                };
-                self.spaces.remove(&oldest);
-            }
+        let instructions = memory.instruction_identity();
+        if self.instruction_identity != Some(instructions) {
+            self.invalidate |= 2; // original native IC IALLUIS before user restore
+            self.instruction_identity = Some(instructions);
         }
-        if self.version.map(|v| v.0) != Some(version.0) {
-            // A partial protection/unmap or COW/budget transition withdraws the
-            // whole optional block. Subsequent faults recover ordinary 4KiB
-            // leaves; no neighboring permission or storage is inferred.
-            let changed: Vec<_> = self
-                .blocks
-                .iter()
-                .filter_map(|(&va, old)| {
-                    let same = old
-                        .upgrade()
-                        .zip(memory.hardware_block_range(va))
-                        .is_some_and(|(old, now)| Arc::ptr_eq(&old, &now));
-                    (!same).then_some(va)
-                })
-                .collect();
-            for va in changed {
-                self.tables.block(&self.vm, va, 0)?;
-                self.blocks.remove(&va);
-                self.invalidate |= 1;
-            }
-            // Runtime's mapping journal covers permission, storage and code
-            // changes. Intersect its intervals with existing leaves rather than
-            // querying every mapped page after each small mmap/mprotect update.
-            // A new/retired root or expired history keeps the full revalidation.
-            let addresses: Vec<_> = if let Some(changes) = self
-                .version
-                .and_then(|v| memory.hardware_mapping_ranges(v.0))
-            {
-                let mut ranges: Vec<_> = changes.collect();
-                ranges.sort_unstable_by_key(|range| range.start);
-                let mut addresses = Vec::new();
-                let mut end = 0;
-                for range in ranges {
-                    let start = range.start.max(end);
-                    if start < range.end {
-                        addresses.extend(self.pages.range(start..range.end).map(|(&va, _)| va));
-                    }
-                    end = end.max(range.end);
-                }
-                addresses
-            } else {
-                self.pages.keys().copied().collect()
-            };
-            let changed: Vec<_> = addresses
-                .iter()
-                .copied()
-                .filter(|&va| {
-                    #[cfg(test)]
-                    {
-                        self.mapping_inspections += 1;
-                    }
-                    match memory.hardware_page_info(va) {
-                        Ok(info) => {
-                            let old = &self.pages[&va].info;
-                            self.pages[&va].owner.strong_count() == 0
-                                || info.storage_id != old.storage_id
-                                || info.writable != old.writable
-                                || info.permissions != old.permissions
-                                || info.backing_version != old.backing_version
-                                || info.instruction_revision != old.instruction_revision
-                        }
-                        Err(_) => true,
-                    }
-                })
-                .collect();
-            // Revoke old leaves before dropping their physical owners. Only this
-            // stopped worker can use its tables; TLBI precedes the next EL0 entry.
-            for va in changed {
-                self.tables.pte(&self.vm, va, 0)?;
-                self.pages.remove(&va);
-                self.writes.replace(va, None);
-                self.invalidate |= 1;
-            }
-            // Refresh existing provider/publication tokens and changed leaves.
-            // Unchanged private canonical RAM has no per-frame publication.
-            // Runtime journals publication membership/root-index changes too;
-            // expired history still supplies every cached address above.
-            let refresh: std::collections::BTreeSet<_> = addresses
-                .into_iter()
-                .chain(self.writes.addresses())
-                .collect();
-            let mut writes = Writes::default();
-            for va in refresh {
-                if self.pages.get(&va).is_some_and(|page| page.info.writable) {
-                    #[cfg(test)]
-                    {
-                        self.write_frame_inspections += 1;
-                    }
-                    writes.replace(va, Some(memory.hardware_write_frame(va)?));
-                }
-            }
-            self.writes = writes;
+        let space = memory
+            .execution_state::<SharedSpace>()
+            .ok_or_else(|| Error("missing prepared ARM KVM SharedSpace".into()))?;
+        #[cfg(test)]
+        let before = (
+            space.inspections.load(std::sync::atomic::Ordering::Relaxed),
+            space
+                .write_queries
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        space.ensure_prepared(memory)?;
+        #[cfg(test)]
+        {
+            self.mapping_inspections +=
+                space.inspections.load(std::sync::atomic::Ordering::Relaxed) - before.0;
+            self.write_frame_inspections += space
+                .write_queries
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before.1;
         }
-        if self.version != Some(version) {
-            // A joined epoch clears publication. Conservatively mark its live
-            // writable bindings before reentry, once per epoch, as HVF does.
-            self.writes.publish(memory)?;
+        if !Arc::ptr_eq(&space.vm, &self.vm) {
+            return Err(Error("ARM mm belongs to another VM".into()).into());
         }
-        self.version = Some(version);
+        if self
+            .current_space
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &space))
+        {
+            self.detach_space()?;
+            self.select_root(space.tables.root())?;
+            space.tlb.register(self.id as usize, &self.interrupt);
+            self.current_space = Some(space.clone());
+            let generation = space.tables.generation();
+            self.flush_native()?;
+            self.acked_tlb_gen = generation;
+            space.tlb.acknowledge(self.id as usize, generation);
+        }
+        self.service_shared()?;
         Ok(())
     }
-    fn fault(&mut self, memory: &View, m: &Mailbox) -> std::result::Result<(), super::EngineError> {
-        let ec = (m.syndrome >> 26) & 63;
-        if ec != 0x20 && ec != 0x24 {
-            return Err(super::EngineError::Trap {
-                syndrome: m.syndrome,
-                address: m.address,
-            });
+    fn detach_space(&mut self) -> Result<()> {
+        if self.current_space.is_none() {
+            return Ok(());
         }
-        if m.syndrome & 63 == 0x21 {
+        self.select_root(self.empty.physical_address())?;
+        self.flush_native()?;
+        if let Some(old) = self.current_space.take() {
+            old.tlb.unregister(self.id as usize);
+        }
+        Ok(())
+    }
+    fn service_shared(&mut self) -> Result<()> {
+        let requested = self.interrupt.requests.take_tlb();
+        let Some(space) = self.current_space.clone() else {
+            return Ok(());
+        };
+        space.check()?;
+        let generation = space.tables.generation();
+        if requested || generation != self.acked_tlb_gen {
+            if let Err(error) = self.flush_native() {
+                space.poison();
+                return Err(error);
+            }
+            self.acked_tlb_gen = generation;
+            space.tlb.acknowledge(self.id as usize, generation);
+        }
+        Ok(())
+    }
+    fn finish_mapping(&mut self, generation: u64) -> Result<()> {
+        if generation == 0 {
+            return self.service_shared();
+        }
+        let space = self.space().clone();
+        let peers = space.tlb.request_peers(self.id as usize, generation)?;
+        space
+            .tlb
+            .wait_peers(&peers, generation, || self.service_shared())?;
+        self.service_shared()?;
+        unsafe {
+            space.tables.reclaim(generation);
+        }
+        Ok(())
+    }
+    fn fault(
+        &mut self,
+        memory: &mut View,
+        m: &Mailbox,
+    ) -> std::result::Result<(), super::EngineError> {
+        let ec = (m.syndrome >> 26) & 63;
+        let status = m.syndrome & 63;
+        if status == 0x21 {
             return Err(MemoryError::Alignment(m.address).into());
         }
-        let status = m.syndrome & 63;
         if status <= 3 {
             return Err(MemoryError::AddressRange(m.address).into());
         }
-        if !(4..=15).contains(&status) {
+        if (ec != 0x20 && ec != 0x24) || !(4..=15).contains(&status) {
             return Err(super::EngineError::Trap {
                 syndrome: m.syndrome,
                 address: m.address,
@@ -755,90 +739,80 @@ impl Executor {
         } else {
             Access::Read
         };
-        let va = m.address & 0x0000_ffff_ffff_f000;
-        if access != Access::Execute && memory.hardware_ranges_enabled() {
-            // SAFETY: the existing admission proves an entire uniform private
-            // RW anonymous extent with canonical demand-zero physical storage.
-            unsafe { memory.export_hardware_range(va, || self.vm.range()) }?;
-        }
-        // Range admission must precede the ordinary operand check: that check
-        // materializes a standalone page, which permanently excludes admitting
-        // a canonical native extent over the same bytes. Admission itself
-        // validates the complete uniform RW VMA without reaching its pages.
-        memory.check(m.address, 1, access)?;
-        let base = va & !(BLOCK - 1);
-        if access != Access::Execute && self.pages.range(base..base + BLOCK).next().is_none() {
-            if let Some(range) = memory.hardware_block_range(base) {
-                let physical = range.physical_address();
-                if physical & (BLOCK - 1) == 0 {
-                    // Only an existing canonical private, uniform RW extent
-                    // without per-page COW/accounting obligations qualifies.
-                    // A block allocates no guest pages and touches no bytes.
-                    memory.mark_hardware_private_writes();
-                    self.tables.block(
-                        &self.vm,
-                        base,
-                        physical | NORMAL | PXN | UXN | 1 | (1 << 6),
-                    )?;
-                    self.blocks.insert(base, Arc::downgrade(&range));
-                    self.invalidate |= 1;
-                    return Ok(());
-                }
-            }
-        }
-        if self.blocks.remove(&base).is_some() {
-            self.tables.block(&self.vm, base, 0)?;
-            self.invalidate |= 1;
-        }
-        self.map_page(memory, va, access)?;
-        Ok(())
+        self.map_page(memory, m.address, access)
     }
     fn map_page(
         &mut self,
-        memory: &View,
-        va: u64,
+        memory: &mut View,
+        address: u64,
         access: Access,
     ) -> std::result::Result<(), super::EngineError> {
-        let vm = &self.vm;
-        let (owner, info) = unsafe {
-            memory.export_hardware_page_with_mapping(
-                va,
-                access,
-                |bytes| vm.page(bytes),
-                |mapping| vm.import(mapping),
-            )
-        }?;
-        if !info.permissions.read {
-            return Err(MemoryError::Permission {
-                address: va,
-                access: Access::Read,
+        if access == Access::Execute {
+            self.invalidate |= 2;
+        }
+        // Apply user TBI0 only. Stripping bits55:48 would alias a private
+        // TTBR1 fault to a populated last-user-page shard before Memory.check.
+        let address = address & 0x00ff_ffff_ffff_ffff;
+        if address >= <trames_execution::Aarch64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
+            return Err(MemoryError::AddressRange(address).into());
+        }
+        let va = address & !4095;
+        loop {
+            let space = self.space().clone();
+            let mapped = memory.with_mapping_read(|memory| {
+                let mut chunk = space.tables.lock(va);
+                if let Some(generation) = chunk.pending() {
+                    return Ok(Map::Flush(generation));
+                }
+                if chunk.satisfies(va, access) {
+                    return Ok(Map::Present);
+                }
+                if access != Access::Execute && memory.hardware_ranges_enabled() {
+                    if let Some(range) =
+                        unsafe { memory.export_hardware_range(va, || self.vm.range()) }?
+                    {
+                        let mapped = chunk
+                            .map_2m(va & !(BLOCK - 1), range, || self.vm.control_page())
+                            .map_err(|e| Error::context("ARM block admission", e))?;
+                        chunk.set_version(memory.hardware_mapping_chunk_version(va));
+                        memory.mark_hardware_private_writes();
+                        return Ok(mapped);
+                    }
+                }
+                memory.check(address, 1, access)?;
+                let (owner, info) = unsafe {
+                    memory.export_hardware_page_with_mapping(
+                        va,
+                        access,
+                        |bytes| self.vm.page(bytes),
+                        |mapping| self.vm.import(mapping),
+                    )
+                }?;
+                if info.permissions.execute {
+                    self.vm
+                        .publish_code(owner.physical_address(), owner.pointer())?;
+                    self.invalidate |= 2;
+                }
+                let token = info
+                    .writable
+                    .then(|| memory.hardware_write_frame(va))
+                    .transpose()?;
+                space.record_write(va, token);
+                let mapped = chunk
+                    .map_4k(va, owner, info, || self.vm.control_page())
+                    .map_err(|e| Error::context("ARM page admission", e))?;
+                chunk.set_version(memory.hardware_mapping_chunk_version(va));
+                Ok::<_, super::EngineError>(mapped)
+            })?;
+            match mapped {
+                Map::Flush(generation) => self.finish_mapping(generation)?,
+                Map::Installed | Map::Present => return self.service_shared().map_err(Into::into),
             }
-            .into());
         }
-        if info.permissions.execute {
-            self.vm
-                .publish_code(owner.physical_address(), owner.pointer())?;
-        }
-        let write = info
-            .writable
-            .then(|| memory.hardware_write_frame(va))
-            .transpose()?;
-        self.tables
-            .pte(&self.vm, va, owner.physical_address() | Self::flags(info))?;
-        self.writes.replace(va, write);
-        // The cold export already publishes a newly writable binding before
-        // any direct hardware store; later short SVCs need no page walk.
-        self.pages.insert(
-            va,
-            Page {
-                owner: Arc::downgrade(&owner),
-                info,
-            },
-        );
-        self.invalidate |= if info.permissions.execute { 3 } else { 1 };
-        Ok(())
     }
     fn capture_el0(&self) -> Result<Aarch64State> {
+        #[cfg(test)]
+        self.captures.set(self.captures.get() + 1);
         let mut state = Aarch64State::default();
         for (i, r) in state.registers.iter_mut().enumerate() {
             *r = get(&self.cpu, core_register(i * 8))?;
@@ -963,6 +937,10 @@ impl Executor {
         quantum: Duration,
     ) -> std::result::Result<ExecutionExit, super::EngineError> {
         self.wait = None;
+        if !self.healthy {
+            return Err(Error("quarantined ARM KVM CPU".into()).into());
+        }
+        memory.refresh_mappings();
         let stepping = state.nzcv & (1 << 21) != 0;
         if state.tpidr2_el0 != 0 {
             return Err(Error("SME context is not supported by KVM baseline".into()).into());
@@ -1001,14 +979,36 @@ impl Executor {
                 )
             }?);
         }
-        if self.interrupt.take_request() {
-            unsafe {
-                (&raw mut (*self.run).immediate_exit).write_volatile(1);
-            }
-        }
         let mut lease_retry = None;
+        let interrupt = self.interrupt.clone();
         let result = (|| loop {
-            let event = self.event()?;
+            unsafe {
+                (&raw mut (*self.run).immediate_exit).write_volatile(0);
+            }
+            self.service_shared()?;
+            let cancelled = interrupt.take_request() || Instant::now() >= end;
+            let event = if cancelled {
+                Event::Interrupted
+            } else if let Some(running) = interrupt.requests.enter() {
+                let event = self.event();
+                drop(running);
+                self.space().tlb.notify();
+                event?
+            } else {
+                continue;
+            };
+            unsafe {
+                (&raw mut (*self.run).immediate_exit).write_volatile(0);
+            }
+            if matches!(event, Event::Interrupted)
+                && !cancelled
+                && Instant::now() < end
+                && interrupt.requests.peek() == trames_execution::run_request::TLB
+            {
+                self.service_shared()?;
+                memory.refresh_mappings();
+                continue;
+            }
             let mailbox = match event {
                 Event::Mailbox => {
                     let m: Mailbox = read(&self.mailbox, 0);
@@ -1091,6 +1091,7 @@ impl Executor {
                 }?);
             }
         })();
+        self.space().publish(memory)?;
         // EC=0 includes the original native HLT. Retain provisionally until
         // Cpu classifies the instruction/profile; every other outcome discards
         // the guard before returning to Session. No guest instruction is changed.
@@ -1105,17 +1106,67 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.finish_assignment();
+        let reusable = self.healthy && self.detach_space().is_ok();
         self.interrupt.retire();
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut self.cpu);
+        // An unusable FD/id/ASID is permanently quarantined, never reentered.
+        // Its kernel CPU is inactive before any old mm/control owner is freed.
+        if reusable {
+            let cpu = unsafe { std::mem::ManuallyDrop::take(&mut self.cpu) };
+            self.vm.return_cpu(NativeCpu {
+                id: self.id,
+                cpu,
+                fresh: false,
+                controls: self.controls.take(),
+            });
+        } else {
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.cpu);
+            }
         }
-        self.vm.release_cpu(self.id);
+        if let Some(old) = self.current_space.take() {
+            old.tlb.unregister(self.id as usize);
+        }
     }
 }
 
 #[cfg(test)]
 mod hardware_checkpoints {
     use super::*;
+    trait PrepareShared {
+        fn prepare_shared(&mut self) -> std::result::Result<(), MemoryError>;
+    }
+    impl PrepareShared for trames_memory::Memory {
+        fn prepare_shared(&mut self) -> std::result::Result<(), MemoryError> {
+            SharedSpace::prepare(self, &mut trames_memory::parallel::Registry::default())
+        }
+    }
+    struct IndividualBinding {
+        owner: std::sync::Weak<dyn HardwareStorage>,
+        info: trames_memory::HardwarePageInfo,
+    }
+    impl Executor {
+        // A transient snapshot of explicit 4KiB metadata in the actual shared
+        // mm. This is not a retained per-worker translation cache.
+        fn individual_bindings(&self) -> BTreeMap<u64, IndividualBinding> {
+            self.space()
+                .tables
+                .bindings()
+                .into_iter()
+                .filter_map(|(va, b)| {
+                    b.info.map(|info| {
+                        (
+                            va,
+                            IndividualBinding {
+                                owner: Arc::downgrade(&b.owner),
+                                info,
+                            },
+                        )
+                    })
+                })
+                .collect()
+        }
+    }
+
     #[test]
     #[ignore = "requires real ARM64 KVM"]
     fn completed_mailbox_skips_only_unchanged_fp_controls() {
@@ -1131,7 +1182,7 @@ mod hardware_checkpoints {
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
         let mut registry = Registry::default();
         registry.use_hardware();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let mut e = Executor::new().unwrap();
@@ -1202,7 +1253,7 @@ mod hardware_checkpoints {
         memory
             .protect(0x10000, PAGE as u64, Permissions::RX)
             .unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1240,7 +1291,7 @@ mod hardware_checkpoints {
                 Permissions::RW,
             )
             .unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1252,9 +1303,9 @@ mod hardware_checkpoints {
             address,
             ..Default::default()
         };
-        executor.fault(&view, &fault(BASE, true)).unwrap();
-        assert_eq!(executor.blocks.len(), 1);
-        assert!(executor.pages.is_empty());
+        executor.fault(&mut view, &fault(BASE, true)).unwrap();
+        assert!(executor.space().tables.binding(BASE).unwrap().1);
+        assert!(executor.individual_bindings().is_empty());
         assert!(view.hardware_block_range(BASE).is_some());
         drop(view);
         let protected = BASE + 8 * PAGE as u64;
@@ -1264,20 +1315,28 @@ mod hardware_checkpoints {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         executor.synchronize(&view).unwrap();
-        assert!(!executor.pages.contains_key(&protected));
-        assert!(executor.blocks.is_empty());
+        assert!(!executor.individual_bindings().contains_key(&protected));
+        assert!(!executor.space().tables.binding(BASE).unwrap().1);
         assert!(view.hardware_block_range(BASE).is_none());
-        assert!(executor.fault(&view, &fault(protected, true)).is_err());
-        executor.fault(&view, &fault(protected, false)).unwrap();
-        assert!(!executor.pages[&protected].info.writable);
+        assert!(executor.fault(&mut view, &fault(protected, true)).is_err());
+        executor.fault(&mut view, &fault(protected, false)).unwrap();
+        assert!(!executor.individual_bindings()[&protected].info.writable);
         executor
-            .fault(&view, &fault(protected - PAGE as u64, true))
+            .fault(&mut view, &fault(protected - PAGE as u64, true))
             .unwrap();
         executor
-            .fault(&view, &fault(protected + PAGE as u64, true))
+            .fault(&mut view, &fault(protected + PAGE as u64, true))
             .unwrap();
-        assert!(executor.pages[&(protected - PAGE as u64)].info.writable);
-        assert!(executor.pages[&(protected + PAGE as u64)].info.writable);
+        assert!(executor
+            .space()
+            .tables
+            .lock(protected - PAGE as u64)
+            .satisfies(protected - PAGE as u64, Access::Write));
+        assert!(executor
+            .space()
+            .tables
+            .lock(protected + PAGE as u64)
+            .satisfies(protected + PAGE as u64, Access::Write));
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
@@ -1298,7 +1357,7 @@ mod hardware_checkpoints {
         parent.protect(CODE, PAGE as u64, Permissions::RX).unwrap();
         // A previous fork must not disable fresh canonical extents forever.
         let older_child = parent.clone();
-        parent.prepare_hardware().unwrap();
+        parent.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut executor = Executor::new().unwrap();
@@ -1308,7 +1367,7 @@ mod hardware_checkpoints {
         executor.synchronize(&view).unwrap();
         executor
             .fault(
-                &view,
+                &mut view,
                 &Mailbox {
                     syndrome: (0x24 << 26) | (1 << 6) | 4,
                     address: BASE,
@@ -1316,7 +1375,7 @@ mod hardware_checkpoints {
                 },
             )
             .unwrap();
-        assert_eq!(executor.blocks.len(), 1);
+        assert!(executor.space().tables.binding(BASE).unwrap().1);
         assert_eq!(
             view.hardware_block_range(BASE).unwrap().resident_bytes(),
             0,
@@ -1336,7 +1395,7 @@ mod hardware_checkpoints {
             ExitReason::Syscall
         );
         assert!(
-            !executor.pages.contains_key(&target),
+            !executor.individual_bindings().contains_key(&target),
             "the far page was written through the block"
         );
         drop(view);
@@ -1372,7 +1431,7 @@ mod hardware_checkpoints {
         memory
             .map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1382,7 +1441,7 @@ mod hardware_checkpoints {
         for index in 0..COUNT {
             executor
                 .fault(
-                    &view,
+                    &mut view,
                     &Mailbox {
                         syndrome: (0x24 << 26) | (1 << 6) | 4,
                         address: BASE + index as u64 * PAGE as u64,
@@ -1392,9 +1451,12 @@ mod hardware_checkpoints {
                 .unwrap();
         }
         executor.synchronize(&view).unwrap();
-        assert_eq!(executor.pages.len(), COUNT);
-        assert!(executor.pages.values().all(|p| p.info.writable));
-        assert!(executor.writes.is_empty());
+        assert_eq!(executor.individual_bindings().len(), COUNT);
+        assert!(executor
+            .individual_bindings()
+            .values()
+            .all(|p| p.info.writable));
+        assert!(!executor.space().has_writes());
         drop(view);
         memory.protect(BASE, PAGE as u64, Permissions::R).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1402,8 +1464,8 @@ mod hardware_checkpoints {
         let before = executor.write_frame_inspections;
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.write_frame_inspections - before, 0);
-        assert_eq!(executor.pages.len(), COUNT - 1);
-        assert!(!executor.pages.contains_key(&BASE));
+        assert_eq!(executor.individual_bindings().len(), COUNT - 1);
+        assert!(!executor.individual_bindings().contains_key(&BASE));
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
@@ -1427,7 +1489,7 @@ mod hardware_checkpoints {
                 Permissions::RW,
             )
             .unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1483,7 +1545,7 @@ mod hardware_checkpoints {
         memory
             .map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1493,7 +1555,7 @@ mod hardware_checkpoints {
         for index in 0..COUNT {
             executor
                 .fault(
-                    &view,
+                    &mut view,
                     &Mailbox {
                         syndrome: (0x24 << 26) | 4,
                         address: BASE + index as u64 * PAGE as u64,
@@ -1503,7 +1565,7 @@ mod hardware_checkpoints {
                 .unwrap();
         }
         executor.synchronize(&view).unwrap();
-        assert_eq!(executor.pages.len(), COUNT);
+        assert_eq!(executor.individual_bindings().len(), COUNT);
         drop(view);
         memory.protect(BASE, PAGE as u64, Permissions::R).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1512,10 +1574,10 @@ mod hardware_checkpoints {
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.mapping_inspections - before, 1);
         assert!(
-            !executor.pages.contains_key(&BASE),
+            !executor.individual_bindings().contains_key(&BASE),
             "old writable leaf must be revoked"
         );
-        assert_eq!(executor.pages.len(), COUNT - 1);
+        assert_eq!(executor.individual_bindings().len(), COUNT - 1);
         drop(view);
         memory.unmap(BASE + PAGE as u64, PAGE as u64).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1523,8 +1585,10 @@ mod hardware_checkpoints {
         let before = executor.mapping_inspections;
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.mapping_inspections - before, 1);
-        assert!(!executor.pages.contains_key(&(BASE + PAGE as u64)));
-        assert_eq!(executor.pages.len(), COUNT - 2);
+        assert!(!executor
+            .individual_bindings()
+            .contains_key(&(BASE + PAGE as u64)));
+        assert_eq!(executor.individual_bindings().len(), COUNT - 2);
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
@@ -1533,10 +1597,10 @@ mod hardware_checkpoints {
         const BASE: u64 = 0x200000;
         let mut a = Memory::default();
         a.map(BASE, 128 * PAGE as u64, Permissions::RW).unwrap();
-        a.prepare_hardware().unwrap();
+        a.prepare_shared().unwrap();
         let mut b = Memory::default();
         b.map(BASE, PAGE as u64, Permissions::RW).unwrap();
-        b.prepare_hardware().unwrap();
+        b.prepare_shared().unwrap();
         let mut ar = trames_memory::parallel::Registry::default();
         ar.use_hardware();
         let mut br = trames_memory::parallel::Registry::default();
@@ -1550,7 +1614,7 @@ mod hardware_checkpoints {
         for index in 0..128 {
             executor
                 .fault(
-                    &av,
+                    &mut av,
                     &Mailbox {
                         syndrome: (0x24 << 26) | 4,
                         address: BASE + index * PAGE as u64,
@@ -1568,7 +1632,7 @@ mod hardware_checkpoints {
             0,
             "unchanged cached roots must not re-query every physical binding"
         );
-        assert_eq!(executor.pages.len(), 128);
+        assert_eq!(executor.individual_bindings().len(), 128);
         executor.synchronize(&bv).unwrap();
         drop(av);
         a.protect(BASE, PAGE as u64, Permissions::R).unwrap();
@@ -1577,8 +1641,8 @@ mod hardware_checkpoints {
         let before = executor.mapping_inspections;
         executor.synchronize(&av).unwrap();
         assert_eq!(executor.mapping_inspections - before, 1);
-        assert!(!executor.pages.contains_key(&BASE));
-        assert_eq!(executor.pages.len(), 127);
+        assert!(!executor.individual_bindings().contains_key(&BASE));
+        assert_eq!(executor.individual_bindings().len(), 127);
         executor.synchronize(&bv).unwrap();
         drop(av);
         a.discard(BASE + PAGE as u64, PAGE as u64).unwrap();
@@ -1588,10 +1652,12 @@ mod hardware_checkpoints {
         av.enable_hardware();
         executor.synchronize(&av).unwrap();
         assert!(
-            !executor.pages.contains_key(&(BASE + PAGE as u64)),
+            !executor
+                .individual_bindings()
+                .contains_key(&(BASE + PAGE as u64)),
             "inactive discard/replacement must withdraw the old physical leaf"
         );
-        assert_eq!(executor.pages.len(), 126);
+        assert_eq!(executor.individual_bindings().len(), 126);
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
@@ -1602,11 +1668,11 @@ mod hardware_checkpoints {
         let mut a = Memory::default();
         a.map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
-        a.prepare_hardware().unwrap();
+        a.prepare_shared().unwrap();
         let mut b = Memory::default();
         b.map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
-        b.prepare_hardware().unwrap();
+        b.prepare_shared().unwrap();
         let mut ar = trames_memory::parallel::Registry::default();
         ar.use_hardware();
         let mut br = trames_memory::parallel::Registry::default();
@@ -1616,7 +1682,7 @@ mod hardware_checkpoints {
         let mut bv = b.parallel_view(&mut br).unwrap();
         bv.enable_hardware();
         let mut executor = Executor::new().unwrap();
-        for view in [&av, &bv] {
+        for view in [&mut av, &mut bv] {
             executor.synchronize(view).unwrap();
             for index in 0..COUNT {
                 executor
@@ -1630,14 +1696,14 @@ mod hardware_checkpoints {
                     )
                     .unwrap();
             }
-            assert_eq!(executor.pages.len(), COUNT);
+            assert_eq!(executor.individual_bindings().len(), COUNT);
         }
         for _ in 0..3 {
-            for view in [&av, &bv] {
+            for view in [&mut av, &mut bv] {
                 let before = executor.mapping_inspections;
                 executor.synchronize(view).unwrap();
                 assert_eq!(
-                    executor.pages.len(),
+                    executor.individual_bindings().len(),
                     COUNT,
                     "live root was evicted by its peer"
                 );
@@ -1657,7 +1723,7 @@ mod hardware_checkpoints {
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let mut executor = Executor::new().unwrap();
@@ -1732,7 +1798,7 @@ mod hardware_checkpoints {
                 .unwrap();
         }
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1821,7 +1887,7 @@ mod hardware_checkpoints {
             memory
                 .write_array(0x20000, (i as u64 + 41).to_le_bytes())
                 .unwrap();
-            memory.prepare_hardware().unwrap();
+            memory.prepare_shared().unwrap();
         }
         let mut executors = [Executor::new().unwrap(), Executor::new().unwrap()];
         let mut views = memories
@@ -1876,7 +1942,7 @@ mod hardware_checkpoints {
                 .unwrap();
         }
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1935,7 +2001,7 @@ mod hardware_checkpoints {
             .protect(0x10000, PAGE as u64, Permissions::RX)
             .unwrap();
         memory.map(0x20000, PAGE as u64, Permissions::RW).unwrap();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -1960,14 +2026,18 @@ mod hardware_checkpoints {
         state.pc = 0x10000;
         executor.synchronize(&view).unwrap();
         executor.start(&state).unwrap();
-        // Force a kick before the first restore instruction, when the pending
-        // TLBI belongs to the mailbox rather than the host's flags.
+        // synchronize already performed the real TLBI. Stopping the following
+        // restore must not resurrect the old writable translation, regardless
+        // of whether a mailbox flag still exists.
+        let generation = executor.space().tables.generation();
+        assert_ne!(generation, 0);
+        assert_eq!(executor.acked_tlb_gen, generation);
         unsafe {
             (&raw mut (*executor.run).immediate_exit).write_volatile(1);
         }
         assert!(matches!(executor.event().unwrap(), Event::Interrupted));
         assert!(executor.checkpoint(&mut state).unwrap().is_none());
-        assert_ne!(executor.invalidate & 1, 0);
+        assert_eq!(executor.acked_tlb_gen, generation);
         assert!(matches!(
             executor.run(&mut state, &mut view, quantum),
             Err(crate::aarch64::EngineError::Memory(
@@ -1997,7 +2067,7 @@ mod hardware_checkpoints {
             .unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
-        memory.prepare_hardware().unwrap();
+        memory.prepare_shared().unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let mut executor = Executor::new().unwrap();
@@ -2049,8 +2119,8 @@ mod hardware_checkpoints {
         other.write_array(0x20000, 2u64.to_le_bytes()).unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
-        original.prepare_hardware().unwrap();
-        other.prepare_hardware().unwrap();
+        original.prepare_shared().unwrap();
+        other.prepare_shared().unwrap();
         let mut first = original.parallel_view(&mut registry).unwrap();
         let mut second = other.parallel_view(&mut registry).unwrap();
         first.enable_hardware();
@@ -2063,11 +2133,11 @@ mod hardware_checkpoints {
         let quantum = Duration::from_millis(100);
         executor.run(&mut state, &mut first, quantum).unwrap();
         let first_context = get(&executor.cpu, system_register(3, 0, 2, 0, 0)).unwrap() >> 48;
-        let shared = executor.pages[&0x10000].info.storage_id;
+        let shared = executor.individual_bindings()[&0x10000].info.storage_id;
         // Force one data mapping exactly as the real data-abort admission path.
         executor
             .fault(
-                &first,
+                &mut first,
                 &Mailbox {
                     syndrome: (0x24 << 26) | 4,
                     address: 0x20000,
@@ -2075,19 +2145,19 @@ mod hardware_checkpoints {
                 },
             )
             .unwrap();
-        let private = executor.pages[&0x20000].info.storage_id;
+        let private = executor.individual_bindings()[&0x20000].info.storage_id;
         executor.synchronize(&second).unwrap();
         let second_context = get(&executor.cpu, system_register(3, 0, 2, 0, 0)).unwrap() >> 48;
-        assert_ne!(
+        assert_eq!(
             first_context, second_context,
-            "cached roots require distinct translation contexts"
+            "one lifetime ASID is reused only after actual root-switch TLBI"
         );
-        assert!(executor.pages.is_empty());
+        assert!(executor.individual_bindings().is_empty());
         state.pc = 0x10000;
         executor.run(&mut state, &mut second, quantum).unwrap();
         executor
             .fault(
-                &second,
+                &mut second,
                 &Mailbox {
                     syndrome: (0x24 << 26) | 4,
                     address: 0x20000,
@@ -2095,7 +2165,10 @@ mod hardware_checkpoints {
                 },
             )
             .unwrap();
-        assert_ne!(executor.pages[&0x20000].info.storage_id, private);
+        assert_ne!(
+            executor.individual_bindings()[&0x20000].info.storage_id,
+            private
+        );
         let runs = executor.run_calls;
         for _ in 0..8 {
             executor.synchronize(&first).unwrap();
@@ -2103,8 +2176,14 @@ mod hardware_checkpoints {
                 get(&executor.cpu, system_register(3, 0, 2, 0, 0)).unwrap() >> 48,
                 first_context
             );
-            assert_eq!(executor.pages[&0x10000].info.storage_id, shared);
-            assert_eq!(executor.pages[&0x20000].info.storage_id, private);
+            assert_eq!(
+                executor.individual_bindings()[&0x10000].info.storage_id,
+                shared
+            );
+            assert_eq!(
+                executor.individual_bindings()[&0x20000].info.storage_id,
+                private
+            );
             state.pc = 0x10000;
             executor.run(&mut state, &mut first, quantum).unwrap();
             state.pc = 0x10000;
@@ -2112,29 +2191,35 @@ mod hardware_checkpoints {
         }
         assert_eq!(
             executor.run_calls - runs,
-            if executor.vm.smccc { 16 } else { 32 }
+            if executor.vm.smccc { 48 } else { 96 }
         );
         drop(first);
         original.unmap(0x20000, 4096).unwrap();
         let mut changed = original.parallel_view(&mut registry).unwrap();
         changed.enable_hardware();
         executor.synchronize(&changed).unwrap();
-        assert!(!executor.pages.contains_key(&0x20000));
-        assert_eq!(executor.pages[&0x10000].info.storage_id, shared);
+        assert!(!executor.individual_bindings().contains_key(&0x20000));
+        assert_eq!(
+            executor.individual_bindings()[&0x10000].info.storage_id,
+            shared
+        );
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
-    fn address_space_cache_is_bounded_and_does_not_retain_retired_guest_pages() {
+    fn retired_mm_owner_is_released_after_root_detach_without_a_worker_lru() {
         use trames_memory::{Memory, Permissions};
         let mut executor = Executor::new().unwrap();
-        for _ in 0..CACHED_SPACES + 4 {
+        let mut previous: Option<std::sync::Weak<dyn HardwareStorage>> = None;
+        let upper = executor.upper.root.gpa();
+        let asid = executor.asid;
+        for _ in 0..68 {
             let mut memory = Memory::default();
             memory.map(0x10000, 4096, Permissions::RW).unwrap();
             memory
                 .write_array(0x10000, 0xd4000001u32.to_le_bytes())
                 .unwrap();
             memory.protect(0x10000, 4096, Permissions::RX).unwrap();
-            memory.prepare_hardware().unwrap();
+            memory.prepare_shared().unwrap();
             let mut registry = trames_memory::parallel::Registry::default();
             registry.use_hardware();
             let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -2149,47 +2234,64 @@ mod hardware_checkpoints {
                     Duration::from_millis(100),
                 )
                 .unwrap();
-            let owner = executor.pages[&0x10000].owner.clone();
-            let contexts = std::iter::once(executor.asid)
-                .chain(executor.spaces.values().map(|space| space.asid))
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(contexts.len(), executor.spaces.len() + 1);
-            assert!(contexts
-                .iter()
-                .all(|&asid| u32::from(asid) >= u32::from(executor.asid_base)
-                    && u32::from(asid)
-                        < u32::from(executor.asid_base) + u32::from(executor.asid_count)));
-            assert!(owner.upgrade().is_some());
-            assert!(executor.spaces.len() < CACHED_SPACES);
+            assert_eq!(upper, executor.upper.root.gpa());
+            assert_eq!(asid, executor.asid);
+            if let Some(old) = previous.take() {
+                assert!(
+                    old.upgrade().is_none(),
+                    "detached mm is not cached in a worker"
+                );
+            }
+            previous = Some(executor.individual_bindings()[&0x10000].owner.clone());
             drop(view);
             drop(memory);
             drop(registry);
             assert!(
-                owner.upgrade().is_none(),
-                "inactive roots cannot pin guest RAM"
+                previous.as_ref().unwrap().upgrade().is_some(),
+                "installed root retains its exact owner"
             );
         }
-        assert_eq!(
-            executor.spaces.len(),
-            CACHED_SPACES.min(executor.asid_count as usize) - 1
+        drop(executor);
+        assert!(
+            previous.unwrap().upgrade().is_none(),
+            "CPU detaches before releasing its final mm"
         );
     }
 
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
     fn sparse_table_retirement_releases_empty_subtrees() {
-        let vm = Vm::shared().unwrap();
-        let mut tables = Tables::new(&vm).unwrap();
-        let leaf = vm.allocate(PAGE).unwrap();
-        for va in [0x1000, 0x7fff_1234_5000, 0x1234_5678_9000] {
-            tables.pte(&vm, va, leaf.gpa() | NORMAL | 3).unwrap();
+        use trames_memory::{
+            parallel::{AnonymousEdit, Registry},
+            Memory, Permissions,
+        };
+        let mut memory = Memory::default();
+        let addresses = [0x1000, 0x7fff_1234_5000, 0x1234_5678_9000];
+        for va in addresses {
+            memory.map(va, PAGE as u64, Permissions::RW).unwrap();
         }
-        assert_eq!(tables.children.len(), 9);
-        for va in [0x1000, 0x7fff_1234_5000, 0x1234_5678_9000] {
-            tables.pte(&vm, va, 0).unwrap();
+        memory.prepare_shared().unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let mut executor = Executor::new().unwrap();
+        executor.synchronize(&view).unwrap();
+        for va in addresses {
+            executor.map_page(&mut view, va, Access::Write).unwrap();
         }
-        assert!(tables.children.is_empty());
-        assert!((0..512).all(|i| read::<u64>(&tables.root, i * 8) == 0));
+        let space = executor.space().clone();
+        assert_eq!(space.tables.mapped_pages(), 3);
+        for va in addresses {
+            memory
+                .edit_anonymous_live(va, PAGE as u64, AnonymousEdit::Unmap)
+                .unwrap()
+                .unwrap();
+        }
+        view.refresh_mappings();
+        executor.service_shared().unwrap();
+        assert_eq!(space.tables.mapped_pages(), 0);
+        assert_eq!(space.tables.retired_count(), 0);
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
@@ -2228,18 +2330,26 @@ mod hardware_checkpoints {
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
     fn hardware_step_can_pause_inside_a_real_partial_el1_save() {
         let mut executor = Executor::new().unwrap();
-        let code = executor.vm.allocate(PAGE).unwrap();
-        // Original SVC; loop. Direct private test setup installs only this RX page.
-        write(&code, 0, 0xd4000001u32);
-        write(&code, 4, 0x14000000u32);
-        code.publish();
+        use trames_memory::{parallel::Registry, Memory, Permissions};
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE as u64, Permissions::RW).unwrap();
+        memory
+            .write_array(0x10000, 0xd4000001u32.to_le_bytes())
+            .unwrap();
+        memory
+            .write_array(0x10004, 0x14000000u32.to_le_bytes())
+            .unwrap();
+        memory
+            .protect(0x10000, PAGE as u64, Permissions::RX)
+            .unwrap();
+        memory.prepare_shared().unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        executor.synchronize(&view).unwrap();
         executor
-            .tables
-            .pte(
-                &executor.vm,
-                0x10000,
-                code.gpa() | NORMAL | PXN | (3 << 6) | 3,
-            )
+            .map_page(&mut view, 0x10000, Access::Execute)
             .unwrap();
         let expected = Aarch64State {
             registers: std::array::from_fn(|i| 0x1000 + i as u64),
@@ -2304,5 +2414,284 @@ mod hardware_checkpoints {
         let mut expected = expected;
         expected.pc += 4;
         assert_eq!(state, expected);
+    }
+    fn loop_memory() -> (trames_memory::Memory, trames_memory::parallel::Registry) {
+        let mut memory = trames_memory::Memory::new(trames_memory::ADDRESS_LIMIT as usize);
+        memory
+            .map(0x10000, PAGE as u64, trames_memory::Permissions::RW)
+            .unwrap();
+        memory
+            .write_array(0x10000, 0x14000000u32.to_le_bytes())
+            .unwrap();
+        memory
+            .protect(0x10000, PAGE as u64, trames_memory::Permissions::RX)
+            .unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
+        (memory, registry)
+    }
+    fn canaries(worker: usize) -> Aarch64State {
+        Aarch64State {
+            registers: std::array::from_fn(|i| 0x1234_0000 + ((worker as u64) << 8) + i as u64),
+            vectors: std::array::from_fn(|i| {
+                (0xaabb_ccdd_1122_3344u128 << 64) | ((worker as u128) << 8) | i as u128
+            }),
+            pc: 0x10000,
+            sp: 0x7fff_0000,
+            nzcv: 0xa0000000,
+            tpidr_el0: 0x12345678,
+            fpcr: 1 << 22,
+            fpsr: 1,
+            ..Default::default()
+        }
+    }
+    #[test]
+    #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
+    fn pure_tlbi_preserves_all_registers_at_el0_and_each_partial_el1_position() {
+        let (mut memory, mut registry) = loop_memory();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let mut e = Executor::new().unwrap();
+        let mut state = canaries(0);
+        assert_eq!(
+            e.run(&mut state, &mut view, Duration::from_millis(5))
+                .unwrap()
+                .reason,
+            ExitReason::Yield
+        );
+        let before = e.capture_el0().unwrap();
+        e.flush_native().unwrap();
+        assert_eq!(
+            e.capture_el0().unwrap(),
+            before,
+            "actual EL0 bank survives pure TLBI"
+        );
+        let pc = core_register(std::mem::offset_of!(kvm_regs, regs.pc));
+        let ps = core_register(std::mem::offset_of!(kvm_regs, regs.pstate));
+        let sp1 = core_register(std::mem::offset_of!(kvm_regs, sp_el1));
+        for position in (offset(&raw const trames_engine_resume)
+            ..offset(&raw const trames_engine_hvc_return))
+            .step_by(4)
+        {
+            set(&e.cpu, pc, VECTOR + position).unwrap();
+            set(&e.cpu, ps, 0xa000_03c5).unwrap();
+            set(&e.cpu, core_register(0), 0xdead_0000 + position).unwrap();
+            set(&e.cpu, core_register(8), 0xbeef_0000 + position).unwrap();
+            let before = e.capture_el0().unwrap();
+            let stack = get(&e.cpu, sp1).unwrap();
+            e.flush_native().unwrap();
+            assert_eq!(get(&e.cpu, ps).unwrap(), 0xa000_03c5);
+            assert_eq!(get(&e.cpu, sp1).unwrap(), stack);
+            assert_eq!(
+                e.capture_el0().unwrap(),
+                before,
+                "partial EL1 PC +{position:#x}"
+            );
+            assert!(
+                !e.pending_mmio,
+                "emulated STR completed before interrupted PC restoration"
+            );
+        }
+    }
+    #[test]
+    #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
+    fn twelve_native_peers_keep_the_entire_bank_through_96_live_bbm_edits() {
+        use std::sync::{mpsc, Barrier};
+        use trames_memory::parallel::AnonymousEdit;
+        const LIVE: u64 = 0x200000;
+        let (mut memory, mut registry) = loop_memory();
+        memory
+            .map(LIVE, BLOCK, trames_memory::Permissions::RW)
+            .unwrap();
+        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let space = view.execution_state::<SharedSpace>().unwrap();
+        let mut controller = Executor::new().unwrap();
+        controller.synchronize(&view).unwrap();
+        let barrier = Arc::new(Barrier::new(13));
+        let (send, receive) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..12 {
+                let mut view = view.clone();
+                let barrier = barrier.clone();
+                let send = send.clone();
+                workers.push(scope.spawn(move || {
+                    let mut e = Executor::new().unwrap();
+                    let mut state = canaries(worker);
+                    assert_eq!(
+                        e.run(&mut state, &mut view, Duration::from_millis(5))
+                            .unwrap()
+                            .reason,
+                        ExitReason::Yield
+                    );
+                    let expected = state.clone();
+                    let captures = e.captures.get();
+                    let upper = e.upper.root.gpa();
+                    let lower = e.space().tables.root();
+                    send.send(e.interrupt.clone()).unwrap();
+                    barrier.wait();
+                    assert_eq!(
+                        e.run(&mut state, &mut view, Duration::from_secs(10))
+                            .unwrap()
+                            .reason,
+                        ExitReason::Yield
+                    );
+                    assert_eq!(
+                        e.captures.get() - captures,
+                        1,
+                        "only final scheduler exit exports the EL0 bank"
+                    );
+                    assert_eq!(
+                        state, expected,
+                        "31 GPR/32 SIMD/NZCV/FPCR/FPSR/TLS canaries"
+                    );
+                    assert_eq!(upper, e.upper.root.gpa());
+                    assert_eq!(lower, e.space().tables.root());
+                    (
+                        upper,
+                        lower,
+                        e.interrupt
+                            .tlb_kicks
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                }));
+            }
+            let interrupts: Vec<_> = (0..12).map(|_| receive.recv().unwrap()).collect();
+            barrier.wait();
+            for round in 0..96 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !interrupts.iter().all(|cpu| cpu.requests.running()) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                let address = LIVE + (round / 3) * 65536;
+                let length = if round & 1 == 0 { PAGE as u64 } else { 65536 };
+                controller
+                    .map_page(&mut view, address, Access::Write)
+                    .unwrap();
+                let before = space.tables.generation();
+                memory
+                    .edit_anonymous_live(
+                        address,
+                        length,
+                        match round % 3 {
+                            0 => AnonymousEdit::Discard,
+                            1 => AnonymousEdit::Protect(trames_memory::Permissions::R),
+                            _ => AnonymousEdit::Unmap,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(space.tables.generation() > before);
+                if round % 3 == 1 {
+                    memory
+                        .edit_anonymous_live(
+                            address,
+                            length,
+                            AnonymousEdit::Protect(trames_memory::Permissions::RW),
+                        )
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            for cpu in interrupts {
+                trames_execution::ExecutionInterrupt::request_exit(&*cpu);
+            }
+            let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|r| r.0)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                12
+            );
+            assert!(results.iter().all(|r| r.1 == space.tables.root()));
+            assert!(results.iter().map(|r| r.2).sum::<usize>() > 0);
+        });
+        assert_eq!(space.tables.retired_count(), 0);
+    }
+    #[test]
+    #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
+    fn pooled_fd_retains_its_private_upper_controls_for_its_native_lifetime() {
+        let (mut memory, mut registry) = loop_memory();
+        let mut expected = None;
+        for _ in 0..128 {
+            let mut e = Executor::new().unwrap();
+            let identity = (e.id, e.upper.root.gpa(), e._vectors.gpa(), e.mailbox.gpa());
+            assert_eq!(*expected.get_or_insert(identity), identity);
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            let mut state = canaries(0);
+            assert_eq!(
+                e.run(&mut state, &mut view, Duration::from_millis(2))
+                    .unwrap()
+                    .reason,
+                ExitReason::Yield
+            );
+        }
+    }
+    #[test]
+    #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
+    fn no_present_arm_leaf_means_no_native_kick_or_tlbi_generation() {
+        use trames_memory::parallel::AnonymousEdit;
+        const LIVE: u64 = 0x200000;
+        let (mut memory, mut registry) = loop_memory();
+        memory
+            .map(LIVE, BLOCK, trames_memory::Permissions::RW)
+            .unwrap();
+        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let space = view.execution_state::<SharedSpace>().unwrap();
+        let interrupt = crate::deadline::Interrupt::new().unwrap();
+        space.tlb.register(63, &interrupt);
+        let _running = interrupt.requests.enter().unwrap();
+        let generation = space.tables.generation();
+        view.write_array(LIVE, 17u64.to_le_bytes()).unwrap();
+        memory
+            .edit_anonymous_live(LIVE, PAGE as u64, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
+        view.refresh_mappings();
+        assert_eq!(view.read_array::<8>(LIVE).unwrap(), [0; 8]);
+        memory
+            .edit_anonymous_live(LIVE, PAGE as u64, AnonymousEdit::Unmap)
+            .unwrap()
+            .unwrap();
+        view.refresh_mappings();
+        assert_eq!(view.read_array::<8>(LIVE), Err(MemoryError::Unmapped(LIVE)));
+        assert_eq!(space.tables.generation(), generation);
+        assert_eq!(
+            interrupt
+                .tlb_kicks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+    #[test]
+    #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
+    fn a_private_upper_fault_cannot_hit_a_populated_last_user_shard() {
+        use trames_memory::{parallel::Registry, Memory, Permissions};
+        let lower = VECTOR & 0x0000_ffff_ffff_f000;
+        let mut memory = Memory::default();
+        memory.map(lower, PAGE as u64, Permissions::RX).unwrap();
+        let mut registry = Registry::default();
+        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let mut e = Executor::new().unwrap();
+        e.synchronize(&view).unwrap();
+        e.map_page(&mut view, lower, Access::Execute).unwrap();
+        assert!(e
+            .space()
+            .tables
+            .lock(lower)
+            .satisfies(lower, Access::Execute));
+        assert!(matches!(e.map_page(&mut view,VECTOR,Access::Execute),
+            Err(super::super::EngineError::Memory(MemoryError::AddressRange(address)))
+            if address == VECTOR & 0x00ff_ffff_ffff_ffff));
     }
 }

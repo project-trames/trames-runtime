@@ -1096,6 +1096,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "serde",
+ "trames-aarch64",
  "trames-accel",
  "trames-distro",
  "trames-elf",

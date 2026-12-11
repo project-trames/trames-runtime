@@ -210,9 +210,73 @@ not recycled. FD/control pool allocations contain Weak<Vm>, so they cannot
 keep the owning Rust VM alive cyclically. Walker pages are separate zeroed
 control allocations, never guest anonymous memory or Rust byte slices.
 
-ARM KVM still uses its old lower tables at this checkpoint. It must reuse the
+At the Stage2 checkpoint ARM KVM still used its old lower tables. It had to reuse the
 common ARM tables, preserve its private upper controls and execute real EL1
 TLBI with authenticated, fully completed SMCCC/MMIO exits before joining this
 concurrent mapping protocol. No ARM hardware execution is claimed here.
 [Stage2 evidence and unmet latency targets](../validation/kvm-v6-stage2-20261211.md)
 separate correctness, performance and hardware coverage.
+
+## KVM aarch64 shared TTBR0 and native maintenance — Stage 3
+
+The ARM KVM executor now uses the same `trames-aarch64::shared_tables::Tables`
+as HVF. One original mm owns its TTBR0 root, 64 mapping shards, BBM retirement,
+TlbDomain and HardwareWrites. The old per-worker lower tables, 32-root LRU and
+131072 weak-page cache are removed. A small private upper-table constructor
+only maps immutable vectors, mailbox and doorbell; it implements no guest
+mapping policy. Normal entry compares preparation and instruction identities,
+without enumerating mappings. Diagnostic binding snapshots serve tests only.
+
+Admission takes the original mapping read gate before the relevant shard. It
+checks a pending BBM/duplicate binding, tries a 2MiB range before materializing
+4KiB backing, and registers publication membership before a writable PTE.
+User TBI0 normalization preserves bits55:48 and rejects addresses outside the
+ABI before the duplicate check. A private upper fault cannot alias a user PTE.
+Admission releases both locks before servicing/waiting for native invalidation.
+No-Present edits create no TLB generation or kick. Complex mappings keep joined
+preparation and the existing original-Memory fallback.
+
+BBM Break clears the old descriptor and retains its backing/control owners.
+Active native peers execute `dsb ishst; tlbi aside1is; dsb ish; isb` before ACK.
+Stopped peers retain a mandatory Requests TLB bit before any next user entry.
+Only that quorum permits common-table Make and retirement. The pure handler
+keeps its View and existing deadline; it neither exports the complete user bank
+nor returns to the scheduler's mm queues. Software scopes independently consume
+their mapping epochs. There is no new collector, timer or reclamation thread.
+
+Unlike amd64's kernel entry barrier, ARM maintenance actually executes trusted
+EL1 instructions. The private entry performs TLBI **before any mailbox load**.
+It clobbers only x0/x1; the host saves/restores those two registers and exact
+PC/PSTATE using scalar ONE_REG ioctls. SP_EL0, SP_EL1, ELR_EL1, SPSR_EL1 and the
+remaining GPR/SIMD/FP/TLS bank remain unchanged. SP_EL1 names the same private
+mailbox throughout both original monitor and maintenance code. A matching exit
+must authenticate its transport payload and exact privileged continuation PC.
+SMCCC forwarding has no pending userspace completion callback. MMIO's pending
+STR is completed with immediate_exit **before** restoring the interrupted PC,
+so KVM cannot advance a restored user/partial-save PC. Errors quarantine the
+native CPU; no failed flush authorizes later user entry.
+
+An mm switch selects a retained empty TTBR0, executes actual TLBI for the CPU's
+lifetime ASID, unregisters and drops the old space, then selects/registers the
+new shared root and flushes before user entry. ASID is native CPU id+1, fitting
+even 8-bit ASIDs within the existing 64-slot domain. A pooled stopped FD retains
+its exact private upper root, vector, mailbox and empty root for its entire
+native lifetime. Reusing an FD never frees/rebuilds the instruction page needed
+to reach its next TLBI. These controls contain only Weak<Vm> through allocation
+ownership; the VM pool has no strong cycle. Failed FDs/IDs/ASIDs are never reused
+and close before their old mm/control owners are released.
+
+Executable publication retains the exact canonical HardwareStorage owner and
+host alias through DC CVAU/IC IVAU. The shared reconciliation result owns that
+storage until publication finishes, including imported mappings. Native IC
+IALLUIS remains tied to actual instruction identity/execute faults; ordinary
+pure TLB maintenance does not acquire an instruction-cache flush or code scan.
+HVF uses the same owner-retaining publication result through its existing
+machine publisher.
+
+Kernel references: [separate core SP/SP_EL1 registers](https://github.com/torvalds/linux/blob/v6.14/arch/arm64/kvm/guest.c#L139),
+[SMCCC userspace forwarding](https://github.com/torvalds/linux/blob/v6.14/arch/arm64/kvm/hypercalls.c#L243),
+[MMIO completion before immediate-exit admission](https://github.com/torvalds/linux/blob/v6.14/arch/arm64/kvm/arm.c#L1110).
+These source/assembly proofs and Apple hardware regressions do **not** replace
+Linux ARM KVM hardware validation. See [the Stage3 coverage and outstanding
+gates](../validation/kvm-v6-stage3-20261211.md).

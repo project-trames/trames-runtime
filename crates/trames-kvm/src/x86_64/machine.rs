@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Thread-affine KVM CPU, Runtime monitor/tables and complete baseline contexts.
 use crate::{
-    storage::{Allocation, Vm, PAGE},
+    storage::{Allocation, NativeCpu, Vm, PAGE},
     Error, Result,
 };
 use kvm_bindings::*;
@@ -200,7 +200,7 @@ impl Machine {
             .kvm
             .get_vcpu_mmap_size()
             .map_err(|e| Error::context("KVM run mapping size", e))?;
-        let (id, mut cpu, fresh) = vm.acquire_cpu()?;
+        let NativeCpu { id, mut cpu, fresh } = vm.acquire_cpu()?;
         let result = (|| {
             if fresh {
                 cpu.set_cpuid2(&super::features::baseline(&vm.kvm)?)
@@ -693,6 +693,10 @@ impl Drop for Machine {
             return;
         }
         let cpu = unsafe { ManuallyDrop::take(&mut self.cpu) };
-        self.vm.return_cpu(self.id, cpu);
+        self.vm.return_cpu(NativeCpu {
+            id: self.id,
+            cpu,
+            fresh: false,
+        });
     }
 }

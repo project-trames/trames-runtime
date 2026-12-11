@@ -335,8 +335,15 @@ impl trames_engine::Cpu for Cpu {
         memory: &mut Memory,
         registry: &mut Registry,
     ) -> Result<(), MemoryError> {
-        registry.use_hardware();
-        memory.prepare_hardware()
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            crate::aarch64::space::SharedSpace::prepare(memory, registry)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            registry.use_hardware();
+            memory.prepare_hardware()
+        }
     }
     fn prepare_hardware_view(view: &mut View) {
         view.enable_hardware();

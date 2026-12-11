@@ -23,6 +23,7 @@ kvm-ioctls = "=0.25.1"
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 trames-accel = { path = "../trames-accel" }
+trames-aarch64 = { path = "../trames-aarch64" }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 trames-x86_64 = { path = "../trames-x86_64" }

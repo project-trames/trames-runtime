@@ -187,12 +187,29 @@ pub enum Map {
     Present,
     Flush(u64),
 }
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct SyncStats {
     pub examined: usize,
     pub changed: usize,
     pub chunks: usize,
-    pub code: Vec<u64>,
+    pub code: Vec<Arc<dyn HardwareStorage>>,
+}
+impl std::fmt::Debug for SyncStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncStats")
+            .field("examined", &self.examined)
+            .field("changed", &self.changed)
+            .field("chunks", &self.chunks)
+            .field("code_pages", &self.code.len())
+            .finish()
+    }
+}
+/// Retained metadata-only diagnostic snapshot, never a guest byte borrow.
+pub struct Binding {
+    pub owner: Arc<dyn HardwareStorage>,
+    pub physical: u64,
+    pub large: bool,
+    pub info: Option<HardwarePageInfo>,
 }
 pub struct Guard<'a, P: TablePage> {
     tables: &'a Tables<P>,
@@ -461,7 +478,7 @@ impl<P: TablePage> Tables<P> {
                                                 || old.backing_version != info.backing_version
                                         })
                                     {
-                                        stats.code.push(old.physical());
+                                        stats.code.push(storage);
                                     }
                                     old.info = Some(info);
                                     continue;
@@ -503,14 +520,75 @@ impl<P: TablePage> Tables<P> {
     }
     /// Diagnostic snapshot of one mapping; not used by native entry.
     pub fn binding(&self, va: u64) -> Option<(u64, bool)> {
+        self.binding_details(va).map(|b| (b.physical, b.large))
+    }
+    pub fn binding_details(&self, va: u64) -> Option<Binding> {
         let g = self.lock(va);
         let c = g.shard.chunks.get(&g.key)?;
         match c.mapping.as_ref()? {
-            Mapping::Large(p) => Some((p.physical_address() + (va & (BLOCK - 1)), true)),
-            Mapping::Small { leaves, .. } => leaves[((va >> 12) & 511) as usize]
-                .as_ref()
-                .map(|l| (l.physical(), false)),
+            Mapping::Large(p) => Some(Binding {
+                owner: p.clone(),
+                physical: p.physical_address() + (va & (BLOCK - 1)),
+                large: true,
+                info: None,
+            }),
+            Mapping::Small { leaves, .. } => {
+                let leaf = leaves[((va >> 12) & 511) as usize].as_ref()?;
+                let owner: Arc<dyn HardwareStorage> = match &leaf.backing {
+                    Backing::Page(p) => p.clone(),
+                    Backing::Range(p, _) => p.clone(),
+                };
+                Some(Binding {
+                    owner,
+                    physical: leaf.physical(),
+                    large: false,
+                    info: leaf.info,
+                })
+            }
         }
+    }
+    /// Sparse diagnostic enumeration. Backends do not call it on execution,
+    /// admission, publication or mapping-edit paths.
+    pub fn bindings(&self) -> Vec<(u64, Binding)> {
+        let mut result = Vec::new();
+        for shard in &self.shards {
+            let shard = shard.lock();
+            for (&key, chunk) in &shard.chunks {
+                match &chunk.mapping {
+                    Some(Mapping::Large(p)) => result.push((
+                        key << 21,
+                        Binding {
+                            owner: p.clone(),
+                            physical: p.physical_address(),
+                            large: true,
+                            info: None,
+                        },
+                    )),
+                    Some(Mapping::Small { leaves, .. }) => {
+                        for (i, leaf) in leaves.iter().enumerate() {
+                            let Some(leaf) = leaf else {
+                                continue;
+                            };
+                            let owner: Arc<dyn HardwareStorage> = match &leaf.backing {
+                                Backing::Page(p) => p.clone(),
+                                Backing::Range(p, _) => p.clone(),
+                            };
+                            result.push((
+                                (key << 21) + i as u64 * PAGE,
+                                Binding {
+                                    owner,
+                                    physical: leaf.physical(),
+                                    large: false,
+                                    info: leaf.info,
+                                },
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        result
     }
     /// Diagnostic count of generation-retained mapping owners.
     pub fn retired_count(&self) -> usize {
@@ -1184,5 +1262,64 @@ mod tests {
         }
         reclaim(&t, generation);
         assert!(t.lock(0x5000).satisfies(0x5000, Access::Write));
+    }
+    #[test]
+    fn code_publication_retains_the_canonical_host_owner_after_table_retirement() {
+        use trames_memory::{parallel::Registry, Memory};
+        let p = Pool::new();
+        let t = Tables::new(|| p.page()).unwrap();
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x10000, 0x14000000u32.to_le_bytes())
+            .unwrap();
+        memory.protect(0x10000, PAGE, Permissions::RX).unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let (owner, info) = unsafe {
+            view.export_hardware_page(0x10000, Access::Execute, |bytes| {
+                let ram = Ram::new(0x10000000, PAGE as usize);
+                if let Some(bytes) = bytes {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ram.pointer(), bytes.len());
+                }
+                Ok(ram as Arc<dyn HardwareStorage>)
+            })
+        }
+        .unwrap();
+        let weak = Arc::downgrade(&owner);
+        let pointer = owner.pointer();
+        t.lock(0x10000)
+            .map_4k(0x10000, owner, info, || p.page())
+            .unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.protect(0x10000, PAGE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x10000, 0xd503201fu32.to_le_bytes())
+            .unwrap();
+        memory.protect(0x10000, PAGE, Permissions::RX).unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let stats = t.synchronize(&view, None, || p.page()).unwrap();
+        assert_eq!(stats.code.len(), 1);
+        assert_eq!(stats.code[0].pointer(), pointer);
+        let generation = t
+            .invalidate(0..Aarch64Abi::ADDRESS_LIMIT, || p.page())
+            .unwrap();
+        reclaim(&t, generation);
+        drop(view);
+        drop(memory);
+        drop(registry);
+        assert!(
+            weak.upgrade().is_some(),
+            "publication keeps the exact host alias alive"
+        );
+        assert_eq!(unsafe { pointer.cast::<u32>().read() }, 0xd503201f);
+        drop(stats);
+        assert!(weak.upgrade().is_none());
     }
 }

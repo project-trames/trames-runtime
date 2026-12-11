@@ -14,6 +14,8 @@ pub(crate) mod engine;
 pub(crate) mod features;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod machine;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod space;
 mod tables;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) use machine::probe;

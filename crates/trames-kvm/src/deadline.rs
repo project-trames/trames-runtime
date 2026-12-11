@@ -140,6 +140,10 @@ impl Timer {
             _thread_affine: PhantomData,
         })
     }
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn is_active(&self) -> bool {
+        ACTIVE.with(|active| active.get().is_some_and(|value| value.token == self.token))
+    }
     /// # Safety
     /// This timer and immediate_exit outlive the returned guard on the creator
     /// thread. The mapping stays stationary/writable and has no Rust reference
