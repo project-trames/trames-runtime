@@ -2040,8 +2040,10 @@ impl FileWork {
                     && (self.console_wait().is_some()
                         || self.waiting()
                         || self.target.as_ref().is_some_and(|target| {
-                            matches!(self.command, FileCommand::Read { offset: None, .. })
-                                && target.position_command(&self.command)
+                            // Another accepted I/O can reserve f_pos after
+                            // the optimistic position_busy probe above.
+                            // Its internal EAGAIN parks seeks and writes too.
+                            target.position_command(&self.command)
                         }))
                 {
                     return FileOutcome::Waiting(self);

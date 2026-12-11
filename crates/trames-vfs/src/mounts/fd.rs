@@ -372,6 +372,12 @@ impl Vfs {
             b"cgroup2" => Kind::Cgroup,
             b"mqueue" => Kind::Mqueue,
             b"devpts" => Kind::Devpts,
+            b"fusectl" => {
+                if !self.credentials.has_cap(capabilities::SYS_ADMIN) {
+                    return Err(Errno(1));
+                }
+                Kind::FuseControl
+            }
             b"overlay" => Kind::Overlay,
             _ => return Err(Errno(19)),
         };
@@ -783,6 +789,11 @@ impl Vfs {
                     .extend(self.mount_parameters(ctx.kind, key)?);
             }
             (6..=8, None, None) => {
+                if ctx.kind == Kind::FuseControl
+                    && !self.credentials.has_cap(capabilities::SYS_ADMIN)
+                {
+                    return Err(Errno(1));
+                }
                 if !self
                     .credentials
                     .has_ns_cap(&ctx.owner, capabilities::SYS_ADMIN)
@@ -859,6 +870,11 @@ impl Vfs {
                     }
                     Kind::Mqueue => {
                         let fs = ctx.ipc.mqueue_filesystem()?;
+                        let root = fs.borrow().paths[b"/".as_slice()].clone();
+                        (fs, root, b"/".to_vec())
+                    }
+                    Kind::FuseControl => {
+                        let fs = self.pseudo.borrow().fuse_control.filesystem()?;
                         let root = fs.borrow().paths[b"/".as_slice()].clone();
                         (fs, root, b"/".to_vec())
                     }
@@ -972,7 +988,12 @@ impl Vfs {
             } else {
                 0
             };
-        let local = attrs;
+        let local = attrs
+            | if ctx.kind == Kind::FuseControl {
+                MS_NOSUID | MS_NODEV | MS_NOEXEC
+            } else {
+                0
+            };
         let locked = self.visible_pseudo_flags(root.kind, local)?;
         root.inherited.store(locked, Ordering::Relaxed);
         root.flags.set(local);
@@ -1458,6 +1479,39 @@ mod tests {
         v.close(fd).unwrap();
         v.unshare_user().unwrap();
         assert_eq!(check_layer_owner(&mount, &v.credentials), Err(Errno(1)));
+    }
+    #[test]
+    fn fusectl_fd_mount_uses_the_original_control_filesystem_and_mount_flags() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, Default::default());
+        v.mkdir_at(AT_FDCWD, b"/control", 0o755).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/legacy", 0o755).unwrap();
+        let ctx = v.fsopen(b"fusectl", 1).unwrap();
+        assert_eq!(
+            v.fsconfigure(ctx, 1, Some(b"unsupported"), Some(b"1")),
+            Err(Errno(22))
+        );
+        v.fsconfigure(ctx, 1, Some(b"source"), Some(b"fusectl"))
+            .unwrap();
+        v.fsconfigure(ctx, 6, None, None).unwrap();
+        let tree = v.fsmount(ctx, 1, 0).unwrap();
+        v.move_mount_fd(tree as i32, b"", AT_FDCWD, b"/control", 4)
+            .unwrap();
+        v.mount(Some(b"fusectl"), b"/legacy", Some(b"fusectl"), 0, None)
+            .unwrap();
+        let modern = v.mount_location(b"/control", true).unwrap();
+        let legacy = v.mount_location(b"/legacy", true).unwrap();
+        let modern = modern.mount.unwrap();
+        let legacy = legacy.mount.unwrap();
+        assert!(Arc::ptr_eq(
+            &modern.fs.borrow().paths[b"/".as_slice()],
+            &legacy.fs.borrow().paths[b"/".as_slice()]
+        ));
+        let required = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+        assert_eq!(modern.flags.get() & required, required);
+        assert_eq!(modern.kind, Kind::FuseControl);
+        v.close(tree).unwrap();
+        v.close(ctx).unwrap();
     }
     #[test]
     fn sysfs_write_mount_state_is_separate_from_attribute_permissions() {
