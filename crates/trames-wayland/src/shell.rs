@@ -341,6 +341,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, SurfaceKey> for State {
         };
         match request {
             xdg_toplevel::Request::Destroy => {
+                if let Some(decoration) = &s.decoration {
+                    decoration.post_error(2u32, "decoration must be destroyed before its toplevel");
+                    return;
+                }
                 s.top = None;
             }
             xdg_toplevel::Request::SetTitle { title } => {

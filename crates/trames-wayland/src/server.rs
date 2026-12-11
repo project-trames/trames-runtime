@@ -49,6 +49,7 @@ enum Command {
     PopupBounds(u64, i32, i32, u32, u32),
     Mode(u64, WindowMode),
     ManageWindows,
+    ServerDecorations(bool),
     ConfigureWindow(u64, u32, u32, WindowState, u64),
     Close(u64),
     Presented(u64, u64, u32),
@@ -120,6 +121,10 @@ impl Drop for Control {
 #[derive(Clone)]
 pub struct Server(Arc<Control>);
 impl Server {
+    /// Select server-side decorations only when the embedding supplies native chrome.
+    pub fn server_side_decorations(&self, enabled: bool) -> io::Result<()> {
+        self.0.send(Command::ServerDecorations(enabled))
+    }
     /// Paired with Xwayland's -wm descriptor by the guest launcher. The VFS
     /// supplies credentials; the native XWM never opens a guest path itself.
     pub fn connect_xwm(&self, pid: u32, uid: u32, gid: u32) -> io::Result<UnixStream> {
@@ -401,6 +406,7 @@ fn run(
                 Command::PopupBounds(id, x, y, w, h) => compositor.popup_bounds(id, x, y, w, h),
                 Command::Mode(id, mode) => compositor.set_mode(id, mode),
                 Command::ManageWindows => compositor.manage_windows(),
+                Command::ServerDecorations(enabled) => compositor.server_side_decorations(enabled),
                 Command::ConfigureWindow(id, w, h, state, request) => {
                     compositor.configure_window(id, w, h, state, request)
                 }

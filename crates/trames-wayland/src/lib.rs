@@ -6,6 +6,7 @@ use std::{io, sync::Arc};
 use trames_platform::unix_net::UnixStream;
 use wayland_server::{backend::ClientData, Display, Resource};
 mod android;
+mod decoration;
 mod frame;
 mod gpu;
 mod icon;
@@ -65,6 +66,7 @@ struct State {
     revision: u64,
     viewport: (u32, u32),
     native_windows: bool,
+    server_decorations: bool,
     outputs: output::Outputs,
     monitors: monitors::Monitors,
     seat: input::Seat,
@@ -84,6 +86,7 @@ impl Default for State {
             revision: 0,
             viewport: (1024, 768),
             native_windows: false,
+            server_decorations: false,
             outputs: Default::default(),
             monitors: Default::default(),
             seat: Default::default(),
