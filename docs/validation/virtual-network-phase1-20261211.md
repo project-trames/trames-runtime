@@ -250,3 +250,14 @@ Real WinUI network create/select, port edit, TOML preview, validated save and
 network deletion also pass. Exact TOML restoration and stopped Dev state are
 verified again afterward; the independent Stable installation exception above
 is preserved explicitly.
+
+UDP interpretation: `status=ok` means the measurement completed; it does **not**
+mean zero UDP loss. These are unpaced saturation tests against bounded receive
+queues. For 60,000-byte UDP, median loss is Mac host 63.98% / shared Fabric 56.10%
+/ cross-process Wire 0.037%; Linux 79.06% / 19.26% / 0.307%; Windows 44.22% /
+41.05% / 0.088%, respectively. Other flood cases also retain their nonzero loss
+(up to 89.61% median for Windows four-flow shared-Fabric 1,400-byte UDP). Native
+host loopback loses datagrams too; these figures are offered-load/queue baselines,
+not evidence of reliable UDP delivery. All actually received bytes are verified;
+TCP equality is exact. The paced real-guest 64-record 60,000-byte round-trip
+acceptance completes every record on NAT and internal bridges.
