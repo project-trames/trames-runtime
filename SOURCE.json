@@ -15,5 +15,11 @@
       "crates/trames-vulkan"
     ],
     "description": "Reuse the existing process kernel behind a statically dispatched task/engine boundary; retain backend-independent native and Vulkan services in the common repository."
+  },
+  "aarch64_shared_tables_migration": {
+    "source_repository": "https://github.com/project-trames/trames-mac",
+    "source_commit": "6e3a87ef108500f81a69afbdcfa1b8f691d69495",
+    "source_path": "crates/trames-hvf/src/shared_tables.rs",
+    "description": "Single shared platform-independent ARM BBM implementation; visibility and downstream diagnostic access only."
   }
 }

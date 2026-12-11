@@ -34,11 +34,12 @@ for name in ['trames-platform', 'trames-kernel', 'trames-linux', 'trames-memory'
 if 'trames-host' in ids:
     assert not closure('trames-host') & {'trames-cli-common', 'trames-hvf', 'trames-mac'}, 'host transports must remain independent of CLI/product/CPU backends'
 assert closure('trames-execution') == {'trames-execution'}
-if 'trames-x86_64' in ids:
-    # Shared MMU tables retain canonical Memory owners. They may depend on the
-    # common memory layer, never the Linux dispatcher or a product transport.
-    architecture = {name for name in closure('trames-x86_64') if name.startswith('trames-')}
-    assert architecture == {'trames-x86_64', 'trames-execution', 'trames-memory', 'trames-platform', 'trames-shared'}, architecture
+for architecture_crate in ['trames-x86_64', 'trames-aarch64']:
+    if architecture_crate in ids:
+        # Architecture tables retain only canonical Memory owners, never
+        # Linux policy or a hardware/product transport.
+        architecture = {name for name in closure(architecture_crate) if name.startswith('trames-')}
+        assert architecture == {architecture_crate, 'trames-execution', 'trames-memory', 'trames-platform', 'trames-shared'}, architecture
 for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-elf', 'trames-distro', 'trames-host', 'trames-engine', 'trames-session']:
     if name not in ids:
         continue
@@ -58,7 +59,7 @@ elif 'trames-windows' in members:
     assert {'trames-whpx', 'trames-x86_64', 'trames-linux', 'trames-kernel'} <= closure('trames-windows')
     assert not closure('trames-windows') & {'trames-hvf', 'trames-mac'}
 else:
-    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64'}, members
+    assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64', 'trames-aarch64'}, members
 print('Project boundaries verified: common runtime, interpreter and native product compositions')
 
 assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'
