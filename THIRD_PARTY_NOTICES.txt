@@ -171,6 +171,13 @@ Selected: MIT
 Original notice: sha256:c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 (https://static.crates.io/crates/concat-idents/concat-idents-1.1.5.crate!LICENSE-APACHE)
 Original notice: sha256:a61a0b32f615839be4690e5dca3eebc6ab049a801426a73e521bbc5b6eb4840c (https://static.crates.io/crates/concat-idents/concat-idents-1.1.5.crate!LICENSE-MIT)
 
+concurrent-queue 2.5.0
+Source: https://github.com/smol-rs/concurrent-queue
+Declared: Apache-2.0 OR MIT
+Selected: MIT
+Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/concurrent-queue/concurrent-queue-2.5.0.crate!LICENSE-APACHE)
+Original notice: sha256:23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 (https://static.crates.io/crates/concurrent-queue/concurrent-queue-2.5.0.crate!LICENSE-MIT)
+
 const-random 0.1.18
 Source: https://github.com/tkaitchuck/constrandom
 Declared: MIT OR Apache-2.0
@@ -227,6 +234,13 @@ Declared: MIT OR Apache-2.0
 Selected: MIT
 Original notice: sha256:c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08 (https://static.crates.io/crates/crc32fast/crc32fast-1.5.2.crate!LICENSE-APACHE)
 Original notice: sha256:61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf (https://static.crates.io/crates/crc32fast/crc32fast-1.5.2.crate!LICENSE-MIT)
+
+crossbeam-utils 0.8.23
+Source: https://github.com/crossbeam-rs/crossbeam
+Declared: MIT OR Apache-2.0
+Selected: MIT
+Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/crossbeam-utils/crossbeam-utils-0.8.23.crate!LICENSE-APACHE)
+Original notice: sha256:5734ed989dfca1f625b40281ee9f4530f91b2411ec01cb748223e7eb87e201ab (https://static.crates.io/crates/crossbeam-utils/crossbeam-utils-0.8.23.crate!LICENSE-MIT)
 
 crunchy 0.2.4
 Source: https://github.com/eira-fransham/crunchy
@@ -421,6 +435,13 @@ Declared: MIT OR Apache-2.0
 Selected: MIT
 Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/heapless/heapless-0.8.0.crate!LICENSE-APACHE)
 Original notice: sha256:035e70219855119df4273b3c5b97543ae82e0dd60c520416e759107c602f651b (https://static.crates.io/crates/heapless/heapless-0.8.0.crate!LICENSE-MIT)
+
+hermit-abi 0.5.3
+Source: https://github.com/hermit-os/hermit-rs
+Declared: MIT OR Apache-2.0
+Selected: MIT
+Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/hermit-abi/hermit-abi-0.5.3.crate!LICENSE-APACHE)
+Original notice: sha256:23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 (https://static.crates.io/crates/hermit-abi/hermit-abi-0.5.3.crate!LICENSE-MIT)
 
 indexmap 2.14.2
 Source: https://github.com/indexmap-rs/indexmap
@@ -637,12 +658,26 @@ Selected: MIT
 Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/parking_lot_core/parking_lot_core-0.9.12.crate!LICENSE-APACHE)
 Original notice: sha256:c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5 (https://static.crates.io/crates/parking_lot_core/parking_lot_core-0.9.12.crate!LICENSE-MIT)
 
+pin-project-lite 0.2.19
+Source: https://github.com/taiki-e/pin-project-lite
+Declared: Apache-2.0 OR MIT
+Selected: MIT
+Original notice: sha256:0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594 (https://static.crates.io/crates/pin-project-lite/pin-project-lite-0.2.19.crate!LICENSE-APACHE)
+Original notice: sha256:23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 (https://static.crates.io/crates/pin-project-lite/pin-project-lite-0.2.19.crate!LICENSE-MIT)
+
 pkg-config 0.3.34
 Source: https://github.com/rust-lang/pkg-config-rs
 Declared: MIT OR Apache-2.0
 Selected: MIT
 Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/pkg-config/pkg-config-0.3.34.crate!LICENSE-APACHE)
 Original notice: sha256:378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397 (https://static.crates.io/crates/pkg-config/pkg-config-0.3.34.crate!LICENSE-MIT)
+
+polling 3.11.0
+Source: https://github.com/smol-rs/polling
+Declared: Apache-2.0 OR MIT
+Selected: MIT
+Original notice: sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 (https://static.crates.io/crates/polling/polling-3.11.0.crate!LICENSE-APACHE)
+Original notice: sha256:23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 (https://static.crates.io/crates/polling/polling-3.11.0.crate!LICENSE-MIT)
 
 portable-atomic 1.15.0
 Source: https://github.com/taiki-e/portable-atomic
@@ -1072,19 +1107,25 @@ wayland-scanner 0.31.11
 Source: https://github.com/smithay/wayland-rs
 Declared: MIT
 Selected: MIT
-Original notice: sha256:1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161 (https://static.crates.io/crates/wayland-scanner/wayland-scanner-0.31.11.crate!LICENSE.txt)
+Original notice: sha256:1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161 (vendor/wayland-scanner/LICENSE.txt)
 
 wayland-server 0.31.14
 Source: https://github.com/smithay/wayland-rs
 Declared: MIT
 Selected: MIT
-Original notice: sha256:1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161 (https://static.crates.io/crates/wayland-server/wayland-server-0.31.14.crate!LICENSE.txt)
+Original notice: sha256:1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161 (vendor/wayland-server/LICENSE.txt)
 
 wayland-sys 0.31.11
 Source: https://github.com/smithay/wayland-rs
 Declared: MIT
 Selected: MIT
 Original notice: sha256:1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161 (https://static.crates.io/crates/wayland-sys/wayland-sys-0.31.11.crate!LICENSE.txt)
+
+wayland-sys 0.31.11
+Source: https://github.com/smithay/wayland-rs
+Declared: MIT
+Selected: MIT
+Original notice: sha256:1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161 (vendor/wayland-sys/LICENSE.txt)
 
 windows-link 0.2.1
 Source: https://github.com/microsoft/windows-rs
@@ -1613,7 +1654,7 @@ Applies to: simdutf8 0.1.5
    END OF TERMS AND CONDITIONS
 
 ===== sha256:0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594 =====
-Applies to: miniz_oxide 0.9.1, portable-atomic 1.15.0, portable-atomic-util 0.2.7, raw-window-handle 0.5.2, raw-window-handle 0.6.2
+Applies to: miniz_oxide 0.9.1, pin-project-lite 0.2.19, portable-atomic 1.15.0, portable-atomic-util 0.2.7, raw-window-handle 0.5.2, raw-window-handle 0.6.2
 
 
                                  Apache License
@@ -2583,7 +2624,7 @@ That's all there is to it!
 
 
 ===== sha256:23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 =====
-Applies to: adler2 2.0.1, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, portable-atomic 1.15.0, portable-atomic-util 0.2.7, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.4, rustix 1.1.5, rustversion 1.0.23, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.151, syn 2.0.119, syn 3.0.3, syn 3.0.7, thiserror 2.0.20, thiserror 2.0.21, thiserror-impl 2.0.20, thiserror-impl 2.0.21, typed-path 0.13.0, unicode-ident 1.0.24, unicode-ident 1.0.26, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wit-bindgen 0.57.1, zmij 1.0.23
+Applies to: adler2 2.0.1, concurrent-queue 2.5.0, hermit-abi 0.5.3, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, polling 3.11.0, portable-atomic 1.15.0, portable-atomic-util 0.2.7, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.4, rustix 1.1.5, rustversion 1.0.23, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.151, syn 2.0.119, syn 3.0.3, syn 3.0.7, thiserror 2.0.20, thiserror 2.0.21, thiserror-impl 2.0.20, thiserror-impl 2.0.21, typed-path 0.13.0, unicode-ident 1.0.24, unicode-ident 1.0.26, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wit-bindgen 0.57.1, zmij 1.0.23
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4867,6 +4908,38 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+
+===== sha256:5734ed989dfca1f625b40281ee9f4530f91b2411ec01cb748223e7eb87e201ab =====
+Applies to: crossbeam-utils 0.8.23
+
+The MIT License (MIT)
+
+Copyright (c) 2019 The Crossbeam Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 
 ===== sha256:5735d2b5112f23b3a5d17914acec6a4cac00e45bb32fcb8b07716e1a3027cbd1 =====
@@ -7408,7 +7481,7 @@ express Statement of Purpose.
 
 
 ===== sha256:a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 =====
-Applies to: ahash 0.8.12, autocfg 1.5.1, bitflags 1.3.2, bitflags 2.13.1, bitflags 2.13.2, bumpalo 3.20.3, cc 1.4.3, cc 1.8.0, cfg-if 1.0.4, cfg-if 1.0.5, const-random 0.1.18, const-random-macro 0.1.16, equivalent 1.0.3, errno 0.3.14, filetime 0.2.29, find-msvc-tools 0.1.11, find-msvc-tools 0.1.14, flate2 1.1.10, gethostname 1.1.0, hash32 0.3.1, hashbrown 0.16.1, hashbrown 0.17.1, heapless 0.8.0, indexmap 2.14.2, jobserver 0.1.35, js-sys 0.3.107, liblzma-sys 0.4.9, libz-sys 1.1.33, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.33, log 0.4.34, once_cell 1.21.4, openssl-src 300.6.1+3.6.3, parking_lot 0.12.5, parking_lot_core 0.9.12, pkg-config 0.3.34, regex 1.13.1, regex-automata 0.4.18, regex-syntax 0.8.11, rustix 1.1.4, rustix 1.1.5, scoped-tls 1.0.1, scopeguard 1.2.0, smallvec 1.15.2, smallvec 1.16.3, socket2 0.6.1, stable_deref_trait 1.2.1, tar 0.4.46, version_check 0.9.5, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wasm-bindgen 0.2.130, wasm-bindgen-macro 0.2.130, wasm-bindgen-macro-support 0.2.130, wasm-bindgen-shared 0.2.130, wit-bindgen 0.57.1
+Applies to: ahash 0.8.12, autocfg 1.5.1, bitflags 1.3.2, bitflags 2.13.1, bitflags 2.13.2, bumpalo 3.20.3, cc 1.4.3, cc 1.8.0, cfg-if 1.0.4, cfg-if 1.0.5, concurrent-queue 2.5.0, const-random 0.1.18, const-random-macro 0.1.16, crossbeam-utils 0.8.23, equivalent 1.0.3, errno 0.3.14, filetime 0.2.29, find-msvc-tools 0.1.11, find-msvc-tools 0.1.14, flate2 1.1.10, gethostname 1.1.0, hash32 0.3.1, hashbrown 0.16.1, hashbrown 0.17.1, heapless 0.8.0, hermit-abi 0.5.3, indexmap 2.14.2, jobserver 0.1.35, js-sys 0.3.107, liblzma-sys 0.4.9, libz-sys 1.1.33, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.33, log 0.4.34, once_cell 1.21.4, openssl-src 300.6.1+3.6.3, parking_lot 0.12.5, parking_lot_core 0.9.12, pkg-config 0.3.34, polling 3.11.0, regex 1.13.1, regex-automata 0.4.18, regex-syntax 0.8.11, rustix 1.1.4, rustix 1.1.5, scoped-tls 1.0.1, scopeguard 1.2.0, smallvec 1.15.2, smallvec 1.16.3, socket2 0.6.1, stable_deref_trait 1.2.1, tar 0.4.46, version_check 0.9.5, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wasm-bindgen 0.2.130, wasm-bindgen-macro 0.2.130, wasm-bindgen-macro-support 0.2.130, wasm-bindgen-shared 0.2.130, wit-bindgen 0.57.1
 
                               Apache License
                         Version 2.0, January 2004

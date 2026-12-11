@@ -43,6 +43,7 @@ that every entry is linked into each product. Project-owned packages are exclude
 | cfg_aliases | 0.2.2 | MIT | MIT | Main |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | concat-idents | 1.1.5 | MIT OR Apache-2.0 | MIT | Auxiliary only |
+| concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | MIT | Main |
 | const-random | 0.1.18 | MIT OR Apache-2.0 | MIT | Main |
 | const-random-macro | 0.1.16 | MIT OR Apache-2.0 | MIT | Main |
 | constant_time_eq | 0.6.1 | CC0-1.0 OR MIT-0 OR Apache-2.0 | MIT | Main |
@@ -51,6 +52,7 @@ that every entry is linked into each product. Project-owned packages are exclude
 | crc | 3.4.0 | MIT OR Apache-2.0 | MIT | Main |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 | MIT | Main |
 | crc32fast | 1.5.2 | MIT OR Apache-2.0 | MIT | Main |
+| crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | MIT | Main |
 | crunchy | 0.2.4 | MIT | MIT | Main |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | MIT | Main |
 | defmt | 0.3.100 | MIT OR Apache-2.0 | MIT | Main |
@@ -79,6 +81,7 @@ that every entry is linked into each product. Project-owned packages are exclude
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 | MIT | Main |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | MIT | Main |
 | heapless | 0.8.0 | MIT OR Apache-2.0 | MIT | Main |
+| hermit-abi | 0.5.3 | MIT OR Apache-2.0 | MIT | Main |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | MIT | Main |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | itoa | 1.0.18 | MIT OR Apache-2.0 | MIT | Main |
@@ -108,7 +111,9 @@ that every entry is linked into each product. Project-owned packages are exclude
 | openssl-sys | 0.9.118 | MIT | MIT | Main |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | MIT | Main |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | MIT | Main |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | MIT | Main |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | MIT | Main |
+| polling | 3.11.0 | Apache-2.0 OR MIT | MIT | Main |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT | MIT | Auxiliary only |
 | portable-atomic-util | 0.2.7 | Apache-2.0 OR MIT | MIT | Auxiliary only |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | MIT | Main |
@@ -171,6 +176,7 @@ that every entry is linked into each product. Project-owned packages are exclude
 | wayland-protocols | 0.32.13 | MIT | MIT | Main |
 | wayland-scanner | 0.31.11 | MIT | MIT | Main |
 | wayland-server | 0.31.14 | MIT | MIT | Main |
+| wayland-sys | 0.31.11 | MIT | MIT | Auxiliary only |
 | wayland-sys | 0.31.11 | MIT | MIT | Main |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 | MIT | Main |
 | windows-sys | 0.60.2 | MIT OR Apache-2.0 | MIT | Main |
