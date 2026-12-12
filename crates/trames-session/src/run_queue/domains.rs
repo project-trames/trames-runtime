@@ -422,7 +422,9 @@ impl<C: Cpu> Domains<C> {
         if entry.owned {
             return None;
         }
-        entry.parked.remove(&pid).unwrap().take_prepared()
+        let mut view = entry.parked.remove(&pid).unwrap().take_prepared()?;
+        view.park_mappings();
+        Some(view)
     }
 
     pub fn pause_mappings(&mut self, id: u64, exits: &mut ExitRequests) -> bool {

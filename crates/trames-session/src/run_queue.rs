@@ -2541,6 +2541,12 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock();
         let (jobs, peers) = q.domains.restore(checkpoint, resume, &mut exits);
         for mut job in jobs {
+            // Restored checkpoint Views were freshly prepared and registered as
+            // active mapping actors; queued/blocked jobs must park them until a
+            // worker actually admits the job and calls refresh_mappings().
+            if let Some(memory) = job.work.memory.as_deref_mut() {
+                memory.park_mappings();
+            }
             job.rearm_signals();
             if job.waiting.as_ref().is_some_and(|w| w.woken()) {
                 let value = job.waiting.as_ref().unwrap().value();
@@ -4865,6 +4871,78 @@ mod tests {
         epoch.stop();
         thread.join().unwrap();
         assert_eq!(epoch.drain().len(), 1);
+    }
+    #[test]
+    fn restored_checkpoint_parks_software_mapping_views_for_blocked_peers() {
+        let epoch = Epoch::new(Arc::new(Control::new(100)));
+        let base = 0x1000_0000;
+        let mut memory = Memory::default();
+        memory.map(base, 2 * 1024 * 1024, Permissions::RW).unwrap();
+        memory.prepare_interpreter_mappings().unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        let make = |pid, view, waiting| {
+            Job::new(
+                Work {
+                    task: None,
+                    audio: None,
+                    gpu: None,
+                    pid,
+                    cpu: trames_cpu::Cpu::default(),
+                    memory: Some(Box::new(view)),
+                    control: epoch.control.clone(),
+                    trace: Default::default(),
+                    syscalls: None,
+                },
+                u64::MAX,
+                0,
+                waiting,
+            )
+        };
+        let table = crate::futex::Futexes::default();
+        let wait = WaitState::Futex {
+            wait: table
+                .wait((0, 2, 0x1000), 1, 1, || Ok::<_, ()>(()))
+                .unwrap(),
+            deadline: Some((Instant::now() + Duration::from_secs(3600)).into()),
+        };
+        let v1 = memory.parallel_view(&mut registry).unwrap();
+        let v2 = v1.clone();
+        epoch.add(make(1, v1, None));
+        epoch.add(make(2, v2, Some(wait)));
+        let running = epoch.take(0).unwrap();
+        assert_eq!(running.work.pid, 1);
+        epoch.checkpoint(running, SliceOutcome::Syscall { instructions: 0 });
+        let mut checkpoint = epoch.take_checkpoint().expect("shared domain checkpoint");
+        assert_eq!(checkpoint.jobs.len(), 2);
+        // Simulate checkpoint view replacement (freshly registered, unparked Views).
+        for j in &mut checkpoint.jobs {
+            drop(j.work.memory.take());
+        }
+        assert!(memory.parallel_views_quiescent());
+        let fresh1 = memory.parallel_view(&mut registry).unwrap();
+        let fresh2 = fresh1.clone();
+        let mut views = vec![fresh1, fresh2];
+        for j in &mut checkpoint.jobs {
+            j.work.memory = Some(Box::new(views.pop().unwrap()));
+        }
+        epoch.restore_checkpoint(checkpoint, true);
+        let mut resumed = epoch.take(0).unwrap();
+        assert_eq!(resumed.work.pid, 1);
+        let view = resumed.work.memory.as_deref_mut().unwrap();
+        view.refresh_mappings();
+        memory
+            .edit_anonymous_live(
+                base,
+                PAGE_SIZE,
+                trames_memory::parallel::AnonymousEdit::Protect(Permissions::R),
+            )
+            .unwrap()
+            .unwrap();
+        // Must return immediately without deadlocking on parked peer PID 2.
+        view.finish_mapping_edit();
+        epoch.finish(resumed.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0));
+        epoch.stop();
+        assert_eq!(epoch.drain().len(), 2);
     }
 }
 
