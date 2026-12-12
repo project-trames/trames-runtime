@@ -25,16 +25,8 @@ pub fn timer_call(number: u32) -> bool {
     matches!(number, 102 | 103 | 107..=111) || (cfg!(feature = "guest-amd64") && number == ALARM)
 }
 #[cfg(feature = "guest-amd64")]
-fn alarm_remaining(left: Duration) -> u64 {
-    // Linux alarm_setitimer rounds to the nearest second, but a nonzero
-    // subsecond remainder must never report zero. The result is unsigned int.
-    u64::from(
-        (left.as_secs()
-            + u64::from(
-                (left.as_secs() == 0 && !left.is_zero()) || left.subsec_nanos() >= 500_000_000,
-            )) as u32,
-    )
-}
+use crate::clock::alarm_remaining;
+use crate::clock::period_remaining;
 pub trait TimerWake: Send + Sync {
     fn timers_changed(&self);
 }
@@ -55,25 +47,9 @@ struct State {
     interval: Duration,
     overrun: i32,
 }
-fn period_remaining(elapsed: Duration, interval: Duration) -> Option<Duration> {
-    let period = interval.as_nanos();
-    if period == 0 {
-        return None;
-    }
-    let ns = period - elapsed.as_nanos() % period;
-    Some(Duration::new(
-        (ns / 1_000_000_000) as u64,
-        (ns % 1_000_000_000) as u32,
-    ))
-}
-
 impl Timer {
     fn deliver(&self, id: i32, state: &mut State, elapsed: Duration) {
-        let extra = elapsed
-            .as_nanos()
-            .checked_div(state.interval.as_nanos())
-            .unwrap_or(0);
-        state.overrun = extra.min(i32::MAX as u128) as i32;
+        state.overrun = crate::clock::overrun(elapsed, state.interval);
         if self.signal != 0 {
             state.overrun = self.target.as_ref().unwrap().signal(
                 self.signal,

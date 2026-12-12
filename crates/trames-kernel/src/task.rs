@@ -1,34 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! PID visibility is independent of the executor that later drops its projection.
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
-/// Session-global task numbers. This is independent of namespace translations
-/// and task admission; failed construction may consume an ID, never reuse one.
-pub struct Ids(AtomicU32);
-impl Default for Ids {
-    fn default() -> Self {
-        Self(AtomicU32::new(2)) // the initial task already owns ID 1
-    }
-}
-impl Ids {
-    pub fn allocate(&self) -> Option<u32> {
-        self.0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                id.checked_add(1).filter(|next| *next < i32::MAX as u32)
-            })
-            .ok()
-    }
-    pub fn created(&self) -> u32 {
-        self.0.load(Ordering::Relaxed) - 1
-    }
-    /// Start a restored session's monotonically increasing ID space.
-    pub fn from_next(next: u32) -> Self {
-        assert!((2..i32::MAX as u32).contains(&next));
-        Self(AtomicU32::new(next))
-    }
-}
+pub use crate::identity::Ids;
 /// Admission belongs to the original session resource, not its task table.
 /// Reserved construction, live tasks and unreaped zombies all consume a slot.
 pub struct Capacity {

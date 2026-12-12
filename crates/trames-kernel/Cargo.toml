@@ -6,15 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# Keep the default composition unchanged while extracting the freestanding core.
+default = ["hosted"]
+hosted = ["dep:trames-memory", "dep:trames-shared", "dep:trames-vfs"]
 # One task graph uses one guest ABI. Host target and execution backend are
 # selected independently; this flag never enables cross-ISA execution.
-guest-amd64 = ["trames-vfs/guest-amd64"]
+guest-amd64 = ["trames-vfs?/guest-amd64"]
 
 [dependencies]
 trames-execution = { path = "../trames-execution" }
-trames-memory = { path = "../trames-memory" }
-trames-shared = { path = "../trames-shared" }
-trames-vfs = { path = "../trames-vfs" }
+trames-memory = { path = "../trames-memory", optional = true }
+trames-shared = { path = "../trames-shared", optional = true }
+trames-vfs = { path = "../trames-vfs", optional = true }
 
 [lints]
 workspace = true
@@ -26,20 +29,24 @@ trames-x86_64 = { path = "../trames-x86_64" }
 libc = "=0.2.190"
 
 [[example]]
+required-features = ["hosted"]
 name = "task-aarch64-codegen"
 path = "../../tests/abi/task-aarch64-codegen.rs"
 crate-type = ["lib"]
 
 [[example]]
+required-features = ["hosted"]
 name = "amd64-kvm-exceptions"
 path = "../../tests/abi/amd64-kvm-exceptions.rs"
 
 [[example]]
+required-features = ["hosted"]
 name = "task-amd64-codegen"
 path = "../../tests/abi/task-amd64-codegen.rs"
 crate-type = ["lib"]
 
 [[example]]
+required-features = ["hosted"]
 name = "kernel-task-profile-codegen"
 path = "../../tests/abi/kernel-task-profile-codegen.rs"
 crate-type = ["lib"]

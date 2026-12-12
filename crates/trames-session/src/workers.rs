@@ -753,7 +753,7 @@ impl<C: Cpu> Starter<C> {
                                     }
                                 if let Some((sig, shared, action)) = snapshot.next_io_signal() {
                                     let disposition = trames_kernel::signal::disposition(sig, action);
-                                    let namespace_init = snapshot.io_routes.namespace.is_nested() && snapshot.identities[0] == 1;
+                                    let namespace_init = snapshot.io_routes.namespace.is_nested() && snapshot.task_ids.tgid == 1;
                                     let stop_held=snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Namespace(_) | crate::run_queue::WaitState::Policy(_) | crate::run_queue::WaitState::Barrier(_) | crate::run_queue::WaitState::Page(_))) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Completion(wait)) if !wait.release.finished()) || job.pending_cpu.is_some() || job.hardware_wait.as_ref().is_some_and(|w|!w.ready())
                                         || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
                                         || job.io.as_ref().is_some_and(|io|matches!(io.number,2|270|271) || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_pending().is_some_and(|f|!f.interruptible()))

@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+use trames_kernel::futex::{Decision as WaitDecision, State};
+
 pub(super) trait Wake: Send + Sync {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool;
     /// Accepted tickets stay with the original executor; return only those
@@ -30,11 +32,6 @@ impl<C: crate::profile::Cpu> Wake for crate::run_queue::Epoch<C> {
 }
 pub(super) type Key = (u64, u64, u64);
 const SHARDS: usize = 64;
-const WAITING: u32 = 0;
-const WOKEN: u32 = 1;
-const CANCELLED: u32 = 2;
-const TIMED_OUT: u32 = 3;
-const VECTOR: u32 = 4;
 #[derive(Clone, Copy, PartialEq)]
 enum PiRelease {
     Unlock,
@@ -49,7 +46,7 @@ pub(super) struct Ticket {
     pi_owner: AtomicU32,
     bits: u32,
     decision: Decision,
-    index: Option<u32>,
+    index: Option<u8>,
     key: Mutex<Key>,
 }
 enum Decision {
@@ -59,14 +56,14 @@ enum Decision {
 struct Outcome {
     // A single winner includes the vector index; wake/cancel/timeout cannot
     // publish a result belonging to a different member of the same wait.
-    state: AtomicU32,
+    result: WaitDecision,
     target: Mutex<Option<Weak<dyn Wake>>>,
     original: OnceLock<Weak<Ticket>>,
 }
 impl Outcome {
     fn new(target: Option<Weak<dyn Wake>>) -> Self {
         Self {
-            state: AtomicU32::new(WAITING),
+            result: WaitDecision::default(),
             target: Mutex::new(target),
             original: OnceLock::new(),
         }
@@ -92,30 +89,14 @@ impl Ticket {
         let target: Weak<dyn Wake> = target;
         *self.decision.target.lock().unwrap() = Some(target);
     }
-    fn state(&self) -> u32 {
-        match self.decision.state.load(Ordering::Relaxed) {
-            state if state >= VECTOR => WOKEN,
-            state => state,
-        }
+    fn state(&self) -> State {
+        self.decision.result.state()
     }
     pub fn value(&self) -> u64 {
-        self.decision
-            .state
-            .load(Ordering::Relaxed)
-            .saturating_sub(VECTOR) as u64
+        self.decision.result.value()
     }
-    fn claim(&self, next: u32) -> bool {
-        // Only arbitrates the winner of wake/cancel/timeout. Guest data keeps
-        // the interpreter's memory model; queue publication uses the mutexes.
-        let next = if next == WOKEN {
-            self.index.map_or(WOKEN, |index| VECTOR + index)
-        } else {
-            next
-        };
-        self.decision
-            .state
-            .compare_exchange(WAITING, next, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+    fn wake(&self) -> bool {
+        self.decision.result.wake(self.index)
     }
 }
 
@@ -258,19 +239,19 @@ pub(super) struct Wait {
 }
 impl Wait {
     pub fn woken(&self) -> bool {
-        self.ticket.state() == WOKEN
+        self.ticket.state() == State::Woken
     }
     pub fn value(&self) -> u64 {
         self.ticket.value()
     }
     pub fn timeout(&self) -> bool {
-        self.ticket.claim(TIMED_OUT)
+        self.ticket.decision.result.timeout()
     }
     /// Retire the logical wait even while an owner checkpoint retains a clone.
     /// Dropping just the executing worker's Arc must not leave a ticket that
     /// can consume a later wake intended for the task's new wait.
     pub fn cancel(&self) {
-        self.ticket.claim(CANCELLED);
+        self.ticket.decision.result.cancel();
         if self.members.is_empty() && self.woken() {
             return;
         }
@@ -376,7 +357,7 @@ impl Futexes {
                     pi_owner: AtomicU32::new(0),
                     bits: u32::MAX,
                     decision: Decision::Vector(decision.clone()),
-                    index: Some(index as u32),
+                    index: Some(index as u8),
                     key: Mutex::new(key),
                 })
             })
@@ -431,12 +412,15 @@ impl Futexes {
             let Some(queue) = queues.get_mut(&key) else {
                 return Ok(Effect::default());
             };
-            if ordinary && queue.iter().any(|t| t.pi_tid != 0 && t.state() == WAITING) {
+            if ordinary
+                && queue
+                    .iter()
+                    .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
+            {
                 return Err(trames_vfs::Errno(22));
             }
             queue.retain(|ticket| {
-                if selected.len() < count as usize && ticket.bits & bits != 0 && ticket.claim(WOKEN)
-                {
+                if selected.len() < count as usize && ticket.bits & bits != 0 && ticket.wake() {
                     selected.push(ticket.clone());
                     false
                 } else {
@@ -466,7 +450,7 @@ impl Futexes {
         use trames_vfs::Errno;
         let mut queues = self.0.queues[shard(key)].lock().unwrap();
         let queue = queues.entry(key).or_default();
-        queue.retain(|t| t.state() == WAITING);
+        queue.retain(|t| t.state() == State::Waiting);
         if queue.iter().any(|t| t.pi_tid == 0) {
             return Err(Errno(22));
         }
@@ -551,7 +535,7 @@ impl Futexes {
             let mut queues = self.0.queues[shard(key)].lock().unwrap();
             let mut empty = VecDeque::new();
             let queue = queues.get_mut(&key).unwrap_or(&mut empty);
-            queue.retain(|t| t.state() == WAITING);
+            queue.retain(|t| t.state() == State::Waiting);
             if queue.iter().any(|t| t.pi_tid == 0) {
                 return Err(Errno(22));
             }
@@ -566,7 +550,7 @@ impl Futexes {
             memory.fence(Ordering::Release);
             let mut owner = tid;
             loop {
-                queue.retain(|ticket| ticket.state() == WAITING);
+                queue.retain(|ticket| ticket.state() == State::Waiting);
                 let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
                 // Some libcs unlink the mutex and publish OWNER_DIED before
                 // exit. The waiter still belongs to the exiting owner. Recheck
@@ -601,7 +585,7 @@ impl Futexes {
                     break;
                 };
                 queue.pop_front();
-                if ticket.claim(WOKEN) {
+                if ticket.wake() {
                     for pending in queue.iter() {
                         pending.pi_owner.store(ticket.pi_tid, Ordering::Relaxed);
                     }
@@ -781,7 +765,7 @@ impl Futexes {
             let mut remaining = count;
             if let Some(queue) = queues.get_mut(&key) {
                 queue.retain(|ticket| {
-                    if remaining != 0 && ticket.claim(WOKEN) {
+                    if remaining != 0 && ticket.wake() {
                         remaining -= 1;
                         selected.push(ticket.clone());
                         false
@@ -802,9 +786,10 @@ impl Futexes {
             let comparison = update()?;
             if let Some(error) = invalid {
                 let pi = |queues: &Queues, key| {
-                    queues
-                        .get(&key)
-                        .is_some_and(|q| q.iter().any(|t| t.pi_tid != 0 && t.state() == WAITING))
+                    queues.get(&key).is_some_and(|q| {
+                        q.iter()
+                            .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
+                    })
                 };
                 if pi(&low, first)
                     || pi(&low, second)
@@ -875,7 +860,7 @@ impl Futexes {
     ) -> Result<Effect, E> {
         fn select(queue: &mut VecDeque<Arc<Ticket>>, count: u32, out: &mut Vec<Arc<Ticket>>) {
             queue.retain(|ticket| {
-                if out.len() < count as usize && ticket.claim(WOKEN) {
+                if out.len() < count as usize && ticket.wake() {
                     out.push(ticket.clone());
                     false
                 } else {
@@ -894,7 +879,7 @@ impl Futexes {
                 let Some(ticket) = source.pop_front() else {
                     break;
                 };
-                if ticket.state() != WAITING {
+                if ticket.state() != State::Waiting {
                     continue;
                 }
                 *ticket.key.lock().unwrap() = new;
@@ -912,9 +897,10 @@ impl Futexes {
             let mut second = (a != b).then(|| self.0.queues[hi].lock().unwrap());
             if let Some(error) = invalid {
                 let pi = |queues: &Queues, key| {
-                    queues
-                        .get(&key)
-                        .is_some_and(|q| q.iter().any(|t| t.pi_tid != 0 && t.state() == WAITING))
+                    queues.get(&key).is_some_and(|q| {
+                        q.iter()
+                            .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
+                    })
                 };
                 if pi(&first, old)
                     || pi(&first, new)
@@ -930,7 +916,7 @@ impl Futexes {
                     select(queue, wake, &mut selected);
                     queue
                         .iter()
-                        .filter(|t| t.state() == WAITING)
+                        .filter(|t| t.state() == State::Waiting)
                         .take(count as usize)
                         .count() as u64
                 } else {
@@ -1045,7 +1031,9 @@ impl Authority {
                 let queues = self.table.0.queues[i].lock().unwrap();
                 let mut active = false;
                 for (&key, queue) in queues.iter() {
-                    let Some(waiter) = queue.iter().find(|t| t.pi_tid != 0 && t.state() == WAITING)
+                    let Some(waiter) = queue
+                        .iter()
+                        .find(|t| t.pi_tid != 0 && t.state() == State::Waiting)
                     else {
                         continue;
                     };
@@ -1590,7 +1578,10 @@ mod tests {
         });
         let timer = thread::spawn(move || {
             barrier.wait();
-            tickets.iter().filter(|t| t.claim(TIMED_OUT)).count() as u64
+            tickets
+                .iter()
+                .filter(|t| t.decision.result.timeout())
+                .count() as u64
         });
         let (woke, timed) = (waker.join().unwrap(), timer.join().unwrap());
         assert_eq!(woke + timed, 512);
@@ -1623,7 +1614,7 @@ mod tests {
             assert_eq!(table.wake(new, 1, 1), 1);
             assert!(next_wait.woken());
             assert!(!owner_checkpoint.woken());
-            assert_eq!(owner_checkpoint.ticket.state(), CANCELLED);
+            assert_eq!(owner_checkpoint.ticket.state(), State::Cancelled);
             drop(owner_checkpoint);
             assert_eq!(table.wake(new, 1, 1), 0);
             drop(next_wait);
@@ -1643,7 +1634,7 @@ mod tests {
             let wait = register(&table, (0, i, 0x1000 + i * 4), 1, 1);
             let ticket = wait.ticket.clone();
             drop(wait);
-            assert_eq!(ticket.state(), CANCELLED);
+            assert_eq!(ticket.state(), State::Cancelled);
         }
         empty(&table);
         assert_eq!(table.wake(key, u32::MAX, u32::MAX), 0);
@@ -1725,9 +1716,9 @@ fn robust_pi_exit_transfers_ownership_and_marks_the_new_owner() {
         .unwrap()
         .unwrap();
     authority.robust_exit(&mut memory, 0x1000, 16);
-    assert_eq!(wait.ticket.state(), WAITING);
+    assert_eq!(wait.ticket.state(), State::Waiting);
     authority.robust_exit(&mut memory, 0x1000, 17);
-    assert_eq!(wait.ticket.state(), WOKEN);
+    assert_eq!(wait.ticket.state(), State::Woken);
     assert_eq!(
         memory.read_array::<4>(0x1100).unwrap(),
         (0xc000_0000u32 | 18).to_le_bytes()
@@ -1759,9 +1750,9 @@ fn pi_exit_after_user_space_unlink_hands_off_without_a_robust_head() {
             .write_array(0x1100, 0x4000_0000u32.to_le_bytes())
             .unwrap();
         authority.robust_exit(&mut memory, 0, 16);
-        assert_eq!(wait.ticket.state(), WAITING);
+        assert_eq!(wait.ticket.state(), State::Waiting);
         authority.robust_exit(&mut memory, 0, 17);
-        assert_eq!(wait.ticket.state(), WOKEN);
+        assert_eq!(wait.ticket.state(), State::Woken);
         assert_eq!(
             memory.read_array::<4>(0x1100).unwrap(),
             (0xc000_0000u32 | 18).to_le_bytes()

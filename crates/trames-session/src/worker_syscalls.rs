@@ -108,8 +108,10 @@ pub(super) struct Snapshot {
     pub io_routes: trames_kernel::signal::IoRoutes,
     pub io_wake: Option<Arc<trames_vfs::IoSignal>>,
     pub seccomp: crate::process::seccomp::Seccomp,
-    /// getpid, getppid, getuid, geteuid, getgid, getegid, gettid.
-    pub identities: [u64; 7],
+    pub task_ids: trames_kernel::identity::TaskIds,
+    pub parent_id: u64,
+    /// Namespace-local uid, euid, gid and egid fallback.
+    pub credential_ids: [u64; 4],
     pub started: Instant,
     pub processor: u32,
     pub cpus: usize,
@@ -229,12 +231,12 @@ impl<C: Cpu> crate::workers::Work<C> {
             );
             snapshot.io_routes.uid = credentials.uid;
             snapshot.io_routes.euid = credentials.euid;
-            snapshot.identities[2..6].copy_from_slice(&[
+            snapshot.credential_ids = [
                 credentials.local_id(false, credentials.uid) as u64,
                 credentials.local_id(false, credentials.euid) as u64,
                 credentials.local_id(true, credentials.gid) as u64,
                 credentials.local_id(true, credentials.egid) as u64,
-            ]);
+            ];
             if let Some(limits) = &mut snapshot.limits {
                 limits.credentials = credentials.clone();
             }
@@ -1103,7 +1105,7 @@ impl Snapshot {
                     memory,
                     crate::profile::argument(cpu, 0),
                     pid,
-                    self.identities[6] as u32,
+                    self.task_ids.tid,
                     Some(epoch.futex_target()),
                     false,
                 )?;
@@ -1435,7 +1437,7 @@ impl Snapshot {
                 self.io_signals
                     .thread_addresses()?
                     .set_clear_tid(crate::profile::argument(cpu, 0));
-                Ok(self.identities[6])
+                Ok(u64::from(self.task_ids.tid))
             }
             438 => self.io_routes.pidfd_getfd(
                 &self.io_signals,
@@ -1552,7 +1554,7 @@ impl Snapshot {
                         memory,
                         crate::profile::argument(cpu, 0),
                         self.io_signals.tid(),
-                        self.identities[6] as u32,
+                        self.task_ids.tid,
                         None,
                         true,
                     )?;
@@ -1564,7 +1566,7 @@ impl Snapshot {
                             key,
                             memory,
                             crate::profile::argument(cpu, 0),
-                            self.identities[6] as u32,
+                            self.task_ids.tid,
                         )
                         .map(|effect| {
                             self.futex.record(&effect, false);
@@ -1682,17 +1684,16 @@ impl Snapshot {
             )?,
             166 => Ok(self.umask.swap(crate::profile::argument(cpu, 0) as u32) as u64),
             214 if crate::profile::argument(cpu, 0) == 0 => Ok(self.program_break.get()),
-            173 => Ok(self
-                .io_signals
-                .family()
-                .map_or(self.identities[1], |family| {
-                    self.io_routes.namespace.local(family.parent()) as u64
-                })),
+            173 => Ok(self.io_signals.family().map_or(self.parent_id, |family| {
+                self.io_routes.namespace.local(family.parent()) as u64
+            })),
             number @ 174..=177 => Ok(self
                 .direct
                 .user_identity(number)
-                .unwrap_or(self.identities[(number - 172) as usize])),
-            number @ 172..=178 => Ok(self.identities[(number - 172) as usize]),
+                .unwrap_or(self.credential_ids[(number - 174) as usize])),
+            number @ (172 | 178) => Ok(u64::from(
+                self.task_ids.query(number).expect("task identity"),
+            )),
             169 => self.direct.invoke_time(
                 169,
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
@@ -1950,7 +1951,9 @@ mod tests {
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
-            identities: [0; 7],
+            task_ids: Default::default(),
+            parent_id: 0,
+            credential_ids: [0; 4],
             started: Instant::now(),
             processor: 0,
             cpus: 4,
@@ -2099,7 +2102,9 @@ mod tests {
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
-            identities: [0; 7],
+            task_ids: Default::default(),
+            parent_id: 0,
+            credential_ids: [0; 4],
             started: Instant::now(),
             processor: 0,
             cpus: 4,
@@ -2170,7 +2175,9 @@ mod tests {
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
-            identities: [0; 7],
+            task_ids: Default::default(),
+            parent_id: 0,
+            credential_ids: [0; 4],
             started: Instant::now(),
             processor: 0,
             cpus: 4,
@@ -2284,7 +2291,9 @@ mod tests {
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
-            identities: [0; 7],
+            task_ids: Default::default(),
+            parent_id: 0,
+            credential_ids: [0; 4],
             started: Instant::now(),
             processor: 0,
             cpus: 4,
@@ -2363,7 +2372,9 @@ mod tests {
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
-            identities: [1, 0, 1000, 1001, 2000, 2001, 2],
+            task_ids: trames_kernel::identity::TaskIds { tgid: 1, tid: 2 },
+            parent_id: 0,
+            credential_ids: [1000, 1001, 2000, 2001],
             started: Instant::now(),
             processor: 3,
             cpus: 4,

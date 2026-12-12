@@ -212,14 +212,17 @@ impl Dispatch {
                 timers: Some(self.timers.clone()),
                 saved_wait_mask: std::cell::Cell::new(p.signals.wait_mask),
                 seccomp: p.seccomp.clone(),
-                identities: [
-                    p.linux.vfs.visible_pid(p.tgid) as u64,
-                    p.linux.vfs.visible_pid(p.family.parent()) as u64,
+                task_ids: trames_kernel::identity::TaskIds {
+                    tgid: p.tgid,
+                    tid: id,
+                }
+                .project(|global| p.linux.vfs.visible_pid(global)),
+                parent_id: p.linux.vfs.visible_pid(p.family.parent()) as u64,
+                credential_ids: [
                     c.local_id(false, c.uid) as u64,
                     c.local_id(false, c.euid) as u64,
                     c.local_id(true, c.gid) as u64,
                     c.local_id(true, c.egid) as u64,
-                    p.linux.vfs.visible_pid(id) as u64,
                 ],
                 started: self.started,
                 processor: p.last_cpu as u32,

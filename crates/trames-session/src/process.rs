@@ -2629,8 +2629,10 @@ impl<C: Cpu> Kernel<C> {
                     _ => unreachable!("process memory transfer"),
                 }
             },
-            172 => Ok(Some(p.linux.vfs.visible_pid(p.tgid) as u64)),
-            178 => Ok(Some(p.linux.vfs.visible_pid(pid) as u64)),
+            172 | 178 => {
+                let ids = trames_kernel::identity::TaskIds { tgid: p.tgid, tid: pid };
+                Ok(ids.query(number).map(|id| u64::from(p.linux.vfs.visible_pid(id))))
+            },
             173 => Ok(Some(p.linux.vfs.visible_pid(p.family.parent()) as u64)),
             96 => {
                 p.linux.dispatch_untraced(&mut p.cpu, &mut p.memory, io);

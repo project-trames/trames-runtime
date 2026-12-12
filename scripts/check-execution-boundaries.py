@@ -70,6 +70,21 @@ elif 'trames-windows' in members:
     assert not closure('trames-windows') & {'trames-hvf', 'trames-mac'}
 else:
     assert members == common | {'trames-interpreter', 'trames-host-compute', 'trames-jit-v2', 'trames-x86_64', 'trames-aarch64', 'trames-kvm'}, members
+    # The full workspace unifies features. Resolve the kernel alone so hosted
+    # dependencies cannot enter the freestanding build via either ABI.
+    for target, features in [
+        ('aarch64-unknown-none-softfloat', []),
+        ('x86_64-unknown-none', ['--features', 'guest-amd64']),
+    ]:
+        options = ['--locked', '-p', 'trames-kernel', '--no-default-features',
+                   '--target', target, *features]
+        tree = subprocess.check_output(
+            ['cargo', 'tree', *options, '--prefix', 'none', '-e', 'normal,build'],
+            text=True)
+        packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+        assert packages == {'trames-execution', 'trames-kernel'}, (target, tree)
+        if '--freestanding' in sys.argv:
+            subprocess.run(['cargo', 'build', '--lib', *options], check=True)
 print('Project boundaries verified: common runtime, interpreter and native product compositions')
 
 assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'
