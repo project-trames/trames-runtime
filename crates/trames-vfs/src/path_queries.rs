@@ -158,6 +158,11 @@ impl Authority {
                 && !(matches!(state.content, Content::Directory | Content::Symlink(_))
                     && matches!(&file.open.kind, FdKind::Node(path) if matches!(path.as_slice(), b"/dev/dri" | b"/dev/block") || path.starts_with(b"/dev/dri/") || path.starts_with(b"/dev/block/")))
                 && file.open.pty.is_none()
+                // A devpts instance owns its root and live directory index.
+                // No process-local pseudo cache refresh is needed for readdir.
+                && !file.open.mount_resource.get().is_some_and(|mount|
+                    mount.devpts.is_some() && Arc::ptr_eq(n, &mount.root)
+                    && matches!(state.content, Content::Directory))
                 && state.volatile
                 && !(n.proc_node.get().is_some()
                     && (file.open.flags.get() & O_PATH != 0

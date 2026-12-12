@@ -1038,6 +1038,33 @@ mod tests {
         assert_eq!(pair.slaves.load(Ordering::Relaxed), 0);
     }
     #[test]
+    fn devpts_getdents_reports_live_slaves_on_a_mounted_instance() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        v.mkdir_at(AT_FDCWD, b"/devices", 0o755).unwrap();
+        v.mount(Some(b"tmpfs"), b"/devices", Some(b"tmpfs"), 0, None)
+            .unwrap();
+        mount(&mut v, b"/devices/pts");
+        let master = v.open_at(AT_FDCWD, b"/devices/pts/ptmx", 2, 0).unwrap();
+        for live in [true, false] {
+            let fd = v
+                .open_at(AT_FDCWD, b"/devices/pts/", O_DIRECTORY, 0)
+                .unwrap();
+            let entries = v
+                .path_queries()
+                .getdents(fd, 32768, || Ok(()))
+                .unwrap()
+                .unwrap();
+            assert!(entries.windows(5).any(|w| w == b"ptmx\0"));
+            assert_eq!(entries.windows(3).any(|w| w == b"\x020\0"), live);
+            v.close(fd).unwrap();
+            if live {
+                v.close(master).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn devpts_linux_inode_identity_survives_bind_and_path_handles() {
         let mut v = Vfs::default();
         v.set_runtime_info(1, RuntimeInfo::default());
