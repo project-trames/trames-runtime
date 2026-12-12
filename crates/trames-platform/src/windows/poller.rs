@@ -2,12 +2,18 @@
 //! The original waiting executor drives Windows IOCP/AFD and waitable handles.
 //! Descriptor owners outlive registrations; this adds no resource service thread.
 use super::fd::RawFd;
-use polling::os::iocp::PollerIocpExt;
+use polling::os::iocp::{CompletionPacket, PollerIocpExt};
 use polling::{Event, Events, PollMode};
 use std::{
+    collections::HashMap,
     io,
-    os::windows::io::{BorrowedHandle, BorrowedSocket},
+    os::windows::io::BorrowedSocket,
+    sync::{Arc, Mutex},
     time::Instant,
+};
+use windows_sys::Win32::System::Threading::{
+    CloseThreadpoolWait, CreateThreadpoolWait, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+    PTP_CALLBACK_INSTANCE, PTP_WAIT,
 };
 pub const POLLIN: i16 = 1;
 pub const POLLPRI: i16 = 2;
@@ -25,15 +31,86 @@ pub struct pollfd {
     pub revents: i16,
 }
 #[derive(Debug)]
-pub struct Poller(polling::Poller);
+pub struct Poller {
+    port: Arc<polling::Poller>,
+    waits: Mutex<HashMap<isize, HandleWait>>,
+    wake: Option<isize>,
+}
+
+// polling 3.11 unregisters a wait asynchronously. Dropping the descriptor
+// immediately can then raise STATUS_THREADPOOL_HANDLE_EXCEPTION. Keep socket
+// polling unchanged, but own the lifetime of every non-socket wait through
+// disarm and callback drain, including the permanent scheduler wake source.
+#[derive(Debug)]
+struct HandleWait {
+    wait: PTP_WAIT,
+    context: Arc<Completion>,
+}
+#[derive(Debug)]
+struct Completion {
+    port: Arc<polling::Poller>,
+    event: Event,
+}
+unsafe extern "system" fn complete(
+    _: PTP_CALLBACK_INSTANCE,
+    context: *mut std::ffi::c_void,
+    _: PTP_WAIT,
+    _: u32,
+) {
+    // The registration retains this immutable allocation until the last
+    // callback returns. Never acquire the registration or scheduler lock here.
+    let completion = unsafe { &*context.cast::<Completion>() };
+    let _ = completion
+        .port
+        .post(CompletionPacket::new(completion.event));
+}
+impl HandleWait {
+    fn new(port: &Arc<polling::Poller>, event: Event) -> io::Result<Self> {
+        let context = Arc::new(Completion {
+            port: port.clone(),
+            event,
+        });
+        let wait = unsafe {
+            CreateThreadpoolWait(
+                Some(complete),
+                Arc::as_ptr(&context).cast_mut().cast(),
+                std::ptr::null(),
+            )
+        };
+        if wait == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { wait, context })
+    }
+    fn arm(&self, handle: isize) {
+        // Original registration owns the live handle until remove or Drop.
+        unsafe { SetThreadpoolWait(self.wait, handle as _, std::ptr::null()) }
+    }
+}
+impl Drop for HandleWait {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadpoolWait(self.wait, std::ptr::null_mut(), std::ptr::null());
+            WaitForThreadpoolWaitCallbacks(self.wait, 1);
+            CloseThreadpoolWait(self.wait);
+        }
+    }
+}
 impl Poller {
     pub fn empty() -> io::Result<Self> {
-        Ok(Self(polling::Poller::new()?))
+        Ok(Self {
+            port: Arc::new(polling::Poller::new()?),
+            waits: Mutex::default(),
+            wake: None,
+        })
     }
     /// # Safety
     /// The wake source must remain open until this poller drops.
     pub unsafe fn new(wake: RawFd) -> io::Result<Self> {
-        let poller = Self::empty()?;
+        let mut poller = Self::empty()?;
+        if !matches!(wake, RawFd::Socket(_)) {
+            poller.wake = Some(wake.wait_handle(false)?);
+        }
         unsafe {
             poller.register(wake, Event::readable(0), PollMode::Level, false)?;
         }
@@ -62,19 +139,29 @@ impl Poller {
                     )
                 };
                 if rearm {
-                    self.0.modify_with_mode(socket, event, mode)
+                    self.port.modify_with_mode(socket, event, mode)
                 } else {
-                    unsafe { self.0.add_with_mode(&socket, event, mode) }
+                    unsafe { self.port.add_with_mode(&socket, event, mode) }
                 }
             }
             _ => {
-                let handle =
-                    unsafe { BorrowedHandle::borrow_raw(fd.wait_handle(event.writable)? as _) };
+                let handle = fd.wait_handle(event.writable)?;
+                let mut waits = self.waits.lock().unwrap();
                 if rearm {
-                    self.0.modify_waitable(handle, event, mode)
+                    let wait = waits.get_mut(&handle).ok_or(io::ErrorKind::NotFound)?;
+                    if wait.context.event != event {
+                        // Keep an already posted packet tied to its old key.
+                        *wait = HandleWait::new(&self.port, event)?;
+                    }
+                    wait.arm(handle);
                 } else {
-                    unsafe { self.0.add_waitable(&handle, event, mode) }
+                    let std::collections::hash_map::Entry::Vacant(slot) = waits.entry(handle)
+                    else {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    };
+                    slot.insert(HandleWait::new(&self.port, event)?).arm(handle);
                 }
+                Ok(())
             }
         }
     }
@@ -85,13 +172,13 @@ impl Poller {
                     let socket = unsafe {
                         BorrowedSocket::borrow_raw(raw.try_into().expect("native SOCKET width"))
                     };
-                    let _ = self.0.delete(socket);
+                    let _ = self.port.delete(socket);
                 }
             }
             _ => {
                 if let Ok(raw) = fd.wait_handle(write) {
-                    let handle = unsafe { BorrowedHandle::borrow_raw(raw as _) };
-                    let _ = self.0.remove_waitable(handle);
+                    let retired = self.waits.lock().unwrap().remove(&raw);
+                    drop(retired);
                 }
             }
         }
@@ -106,11 +193,22 @@ impl Poller {
     fn wait_events(&self, deadline: Option<Instant>) -> io::Result<Vec<Event>> {
         let mut events = Events::new();
         loop {
-            match self.0.wait(
+            match self.port.wait(
                 &mut events,
                 deadline.map(|at| at.saturating_duration_since(Instant::now())),
             ) {
-                Ok(_) => return Ok(events.iter().collect()),
+                Ok(_) => {
+                    // Only the scheduler wake (key zero) is level-triggered.
+                    // Re-arm on consumption, never in the callback itself.
+                    if let Some(handle) = self.wake {
+                        if events.iter().any(|event| event.key == 0) {
+                            if let Some(wait) = self.waits.lock().unwrap().get(&handle) {
+                                wait.arm(handle);
+                            }
+                        }
+                    }
+                    return Ok(events.iter().collect());
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }

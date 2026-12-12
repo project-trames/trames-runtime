@@ -308,3 +308,56 @@ fn channel_backpressure_wakes_blocked_sender_and_preserves_all_bytes() {
     assert_eq!(bytes.len(), 1024 * 1024);
     assert!(bytes.iter().all(|byte| *byte == 0x6d));
 }
+
+#[test]
+fn waitable_cancellation_drains_before_handle_close_and_reuse() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+    let event = || {
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!raw.is_null());
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    };
+    let queue = poller::Poller::empty().unwrap();
+    for id in 1..=2048 {
+        let owner = event();
+        let raw = owner.as_raw_handle();
+        let fd = fd::RawFd::Event(raw as isize);
+        unsafe { queue.set(fd, false, id, false).unwrap() };
+        if id % 2 == 0 {
+            assert_ne!(unsafe { SetEvent(raw) }, 0);
+        }
+        // Cancellation may race a queued callback. An already posted event
+        // keeps its original id and must never use a recycled native handle.
+        queue.remove(fd, false);
+        drop(owner);
+    }
+    let owner = event();
+    let raw = owner.as_raw_handle();
+    let fd = fd::RawFd::Event(raw as isize);
+    for (key, rearm) in [(2049, false), (2049, true), (2050, true)] {
+        unsafe { queue.set(fd, false, key, rearm).unwrap() };
+        assert_ne!(unsafe { SetEvent(raw) }, 0);
+        let end = Instant::now() + Duration::from_secs(3);
+        while !queue.wait(Some(end)).unwrap().contains(&key) {
+            assert!(Instant::now() < end);
+        }
+        assert_ne!(unsafe { ResetEvent(raw) }, 0);
+    }
+    queue.remove(fd, false);
+    for _ in 0..256 {
+        let wake = event();
+        let queue = unsafe { poller::Poller::new(fd::RawFd::Event(wake.as_raw_handle() as isize)) }
+            .unwrap();
+        assert_ne!(unsafe { SetEvent(wake.as_raw_handle()) }, 0);
+        assert_eq!(
+            queue
+                .wait(Some(Instant::now() + Duration::from_secs(3)))
+                .unwrap(),
+            [0]
+        );
+        drop(queue);
+        drop(wake);
+    }
+}
