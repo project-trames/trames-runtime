@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>TramesQA:__TOKEN__</title>
+<style>html,body{margin:0;background:#fff;color:#14213d;font:24px sans-serif}main{padding:24px}canvas{display:block}strong{color:#16a34a}</style>
+<main><h1>Trames release QA</h1><p id="state">loading</p><canvas id="paint" width="400" height="240"></canvas></main>
+<script>
+addEventListener('load',async()=>{
+ const ctx=document.querySelector('#paint').getContext('2d');
+ ctx.fillStyle='#16a34a';ctx.fillRect(0,0,400,240);
+ ctx.fillStyle='#d539a9';ctx.fillRect(0,0,100,120);
+ ctx.fillStyle='#268bd2';ctx.fillRect(300,120,100,120);
+ document.querySelector('#state').textContent='ready';
+ await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+ const report={token:'__TOKEN__',title:document.title,dom:document.querySelector('#state').textContent,canvas:[...ctx.getImageData(200,100,1,1).data],readyState:document.readyState};
+ await fetch('/ready',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(report)});
+});
+</script>

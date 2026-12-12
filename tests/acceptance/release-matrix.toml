@@ -1,0 +1,373 @@
+schema_version = 1
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+manual_only = true
+
+[[cases]]
+id = "shell.pipeline"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/sorted" = "9ff482bbad59dc6d2dda31549c8431f4cfd280a2e6b52f4b0f761b5961593322"
+
+[[cases]]
+id = "coreutils.files"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/data/moved" = "d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b"
+
+[[cases]]
+id = "text.filters"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+
+[[cases]]
+id = "archive.roundtrip"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/restored/source/value" = "92f86a430bca3d71cc27fcedb1a9b67a487e7f1ac1c97aad57df2d40ec9f8b71"
+
+[[cases]]
+id = "hash.base64"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/decoded" = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+[[cases]]
+id = "python.stdlib"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/data.json" = "f85ee2859e7757b5bcf33d720ead3c508e04e0d997845cfab9bf5aebe6569086"
+
+[[cases]]
+id = "python.process-threads"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+
+[[cases]]
+id = "git.local-workflow"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/clone/file" = "01f1fdca12371e5ee7f4dbe02b17618a7e099ff5fbfc471c4c07b9d796b78287"
+
+[[cases]]
+id = "curl.file-transfer"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/downloaded" = "902ef0eee54c20542b2c85a215382b764ee2213b1ee5ff40a7919ca1f1ab2f7b"
+
+[[cases]]
+id = "ssh.key-roundtrip"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+
+[[cases]]
+id = "node.workers"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/node.txt" = "530ee462f1e31835a7bff9f902293bef79bb767a83a19e88abe804396af0a503"
+
+[[cases]]
+id = "build.gcc-make"
+suite = "cli"
+priority = "p0"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+source = "cli.json"
+[cases.artifact_sha256]
+"/work/result" = "e0aa22aeb6f3d203407e17a4c68fdff805b1f91e92fa72fab448d03ad3eb1190"
+
+[[cases]]
+id = "gui.firefox"
+suite = "firefox"
+priority = "p0"
+platforms = ["macos", "windows", "ipad"]
+driver = "firefox"
+timeout = 180
+requires_gui = true
+assertions = ["dom_loaded", "title", "native_pixels", "clean_exit"]
+
+[[cases]]
+id = "config.legacy-model"
+suite = "configuration"
+priority = "p0"
+platforms = ["macos", "windows", "linux"]
+driver = "contract"
+timeout = 300
+assertions = ["legacy_unknown_fields", "invalid_known_values_rejected", "host_grants_strict"]
+
+[[cases]]
+id = "ux.android-terminal-scroll"
+suite = "scroll"
+priority = "p0"
+platforms = ["android"]
+driver = "contract"
+timeout = 180
+assertions = ["real_touch_gesture", "viewport_changed", "keyboard_focus_retained"]
+
+[[cases]]
+id = "gui.wayland-shm"
+suite = "graphics"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: bind SHM first-frame and clean-close oracles"
+
+[[cases]]
+id = "gui.vulkan-cube"
+suite = "graphics"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: bind native 60-frame hardware GPU oracle"
+
+[[cases]]
+id = "gui.terminal-foot"
+suite = "graphics"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: bind native window, PTY output and close"
+
+[[cases]]
+id = "gui.gtk3-demo"
+suite = "graphics"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: bind actual GTK frame and exit"
+
+[[cases]]
+id = "apps.docker"
+suite = "docker"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: stage local container image and container lifecycle oracle"
+
+[[cases]]
+id = "apps.cargo"
+suite = "cargo"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: stage fixed offline medium Rust crate"
+
+[[cases]]
+id = "apps.web"
+suite = "web"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: bind guest and host HTTP/WebSocket assertions"
+
+[[cases]]
+id = "apps.database"
+suite = "database"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: SQLite/PostgreSQL concurrency and restart assertions"
+
+[[cases]]
+id = "apps.code-server"
+suite = "code-server"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: file watch and terminal assertions"
+
+[[cases]]
+id = "ux.first-install"
+suite = "onboarding"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: explicit reset/install target and data restoration"
+
+[[cases]]
+id = "ux.previous-stable-upgrade"
+suite = "upgrade"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: exact previous-stable artifact and real application UI upgrade"
+
+[[cases]]
+id = "ux.keyboard-layout"
+suite = "keyboard"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: native keyboard and rotation/split-screen assertions"
+
+[[cases]]
+id = "ux.clipboard"
+suite = "clipboard"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: bidirectional Unicode/multiline clipboard oracle"
+
+[[cases]]
+id = "ux.host-integration"
+suite = "interop"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: files/ports/tray/audio product oracles"
+
+[[cases]]
+id = "ux.resilience"
+suite = "lifecycle"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 2: lock/background/memory/restart lifecycle"
+
+[[cases]]
+id = "standards.gvisor"
+suite = "gvisor"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: exact ELF/native reference/classification inputs"
+
+[[cases]]
+id = "standards.ltp"
+suite = "ltp"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: pinned selected test inventory"
+
+[[cases]]
+id = "standards.libc"
+suite = "libc"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: pinned musl/glibc subsets"
+
+[[cases]]
+id = "standards.vulkan-cts"
+suite = "vulkan-cts"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: exact CTS inventory and driver reference"
+
+[[cases]]
+id = "standards.wayland"
+suite = "wayland"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: original protocol suite adapter"
+
+[[cases]]
+id = "performance.geekbench"
+suite = "geekbench"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: exact binary and comparable native baseline"
+
+[[cases]]
+id = "performance.micro"
+suite = "performance"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "blocked"
+timeout = 1800
+reason = "Phase 3: fixed-work microbenchmark baselines"
+
+[[cases]]
+id = "manual.ime"
+suite = "ime"
+priority = "manual"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "manual"
+timeout = 0
+reason = "Five-minute release checklist; never inferred from automation"
+
+[[cases]]
+id = "manual.audio-feel"
+suite = "audio"
+priority = "manual"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "manual"
+timeout = 0
+reason = "Five-minute release checklist; never inferred from automation"
