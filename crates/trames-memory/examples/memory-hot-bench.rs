@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Manual fixed-work diagnostics; no CI timing threshold.
+#![recursion_limit = "512"]
 use std::{
     hint::black_box,
     sync::{Arc, Barrier},

@@ -285,7 +285,10 @@ mod tests {
         );
         writes.remove_range(8192..16384);
         assert_eq!(writes.epochs[&key].0, 4094);
-        assert_eq!(writes.refresh_addresses(Some(&[0..20480])), [4096, 16384]);
+        assert_eq!(
+            writes.refresh_addresses(Some(std::slice::from_ref(&(0..20480)))),
+            [4096, 16384]
+        );
         writes.remove_range(0..u64::MAX);
         assert!(writes.is_empty() && writes.epochs.is_empty());
     }

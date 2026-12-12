@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Same fixed work with the existing complete quiescent epoch admission.
 //! Original memory-hot-bench remains unchanged for historical comparisons.
+#![recursion_limit = "512"]
 use std::{
     hint::black_box,
     sync::{Arc, Barrier},
