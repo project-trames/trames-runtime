@@ -1495,6 +1495,11 @@ impl PageSource for RetainedPageSource {
     }
 }
 impl PageBacking for AnonymousPage {
+    fn parallel_commit_isolated(&self) -> bool {
+        // A local VMA edit cannot replace a peer's retained allocation.
+        // Coordinator access and workers use the same SharedPage guards.
+        true
+    }
     fn mapped_residents(&self) -> Option<&MappedResidents> {
         Some(&self.owners)
     }
@@ -1681,6 +1686,27 @@ pub(super) fn external_epoch() -> &'static AtomicU64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_anon_data_keeps_live_bytes_across_independent_commits() {
+        let mut parent = Memory::default();
+        parent
+            .map_shared_anonymous(0x1000, 64 * PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        let mut child = parent.clone();
+        let mut registry = crate::parallel::Registry::default();
+        let peer = child.parallel_view(&mut registry).unwrap();
+        assert!(peer.commit_domains().is_empty());
+        drop(parent.parallel_view(&mut registry).unwrap());
+        parent.commit_parallel().unwrap();
+        parent.write(0x2000, &[42]).unwrap();
+        let view = parent.parallel_view(&mut registry).unwrap();
+        assert_eq!(view.read_array::<1>(0x2000).unwrap(), [42]);
+        assert_eq!(peer.read_array::<1>(0x2000).unwrap(), [42]);
+        drop(view);
+        parent.commit_parallel().unwrap();
+        parent.unmap(0x2000, PAGE_SIZE).unwrap();
+        assert_eq!(peer.read_array::<1>(0x2000).unwrap(), [42]);
+    }
     #[test]
     fn fork_shares_anonymous_bytes_but_not_protections_or_mapping_table() {
         let mut m = Memory::default();
