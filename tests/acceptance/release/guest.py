@@ -75,7 +75,8 @@ def cli(request, directory):
 
 class Marionette:
     """Sequential Mozilla length-prefixed protocol; no browser driver package."""
-    def __init__(self, port):
+    def __init__(self, port, deadline=None):
+        self.deadline = deadline
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=30)
         self.counter = 0
         self.read()
@@ -83,6 +84,11 @@ class Marionette:
     def exact(self, n):
         result = b''
         while len(result) < n:
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('workload deadline while reading Marionette')
+                self.socket.settimeout(remaining)
             part = self.socket.recv(n - len(result))
             if not part:
                 raise EOFError('Marionette closed')
@@ -106,6 +112,8 @@ class Marionette:
         self.socket.sendall(str(len(data)).encode() + b':' + data)
         try:
             message = self.read()
+        except socket.timeout as error:
+            raise TimeoutError(name + ': browser response deadline') from error
         except (OSError, EOFError) as error:
             raise RuntimeError(name + ': ' + repr(error)) from error
         if message[:2] != [1, self.counter] or message[2] is not None:
@@ -121,7 +129,7 @@ def browser_environment(directory):
     return environment
 
 
-def firefox(request, directory):
+def firefox(request, directory, workspace=None):
     executable = next((p for p in ['/usr/bin/firefox', '/usr/bin/firefox-esr'] if Path(p).is_file()), None)
     if not executable:
         return dict(status='blocked', reason='offline Firefox fixture is not installed')
@@ -167,7 +175,19 @@ def firefox(request, directory):
         marionette_port = probe.getsockname()[1]
     profile = directory / 'profile'
     profile.mkdir()
-    (profile / 'user.js').write_text('user_pref("marionette.port", %d);\n' % marionette_port)
+    prefs = {'marionette.port': marionette_port}
+    if workspace is not None:
+        # Avoid unrelated connectivity probes in the disposable profile.
+        # Preserve the product sandbox, process model and graphics defaults.
+        prefs.update({
+            'browser.startup.homepage_override.mstone': 'ignore',
+            'browser.shell.checkDefaultBrowser': False,
+            'network.captive-portal-service.enabled': False,
+            'network.connectivity-service.enabled': False,
+            'datareporting.policy.dataSubmissionEnabled': False,
+        })
+    (profile / 'user.js').write_text(''.join(
+        'user_pref(%s, %s);\n' % (json.dumps(k), json.dumps(v)) for k, v in prefs.items()))
     environment = browser_environment(directory)
     process = None
     try:
@@ -184,14 +204,37 @@ def firefox(request, directory):
             available, _, _ = select.select([sys.stdin], [], [], request.get('capture_timeout', 30))
             if not available or sys.stdin.readline().strip() != 'CAPTURED:' + request['token']:
                 return dict(status='failed', reason='missing native pixel capture acknowledgment')
-            client = Marionette(marionette_port)
-            client.command('WebDriver:NewSession', {})
-            client.command('Marionette:Quit', {'flags': ['eAttemptQuit']})
-            client.socket.close()
+            # For the integrated workspace, a single monotonic budget covers
+            # browser startup, navigation, file watching, terminal and exit.
+            session_start = time.monotonic()
+            if workspace is not None:
+                (directory/'stage.log').write_text('Firefox session creation\n')
+            client = Marionette(marionette_port, deadline if workspace is not None else None)
             try:
-                code = process.wait(timeout=request.get('close_timeout', 30))
+                # A workspace is a long-running web app. Its own editor,
+                # watcher and terminal checks determine when it is usable.
+                options = {'capabilities': {'alwaysMatch': {'pageLoadStrategy': 'none'}}} if workspace is not None else {}
+                client.command('WebDriver:NewSession', options)
+                session_seconds = time.monotonic() - session_start
+                if workspace is not None:
+                    result = workspace(request, directory, client, emit, stop, deadline)
+                    result['session_seconds'] = session_seconds
+                client.command('Marionette:Quit', {'flags': ['eAttemptQuit']})
+            finally:
+                client.socket.close()
+            try:
+                close_timeout = request.get('close_timeout', 30)
+                if workspace is not None:
+                    close_timeout = min(close_timeout, max(0, deadline - time.monotonic()))
+                code = process.wait(timeout=close_timeout)
             except subprocess.TimeoutExpired:
                 return dict(status='timed_out', reason='Firefox did not exit after graceful quit')
+            if workspace is not None:
+                result['browser_exit'] = code
+                result['assertions']['clean_exit'] = code == 0
+                if code != 0:
+                    result.update(status='failed', reason='Firefox did not exit cleanly')
+                return result
             return dict(status='completed' if code == 0 else 'failed', exit_code=code,
                         assertions=dict(dom_loaded=True, title=True, clean_exit=code == 0), page=report)
     finally:
@@ -321,9 +364,14 @@ def main(request):
             if request['driver'] in ['code-server','micro']:
                 namespace={'__name__':'qa_code_server'}
                 exec(compile(request['module_source'],'qa_code_server.py','exec'),namespace)
-                result=namespace['run'](request,directory,Marionette,emit,stop,browser_environment)
+                if request['driver']=='code-server':
+                    result=firefox(request,directory,namespace['run'])
+                else:
+                    result=namespace['run'](request,directory,Marionette,emit,stop,browser_environment)
             else:
                 result = {'firefox':firefox,'web':web,'graphics':original_graphics}.get(request['driver'],cli)(request,directory)
+        except (TimeoutError, subprocess.TimeoutExpired) as error:
+            result = dict(status='timed_out', reason=repr(error))
         except BaseException as error:
             result = dict(status='infrastructure_error', reason=repr(error))
         if result['status'] not in ['completed'] or request.get('case',{}).get('retain_logs'):
