@@ -312,6 +312,25 @@ mod tests {
         assert_eq!(executable_features(u128::MAX, true, 0x1002), u128::MAX);
     }
     #[test]
+    fn image_robustness_requires_native_support_and_an_explicit_request() {
+        let extension = 1 << 46;
+        let feature = 1 << 119;
+        let mut caps = Capabilities {
+            api: vk::API_VERSION_1_2,
+            extensions: extension,
+            ..Default::default()
+        };
+        assert!(Selected::new(&caps, extension, feature).is_err());
+        caps.features = feature;
+        assert!(Selected::new(&caps, 0, feature).is_err());
+        let unrequested = Selected::new(&caps, extension, 0).unwrap();
+        assert_eq!(unrequested.image_robustness.robust_image_access, vk::FALSE);
+        let mut selected = Selected::new(&caps, extension, feature).unwrap();
+        assert_eq!(selected.image_robustness.robust_image_access, vk::TRUE);
+        let info = selected.chain(extension, vk::DeviceCreateInfo::default());
+        assert!(!info.p_next.is_null());
+    }
+    #[test]
     fn compute_features_require_native_support_and_enabled_extensions() {
         let caps = Capabilities {
             extensions: u64::MAX,

@@ -12,6 +12,10 @@ const GALLIUM_LIMIT: usize = 64 * 1024 * 1024;
 /// The distro's normal EGL and Gallium remain usable when acceleration is off.
 pub const ZINK_LIBRARY_PATH: &str = "/usr/local/lib/trames/graphics";
 const ZINK_EGL: &[u8] = b"/usr/local/lib/trames/graphics/libEGL.so.1";
+const ZINK_VENDOR: &[u8] = b"/usr/local/lib/trames/graphics/libEGL_mesa.so.0";
+pub const ZINK_VENDOR_MANIFEST: &str = "/usr/local/lib/trames/graphics/50_mesa.json";
+const ZINK_VENDOR_JSON: &[u8] =
+    br#"{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}"#;
 const ZINK_GALLIUM: &[u8] = b"/usr/local/lib/trames/graphics/libgallium-25.1.9.so";
 const LIBRARY: &[u8] = b"/usr/lib/libtrames_vulkan_icd.so";
 const MANIFEST: &[u8] = b"/usr/share/vulkan/icd.d/trames.json";
@@ -59,6 +63,14 @@ pub fn prepare_zink(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Err
         source.join("libEGL.so.1").try_exists()?,
         source.join("libgallium-25.1.9.so").try_exists()?,
     );
+    // Debian libGL uses GLVND. Its EGL loader and Mesa vendor must use the
+    // same dispatch table. The standalone musl EGL has no vendor library.
+    let vendor = source.join("libEGL_mesa.so.0").try_exists()?;
+    if vendor && (!bundled.0 || libc != "glibc") {
+        return Err(Error::Invalid(
+            "unexpected Mesa EGL vendor without glibc loader",
+        ));
+    }
     if bundled.0 != bundled.1 {
         return Err(Error::Invalid(
             "guest Mesa bundle requires paired EGL and Gallium",
@@ -71,10 +83,16 @@ pub fn prepare_zink(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Err
             _ => return Err(Error::Invalid("installed guest Mesa pair is incomplete")),
         }
     }
-    for (name, path, limit) in [
-        ("libEGL.so.1", ZINK_EGL, LIMIT),
-        ("libgallium-25.1.9.so", ZINK_GALLIUM, GALLIUM_LIMIT),
-    ] {
+    let glvnd = vendor
+        || (!bundled.0
+            && libc == "glibc"
+            && (exists(vfs, ZINK_VENDOR)? || exists(vfs, ZINK_VENDOR_MANIFEST.as_bytes())?));
+    let mut libraries = vec![("libgallium-25.1.9.so", ZINK_GALLIUM, GALLIUM_LIMIT)];
+    if glvnd {
+        libraries.push(("libEGL_mesa.so.0", ZINK_VENDOR, LIMIT));
+    }
+    libraries.push(("libEGL.so.1", ZINK_EGL, LIMIT));
+    for (name, path, limit) in libraries {
         crate::guest_assets::prepare_with_limit(
             bundle,
             vfs,
@@ -84,6 +102,9 @@ pub fn prepare_zink(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<bool, Err
             limit,
             |reader, vfs, _| install_library(reader, vfs, path, limit),
         )?;
+    }
+    if glvnd {
+        replace(vfs, ZINK_VENDOR_MANIFEST.as_bytes(), ZINK_VENDOR_JSON)?;
     }
     Ok(true)
 }
@@ -522,6 +543,40 @@ mod tests {
         assert_eq!(read(&mut vfs, b"/usr/lib/libEGL.so.1"), b"distro EGL");
         vfs.unlink_at(AT_FDCWD, ZINK_GALLIUM, false).unwrap();
         assert!(prepare_zink(&root.0, &mut vfs).is_err());
+    }
+    #[test]
+    fn glibc_zink_uses_a_private_glvnd_vendor_and_revalidates_it() {
+        let root = std::env::temp_dir().join(format!(
+            "trames-mesa-glvnd-{}-{}",
+            std::process::id(),
+            NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bundle = root.join(crate::guest_assets::BUNDLE_ARCH).join("glibc");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let mut vfs = Vfs::default();
+        vfs.import_file(crate::guest_assets::GLIBC_LOADER, library())
+            .unwrap();
+        let vendor = library();
+        std::fs::write(bundle.join("libEGL_mesa.so.0"), &vendor).unwrap();
+        assert!(prepare_zink(&root, &mut vfs).is_err());
+        std::fs::write(bundle.join("libEGL.so.1"), library()).unwrap();
+        std::fs::write(bundle.join("libgallium-25.1.9.so"), library()).unwrap();
+        assert!(prepare_zink(&root, &mut vfs).unwrap());
+        assert_eq!(read(&mut vfs, ZINK_VENDOR), vendor);
+        assert_eq!(
+            read(&mut vfs, ZINK_VENDOR_MANIFEST.as_bytes()),
+            ZINK_VENDOR_JSON
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        vfs.unlink_at(AT_FDCWD, ZINK_VENDOR_MANIFEST.as_bytes(), false)
+            .unwrap();
+        assert!(prepare_zink(&root, &mut vfs).unwrap());
+        assert_eq!(
+            read(&mut vfs, ZINK_VENDOR_MANIFEST.as_bytes()),
+            ZINK_VENDOR_JSON
+        );
+        vfs.unlink_at(AT_FDCWD, ZINK_VENDOR, false).unwrap();
+        assert!(prepare_zink(&root, &mut vfs).is_err());
     }
     #[test]
     fn wrong_architecture_mesa_preserves_installed_pair() {

@@ -46,7 +46,8 @@
     {"index": 42, "name": "line_rasterization", "extension": "VK_EXT_line_rasterization", "minimum_api": 11, "promoted": 0},
     {"index": 43, "name": "sample_locations", "extension": "VK_EXT_sample_locations", "minimum_api": 11, "promoted": 0},
     {"index": 44, "name": "synchronization2", "extension": "VK_KHR_synchronization2", "minimum_api": 11, "promoted": 13},
-    {"index": 45, "name": "depth_clip_enable", "extension": "VK_EXT_depth_clip_enable", "minimum_api": 0, "promoted": 0}
+    {"index": 45, "name": "depth_clip_enable", "extension": "VK_EXT_depth_clip_enable", "minimum_api": 0, "promoted": 0},
+    {"index": 46, "name": "image_robustness", "extension": "VK_EXT_image_robustness", "minimum_api": 11, "promoted": 13}
   ],
   "features": [
     {
@@ -411,6 +412,16 @@
       "bit": 118,
       "fields": [
         {"c": "depthClipEnable", "rust": "depth_clip_enable", "kind": "Bool32", "expose": true}
+      ]
+    },
+    {
+      "extension": 46,
+      "name": "image_robustness",
+      "type": "PhysicalDeviceImageRobustnessFeatures",
+      "structure_type": "PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES",
+      "bit": 119,
+      "fields": [
+        {"c": "robustImageAccess", "rust": "robust_image_access", "kind": "Bool32", "expose": true}
       ]
     }
   ],

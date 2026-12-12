@@ -47,6 +47,7 @@ pub(super) const EXTENSIONS: &[(u64, &std::ffi::CStr, u32)] = &[
     (1 << 43, c"VK_EXT_sample_locations", vk::API_VERSION_1_1),
     (1 << 44, c"VK_KHR_synchronization2", vk::API_VERSION_1_1),
     (1 << 45, c"VK_EXT_depth_clip_enable", vk::API_VERSION_1_0),
+    (1 << 46, c"VK_EXT_image_robustness", vk::API_VERSION_1_1),
 ];
 pub(super) const EXT_STORAGE_CLASS: u64 = 1 << 0;
 pub(super) const EXT_MAINTENANCE3: u64 = 1 << 16;
@@ -85,6 +86,7 @@ compute_features! {
     line_rasterization: PhysicalDeviceLineRasterizationFeaturesEXT, 42, 0 => [111 => rectangular_lines : true, 112 => bresenham_lines : true, 113 => smooth_lines : true, 114 => stippled_rectangular_lines : true, 115 => stippled_bresenham_lines : true, 116 => stippled_smooth_lines : true];
     synchronization2: PhysicalDeviceSynchronization2Features, 44, 13 => [117 => synchronization2 : true];
     depth_clip_enable: PhysicalDeviceDepthClipEnableFeaturesEXT, 45, 0 => [118 => depth_clip_enable : true];
+    image_robustness: PhysicalDeviceImageRobustnessFeatures, 46, 13 => [119 => robust_image_access : true];
 }
 pub(super) const SHADER_SHARED_FLOAT32_ATOMICS: u128 = 1 << 13;
 pub(super) const SHADER_SHARED_FLOAT32_ATOMIC_ADD: u128 = 1 << 14;
