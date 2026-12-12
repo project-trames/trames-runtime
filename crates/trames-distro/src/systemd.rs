@@ -52,6 +52,9 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
         2,
         Some(b"mode=755,size=0,nr_inodes=0"),
     )?;
+    // The boot tmpfs hides the shell-mode pseudo nodes. Recreate the same
+    // guest-only device providers before PID 1 starts.
+    directory(vfs, b"/dev/net", 0o755)?;
     let umask = vfs.set_umask(0);
     for (name, major, minor) in [
         ("null", 1, 3),
@@ -60,6 +63,8 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
         ("random", 1, 8),
         ("urandom", 1, 9),
         ("tty", 5, 0),
+        ("fuse", 10, 229),
+        ("net/tun", 10, 200),
     ] {
         vfs.mknod_at(
             AT_FDCWD,
@@ -233,6 +238,27 @@ pub fn ensure_machine_identity(vfs: &mut Vfs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boot_tmpfs_keeps_guest_fuse_and_tun() {
+        let mut vfs = Vfs::default();
+        for path in [
+            b"/usr".as_slice(),
+            b"/usr/lib",
+            b"/usr/lib/systemd",
+            b"/run",
+        ] {
+            directory(&mut vfs, path, 0o755).unwrap();
+        }
+        vfs.import_executable(b"/usr/lib/systemd/systemd", vec![1])
+            .unwrap();
+        let _monitor = prepare(&mut vfs).unwrap();
+        let fuse = vfs.open_at(AT_FDCWD, b"/dev/fuse", 2, 0).unwrap();
+        assert!(vfs.fuse_device(fuse).unwrap().is_some());
+        vfs.close(fuse).unwrap();
+        let tun = vfs.open_at(AT_FDCWD, b"/dev/net/tun", 2, 0).unwrap();
+        assert!(vfs.tun_file(tun).unwrap().is_some());
+        vfs.close(tun).unwrap();
+    }
     #[test]
     fn original_notify_endpoint_authenticates_init_and_latches_one_shutdown() {
         let mut vfs = Vfs::default();
