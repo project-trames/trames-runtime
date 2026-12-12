@@ -776,6 +776,7 @@ impl Anonymous {
                 direct: true,
                 hardware_shared_export: true,
                 hardware_track_writes: false,
+                hardware_writer_versions: false,
                 hardware_write_epoch: None,
                 backed: false,
                 has_backing: false,

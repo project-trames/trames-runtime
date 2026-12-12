@@ -55,6 +55,35 @@ visible. The common private-RAM path sets the existing dirty bit without locking
 a publication collection. Shared providers conservatively publish the mm's
 registered writable memberships at exit.
 
+### Direct shared file writes
+
+A provider can opt into writer versions when all aliases observe the canonical
+SharedPage revision and the provider accepts joined dirty ranges. FileMapping
+does this for direct data pages. Copied pages, executable bindings, known code
+aliases and other providers retain the existing exact path. Imported allocation
+epochs remain independent.
+
+Each HardwareWrites owns a clock. Before a writable PTE is visible, register
+its clock in the physical page's metadata with the current value as baseline.
+Aliases count once per writer. The last unbind, including address-space teardown,
+folds that writer's delta into the retired total under the page's membership
+lock. Tokens hold metadata only. Revision checks, including late executable
+aliases and software reservations, add retired and live deltas to the existing
+version. A stable exit advances one relaxed counter even between two checks
+of the same page. Byte access still uses the original ownership protocol.
+
+The dirty journal and its completion stamp are shared across retained snapshots.
+The first publication checks the current storage and arms full-page obligations
+in this mm, independently of the physical dirty fragments shared with other mms.
+A changed set only adds newly bound entries if the predecessor stamp still
+matches. Removing a binding leaves pending writeback intact. Concurrent first
+publishers may repeat the idempotent arming. Only the joined handoff consumes
+the journal, so this stamp orders no byte accesses. The join resets the stamp,
+coalesces direct aliases and keeps failed and unvisited obligations for retry.
+This preserves the conservative writable-set model without querying hardware
+dirty bits or revoking write permissions on every exit.
+
+
 ## Concurrent anonymous edits — Stage 2
 
 Frozen anonymous VMAs and additive publications now use one execution index.

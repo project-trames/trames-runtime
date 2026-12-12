@@ -337,6 +337,7 @@ pub(super) struct Frame {
     proc_anonymous: std::sync::atomic::AtomicBool,
     hardware_shared_export: bool,
     hardware_track_writes: bool,
+    hardware_writer_versions: bool,
     hardware_write_epoch: Option<Arc<AtomicU64>>,
     backing_domain: Option<(u64, u64)>,
     error: Option<MemoryError>,
@@ -371,6 +372,7 @@ impl Frame {
             proc_anonymous: std::sync::atomic::AtomicBool::new(true),
             hardware_shared_export: self.hardware_shared_export,
             hardware_track_writes: self.hardware_track_writes,
+            hardware_writer_versions: self.hardware_writer_versions,
             hardware_write_epoch: self.hardware_write_epoch.clone(),
             backing_domain: self.backing_domain,
             error: self.error.clone(),
@@ -478,6 +480,31 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
         .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
 }
 
+// A retained snapshot shares the same journal and re-arm boundary. The
+// second mask belongs to this mm: another mm may drain ConcurrentPage::dirty
+// while our writable PTE remains live. Neither mask owns guest bytes.
+struct DirtyPages {
+    words: Box<[AtomicU64]>,
+    hardware: Box<[AtomicU64]>,
+    stamp: AtomicU64,
+}
+impl DirtyPages {
+    fn new(pages: usize) -> Arc<Self> {
+        let words = || (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        Arc::new(Self {
+            words: words(),
+            hardware: words(),
+            stamp: AtomicU64::new(0),
+        })
+    }
+}
+impl std::ops::Deref for DirtyPages {
+    type Target = [AtomicU64];
+    fn deref(&self) -> &Self::Target {
+        &self.words
+    }
+}
+
 pub(super) struct Snapshot {
     hardware_publication: (u64, u64),
     execution_state: Option<Arc<dyn ExecutionState>>,
@@ -515,7 +542,7 @@ pub(super) struct Snapshot {
     frames: Slots<Frame>,
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
-    dirty_pages: Arc<[AtomicU64]>,
+    dirty_pages: Arc<DirtyPages>,
     reservations: parking_lot::RwLock<BTreeMap<u64, u64>>,
     code_epoch: Arc<AtomicU64>,
     users: Arc<Users>,

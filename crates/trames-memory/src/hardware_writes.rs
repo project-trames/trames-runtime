@@ -1,6 +1,93 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{parallel::View, HardwareWriteFrame, MemoryError};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, OnceLock,
+    },
+};
+
+/// One entry per writing address space, shared by all writable aliases of
+/// these bytes. Only version observers and binding edits visit this list.
+#[derive(Default, Debug)]
+pub(crate) struct PageWriters(parking_lot::RwLock<Writers>);
+#[derive(Default, Debug)]
+struct Writers {
+    retired: u64,
+    live: Vec<Writer>,
+}
+#[derive(Debug)]
+struct Writer {
+    clock: Arc<AtomicU64>,
+    start: u64,
+    aliases: usize,
+}
+impl Writer {
+    fn delta(&self) -> u64 {
+        self.clock.load(Relaxed).wrapping_sub(self.start)
+    }
+}
+impl PageWriters {
+    fn bind(&self, clock: &Arc<AtomicU64>) {
+        let mut writers = self.0.write();
+        if let Some(w) = writers
+            .live
+            .iter_mut()
+            .find(|w| Arc::ptr_eq(&w.clock, clock))
+        {
+            w.aliases += 1;
+        } else {
+            writers.live.push(Writer {
+                clock: clock.clone(),
+                start: clock.load(Relaxed),
+                aliases: 1,
+            });
+        }
+    }
+    fn unbind(&self, clock: &Arc<AtomicU64>) {
+        let mut writers = self.0.write();
+        let i = writers
+            .live
+            .iter()
+            .position(|w| Arc::ptr_eq(&w.clock, clock))
+            .expect("registered writer");
+        writers.live[i].aliases -= 1;
+        if writers.live[i].aliases == 0 {
+            let w = writers.live.swap_remove(i);
+            writers.retired = writers.retired.wrapping_add(w.delta());
+        }
+    }
+    pub(crate) fn revision(&self) -> u64 {
+        let writers = self.0.read();
+        writers
+            .live
+            .iter()
+            .fold(writers.retired, |v, w| v.wrapping_add(w.delta()))
+    }
+}
+
+/// Publication is serialized against edits by the backend's binding lock.
+/// Remember additions since the last published set so faulting in N pages
+/// one at a time doesn't rescan the growing set N times. Removals leave
+/// earlier dirty obligations intact until the original mm joins.
+#[derive(Default)]
+struct Batch {
+    clock: Arc<AtomicU64>,
+    count: usize,
+    previous: u64,
+    stamp: OnceLock<u64>,
+    added: Vec<u64>,
+}
+impl Batch {
+    fn change(&mut self) {
+        if let Some(stamp) = self.stamp.take() {
+            self.previous = stamp;
+            self.added.clear();
+        }
+    }
+}
+
 /// Current writable bindings, with the same joined-epoch publication contract
 /// as native execution. Backend object locks serialize binding edits; publication
 /// takes the same object's read lock while shared page tables may be active.
@@ -9,9 +96,17 @@ use std::{collections::HashMap, sync::Arc};
 pub struct HardwareWrites {
     bindings: HashMap<u64, HardwareWriteFrame>,
     words: HashMap<usize, u64>,
+    batch: Batch,
     #[cfg(test)]
     regroupings: usize,
     epochs: HashMap<usize, (usize, Arc<std::sync::atomic::AtomicU64>)>,
+}
+impl Drop for HardwareWrites {
+    fn drop(&mut self) {
+        for writers in self.bindings.values().filter_map(|w| w.writers.as_ref()) {
+            writers.unbind(&self.batch.clock);
+        }
+    }
 }
 impl HardwareWrites {
     pub fn addresses(&self) -> impl Iterator<Item = u64> + '_ {
@@ -35,14 +130,36 @@ impl HardwareWrites {
                     (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                     _ => false,
                 };
-                if same_epoch && old.publication_word() == new.publication_word() {
+                let same_writers = match (&old.writers, &new.writers) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if same_epoch && same_writers && old.publication_word() == new.publication_word() {
                     *old = write.expect("present replacement");
                     return;
                 }
             }
         }
         let previous = self.bindings.remove(&va);
-        self.track(previous.as_ref(), write.as_ref());
+        if let Some(writers) = previous.as_ref().and_then(|w| w.writers.as_ref()) {
+            self.batch.change();
+            writers.unbind(&self.batch.clock);
+            self.batch.count -= 1;
+            if self.batch.count == 0 {
+                self.batch.added.clear();
+            }
+        }
+        if let Some(writers) = write.as_ref().and_then(|w| w.writers.as_ref()) {
+            self.batch.change();
+            writers.bind(&self.batch.clock);
+            self.batch.count += 1;
+            self.batch.added.push(va);
+        }
+        self.track(
+            previous.as_ref().filter(|w| w.writers.is_none()),
+            write.as_ref().filter(|w| w.writers.is_none()),
+        );
         if let Some(write) = write {
             self.bindings.insert(va, write);
         }
@@ -79,6 +196,26 @@ impl HardwareWrites {
     }
     pub fn publish(&self, memory: &View) -> std::result::Result<(), MemoryError> {
         memory.mark_hardware_private_writes();
+        let batch = &self.batch;
+        if batch.count != 0 {
+            let stamp = *batch.stamp.get_or_init(crate::new_backing_identity);
+            let seen = memory.hardware_batch_stamp();
+            if seen != stamp {
+                if seen != 0 && seen == batch.previous {
+                    for va in &batch.added {
+                        if let Some(token) = self.bindings.get(va).filter(|t| t.writers.is_some()) {
+                            memory.arm_hardware_write(token)?;
+                        }
+                    }
+                } else {
+                    for token in self.bindings.values().filter(|t| t.writers.is_some()) {
+                        memory.arm_hardware_write(token)?;
+                    }
+                }
+                memory.set_hardware_batch_stamp(stamp);
+            }
+            batch.clock.fetch_add(1, Relaxed);
+        }
         // Private canonical RAM still needs the joined dirty bit above, even
         // when no provider/code binding needs per-page publication.
         if self.words.is_empty() && self.epochs.is_empty() {

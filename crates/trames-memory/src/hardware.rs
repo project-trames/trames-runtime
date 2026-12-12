@@ -25,6 +25,7 @@ pub struct HardwareWriteFrame {
     pub(crate) root: usize,
     pub(crate) storage: u64,
     pub(crate) publication: bool,
+    pub(crate) writers: Option<Arc<crate::hardware_writes::PageWriters>>,
     pub(crate) epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl HardwareWriteFrame {

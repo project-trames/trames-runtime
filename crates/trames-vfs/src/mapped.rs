@@ -1261,6 +1261,9 @@ impl PageBacking for FileMapping {
     fn native_resident(&self) -> bool {
         !self.page.deferred()
     }
+    fn hardware_writer_versions(&self) -> bool {
+        true
+    }
     fn parallel_key(&self) -> Option<(u64, u64)> {
         Some((self.page.identity, 0))
     }
@@ -3033,6 +3036,52 @@ mod tests {
             assert!(data.pages.borrow().is_empty());
         };
     }
+    #[test]
+    fn hardware_memfd_versions_reach_late_executable_peers_and_reject_reused_slots() {
+        use trames_memory::{parallel::Registry, CpuMemory, HardwareWrites};
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"hardware-alias", 0).unwrap();
+        v.truncate_fd(fd, PAGE_SIZE).unwrap();
+        let mut writer = Memory::default();
+        mapped(
+            &v,
+            &mut writer,
+            fd,
+            0x1000,
+            PAGE_SIZE,
+            true,
+            Permissions::RW,
+        );
+        writer.prepare_hardware().unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut view = writer.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        view.write_array(0x1000, [71]).unwrap();
+        let mut writes = HardwareWrites::default();
+        writes.replace(0x1000, Some(view.hardware_write_frame(0x1000).unwrap()));
+        let mut peer = Memory::default();
+        mapped(&v, &mut peer, fd, 0x9000, PAGE_SIZE, true, Permissions::RX);
+        let code = peer.parallel_view(&mut Registry::default()).unwrap();
+        assert_eq!(code.fetch_u32(0x9000).unwrap(), 71);
+        for _ in 0..2 {
+            let old = code.instruction_page_identity(0x9000).unwrap();
+            writes.publish(&view).unwrap();
+            assert_ne!(old, code.instruction_page_identity(0x9000).unwrap());
+        }
+        drop(view);
+        writer.commit_parallel().unwrap();
+        writer.unmap(0x1000, PAGE_SIZE).unwrap();
+        writer.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        writer.write_array(0x1000, [99]).unwrap();
+        let view = writer.parallel_view(&mut registry).unwrap();
+        assert!(writes.publish(&view).is_err());
+        drop(view);
+        writer.commit_parallel().unwrap();
+        assert_eq!(writer.read_array::<1>(0x1000).unwrap(), [99]);
+        assert_eq!(v.pread(fd, 1, 0).unwrap(), [71]);
+    }
+
     #[test]
     fn hardware_publication_keeps_resident_source_across_registry_rebuild() {
         use trames_memory::{parallel::Registry, CpuMemory};

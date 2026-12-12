@@ -324,6 +324,11 @@ pub trait PageBacking: Send + Sync {
     fn hardware_write_epoch(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
         None
     }
+    /// Direct shared bytes whose observers use SharedPage::revision and whose
+    /// persistence hooks run at joined commit. Devices default to exact writes.
+    fn hardware_writer_versions(&self) -> bool {
+        false
+    }
     fn check(&self, address: u64) -> Result<(), MemoryError>;
     /// Immutable shared-mapping write-fault policy, distinct from VMA access
     /// permissions. Device control mappings can admit PROT_WRITE while some

@@ -460,6 +460,7 @@ mod tests {
         bytes: Arc<SharedPage>,
         identity: u64,
         published: AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
     }
     impl PublishedPage {
         fn new() -> Arc<Self> {
@@ -467,12 +468,16 @@ mod tests {
                 bytes: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
                 identity: crate::new_backing_identity(),
                 published: AtomicUsize::new(0),
+                fail: Default::default(),
             })
         }
     }
     impl crate::PageBacking for PublishedPage {
         fn shared_page(&self) -> Option<Arc<SharedPage>> {
             Some(self.bytes.clone())
+        }
+        fn hardware_writer_versions(&self) -> bool {
+            true
         }
         fn parallel_key(&self) -> Option<(u64, u64)> {
             Some((self.identity, 0))
@@ -490,6 +495,9 @@ mod tests {
             Some(Vec::new())
         }
         fn publish_write(&self, _: usize, _: usize) -> Result<(), crate::MemoryError> {
+            if self.fail.swap(false, Ordering::Relaxed) {
+                return Err(crate::MemoryError::BackingIo(5));
+            }
             self.published.fetch_add(1, Ordering::Relaxed);
             crate::backing_changed();
             Ok(())
@@ -520,6 +528,124 @@ mod tests {
         fn next_page(&self, _: u64) -> Result<Arc<dyn crate::PageBacking>, crate::MemoryError> {
             Err(crate::MemoryError::InvalidRange)
         }
+    }
+
+    fn writer_view(
+        memory: &mut crate::Memory,
+        registry: &mut crate::parallel::Registry,
+    ) -> crate::parallel::View {
+        registry.use_hardware();
+        let mut view = memory.parallel_view(registry).unwrap();
+        view.enable_hardware();
+        view
+    }
+    #[test]
+    fn hardware_writer_aliases_retire_without_losing_versions_or_dirty_work() {
+        use crate::{CpuMemory, HardwareWrites, Memory, Permissions};
+        let first = PublishedPage::new();
+        let second = PublishedPage::new();
+        let mut memory = Memory::default();
+        for (va, p) in [(0x1000, &first), (0x2000, &second), (0x90000, &first)] {
+            memory
+                .map_backed(va, vec![p.clone()], true, Permissions::RW, false)
+                .unwrap();
+            memory.write_array(va, [0]).unwrap();
+        }
+        let mut registry = Default::default();
+        let mut view = writer_view(&mut memory, &mut registry);
+        let mut writes = HardwareWrites::default();
+        let token = view.hardware_write_frame(0x1000).unwrap();
+        assert!(token.writers.is_some());
+        let start = first.bytes.revision();
+        let untouched = second.bytes.revision();
+        let before = first.published.load(Ordering::Relaxed);
+        writes.replace(0x1000, Some(token.clone()));
+        writes.publish(&view).unwrap();
+        writes.replace(0x90000, Some(view.hardware_write_frame(0x90000).unwrap()));
+        let monitor = view.exclusive_read(0x90000, &mut [0; 8]).unwrap();
+        writes.publish(&view).unwrap();
+        assert!(!view
+            .exclusive_write(0x90000, &[1; 8], Some(monitor))
+            .unwrap());
+        assert_eq!(first.bytes.revision(), start + 2);
+        assert_eq!(second.bytes.revision(), untouched);
+        writes.replace(0x1000, None);
+        writes.replace(0x2000, Some(view.hardware_write_frame(0x2000).unwrap()));
+        writes.publish(&view).unwrap();
+        assert_eq!(first.bytes.revision(), start + 3);
+        assert_eq!(second.bytes.revision(), untouched + 1);
+        writes.replace(0x90000, None);
+        writes.publish(&view).unwrap();
+        assert_eq!(first.bytes.revision(), start + 3);
+        writes.replace(0x1000, Some(token));
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(first.published.load(Ordering::Relaxed), before + 1);
+        let retained = writer_view(&mut memory, &mut registry);
+        crate::backing_changed();
+        let next = writer_view(&mut memory, &mut registry);
+        writes.publish(&retained).unwrap();
+        drop(retained);
+        drop(next);
+        drop(writes);
+        assert_eq!(first.bytes.revision(), start + 4);
+        memory.commit_parallel().unwrap();
+        assert_eq!(first.published.load(Ordering::Relaxed), before + 2);
+        memory.unmap(0x1000, 4096).unwrap();
+        memory.map(0x1000, 4096, Permissions::RW).unwrap();
+        memory.write_array(0x1000, [7]).unwrap();
+        assert_eq!(first.bytes.revision(), start + 4);
+    }
+
+    #[test]
+    fn hardware_writer_concurrent_mms_rearm_and_retry_independently() {
+        use crate::{HardwareWrites, Memory, Permissions};
+        let page = PublishedPage::new();
+        let mut registry = Default::default();
+        let mut create = || {
+            let mut memory = Memory::default();
+            memory
+                .map_backed(0x1000, vec![page.clone()], true, Permissions::RW, false)
+                .unwrap();
+            memory.write_array(0x1000, [0]).unwrap();
+            let view = writer_view(&mut memory, &mut registry);
+            let mut writes = HardwareWrites::default();
+            writes.replace(0x1000, Some(view.hardware_write_frame(0x1000).unwrap()));
+            (memory, view, writes)
+        };
+        let (mut left, a, wa) = create();
+        let (mut right, b, wb) = create();
+        let before = page.published.load(Ordering::Relaxed);
+        let start = page.bytes.revision();
+        std::thread::scope(|scope| {
+            for (view, writes) in [(&a, &wa), (&b, &wb)] {
+                let peer = view.clone();
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        writes.publish(&peer).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(page.bytes.revision(), start + 200);
+        drop(a);
+        drop(b);
+        page.fail.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            left.commit_parallel(),
+            Err(crate::MemoryError::BackingIo(5))
+        ));
+        right.commit_parallel().unwrap();
+        left.commit_parallel().unwrap();
+        assert_eq!(page.published.load(Ordering::Relaxed), before + 2);
+        let v = writer_view(&mut left, &mut registry);
+        wa.publish(&v).unwrap();
+        drop(v);
+        drop(wa);
+        drop(wb);
+        assert_eq!(page.bytes.revision(), start + 201);
+        left.commit_parallel().unwrap();
+        assert_eq!(page.published.load(Ordering::Relaxed), before + 3);
     }
 
     #[test]

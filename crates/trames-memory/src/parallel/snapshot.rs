@@ -616,9 +616,7 @@ impl Memory {
                 .dirty_pages
                 .iter()
                 .all(|word| word.load(Ordering::Relaxed) == 0));
-            snapshot.dirty_pages = (0..self.frames.len().div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect();
+            snapshot.dirty_pages = DirtyPages::new(self.frames.len());
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.

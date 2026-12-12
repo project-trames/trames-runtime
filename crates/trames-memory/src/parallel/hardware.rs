@@ -460,8 +460,63 @@ impl View {
                 .mutable()
                 .map_or(frame.bytes.identity, |bytes| bytes.identity),
             publication: frame.hardware_track_writes,
+            writers: if frame.hardware_writer_versions
+                && !frame.bytes.executable.load(Ordering::Relaxed)
+            {
+                frame
+                    .bytes
+                    .mutable()
+                    .filter(|p| !p.has_external_revision())
+                    .map(|p| p.hardware_writers.get_or_init(Default::default).clone())
+            } else {
+                None
+            },
             epoch: frame.hardware_write_epoch.clone(),
         })
+    }
+    pub(crate) fn hardware_batch_stamp(&self) -> u64 {
+        self.snapshot.dirty_pages.stamp.load(Ordering::Relaxed)
+    }
+    pub(crate) fn set_hardware_batch_stamp(&self, stamp: u64) {
+        self.snapshot
+            .dirty_pages
+            .stamp
+            .store(stamp, Ordering::Relaxed);
+    }
+    pub(crate) fn arm_hardware_write(
+        &self,
+        token: &crate::HardwareWriteFrame,
+    ) -> Result<(), MemoryError> {
+        let position = self
+            .snapshot
+            .positions
+            .get(token.root)
+            .copied()
+            .flatten()
+            .ok_or(MemoryError::InvalidRange)?;
+        let frame = &self.snapshot.frames[position];
+        if token.vm != self.snapshot.identity
+            || token.base != frame.base
+            || !frame.permissions.write
+            || !frame.hardware_writer_versions
+            || !frame
+                .bytes
+                .mutable()
+                .is_some_and(|p| p.identity == token.storage)
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        if let Some(error) = &frame.error {
+            return Err(error.clone());
+        }
+        let word = token.root / 64;
+        let bit = 1 << (token.root % 64);
+        let journal = &self.snapshot.dirty_pages;
+        // Keep live smaps and native observers of other aliases up to date.
+        frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        journal.hardware[word].fetch_or(bit, Ordering::Relaxed);
+        journal[word].fetch_or(bit, Ordering::Relaxed);
+        Ok(())
     }
     pub fn mark_hardware_frame_write(
         &self,

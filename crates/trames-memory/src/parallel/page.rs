@@ -149,6 +149,7 @@ pub struct MutablePage {
     readers: parking_lot::Mutex<Option<std::sync::Arc<ReadDescriptor>>>,
     resource: OnceLock<std::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<std::sync::Arc<AtomicU64>>,
+    pub(super) hardware_writers: OnceLock<std::sync::Arc<crate::hardware_writes::PageWriters>>,
     bytes: UnsafeCell<Bytes>,
     reservations: OnceLock<Box<ReservationRows>>,
     reservation_base: AtomicU64,
@@ -905,14 +906,18 @@ impl MutablePage {
             observation.epoch.store(epoch, Ordering::Relaxed);
             observation.dirty.store(false, Ordering::Relaxed);
         }
-        Some((self.identity, epoch, self.version.load(Ordering::Acquire)))
+        Some((self.identity, epoch, self.revision()))
     }
     pub fn revision(&self) -> u64 {
-        self.version.load(Ordering::Acquire).wrapping_add(
-            self.external_revision
-                .as_ref()
-                .map_or(0, |v| v.load(Ordering::Relaxed)),
-        )
+        self.version
+            .load(Ordering::Acquire)
+            .wrapping_add(self.outside_writes())
+    }
+    fn outside_writes(&self) -> u64 {
+        self.external_revision
+            .as_ref()
+            .map_or(0, |v| v.load(Ordering::Relaxed))
+            .wrapping_add(self.hardware_writers.get().map_or(0, |w| w.revision()))
     }
     pub(crate) fn has_external_revision(&self) -> bool {
         self.external_revision.is_some()
@@ -995,6 +1000,7 @@ impl MutablePage {
         Self {
             resource: OnceLock::new(),
             external_revision: None,
+            hardware_writers: OnceLock::new(),
             unmaterialized: AtomicBool::new(unmaterialized),
             unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
@@ -1599,11 +1605,7 @@ impl<'a> Guard<'a> {
     }
     pub fn reservation(&self, slot: usize) -> u64 {
         self.covers(slot * 16, 16);
-        let external = self
-            .page()
-            .external_revision
-            .as_ref()
-            .map_or(0, |v| v.load(Ordering::Relaxed));
+        let external = self.page().outside_writes();
         #[cfg(all(
             feature = "native-code",
             target_arch = "aarch64",

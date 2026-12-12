@@ -278,6 +278,13 @@ pub(super) fn prepare_frame(
         // invent a write and rebuild code metadata after every joined epoch.
         hardware_track_writes: hardware_write_epoch.is_none()
             && (!direct || page.backing.as_ref().is_some_and(|b| b.shared)),
+        hardware_writer_versions: direct
+            && !page.permissions.execute
+            && hardware_write_epoch.is_none()
+            && page
+                .backing
+                .as_ref()
+                .is_some_and(|b| b.shared && b.object.hardware_writer_versions()),
         hardware_write_epoch,
         dynamic_code: page.permissions.execute
             && (page.permissions.write
@@ -294,7 +301,10 @@ impl Memory {
     pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
         let snapshot = &self.parallel_cache.as_ref()?.snapshot;
         let frame = &snapshot.frames[*snapshot.pages.get(&base)?];
-        (frame.bytes.dirty.load(Ordering::Relaxed) != 0).then_some(frame.bytes.private_source)
+        let hardware = snapshot.dirty_pages.hardware[frame.root_frame / 64].load(Ordering::Relaxed);
+        (frame.bytes.dirty.load(Ordering::Relaxed) != 0
+            || hardware & (1 << (frame.root_frame % 64)) != 0)
+            .then_some(frame.bytes.private_source)
     }
 }
 
@@ -650,11 +660,7 @@ impl Memory {
                         && !self.parallel_reservations_dirty
                 })
                 .map_or_else(
-                    || {
-                        (0..self.frames.len().div_ceil(64))
-                            .map(|_| AtomicU64::new(0))
-                            .collect()
-                    },
+                    || DirtyPages::new(self.frames.len()),
                     |c| c.snapshot.dirty_pages.clone(),
                 ),
             frames,
@@ -714,7 +720,12 @@ impl Memory {
             return Ok(());
         };
         let result = (|| {
-            for (word_index, word) in cache.snapshot.dirty_pages.iter().enumerate() {
+            let mut published = std::collections::HashSet::new();
+            let journal = &cache.snapshot.dirty_pages;
+            // All hardware workers have joined. Re-arm even after an error;
+            // pending masks survive until their provider actually succeeds.
+            journal.stamp.store(0, Ordering::Relaxed);
+            for (word_index, word) in journal.iter().enumerate() {
                 // This mm's workers are joined, so its bitmap is stable. A
                 // shared ConcurrentPage's dirty mask may also include other-mm
                 // stores; swap harvests them without clearing their own bitmap.
@@ -726,6 +737,18 @@ impl Memory {
                     let frame = &cache.snapshot.frames[index];
                     debug_assert!(frame.permissions.write);
                     let mut dirty = frame.bytes.dirty.swap(0, Ordering::Relaxed);
+                    let mask = 1 << bit;
+                    let hardware = &journal.hardware[word_index];
+                    let armed = hardware.load(Ordering::Relaxed) & mask != 0;
+                    // Another mm may already have taken the physical mask.
+                    // Keep the original per-allocation alias coalescing here.
+                    if armed
+                        && (!cache.snapshot.has_aliases || published.insert(frame.bytes.identity))
+                    {
+                        dirty = u64::MAX;
+                    } else if armed && dirty == 0 {
+                        hardware.fetch_and(!mask, Ordering::Relaxed);
+                    }
                     if dirty == 0 {
                         pending &= pending - 1;
                         if !retain_dirty {
@@ -791,6 +814,9 @@ impl Memory {
                                 dirty &= !(((1u64 << count) - 1) << first);
                             }
                         }
+                    }
+                    if armed {
+                        hardware.fetch_and(!mask, Ordering::Relaxed);
                     }
                     let page = self.frames[frame.root_frame]
                         .as_ref()
