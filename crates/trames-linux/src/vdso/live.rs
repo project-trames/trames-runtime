@@ -5,13 +5,14 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 use trames_memory::{PageBacking, SharedMapping, SharedPage};
 
 pub struct Clock {
     mapping: trames_shared::Mapping,
     page: Arc<SharedPage>,
     sample: Arc<dyn Fn() -> TimeBase + Send + Sync>,
-    writer: Mutex<()>,
+    next_refresh: Mutex<Option<Instant>>,
     identity: u64,
 }
 impl Clock {
@@ -22,13 +23,25 @@ impl Clock {
         unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(10) }
             .fetch_add(1, Ordering::Relaxed);
     }
-    pub fn refresh(&self) {
-        let Ok(_writer) = self.writer.try_lock() else {
+    /// Explicit time syscalls return fresh host values independently of the
+    /// guest calibration. Only refresh an aging page. clock.c rejects samples
+    /// older than 250 ms even if the host has slept or its clock has drifted.
+    pub(crate) fn refresh_if_due(&self) {
+        let Ok(mut next) = self.next_refresh.try_lock() else {
             return;
         };
-        self.publish(true);
+        let now = Instant::now();
+        if next.is_none_or(|deadline| now >= deadline) {
+            *next = Some(self.publish(true, now));
+        }
     }
-    fn publish(&self, preserve_monotonic: bool) {
+    pub fn refresh(&self) {
+        let Ok(mut next) = self.next_refresh.try_lock() else {
+            return;
+        };
+        *next = Some(self.publish(true, Instant::now()));
+    }
+    fn publish(&self, preserve_monotonic: bool, start: Instant) -> Instant {
         let mut time = (self.sample)();
         // The initialized shared file is page aligned and permanently retained.
         // Host writes are aligned atomic words; guest AArch64 uses the matching
@@ -77,12 +90,15 @@ impl Clock {
             cell(index + 2).store(value, Ordering::Relaxed);
         }
         cell(0).store(sequence.wrapping_add(2), Ordering::Release);
+        // Leave headroom for the guest expiry and retry a failed calibration
+        // soon without making a burst of fallbacks re-sample on every syscall.
+        start + Duration::from_millis(if time.frequency == 0 { 1 } else { 200 })
     }
 }
 impl trames_shared::monotonic::ClockObserver for Clock {
     fn clock_changed(&self) {
-        let _guard = self.writer.lock().unwrap();
-        self.publish(false);
+        let mut next = self.next_refresh.lock().unwrap();
+        *next = Some(self.publish(false, Instant::now()));
     }
 }
 impl PageBacking for Clock {
@@ -185,7 +201,7 @@ pub fn bind(
         mapping,
         page,
         sample,
-        writer: Mutex::new(()),
+        next_refresh: Mutex::new(None),
         identity: trames_memory::new_backing_identity(),
     });
     clock.refresh();
@@ -197,6 +213,39 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_syscalls_reuse_calibration_but_resume_and_expiry_resample() {
+        let mut memory = Memory::default();
+        let base = install(&mut memory).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let clock = bind(
+            &mut memory,
+            base,
+            Arc::new(move || TimeBase {
+                frequency: 10_000_000,
+                counter: count.fetch_add(1, Ordering::Relaxed),
+                ..TimeBase::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        let now = Instant::now();
+        let deadline = clock.next_refresh.lock().unwrap().unwrap();
+        assert!(deadline <= now + Duration::from_millis(200));
+        *clock.next_refresh.lock().unwrap() = Some(now + Duration::from_secs(60));
+        for _ in 0..1000 {
+            clock.refresh_if_due();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        *clock.next_refresh.lock().unwrap() = Some(now);
+        clock.refresh_if_due();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        clock.refresh();
+        trames_shared::monotonic::ClockObserver::clock_changed(&*clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
     #[test]
     fn normal_refresh_cannot_rewind_monotonic_but_pause_observer_can_rebase() {
         let mut memory = Memory::default();

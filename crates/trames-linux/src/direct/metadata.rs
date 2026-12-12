@@ -119,7 +119,7 @@ impl DirectSyscalls {
             return None;
         }
         if let Some(clock) = &self.vdso_clock {
-            clock.refresh();
+            clock.refresh_if_due();
         }
         if number == 169 {
             if !memory.async_faults_possible() {
