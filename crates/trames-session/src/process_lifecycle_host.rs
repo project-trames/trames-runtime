@@ -312,6 +312,16 @@ mod tests {
         (k, output, process)
     }
     #[test]
+    fn host_launch_preserves_inherited_cpu_mask() {
+        let (k, mut output, _) = setup(false);
+        let root = k.processes.get(&1).unwrap();
+        root.signals.io.scheduling.set_affinity(0b101);
+        let (child, _) = birth::Birth::capture(&k)
+            .prepare_host(&root, output.0.take().unwrap())
+            .unwrap();
+        assert_eq!(child.process.signals.io.effective_affinity(), 0b101);
+    }
+    #[test]
     fn embedding_poll_never_holds_original_task_custody() {
         struct Probe {
             task: tasks::Handle<Cpu>,

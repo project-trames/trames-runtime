@@ -818,11 +818,15 @@ impl Birth {
         child.tgid = id;
         child.set_session(id);
         child.set_group(id);
+        // Reset signal dispositions for a host launch without replacing the
+        // affinity inherited at fork with Scheduling's unbounded default.
+        let affinity = child.signals.io.scheduling.affinity();
         child.signals = Signals {
             presence: child.signals.presence.clone(),
             io_directory: root.signals.io_directory.clone(),
             ..Signals::default()
         };
+        child.signals.io.scheduling.set_affinity(affinity);
         child.linux.vfs.set_controlling_terminal(None)?;
         let terminal = child
             .linux
