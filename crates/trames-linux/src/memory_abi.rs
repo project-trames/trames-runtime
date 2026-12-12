@@ -38,9 +38,12 @@ pub trait LinuxMemoryAbi: GuestAbi + trames_memory::UserAbi {
         };
         let fits = |at: u64| at.checked_add(len).is_some_and(|end| end <= high);
         let first = memory.find_free(start, len).filter(|&at| fits(at));
-        let fallback = low.max(0x1000_0000);
+        // The 256 MiB placement hint is not the ABI floor. On exhaustion
+        // include low holes beside a static executable's brk, without
+        // crossing MAP_32BIT's lower bound or returning a null pointer.
+        let fallback = low.max(PAGE_SIZE);
         first.or_else(|| {
-            (start != fallback)
+            (start > fallback)
                 .then(|| memory.find_free(fallback, len).filter(|&at| fits(at)))
                 .flatten()
         })
@@ -235,4 +238,17 @@ impl Linux {
         }
         Some(result.map(|()| 0).map_err(Self::memory_errno))
     }
+}
+
+#[test]
+fn amd64_mmap_falls_back_below_the_normal_cursor_without_escaping_map32() {
+    let mut memory = Memory::default();
+    memory.set_va_limit(1 << 32).unwrap();
+    memory.map(0x8800_0000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.map(0x0040_0000, PAGE_SIZE, Permissions::RW).unwrap();
+    let find = |len, flags| X86_64Abi::find_mapping(&memory, 0x1000_0000, len, flags);
+    assert_eq!(find(PAGE_SIZE, 0), Some(0x1000_0000));
+    assert_eq!(find(1 << 31, 0), Some(0x0040_0000 + PAGE_SIZE));
+    assert_eq!(find(1 << 31, 0x40), None);
+    assert_eq!(find(PAGE_SIZE, 0x40), Some(1 << 30));
 }
