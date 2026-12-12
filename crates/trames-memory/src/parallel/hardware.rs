@@ -722,8 +722,27 @@ impl View {
         address: u64,
         allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
     ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
+        // SAFETY: identical admission and ownership contract.
+        unsafe {
+            self.export_hardware_extent(address, crate::HARDWARE_MAPPING_CHUNK_SIZE, allocate)
+        }
+    }
+    /// Bind an aligned power-of-two run inside one mapping chunk. Backends
+    /// may publish separate leaves for this owner, with the same RW/NX rights.
+    ///
+    /// # Safety
+    /// Same as [Self::export_hardware_range]. The allocation covers exactly
+    /// `len` demand-zero bytes and remains live until the last leaf retires.
+    pub unsafe fn export_hardware_extent(
+        &self,
+        address: u64,
+        len: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
         assert!(self.hardware_mode);
-        let len = crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        if !len.is_power_of_two() || len <= PAGE_SIZE || len > crate::HARDWARE_MAPPING_CHUNK_SIZE {
+            return Err(MemoryError::InvalidRange);
+        }
         let base = address & !(len - 1);
         Memory::end(base, len)?;
         self.snapshot

@@ -653,20 +653,14 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
         }
         Ok(self.shard.chunks.get_mut(&self.key).unwrap())
     }
-    pub fn map_4k<E>(
+    fn small<E>(
         &mut self,
-        va: u64,
-        storage: Arc<dyn HardwareStorage>,
-        info: HardwarePageInfo,
-        mut alloc: impl FnMut() -> Result<P, E>,
-    ) -> Result<MapResult, MapError<E>> {
-        address(va)?;
-        assert_eq!(va >> 21, self.key);
-        physical(storage.physical_address(), self.tables.physical_limit)?;
+        alloc: &mut impl FnMut() -> Result<P, E>,
+    ) -> Result<&mut Mapping<P>, MapError<E>> {
         let tables = self.tables;
         let key = self.key;
-        let chunk = self.chunk(&mut alloc)?;
-        tables.split(chunk, key, &mut alloc)?;
+        let chunk = self.chunk(alloc)?;
+        tables.split(chunk, key, alloc)?;
         if chunk.mapping.is_none() {
             let pt = alloc().map_err(MapError::Storage)?;
             physical(pt.physical_address(), tables.physical_limit)?;
@@ -679,7 +673,73 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             });
             entry(chunk.directory.as_ref(), (key & 511) as usize).store(gpa | 7, Ordering::Release);
         }
-        let Mapping::Small { pt, leaves, count } = chunk.mapping.as_mut().unwrap() else {
+        Ok(chunk.mapping.as_mut().unwrap())
+    }
+    /// Publish a uniform private RW/NX run into vacant PTEs. Never promote
+    /// permissions or displace an existing leaf. The caller holds the chunk
+    /// guard throughout admission, so only fresh translations become visible.
+    pub fn map_4k_extent<E>(
+        &mut self,
+        va: u64,
+        owner: Arc<dyn HardwareRange>,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<bool, MapError<E>> {
+        address(va)?;
+        assert_eq!(va >> 21, self.key);
+        let len = owner.len() as u64;
+        if !len.is_power_of_two()
+            || len <= PAGE_SIZE
+            || len > BLOCK_SIZE
+            || !va.is_multiple_of(len)
+            || va + len > X86_64Abi::ADDRESS_LIMIT
+        {
+            return Err(MapError::VirtualAddress(va));
+        }
+        let gpa = owner.physical_address();
+        physical(gpa, self.tables.physical_limit)?;
+        if gpa + len > self.tables.physical_limit {
+            return Err(MapError::PhysicalAddress(gpa));
+        }
+        if self
+            .shard
+            .chunks
+            .get(&self.key)
+            .is_some_and(|c| matches!(c.mapping, Some(Mapping::Large { .. })))
+        {
+            return Ok(false);
+        }
+        let Mapping::Small { pt, leaves, count } = self.small(&mut alloc)? else {
+            unreachable!()
+        };
+        let first = ((va >> 12) & 511) as usize;
+        let run = &mut leaves[first..first + (len / PAGE_SIZE) as usize];
+        if run.iter().any(Option::is_some) {
+            return Ok(false);
+        }
+        for (i, slot) in run.iter_mut().enumerate() {
+            let offset = i * PAGE_SIZE as usize;
+            *slot = Some(Leaf {
+                backing: Backing::Range(owner.clone(), offset),
+                info: None,
+                flags: 7 | NX,
+            });
+            entry(pt, first + i).store((gpa + offset as u64) | 7 | NX, Ordering::Release);
+        }
+        *count += run.len() as u16;
+        Ok(true)
+    }
+    pub fn map_4k<E>(
+        &mut self,
+        va: u64,
+        storage: Arc<dyn HardwareStorage>,
+        info: HardwarePageInfo,
+        mut alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<MapResult, MapError<E>> {
+        address(va)?;
+        assert_eq!(va >> 21, self.key);
+        physical(storage.physical_address(), self.tables.physical_limit)?;
+        let tables = self.tables;
+        let Mapping::Small { pt, leaves, count } = self.small(&mut alloc)? else {
             unreachable!()
         };
         let index = ((va >> 12) & 511) as usize;
@@ -928,6 +988,45 @@ mod tests {
             exclusive: true,
             writable: write,
         }
+    }
+    #[test]
+    fn extent_publishes_only_vacant_leaves_and_retires_after_ack() {
+        let pool = Pool::new();
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let ram = Ram::new(0x1000_0000, 65536);
+        let owner = Arc::downgrade(&ram);
+        let va = 0x1f0000;
+        let before = tables.tlb_generation();
+        assert!(tables
+            .lock(va)
+            .map_4k_extent(va, ram.clone(), || pool.page())
+            .unwrap());
+        assert_eq!(tables.mapped_pages(), 16);
+        assert_eq!(tables.tlb_generation(), before);
+        assert!(tables.binding(va - 4096).is_none());
+        for i in 0..16 {
+            let at = va + i * 4096;
+            assert_eq!(tables.binding(at).unwrap().physical, ram.gpa + i * 4096);
+            assert!(tables.lock(at).satisfies(at, Access::Write));
+            assert!(!tables.lock(at).satisfies(at, Access::Execute));
+        }
+        tables
+            .invalidate_range(va..va + 4096, || pool.page())
+            .unwrap();
+        assert!(!tables
+            .lock(va)
+            .map_4k_extent(va, ram, || pool.page())
+            .unwrap());
+        assert!(tables.binding(va).is_none());
+        tables
+            .invalidate_range(va..va + 65536, || pool.page())
+            .unwrap();
+        assert!(owner.upgrade().is_some());
+        // SAFETY: no native CPU uses these tables.
+        unsafe {
+            tables.reclaim_up_to(tables.tlb_generation());
+        }
+        assert!(owner.upgrade().is_none());
     }
     #[test]
     fn live_sparse_invalidation_skips_virtual_holes_and_retains_owners_until_flush() {

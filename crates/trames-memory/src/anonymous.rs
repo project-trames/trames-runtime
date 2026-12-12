@@ -10,7 +10,7 @@ pub(super) struct Resident {
 #[derive(Default)]
 struct NativeRanges {
     ranges: BTreeMap<u64, NativeRange>,
-    refused: BTreeSet<u64>,
+    refused: BTreeSet<(u64, usize)>,
 }
 #[derive(Clone)]
 struct NativeRange {
@@ -308,10 +308,19 @@ impl Store {
                 self.account.peak_bytes();
             }
             native.ranges.remove(&base);
-            native.refused.insert(base);
+            native.refused.insert((base, len));
             return Ok(None);
         }
-        if native.refused.contains(&base) {
+        // An occupied page vetoes its containing block, but not disjoint
+        // smaller runs. Reject overlaps in either direction under the same
+        // lock used by individual page allocation.
+        if native.refused.contains(&(base, len))
+            || native
+                .ranges
+                .range(..base + len as u64)
+                .next_back()
+                .is_some_and(|(&at, r)| at + r.len() as u64 > base)
+        {
             return Ok(None);
         }
         // Get and install take this object lock before the shards. No page can
@@ -321,7 +330,7 @@ impl Store {
             .iter()
             .any(|s| s.read().range(base..base + len as u64).next().is_some())
         {
-            native.refused.insert(base);
+            native.refused.insert((base, len));
             return Ok(None);
         }
         let range = allocate()?;
@@ -1220,17 +1229,21 @@ mod native_tests {
     use crate::{parallel::Registry, CpuMemory, HardwareRange, HardwareStorage};
     use std::sync::atomic::AtomicUsize;
     struct Native {
+        length: usize,
         pointer: usize,
         resident: AtomicUsize,
         queries: AtomicUsize,
     }
     impl Native {
         fn new() -> Arc<Self> {
-            let length = HARDWARE_MAPPING_CHUNK_SIZE as usize;
+            Self::with_len(HARDWARE_MAPPING_CHUNK_SIZE as usize)
+        }
+        fn with_len(length: usize) -> Arc<Self> {
             let layout = std::alloc::Layout::from_size_align(length, PAGE_SIZE as usize).unwrap();
             let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
             assert!(!pointer.is_null());
             Arc::new(Self {
+                length,
                 pointer: pointer as usize,
                 resident: AtomicUsize::new(0),
                 queries: AtomicUsize::new(0),
@@ -1242,11 +1255,7 @@ mod native_tests {
             unsafe {
                 std::alloc::dealloc(
                     self.pointer as *mut _,
-                    std::alloc::Layout::from_size_align(
-                        HARDWARE_MAPPING_CHUNK_SIZE as usize,
-                        PAGE_SIZE as usize,
-                    )
-                    .unwrap(),
+                    std::alloc::Layout::from_size_align(self.length, PAGE_SIZE as usize).unwrap(),
                 );
             }
         }
@@ -1264,7 +1273,7 @@ mod native_tests {
     }
     unsafe impl HardwareRange for Native {
         fn len(&self) -> usize {
-            HARDWARE_MAPPING_CHUNK_SIZE as usize
+            self.length
         }
         fn resident_bytes(&self) -> usize {
             self.queries.fetch_add(1, Ordering::Relaxed);
@@ -1287,6 +1296,85 @@ mod native_tests {
         r.use_hardware();
         m.prepare_hardware().unwrap();
         (m, r)
+    }
+    #[test]
+    fn native_extent_admission_respects_existing_owners_and_vma_boundaries() {
+        const LEN: u64 = 65536;
+        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        let small = Native::with_len(LEN as usize);
+        unsafe {
+            v.export_hardware_extent(0x21f000, LEN, || Ok(small.clone()))
+                .unwrap()
+                .unwrap();
+            assert!(v
+                .export_hardware_range(0x200000, || panic!())
+                .unwrap()
+                .is_none());
+            assert!(v
+                .export_hardware_extent(0x218000, LEN / 2, || panic!())
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(m.resident_bytes(), 0);
+        unsafe {
+            small
+                .pointer()
+                .add(3 * PAGE_SIZE as usize)
+                .cast::<u64>()
+                .write(713);
+        }
+        small.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        assert_eq!(v.read_array::<8>(0x213000).unwrap(), 713u64.to_le_bytes());
+        drop(v);
+        m.commit_parallel().unwrap();
+        m.protect(0x22f000, PAGE_SIZE, Permissions::R).unwrap();
+        m.unmap(0x236000, PAGE_SIZE).unwrap();
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        for address in [0x220000, 0x230000] {
+            assert!(
+                unsafe { v.export_hardware_extent(address, LEN, || panic!()) }
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        drop(v);
+        m.commit_parallel().unwrap();
+        let mut child = m.clone();
+        child.write_array(0x213000, 714u64.to_le_bytes()).unwrap();
+        assert_eq!(m.read_array::<8>(0x213000).unwrap(), 713u64.to_le_bytes());
+        m.unmap(0x210000, LEN).unwrap();
+        assert_eq!(
+            child.read_array::<8>(0x213000).unwrap(),
+            714u64.to_le_bytes()
+        );
+    }
+    #[test]
+    fn refused_block_does_not_poison_its_empty_prefix() {
+        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        v.read_array::<8>(0x218000).unwrap();
+        unsafe {
+            assert!(v
+                .export_hardware_range(0x200000, || panic!())
+                .unwrap()
+                .is_none());
+            assert!(v
+                .export_hardware_extent(0x200000, 65536, || Ok(Native::with_len(65536)))
+                .unwrap()
+                .is_some());
+        }
+        let (mut m, mut r) = setup(65536);
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        assert!(
+            unsafe { v.export_hardware_extent(0x200000, 65536, || panic!()) }
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn native_peak_ceiling_skips_queries_but_current_and_growth_stay_fresh() {
