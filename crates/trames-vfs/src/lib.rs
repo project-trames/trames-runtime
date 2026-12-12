@@ -246,6 +246,9 @@ pub const MAX_FILE_WRITE: usize = 8 * 1024 * 1024;
 pub const MAX_PATH: usize = 4096;
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_NODES: usize = 1024;
+/// Initial RLIMIT_NOFILE soft limit (Linux INR_OPEN_CUR). Applications can
+/// raise it to their hard limit without changing the system-wide ceiling.
+pub const DEFAULT_NOFILE_SOFT: u32 = 1024;
 /// Linux's default nr_open ceiling. Tables allocate only occupied slots.
 pub const DEFAULT_MAX_FDS: u32 = 1 << 20;
 /// Linux nr_open_max, rounded for a 64-bit fd bitmap. Tables remain sparse.

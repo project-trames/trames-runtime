@@ -2027,7 +2027,7 @@ impl DirectFds {
     pub fn descriptor_limit(&self) -> u32 {
         self.1
             .as_ref()
-            .map_or(DEFAULT_MAX_FDS, SharedFiles::descriptor_limit)
+            .map_or(DEFAULT_NOFILE_SOFT, SharedFiles::descriptor_limit)
     }
     pub fn select_count(&self, requested: u32) -> u32 {
         if requested <= 64 {
@@ -2528,6 +2528,8 @@ mod tests {
     #[test]
     fn live_shared_and_owner_interests_share_the_original_limit_and_cursor() {
         let mut v = Vfs::default();
+        // Exercise the 1024-watch limit independently of process EMFILE.
+        v.set_descriptor_limit(2048);
         let ep = v.epoll_create(0).unwrap();
         let signal = v.signalfd(-1, 1 << 10, 0).unwrap();
         v.epoll_ctl(ep, 1, signal, 1, 100).unwrap();

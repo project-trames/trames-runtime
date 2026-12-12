@@ -64,7 +64,7 @@ fn import_keeps_prefix_and_target_is_looked_up_only_after_complete_input() {
         [42, 7 | (1u64 << 32), 0x1ff8, 0x1100, 0, 0],
     );
     assert_eq!(call.check(&mut memory), None);
-    assert_eq!(old.get(7).0, trames_vfs::DEFAULT_MAX_FDS as u64);
+    assert_eq!(old.get(7).0, trames_vfs::DEFAULT_NOFILE_SOFT as u64);
     drop(first);
     let next = Arc::new(crate::task::Presence::default());
     authority
@@ -77,7 +77,7 @@ fn import_keeps_prefix_and_target_is_looked_up_only_after_complete_input() {
     memory.wait.finish();
     assert_eq!(call.check(&mut memory), Some(Ok(0)));
     assert_eq!(replacement.get(7), (8, 16));
-    assert_eq!(old.get(7).0, trames_vfs::DEFAULT_MAX_FDS as u64);
+    assert_eq!(old.get(7).0, trames_vfs::DEFAULT_NOFILE_SOFT as u64);
 }
 #[test]
 fn original_target_survives_output_wait_without_keeping_pid_visible_or_retargeting_reuse() {
@@ -109,7 +109,7 @@ fn original_target_survives_output_wait_without_keeping_pid_visible_or_retargeti
     memory.wait.finish();
     assert_eq!(call.check(&mut memory), Some(Ok(0)));
     assert!(weak.upgrade().is_none());
-    assert_eq!(replacement.get(7).0, trames_vfs::DEFAULT_MAX_FDS as u64);
+    assert_eq!(replacement.get(7).0, trames_vfs::DEFAULT_NOFILE_SOFT as u64);
     assert_eq!(memory.memory.read_u64(0x2000).unwrap(), 128);
 }
 #[test]

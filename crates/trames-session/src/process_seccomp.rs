@@ -2193,7 +2193,7 @@ mod tests {
                 assert_eq!(
                     p.memory.read_u64(0x1000).unwrap(),
                     if decision == 0x7fff0000 {
-                        trames_vfs::DEFAULT_MAX_FDS as u64
+                        trames_vfs::DEFAULT_NOFILE_SOFT as u64
                     } else {
                         0
                     }

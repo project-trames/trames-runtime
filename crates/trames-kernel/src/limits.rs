@@ -457,6 +457,25 @@ mod tests {
         assert_eq!(v.descriptor_limit() as u64, limits.get(7).0);
     }
     #[test]
+    fn initial_nofile_is_independent_of_nr_open_and_can_be_raised_unprivileged() {
+        let mut v = Vfs::default();
+        let limits = Limits::new(&v);
+        let hard = trames_vfs::DEFAULT_MAX_FDS as u64;
+        assert_eq!(limits.get(7), (1024, hard));
+        assert_eq!(v.descriptor_ceiling().get() as u64, hard);
+        let fd = v.eventfd(0, 0).unwrap();
+        assert_eq!(v.dup3(fd, 1024, 0), Err(Errno(9)));
+        assert_eq!(
+            limits.exchange(7, Some((hard, hard)), fixed(), false),
+            Ok((1024, hard))
+        );
+        assert_eq!(v.dup3(fd, 1024, 0), Ok(1024));
+        let fork = v.clone_with_files(true);
+        let child = limits.fork(&fork);
+        assert_eq!(child.get(7), (hard, hard));
+        assert_eq!(fork.descriptor_limit() as u64, hard);
+    }
+    #[test]
     fn shared_thread_limits_update_live_handles_but_forks_remain_independent() {
         let v = Vfs::default();
         let limits = Limits::new(&v);
@@ -470,7 +489,7 @@ mod tests {
         assert_eq!(thread.file_size_limit_handle().get(), 9);
         assert_eq!(thread.descriptor_limit(), 8);
         assert_eq!(fork.file_size_limit_handle().get(), u64::MAX);
-        assert_eq!(child.get(7).0, trames_vfs::DEFAULT_MAX_FDS as u64);
+        assert_eq!(child.get(7).0, trames_vfs::DEFAULT_NOFILE_SOFT as u64);
         child.set(1, (3, 6));
         assert_eq!(v.file_size_limit_handle().get(), 9);
     }
@@ -500,7 +519,7 @@ mod tests {
         pair(&mut m, (8, 16));
         assert_eq!(a.call(261, [42, 7, 0x1000, 0, 0, 0], &mut m), Ok(0));
         assert_eq!(replacement.get(7), (8, 16));
-        assert_eq!(old.get(7).0, trames_vfs::DEFAULT_MAX_FDS as u64);
+        assert_eq!(old.get(7).0, trames_vfs::DEFAULT_NOFILE_SOFT as u64);
     }
 }
 

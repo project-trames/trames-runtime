@@ -218,7 +218,7 @@ mod tests {
             .find(|line| line.starts_with("Max open files"))
             .unwrap();
         let fields: Vec<_> = row.split_whitespace().collect();
-        assert_eq!(fields[3], DEFAULT_MAX_FDS.to_string());
+        assert_eq!(fields[3], DEFAULT_NOFILE_SOFT.to_string());
         assert_eq!(fields[4], DEFAULT_MAX_FDS.to_string());
         let status = String::from_utf8(read(&mut v, b"/proc/self/status")).unwrap();
         assert!(status.contains("FDSize:\t512\n"));
@@ -947,7 +947,7 @@ impl ProcessInfo {
                 .and_then(|limits| limits.get(resource as u64))
                 .unwrap_or_else(|| {
                     let v = match resource {
-                        7 => DEFAULT_MAX_FDS as u64,
+                        7 => return (DEFAULT_NOFILE_SOFT as u64, DEFAULT_MAX_FDS as u64),
                         8 => 64 * 1024,
                         13 => 0,
                         _ => fixed.value(resource as u64).unwrap(),
