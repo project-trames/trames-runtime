@@ -1381,6 +1381,7 @@ struct AnonymousPage {
     extent: Arc<[AnonymousData]>,
     index: usize,
     fixed_extent: bool,
+    may_write: bool,
 }
 impl std::ops::Deref for AnonymousPage {
     type Target = AnonymousData;
@@ -1397,12 +1398,14 @@ impl AnonymousPage {
             extent: Arc::new([AnonymousData::zero()]),
             index: 0,
             fixed_extent,
+            may_write: true,
         })
     }
 }
 // A shared anonymous VMA has a fixed shmem object size. mremap may extend
 // its virtual range past EOF, and only an actual access there raises SIGBUS.
 struct BeyondAnonymousEnd {
+    may_write: bool,
     object: u64,
     index: u64,
 }
@@ -1435,11 +1438,12 @@ impl PageBacking for BeyondAnonymousEnd {
         0
     }
     fn writable(&self) -> bool {
-        true
+        self.may_write
     }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
         Ok(Arc::new(Self {
             object: self.object,
+            may_write: self.may_write,
             index: self
                 .index
                 .checked_add(pages)
@@ -1577,7 +1581,7 @@ impl PageBacking for AnonymousPage {
             .wrapping_add(self.bytes.version.load(Ordering::Acquire))
     }
     fn writable(&self) -> bool {
-        true
+        self.may_write
     }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
         if self.fixed_extent {
@@ -1590,6 +1594,7 @@ impl PageBacking for AnonymousPage {
         else {
             return Ok(Arc::new(BeyondAnonymousEnd {
                 object: self.extent[0].identity,
+                may_write: self.may_write,
                 index: (self.index as u64)
                     .checked_add(pages)
                     .ok_or(MemoryError::InvalidRange)?,
@@ -1599,6 +1604,7 @@ impl PageBacking for AnonymousPage {
             extent: self.extent.clone(),
             index,
             fixed_extent: false,
+            may_write: self.may_write,
         }))
     }
 }
@@ -1636,6 +1642,16 @@ impl Memory {
         permissions: Permissions,
         fixed: bool,
     ) -> Result<(), MemoryError> {
+        self.map_shared_anonymous_with_access(address, len, permissions, fixed, true)
+    }
+    pub fn map_shared_anonymous_with_access(
+        &mut self,
+        address: u64,
+        len: u64,
+        permissions: Permissions,
+        fixed: bool,
+        may_write: bool,
+    ) -> Result<(), MemoryError> {
         Self::mapping_end(address, len)?;
         self.check_backed_mapping(address, len, fixed)?;
         let extent: Arc<[AnonymousData]> = (0..len / PAGE_SIZE)
@@ -1647,6 +1663,7 @@ impl Memory {
                     extent: extent.clone(),
                     index,
                     fixed_extent: false,
+                    may_write,
                 }) as Arc<dyn PageBacking>
             })
             .collect();

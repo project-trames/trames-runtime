@@ -1437,22 +1437,25 @@ pub(super) fn uring_pages(node: &Arc<Inode>, length: u64) -> Result<UringPages> 
 #[derive(Clone)]
 pub struct MappingFile(Descriptor, Option<perf::Policy>);
 impl MappingFile {
-    pub fn anonymous_zero(&self, shared: bool, writable: bool) -> Result<bool> {
+    /// /dev/zero becomes anonymous storage, but a shared mapping retains
+    /// the open description's write ceiling even after close.
+    pub fn zero_mapping_may_write(&self, shared: bool, writable: bool) -> Result<Option<bool>> {
         let o = self.0.open.borrow();
         if !o
             .node
             .as_ref()
             .is_some_and(|n| n.simple_device == Some(simple_device::Kind::Zero))
         {
-            return Ok(false);
+            return Ok(None);
         }
         if o.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
-        if !fd_can_read(o.flags.get()) || shared && writable && o.flags.get() & 3 != 2 {
+        let may_write = !shared || o.flags.get() & 3 == 2;
+        if !fd_can_read(o.flags.get()) || writable && !may_write {
             return Err(Errno(13));
         }
-        Ok(true)
+        Ok(Some(may_write))
     }
     /// Binder receive mappings carry their selected original-mm address. Other
     /// files keep the ordinary offset-only mapping path unchanged.

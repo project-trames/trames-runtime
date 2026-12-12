@@ -1516,11 +1516,11 @@ impl Linux {
         } = plan;
         let lock = self.admit_locked_mapping(memory, address, len, flags & 0x2000 != 0)?;
         let shared = flags & 3 != 2;
-        let file = match file {
-            Some(file) if file.anonymous_zero(shared, permissions.write)? => None,
-            file => file,
+        let zero_access = match &file {
+            Some(file) => file.zero_mapping_may_write(shared, permissions.write)?,
+            None => None,
         };
-        if let Some(file) = file {
+        if let Some(file) = file.filter(|_| zero_access.is_none()) {
             let (objects, shared) =
                 if let Some(pages) = file.binder_pages(address, offset, len, permissions.write) {
                     // Binder maps kernel-owned pages even with MAP_PRIVATE. They
@@ -1541,7 +1541,13 @@ impl Linux {
                 .map_err(Self::memory_errno)?;
         } else if shared {
             memory
-                .map_shared_anonymous(address, len, permissions, flags & 0x10 != 0)
+                .map_shared_anonymous_with_access(
+                    address,
+                    len,
+                    permissions,
+                    flags & 0x10 != 0,
+                    zero_access.unwrap_or(true),
+                )
                 .map_err(Self::memory_errno)?;
         } else if flags & 0x10 != 0 {
             memory
@@ -2250,6 +2256,29 @@ impl Linux {
 mod tests {
     use super::*;
     use trames_vfs::O_NONBLOCK;
+    #[test]
+    fn zero_mapping_retains_write_access_after_close() {
+        for (mode, flags, expected) in [(0, 1, Err(Errno(13))), (2, 1, Ok(0)), (0, 2, Ok(0))] {
+            let mut linux = Linux::new(0);
+            linux.vfs.set_runtime_info(1, Default::default());
+            let mut memory = Memory::default();
+            let fd = linux.vfs.open_at(-100, b"/dev/zero", mode, 0).unwrap();
+            let base = linux
+                .mmap([0, PAGE_SIZE, 1, flags, fd as u64, 0], &mut memory)
+                .unwrap();
+            linux.vfs.close(fd).unwrap();
+            for prot in [2, 3] {
+                assert_eq!(
+                    linux.mapping_control::<Aarch64Abi>(
+                        226,
+                        [base, PAGE_SIZE, prot, 0, 0, 0],
+                        &mut memory
+                    ),
+                    expected
+                );
+            }
+        }
+    }
     #[test]
     fn additive_mprotect_keeps_both_mapping_abis_and_fallback_errors() {
         fn check<A: LinuxMemoryAbi>() {
