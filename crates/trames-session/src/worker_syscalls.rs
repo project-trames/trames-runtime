@@ -408,44 +408,54 @@ pub(super) fn futex_wait_parameters(
     a: [u64; 6],
     started: Instant,
 ) -> Result<(u32, Option<Instant>), Errno> {
-    futex_wait_time(memory, a, started, &Default::default())
+    futex_wait_time(memory, a, started, &Default::default()).map(|(request, at)| (request.bits, at))
 }
 fn futex_wait_time(
     memory: &impl CpuMemory,
     a: [u64; 6],
     started: Instant,
     clock: &trames_shared::monotonic::Monotonic,
-) -> Result<(u32, Option<Instant>), Errno> {
-    let bitset = a[1] & 127 == 9;
-    let bits = if bitset { a[5] as u32 } else { u32::MAX };
-    if bits == 0 {
-        return Err(Errno(22));
-    }
-    let deadline = if a[3] == 0 {
-        None
-    } else {
-        let bytes = memory.read_array::<16>(a[3]).map_err(|_| Errno(14))?;
-        let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-        if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
-            return Err(Errno(22));
-        }
-        let mut duration = Duration::new(sec, ns as u32);
-        if bitset {
-            let now = if a[1] & 256 != 0 {
+) -> Result<(trames_kernel::futex::WaitRequest, Option<Instant>), Errno> {
+    let request = trames_kernel::futex::WaitRequest::parse(
+        a,
+        |address| memory.read_array::<16>(address).map_err(|_| 14u32),
+        |realtime| {
+            if realtime {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Errno(5))?
+                    .map_err(|_| 5u32)
             } else {
-                clock.now().saturating_duration_since(clock.epoch(started))
-            };
-            duration = duration.saturating_sub(now);
-        } else if a[1] & 256 != 0 {
-            return Err(Errno(38));
-        }
-        Some(clock.now().checked_add(duration).ok_or(Errno(22))?)
-    };
-    Ok((bits, deadline))
+                Ok(clock.now().saturating_duration_since(clock.epoch(started)))
+            }
+        },
+    )
+    .map_err(Errno)?;
+    let deadline = request
+        .delay
+        .map(|delay| clock.now().checked_add(delay).ok_or(Errno(22)))
+        .transpose()?;
+    Ok((request, deadline))
+}
+
+pub(super) fn wait_word(
+    table: &crate::futex::Futexes,
+    memory: &impl CpuMemory,
+    (vm, pid): (u64, u32),
+    a: [u64; 6],
+    started: Instant,
+    monotonic: &trames_shared::monotonic::Monotonic,
+    target: Option<std::sync::Weak<dyn crate::futex::Wake>>,
+) -> Result<(Arc<crate::futex::Wait>, Option<crate::futex::Deadline>), Errno> {
+    let key = futex_parameters(memory, vm, a)?;
+    let host = Default::default();
+    let clock = if a[1] & 256 != 0 { &host } else { monotonic };
+    let (request, at) = futex_wait_time(memory, a, started, clock)?;
+    let deadline = at.map(|at| crate::futex::Deadline::new(at, clock));
+    let wait = table.wait_target(key, pid, request.bits, target, || {
+        let bytes = memory.read_array::<4>(a[0]).map_err(|_| Errno(14))?;
+        request.compare(bytes).map_err(Errno)
+    })?;
+    Ok((wait, deadline))
 }
 
 pub(super) fn futex_key(
@@ -1093,12 +1103,9 @@ impl Snapshot {
             ));
         }
         Some((|| {
-            let key = futex_parameters(
-                memory,
-                self.futex.vm,
-                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-            )?;
-            if crate::profile::argument(cpu, 1) & 127 == 6 {
+            let args = std::array::from_fn(|i| crate::profile::argument(cpu, i));
+            if args[1] & 127 == 6 {
+                let key = futex_parameters(memory, self.futex.vm, args)?;
                 let deadline = pi_deadline(memory, crate::profile::argument(cpu, 3))?;
                 let wait = self.futex.table.pi_lock(
                     key,
@@ -1120,33 +1127,15 @@ impl Snapshot {
                     }),
                 };
             }
-            let host = Default::default();
-            let clock = if crate::profile::argument(cpu, 1) & 256 != 0 {
-                &host
-            } else {
-                self.direct.monotonic()
-            };
-            let (bits, deadline) = futex_wait_time(
+            let (wait, deadline) = wait_word(
+                &self.futex.table,
                 memory,
-                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                (self.futex.vm, pid),
+                args,
                 self.started,
-                clock,
+                self.direct.monotonic(),
+                Some(epoch.futex_target()),
             )?;
-            let deadline = deadline.map(|at| crate::futex::Deadline::new(at, clock));
-            let wait =
-                self.futex
-                    .table
-                    .wait_target(key, pid, bits, Some(epoch.futex_target()), || {
-                        let value = u32::from_le_bytes(
-                            memory
-                                .read_array::<4>(crate::profile::argument(cpu, 0))
-                                .map_err(|_| Errno(14))?,
-                        );
-                        if value != crate::profile::argument(cpu, 2) as u32 {
-                            return Err(Errno(11));
-                        }
-                        Ok(())
-                    })?;
             Ok(crate::run_queue::WaitState::Futex { wait, deadline })
         })())
     }

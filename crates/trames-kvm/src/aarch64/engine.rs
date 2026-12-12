@@ -22,7 +22,8 @@ use std::{
 use trames_aarch64::shared_tables::{Map, TablePage};
 use trames_execution::{ExecutionExit, ExitReason, InstructionCount};
 use trames_memory::{
-    parallel::View, Access, CpuMemory, HardwareStorage, HardwareWait, MemoryError,
+    parallel::{HardwareAdmission, View},
+    Access, CpuMemory, HardwareStorage, HardwareWait, MemoryError,
 };
 
 const BLOCK: u64 = trames_memory::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -779,10 +780,13 @@ impl Executor {
                         return Ok(mapped);
                     }
                 }
-                memory.check(address, 1, access)?;
-                let (owner, info) = unsafe {
-                    memory.export_hardware_page_with_mapping(
-                        va,
+                let HardwareAdmission {
+                    owner,
+                    info,
+                    write: token,
+                } = unsafe {
+                    memory.admit_hardware_page(
+                        address,
                         access,
                         |bytes| self.vm.page(bytes),
                         |mapping| self.vm.import(mapping),
@@ -793,10 +797,6 @@ impl Executor {
                         .publish_code(owner.physical_address(), owner.pointer())?;
                     self.invalidate |= 2;
                 }
-                let token = info
-                    .writable
-                    .then(|| memory.hardware_write_frame(va))
-                    .transpose()?;
                 space.record_write(va, token);
                 let mapped = chunk
                     .map_4k(va, owner, info, || self.vm.control_page())

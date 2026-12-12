@@ -581,19 +581,16 @@ impl<C: Cpu> Kernel<C> {
             }
             98 => {
                 if matches!(a[1] & 127, 0 | 9) {
-                    let key = crate::worker_syscalls::futex_parameters(&p.memory, p.vm_id, a)?;
-                    let (bits, deadline) =
-                        crate::worker_syscalls::futex_wait_parameters(&p.memory, a, self.started)?;
-                    let wait = self.futexes.wait(key, pid, bits, || {
-                        if read_u32(&p.memory, a[0])? != a[2] as u32 {
-                            return Err(Errno(11));
-                        }
-                        Ok(())
-                    })?;
-                    p.state = State::Futex {
-                        wait,
-                        deadline: deadline.map(Into::into),
-                    };
+                    let (wait, deadline) = crate::worker_syscalls::wait_word(
+                        &self.futexes,
+                        &p.memory,
+                        (p.vm_id, pid),
+                        a,
+                        self.started,
+                        &Default::default(),
+                        None,
+                    )?;
+                    p.state = State::Futex { wait, deadline };
                     Ok(None)
                 } else {
                     let effect = crate::worker_syscalls::futex_queue(

@@ -16,7 +16,10 @@ use std::{
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{GuestAbi, X86_64Abi, X86_64Exception, X86_64UserState};
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{parallel::View, Access, CpuMemory, HardwareWait, MemoryError};
+use trames_memory::{
+    parallel::{HardwareAdmission, View},
+    Access, CpuMemory, HardwareWait, MemoryError,
+};
 use trames_x86_64::checkpoint::{self, Location};
 type Fault = CpuFault<X86_64Abi>;
 type Outcome = SliceOutcome<X86_64Abi>;
@@ -230,12 +233,9 @@ impl Executor {
                 return Ok(());
             }
         }
-        memory
-            .check(address, 1, access)
-            .map_err(|error| Self::memory(pc, error))?;
-        let (owner, info) = unsafe {
-            memory.export_hardware_page_with_mapping(
-                va,
+        let HardwareAdmission { owner, info, write } = unsafe {
+            memory.admit_hardware_page(
+                address,
                 access,
                 |bytes| vm.page(bytes),
                 |mapping| vm.import(mapping),
@@ -245,11 +245,6 @@ impl Executor {
         if !info.permissions.read {
             return Err(Self::host("amd64 mapping requires read permission"));
         }
-        let write = info
-            .writable
-            .then(|| memory.hardware_write_frame(va))
-            .transpose()
-            .map_err(|error| Self::memory(pc, error))?;
         if info.permissions.execute {
             vm.publish_code(owner.physical_address(), owner.pointer())
                 .map_err(Self::host)?;

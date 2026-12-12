@@ -47,16 +47,7 @@ impl HardwareWriteFrame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HardwarePageInfo {
-    pub permissions: Permissions,
-    pub storage_id: u64,
-    pub backing_version: u64,
-    pub instruction_revision: (u64, u64),
-    pub exclusive: bool,
-    /// First writes must enter the existing resident/COW admission boundary.
-    pub writable: bool,
-}
+pub use trames_execution::memory::HardwarePageInfo;
 impl Memory {
     pub fn hardware_page_info(&self, base: u64) -> Result<HardwarePageInfo, MemoryError> {
         if let Some(shared) = &self.shared {

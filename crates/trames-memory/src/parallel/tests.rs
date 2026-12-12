@@ -940,3 +940,32 @@ fn next_mapped_range_skips_reservations_and_holes_but_sees_live_commits() {
         "queries never instantiate bytes"
     );
 }
+
+#[test]
+fn hardware_fault_admission_preserves_fault_byte_before_storage() {
+    let mut memory = Memory::default();
+    memory.map(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+    memory.prepare_hardware().unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    view.enable_hardware();
+    for (addr, access) in [
+        (0x1fff, Access::Write),
+        (0x1fea, Access::Execute),
+        (0x2801, Access::Read),
+        (ADDRESS_LIMIT, Access::Read),
+    ] {
+        let expected = view.check(addr, 1, access).unwrap_err();
+        // SAFETY: the only active view is in hardware mode. No storage may be allocated.
+        let result = view.with_mapping_read(|v| unsafe {
+            v.admit_hardware_page(
+                addr,
+                access,
+                |_| panic!("allocated"),
+                |_| panic!("imported"),
+            )
+        });
+        assert_eq!(result.err(), Some(expected));
+    }
+}

@@ -5,6 +5,8 @@
 /// Native run admission and interruption reasons shared by hardware transports.
 pub mod run_request;
 
+/// Page access and translation rights shared by the kernel and execution engines.
+pub mod memory;
 mod syscall;
 pub use syscall::{Aarch64Abi, GuestAbi, SyscallAbi, SyscallEntry, X86_64Abi, X86_64Registers};
 mod syscall_registers;

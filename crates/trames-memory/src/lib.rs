@@ -149,49 +149,7 @@ pub fn new_backing_identity() -> u64 {
     NEXT_BACKING.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    Read,
-    Write,
-    Execute,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Permissions {
-    pub read: bool,
-    pub write: bool,
-    pub execute: bool,
-}
-
-impl Permissions {
-    pub const NONE: Self = Self {
-        read: false,
-        write: false,
-        execute: false,
-    };
-    pub const RW: Self = Self {
-        read: true,
-        write: true,
-        execute: false,
-    };
-    pub const RX: Self = Self {
-        read: true,
-        write: false,
-        execute: true,
-    };
-    pub const R: Self = Self {
-        read: true,
-        write: false,
-        execute: false,
-    };
-    fn allows(self, access: Access) -> bool {
-        match access {
-            Access::Read => self.read,
-            Access::Write => self.write,
-            Access::Execute => self.execute,
-        }
-    }
-}
+pub use trames_execution::memory::{Access, Permissions};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemoryError {
@@ -268,12 +226,7 @@ impl Translation {
     fn new(base: u64, frame: usize, permissions: Permissions, backed: bool, cpu: usize) -> Self {
         debug_assert!(base < ADDRESS_LIMIT && base.is_multiple_of(PAGE_SIZE));
         Self {
-            tag: base
-                | Self::VALID
-                | u64::from(permissions.read)
-                | (u64::from(permissions.write) << 1)
-                | (u64::from(permissions.execute) << 2)
-                | if backed { Self::BACKED } else { 0 },
+            tag: base | Self::VALID | permissions.bits() | if backed { Self::BACKED } else { 0 },
             frame,
             cpu,
         }
@@ -284,11 +237,7 @@ impl Translation {
     }
     #[inline]
     fn access_bit(access: Access) -> u64 {
-        match access {
-            Access::Read => 1,
-            Access::Write => 2,
-            Access::Execute => 4,
-        }
+        access.bit()
     }
     #[inline]
     fn slot(base: u64) -> usize {

@@ -334,6 +334,21 @@ mod tests {
                 Ok(storage.clone())
             })
             .unwrap();
+            let admitted = v
+                .with_mapping_read(|view| {
+                    view.admit_hardware_page(
+                        BASE + 7,
+                        Access::Write,
+                        |_| panic!("second allocation"),
+                        |_| panic!("second import"),
+                    )
+                })
+                .unwrap();
+            assert_eq!(admitted.owner.pointer(), storage.pointer());
+            assert_eq!(admitted.info, v.hardware_page_info(BASE).unwrap());
+            let token = admitted.write.unwrap();
+            assert_eq!(token.base, BASE);
+            assert_eq!(token.storage, v.hardware_write_frame(BASE).unwrap().storage);
             crate::raw::copy([73u8; 8].as_ptr(), storage.pointer(), 8);
         }
         assert_eq!(v.read_array::<8>(BASE), Ok([73; 8]));

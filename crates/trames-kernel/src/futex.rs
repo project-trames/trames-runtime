@@ -3,6 +3,68 @@
 //! Queue ownership and readiness publication stay with the executor.
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use core::time::Duration;
+
+/// The shared WAIT/WAIT_BITSET policy after address and key validation.
+/// Only the clock owner knows the task's monotonic epoch. Fetch a timespec
+/// before consulting that clock, and never touch either for an untimed wait.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WaitRequest {
+    pub bits: u32,
+    pub delay: Option<Duration>,
+    expected: u32,
+}
+impl WaitRequest {
+    pub fn parse(
+        args: [u64; 6],
+        timespec: impl FnOnce(u64) -> Result<[u8; 16], u32>,
+        elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
+    ) -> Result<Self, u32> {
+        let bitset = match args[1] & 127 {
+            0 => false,
+            9 => true,
+            _ => return Err(22),
+        };
+        let bits = if bitset { args[5] as u32 } else { u32::MAX };
+        if bits == 0 {
+            return Err(22);
+        }
+        let delay = if args[3] == 0 {
+            None
+        } else {
+            let bytes = timespec(args[3])?;
+            let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+            if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+                return Err(22);
+            }
+            let time = Duration::new(sec, ns as u32);
+            let realtime = args[1] & 256 != 0;
+            Some(if bitset {
+                time.saturating_sub(elapsed(realtime)?)
+            } else if realtime {
+                return Err(38);
+            } else {
+                time
+            })
+        };
+        Ok(Self {
+            bits,
+            delay,
+            expected: args[2] as u32,
+        })
+    }
+
+    /// Called under the same queue lock as registration, never at parse time.
+    pub fn compare(&self, bytes: [u8; 4]) -> Result<(), u32> {
+        if u32::from_le_bytes(bytes) == self.expected {
+            Ok(())
+        } else {
+            Err(11)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Waiting,
@@ -57,6 +119,48 @@ impl Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wait_decodes_clocks_and_compares_only_the_low_word() {
+        let args = [0x1000, 137, (1 << 32) + 7, 0x2000, 0, 4];
+        let time = |addr| {
+            assert_eq!(addr, 0x2000);
+            Ok(5u128.to_le_bytes())
+        };
+        let req = WaitRequest::parse(args, time, |real| {
+            assert!(!real);
+            Ok(Duration::from_secs(2))
+        })
+        .unwrap();
+        assert_eq!((req.bits, req.delay), (4, Some(Duration::from_secs(3))));
+        assert_eq!(req.compare(7u32.to_le_bytes()), Ok(()));
+        assert_eq!(req.compare(8u32.to_le_bytes()), Err(11));
+        let mut a = args;
+        a[1] |= 256;
+        assert_eq!(
+            WaitRequest::parse(a, time, |real| {
+                assert!(real);
+                Ok(Duration::MAX)
+            })
+            .unwrap()
+            .delay,
+            Some(Duration::ZERO)
+        );
+        a[5] = 0;
+        assert_eq!(WaitRequest::parse(a, |_| panic!(), |_| panic!()), Err(22));
+        a[1] = 128;
+        assert_eq!(
+            WaitRequest::parse(a, time, |_| panic!()).unwrap().delay,
+            Some(Duration::from_secs(5))
+        );
+        a[3] = 0;
+        assert_eq!(
+            WaitRequest::parse(a, |_| panic!(), |_| panic!())
+                .unwrap()
+                .delay,
+            None
+        );
+    }
+
     #[test]
     fn first_result_and_index_are_final() {
         for result in [State::Woken, State::TimedOut, State::Cancelled] {

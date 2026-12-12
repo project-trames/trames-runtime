@@ -2,6 +2,13 @@
 //! Hardware aliases retain the same region, atomic and dirty-byte protocol.
 use super::*;
 
+/// One resolved fault. Publish write membership before exposing the new leaf.
+pub struct HardwareAdmission {
+    pub owner: Arc<dyn crate::HardwareStorage>,
+    pub info: HardwarePageInfo,
+    pub write: Option<crate::HardwareWriteFrame>,
+}
+
 /// Why the bounded mapping journal cannot describe an older hardware view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HardwareMappingReset {
@@ -325,10 +332,7 @@ impl View {
         self.remember_hardware_token(address, frame, token);
     }
     fn remember_hardware_token(&self, address: u64, frame: &Frame, token: usize) {
-        let mut permissions = frame.permissions;
-        if frame.write_error.is_some() {
-            permissions.write = false;
-        }
+        let permissions = frame.permissions.admitted(frame.write_error.is_none());
         let mut entry = Translation::new(address, token, permissions, false, 0);
         if frame.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
@@ -466,7 +470,10 @@ impl View {
         if !frame.charge.write_ready() {
             return Err(MemoryError::InvalidRange);
         }
-        Ok(crate::HardwareWriteFrame {
+        Ok(self.write_token(frame))
+    }
+    fn write_token(&self, frame: &Frame) -> crate::HardwareWriteFrame {
+        crate::HardwareWriteFrame {
             vm: self.snapshot.identity,
             base: frame.base,
             root: frame.root_frame,
@@ -487,7 +494,7 @@ impl View {
                 None
             },
             epoch: frame.hardware_write_epoch.clone(),
-        })
+        }
     }
     pub(crate) fn hardware_batch_stamp(&self) -> u64 {
         self.snapshot.dirty_pages.stamp.load(Ordering::Relaxed)
@@ -645,7 +652,13 @@ impl View {
         if !frame.hardware_shared_export {
             return Err(MemoryError::BackingIo(95));
         }
-        Ok(HardwarePageInfo {
+        Ok(Self::describe_hardware(
+            frame,
+            Self::hardware_writable(frame),
+        ))
+    }
+    fn describe_hardware(frame: &Frame, writable: bool) -> HardwarePageInfo {
+        HardwarePageInfo {
             permissions: frame.permissions,
             storage_id: frame.bytes.identity,
             instruction_revision: if frame.permissions.execute {
@@ -658,10 +671,11 @@ impl View {
                 .bytes
                 .mutable()
                 .is_some_and(|page| page.has_hardware_reservations()),
-            writable: frame.permissions.write
-                && frame.write_error.is_none()
-                && frame.charge.write_ready(),
-        })
+            writable,
+        }
+    }
+    fn hardware_writable(frame: &Frame) -> bool {
+        frame.permissions.write && frame.write_error.is_none() && frame.charge.write_ready()
     }
     pub fn mark_hardware_write(&self, address: u64) -> Result<(), MemoryError> {
         let frame = self.frame(address, Access::Write)?;
@@ -795,8 +809,54 @@ impl View {
             crate::SharedMapping,
         ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
     ) -> Result<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo), MemoryError> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidRange);
+        }
         assert!(self.hardware_mode);
         let frame = self.frame(address, access)?;
+        // SAFETY: inherited frozen-view and import contract.
+        unsafe { self.export_frame(frame, address, access, allocate, import) }
+    }
+
+    /// Resolve the actual fault byte once. The caller already normalized the
+    /// ISA address. Keep the original offset for permission and source faults.
+    ///
+    /// # Safety
+    /// As for export_hardware_page_with_mapping. The caller holds the mapping
+    /// read scope and serializes leaf installation with competing faults.
+    pub unsafe fn admit_hardware_page(
+        &self,
+        address: u64,
+        access: Access,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+        import: impl FnOnce(
+            crate::SharedMapping,
+        ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+    ) -> Result<HardwareAdmission, MemoryError> {
+        assert!(self.hardware_mode);
+        Memory::end(address, 1)?;
+        let frame = self.frame(address, access)?;
+        // Preserve the original check-before-export order. In particular a
+        // private write must take its COW charge before any file read charge.
+        if access == Access::Write {
+            self.ensure_resident(frame, address)?;
+        }
+        // SAFETY: inherited frozen-view and import contract.
+        let (owner, info) = unsafe { self.export_frame(frame, address, access, allocate, import) }?;
+        let write = info.writable.then(|| self.write_token(frame));
+        Ok(HardwareAdmission { owner, info, write })
+    }
+
+    unsafe fn export_frame(
+        &self,
+        frame: &Frame,
+        address: u64,
+        access: Access,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+        import: impl FnOnce(
+            crate::SharedMapping,
+        ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+    ) -> Result<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo), MemoryError> {
         self.load_frame(frame, address)?;
         if frame.backed {
             frame.charge.ensure()?;
@@ -852,9 +912,12 @@ impl View {
             // unrelated proven pages on later returns.
             self.snapshot.ic_epoch.fetch_add(1, Ordering::Release);
         }
-        if self.hardware_page_info(address)?.writable {
-            self.mark_hardware_write(address)?;
+        // The same pinned frame supplies the dirty mark and the final code
+        // revision. Never look the address up again after storage admission.
+        let writable = Self::hardware_writable(frame);
+        if writable {
+            self.mark_hardware_frame(frame);
         }
-        Ok((storage, self.hardware_page_info(address)?))
+        Ok((storage, Self::describe_hardware(frame, writable)))
     }
 }

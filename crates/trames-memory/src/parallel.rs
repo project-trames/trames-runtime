@@ -11,7 +11,7 @@ pub use edit::AnonymousEdit;
 #[cfg(test)]
 mod exclusive;
 mod hardware;
-pub use hardware::HardwareMappingReset;
+pub use hardware::{HardwareAdmission, HardwareMappingReset};
 #[cfg(test)]
 mod layout_tests;
 mod mapping;

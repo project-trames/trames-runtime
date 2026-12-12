@@ -350,10 +350,7 @@ impl View {
         if let Some(faults) = &self.snapshot.userfaults {
             faults.check(address, access)?;
         }
-        let mut permissions = frame.permissions;
-        if frame.write_error.is_some() {
-            permissions.write = false;
-        }
+        let permissions = frame.permissions.admitted(frame.write_error.is_none());
         // Slots reserve fixed 256-element chunks; a live Snapshot never moves
         // this Frame. Existing pointer tokens already cover anonymous Frames.
         let pointer = frame as *const Frame as usize;
