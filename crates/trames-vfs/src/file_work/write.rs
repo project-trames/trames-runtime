@@ -221,7 +221,7 @@ impl Cursor {
             position,
             offset,
             range_offset,
-            limit: bytes.len().min(storage::MAX_TRANSFER),
+            limit: bytes.len().min(crate::MAX_FILE_WRITE),
             size_limit: work.paths.view.borrow().file_size_limit.get(),
             done: 0,
             data_done: false,

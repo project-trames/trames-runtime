@@ -240,6 +240,9 @@ pub use trames_net::{NetworkMode, Socket as NetSocket};
 pub fn kernel_log_capacity() -> usize {
     kernel_log::LOG_CAPACITY
 }
+/// Bound one owned regular-file write without imposing the stream chunk size
+/// on writev callers such as localedef. Storage is allocated only on demand.
+pub const MAX_FILE_WRITE: usize = 8 * 1024 * 1024;
 pub const MAX_PATH: usize = 4096;
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_NODES: usize = 1024;

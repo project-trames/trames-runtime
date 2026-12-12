@@ -727,7 +727,7 @@ impl Vfs {
             let n = node.borrow();
             if !COPY_TAIL && n.seals.is_none() {
                 if let Content::File(storage::FileData::Plain(data)) = &n.content {
-                    let bytes = &bytes[..bytes.len().min(storage::MAX_TRANSFER)];
+                    let bytes = &bytes[..bytes.len().min(crate::MAX_FILE_WRITE)];
                     if bytes.is_empty() {
                         return Ok(0);
                     }
@@ -780,7 +780,11 @@ impl Vfs {
         }
         let mut n = node.borrow_mut();
         let seals = n.seals;
-        let count = bytes.len().min(storage::MAX_TRANSFER);
+        let count = bytes.len().min(if matches!(n.content, Content::File(_)) {
+            crate::MAX_FILE_WRITE
+        } else {
+            storage::MAX_TRANSFER
+        });
         let bytes = &bytes[..count];
         let mut deferred_position = None;
         let result = match &mut n.content {

@@ -308,6 +308,8 @@ impl Linux {
         // Writes and stream operations still use their own bounded staging.
         let limit = if regular && access == Access::Write {
             Vfs::MAX_RW_COUNT
+        } else if regular {
+            trames_vfs::MAX_FILE_WRITE as u64
         } else {
             MAX_WRITE as u64
         };
@@ -912,7 +914,12 @@ impl Linux {
                 .checked_add(length)
                 .filter(|n| *n <= i64::MAX as u64)
                 .ok_or(Errno(22))?;
-            let take = length.min((MAX_WRITE - total) as u64) as usize;
+            let limit = if PARTIAL && write {
+                trames_vfs::MAX_FILE_WRITE
+            } else {
+                MAX_WRITE
+            };
+            let take = length.min((limit - total) as u64) as usize;
             let take = if PARTIAL {
                 // Validate every vector descriptor, including those after a short
                 // transfer, without touching their backing pages.
@@ -2631,6 +2638,29 @@ mod tests {
                 Ok(if number == 63 { expected as u64 } else { 0 })
             );
         }
+    }
+    #[test]
+    fn regular_file_writev_crosses_stream_chunk_in_one_call() {
+        let mut linux = Linux::new(0x3000);
+        let mut mem = Memory::default();
+        let size = MAX_WRITE + 8192;
+        mem.map(0x1000, (size + 4096) as u64, Permissions::RW)
+            .unwrap();
+        let mut io = CapturedOutput::default();
+        linux.vfs.import_file(b"/large", Vec::new()).unwrap();
+        let fd = linux.vfs.open_at(-100, b"/large", 2, 0).unwrap();
+        for (i, word) in [0x2000u64, 17, 0x2011, (size - 17) as u64]
+            .into_iter()
+            .enumerate()
+        {
+            mem.write_array(0x1000 + 8 * i as u64, word.to_le_bytes())
+                .unwrap();
+        }
+        mem.write(0x2000 + size as u64 - 4, b"tail").unwrap();
+        let args = [fd as u64, 0x1000, 2, 0, 0, 0];
+        assert_eq!(linux.syscall(66, args, &mut mem, &mut io), Ok(size as u64));
+        assert_eq!(linux.vfs.seek(fd, 0, 1), Ok(size as u64));
+        assert_eq!(linux.vfs.pread(fd, 4, size as u64 - 4).unwrap(), b"tail");
     }
     #[test]
     fn regular_file_fault_advances_only_the_transferred_prefix() {
