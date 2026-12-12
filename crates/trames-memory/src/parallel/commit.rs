@@ -721,7 +721,20 @@ impl Memory {
         };
         let result = (|| {
             let mut published = std::collections::HashSet::new();
+            let mut joined = JoinedWrites::default();
             let journal = &cache.snapshot.dirty_pages;
+            // Harvest before draining anything. A provider failure leaves
+            // even the unvisited suffix journaled after the CPU bits clear.
+            if let Some(state) = &cache.snapshot.execution_state {
+                state.harvest_hardware_writes(&mut |va| {
+                    let frame = &cache.snapshot.frames[cache.snapshot.pages[&va]];
+                    debug_assert!(frame.hardware_writer_versions && frame.permissions.write);
+                    let word = frame.root_frame / 64;
+                    let bit = 1 << (frame.root_frame % 64);
+                    journal.hardware[word].fetch_or(bit, Ordering::Relaxed);
+                    journal[word].fetch_or(bit, Ordering::Relaxed);
+                });
+            }
             // All hardware workers have joined. Re-arm even after an error;
             // pending masks survive until their provider actually succeeds.
             journal.stamp.store(0, Ordering::Relaxed);
@@ -770,9 +783,11 @@ impl Memory {
                             while dirty != 0 {
                                 let first = dirty.trailing_zeros() as usize;
                                 let count = (dirty >> first).trailing_ones() as usize;
-                                if let Err(error) =
-                                    backing.object.publish_write(first * 64, count * 64)
-                                {
+                                if let Err(error) = backing.object.publish_joined_write(
+                                    first * 64,
+                                    count * 64,
+                                    &mut joined,
+                                ) {
                                     frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
                                     return Err(error);
                                 }

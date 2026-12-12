@@ -109,8 +109,8 @@ mod user_copy;
 mod vma_policy;
 use backing::Backed;
 pub use backing::{
-    backing_changed, backing_invalidated, external_memory_changed, MappingRemap, PageBacking,
-    PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
+    backing_changed, backing_invalidated, external_memory_changed, JoinedWrites, MappingRemap,
+    PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource, WriteDomain,
 };
 pub use cpu_memory::{
     CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, InterpreterScope, PageWriter,
@@ -343,6 +343,10 @@ impl Translation {
 /// The state must not own Memory or its execution snapshots.
 pub trait ExecutionState: std::any::Any + Send + Sync {
     fn invalidate_instructions(&self);
+    /// At an mm join all hardware actors are stopped. Report dirty virtual
+    /// pages for backends using HardwareWrites::with_dirty_tracking. They
+    /// must also arrange invalidation before any processor re-enters.
+    fn harvest_hardware_writes(&self, _mark: &mut dyn FnMut(u64)) {}
     /// Backends opt in only after implementing live PTE withdrawal and the
     /// mandatory reentry/flush handshake. Software engines opt in separately.
     fn concurrent_mappings(&self) -> bool {

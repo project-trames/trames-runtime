@@ -98,6 +98,9 @@ pub struct HardwareWrites {
     bindings: BTreeMap<u64, HardwareWriteFrame>,
     words: HashMap<usize, u64>,
     batch: Batch,
+    // Sparse groups of 512 4K pages. Only backends harvesting guest PTEs
+    // maintain this index. No frame or RAM ownership is retained here.
+    tracked: Option<BTreeMap<u64, [u64; 8]>>,
     #[cfg(test)]
     regroupings: usize,
     epochs: HashMap<usize, (usize, Arc<std::sync::atomic::AtomicU64>)>,
@@ -110,6 +113,18 @@ impl Drop for HardwareWrites {
     }
 }
 impl HardwareWrites {
+    /// The owning ExecutionState must harvest this set before each commit.
+    /// Only direct versioned shared writers use the backend dirty bits.
+    pub fn with_dirty_tracking() -> Self {
+        let mut writes = Self::default();
+        writes.tracked = Some(BTreeMap::new());
+        writes
+    }
+    pub fn tracked_chunks(&self) -> impl Iterator<Item = (u64, &[u64; 8])> {
+        self.tracked
+            .iter()
+            .flat_map(|m| m.iter().map(|(&base, mask)| (base, mask)))
+    }
     pub fn addresses(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
         self.bindings.keys().copied()
     }
@@ -163,6 +178,24 @@ impl HardwareWrites {
             }
         }
         let previous = self.bindings.remove(&va);
+        if let Some(tracked) = &mut self.tracked {
+            let old = previous.as_ref().is_some_and(|t| t.writers.is_some());
+            let new = write.as_ref().is_some_and(|t| t.writers.is_some());
+            if old != new {
+                let base = va & !0x1f_ffff;
+                let index = ((va >> 12) & 511) as usize;
+                let words = tracked.entry(base).or_default();
+                let bit = 1 << (index % 64);
+                if new {
+                    words[index / 64] |= bit;
+                } else {
+                    words[index / 64] &= !bit;
+                    if words.iter().all(|&word| word == 0) {
+                        tracked.remove(&base);
+                    }
+                }
+            }
+        }
         if let Some(writers) = previous.as_ref().and_then(|w| w.writers.as_ref()) {
             self.batch.change();
             writers.unbind(&self.batch.clock);
@@ -175,7 +208,9 @@ impl HardwareWrites {
             self.batch.change();
             writers.bind(&self.batch.clock);
             self.batch.count += 1;
-            self.batch.added.push(va);
+            if self.tracked.is_none() {
+                self.batch.added.push(va);
+            }
         }
         self.track(
             previous.as_ref().filter(|w| w.writers.is_none()),
@@ -219,6 +254,11 @@ impl HardwareWrites {
         memory.mark_hardware_private_writes();
         let batch = &self.batch;
         if batch.count != 0 {
+            // Keep cross-mm version observers conservative even when the
+            // persistence journal is driven by hardware dirty bits.
+            batch.clock.fetch_add(1, Relaxed);
+        }
+        if batch.count != 0 && self.tracked.is_none() {
             let stamp = *batch.stamp.get_or_init(crate::new_backing_identity);
             let seen = memory.hardware_batch_stamp();
             if seen != stamp {
@@ -235,7 +275,6 @@ impl HardwareWrites {
                 }
                 memory.set_hardware_batch_stamp(stamp);
             }
-            batch.clock.fetch_add(1, Relaxed);
         }
         // Private canonical RAM still needs the joined dirty bit above, even
         // when no provider/code binding needs per-page publication.

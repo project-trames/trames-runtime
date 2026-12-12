@@ -147,6 +147,46 @@ exception_entry:
     movq %r13, mailbox+0x68(%rip)
     movq %r14, mailbox+0x70(%rip)
     movq %r15, mailbox+0x78(%rip)
+    /* The transport pins one supervisor-only PT alias and supplies the
+     * authorized 2M chunk number plus one. Only plain non-present user
+     * reads/writes may consume a grant. Preserve the logical trap mailbox
+     * on success, including orig_rax and CR2. */
+    cmpq $14, (%rsp)
+    jne save_exception
+    movq 8(%rsp), %rax
+    andq $-3, %rax
+    cmpq $4, %rax
+    jne save_exception
+    movq %cr2, %rdx
+    movq %rdx, %rax
+    shrq $21, %rax
+    incq %rax
+    cmpq mailbox+WINDOW_SLOT(%rip), %rax
+    jne save_exception
+    leaq _start+WINDOW_PT(%rip), %rdi
+    movq %rdx, %rsi
+    shrq $12, %rsi
+    andq $511, %rsi
+    movq (%rdi,%rsi,8), %rax
+    testq $STAGED_BIT, %rax
+    jz save_exception
+    /* Only turn an intact nonpresent RW user grant into a present PTE.
+     * A concurrent revocation, replacement or peer activation wins. */
+    movq %rax, %rcx
+    xorq $(STAGED_BIT+1), %rcx
+    lock cmpxchgq %rcx, (%rdi,%rsi,8)
+    jne save_exception
+    incq mailbox+WINDOW_HITS(%rip)
+    movq mailbox+0xb0(%rip), %rax
+    movq %rax, %cr2
+    movq mailbox+0x28(%rip), %rdi
+    movq mailbox+0x20(%rip), %rsi
+    movq mailbox+0x18(%rip), %rdx
+    movq mailbox+0x10(%rip), %rcx
+    movq mailbox+0x0(%rip), %rax
+    addq $16, %rsp
+    iretq
+save_exception:
     movq 40(%rsp), %rax
     movq %rax, mailbox+0x38(%rip)
     movq 16(%rsp), %rax

@@ -540,6 +540,71 @@ mod tests {
         view
     }
     #[test]
+    fn tracked_writers_only_publish_harvested_pages_and_preserve_failed_suffix() {
+        use crate::{HardwareWrites, Memory, Permissions};
+        struct Backend(parking_lot::Mutex<Vec<u64>>);
+        impl crate::ExecutionState for Backend {
+            fn invalidate_instructions(&self) {}
+            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+                for va in self.0.lock().drain(..) {
+                    mark(va);
+                }
+            }
+        }
+        let backend = Arc::new(Backend(Default::default()));
+        let mut memory = Memory::default();
+        memory.set_execution_state(backend.clone());
+        let pages = [
+            PublishedPage::new(),
+            PublishedPage::new(),
+            PublishedPage::new(),
+        ];
+        let addresses = [0x1000, 0x1ff000, 0x200000];
+        for (va, page) in addresses.into_iter().zip(&pages) {
+            memory
+                .map_backed(va, vec![page.clone()], true, Permissions::RW, false)
+                .unwrap();
+            memory.write_array(va, [0]).unwrap();
+        }
+        let counts = || {
+            pages
+                .each_ref()
+                .map(|page| page.published.load(Ordering::Relaxed))
+        };
+        let initial = counts();
+        let mut registry = Default::default();
+        let mut writes = HardwareWrites::with_dirty_tracking();
+        for _ in 0..100 {
+            let view = writer_view(&mut memory, &mut registry);
+            for va in addresses {
+                writes.replace(va, Some(view.hardware_write_frame(va).unwrap()));
+            }
+            writes.publish(&view).unwrap();
+            drop(view);
+            memory.commit_parallel().unwrap();
+        }
+        assert_eq!(counts(), initial);
+        assert_eq!(writes.tracked_chunks().count(), 2);
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        drop(view);
+        backend.0.lock().extend([addresses[0], addresses[2]]);
+        pages[0].fail.store(true, Ordering::Relaxed);
+        assert!(memory.commit_parallel().is_err());
+        memory.commit_parallel().unwrap();
+        assert_eq!(counts(), [initial[0] + 1, initial[1], initial[2] + 1]);
+        writes.remove_range(0..0x200000);
+        assert_eq!(
+            writes
+                .tracked_chunks()
+                .map(|(base, _)| base)
+                .collect::<Vec<_>>(),
+            [0x200000]
+        );
+        writes.replace(addresses[2], None);
+        assert_eq!(writes.tracked_chunks().count(), 0);
+    }
+    #[test]
     fn hardware_writer_aliases_retire_without_losing_versions_or_dirty_work() {
         use crate::{CpuMemory, HardwareWrites, Memory, Permissions};
         let first = PublishedPage::new();

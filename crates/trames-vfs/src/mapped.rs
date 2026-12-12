@@ -369,6 +369,11 @@ pub(super) struct MappingState {
     stable: bool,
     changes: SharedCell<MappingHistory>,
 }
+impl trames_memory::WriteDomain for MappingState {
+    fn changed_range(&self, bytes: Range<u64>) {
+        self.changed(Some(bytes));
+    }
+}
 impl MappingState {
     fn new(data: &FileData, stable: bool, inode: Option<trames_shared::LogicalSize>) -> Arc<Self> {
         let metadata_length = data.logical_size();
@@ -1062,6 +1067,13 @@ impl FileMapping {
     }
 
     fn changed(&self) {
+        self.changed_page();
+        self.state.changed(Some(self.file_range()));
+    }
+    fn file_range(&self) -> Range<u64> {
+        self.offset..self.offset.saturating_add(PAGE_SIZE)
+    }
+    fn changed_page(&self) {
         // Like the first writable fault of a dirty mmap interval, update mtime
         // once until writeback/truncate cleans this page. Repeated CPU/native
         // stores must not acquire inode metadata or read the host clock. Page
@@ -1083,8 +1095,6 @@ impl FileMapping {
             }
         }
         self.page.changed();
-        self.state
-            .changed(Some(self.offset..self.offset.saturating_add(PAGE_SIZE)));
     }
     fn create(
         open: OpenHandle,
@@ -1272,6 +1282,19 @@ impl PageBacking for FileMapping {
     }
     fn page_source(&self) -> Option<Arc<dyn trames_memory::PageSource>> {
         Some(self.page.clone() as Arc<dyn trames_memory::PageSource>)
+    }
+    fn publish_joined_write(
+        &self,
+        _: usize,
+        _: usize,
+        batch: &mut trames_memory::JoinedWrites,
+    ) -> std::result::Result<(), MemoryError> {
+        if !self.writable {
+            return Err(MemoryError::BackingIo(13));
+        }
+        self.changed_page();
+        batch.append(self.state.clone(), self.file_range());
+        Ok(())
     }
     fn publish_write(&self, _: usize, _: usize) -> std::result::Result<(), MemoryError> {
         if !self.writable {
@@ -1893,6 +1916,33 @@ mod tests {
             drop(tx);
             let state = worker.join().unwrap();
             assert_eq!(state.len(), PAGE_SIZE + 1);
+        }
+    }
+    #[test]
+    fn joined_mapping_coalesces_adjacent_pages_but_preserves_holes() {
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"join", 0).unwrap();
+        v.truncate_fd(fd, 4 * PAGE_SIZE).unwrap();
+        let maps = v.mapping_pages(fd, 0, 4 * PAGE_SIZE, true, true).unwrap();
+        for page in &maps {
+            page.write(0, b"x").unwrap();
+        }
+        let versions: Vec<_> = maps.iter().map(|page| page.version()).collect();
+        let start = maps[0].parallel_change_domain().unwrap();
+        {
+            let mut batch = trames_memory::JoinedWrites::default();
+            for i in [0, 1, 3] {
+                maps[i].publish_joined_write(0, 4096, &mut batch).unwrap();
+            }
+        }
+        let end = maps[0].parallel_change_domain().unwrap();
+        assert_eq!(end, (start.0, start.1 + 2));
+        assert_eq!(
+            maps[0].parallel_changes_since(start.1).unwrap(),
+            [0..2 * PAGE_SIZE, 3 * PAGE_SIZE..4 * PAGE_SIZE]
+        );
+        for i in 0..4 {
+            assert_eq!(maps[i].version(), versions[i] + u64::from(i != 2));
         }
     }
     #[test]

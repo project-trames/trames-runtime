@@ -158,6 +158,38 @@ impl SyncRange {
     }
 }
 
+/// Joined file writes still publish page-local state individually. Only
+/// contiguous, infallible notifications to the same owner may be combined.
+pub trait WriteDomain {
+    fn changed_range(&self, bytes: std::ops::Range<u64>);
+}
+
+#[derive(Default)]
+pub struct JoinedWrites(Option<(Arc<dyn WriteDomain>, std::ops::Range<u64>)>);
+impl JoinedWrites {
+    pub fn append(&mut self, domain: Arc<dyn WriteDomain>, bytes: std::ops::Range<u64>) {
+        if let Some((previous, run)) = &mut self.0 {
+            if Arc::ptr_eq(previous, &domain) && run.end == bytes.start {
+                run.end = bytes.end;
+                return;
+            }
+        }
+        self.flush();
+        self.0 = Some((domain, bytes));
+    }
+    fn flush(&mut self) {
+        if let Some((domain, bytes)) = self.0.take() {
+            domain.changed_range(bytes);
+        }
+    }
+}
+impl Drop for JoinedWrites {
+    fn drop(&mut self) {
+        // A later provider may have failed. Publish the accepted prefix.
+        self.flush();
+    }
+}
+
 /// Retained original mapping resources, movable with their address space.
 /// Implementations synchronize their own metadata and physical byte owners;
 /// Send + Sync does not authorize concurrent structural changes to a Memory.
@@ -314,6 +346,16 @@ pub trait PageBacking: Send + Sync {
     /// Called only for a provider that returned shared_page().
     fn publish_write(&self, _offset: usize, _len: usize) -> Result<(), MemoryError> {
         Err(MemoryError::BackingIo(95))
+    }
+    /// Default providers retain the original ordering and error contract.
+    fn publish_joined_write(
+        &self,
+        offset: usize,
+        len: usize,
+        batch: &mut JoinedWrites,
+    ) -> Result<(), MemoryError> {
+        batch.flush();
+        self.publish_write(offset, len)
     }
     /// Canonical external data with no dirty-range/persistence work may publish
     /// hardware writes once per original allocation through its existing epoch.

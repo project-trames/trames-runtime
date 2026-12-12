@@ -86,7 +86,7 @@ enum Mapping<P> {
         flags: u64,
     },
     Small {
-        pt: P,
+        pt: Arc<P>,
         leaves: Box<[Option<Leaf>; 512]>,
         count: u16,
     },
@@ -163,6 +163,53 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
             retired: Mutex::new(VecDeque::new()),
             physical_limit: 1 << physical_bits,
         })
+    }
+    /// Inspect only registered 4K writer leaves, retaining the mm's shard
+    /// lock during the walk. The caller has joined all hardware actors and
+    /// does not reverse the shard -> binding lock order on live paths.
+    /// A cleared D bit needs a mandatory flush even on a previously idle CPU.
+    pub fn harvest_dirty<'a>(
+        &self,
+        chunks: impl Iterator<Item = (u64, &'a [u64; 8])>,
+        mark: &mut dyn FnMut(u64),
+    ) {
+        const DIRTY: u64 = 1 << 6;
+        let mut changed = false;
+        for (base, mask) in chunks {
+            let guard = self.lock(base);
+            let table = match guard
+                .shard
+                .chunks
+                .get(&guard.key)
+                .and_then(|c| c.mapping.as_ref())
+            {
+                Some(Mapping::Small { pt, .. }) => Some(pt),
+                _ => None,
+            };
+            for (word, &bits) in mask.iter().enumerate() {
+                let mut pending = bits;
+                while pending != 0 {
+                    let index = word * 64 + pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    if let Some(pt) = table {
+                        let pte = entry(pt.as_ref(), index);
+                        let flags = pte.load(Ordering::Relaxed);
+                        if flags & 3 == 3 {
+                            if flags & DIRTY == 0 {
+                                continue;
+                            }
+                            pte.fetch_and(!DIRTY, Ordering::Relaxed);
+                            changed = true;
+                        }
+                    }
+                    // Unexpected missing/changed leaves are conservative.
+                    mark(base + index as u64 * PAGE_SIZE);
+                }
+            }
+        }
+        if changed {
+            self.retire([]);
+        }
     }
     pub fn pml4_version(&self) -> u64 {
         self.pml4_version.load(Ordering::Acquire)
@@ -524,7 +571,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                         {
                             let new = flags(info);
                             if old.flags != new {
-                                entry(pt, i).swap(old.physical() | new, Ordering::AcqRel);
+                                entry(pt.as_ref(), i).swap(old.physical() | new, Ordering::AcqRel);
                                 self.retire([]);
                                 stats.changed += 1;
                             }
@@ -533,7 +580,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                             continue;
                         }
                     }
-                    entry(pt, i).swap(0, Ordering::AcqRel);
+                    entry(pt.as_ref(), i).swap(0, Ordering::AcqRel);
                     self.retire([Retired::Leaf(leaf.take().unwrap())]);
                     *count -= 1;
                     stats.changed += 1;
@@ -581,7 +628,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
         let old = chunk
             .mapping
             .replace(Mapping::Small {
-                pt,
+                pt: Arc::new(pt),
                 leaves,
                 count: 512,
             })
@@ -667,7 +714,7 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             zero(&pt);
             let gpa = pt.physical_address();
             chunk.mapping = Some(Mapping::Small {
-                pt,
+                pt: Arc::new(pt),
                 leaves: Box::new(std::array::from_fn(|_| None)),
                 count: 0,
             });
@@ -682,6 +729,53 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
         &mut self,
         va: u64,
         owner: Arc<dyn HardwareRange>,
+        alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<bool, MapError<E>> {
+        self.install_extent(va, owner, false, alloc)
+    }
+    /// Reserve pre-authorized private RW/NX pages in nonpresent leaves.
+    /// Only the marker can be exchanged for Present by the trusted monitor.
+    /// Return a lease on this specific PT, never on its data allocations.
+    pub fn stage_extent<E>(
+        &mut self,
+        va: u64,
+        owner: Arc<dyn HardwareRange>,
+        alloc: impl FnMut() -> Result<P, E>,
+    ) -> Result<Option<Arc<P>>, MapError<E>> {
+        if !self.install_extent(va, owner, true, alloc)? {
+            return Ok(None);
+        }
+        let Some(Mapping::Small { pt, .. }) = &self.shard.chunks[&self.key].mapping else {
+            unreachable!()
+        };
+        Ok(Some(pt.clone()))
+    }
+    /// A peer without the vCPU-local monitor window can fault first.
+    pub fn activate_staged(&self, va: u64) {
+        assert_eq!(va >> 21, self.key);
+        if let Some(Mapping::Small { pt, .. }) = self
+            .shard
+            .chunks
+            .get(&self.key)
+            .and_then(|chunk| chunk.mapping.as_ref())
+        {
+            let pte = entry(pt.as_ref(), ((va >> 12) & 511) as usize);
+            let old = pte.load(Ordering::Relaxed);
+            if old & crate::monitor::STAGED_BIT != 0 {
+                let _ = pte.compare_exchange(
+                    old,
+                    (old & !crate::monitor::STAGED_BIT) | 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+    fn install_extent<E>(
+        &mut self,
+        va: u64,
+        owner: Arc<dyn HardwareRange>,
+        staged: bool,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<bool, MapError<E>> {
         address(va)?;
@@ -723,7 +817,13 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
                 info: None,
                 flags: 7 | NX,
             });
-            entry(pt, first + i).store((gpa + offset as u64) | 7 | NX, Ordering::Release);
+            let bits = if staged {
+                6 | crate::monitor::STAGED_BIT
+            } else {
+                7
+            };
+            entry(pt.as_ref(), first + i)
+                .store((gpa + offset as u64) | bits | NX, Ordering::Release);
         }
         *count += run.len() as u16;
         Ok(true)
@@ -761,11 +861,11 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
         // metadata is protected by this chunk's shard, never an mm-wide lock.
         let old = leaves[index].replace(leaf);
         if let Some(old) = old {
-            entry(pt, index).swap(gpa | new_flags, Ordering::AcqRel);
+            entry(pt.as_ref(), index).swap(gpa | new_flags, Ordering::AcqRel);
             tables.retire([Retired::Leaf(old)]);
             Ok(MapResult::Replaced)
         } else {
-            entry(pt, index).store(gpa | new_flags, Ordering::Release);
+            entry(pt.as_ref(), index).store(gpa | new_flags, Ordering::Release);
             *count += 1;
             Ok(MapResult::Installed)
         }
@@ -850,7 +950,7 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
         for va in (lo..hi).step_by(PAGE_SIZE as usize) {
             let index = ((va >> 12) & 511) as usize;
             if let Some(leaf) = leaves[index].take() {
-                entry(pt, index).swap(0, Ordering::AcqRel);
+                entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
                 retired.push(Retired::Leaf(leaf));
                 *count -= 1;
             }
@@ -988,6 +1088,42 @@ mod tests {
             exclusive: true,
             writable: write,
         }
+    }
+    #[test]
+    fn harvest_only_tracked_dirty_leaves_and_rearm_tlb() {
+        let pool = Pool::new();
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let base = 0x200000;
+        let pt = tables
+            .lock(base)
+            .stage_extent(base, Ram::new(0x1000_0000, 65536), || pool.page())
+            .unwrap()
+            .unwrap();
+        for i in 0..16 {
+            assert_eq!(entry(pt.as_ref(), i).load(Ordering::Relaxed) & 0x201, 0x200);
+            tables.lock(base).activate_staged(base + i as u64 * 4096);
+            assert_eq!(entry(pt.as_ref(), i).load(Ordering::Relaxed) & 0x201, 1);
+        }
+        let mask = [3, 0, 0, 0, 0, 0, 0, 0];
+        let harvest = || {
+            let mut dirty = Vec::new();
+            tables.harvest_dirty(std::iter::once((base, &mask)), &mut |va| dirty.push(va));
+            dirty
+        };
+        let before = tables.tlb_generation();
+        assert!(harvest().is_empty());
+        assert_eq!(tables.tlb_generation(), before);
+        for i in [1, 2] {
+            entry(pt.as_ref(), i).fetch_or(0x60, Ordering::Relaxed);
+        }
+        assert_eq!(harvest(), [base + 4096]);
+        assert_eq!(tables.tlb_generation(), before + 1);
+        assert_eq!(entry(pt.as_ref(), 1).load(Ordering::Relaxed) & 0x60, 0x20);
+        assert_eq!(entry(pt.as_ref(), 2).load(Ordering::Relaxed) & 0x60, 0x60);
+        assert!(harvest().is_empty());
+        entry(pt.as_ref(), 1).fetch_or(0x40, Ordering::Relaxed);
+        assert_eq!(harvest(), [base + 4096]);
+        assert_eq!(tables.tlb_generation(), before + 2);
     }
     #[test]
     fn extent_publishes_only_vacant_leaves_and_retires_after_ack() {
