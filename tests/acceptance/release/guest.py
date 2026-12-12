@@ -249,7 +249,7 @@ process.on('SIGTERM',()=>s.close(()=>process.exit(0)));
         port=int(process.stdout.readline())
         guest=probe_web(port,request['token'])
         emit('READY',dict(kind='web',token=request['token'],port=port))
-        assert select.select([sys.stdin],[],[],30)[0], 'host HTTP/WebSocket receipt timed out'
+        assert select.select([sys.stdin],[],[],90 if request.get('host_browser') else 30)[0], 'host HTTP/WebSocket receipt timed out'
         assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
         process.terminate();assert process.wait(timeout=10)==0
         return dict(status='completed',assertions=dict(guest_http=guest['http'],guest_websocket=guest['websocket'],clean_exit=True))
@@ -335,6 +335,8 @@ def main(request):
                 path = directory / name
                 if path.is_file():
                     diagnostics[name] = encoded(path.read_bytes()[-262144:])
+            postgres=directory/'pg/server.log'
+            if postgres.is_file():diagnostics['pg-server.log']=encoded(postgres.read_bytes()[-262144:])
             try:
                 p = subprocess.run(['/bin/dmesg'], capture_output=True, timeout=3)
                 diagnostics['dmesg'] = encoded(p.stdout[-262144:])

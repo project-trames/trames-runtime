@@ -255,9 +255,10 @@ id = "ux.previous-stable-upgrade"
 suite = "upgrade"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "onboarding"
 timeout = 1800
-reason = "Phase 2: exact previous-stable artifact and real application UI upgrade"
+
+assertions = ["previous_stable_data_created", "native_ui_visible", "legacy_fields_accepted", "old_environment_started", "command_output", "original_data_restored", "stable_data_unchanged"]
 
 [[cases]]
 id = "ux.keyboard-layout"
@@ -421,3 +422,60 @@ driver = "original-suite"
 inventory_size = 26
 timeout = 7200
 assertions = ["exact_inventory", "matching_product", "tests_passed"]
+
+[[cases]]
+id = "ux.shared-folders"
+suite = "files"
+priority = "later"
+platforms = ["macos", "windows"]
+driver = "host-check"
+timeout = 240
+assertions = ["host_to_guest", "guest_to_host", "readonly_enforced", "configuration_restored"]
+
+[[cases]]
+id = "ux.audio-device"
+suite = "audio"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+artifact_sha256 = {}
+
+[[cases]]
+id = "ux.offline-start"
+suite = "offline"
+priority = "later"
+platforms = ["macos", "windows"]
+driver = "host-check"
+timeout = 240
+assertions = ["local_start", "exact_command_output", "external_network_disabled", "configuration_restored"]
+
+[[cases]]
+id = "ux.host-browser"
+suite = "host-browser"
+priority = "later"
+platforms = ["macos", "windows"]
+driver = "web"
+host_browser = true
+timeout = 180
+assertions = ["guest_http", "guest_websocket", "host_http", "host_websocket", "host_browser_dom", "browser_clean_exit", "clean_exit"]
+
+[[cases]]
+id = "ux.memory-recovery"
+suite = "memory"
+priority = "later"
+platforms = ["macos", "windows"]
+driver = "firefox"
+requires_gui = true
+memory_recovery = true
+timeout = 180
+assertions = ["dom_loaded", "title", "native_pixels", "clean_exit", "memory_peak_observed", "memory_declined"]
+
+[[cases]]
+id = "apps.postgresql"
+suite = "postgresql"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 600
+artifact_sha256 = {}

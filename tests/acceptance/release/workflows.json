@@ -72,6 +72,30 @@
       "script": "for n in $(seq 1 100); do (sleep 0.01; printf 'blocking-pipe\\n') | grep -qx blocking-pipe; done\nprintf 'blocking-pipeline: ok\\n'\n",
       "stdout": "blocking-pipeline: ok\n",
       "retain_logs": true
+    },
+    {
+      "id": "ux.audio-device",
+      "requires": [
+        "python3"
+      ],
+      "script": "python3 - <<'AUDIO'\nimport ctypes,ctypes.util,pathlib\nassert 'trames' in pathlib.Path('/etc/asound.conf').read_text(),'native Trames ALSA config missing'\nlib=ctypes.CDLL(ctypes.util.find_library('asound') or 'libasound.so.2')\nh=ctypes.c_void_p()\nlib.snd_pcm_open.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_char_p,ctypes.c_int,ctypes.c_int]\nlib.snd_pcm_set_params.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_int,ctypes.c_uint,ctypes.c_uint,ctypes.c_int,ctypes.c_uint]\nlib.snd_pcm_writei.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_ulong];lib.snd_pcm_writei.restype=ctypes.c_long\nlib.snd_pcm_drain.argtypes=[ctypes.c_void_p];lib.snd_pcm_close.argtypes=[ctypes.c_void_p]\nassert lib.snd_pcm_open(ctypes.byref(h),b'default',0,0)==0,'native playback device open failed'\ntry:\n assert lib.snd_pcm_set_params(h,2,3,2,48000,1,20000)==0,'native PCM configuration failed'\n silence=ctypes.create_string_buffer(4800*4);written=0\n while written<4800:\n  n=lib.snd_pcm_writei(h,ctypes.byref(silence,written*4),4800-written);assert n>0,('native PCM transfer failed',n);written+=n\n assert lib.snd_pcm_drain(h)==0,'native PCM drain failed'\nfinally:assert lib.snd_pcm_close(h)==0\nprint('audio: ok')\nAUDIO\n",
+      "stdout": "audio: ok\n",
+      "stderr": "",
+      "exit_code": 0,
+      "artifacts": [],
+      "retain_logs": true
+    },
+    {
+      "id": "apps.postgresql",
+      "requires": [
+        "python3",
+        "psql",
+        "runuser",
+        "find"
+      ],
+      "script": "pginit=$(command -v initdb || find /usr/lib/postgresql -name initdb -type f | sort | tail -n 1)\npgbin=$(dirname \"$pginit\")\ntest -x \"$pgbin/initdb\"\nmkdir pg; chmod 755 \"$PWD\"; chown postgres pg\nrunuser -u postgres -- \"$pgbin/initdb\" -D \"$PWD/pg/data\" -A trust > pg-init.log 2>&1\ntrap 'runuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m immediate stop >/dev/null 2>&1 || :' EXIT\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start > pg-start.log 2>&1\ntimeout -k 5 30 psql -h \"$PWD/pg\" -U postgres -v ON_ERROR_STOP=1 -c 'create table qa(k integer primary key); insert into qa select generate_series(1,1000);' > pg-sql.log 2>&1\npython3 - <<'PGCONCURRENT'\nimport concurrent.futures,subprocess,os\nsocket=os.getcwd()+'/pg'\ndef sql(statement):\n return subprocess.check_output(['psql','-h',socket,'-U','postgres','-At','-v','ON_ERROR_STOP=1','-c',statement],stderr=subprocess.STDOUT,text=True,timeout=30,env=dict(os.environ,PGCONNECT_TIMEOUT=\"10\")).strip()\nassert sql('create table balance(k integer primary key,v integer); insert into balance values(1,0);').endswith('INSERT 0 1')\ndef writer(n):\n for i in range(25):\n  sql('begin; update balance set v=v+1 where k=1; insert into qa values(%d); commit;'%(1001+n*25+i))\nwith concurrent.futures.ThreadPoolExecutor(8) as pool:list(pool.map(writer,range(8)))\nassert sql('select v from balance where k=1')=='200'\nassert sql('select count(*) from qa')=='1200'\nPGCONCURRENT\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m fast -w stop >>pg-start.log 2>&1\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start >>pg-start.log 2>&1\ntest \"$(timeout -k 5 30 psql -h \"$PWD/pg\" -U postgres -At -v ON_ERROR_STOP=1 -c 'select sum(k) from qa')\" = 720600\ntest \"$(timeout -k 5 30 psql -h \"$PWD/pg\" -U postgres -At -v ON_ERROR_STOP=1 -c 'select v from balance where k=1')\" = 200\nprintf 'postgresql: ok\\n'\n",
+      "stdout": "postgresql: ok\n",
+      "retain_logs": true
     }
   ]
 }
