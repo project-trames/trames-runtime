@@ -10,6 +10,8 @@ addEventListener('load',async()=>{
  document.querySelector('#state').textContent='ready';
  await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
  const report={token:'__TOKEN__',title:document.title,dom:document.querySelector('#state').textContent,canvas:[...ctx.getImageData(200,100,1,1).data],readyState:document.readyState};
- await fetch('/ready',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(report)});
+ const receipt=await fetch('/ready',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(report)});
+ const workspace=receipt.headers.get('X-Trames-Workspace');
+ if(workspace) location.assign(workspace);
 });
 </script>

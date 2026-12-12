@@ -146,6 +146,8 @@ def firefox(request, directory, workspace=None, *, timings=None):
 
     ready = threading.Event()
     report = {}
+    captured = threading.Event()
+    destination = None
     page = request['page'].replace('__TOKEN__', request['token']).encode()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -173,10 +175,15 @@ def firefox(request, directory, workspace=None, *, timings=None):
                 self.send_error(400)
                 return
             report.update(value)
-            self.send_response(204)
-            self.end_headers()
             mark("page_ready")
             ready.set()
+            # Only the validated page can receive the owned loopback URL.
+            # Keep it on screen until the host has taken its first capture.
+            self.send_response(204)
+            if workspace is not None and captured.wait(max(0, deadline - time.monotonic())):
+                if destination:
+                    self.send_header('X-Trames-Workspace', destination)
+            self.end_headers()
 
     launched = None
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -206,57 +213,64 @@ def firefox(request, directory, workspace=None, *, timings=None):
     try:
         with (directory / 'firefox.stdout').open('wb') as stdout, (directory / 'firefox.stderr').open('wb') as stderr:
             launched = time.monotonic()
+            deadline = launched + request['timeout']
             process = subprocess.Popen([executable, '--no-remote', '--profile', str(profile), '--marionette', 'http://127.0.0.1:%d/' % server.server_port], env=environment, stdout=stdout, stderr=stderr, start_new_session=True)
-            deadline = time.monotonic() + request['timeout']
-            while not ready.wait(.2):
-                if process.poll() is not None:
-                    return dict(status='failed', reason='Firefox exited before local DOM/JS readiness', exit_code=process.returncode)
-                if time.monotonic() >= deadline:
-                    return dict(status='timed_out', reason='Firefox local DOM/JS did not become ready')
-            emit('READY', dict(token=request['token'], title=report['title'], dom_loaded=True, pid=process.pid))
-            # The platform actor captures actual presented pixels, then acknowledges.
-            available, _, _ = select.select([sys.stdin], [], [], request.get('capture_timeout', 30))
-            if not available or sys.stdin.readline().strip() != 'CAPTURED:' + request['token']:
-                return dict(status='failed', reason='missing native pixel capture acknowledgment')
-            # For the integrated workspace, a single monotonic budget covers
-            # browser startup, navigation, file watching, terminal and exit.
-            mark("capture_ack")
-            session_start = time.monotonic()
-            if workspace is not None:
-                (directory/'stage.log').write_text('Firefox session creation\n')
-            client = Marionette(marionette_port, deadline if workspace is not None else None)
-            try:
-                # A workspace is a long-running web app. Its own editor,
-                # watcher and terminal checks determine when it is usable.
-                options = {'capabilities': {'alwaysMatch': {'pageLoadStrategy': 'none'}}} if workspace is not None else {}
-                mark("marionette_connected")
-                client.command('WebDriver:NewSession', options)
-                mark("session_ready")
-                session_seconds = time.monotonic() - session_start
+            def session(url=None, check=None):
+                nonlocal destination
+                while not ready.wait(.2):
+                    if process.poll() is not None:
+                        return dict(status='failed', reason='Firefox exited before local DOM/JS readiness', exit_code=process.returncode)
+                    if time.monotonic() >= deadline:
+                        return dict(status='timed_out', reason='Firefox local DOM/JS did not become ready')
+                emit('READY', dict(token=request['token'], title=report['title'], dom_loaded=True, pid=process.pid))
+                # The platform actor captures actual presented pixels, then acknowledges.
+                available, _, _ = select.select([sys.stdin], [], [], request.get('capture_timeout', 30))
+                if not available or sys.stdin.readline().strip() != 'CAPTURED:' + request['token']:
+                    return dict(status='failed', reason='missing native pixel capture acknowledgment')
+                # For the integrated workspace, a single monotonic budget covers
+                # browser startup, navigation, file watching, terminal and exit.
+                mark("capture_ack")
+                session_start = time.monotonic()
+                destination = url
+                captured.set()
+                client = Marionette(marionette_port, deadline if workspace is not None else None)
+                try:
+                    # A workspace is a long-running web app. Its own editor,
+                    # watcher and terminal checks determine when it is usable.
+                    options = {'capabilities': {'alwaysMatch': {'pageLoadStrategy': 'none'}}} if workspace is not None else {}
+                    mark("marionette_connected")
+                    client.command('WebDriver:NewSession', options)
+                    mark("session_ready")
+                    session_seconds = time.monotonic() - session_start
+                    if workspace is not None:
+                        result = check(client)
+                        result['session_seconds'] = session_seconds
+                    mark("quit_requested")
+                    client.command('Marionette:Quit', {'flags': ['eAttemptQuit']})
+                finally:
+                    client.socket.close()
+                try:
+                    close_timeout = request.get('close_timeout', 30)
+                    if workspace is not None:
+                        close_timeout = min(close_timeout, max(0, deadline - time.monotonic()))
+                    code = process.wait(timeout=close_timeout)
+                    mark("browser_exit")
+                except subprocess.TimeoutExpired:
+                    return dict(status='timed_out', reason='Firefox did not exit after graceful quit')
                 if workspace is not None:
-                    result = workspace(request, directory, client, emit, stop, deadline)
-                    result['session_seconds'] = session_seconds
-                mark("quit_requested")
-                client.command('Marionette:Quit', {'flags': ['eAttemptQuit']})
-            finally:
-                client.socket.close()
-            try:
-                close_timeout = request.get('close_timeout', 30)
-                if workspace is not None:
-                    close_timeout = min(close_timeout, max(0, deadline - time.monotonic()))
-                code = process.wait(timeout=close_timeout)
-                mark("browser_exit")
-            except subprocess.TimeoutExpired:
-                return dict(status='timed_out', reason='Firefox did not exit after graceful quit')
-            if workspace is not None:
-                result['browser_exit'] = code
-                result['assertions']['clean_exit'] = code == 0
-                if code != 0:
-                    result.update(status='failed', reason='Firefox did not exit cleanly')
-                return result
-            return dict(status='completed' if code == 0 else 'failed', exit_code=code,
-                        assertions=dict(dom_loaded=True, title=True, clean_exit=code == 0), page=report)
+                    result['browser_exit'] = code
+                    result['assertions']['clean_exit'] = code == 0
+                    if code != 0:
+                        result.update(status='failed', reason='Firefox did not exit cleanly')
+                    return result
+                return dict(status='completed' if code == 0 else 'failed', exit_code=code,
+                            assertions=dict(dom_loaded=True, title=True, clean_exit=code == 0), page=report)
+
+            if workspace is None:
+                return session()
+            return workspace(request, directory, session, emit, stop, deadline)
     finally:
+        captured.set()
         stop(process)
         server.shutdown()
         thread.join(timeout=2)

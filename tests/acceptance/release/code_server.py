@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 
 
-def run(request, directory, client, emit, stop, deadline):
+def run(request, directory, session, emit, stop, deadline):
     architecture=os.uname().machine
     choices=[shutil.which('code-server'),'/opt/trames-release-qa/code-server-npm/node_modules/.bin/code-server',
              '/opt/trames-release-qa/code-server-4.141.0-linux-'+('arm64' if architecture=='aarch64' else 'amd64')+'/bin/code-server']
@@ -46,14 +46,57 @@ def run(request, directory, client, emit, stop, deadline):
             except (OSError,ValueError):pass
             time.sleep(.2)
         raise TimeoutError(label)
-    def value(reply):
-        return reply['value'] if isinstance(reply,dict) and set(reply)=={'value'} else reply
-    def execute(script):return value(client.command('WebDriver:ExecuteScript',{'script':script,'args':[],'newSandbox':False,'sandbox':'default'}))
-    def trust_owned_workspace():
-        return execute('if(location.origin!=='+json.dumps(url.rstrip('/'))+'||new URL(location.href).searchParams.get("folder")!=='+json.dumps(str(project))+')return false;for(const b of document.querySelectorAll(".monaco-dialog-box button,.monaco-dialog-box [role=button],.monaco-dialog-box .monaco-button")){if(b.getClientRects().length&&["Yes, I trust the authors","Trust Folder & Continue"].includes(b.textContent.trim())){b.click();return true}} return false;')
-    def element(selector):
-        reply=value(client.command('WebDriver:FindElement',{'using':'css selector','value':selector}))
-        return next(v for k,v in reply.items() if k.startswith('element-'))
+
+    def check_workspace(client):
+        def value(reply):
+            return reply['value'] if isinstance(reply,dict) and set(reply)=={'value'} else reply
+        def execute(script):return value(client.command('WebDriver:ExecuteScript',{'script':script,'args':[],'newSandbox':False,'sandbox':'default'}))
+        def trust_owned_workspace():
+            return execute('if(location.origin!=='+json.dumps(url.rstrip('/'))+'||new URL(location.href).searchParams.get("folder")!=='+json.dumps(str(project))+')return false;for(const b of document.querySelectorAll(".monaco-dialog-box button,.monaco-dialog-box [role=button],.monaco-dialog-box .monaco-button")){if(b.getClientRects().length&&["Yes, I trust the authors","Trust Folder & Continue"].includes(b.textContent.trim())){b.click();return true}} return false;')
+        def element(selector):
+            reply=value(client.command('WebDriver:FindElement',{'using':'css selector','value':selector}))
+            return next(v for k,v in reply.items() if k.startswith('element-'))
+        try:
+            wait(lambda:execute('return location.origin==='+json.dumps(url.rstrip('/'))+' && new URL(location.href).searchParams.get("folder")==='+json.dumps(str(project))+' && !!document.querySelector(".monaco-workbench")'),'real Monaco workbench')
+            # Accept trust only for this newly generated, owned QA workspace.
+            trust_owned_workspace()
+            wait(lambda:execute('return document.body.innerText.includes('+json.dumps(initial)+')'),'opened workspace directory')
+            watched='watch-'+request['token']+'.txt';(project/watched).write_text('file watcher mutation\n')
+            wait(lambda:execute('return document.body.innerText.includes('+json.dumps(watched)+')'),'real file watcher update')
+            actions=[{'type':'keyDown','value':'\ue009'},{'type':'keyDown','value':'\ue008'},{'type':'keyDown','value':'`'},
+                     {'type':'keyUp','value':'`'},{'type':'keyUp','value':'\ue008'},{'type':'keyUp','value':'\ue009'}]
+            client.command('WebDriver:PerformActions',{'actions':[{'type':'key','id':'qa-keyboard','actions':actions}]})
+            # The terminal input can exist before the asynchronous trust dialog.
+            # Wait for the actual PTY-backed terminal, handling only this QA folder.
+            def terminal_ready():
+                if trust_owned_workspace():
+                    return False
+                return execute('const d=document.querySelector(".monaco-dialog-modal-block.dimmed");return (!d || !d.getClientRects().length || getComputedStyle(d).visibility==="hidden") && !document.body.innerText.includes("Restricted Mode is intended") && !!document.querySelector(".xterm-helper-textarea") && !!document.querySelector(".xterm-rows, .xterm-screen canvas")')
+            wait(terminal_ready,'terminal ready after workspace trust')
+            terminal=element('.xterm-helper-textarea');client.command('WebDriver:ElementClick',{'id':terminal})
+            sentinel=directory/'terminal-ok'
+            command='printf '+shlex.quote(request['token'])+' > '+shlex.quote(str(sentinel))+'; exit\n'
+            client.command('WebDriver:ElementSendKeys',{'id':terminal,'text':command})
+            wait(lambda:sentinel.is_file() and sentinel.read_text()==request['token'],'terminal command completed in guest')
+            execute('const c=document.createElement("canvas");c.width=400;c.height=240;c.style="position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647";document.body.append(c);const x=c.getContext("2d");x.fillStyle="rgb(22,163,74)";x.fillRect(0,0,400,240);x.fillStyle="rgb(213,57,169)";x.fillRect(0,0,100,120);x.fillStyle="rgb(38,139,210)";x.fillRect(300,120,100,120);return true;')
+            stage('native workspace capture')
+            emit('READY',dict(token=request['token'],kind='code-server'))
+            assert select.select([sys.stdin],[],[],max(0,min(30,deadline-time.monotonic())))[0],'missing native workspace capture receipt'
+            assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
+            return dict(status='completed',assertions=dict(workbench=True,directory=True,file_watch=True,terminal=True),
+                        stage_seconds=stages)
+        except BaseException:
+            try:
+                (directory/'workbench-dom.log').write_text(str(execute('return document.body.innerText'))[-131072:])
+            except Exception:pass
+            # Do not request a host screenshot if the guest can no longer wait
+            # for its acknowledgement. A late write masks the actual timeout.
+            if deadline-time.monotonic()<30:
+                raise
+            emit('READY',dict(token=request['token'],kind='diagnostic'))
+            if select.select([sys.stdin],[],[],max(0, min(30, deadline-time.monotonic())))[0]:sys.stdin.readline()
+            raise
+
     try:
         for name in ['code-server.stdout.log','code-server.stderr.log']:
             logs.append((directory/name).open('wb'))
@@ -65,48 +108,15 @@ def run(request, directory, client, emit, stop, deadline):
         def health():
             with urllib.request.urlopen(url+'healthz',timeout=2) as response:return response.status==200
         wait(health,'code-server health')
-        stage('workspace navigation')
-        client.command('WebDriver:Navigate',{'url':url+'?folder='+urllib.parse.quote(str(project))})
-        wait(lambda:execute('return !!document.querySelector(".monaco-workbench")'),'real Monaco workbench')
-        # Accept trust only for this newly generated, owned QA workspace.
-        trust_owned_workspace()
-        wait(lambda:execute('return document.body.innerText.includes('+json.dumps(initial)+')'),'opened workspace directory')
-        watched='watch-'+request['token']+'.txt';(project/watched).write_text('file watcher mutation\n')
-        wait(lambda:execute('return document.body.innerText.includes('+json.dumps(watched)+')'),'real file watcher update')
-        actions=[{'type':'keyDown','value':'\ue009'},{'type':'keyDown','value':'\ue008'},{'type':'keyDown','value':'`'},
-                 {'type':'keyUp','value':'`'},{'type':'keyUp','value':'\ue008'},{'type':'keyUp','value':'\ue009'}]
-        client.command('WebDriver:PerformActions',{'actions':[{'type':'key','id':'qa-keyboard','actions':actions}]})
-        # The terminal input can exist before the asynchronous trust dialog.
-        # Wait for the actual PTY-backed terminal, handling only this QA folder.
-        def terminal_ready():
-            if trust_owned_workspace():
-                return False
-            return execute('const d=document.querySelector(".monaco-dialog-modal-block.dimmed");return (!d || !d.getClientRects().length || getComputedStyle(d).visibility==="hidden") && !document.body.innerText.includes("Restricted Mode is intended") && !!document.querySelector(".xterm-helper-textarea") && !!document.querySelector(".xterm-rows, .xterm-screen canvas")')
-        wait(terminal_ready,'terminal ready after workspace trust')
-        terminal=element('.xterm-helper-textarea');client.command('WebDriver:ElementClick',{'id':terminal})
-        sentinel=directory/'terminal-ok'
-        command='printf '+shlex.quote(request['token'])+' > '+shlex.quote(str(sentinel))+'; exit\n'
-        client.command('WebDriver:ElementSendKeys',{'id':terminal,'text':command})
-        wait(lambda:sentinel.is_file() and sentinel.read_text()==request['token'],'terminal command completed in guest')
-        execute('const c=document.createElement("canvas");c.width=400;c.height=240;c.style="position:fixed;right:8px;bottom:8px;z-index:2147483647";document.body.append(c);const x=c.getContext("2d");x.fillStyle="rgb(22,163,74)";x.fillRect(0,0,400,240);x.fillStyle="rgb(213,57,169)";x.fillRect(0,0,100,120);x.fillStyle="rgb(38,139,210)";x.fillRect(300,120,100,120);return true;')
-        stage('native workspace capture')
-        emit('READY',dict(token=request['token'],kind='code-server'))
-        assert select.select([sys.stdin],[],[],max(0,min(30,deadline-time.monotonic())))[0],'missing native workspace capture receipt'
-        assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
-        os.killpg(server.pid,15);server.wait(timeout=max(0,min(15,deadline-time.monotonic())))
-        return dict(status='completed',assertions=dict(workbench=True,directory=True,file_watch=True,terminal=True),
-                    server_exit=server.returncode,stage_seconds=stages)
-    except BaseException:
-        try:
-            (directory/'workbench-dom.log').write_text(str(execute('return document.body.innerText'))[-131072:])
-        except Exception:pass
-        # Do not request a host screenshot if the guest can no longer wait
-        # for its acknowledgement. A late write masks the actual timeout.
-        if deadline-time.monotonic()<30:
-            raise
-        emit('READY',dict(token=request['token'],kind='diagnostic'))
-        if select.select([sys.stdin],[],[],max(0, min(30, deadline-time.monotonic())))[0]:sys.stdin.readline()
-        raise
+        # Browser startup and server health share the same budget. Keep
+        # the backend available while the workbench saves state on unload.
+        target=url+'?folder='+urllib.parse.quote(str(project))
+        result=session(target, check_workspace)
+        if result['status']=='completed':
+            os.killpg(server.pid,15)
+            server.wait(timeout=max(0,min(15,deadline-time.monotonic())))
+            result['server_exit']=server.returncode
+        return result
     finally:
         stop(server)
         for stream in logs:stream.close()
