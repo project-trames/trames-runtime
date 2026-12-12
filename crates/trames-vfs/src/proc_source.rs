@@ -257,8 +257,13 @@ impl Vfs {
     pub(super) fn proc_directory_display(&self, directory: &ProcDirectory) -> Result<Vec<u8>> {
         let mount = self.mount_for_path(Some(&OpenMount::Shared(directory.mount.clone())));
         let path = self.location(&directory.node, &mount)?;
-        self.path_visible(&path).or_else(|_| {
-            let mount = mount.ok_or(Errno(2))?;
+        self.proc_display_path(&path)
+    }
+    // A retained descriptor may lie outside the reader's chroot. In that
+    // case render its original mount ancestry, not just the filesystem key.
+    fn proc_display_path(&self, path: &ResolvedPath) -> Result<Vec<u8>> {
+        self.path_visible(path).or_else(|_| {
+            let mount = path.mount.as_ref().ok_or(Errno(2))?;
             let mut root = mount.clone();
             loop {
                 let next = root.parent.borrow().as_ref().map(|a| a.parent.clone());
@@ -267,7 +272,7 @@ impl Vfs {
                 };
                 root = next;
             }
-            mounts::mount_absolute(&mount, &path.key, &root, self.mount_registry.borrow().len())
+            mounts::mount_absolute(mount, &path.key, &root, self.mount_registry.borrow().len())
                 .ok_or(Errno(2))
         })
     }
@@ -627,7 +632,7 @@ impl Vfs {
                     .as_ref()
                     .and_then(|n| {
                         self.location(n, &self.mount_for_path(observed_mount.as_ref()))
-                            .map(|p| self.path_visible(&p).unwrap_or(p.key))
+                            .map(|p| self.proc_display_path(&p).unwrap_or(p.key))
                             .ok()
                     })
                     .unwrap_or_else(|| {
@@ -1317,6 +1322,21 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(text.windows(7).any(|w| w == b" /mount"));
     }
+    #[test]
+    fn proc_fd_outside_chroot_keeps_its_mount_prefix() {
+        let mut v = Vfs::default();
+        v.mkdir_at(AT_FDCWD, b"/scratch", 0o755).unwrap();
+        v.mount(Some(b"tmpfs"), b"/scratch", Some(b"tmpfs"), 0, None)
+            .unwrap();
+        v.mkdir_at(AT_FDCWD, b"/scratch/jail", 0o755).unwrap();
+        let fd = v
+            .open_at(AT_FDCWD, b"/scratch/outside", 0x42, 0o600)
+            .unwrap();
+        v.chroot(b"/scratch/jail").unwrap();
+        let info = v.fd_snapshot().into_iter().find(|f| f.fd == fd).unwrap();
+        assert_eq!(info.target, b"/scratch/outside");
+    }
+
     #[test]
     fn proc_directory_magic_uses_target_inodes_across_chroot_rename_and_aliases() {
         struct Source(Vec<Arc<ProcessView>>);
