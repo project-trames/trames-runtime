@@ -99,13 +99,7 @@ impl SharedSpace {
             return Ok(());
         }
         let since = self.version.load(Relaxed);
-        let mut changes = (since != u64::MAX)
-            .then(|| {
-                memory
-                    .hardware_mapping_ranges(since)
-                    .map(|r| r.collect::<Vec<_>>())
-            })
-            .flatten();
+        let mut changes = memory.hardware_sync_ranges(since, self.publication[0].load(Relaxed));
         if self.ranges_enabled.load(Relaxed) != memory.hardware_ranges_enabled() {
             changes = Some(std::iter::once(0..Aarch64Abi::ADDRESS_LIMIT).collect());
         }
@@ -122,7 +116,7 @@ impl SharedSpace {
             self.inspections.fetch_add(stats.examined, Relaxed);
             self.changes.fetch_add(stats.changed, Relaxed);
         }
-        let addresses: Vec<_> = self.writes.read().addresses().collect();
+        let addresses = self.writes.read().refresh_addresses(changes.as_deref());
         for address in addresses {
             #[cfg(test)]
             self.write_queries.fetch_add(1, Relaxed);
@@ -208,10 +202,7 @@ impl ExecutionState for SharedSpace {
             })?;
         if self.has_writes.load(Relaxed) {
             let mut writes = self.writes.write();
-            let addresses: Vec<_> = writes.addresses().filter(|a| range.contains(a)).collect();
-            for a in addresses {
-                writes.replace(a, None);
-            }
+            writes.remove_range(range);
             self.has_writes.store(!writes.is_empty(), Relaxed);
         }
         Ok(generation)

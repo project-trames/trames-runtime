@@ -231,22 +231,27 @@ pub(super) struct HardwareChange {
 }
 const HARDWARE_HISTORY_ENTRIES: usize = 2048;
 const HARDWARE_HISTORY_RANGES: usize = 4096;
+// Different journal entries can overlap or arrive out of address order.
+// Normalize once before sharing the delta between table and writer indexes.
+pub(super) fn merge_ranges(ranges: &mut Vec<std::ops::Range<u64>>) {
+    ranges.retain(|r| !r.is_empty());
+    ranges.sort_unstable_by_key(|r| r.start);
+    ranges.dedup_by(|next, previous| {
+        if next.start > previous.end {
+            return false;
+        }
+        previous.end = previous.end.max(next.end);
+        true
+    });
+}
+
 impl Snapshot {
     fn note_anonymous_changes(&mut self, mut ranges: Vec<std::ops::Range<u64>>) {
         if !self.hardware || ranges.is_empty() {
             return;
         }
-        ranges.sort_unstable_by_key(|r| r.start);
-        let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
-        for range in ranges {
-            if let Some(last) = merged.last_mut() {
-                if range.start <= last.end {
-                    last.end = last.end.max(range.end);
-                    continue;
-                }
-            }
-            merged.push(range);
-        }
+        merge_ranges(&mut ranges);
+        let merged = ranges;
         let before = self.hardware_generation;
         self.hardware_generation = new_backing_identity();
         // Allocate stamps only for explicit chunks. An unvisited anonymous
@@ -725,6 +730,13 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_union_keeps_holes_and_merges_across_updates() {
+        let mut ranges = vec![20..24, 12..16, 4..12, 6..9, 21..32, 2..2, 4..8];
+        super::merge_ranges(&mut ranges);
+        assert_eq!(ranges, [4..16, 20..32]);
+    }
 
     #[test]
     fn hardware_chunk_versions_survive_journal_expiry_without_retaining_holes() {

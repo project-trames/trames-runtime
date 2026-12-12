@@ -58,13 +58,7 @@ impl trames_memory::ExecutionState for SharedSpace {
             Ok(_count) => {
                 if self.has_writes.load(Relaxed) {
                     let mut writes = self.writes.write();
-                    let addresses: Vec<_> = writes
-                        .addresses()
-                        .filter(|address| range.contains(address))
-                        .collect();
-                    for address in addresses {
-                        writes.replace(address, None);
-                    }
+                    writes.remove_range(range);
                     self.has_writes.store(!writes.is_empty(), Relaxed);
                 }
                 Ok(self.tables.tlb_generation())
@@ -171,13 +165,7 @@ impl SharedSpace {
             return Ok(());
         }
         let since = self.version.load(Relaxed);
-        let mut changes = (since != u64::MAX)
-            .then(|| {
-                memory
-                    .hardware_mapping_ranges(since)
-                    .map(|ranges| ranges.collect::<Vec<_>>())
-            })
-            .flatten();
+        let mut changes = memory.hardware_sync_ranges(since, self.publication[0].load(Relaxed));
         if self.ranges_enabled.load(Relaxed) != memory.hardware_ranges_enabled() {
             changes =
                 Some(std::iter::once(0..trames_execution::X86_64Abi::ADDRESS_LIMIT).collect());
@@ -191,7 +179,7 @@ impl SharedSpace {
             self.inspections[0].fetch_add(_stats.examined, Relaxed);
             self.inspections[1].fetch_add(_stats.chunks, Relaxed);
         }
-        let addresses: Vec<_> = self.writes.read().addresses().collect();
+        let addresses = self.writes.read().refresh_addresses(changes.as_deref());
         for address in addresses {
             let token = if self
                 .tables

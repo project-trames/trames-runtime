@@ -63,6 +63,16 @@ does this for direct data pages. Copied pages, executable bindings, known code
 aliases and other providers retain the existing exact path. Imported allocation
 epochs remain independent.
 
+At joined preparation the mapping journal is normalized once across updates.
+Both the PTE walk and the ordered writable-address index use those intervals.
+A root frame keeps its slot when the snapshot vector is compacted. Rebinding
+a slot, changing permissions or replacing storage journals the affected VAs.
+Anonymous adoption with identical metadata needs no new token. Unknown history,
+COW or a new publication domain selects every binding. Targeted withdrawal
+uses the same ordered index and retires each selected writer normally. Copy
+the affected keys before taking any table shard lock. This does not narrow
+the dirty set or suppress the first publication after a join.
+
 Each HardwareWrites owns a clock. Before a writable PTE is visible, register
 its clock in the physical page's metadata with the current value as baseline.
 Aliases count once per writer. The last unbind, including address-space teardown,

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{parallel::View, HardwareWriteFrame, MemoryError};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc, OnceLock,
@@ -94,7 +95,7 @@ impl Batch {
 /// Tokens/epochs retain metadata, never the physical guest allocation.
 #[derive(Default)]
 pub struct HardwareWrites {
-    bindings: HashMap<u64, HardwareWriteFrame>,
+    bindings: BTreeMap<u64, HardwareWriteFrame>,
     words: HashMap<usize, u64>,
     batch: Batch,
     #[cfg(test)]
@@ -109,8 +110,28 @@ impl Drop for HardwareWrites {
     }
 }
 impl HardwareWrites {
-    pub fn addresses(&self) -> impl Iterator<Item = u64> + '_ {
+    pub fn addresses(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
         self.bindings.keys().copied()
+    }
+    /// Use the same normalized journal as the hardware leaf reconciliation.
+    /// Collect before locking table shards. None is a full revalidation, while
+    /// an empty delta (e.g. anonymous adoption) leaves all bindings in place.
+    pub fn refresh_addresses(&self, changes: Option<&[Range<u64>]>) -> Vec<u64> {
+        match changes {
+            None => self.addresses().collect(),
+            Some(ranges) => ranges
+                .iter()
+                .filter(|r| !r.is_empty())
+                .flat_map(|r| self.bindings.range(r.clone()).map(|(&va, _)| va))
+                .collect(),
+        }
+    }
+    /// Withdraw through replace so writer clocks, epochs and dirty work follow
+    /// exactly the same lifetime as on a single page fault.
+    pub fn remove_range(&mut self, range: Range<u64>) {
+        for va in self.refresh_addresses(Some(std::slice::from_ref(&range))) {
+            self.replace(va, None);
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
@@ -236,6 +257,39 @@ mod tests {
     use super::*;
     use crate::{parallel::Registry, Memory};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    #[test]
+    fn sparse_refresh_and_withdraw_preserve_unrelated_membership() {
+        let mut writes = HardwareWrites::default();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let key = Arc::as_ptr(&epoch) as usize;
+        for root in 0..4096 {
+            let base = (root as u64 + 1) * 4096;
+            writes.replace(
+                base,
+                Some(HardwareWriteFrame {
+                    vm: 1,
+                    base,
+                    root,
+                    storage: base,
+                    publication: false,
+                    writers: None,
+                    epoch: Some(epoch.clone()),
+                }),
+            );
+        }
+        assert_eq!(writes.refresh_addresses(None).len(), 4096);
+        assert!(writes.refresh_addresses(Some(&[])).is_empty());
+        assert_eq!(
+            writes.refresh_addresses(Some(&[0..4096, 8192..12288, 1 << 40..1 << 48])),
+            [8192]
+        );
+        writes.remove_range(8192..16384);
+        assert_eq!(writes.epochs[&key].0, 4094);
+        assert_eq!(writes.refresh_addresses(Some(&[0..20480])), [4096, 16384]);
+        writes.remove_range(0..u64::MAX);
+        assert!(writes.is_empty() && writes.epochs.is_empty());
+    }
+
     #[test]
     fn repeated_token_refresh_keeps_groups_but_changed_epoch_is_replaced() {
         let mut memory = Memory::default();

@@ -223,6 +223,21 @@ impl View {
     ) -> Option<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_> {
         self.hardware_mapping_delta(since).ok()
     }
+    /// Joined backends reconcile PTEs and writable tokens against one union.
+    /// Root slots stay stable across vector compaction. A replaced publication
+    /// domain, lost history or COW needs full revalidation of both indexes.
+    pub fn hardware_sync_ranges(
+        &self,
+        since: u64,
+        publication_domain: u64,
+    ) -> Option<Vec<std::ops::Range<u64>>> {
+        if since == u64::MAX || publication_domain != self.snapshot.hardware_publication.0 {
+            return None;
+        }
+        let mut ranges: Vec<_> = self.hardware_mapping_ranges(since)?.collect();
+        super::snapshot::merge_ranges(&mut ranges);
+        Some(ranges)
+    }
     /// Same journal lookup with a reason for full revalidation. Backends can
     /// attribute an existing fallback without another scan or guest query.
     pub fn hardware_mapping_delta(
