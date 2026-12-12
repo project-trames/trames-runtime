@@ -35,11 +35,18 @@ const WOKEN: u32 = 1;
 const CANCELLED: u32 = 2;
 const TIMED_OUT: u32 = 3;
 const VECTOR: u32 = 4;
+#[derive(Clone, Copy, PartialEq)]
+enum PiRelease {
+    Unlock,
+    RobustEntry,
+    WaiterSnapshot,
+}
 type Queues = BTreeMap<Key, VecDeque<Arc<Ticket>>>;
 
 pub(super) struct Ticket {
     pub pid: u32,
     pi_tid: u32,
+    pi_owner: AtomicU32,
     bits: u32,
     decision: Decision,
     index: Option<u32>,
@@ -113,6 +120,9 @@ impl Ticket {
 }
 
 struct Inner {
+    // Only shards with contended PI locks need owner-exit work. Queue locks
+    // protect the tickets. This hint can conservatively include empty shards.
+    pi_shards: std::sync::atomic::AtomicU64,
     queues: [Mutex<Queues>; SHARDS],
     ready: Mutex<Ready>,
 }
@@ -196,6 +206,7 @@ impl Drop for ReadyDriver {
 impl Default for Inner {
     fn default() -> Self {
         Self {
+            pi_shards: Default::default(),
             queues: std::array::from_fn(|_| Mutex::default()),
             ready: Default::default(),
         }
@@ -323,6 +334,7 @@ impl Futexes {
         let ticket = Arc::new(Ticket {
             pid,
             pi_tid: 0,
+            pi_owner: AtomicU32::new(0),
             bits,
             decision: Decision::new(target),
             index: None,
@@ -361,6 +373,7 @@ impl Futexes {
                 Arc::new(Ticket {
                     pid,
                     pi_tid: 0,
+                    pi_owner: AtomicU32::new(0),
                     bits: u32::MAX,
                     decision: Decision::Vector(decision.clone()),
                     index: Some(index as u32),
@@ -457,7 +470,7 @@ impl Futexes {
         if queue.iter().any(|t| t.pi_tid == 0) {
             return Err(Errno(22));
         }
-        let result = loop {
+        let (result, owner) = loop {
             let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
             let owner = word & 0x3fff_ffff;
             let (next, result) = if owner == tid {
@@ -470,7 +483,7 @@ impl Futexes {
                 (word | 0x8000_0000, Ok(false))
             };
             if next == word {
-                break result;
+                break (result, owner);
             }
             let old = memory
                 .atomic_op(
@@ -484,7 +497,7 @@ impl Futexes {
                 .map_err(|_| Errno(14))? as u32;
             if old == word {
                 memory.fence(Ordering::Acquire);
-                break result;
+                break (result, owner);
             }
         };
         match result {
@@ -499,12 +512,16 @@ impl Futexes {
         let ticket = Arc::new(Ticket {
             pid,
             pi_tid: tid,
+            pi_owner: AtomicU32::new(owner),
             bits: u32::MAX,
             decision: Decision::new(target),
             index: None,
             key: Mutex::new(key),
         });
         queue.push_back(ticket.clone());
+        self.0
+            .pi_shards
+            .fetch_or(1 << shard(key), Ordering::Relaxed);
         Ok(Some(Arc::new(Wait {
             ticket,
             members: Vec::new(),
@@ -518,7 +535,7 @@ impl Futexes {
         address: u64,
         tid: u32,
     ) -> Result<Effect, trames_vfs::Errno> {
-        self.pi_release(key, memory, address, tid, false)
+        self.pi_release(key, memory, address, tid, PiRelease::Unlock)
     }
     fn pi_release(
         &self,
@@ -526,7 +543,7 @@ impl Futexes {
         memory: &mut impl trames_memory::CpuMemory,
         address: u64,
         tid: u32,
-        owner_died: bool,
+        reason: PiRelease,
     ) -> Result<Effect, trames_vfs::Errno> {
         use trames_vfs::Errno;
         let mut selected = Vec::new();
@@ -538,12 +555,28 @@ impl Futexes {
             if queue.iter().any(|t| t.pi_tid == 0) {
                 return Err(Errno(22));
             }
+            if reason == PiRelease::WaiterSnapshot
+                && !queue
+                    .front()
+                    .is_some_and(|ticket| ticket.pi_owner.load(Ordering::Relaxed) == tid)
+            {
+                return Err(Errno(1));
+            }
+            let owner_died = reason != PiRelease::Unlock;
             memory.fence(Ordering::Release);
             let mut owner = tid;
             loop {
                 queue.retain(|ticket| ticket.state() == WAITING);
                 let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
-                if word & 0x3fff_ffff != owner {
+                // Some libcs unlink the mutex and publish OWNER_DIED before
+                // exit. The waiter still belongs to the exiting owner. Recheck
+                // under the original bucket lock after the exit snapshot.
+                let abandoned = owner_died
+                    && word & 0x7fff_ffff == 0x4000_0000
+                    && queue
+                        .front()
+                        .is_some_and(|t| t.pi_owner.load(Ordering::Relaxed) == owner);
+                if word & 0x3fff_ffff != owner && !abandoned {
                     return Err(Errno(1));
                 }
                 let candidate = queue.front().cloned();
@@ -569,6 +602,9 @@ impl Futexes {
                 };
                 queue.pop_front();
                 if ticket.claim(WOKEN) {
+                    for pending in queue.iter() {
+                        pending.pi_owner.store(ticket.pi_tid, Ordering::Relaxed);
+                    }
                     selected.push(ticket);
                     break;
                 }
@@ -998,6 +1034,45 @@ impl Authority {
 
 impl Authority {
     pub fn robust_exit(&self, memory: &mut impl trames_memory::CpuMemory, head: u64, tid: u32) {
+        // Private and anonymous same-mm keys carry the original virtual
+        // address. Never interpret a shared backing offset as a guest pointer.
+        let mut shards = self.table.0.pi_shards.load(Ordering::Relaxed);
+        while shards != 0 {
+            let i = shards.trailing_zeros() as usize;
+            shards &= shards - 1;
+            let mut owned = Vec::new();
+            {
+                let queues = self.table.0.queues[i].lock().unwrap();
+                let mut active = false;
+                for (&key, queue) in queues.iter() {
+                    let Some(waiter) = queue.iter().find(|t| t.pi_tid != 0 && t.state() == WAITING)
+                    else {
+                        continue;
+                    };
+                    active = true;
+                    if matches!(key.0, 0 | 2)
+                        && key.1 == self.vm
+                        && waiter.pi_owner.load(Ordering::Relaxed) == tid
+                    {
+                        owned.push(key);
+                    }
+                }
+                if !active {
+                    self.table
+                        .0
+                        .pi_shards
+                        .fetch_and(!(1 << i), Ordering::Relaxed);
+                }
+            }
+            for key in owned {
+                if let Ok(effect) =
+                    self.table
+                        .pi_release(key, memory, key.2, tid, PiRelease::WaiterSnapshot)
+                {
+                    self.record(&effect, false);
+                }
+            }
+        }
         if head == 0 {
             return;
         }
@@ -1027,8 +1102,13 @@ impl Authority {
                 if let Ok(key) =
                     crate::worker_syscalls::futex_key(memory, authority.vm, address, false)
                 {
-                    if let Ok(effect) = authority.table.pi_release(key, memory, address, tid, true)
-                    {
+                    if let Ok(effect) = authority.table.pi_release(
+                        key,
+                        memory,
+                        address,
+                        tid,
+                        PiRelease::RobustEntry,
+                    ) {
                         authority.record(&effect, false);
                     }
                 }
@@ -1657,4 +1737,34 @@ fn robust_pi_exit_transfers_ownership_and_marks_the_new_owner() {
         .pi_unlock(key, &mut memory, 0x1100, 18)
         .unwrap();
     assert_eq!(memory.read_array::<4>(0x1100).unwrap(), [0; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn pi_exit_after_user_space_unlink_hands_off_without_a_robust_head() {
+    use trames_memory::{Memory, Permissions};
+    for private in [false, true] {
+        let authority = Authority::default();
+        let mut memory = Memory::new(1 << 20);
+        memory.map(0x1000, 4096, Permissions::RW).unwrap();
+        let key =
+            crate::worker_syscalls::futex_key(&memory, authority.vm, 0x1100, private).unwrap();
+        memory.write_array(0x1100, 17u32.to_le_bytes()).unwrap();
+        let wait = authority
+            .table
+            .pi_lock(key, &mut memory, 0x1100, 18, 18, None, false)
+            .unwrap()
+            .unwrap();
+        memory
+            .write_array(0x1100, 0x4000_0000u32.to_le_bytes())
+            .unwrap();
+        authority.robust_exit(&mut memory, 0, 16);
+        assert_eq!(wait.ticket.state(), WAITING);
+        authority.robust_exit(&mut memory, 0, 17);
+        assert_eq!(wait.ticket.state(), WOKEN);
+        assert_eq!(
+            memory.read_array::<4>(0x1100).unwrap(),
+            (0xc000_0000u32 | 18).to_le_bytes()
+        );
+    }
 }
