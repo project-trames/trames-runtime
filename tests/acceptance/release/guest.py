@@ -263,6 +263,10 @@ def terminal_foot(request, directory):
     if not executable:return dict(status='blocked',reason='missing original foot fixture')
     # Truecolor cells provide the same strict pixel oracle as the local web page.
     paint="trap 'exit 0' HUP TERM; printf '\\033[48;2;22;163;74m%80s\\n\\033[48;2;213;57;169m%80s\\n\\033[48;2;38;139;210m%80s\\n\\033[0m' ' ' ' ' ' '; printf 'Trames terminal input/output ready\\n'; while :; do sleep 300; done"
+    keyboard=request.get('native_input')
+    input_file=directory/'keyboard.txt'
+    if keyboard:
+        paint=paint.replace("while :; do sleep 300; done",'IFS= read -r value; printf \'%s\' "$value" >'+str(input_file)+'; while :; do sleep 300; done')
     process=subprocess.Popen([executable,'--title=TramesQA:'+request['token'],'/bin/sh','-c',paint],stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
     try:
         time.sleep(2)
@@ -270,8 +274,19 @@ def terminal_foot(request, directory):
         emit('READY',dict(token=request['token'],kind='graphics'))
         assert select.select([sys.stdin],[],[],30)[0],'missing native capture/close receipt'
         assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
+        if keyboard:
+            deadline=time.monotonic()+10
+            while not input_file.exists() and time.monotonic()<deadline:time.sleep(.05)
+            actual=input_file.read_text() if input_file.exists() else None
+            (directory/'keyboard.log').write_text(json.dumps(dict(expected=keyboard,actual=actual)))
+            assert actual==keyboard,'native keyboard bytes differ'
+            emit('READY',dict(token=request['token'],kind='close'))
+            assert select.select([sys.stdin],[],[],30)[0]
+            assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
         code=process.wait(timeout=30)
-        return dict(status='completed' if code==0 else 'failed',exit_code=code,assertions=dict(clean_exit=code==0))
+        assertions=dict(clean_exit=code==0)
+        if keyboard:assertions['native_keyboard']=True
+        return dict(status='completed' if code==0 else 'failed',exit_code=code,assertions=assertions)
     finally:
         stop(process)
         stdout,stderr=process.communicate();(directory/'foot.stdout.log').write_bytes(stdout);(directory/'foot.stderr.log').write_bytes(stderr)
@@ -279,7 +294,7 @@ def terminal_foot(request, directory):
 
 
 def original_graphics(request,directory):
-    if request['id']=='gui.terminal-foot':return terminal_foot(request,directory)
+    if request['id'] in ['gui.terminal-foot','ux.keyboard-layout']:return terminal_foot(request,directory)
     name={'gui.wayland-shm':'weston-simple-shm','gui.gtk3-demo':'gtk3-demo'}[request['id']]
     binary=shutil.which(name)
     if not binary:return dict(status='blocked',reason='missing original '+name+' fixture')

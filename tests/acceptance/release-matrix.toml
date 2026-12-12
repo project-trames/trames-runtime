@@ -246,9 +246,9 @@ id = "ux.first-install"
 suite = "onboarding"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: explicit reset/install target and data restoration"
+driver = "onboarding"
+timeout = 600
+assertions = ["empty_first_launch", "gui_create", "gui_start", "native_terminal_command", "original_data_restored"]
 
 [[cases]]
 id = "ux.previous-stable-upgrade"
@@ -264,9 +264,11 @@ id = "ux.keyboard-layout"
 suite = "keyboard"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: native keyboard and rotation/split-screen assertions"
+driver = "graphics"
+timeout = 120
+requires_gui = true
+native_resize = true
+assertions = ["native_pixels", "native_keyboard", "native_resize", "clean_exit"]
 
 [[cases]]
 id = "ux.clipboard"
@@ -300,45 +302,54 @@ id = "standards.gvisor"
 suite = "gvisor"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 3: exact ELF/native reference/classification inputs"
+driver = "original-suite"
+inventory_size_by_platform = { macos = 14543, windows = 14606 }
+timeout = 21600
+
+assertions = ["exact_inventory", "matching_product", "tests_passed"]
 
 [[cases]]
 id = "standards.ltp"
 suite = "ltp"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "original-suite"
+inventory_size = 10
 timeout = 1800
-reason = "Phase 3: pinned selected test inventory"
+
+assertions = ["exact_inventory", "matching_product", "tests_passed"]
 
 [[cases]]
 id = "standards.libc"
 suite = "libc"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "original-suite"
+inventory_size = 486
 timeout = 1800
-reason = "Phase 3: pinned musl/glibc subsets"
+
+assertions = ["exact_inventory", "matching_product", "tests_passed"]
 
 [[cases]]
 id = "standards.vulkan-cts"
 suite = "vulkan-cts"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "original-suite"
 timeout = 1800
-reason = "Phase 3: exact CTS inventory and driver reference"
+
+assertions = ["exact_inventory", "matching_product", "tests_passed"]
 
 [[cases]]
 id = "standards.wayland"
 suite = "wayland"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "original-suite"
+inventory_size = 26
 timeout = 1800
-reason = "Phase 3: original protocol suite adapter"
+
+assertions = ["exact_inventory", "matching_product", "tests_passed"]
 
 [[cases]]
 id = "performance.geekbench"
@@ -400,3 +411,13 @@ priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
 driver = "cli"
 timeout = 60
+
+[[cases]]
+id = "standards.glibc"
+suite = "glibc"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "original-suite"
+inventory_size = 26
+timeout = 7200
+assertions = ["exact_inventory", "matching_product", "tests_passed"]
