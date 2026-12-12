@@ -170,18 +170,18 @@ id = "gui.vulkan-cube"
 suite = "graphics"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: bind native 60-frame hardware GPU oracle"
+driver = "cli"
+timeout = 180
 
 [[cases]]
 id = "gui.terminal-foot"
 suite = "graphics"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: bind native window, PTY output and close"
+driver = "graphics"
+timeout = 120
+requires_gui = true
+assertions = ["native_pixels", "clean_exit"]
 
 [[cases]]
 id = "gui.gtk3-demo"
@@ -197,36 +197,33 @@ id = "apps.docker"
 suite = "docker"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: stage local container image and container lifecycle oracle"
+driver = "cli"
+timeout = 240
 
 [[cases]]
 id = "apps.cargo"
 suite = "cargo"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "cli"
 timeout = 1800
-reason = "Phase 2: stage fixed offline medium Rust crate"
 
 [[cases]]
 id = "apps.web"
 suite = "web"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "web"
 timeout = 1800
-reason = "Phase 2: bind guest and host HTTP/WebSocket assertions"
+assertions = ["guest_http", "guest_websocket", "host_http", "host_websocket", "clean_exit"]
 
 [[cases]]
 id = "apps.database"
 suite = "database"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
+driver = "cli"
 timeout = 1800
-reason = "Phase 2: SQLite/PostgreSQL concurrency and restart assertions"
 
 [[cases]]
 id = "apps.code-server"

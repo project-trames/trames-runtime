@@ -192,8 +192,12 @@ def generate(source, destination, architecture="arm64"):
             # This is the reviewed upstream genrule's ARM64 command, using
             # the selected C++ toolchain. No test/main/allocator/libc is linked.
             lines.extend([
+                'set(gvisor_freestanding_compile_options)',
+                'if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")',
+                '  list(APPEND gvisor_freestanding_compile_options -Wno-unused-command-line-argument)',
+                'endif()',
                 'add_custom_command(OUTPUT "' + output + '"',
-                '  COMMAND "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1} "-I${GVISOR_SOURCE}" -Wall -Werror -O2 -std=c++17 -static -nostdlib -ffreestanding -fno-exceptions -fno-pie -no-pie',
+                '  COMMAND "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1} ${gvisor_freestanding_compile_options} "-I${GVISOR_SOURCE}" -Wall -Werror -O2 -std=c++17 -static -nostdlib -ffreestanding -fno-exceptions -fno-pie -no-pie',
                 '    "' + prefix + 'critical_' + architecture + '.S" "' + prefix + 'start_' + architecture + '.S" "' + prefix + 'rseq.cc" -o "' + output + '"',
                 '  DEPENDS ' + ' '.join('"' + prefix + name + '"' for name in sorted(inputs)),
                 '  VERBATIM)',

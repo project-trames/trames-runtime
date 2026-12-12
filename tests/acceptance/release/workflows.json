@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "apps.cargo",
+      "requires": [
+        "python3",
+        "cargo",
+        "rustc",
+        "cc"
+      ],
+      "script": "python3 - <<'PYCODE'\nfrom pathlib import Path\np=Path('crate');(p/'src').mkdir(parents=True)\n(p/'Cargo.toml').write_text('[package]\\nname=\"trames-qa-workload\"\\nversion=\"0.1.0\"\\nedition=\"2021\"\\n')\nmods=[]\nfor i in range(24):\n mods.append('pub mod m%d;'%i)\n (p/'src'/('m%d.rs'%i)).write_text('pub fn compute(n:u64)->u64 {(0..n).fold(0,|a,b|a.wrapping_add(b))}\\n#[cfg(test)] mod tests {#[test]fn sum(){assert_eq!(super::compute(10000),49995000);}}\\n')\n(p/'src/lib.rs').write_text('\\n'.join(mods))\nPYCODE\ncargo build --offline --manifest-path crate/Cargo.toml > cargo-build.log 2>&1\ncargo test --offline --manifest-path crate/Cargo.toml > cargo-test.log 2>&1\ngrep -q '24 passed; 0 failed' cargo-test.log\nprintf 'cargo: ok\\n'\n",
+      "stdout": "cargo: ok\n",
+      "retain_logs": true
+    },
+    {
+      "id": "apps.database",
+      "requires": [
+        "python3",
+        "psql",
+        "runuser",
+        "find"
+      ],
+      "script": "python3 - <<'PYCODE'\nimport sqlite3,concurrent.futures\nfrom pathlib import Path\np=Path('sqlite.db').resolve()\nc=sqlite3.connect(p);assert c.execute('pragma journal_mode=WAL').fetchone()[0]=='wal';c.execute('create table t(k integer primary key,v text)');c.commit();c.close()\ndef writer(n):\n c=sqlite3.connect(p,timeout=30)\n with c:\n  for i in range(100):c.execute('insert into t values(?,?)',(n*100+i,'payload-'+str(i)))\n c.close()\nwith concurrent.futures.ProcessPoolExecutor(8) as pool:list(pool.map(writer,range(8)))\nc=sqlite3.connect(p);assert c.execute('select count(*) from t').fetchone()[0]==800;assert c.execute('pragma integrity_check').fetchone()[0]=='ok';c.close()\nc=sqlite3.connect(p);assert c.execute('select sum(k) from t').fetchone()[0]==319600;c.close()\nPYCODE\npginit=$(command -v initdb || find /usr/lib/postgresql -name initdb -type f | sort | tail -n 1)\npgbin=$(dirname \"$pginit\")\ntest -x \"$pgbin/initdb\"\nmkdir pg; chmod 755 \"$PWD\"; chown postgres pg\nrunuser -u postgres -- \"$pgbin/initdb\" -D \"$PWD/pg/data\" -A trust > pg-init.log 2>&1\ntrap 'runuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m immediate stop >/dev/null 2>&1 || :' EXIT\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start > pg-start.log 2>&1\npsql -h \"$PWD/pg\" -U postgres -v ON_ERROR_STOP=1 -c 'create table qa(k integer primary key); insert into qa select generate_series(1,1000);' > pg-sql.log 2>&1\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m fast -w stop >>pg-start.log 2>&1\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start >>pg-start.log 2>&1\ntest \"$(psql -h \"$PWD/pg\" -U postgres -At -v ON_ERROR_STOP=1 -c 'select sum(k) from qa')\" = 500500\nprintf 'database: ok\\n'\n",
+      "stdout": "database: ok\n",
+      "retain_logs": true
+    },
+    {
+      "id": "apps.docker",
+      "requires": [
+        "dockerd",
+        "docker",
+        "python3",
+        "busybox",
+        "tar",
+        "pgrep",
+        "unshare",
+        "mount",
+        "timeout"
+      ],
+      "script": "docker() { timeout -k 5 30 /usr/bin/docker \"$@\"; }\ntest -z \"$(pgrep -x dockerd || :)\"\nmkdir image\ncp /bin/busybox image/busybox\n# Preserve the original loader when the packaged BusyBox is dynamically linked.\nfor f in /lib/ld-musl-*.so.1; do\n test ! -f \"$f\" || { mkdir -p image/lib; cp -L \"$f\" image/lib/; }\ndone\nln -s busybox image/sh\ntar -C image -cf image.tar .\nexport DOCKER_HOST=\"unix://$PWD/docker.sock\"\ndaemon=\ncleanup() {\n docker rm -f trames-release-qa >/dev/null 2>&1 || :\n if test -n \"$daemon\"; then kill \"$daemon\" 2>/dev/null || :; wait \"$daemon\" 2>/dev/null || :; fi\n}\ntrap cleanup EXIT\nstart() {\n dockerd --host \"$DOCKER_HOST\" --data-root \"$PWD/docker-data\" --exec-root \"$PWD/docker-exec\" --pidfile \"$PWD/docker.pid\" > dockerd.log 2>&1 &\n daemon=$!\n python3 - <<'PYCODE'\nimport subprocess,time\nfor _ in range(60):\n p=subprocess.run(['docker','info'],capture_output=True,timeout=5)\n if p.returncode==0:break\n time.sleep(1)\nelse:raise RuntimeError('default dockerd did not become ready; see dockerd.log')\nPYCODE\n}\nstart\ntest \"$(docker info --format '{{.DefaultRuntime}} {{.Driver}}')\" = 'runc overlay2'\ndocker import image.tar trames-release-qa:offline > docker-import.log 2>&1\ndocker run --name trames-release-qa trames-release-qa:offline /busybox sh -ec 'test \"$$\" = 1; /busybox grep -Eq \"^Seccomp:[[:space:]]+2$\" /proc/self/status; if test -f /payload; then test \"$(/busybox cat /payload)\" = persistent; else echo persistent >/payload; fi; echo container-ok' > container.log 2>&1\ngrep -qx container-ok container.log\nkill \"$daemon\"; wait \"$daemon\"; daemon=\nstart\ndocker start -a trames-release-qa > container-restart.log 2>&1\ngrep -qx container-ok container-restart.log\ndocker rm trames-release-qa > docker-cleanup.log 2>&1\ndocker image rm trames-release-qa:offline >> docker-cleanup.log 2>&1\nprintf 'docker: ok\\n'\n",
+      "stdout": "docker: ok\n",
+      "isolate_mounts": true,
+      "retain_logs": true
+    },
+    {
+      "id": "gui.vulkan-cube",
+      "requires": [
+        "vulkaninfo",
+        "vkcube",
+        "python3"
+      ],
+      "script": "vulkaninfo --summary > vulkaninfo.log 2>&1\npython3 - <<'CHECK'\nfrom pathlib import Path\ns=Path('vulkaninfo.log').read_text().lower()\nassert 'devicename' in s and 'devicetype' in s, s\nassert 'discrete_gpu' in s or 'integrated_gpu' in s, s\nassert not any(x in s for x in ['llvmpipe','lavapipe','swiftshader','cpu device']), s\nCHECK\nvkcube --wsi wayland --c 60 > vkcube.log 2>&1\nprintf 'vulkan-cube: ok\\n'\n",
+      "stdout": "vulkan-cube: ok\n",
+      "retain_logs": true
+    }
+  ]
+}

@@ -21,7 +21,10 @@ def inventory(binaries):
                 raise ValueError('ELF hash differs from build record')
             # This exact public source explicitly contains no cases; retain
             # its built group without weakening discovery for other binaries.
-            empty_public = (name == 'socketopt' and record.get('inputs', {}).get('gvisor', {}).get('revision')
+            empty_groups = {'socketopt'}
+            if record.get('architecture') == 'arm64':
+                empty_groups.update({'32bit','time','vsyscall'})
+            empty_public = (name in empty_groups and record.get('inputs', {}).get('gvisor', {}).get('revision')
                             == '89cacadae21eca4270a8f7c79281d0426d33ac5f')
             enabled, disabled = discover_cases(binary, allow_empty=empty_public)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

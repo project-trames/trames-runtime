@@ -46,7 +46,10 @@ def cli(request, directory):
                        LANG='C', LC_ALL='C', TZ='UTC', HOME=str(directory), TMPDIR=str(directory), PYTHONHASHSEED='0')
     # /work is a manifest-relative fixture root, never a global guest symlink.
     script = case['script'].replace('/work', str(directory))
-    process = subprocess.Popen(['/bin/sh', '-ec', script], cwd=directory, env=environment,
+    argv = ['/bin/sh', '-ec', script]
+    if case.get('isolate_mounts'):
+        argv = ['unshare', '--mount', '--pid', '--fork', '--mount-proc', '/bin/sh', '-ec', 'mount --make-rprivate /; '+script]
+    process = subprocess.Popen(argv, cwd=directory, env=environment,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
     try:
@@ -192,16 +195,94 @@ def firefox(request, directory):
         thread.join(timeout=2)
 
 
+def probe_web(port, token):
+    import urllib.request
+    import struct
+    import hashlib
+    import secrets
+    with urllib.request.urlopen('http://127.0.0.1:%d/qa' % port, timeout=10) as response:
+        assert response.read().decode() == token
+    key = encoded(secrets.token_bytes(16))
+    with socket.create_connection(('127.0.0.1', port), timeout=10) as peer:
+        peer.sendall(('GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: '+key+'\r\n\r\n').encode())
+        header = b''
+        while not header.endswith(b'\r\n\r\n'):
+            header += peer.recv(1)
+            assert len(header) < 8192
+        expected = encoded(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())
+        assert header.startswith(b'HTTP/1.1 101 ') and expected.encode() in header
+        payload=token.encode();mask=secrets.token_bytes(4)
+        peer.sendall(bytes([0x81,0x80|len(payload)])+mask+bytes(b^mask[i%4] for i,b in enumerate(payload)))
+        def exact(n):
+            data=b''
+            while len(data)<n:
+                part=peer.recv(n-len(data));assert part;data+=part
+            return data
+        frame=exact(2);assert frame==bytes([0x81,len(payload)]);assert exact(len(payload))==payload
+    return dict(http=True, websocket=True)
+
+
+def web(request, directory):
+    executable=shutil.which('node')
+    if not executable:return dict(status='blocked',reason='missing Node fixture')
+    source=r"""const http=require('http'),crypto=require('crypto');
+const token=process.argv[2];
+const s=http.createServer((req,res)=>{if(req.url!='/qa'){res.writeHead(404);res.end();return}res.end(token)});
+s.on('upgrade',(req,socket)=>{
+ const accept=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+ socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');
+ let buffer=Buffer.alloc(0);
+ socket.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);if(buffer.length<6)return;const n=buffer[1]&127;if(n>125||!(buffer[1]&128)){socket.destroy();return}if(buffer.length<6+n)return;let p=Buffer.alloc(n);for(let i=0;i<n;i++)p[i]=buffer[6+i]^buffer[2+i%4];socket.end(Buffer.concat([Buffer.from([129,n]),p]));});
+});
+s.listen(0,'127.0.0.1',()=>console.log(s.address().port));
+process.on('SIGTERM',()=>s.close(()=>process.exit(0)));
+"""
+    script=directory/'server.js';script.write_text(source)
+    process=subprocess.Popen([executable,str(script),request['token']],stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    try:
+        assert select.select([process.stdout],[],[],20)[0], 'Node did not listen'
+        port=int(process.stdout.readline())
+        guest=probe_web(port,request['token'])
+        emit('READY',dict(kind='web',token=request['token'],port=port))
+        assert select.select([sys.stdin],[],[],30)[0], 'host HTTP/WebSocket receipt timed out'
+        assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
+        process.terminate();assert process.wait(timeout=10)==0
+        return dict(status='completed',assertions=dict(guest_http=guest['http'],guest_websocket=guest['websocket'],clean_exit=True))
+    finally:
+        stop(process)
+        process.stdout.close();process.stderr.close()
+
+
+def terminal_foot(request, directory):
+    executable=shutil.which('foot')
+    if not executable:return dict(status='blocked',reason='missing original foot fixture')
+    # Truecolor cells provide the same strict pixel oracle as the local web page.
+    paint="trap 'exit 0' HUP TERM; printf '\\033[48;2;22;163;74m%80s\\n\\033[48;2;213;57;169m%80s\\n\\033[48;2;38;139;210m%80s\\n\\033[0m' ' ' ' ' ' '; printf 'Trames terminal input/output ready\\n'; while :; do sleep 300; done"
+    process=subprocess.Popen([executable,'--title=TramesQA:'+request['token'],'/bin/sh','-c',paint],stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    try:
+        time.sleep(2)
+        assert process.poll() is None,'foot exited before native presentation'
+        emit('READY',dict(token=request['token'],kind='graphics'))
+        assert select.select([sys.stdin],[],[],30)[0],'missing native capture/close receipt'
+        assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
+        code=process.wait(timeout=30)
+        return dict(status='completed' if code==0 else 'failed',exit_code=code,assertions=dict(clean_exit=code==0))
+    finally:
+        stop(process)
+        stdout,stderr=process.communicate();(directory/'foot.stdout.log').write_bytes(stdout);(directory/'foot.stderr.log').write_bytes(stderr)
+
+
 def main(request):
     started = time.monotonic()
     result = None
-    with tempfile.TemporaryDirectory(prefix='trames-release-' + request['token'] + '-') as scratch:
-        directory = Path(scratch).resolve()
+    scratch = tempfile.mkdtemp(prefix='tqa-' + request['token'][:8] + '-')
+    directory = Path(scratch).resolve()
+    try:
         try:
-            result = firefox(request, directory) if request['driver'] == 'firefox' else cli(request, directory)
+            result = {'firefox':firefox,'web':web,'graphics':terminal_foot}.get(request['driver'],cli)(request,directory)
         except BaseException as error:
             result = dict(status='infrastructure_error', reason=repr(error))
-        if result['status'] not in ['completed']:
+        if result['status'] not in ['completed'] or request.get('case',{}).get('retain_logs'):
             diagnostics = {}
             for path in directory.glob('*.log*'):
                 if path.is_file():
@@ -216,6 +297,12 @@ def main(request):
             except (OSError, subprocess.SubprocessError):
                 pass
             result['diagnostics'] = diagnostics
+    finally:
+        try:
+            shutil.rmtree(directory)
+        except OSError as error:
+            if result is None:result = {}
+            result.update(status='infrastructure_error', cleanup_error=repr(error))
     result.update(id=request['id'], token=request['token'], seconds=time.monotonic() - started, guest_machine=os.uname().machine)
     emit('RESULT', result)
 

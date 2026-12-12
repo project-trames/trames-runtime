@@ -42,6 +42,8 @@ cc_binary(name="rseq_test", srcs=["rseq.cc"],
             cmake = (root / 'graph/expanded.cmake').read_text()
             command = next(line for line in cmake.splitlines() if 'COMMAND ' in line)
             self.assertIn('-nostdlib', command)
+            self.assertIn('CMAKE_CXX_COMPILER_ID MATCHES "Clang"',cmake)
+            self.assertIn('gvisor_freestanding_compile_options',command)
             self.assertIn('-ffreestanding', command)
             self.assertIn('-fno-exceptions', command)
             self.assertNotIn('gvisor_test_main', command)
