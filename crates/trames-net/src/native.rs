@@ -206,6 +206,15 @@ fn unmapped(a: SocketAddr) -> SocketAddr {
         _ => a,
     }
 }
+// Policy sees normalized addresses. Only a local pair may enter on lo:
+// a remote peer targeting a loopback address must still face uplink rules.
+fn native_ingress(peer: IpAddr, local: IpAddr) -> u32 {
+    if peer.is_loopback() && local.is_loopback() {
+        1
+    } else {
+        2
+    }
+}
 struct Namespace {
     mode: NetworkMode,
     sockets: Arc<Quota>,
@@ -632,7 +641,7 @@ impl Socket {
             .map(|(f, _)| *f);
         let result = namespace.graph.read().unwrap().native_policy(
             namespace.id(),
-            input,
+            input.then(|| native_ingress(peer.ip(), local.ip())),
             &mut packet,
             binding,
             self.mark.get(),
@@ -1810,6 +1819,22 @@ fn from_errno(error: HostErrno) -> NetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_ingress_requires_two_loopback_endpoints() {
+        for (peer, local, device) in [
+            ("127.0.0.2:4000", "127.0.0.1:80", 1),
+            ("[::1]:4000", "[::1]:80", 1),
+            ("[::ffff:127.0.0.1]:4000", "[::ffff:127.0.0.1]:80", 1),
+            ("192.0.2.2:4000", "127.0.0.1:80", 2),
+            ("127.0.0.1:4000", "192.0.2.2:80", 2),
+            ("192.0.2.2:4000", "192.0.2.1:80", 2),
+        ] {
+            let peer = unmapped(peer.parse().unwrap());
+            let local = unmapped(local.parse().unwrap());
+            assert_eq!(native_ingress(peer.ip(), local.ip()), device);
+        }
+    }
+
     #[test]
     fn native_tcp_info_and_requested_half_close_keep_host_transport_semantics() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

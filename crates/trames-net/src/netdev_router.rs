@@ -522,12 +522,12 @@ impl Topology {
     pub fn native_policy(
         &self,
         ns: u64,
-        input: bool,
+        incoming: Option<u32>,
         packet: &mut [u8],
         forward: Option<NativeForward>,
         mark: u32,
     ) -> Option<Option<NativeForward>> {
-        if !input {
+        let Some(input) = incoming else {
             if let Some(forward) = forward {
                 if !conntrack::rewrite(packet, forward.reply) {
                     return None;
@@ -549,8 +549,8 @@ impl Topology {
                 &mut None,
             )?;
             return Some(None);
-        }
-        let result = self.route_packet(ns, Some(2), packet)?;
+        };
+        let result = self.route_packet(ns, Some(input), packet)?;
         if result.namespace == ns && !result.external {
             return Some(None);
         }
