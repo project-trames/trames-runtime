@@ -518,11 +518,22 @@ impl Futexes {
         address: u64,
         tid: u32,
     ) -> Result<Effect, trames_vfs::Errno> {
+        self.pi_release(key, memory, address, tid, false)
+    }
+    fn pi_release(
+        &self,
+        key: Key,
+        memory: &mut impl trames_memory::CpuMemory,
+        address: u64,
+        tid: u32,
+        owner_died: bool,
+    ) -> Result<Effect, trames_vfs::Errno> {
         use trames_vfs::Errno;
         let mut selected = Vec::new();
         {
             let mut queues = self.0.queues[shard(key)].lock().unwrap();
-            let queue = queues.entry(key).or_default();
+            let mut empty = VecDeque::new();
+            let queue = queues.get_mut(&key).unwrap_or(&mut empty);
             queue.retain(|t| t.state() == WAITING);
             if queue.iter().any(|t| t.pi_tid == 0) {
                 return Err(Errno(22));
@@ -538,7 +549,8 @@ impl Futexes {
                 let candidate = queue.front().cloned();
                 let next = candidate
                     .as_ref()
-                    .map_or(0, |ticket| ticket.pi_tid | 0x8000_0000);
+                    .map_or(0, |ticket| ticket.pi_tid | 0x8000_0000)
+                    | if owner_died { 0x4000_0000 } else { 0 };
                 let old = memory
                     .atomic_op(
                         address,
@@ -1008,6 +1020,20 @@ impl Authority {
             if address & 3 != 0 {
                 return;
             }
+            // A tagged PI owner must pass ownership to the queued waiter
+            // and publish OWNER_DIED in the same CAS. A plain wake cannot
+            // complete FUTEX_LOCK_PI or give its caller the mutex.
+            if entry & 1 != 0 {
+                if let Ok(key) =
+                    crate::worker_syscalls::futex_key(memory, authority.vm, address, false)
+                {
+                    if let Ok(effect) = authority.table.pi_release(key, memory, address, tid, true)
+                    {
+                        authority.record(&effect, false);
+                    }
+                }
+                return;
+            }
             let old = (|| -> Result<(u32, bool), trames_memory::MemoryError> {
                 loop {
                     let word = u32::from_le_bytes(memory.read_array(address)?);
@@ -1029,7 +1055,7 @@ impl Authority {
                 }
             })();
             if let Ok((word, true)) = old {
-                if entry & 1 == 0 && word & 0x8000_0000 != 0 {
+                if word & 0x8000_0000 != 0 {
                     if let Ok(key) =
                         crate::worker_syscalls::futex_key(memory, authority.vm, address, false)
                     {
@@ -1594,4 +1620,41 @@ mod tests {
         drop(waits); // remaining moved registration unlinks its new key
         empty(&table);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn robust_pi_exit_transfers_ownership_and_marks_the_new_owner() {
+    use trames_memory::{Memory, Permissions};
+    let authority = Authority::default();
+    let mut memory = Memory::new(1 << 20);
+    memory.map(0x1000, 4096, Permissions::RW).unwrap();
+    // Head -> tagged entry -> head. Futex word is eight bytes before the entry.
+    for (at, value) in [
+        (0x1000, 0x1109u64),
+        (0x1008, (-8i64) as u64),
+        (0x1108, 0x1000),
+    ] {
+        memory.write_array(at, value.to_le_bytes()).unwrap();
+    }
+    let key = crate::worker_syscalls::futex_key(&memory, authority.vm, 0x1100, false).unwrap();
+    memory.write_array(0x1100, 17u32.to_le_bytes()).unwrap();
+    let wait = authority
+        .table
+        .pi_lock(key, &mut memory, 0x1100, 18, 18, None, false)
+        .unwrap()
+        .unwrap();
+    authority.robust_exit(&mut memory, 0x1000, 16);
+    assert_eq!(wait.ticket.state(), WAITING);
+    authority.robust_exit(&mut memory, 0x1000, 17);
+    assert_eq!(wait.ticket.state(), WOKEN);
+    assert_eq!(
+        memory.read_array::<4>(0x1100).unwrap(),
+        (0xc000_0000u32 | 18).to_le_bytes()
+    );
+    authority
+        .table
+        .pi_unlock(key, &mut memory, 0x1100, 18)
+        .unwrap();
+    assert_eq!(memory.read_array::<4>(0x1100).unwrap(), [0; 4]);
 }
