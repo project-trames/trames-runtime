@@ -2620,17 +2620,26 @@ impl<C: Cpu> Epoch<C> {
     pub fn take(&self, slot: usize) -> Option<Box<Job<C>>> {
         self.take_with_engine(slot, &mut C::Engine::default())
     }
+    // Recheck after callbacks that released the queue lock. A peer may have
+    // spent the final credit and parked while this callback was still counted
+    // in completing. No further producer is then available to wake the queue.
+    fn dispatch_finished(&self, q: &mut Queues<C>) -> bool {
+        if self.control.stopped() {
+            return true;
+        }
+        if q.running == 0 && q.completing == 0 && !self.control.budget_ready() {
+            self.control.close(crate::execution_control::End::Budget);
+            self.notify(q);
+            return true;
+        }
+        false
+    }
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
         let mut exits = Vec::new();
         let mut q = self.queues.lock();
         let mut dispatched = false;
         loop {
-            if self.control.stopped() {
-                return None;
-            }
-            if q.running == 0 && q.completing == 0 && !self.control.budget_ready() {
-                self.control.close(crate::execution_control::End::Budget);
-                self.notify(&mut q);
+            if self.dispatch_finished(&mut q) {
                 return None;
             }
             // Timer/sleeper events can make a dormant mm need its first View.
@@ -2648,7 +2657,7 @@ impl<C: Cpu> Epoch<C> {
                 q.completing -= 1;
                 // Completion may have acquired/notified this queue while the
                 // callback ran. Do not dispatch or register a new sleep after it.
-                if self.control.stopped() {
+                if self.dispatch_finished(&mut q) {
                     return None;
                 }
             }
@@ -2668,7 +2677,7 @@ impl<C: Cpu> Epoch<C> {
                     self.control.close(crate::execution_control::End::Failed);
                     self.notify(&mut q);
                 }
-                if self.control.stopped() {
+                if self.dispatch_finished(&mut q) {
                     return None;
                 }
             }

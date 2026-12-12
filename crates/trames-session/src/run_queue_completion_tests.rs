@@ -63,7 +63,7 @@ fn sleeping(epoch: &TestEpoch, slots: usize) {
 #[test]
 fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
     for slots in widths() {
-        for ending in 0..6 {
+        for ending in 0..7 {
             for queued in [false, true] {
                 if ending == 5 && queued {
                     continue;
@@ -106,6 +106,9 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                     3 => epoch.fail(),
                     4 => epoch.end(crate::execution_control::End::Budget),
                     5 => {} // The returning protocol itself fails the session.
+                    // A peer consumes the last credit while the callback owns
+                    // the final completion. No explicit close can wake it.
+                    6 => assert_eq!(epoch.control.claim(), Some(1000)),
                     _ => unreachable!(),
                 }
                 if queued {
@@ -116,6 +119,7 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                 let outcomes: Vec<_> = (0..slots)
                     .map(|_| returned.recv_timeout(until.saturating_duration_since(Instant::now())))
                     .collect();
+                let end = epoch.control.end();
                 // Recover a failed implementation after recording its missing
                 // completion, so a regression fails instead of hanging CI.
                 epoch.cancel();
@@ -129,6 +133,9 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                     outcomes.iter().all(|r| *r == Ok(true)),
                     "slots={slots} ending={ending} queued={queued}: {outcomes:?}"
                 );
+                if ending == 6 {
+                    assert_eq!(end, Some(crate::execution_control::End::Budget));
+                }
                 let drained = epoch.drain();
                 assert_eq!(drained.len(), usize::from(queued));
                 if queued {

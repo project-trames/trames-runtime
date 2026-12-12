@@ -4288,25 +4288,16 @@ mod tests {
                         Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
                     ));
                     p.signals.io.scheduling.set_affinity((1 << slots) - 1);
-                    let mut peer = super::super::tests::process();
-                    peer.tgid = 2;
-                    peer.signals.io.scheduling.set_affinity((1 << slots) - 1);
-                    peer.memory
-                        .write(0x4000, &0x14000000u32.to_le_bytes())
-                        .unwrap();
-                    peer.memory
-                        .protect(
-                            0x4000,
-                            trames_memory::PAGE_SIZE,
-                            trames_memory::Permissions::RX,
-                        )
-                        .unwrap();
+                    // Either PID may spend the entire shared budget. Fork the
+                    // probe so both exercise the syscall with separate memory
+                    // and the inherited filter's shared evaluation counter.
                     p.cpu.set_x(19, u64::MAX);
+                    let mut peer = p.fork();
+                    peer.tgid = 2;
+                    peer.vm_id = 2;
+                    peer.signals.io.scheduling.set_affinity((1 << slots) - 1);
                     k.processes.insert(1, p);
                     k.processes.insert(2, peer);
-                    // A peer can consume the cohort's first budget before the
-                    // observed task runs. Await its stored result, granting a
-                    // fresh cumulative limit to each bounded fixture epoch.
                     for _ in 0..8 {
                         let limit = k.instructions + 100_000;
                         assert!(k
@@ -4316,7 +4307,7 @@ mod tests {
                                 true,
                             )
                             .unwrap());
-                        if k.processes.read(&1).cpu.x(19) != u64::MAX {
+                        if k.processes.values().any(|p| p.cpu.x(19) != u64::MAX) {
                             break;
                         }
                     }
@@ -4326,24 +4317,22 @@ mod tests {
                         k.processes.read(&1).seccomp.evaluations(),
                         k.worker_syscalls
                     );
-                    assert_eq!(
-                        k.processes.read(&1).cpu.x(19),
-                        if decision == ALLOW {
-                            0
-                        } else {
-                            0u64.wrapping_sub(123)
+                    let expected = if decision == ALLOW {
+                        0
+                    } else {
+                        0u64.wrapping_sub(123)
+                    };
+                    let mut observed = false;
+                    for task in k.processes.values() {
+                        if task.cpu.x(19) != u64::MAX {
+                            assert_eq!(task.cpu.x(19), expected);
+                            observed = true;
                         }
-                    );
-                    if decision != ALLOW {
-                        assert_eq!(
-                            k.processes
-                                .read(&1)
-                                .memory
-                                .read_array::<32>(0x1000)
-                                .unwrap(),
-                            [0xa5; 32]
-                        );
+                        if decision != ALLOW {
+                            assert_eq!(task.memory.read_array::<32>(0x1000).unwrap(), [0xa5; 32]);
+                        }
                     }
+                    assert!(observed, "no task stored the syscall result");
                     assert_eq!(k.vm_checkpoint_groups, 0);
                     assert!(k.cohort_return_syscalls.is_empty());
                     assert_eq!(k.service_requests, 0);

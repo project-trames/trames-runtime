@@ -3040,8 +3040,12 @@ fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() 
         let mut k = spinning_peers();
         let began = Instant::now();
         let watchdog = began + Duration::from_secs(5);
+        let result = k.drive(&mut CancelAfterProgress(None, watchdog), limit);
         assert!(
-            matches!(k.drive(&mut CancelAfterProgress(None, watchdog), limit), Err(RuntimeError::BudgetExceeded(n)) if n == limit)
+            matches!(result, Err(RuntimeError::BudgetExceeded(n)) if n == limit),
+            "budget {limit}: {result:?}, retired {}, elapsed {:?}",
+            k.instructions,
+            began.elapsed()
         );
         assert!(
             Instant::now() < watchdog,
