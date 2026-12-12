@@ -238,7 +238,10 @@ impl Vfs {
                         {
                             return Err(Errno(1));
                         }
-                        if mode == 0 && end > self.file_size_limit.get() {
+                        // shmem validates the requested extent even for
+                        // KEEP_SIZE. A range within EOF needs no growth.
+                        if mode == 1 && end > old && end > self.file_size_limit.get() {
+                            self.file_size_signal.set(true);
                             return Err(Errno(27));
                         }
                     }

@@ -304,6 +304,23 @@ mod tests {
         assert_eq!(first.current(), 0);
     }
     #[test]
+    fn fallocate_signals_only_for_extents_exceeding_both_eof_and_limit() {
+        let (mut v, fd) = mount(4);
+        v.set_file_size_limit(1024);
+        for mode in [0, 1] {
+            assert_eq!(v.allocate_fd(fd, mode, 0, 1025), Err(Errno(27)));
+            assert!(v.take_file_size_signal());
+            assert_eq!(blocks(&v, fd), 0);
+        }
+        v.set_file_size_limit(2048);
+        v.truncate_fd(fd, 2048).unwrap();
+        v.set_file_size_limit(1024);
+        for mode in [0, 1] {
+            v.allocate_fd(fd, mode, 0, 1025).unwrap();
+            assert!(!v.take_file_size_signal());
+        }
+    }
+    #[test]
     fn fallocate_and_same_size_truncate_preserve_or_release_original_reservations() {
         use trames_memory::{CgroupMemoryTarget, MemoryCgroup};
         let group = MemoryCgroup::new(None);
