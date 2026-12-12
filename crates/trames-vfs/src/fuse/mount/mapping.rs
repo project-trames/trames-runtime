@@ -83,7 +83,8 @@ impl PageBacking for Mapping {
         let FdKind::Node(path) = &self.original.open.kind else {
             return None;
         };
-        let mut path = path.clone();
+        let (mount, mut path) = mounts::mapping_path(&self.file.mount, path)
+            .unwrap_or_else(|| (self.file.mount.id, path.clone()));
         if self.node.borrow().links == 0 {
             path.extend_from_slice(b" (deleted)");
         }
@@ -91,7 +92,7 @@ impl PageBacking for Mapping {
             device: self.file.mount.device(),
             inode: self.node.borrow().inode,
             path: path.into(),
-            path_mount: Some(self.file.mount.id),
+            path_mount: Some(mount),
         })
     }
     fn retain_in_view(&self) -> bool {

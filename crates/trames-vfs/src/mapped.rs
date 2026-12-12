@@ -1165,13 +1165,21 @@ impl PageBacking for FileMapping {
         let FdKind::Node(path) = &self.open.kind else {
             return None;
         };
+        let (path_mount, mut path) = self
+            .open
+            .mount_resource
+            .get()
+            .and_then(|m| mounts::mapping_path(m, path))
+            .map_or_else(
+                || (self.mount.as_ref().map(|m| m.identity().id), path.clone()),
+                |(id, path)| (Some(id), path),
+            );
         let node = self.node.borrow();
         let device = self
             .mount
             .as_ref()
             .filter(|m| m.0.kind == mounts::Kind::Overlay)
             .map_or(node.device, |m| m.0.device);
-        let mut path = path.clone();
         if node.links == 0 {
             path.extend_from_slice(b" (deleted)");
         }
@@ -1179,7 +1187,7 @@ impl PageBacking for FileMapping {
             device,
             inode: node.inode,
             path: path.into(),
-            path_mount: self.mount.as_ref().map(|m| m.identity().id),
+            path_mount,
         })
     }
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
@@ -2020,6 +2028,25 @@ mod tests {
         assert_eq!(maps[0].check(0x1000), Err(MemoryError::Bus(0x1000)));
         assert_eq!(maps[0].parallel_change_domain(), None);
     }
+    #[test]
+    fn proc_mapping_names_include_mountpoint_and_bind_root() {
+        let mut v = Vfs::default();
+        v.mkdir_at(AT_FDCWD, b"/scratch", 0o755).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/alias", 0o755).unwrap();
+        v.mount(Some(b"tmpfs"), b"/scratch", Some(b"tmpfs"), 0, None)
+            .unwrap();
+        v.mkdir_at(AT_FDCWD, b"/scratch/sub", 0o755).unwrap();
+        v.mount(Some(b"/scratch/sub"), b"/alias", None, 4096, None)
+            .unwrap();
+        for name in [b"/scratch/sub/data".as_slice(), b"/alias/data"] {
+            let fd = v.open_at(AT_FDCWD, name, 0x42, 0o600).unwrap();
+            v.truncate_fd(fd, PAGE_SIZE).unwrap();
+            let pages = v.mapping_pages(fd, 0, PAGE_SIZE, false, false).unwrap();
+            assert_eq!(pages[0].proc_file().unwrap().path.as_ref(), name);
+            v.close(fd).unwrap();
+        }
+    }
+
     #[test]
     fn retained_writer_blocks_file_io_and_readonly_remount_without_owner_cache_updates() {
         let mut v = Vfs::default();

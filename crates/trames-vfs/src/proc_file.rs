@@ -579,15 +579,15 @@ impl Vfs {
             map_root: if (smaps || demand.mappings())
                 && self.context.paths.borrow().root_node.is_some()
             {
-                self.root_location()
-                    .ok()
-                    .filter(|root| root.key != b"/")
-                    .and_then(|root| {
-                        Some(trames_memory::MappingRoot {
-                            mount: root.mount?.id,
-                            path: root.key.into(),
-                        })
+                self.root_location().ok().and_then(|root| {
+                    let original = root.mount?;
+                    let (mount, path) = mounts::mapping_path(&original.shared, &root.key)
+                        .unwrap_or((original.id, root.key));
+                    (path != b"/").then(|| trames_memory::MappingRoot {
+                        mount,
+                        path: path.into(),
                     })
+                })
             } else {
                 None
             },

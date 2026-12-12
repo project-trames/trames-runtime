@@ -3381,6 +3381,23 @@ impl Vfs {
     }
 }
 
+// Map labels are captured once per VMA. Give both the backing file and
+// the proc reader's chroot a common namespace-relative coordinate system.
+pub(super) fn mapping_path(shared: &Arc<MountData>, key: &[u8]) -> Option<(u64, Vec<u8>)> {
+    if shared.parent.borrow().is_none() {
+        return None;
+    }
+    let mut cache = BTreeMap::new();
+    let mount = Mount::query_projection(shared.clone(), &mut cache);
+    let mut root = mount.clone();
+    loop {
+        let parent = root.parent.borrow().as_ref().map(|a| a.parent.clone());
+        let Some(parent) = parent else { break };
+        root = parent;
+    }
+    Some((root.id, mount_absolute(&mount, key, &root, cache.len())?))
+}
+
 pub(super) fn mount_absolute(
     mount: &Arc<Mount>,
     key: &[u8],
