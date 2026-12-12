@@ -9,7 +9,7 @@
         "rustc",
         "cc"
       ],
-      "script": "python3 - <<'PYCODE'\nfrom pathlib import Path\np=Path('crate');(p/'src').mkdir(parents=True)\n(p/'Cargo.toml').write_text('[package]\\nname=\"trames-qa-workload\"\\nversion=\"0.1.0\"\\nedition=\"2021\"\\n')\nmods=[]\nfor i in range(24):\n mods.append('pub mod m%d;'%i)\n (p/'src'/('m%d.rs'%i)).write_text('pub fn compute(n:u64)->u64 {(0..n).fold(0,|a,b|a.wrapping_add(b))}\\n#[cfg(test)] mod tests {#[test]fn sum(){assert_eq!(super::compute(10000),49995000);}}\\n')\n(p/'src/lib.rs').write_text('\\n'.join(mods))\nPYCODE\ncargo build --offline --manifest-path crate/Cargo.toml > cargo-build.log 2>&1\ncargo test --offline --manifest-path crate/Cargo.toml > cargo-test.log 2>&1\ngrep -q '24 passed; 0 failed' cargo-test.log\nprintf 'cargo: ok\\n'\n",
+      "script": "python3 - <<'PYCODE'\nfrom pathlib import Path\np=Path('crate');p.mkdir()\n(p/'Cargo.toml').write_text('[workspace]\\nresolver=\"2\"\\nmembers=[\"part*\"]\\n')\nfor n in range(8):\n q=p/('part%d'%n);(q/'src').mkdir(parents=True)\n (q/'Cargo.toml').write_text('[package]\\nname=\"trames-qa-part%d\"\\nversion=\"0.1.0\"\\nedition=\"2021\"\\n'%n)\n for i in range(16):\n  functions=''.join('pub fn compute%d(n:u64)->u64 {(0..n).fold(0,|a,b|a.wrapping_add(b))}\\n'%j for j in range(32))\n  (q/'src'/('m%d.rs'%i)).write_text(functions+'#[cfg(test)] mod tests {#[test]fn sum(){assert_eq!(super::compute31(10000),49995000);}}\\n')\n (q/'src/lib.rs').write_text('\\n'.join('pub mod m%d;'%i for i in range(16)))\nPYCODE\ncargo build --offline --workspace --manifest-path crate/Cargo.toml > cargo-build.log 2>&1\ncargo test --offline --workspace --manifest-path crate/Cargo.toml > cargo-test.log 2>&1\npython3 - <<'CHECK'\nfrom pathlib import Path\nimport re\ns=Path('cargo-test.log').read_text()\nassert sum(map(int,re.findall(r'test result: ok\\. (\\d+) passed; 0 failed',s)))==128,s\nCHECK\nprintf 'cargo: ok\\n'\n",
       "stdout": "cargo: ok\n",
       "retain_logs": true
     },
@@ -21,7 +21,7 @@
         "runuser",
         "find"
       ],
-      "script": "python3 - <<'PYCODE'\nimport sqlite3,concurrent.futures\nfrom pathlib import Path\np=Path('sqlite.db').resolve()\nc=sqlite3.connect(p);assert c.execute('pragma journal_mode=WAL').fetchone()[0]=='wal';c.execute('create table t(k integer primary key,v text)');c.commit();c.close()\ndef writer(n):\n c=sqlite3.connect(p,timeout=30)\n with c:\n  for i in range(100):c.execute('insert into t values(?,?)',(n*100+i,'payload-'+str(i)))\n c.close()\nwith concurrent.futures.ProcessPoolExecutor(8) as pool:list(pool.map(writer,range(8)))\nc=sqlite3.connect(p);assert c.execute('select count(*) from t').fetchone()[0]==800;assert c.execute('pragma integrity_check').fetchone()[0]=='ok';c.close()\nc=sqlite3.connect(p);assert c.execute('select sum(k) from t').fetchone()[0]==319600;c.close()\nPYCODE\npginit=$(command -v initdb || find /usr/lib/postgresql -name initdb -type f | sort | tail -n 1)\npgbin=$(dirname \"$pginit\")\ntest -x \"$pgbin/initdb\"\nmkdir pg; chmod 755 \"$PWD\"; chown postgres pg\nrunuser -u postgres -- \"$pgbin/initdb\" -D \"$PWD/pg/data\" -A trust > pg-init.log 2>&1\ntrap 'runuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m immediate stop >/dev/null 2>&1 || :' EXIT\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start > pg-start.log 2>&1\npsql -h \"$PWD/pg\" -U postgres -v ON_ERROR_STOP=1 -c 'create table qa(k integer primary key); insert into qa select generate_series(1,1000);' > pg-sql.log 2>&1\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m fast -w stop >>pg-start.log 2>&1\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start >>pg-start.log 2>&1\ntest \"$(psql -h \"$PWD/pg\" -U postgres -At -v ON_ERROR_STOP=1 -c 'select sum(k) from qa')\" = 500500\nprintf 'database: ok\\n'\n",
+      "script": "python3 - <<'PYCODE'\nimport sqlite3,concurrent.futures\nfrom pathlib import Path\np=Path('sqlite.db').resolve()\nc=sqlite3.connect(p);assert c.execute('pragma journal_mode=WAL').fetchone()[0]=='wal';c.execute('create table t(k integer primary key,v text)');c.commit();c.close()\ndef writer(n):\n c=sqlite3.connect(p,timeout=30)\n with c:\n  for i in range(100):c.execute('insert into t values(?,?)',(n*100+i,'payload-'+str(i)))\n c.close()\nwith concurrent.futures.ProcessPoolExecutor(8) as pool:list(pool.map(writer,range(8)))\nc=sqlite3.connect(p);assert c.execute('select count(*) from t').fetchone()[0]==800;assert c.execute('pragma integrity_check').fetchone()[0]=='ok';c.close()\nc=sqlite3.connect(p);assert c.execute('select sum(k) from t').fetchone()[0]==319600;c.close()\nPYCODE\npginit=$(command -v initdb || find /usr/lib/postgresql -name initdb -type f | sort | tail -n 1)\npgbin=$(dirname \"$pginit\")\ntest -x \"$pgbin/initdb\"\nmkdir pg; chmod 755 \"$PWD\"; chown postgres pg\nrunuser -u postgres -- \"$pgbin/initdb\" -D \"$PWD/pg/data\" -A trust > pg-init.log 2>&1\ntrap 'runuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m immediate stop >/dev/null 2>&1 || :' EXIT\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start > pg-start.log 2>&1\npsql -h \"$PWD/pg\" -U postgres -v ON_ERROR_STOP=1 -c 'create table qa(k integer primary key); insert into qa select generate_series(1,1000);' > pg-sql.log 2>&1\npython3 - <<'PGCONCURRENT'\nimport concurrent.futures,subprocess,os\nsocket=os.getcwd()+'/pg'\ndef sql(statement):\n return subprocess.check_output(['psql','-h',socket,'-U','postgres','-At','-v','ON_ERROR_STOP=1','-c',statement],stderr=subprocess.STDOUT,text=True,timeout=30,env=dict(os.environ,PGCONNECT_TIMEOUT=\"10\")).strip()\nassert sql('create table balance(k integer primary key,v integer); insert into balance values(1,0);').endswith('INSERT 0 1')\ndef writer(n):\n for i in range(25):\n  sql('begin; update balance set v=v+1 where k=1; insert into qa values(%d); commit;'%(1001+n*25+i))\nwith concurrent.futures.ThreadPoolExecutor(8) as pool:list(pool.map(writer,range(8)))\nassert sql('select v from balance where k=1')=='200'\nassert sql('select count(*) from qa')=='1200'\nPGCONCURRENT\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -m fast -w stop >>pg-start.log 2>&1\nrunuser -u postgres -- \"$pgbin/pg_ctl\" -D \"$PWD/pg/data\" -l \"$PWD/pg/server.log\" -o \"-k $PWD/pg -c listen_addresses=''\" -w start >>pg-start.log 2>&1\ntest \"$(psql -h \"$PWD/pg\" -U postgres -At -v ON_ERROR_STOP=1 -c 'select sum(k) from qa')\" = 720600\ntest \"$(psql -h \"$PWD/pg\" -U postgres -At -v ON_ERROR_STOP=1 -c 'select v from balance where k=1')\" = 200\nprintf 'database: ok\\n'\n",
       "stdout": "database: ok\n",
       "retain_logs": true
     },
@@ -52,6 +52,25 @@
       ],
       "script": "vulkaninfo --summary > vulkaninfo.log 2>&1\npython3 - <<'CHECK'\nfrom pathlib import Path\ns=Path('vulkaninfo.log').read_text().lower()\nassert 'devicename' in s and 'devicetype' in s, s\nassert 'discrete_gpu' in s or 'integrated_gpu' in s, s\nassert not any(x in s for x in ['llvmpipe','lavapipe','swiftshader','cpu device']), s\nCHECK\nvkcube --wsi wayland --c 60 > vkcube.log 2>&1\nprintf 'vulkan-cube: ok\\n'\n",
       "stdout": "vulkan-cube: ok\n",
+      "retain_logs": true
+    },
+    {
+      "id": "ux.external-network",
+      "requires": [
+        "python3"
+      ],
+      "script": "python3 - <<'PYCODE'\nimport socket,urllib.request\nassert socket.getaddrinfo('example.com',443,type=socket.SOCK_STREAM)\nwith urllib.request.urlopen('https://example.com',timeout=20) as r:\n assert r.status==200 and len(r.read(65536))>0\nPYCODE\nprintf 'external-network: ok\\n'\n",
+      "stdout": "external-network: ok\n",
+      "retain_logs": true
+    },
+    {
+      "id": "io.blocking-pipeline",
+      "requires": [
+        "/bin/sh",
+        "grep"
+      ],
+      "script": "for n in $(seq 1 100); do (sleep 0.01; printf 'blocking-pipe\\n') | grep -qx blocking-pipe; done\nprintf 'blocking-pipeline: ok\\n'\n",
+      "stdout": "blocking-pipeline: ok\n",
       "retain_logs": true
     }
   ]

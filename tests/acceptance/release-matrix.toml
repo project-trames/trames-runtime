@@ -161,9 +161,12 @@ id = "gui.wayland-shm"
 suite = "graphics"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: bind SHM first-frame and clean-close oracles"
+driver = "graphics"
+timeout = 120
+requires_gui = true
+native_title = "simple-shm"
+pixel_oracle = "content"
+assertions = ["native_pixels", "clean_exit"]
 
 [[cases]]
 id = "gui.vulkan-cube"
@@ -188,9 +191,12 @@ id = "gui.gtk3-demo"
 suite = "graphics"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: bind actual GTK frame and exit"
+driver = "graphics"
+timeout = 120
+requires_gui = true
+native_title = "Application Class"
+pixel_oracle = "content"
+assertions = ["native_pixels", "clean_exit"]
 
 [[cases]]
 id = "apps.docker"
@@ -230,9 +236,10 @@ id = "apps.code-server"
 suite = "code-server"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: file watch and terminal assertions"
+driver = "code-server"
+timeout = 240
+requires_gui = true
+assertions = ["workbench", "directory", "file_watch", "terminal", "native_pixels", "clean_exit"]
 
 [[cases]]
 id = "ux.first-install"
@@ -266,9 +273,9 @@ id = "ux.clipboard"
 suite = "clipboard"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 2: bidirectional Unicode/multiline clipboard oracle"
+driver = "clipboard"
+timeout = 120
+assertions = ["host_to_guest", "guest_to_host", "clipboard_restored"]
 
 [[cases]]
 id = "ux.host-integration"
@@ -347,9 +354,9 @@ id = "performance.micro"
 suite = "performance"
 priority = "later"
 platforms = ["macos", "windows", "linux", "ipad", "android"]
-driver = "blocked"
-timeout = 1800
-reason = "Phase 3: fixed-work microbenchmark baselines"
+driver = "micro"
+timeout = 300
+assertions = ["cpu_fixed_events", "memory_fixed_bytes", "fio_fixed_bytes", "iperf3_loopback"]
 
 [[cases]]
 id = "manual.ime"
@@ -368,3 +375,28 @@ platforms = ["macos", "windows", "linux", "ipad", "android"]
 driver = "manual"
 timeout = 0
 reason = "Five-minute release checklist; never inferred from automation"
+
+[[cases]]
+id = "ux.restart-cycles"
+suite = "lifecycle"
+priority = "later"
+platforms = ["macos", "windows", "linux"]
+driver = "lifecycle"
+timeout = 300
+assertions = ["five_cycles", "exact_command_output", "stopped_after_each", "configuration_unchanged"]
+
+[[cases]]
+id = "ux.external-network"
+suite = "interop"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60
+
+[[cases]]
+id = "io.blocking-pipeline"
+suite = "interop"
+priority = "later"
+platforms = ["macos", "windows", "linux", "ipad", "android"]
+driver = "cli"
+timeout = 60

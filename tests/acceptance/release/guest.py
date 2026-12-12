@@ -113,6 +113,14 @@ class Marionette:
         return message[3]
 
 
+def browser_environment(directory):
+    environment = dict(os.environ, MOZ_ENABLE_WAYLAND='1', GDK_BACKEND='wayland', MOZ_LOG='timestamp,nsDocShell:3', MOZ_LOG_FILE=str(directory / 'moz.log'))
+    # Do not inherit diagnostic sandbox/graphics bypasses from a developer shell.
+    for name in ['MOZ_DISABLE_CONTENT_SANDBOX', 'MOZ_DISABLE_RDD_SANDBOX', 'MOZ_DISABLE_GPU_SANDBOX', 'MOZ_DISABLE_WAYLAND_PROXY', 'MOZ_DISABLE_GMP_SANDBOX', 'MOZ_DISABLE_SOCKET_PROCESS_SANDBOX', 'MOZ_AVOID_OPENGL_ALTOGETHER', 'LIBGL_ALWAYS_SOFTWARE', 'MOZ_HEADLESS']:
+        environment.pop(name, None)
+    return environment
+
+
 def firefox(request, directory):
     executable = next((p for p in ['/usr/bin/firefox', '/usr/bin/firefox-esr'] if Path(p).is_file()), None)
     if not executable:
@@ -160,10 +168,7 @@ def firefox(request, directory):
     profile = directory / 'profile'
     profile.mkdir()
     (profile / 'user.js').write_text('user_pref("marionette.port", %d);\n' % marionette_port)
-    environment = dict(os.environ, MOZ_ENABLE_WAYLAND='1', GDK_BACKEND='wayland', MOZ_LOG='timestamp,nsDocShell:3', MOZ_LOG_FILE=str(directory / 'moz.log'))
-    # Do not inherit diagnostic sandbox/graphics bypasses from a developer shell.
-    for name in ['MOZ_DISABLE_CONTENT_SANDBOX', 'MOZ_DISABLE_RDD_SANDBOX', 'MOZ_DISABLE_GPU_SANDBOX', 'MOZ_DISABLE_WAYLAND_PROXY', 'MOZ_DISABLE_GMP_SANDBOX', 'MOZ_DISABLE_SOCKET_PROCESS_SANDBOX', 'MOZ_AVOID_OPENGL_ALTOGETHER', 'LIBGL_ALWAYS_SOFTWARE', 'MOZ_HEADLESS']:
-        environment.pop(name, None)
+    environment = browser_environment(directory)
     process = None
     try:
         with (directory / 'firefox.stdout').open('wb') as stdout, (directory / 'firefox.stderr').open('wb') as stderr:
@@ -272,6 +277,25 @@ def terminal_foot(request, directory):
         stdout,stderr=process.communicate();(directory/'foot.stdout.log').write_bytes(stdout);(directory/'foot.stderr.log').write_bytes(stderr)
 
 
+
+def original_graphics(request,directory):
+    if request['id']=='gui.terminal-foot':return terminal_foot(request,directory)
+    name={'gui.wayland-shm':'weston-simple-shm','gui.gtk3-demo':'gtk3-demo'}[request['id']]
+    binary=shutil.which(name)
+    if not binary:return dict(status='blocked',reason='missing original '+name+' fixture')
+    env=dict(os.environ,GDK_BACKEND='wayland')
+    with (directory/'client.stdout.log').open('wb') as stdout,(directory/'client.stderr.log').open('wb') as stderr:
+        process=subprocess.Popen([binary],env=env,stdout=stdout,stderr=stderr,start_new_session=True)
+        try:
+            time.sleep(1)
+            assert process.poll() is None,'original client exited before native frame'
+            emit('READY',dict(token=request['token'],kind='graphics'))
+            assert select.select([sys.stdin],[],[],60)[0],'missing native capture/close receipt'
+            assert sys.stdin.readline().strip()=='CAPTURED:'+request['token']
+            code=process.wait(timeout=30)
+            return dict(status='completed' if code==0 else 'failed',exit_code=code,assertions=dict(clean_exit=code==0))
+        finally:stop(process)
+
 def main(request):
     started = time.monotonic()
     result = None
@@ -279,7 +303,12 @@ def main(request):
     directory = Path(scratch).resolve()
     try:
         try:
-            result = {'firefox':firefox,'web':web,'graphics':terminal_foot}.get(request['driver'],cli)(request,directory)
+            if request['driver'] in ['code-server','micro']:
+                namespace={'__name__':'qa_code_server'}
+                exec(compile(request['module_source'],'qa_code_server.py','exec'),namespace)
+                result=namespace['run'](request,directory,Marionette,emit,stop,browser_environment)
+            else:
+                result = {'firefox':firefox,'web':web,'graphics':original_graphics}.get(request['driver'],cli)(request,directory)
         except BaseException as error:
             result = dict(status='infrastructure_error', reason=repr(error))
         if result['status'] not in ['completed'] or request.get('case',{}).get('retain_logs'):
