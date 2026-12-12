@@ -9,7 +9,7 @@ pub struct LocalConnection {
     client: Arc<LocalResource>,
     peer: std::sync::Weak<LocalResource>,
     readiness: Arc<Readiness>,
-    identity: [u32; 3],
+    identity: LocalIdentity,
 }
 impl LocalConnection {
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
@@ -45,12 +45,12 @@ impl LocalConnection {
         }
         let accepted = LocalResource::allocate(
             self.client.kind,
-            peer.credentials.get(),
+            peer.credentials.borrow().clone(),
             peer.network.clone(),
             peer.ownership.clone(),
             peer.domain.clone(),
         )?;
-        self.client.credentials.set(self.identity);
+        *self.client.credentials.borrow_mut() = self.identity.clone();
         *accepted.name.borrow_mut() = peer.name.borrow().clone();
         *accepted.timeouts.borrow_mut() = *peer.timeouts.borrow();
         accepted.linger.set(peer.linger.get());
@@ -292,7 +292,7 @@ impl Vfs {
             client: socket.clone(),
             peer: Arc::downgrade(&peer),
             readiness,
-            identity,
+            identity: LocalIdentity::new(self.pid_namespace(), identity),
         })
     }
     pub fn local_connection_operation(

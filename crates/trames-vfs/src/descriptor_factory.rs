@@ -116,11 +116,7 @@ impl DescriptorFactory {
     fn new_local(&self, kind: u32) -> Result<Arc<ipc::LocalResource>> {
         ipc::LocalResource::allocate(
             kind,
-            [
-                self.local_identity[0],
-                self.credentials.euid,
-                self.credentials.egid,
-            ],
+            ipc::LocalIdentity::new(&self.pid_namespace, self.local_peer_identity()),
             self.local_network.clone(),
             Arc::downgrade(&self.files.0.local_ownership),
             self.credentials.landlock.clone(),

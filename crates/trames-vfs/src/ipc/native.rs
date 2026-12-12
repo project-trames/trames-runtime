@@ -358,7 +358,7 @@ impl Services {
                         if self.registry.lock().unwrap().connections.len() >= 64 {
                             continue;
                         }
-                        let [pid, uid, gid] = local.peer_credentials.get();
+                        let [pid, uid, gid] = local.peer_credentials();
                         let connected = if xwm {
                             self.server
                                 .connect_xwm(pid, uid, gid)
@@ -747,7 +747,7 @@ impl Connection {
                 &packet.bytes[packet.done..],
                 0x40,
                 packet.rights.clone(),
-                Some(self.local.credentials.get()),
+                Some(self.local.sender_ids()),
             ) {
                 Ok(0) => break,
                 Ok(count) => {

@@ -195,7 +195,7 @@ impl LocalResource {
             bytes,
             flags,
             None,
-            identity.unwrap_or_else(|| self.credentials.get()),
+            identity.unwrap_or_else(|| self.sender_ids()),
             source,
             self.reuse(16) != 0,
         )

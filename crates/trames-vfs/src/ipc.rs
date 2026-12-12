@@ -134,6 +134,22 @@ impl std::ops::Deref for LocalSocket {
     }
 }
 
+// SO_PEERCRED outlives the peer. Keep its PID translations, never its task
+// or socket. Ordinary sends only copy the numeric credentials.
+#[derive(Clone)]
+pub(super) struct LocalIdentity {
+    ids: [u32; 3],
+    _pid: Option<PidReference>,
+}
+impl LocalIdentity {
+    pub(super) fn new(ns: &PidNamespace, ids: [u32; 3]) -> Self {
+        Self {
+            ids,
+            _pid: ns.retain(ids[0]),
+        }
+    }
+}
+
 pub struct LocalResource {
     // Pending accepts have no file inode until installed as a description.
     inode: AtomicU64,
@@ -150,8 +166,8 @@ pub struct LocalResource {
     name: Arc<SharedCell<Vec<u8>>>,
     peer_name: SharedCell<Option<Arc<SharedCell<Vec<u8>>>>>,
     pub(super) inode_permissions: std::sync::atomic::AtomicU32,
-    credentials: SharedCell<[u32; 3]>,
-    peer_credentials: SharedCell<[u32; 3]>,
+    credentials: SharedCell<LocalIdentity>,
+    peer_credentials: SharedCell<LocalIdentity>,
     listener: SharedCell<Option<Listener>>,
     listen_epoch: AtomicU64,
     kind: u32,
@@ -187,7 +203,10 @@ impl DescriptorFactory {
         let credentials = self.local_credentials();
         socket.listen_as(
             backlog,
-            Some([identity[0], credentials.euid, credentials.egid]),
+            Some(LocalIdentity::new(
+                &self.pid_namespace,
+                [identity[0], credentials.euid, credentials.egid],
+            )),
         )
     }
 }
@@ -275,7 +294,7 @@ impl LocalResource {
     }
     pub(super) fn allocate(
         kind: u32,
-        credentials: [u32; 3],
+        credentials: LocalIdentity,
         network: Arc<linux_namespace::RootNetwork>,
         ownership: std::sync::Weak<ownership::Ownership>,
         domain: landlock::Domain,
@@ -292,7 +311,7 @@ impl LocalResource {
     }
     fn new(
         kind: u32,
-        credentials: [u32; 3],
+        credentials: LocalIdentity,
         network: Arc<linux_namespace::RootNetwork>,
         ownership: std::sync::Weak<ownership::Ownership>,
         domain: landlock::Domain,
@@ -312,7 +331,10 @@ impl LocalResource {
             peer_name: Default::default(),
             inode_permissions: 0o777.into(),
             credentials: SharedCell::new(credentials),
-            peer_credentials: SharedCell::new([0, u32::MAX, u32::MAX]),
+            peer_credentials: SharedCell::new(LocalIdentity {
+                ids: [0, u32::MAX, u32::MAX],
+                _pid: None,
+            }),
             listener: SharedCell::new(None),
             listen_epoch: AtomicU64::new(0),
             kind,
@@ -353,7 +375,7 @@ impl LocalResource {
         let channel = Arc::new(Channel { resource });
         for (side, (end, peer)) in [(a, b), (b, a)].into_iter().enumerate() {
             *end.peer_name.borrow_mut() = Some(peer.name.clone());
-            end.peer_credentials.set(peer.credentials.get());
+            *end.peer_credentials.borrow_mut() = peer.credentials.borrow().clone();
             channel
                 .resource
                 .inherit_options(side, &end.channel.borrow().resource, end.side());
@@ -379,8 +401,11 @@ impl LocalResource {
             .as_ref()
             .map_or_else(|| vec![1, 0], |addr| addr.borrow().clone())
     }
+    fn sender_ids(&self) -> [u32; 3] {
+        self.credentials.borrow().ids
+    }
     pub fn peer_credentials(&self) -> [u32; 3] {
-        self.peer_credentials.get()
+        self.peer_credentials.borrow().ids
     }
     pub fn accept_address_size(&self) -> Result<usize> {
         Ok(self
@@ -400,7 +425,7 @@ impl LocalResource {
     pub fn listen(&self, backlog: u32) -> Result<()> {
         self.listen_as(backlog, None)
     }
-    fn listen_as(&self, backlog: u32, identity: Option<[u32; 3]>) -> Result<()> {
+    fn listen_as(&self, backlog: u32, identity: Option<LocalIdentity>) -> Result<()> {
         let transition = self.transition.lock().unwrap();
         if self.kind == 2 {
             return Err(Errno(95));
@@ -414,8 +439,8 @@ impl LocalResource {
             l.backlog = backlog;
         } else {
             if let Some(identity) = identity {
-                self.credentials.set(identity);
-                self.peer_credentials.set(identity);
+                *self.credentials.borrow_mut() = identity.clone();
+                *self.peer_credentials.borrow_mut() = identity;
             }
             *listener = Some(Listener {
                 backlog,
@@ -530,7 +555,7 @@ impl LocalResource {
     }
     pub fn send(&self, bytes: &[u8], flags: u32) -> Result<usize> {
         if self.addressed_datagram() {
-            return self.send_connected_datagram(bytes, flags, Some(self.credentials.get()));
+            return self.send_connected_datagram(bytes, flags, Some(self.sender_ids()));
         }
         if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
             return Err(Errno(95));
@@ -542,13 +567,13 @@ impl LocalResource {
             self.side(),
             bytes,
             flags,
-            Some(self.credentials.get()),
+            Some(self.sender_ids()),
         )
     }
 }
 impl LocalSocket {
     pub fn send_rights(&self, bytes: &[u8], flags: u32, rights: LocalRights) -> Result<usize> {
-        self.send_rights_credentials(bytes, flags, rights, self.credentials.get())
+        self.send_rights_credentials(bytes, flags, rights, self.sender_ids())
     }
     fn send_rights_credentials(
         &self,
@@ -714,11 +739,14 @@ impl Vfs {
     ) -> Result<Rc<LocalSocket>> {
         let core = LocalResource::allocate(
             kind,
-            [
-                self.lock_owner,
-                self.credentials.euid,
-                self.credentials.egid,
-            ],
+            LocalIdentity::new(
+                self.pid_namespace(),
+                [
+                    self.lock_owner,
+                    self.credentials.euid,
+                    self.credentials.egid,
+                ],
+            ),
             network.clone(),
             Arc::downgrade(&self.shared_files().0.local_ownership),
             self.credentials.landlock.clone(),
@@ -801,11 +829,14 @@ impl Vfs {
     pub fn local_listen(&self, socket: &LocalSocket, backlog: u32) -> Result<()> {
         socket.listen_as(
             backlog,
-            Some([
-                self.lock_owner,
-                self.credentials.euid,
-                self.credentials.egid,
-            ]),
+            Some(LocalIdentity::new(
+                self.pid_namespace(),
+                [
+                    self.lock_owner,
+                    self.credentials.euid,
+                    self.credentials.egid,
+                ],
+            )),
         )
     }
     pub fn local_bind(&mut self, socket: &Rc<LocalSocket>, bytes: &[u8]) -> Result<()> {
@@ -1080,6 +1111,37 @@ mod named_tests {
     use super::*;
     fn address(path: &[u8]) -> Vec<u8> {
         [b"\x01\x00".as_slice(), path, b"\0"].concat()
+    }
+    #[test]
+    fn peer_pid_survives_exit_until_last_connected_socket_closes() {
+        let mut v = Vfs::default();
+        v.unshare_pid().unwrap();
+        v.activate_child_pid(41).unwrap();
+        v.lock_owner = 41;
+        let listener = v.socket(1, 1, 0).unwrap();
+        let s = v.local_socket(listener).unwrap().unwrap();
+        let name = b"\x01\x00\x00test";
+        v.local_bind(&s, name).unwrap();
+        v.local_listen(&s, 1).unwrap();
+        let client = v.socket(1, 1, 0).unwrap();
+        {
+            let mut child = v.clone();
+            child.activate_child_pid(42).unwrap();
+            child.lock_owner = 42;
+            child
+                .local_connect(&child.local_socket(client).unwrap().unwrap(), name)
+                .unwrap();
+        }
+        v.close(client).unwrap();
+        let (accepted, _) = v.local_accept(&s, 0).unwrap();
+        let pid = v
+            .local_socket(accepted)
+            .unwrap()
+            .unwrap()
+            .peer_credentials()[0];
+        assert_eq!(v.visible_pid(pid), 2);
+        v.close(accepted).unwrap();
+        assert_eq!(v.visible_pid(pid), 0);
     }
     #[test]
     fn socket_lookup_follows_inode_links_and_permission_checks() {
