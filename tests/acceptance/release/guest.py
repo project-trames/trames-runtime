@@ -131,11 +131,19 @@ def browser_environment(directory):
     return environment
 
 
-def firefox(request, directory, workspace=None):
+def firefox(request, directory, workspace=None, *, timings=None):
     executable = next((p for p in ['/usr/bin/firefox', '/usr/bin/firefox-esr'] if Path(p).is_file()), None)
     if not executable:
         return dict(status='blocked', reason='offline Firefox fixture is not installed')
     # The page is served inside the guest; browser measurement makes no external requests.
+    # Record one timestamp per milestone, without logging inside the wait loop.
+    # The HTTP server can see retries. Keep the first valid request/receipt.
+    if timings is None:
+        timings = {}
+    def mark(name):
+        if launched is not None:
+            timings.setdefault(name, round(time.monotonic() - launched, 3))
+
     ready = threading.Event()
     report = {}
     page = request['page'].replace('__TOKEN__', request['token']).encode()
@@ -148,6 +156,7 @@ def firefox(request, directory, workspace=None):
             if self.path != '/':
                 self.send_error(404)
                 return
+            mark("first_get")
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(page)))
@@ -166,8 +175,10 @@ def firefox(request, directory, workspace=None):
             report.update(value)
             self.send_response(204)
             self.end_headers()
+            mark("page_ready")
             ready.set()
 
+    launched = None
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -194,6 +205,7 @@ def firefox(request, directory, workspace=None):
     process = None
     try:
         with (directory / 'firefox.stdout').open('wb') as stdout, (directory / 'firefox.stderr').open('wb') as stderr:
+            launched = time.monotonic()
             process = subprocess.Popen([executable, '--no-remote', '--profile', str(profile), '--marionette', 'http://127.0.0.1:%d/' % server.server_port], env=environment, stdout=stdout, stderr=stderr, start_new_session=True)
             deadline = time.monotonic() + request['timeout']
             while not ready.wait(.2):
@@ -208,6 +220,7 @@ def firefox(request, directory, workspace=None):
                 return dict(status='failed', reason='missing native pixel capture acknowledgment')
             # For the integrated workspace, a single monotonic budget covers
             # browser startup, navigation, file watching, terminal and exit.
+            mark("capture_ack")
             session_start = time.monotonic()
             if workspace is not None:
                 (directory/'stage.log').write_text('Firefox session creation\n')
@@ -216,11 +229,14 @@ def firefox(request, directory, workspace=None):
                 # A workspace is a long-running web app. Its own editor,
                 # watcher and terminal checks determine when it is usable.
                 options = {'capabilities': {'alwaysMatch': {'pageLoadStrategy': 'none'}}} if workspace is not None else {}
+                mark("marionette_connected")
                 client.command('WebDriver:NewSession', options)
+                mark("session_ready")
                 session_seconds = time.monotonic() - session_start
                 if workspace is not None:
                     result = workspace(request, directory, client, emit, stop, deadline)
                     result['session_seconds'] = session_seconds
+                mark("quit_requested")
                 client.command('Marionette:Quit', {'flags': ['eAttemptQuit']})
             finally:
                 client.socket.close()
@@ -229,6 +245,7 @@ def firefox(request, directory, workspace=None):
                 if workspace is not None:
                     close_timeout = min(close_timeout, max(0, deadline - time.monotonic()))
                 code = process.wait(timeout=close_timeout)
+                mark("browser_exit")
             except subprocess.TimeoutExpired:
                 return dict(status='timed_out', reason='Firefox did not exit after graceful quit')
             if workspace is not None:
@@ -359,6 +376,7 @@ def original_graphics(request,directory):
 def main(request):
     started = time.monotonic()
     result = None
+    browser_times = {}
     scratch = tempfile.mkdtemp(prefix='tqa-' + request['token'][:8] + '-')
     directory = Path(scratch).resolve()
     try:
@@ -367,11 +385,13 @@ def main(request):
                 namespace={'__name__':'qa_code_server'}
                 exec(compile(request['module_source'],'qa_code_server.py','exec'),namespace)
                 if request['driver']=='code-server':
-                    result=firefox(request,directory,namespace['run'])
+                    result=firefox(request,directory,namespace['run'],timings=browser_times)
                 else:
                     result=namespace['run'](request,directory,Marionette,emit,stop,browser_environment)
+            elif request['driver'] == 'firefox':
+                result = firefox(request, directory, timings=browser_times)
             else:
-                result = {'firefox':firefox,'web':web,'graphics':original_graphics}.get(request['driver'],cli)(request,directory)
+                result = {'web':web,'graphics':original_graphics}.get(request['driver'],cli)(request,directory)
         except (TimeoutError, subprocess.TimeoutExpired) as error:
             result = dict(status='timed_out', reason=repr(error))
         except BaseException as error:
@@ -399,6 +419,8 @@ def main(request):
         except OSError as error:
             if result is None:result = {}
             result.update(status='infrastructure_error', cleanup_error=repr(error))
+    if browser_times:
+        result["browser_elapsed_seconds"] = browser_times
     result.update(id=request['id'], token=request['token'], seconds=time.monotonic() - started, guest_machine=os.uname().machine)
     emit('RESULT', result)
 
