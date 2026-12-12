@@ -152,7 +152,7 @@ impl DescriptorLimit {
 
 /// Current mutable pairs from one original process-limit transaction.
 #[derive(Clone, Copy, Debug)]
-pub struct MutableLimits(pub [(u64, u64); 10]);
+pub struct MutableLimits(pub [(u64, u64); 11]);
 impl MutableLimits {
     pub fn index(resource: u64) -> Option<usize> {
         match resource {
@@ -166,12 +166,17 @@ impl MutableLimits {
             12 => Some(7),
             0 => Some(8),
             3 => Some(9),
+            6 => Some(10),
             _ => None,
         }
     }
 
     pub fn get(&self, resource: u64) -> Option<(u64, u64)> {
-        Self::index(resource).map(|index| self.0[index])
+        // Before the first explicit NPROC change, report the session's
+        // dynamic task ceiling, including later threads-max updates.
+        Self::index(resource)
+            .map(|index| self.0[index])
+            .filter(|pair| resource != 6 || *pair != (u64::MAX, u64::MAX))
     }
 }
 #[derive(Clone, Copy)]

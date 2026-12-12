@@ -241,6 +241,8 @@ impl Birth {
             if !parent_control.permits_birth() {
                 return Err(Errno(4));
             }
+            self.limits
+                .check_birth(&child.limits, &child.linux.vfs.credentials)?;
             if inherit_job && !threaded {
                 let (group, session) = parent_control.job_ids();
                 child.set_group(group);

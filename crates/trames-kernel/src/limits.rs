@@ -15,8 +15,9 @@ use trames_vfs::{
 };
 type Pair = (u64, u64);
 pub struct Limits {
-    values: Mutex<[Pair; 10]>, // FSIZE, CORE, NOFILE, NICE, DATA, AS, MEMLOCK, MSGQUEUE, CPU, STACK.
+    values: Mutex<[Pair; 11]>, // FSIZE, CORE, NOFILE, NICE, DATA, AS, MEMLOCK, MSGQUEUE, CPU, STACK, NPROC.
     next_cpu_second: AtomicU64,
+    nproc: AtomicU64,
     file_size: FileSizeLimit,
     nofile: DescriptorLimit,
     nr_open: trames_vfs::DescriptorCeiling,
@@ -48,7 +49,9 @@ impl Limits {
                     vfs.memory_resource_limits().stack(),
                     trames_vfs::MemoryResourceLimits::STACK_SIZE,
                 ),
+                (u64::MAX, u64::MAX),
             ]),
+            nproc: AtomicU64::new(u64::MAX),
             next_cpu_second: AtomicU64::new(u64::MAX),
             file_size: vfs.file_size_limit_handle(),
             nofile: vfs.descriptor_limit_handle(),
@@ -59,7 +62,7 @@ impl Limits {
     pub fn fork(&self, vfs: &Vfs) -> Arc<Self> {
         let values = *self.values.lock().unwrap();
         let child = Self::new(vfs);
-        for (resource, value) in [1, 4, 7, 13, 2, 9, 8, 12, 0, 3].into_iter().zip(values) {
+        for (resource, value) in [1, 4, 7, 13, 2, 9, 8, 12, 0, 3, 6].into_iter().zip(values) {
             child.set(resource, value);
         }
         child
@@ -84,6 +87,7 @@ impl Limits {
         match resource {
             0 => self.next_cpu_second.store(soft, Ordering::Relaxed),
             1 => self.file_size.set(soft),
+            6 => self.nproc.store(soft, Ordering::Relaxed),
             7 => self.nofile.set(soft as u32),
             2 | 3 | 8 | 9 | 12 => self.vm.set(resource, soft),
             _ => {}
@@ -144,8 +148,9 @@ impl Limits {
             return Err(Errno(22));
         }
         let mut values = self.values.lock().unwrap();
-        let previous =
-            trames_vfs::MutableLimits::index(resource).map_or((ceiling, ceiling), |i| values[i]);
+        let previous = trames_vfs::MutableLimits(*values)
+            .get(resource)
+            .unwrap_or((ceiling, ceiling));
         if let Some(value) = next {
             if value.1 > previous.1 && !privileged
                 || !matches!(resource, 1 | 2 | 4 | 9 | 12) && value.1 > ceiling
@@ -174,6 +179,35 @@ struct Target {
 #[derive(Default)]
 pub struct Directory(RwLock<BTreeMap<u32, Target>>);
 impl Directory {
+    /// Called inside the existing family birth transaction before publication.
+    /// A lowered per-user limit counts live tasks (including threads) by real uid.
+    pub fn check_birth(&self, limits: &Limits, credentials: &Credentials) -> Result<(), Errno> {
+        let soft = limits.nproc.load(Ordering::Relaxed);
+        if soft == u64::MAX
+            || credentials.uid == 0
+            || credentials.has_cap(capabilities::SYS_RESOURCE)
+            || credentials.has_cap(capabilities::SYS_ADMIN)
+        {
+            return Ok(());
+        }
+        if soft == 0 {
+            return Err(Errno(11));
+        }
+        let entries = self.0.read().unwrap();
+        if entries.len() as u64 >= soft
+            && entries
+                .values()
+                .filter(|task| {
+                    task.presence.present() && task.identity.read().uid == credentials.uid
+                })
+                .nth(soft as usize - 1)
+                .is_some()
+        {
+            return Err(Errno(11));
+        }
+        Ok(())
+    }
+
     pub fn retire(&self, pid: u32, original: &crate::task::Visibility) {
         let removed = {
             let mut entries = self.0.write().unwrap();
@@ -315,6 +349,32 @@ mod tests {
         b[..8].copy_from_slice(&v.0.to_le_bytes());
         b[8..].copy_from_slice(&v.1.to_le_bytes());
         m.write_array(0x1000, b).unwrap();
+    }
+    #[test]
+    fn nproc_counts_live_real_uids_and_preserves_privileged_birth() {
+        let directory = Directory::default();
+        let vfs = Vfs::default();
+        let limits = Limits::new(&vfs);
+        let user = Credentials::user(42, 42);
+        let life = Arc::new(crate::task::Presence::default());
+        let identity = Arc::new(trames_vfs::CredentialState::new(user.clone()));
+        directory.publish(1, &life, &limits, &identity);
+        assert_eq!(limits.exchange(6, None, fixed(), false), Ok((1024, 1024)));
+        limits.exchange(6, Some((1, 1)), fixed(), false).unwrap();
+        let child = limits.fork(&Vfs::default());
+        assert_eq!(directory.check_birth(&child, &user), Err(Errno(11)));
+        assert_eq!(
+            directory.check_birth(&child, &Credentials::user(43, 42)),
+            Ok(())
+        );
+        drop(life);
+        assert_eq!(directory.check_birth(&child, &user), Ok(()));
+        child.exchange(6, Some((0, 0)), fixed(), false).unwrap();
+        assert_eq!(directory.check_birth(&child, &user), Err(Errno(11)));
+        assert_eq!(
+            directory.check_birth(&child, &Credentials::default()),
+            Ok(())
+        );
     }
     #[test]
     fn stack_limit_is_inherited_and_cannot_be_raised_past_the_hard_limit() {
