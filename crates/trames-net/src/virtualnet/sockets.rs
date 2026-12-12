@@ -623,10 +623,7 @@ impl Socket {
         if self.kind == 3 {
             let mut i = self.network.0.fabric.0.borrow_mut();
             let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
-            let mut s = icmp::Socket::new(
-                icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 16], vec![0; BUFFER]),
-                icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 16], vec![0; BUFFER]),
-            );
+            let mut s = icmp::Socket::new_owned(16, BUFFER);
             s.observe_errors(Arc::new(raw_errors::Receiver(Arc::downgrade(&self.meta))));
             s.set_hop_limit(Some(self.state.borrow().hop_limit));
             s.bind(icmp::Endpoint::Ident(a.port()))

@@ -245,3 +245,19 @@ fn raw_error_options_reject_the_other_ip_family() {
         }
     }
 }
+
+#[test]
+fn ping_queue_growth_obeys_byte_and_record_limits() {
+    let peer = smoltcp::wire::IpAddress::v4(127, 0, 0, 1);
+    let mut socket = icmp::Socket::new_owned(3, 64);
+    assert_eq!(socket.packet_send_capacity(), 3);
+    assert_eq!(socket.payload_recv_capacity(), 64);
+    assert!(socket.can_send());
+    socket.send(8, peer).unwrap().fill(1);
+    socket.send(32, peer).unwrap().fill(2);
+    assert_eq!(socket.send_queue(), 40);
+    assert!(socket.send(25, peer).is_err());
+    socket.send(24, peer).unwrap().fill(3);
+    assert_eq!(socket.send_queue(), 64);
+    assert!(!socket.can_send());
+}

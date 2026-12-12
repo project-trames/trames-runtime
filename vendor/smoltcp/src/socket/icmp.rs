@@ -150,6 +150,17 @@ pub struct Socket<'a> {
 }
 
 impl<'a> Socket<'a> {
+    /// Reserve logical queue limits without allocating payloads for idle identifiers.
+    #[cfg(feature = "alloc")]
+    pub fn new_owned(packets: usize, bytes: usize) -> Self {
+        let queue = || {
+            let mut buffer = PacketBuffer::new(alloc::vec![], alloc::vec![]);
+            buffer.set_owned_budget(packets, bytes);
+            buffer
+        };
+        Self::new(queue(), queue())
+    }
+
     /// Create an ICMP socket with the given buffers.
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
         Socket {
@@ -379,6 +390,8 @@ impl<'a> Socket<'a> {
             return Err(SendError::Unaddressable);
         }
 
+        #[cfg(feature = "alloc")]
+        self.tx_buffer.prepare_datagram(size);
         let packet_buf = self
             .tx_buffer
             .enqueue(size, metadata)
@@ -406,6 +419,8 @@ impl<'a> Socket<'a> {
             return Err(SendError::Unaddressable);
         }
 
+        #[cfg(feature = "alloc")]
+        self.tx_buffer.prepare_datagram(max_size);
         let size = self
             .tx_buffer
             .enqueue_with_infallible(max_size, endpoint.into(), f)
@@ -568,6 +583,8 @@ impl<'a> Socket<'a> {
     ) {
         net_trace!("icmp: receiving {} octets", icmp_repr.buffer_len());
 
+        #[cfg(feature = "alloc")]
+        self.rx_buffer.prepare_datagram(icmp_repr.buffer_len());
         match self
             .rx_buffer
             .enqueue(icmp_repr.buffer_len(), MessageMetadata { peer: ip_repr.src_addr.into(), local: Some(ip_repr.dst_addr.into()), ip: meta,
@@ -602,6 +619,8 @@ impl<'a> Socket<'a> {
     ) {
         net_trace!("icmp: receiving {} octets", icmp_repr.buffer_len());
 
+        #[cfg(feature = "alloc")]
+        self.rx_buffer.prepare_datagram(icmp_repr.buffer_len());
         match self
             .rx_buffer
             .enqueue(icmp_repr.buffer_len(), MessageMetadata { peer: ip_repr.src_addr.into(), local: Some(ip_repr.dst_addr.into()), ip: meta,
