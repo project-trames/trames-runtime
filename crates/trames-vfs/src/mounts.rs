@@ -569,9 +569,9 @@ impl MountData {
             // accepted mount key is a label; the retained inode selects I/O.
             return Cow::Borrowed(&self.root_key);
         }
-        // Proc/sysfs inodes live in PseudoFs, never in the backing disk's path
-        // map. Their immutable mount keys cannot be found by scanning that map.
-        if matches!(self.kind, Kind::Proc | Kind::Sysfs) && self.root.borrow().volatile {
+        // Projected proc, sysfs and boot devpts roots live in PseudoFs.
+        // Independent devpts instances and cgroups have their own indexes.
+        if self.fs.is_pseudo_projection() && self.root.borrow().volatile {
             return Cow::Borrowed(&self.root_key);
         }
         let fs = self.fs.borrow();
@@ -3640,6 +3640,19 @@ mod boundary_tests {
         let file = v.executable_file_at(dir as i32, b"program", 0).unwrap();
         assert_eq!(file.bytes().unwrap(), b"payload");
         assert!(!v.executable_display(&file).ends_with(b" (deleted)"));
+    }
+    #[test]
+    fn reporting_pseudo_mount_roots_never_searches_the_backing_tree() {
+        let v = vfs();
+        let snapshot = v.namespace_snapshot();
+        let before = PATH_SEARCHES.with(Cell::get);
+        for info in [false, true] {
+            let text = String::from_utf8(table_text(&snapshot, info, b"/")).unwrap();
+            for target in [" /proc ", " /sys ", " /dev/pts "] {
+                assert!(text.contains(target), "{text}");
+            }
+        }
+        assert_eq!(PATH_SEARCHES.with(Cell::get), before);
     }
     #[test]
     fn mountinfo_is_relative_to_chroot_and_escapes_field_bytes() {

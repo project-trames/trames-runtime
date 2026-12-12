@@ -12,7 +12,7 @@ pub(super) struct FsResources {
     // Logical proc/sysfs superblocks retain their namespace independently of
     // the private volume used for the rest of the guest's inode index.
     pub super_namespace: Option<linux_namespace::SharedNamespace>,
-    _super_state: Option<Arc<PseudoSuper>>,
+    pseudo_super: Option<Arc<PseudoSuper>>,
     pub fuse: Option<Arc<fuse::Mounted>>,
     pub shared: Arc<SharedCell<Filesystem>>,
     pub super_readonly: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -80,7 +80,7 @@ impl PseudoSuper {
         let mut fs = backing.clone();
         fs.owner = owner;
         fs.super_namespace = namespace;
-        fs._super_state = Some(self.clone());
+        fs.pseudo_super = Some(self.clone());
         fs.super_readonly = Some(self.readonly.clone());
         fs.write_admission = self.admission.clone();
         fs.writers = self.writers.clone();
@@ -138,6 +138,12 @@ impl Vfs {
     }
 }
 impl FsHandle {
+    /// A projected pseudo filesystem shares a backing volume, but its
+    /// synthetic names are not entries in that volume's path index.
+    pub(super) fn is_pseudo_projection(&self) -> bool {
+        self.pseudo_super.is_some()
+    }
+
     pub fn new(data: Filesystem) -> Self {
         Self::with_page_accounting(data, false)
     }
@@ -155,7 +161,7 @@ impl FsHandle {
         Self(Arc::new(FsResources {
             owner: UserNamespace::default(),
             super_namespace: None,
-            _super_state: None,
+            pseudo_super: None,
             #[cfg(all(feature = "hostfs", unix))]
             host: None,
             fuse: None,
@@ -177,7 +183,7 @@ impl FsHandle {
         Self(Arc::new(FsResources {
             owner: UserNamespace::default(),
             super_namespace: None,
-            _super_state: None,
+            pseudo_super: None,
             #[cfg(all(feature = "hostfs", unix))]
             host: None,
             fuse: None,
