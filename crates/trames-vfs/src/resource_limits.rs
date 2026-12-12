@@ -74,7 +74,7 @@ impl FileSizeLimit {
 }
 /// Per-process Linux VM policy. Limits do not reserve or commit guest pages.
 #[derive(Clone)]
-pub struct MemoryResourceLimits(Arc<[AtomicU64; 4]>);
+pub struct MemoryResourceLimits(Arc<[AtomicU64; 5]>);
 impl Default for MemoryResourceLimits {
     fn default() -> Self {
         Self(Arc::new([
@@ -82,10 +82,15 @@ impl Default for MemoryResourceLimits {
             AtomicU64::new(u64::MAX),
             AtomicU64::new(64 * 1024),
             AtomicU64::new(super::posix_mq::DEFAULT_BYTES),
+            AtomicU64::new(Self::STACK_SIZE),
         ]))
     }
 }
 impl MemoryResourceLimits {
+    pub const STACK_SIZE: u64 = 1 << 20;
+    pub fn stack(&self) -> u64 {
+        self.0[4].load(Ordering::Relaxed)
+    }
     pub fn data(&self) -> u64 {
         self.0[0].load(Ordering::Relaxed)
     }
@@ -104,6 +109,7 @@ impl MemoryResourceLimits {
             9 => 1,
             8 => 2,
             12 => 3,
+            3 => 4,
             _ => unreachable!("memory resource"),
         };
         self.0[index].store(value, Ordering::Relaxed);
@@ -114,6 +120,7 @@ impl MemoryResourceLimits {
             AtomicU64::new(self.address_space()),
             AtomicU64::new(self.locked()),
             AtomicU64::new(self.message_queue()),
+            AtomicU64::new(self.stack()),
         ]))
     }
 }
@@ -145,7 +152,7 @@ impl DescriptorLimit {
 
 /// Current mutable pairs from one original process-limit transaction.
 #[derive(Clone, Copy, Debug)]
-pub struct MutableLimits(pub [(u64, u64); 9]);
+pub struct MutableLimits(pub [(u64, u64); 10]);
 impl MutableLimits {
     pub fn index(resource: u64) -> Option<usize> {
         match resource {
@@ -158,6 +165,7 @@ impl MutableLimits {
             8 => Some(6),
             12 => Some(7),
             0 => Some(8),
+            3 => Some(9),
             _ => None,
         }
     }

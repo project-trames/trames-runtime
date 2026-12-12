@@ -9,9 +9,8 @@ use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[path = "image_resource_tests.rs"]
 mod resource_tests;
 pub const STACK_TOP: u64 = 0x0000_7fff_fff0_0000;
-pub const STACK_SIZE: u64 = 1024 * 1024;
-// RLIMIT_STACK is fixed at STACK_SIZE on both executors. Linux allows a
-// quarter of this limit for argument bytes and their guest pointer slots.
+pub const STACK_SIZE: u64 = trames_vfs::MemoryResourceLimits::STACK_SIZE;
+// Upper bound for importing argv before the new image takes its limit snapshot.
 pub const EXEC_ARGUMENT_BYTES: usize = STACK_SIZE as usize / 4;
 pub const EXEC_STRING_BYTES: usize = 32 * PAGE_SIZE as usize;
 #[derive(Debug)]
@@ -150,6 +149,7 @@ pub struct InitialStackFor<A: ProcessAbi> {
     resources: trames_memory::CgroupMemoryContext,
     sp: u64,
     stack_top: u64,
+    stack_size: u64,
     trampoline_address: u64,
 }
 impl<A: ProcessAbi> InitialStackFor<A> {
@@ -163,10 +163,36 @@ impl<A: ProcessAbi> InitialStackFor<A> {
         extra_auxv: &[(u64, u64)],
         exec_filename: Option<&[u8]>,
     ) -> Result<Self, ImageError> {
+        Self::with_stack_limit(
+            elf,
+            argv,
+            envp,
+            credentials,
+            features,
+            extra_auxv,
+            exec_filename,
+            STACK_SIZE,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_stack_limit(
+        elf: &LoadedElfFor<A>,
+        argv: &[Vec<u8>],
+        envp: &[Vec<u8>],
+        credentials: &trames_vfs::Credentials,
+        features: A::Features,
+        extra_auxv: &[(u64, u64)],
+        exec_filename: Option<&[u8]>,
+        soft: u64,
+    ) -> Result<Self, ImageError> {
         if argv.is_empty() {
             return Err(ImageError::Arguments("argv[0] is required"));
         }
-        let mut budget = EXEC_ARGUMENT_BYTES;
+        // Keep the already running image intact on setrlimit. Only the next
+        // exec obtains this new stack VMA and argument budget.
+        let soft = soft.min(STACK_SIZE);
+        let stack_size = soft.next_multiple_of(PAGE_SIZE);
+        let mut budget = (soft as usize / 4).max(131072);
         for value in argv.iter().chain(envp) {
             budget = budget
                 .checked_sub(value.len() + 1 + 8)
@@ -244,7 +270,7 @@ impl<A: ProcessAbi> InitialStackFor<A> {
         let sp = cursor
             .checked_sub(words.len() as u64 * 8)
             .map(|v| v & !15)
-            .filter(|&v| v >= stack_top - STACK_SIZE)
+            .filter(|&v| v >= stack_top - stack_size)
             .ok_or(ImageError::Arguments("argument stack exhausted"))?;
         let ranges = trames_memory::ImageRanges {
             arguments: (arg_start, arg_end),
@@ -272,13 +298,14 @@ impl<A: ProcessAbi> InitialStackFor<A> {
             resources: trames_memory::CgroupMemoryContext::capture(),
             sp,
             stack_top,
+            stack_size,
             trampoline_address: trames_execution::signal_trampoline_address(elf.memory.va_limit()),
         })
     }
     pub fn run(&mut self, memory: &mut Memory) -> Result<u64, ImageError> {
         let _resources = self.resources.enter();
         if !self.mapped {
-            memory.map_initial_stack(self.stack_top - STACK_SIZE, STACK_SIZE)?;
+            memory.map_initial_stack(self.stack_top - self.stack_size, self.stack_size)?;
             self.mapped = true;
         }
         while let Some((address, bytes)) = self.writes.get(self.index) {

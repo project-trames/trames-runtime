@@ -1758,7 +1758,10 @@ impl Request {
         }
         let loaded = input.loaded.as_mut().unwrap();
         if input.entry.is_none() {
-            input.entry = Some(crate::InitialEntry::new(&loaded.memory).map_err(image_error)?);
+            input.entry = Some(
+                crate::InitialEntry::new(&loaded.memory, self.vfs.memory_resource_limits().stack())
+                    .map_err(image_error)?,
+            );
         }
         let result = input.entry.as_mut().unwrap().run::<C>(
             loaded,

@@ -15,7 +15,7 @@ use trames_vfs::{
 };
 type Pair = (u64, u64);
 pub struct Limits {
-    values: Mutex<[Pair; 9]>, // FSIZE, CORE, NOFILE, NICE, DATA, AS, MEMLOCK, MSGQUEUE, CPU.
+    values: Mutex<[Pair; 10]>, // FSIZE, CORE, NOFILE, NICE, DATA, AS, MEMLOCK, MSGQUEUE, CPU, STACK.
     next_cpu_second: AtomicU64,
     file_size: FileSizeLimit,
     nofile: DescriptorLimit,
@@ -44,6 +44,10 @@ impl Limits {
                     trames_vfs::posix_mq::DEFAULT_BYTES,
                 ),
                 (u64::MAX, u64::MAX),
+                (
+                    vfs.memory_resource_limits().stack(),
+                    trames_vfs::MemoryResourceLimits::STACK_SIZE,
+                ),
             ]),
             next_cpu_second: AtomicU64::new(u64::MAX),
             file_size: vfs.file_size_limit_handle(),
@@ -55,7 +59,7 @@ impl Limits {
     pub fn fork(&self, vfs: &Vfs) -> Arc<Self> {
         let values = *self.values.lock().unwrap();
         let child = Self::new(vfs);
-        for (resource, value) in [1, 4, 7, 13, 2, 9, 8, 12, 0].into_iter().zip(values) {
+        for (resource, value) in [1, 4, 7, 13, 2, 9, 8, 12, 0, 3].into_iter().zip(values) {
             child.set(resource, value);
         }
         child
@@ -81,7 +85,7 @@ impl Limits {
             0 => self.next_cpu_second.store(soft, Ordering::Relaxed),
             1 => self.file_size.set(soft),
             7 => self.nofile.set(soft as u32),
-            2 | 8 | 9 | 12 => self.vm.set(resource, soft),
+            2 | 3 | 8 | 9 | 12 => self.vm.set(resource, soft),
             _ => {}
         }
     }
@@ -311,6 +315,27 @@ mod tests {
         b[..8].copy_from_slice(&v.0.to_le_bytes());
         b[8..].copy_from_slice(&v.1.to_le_bytes());
         m.write_array(0x1000, b).unwrap();
+    }
+    #[test]
+    fn stack_limit_is_inherited_and_cannot_be_raised_past_the_hard_limit() {
+        let vfs = Vfs::default();
+        let parent = Limits::new(&vfs);
+        parent
+            .exchange(3, Some((102400, 102400)), fixed(), false)
+            .unwrap();
+        assert_eq!(vfs.memory_resource_limits().stack(), 102400);
+        let child_vfs = Vfs::default();
+        let child = parent.fork(&child_vfs);
+        assert_eq!(child.snapshot().get(3), Some((102400, 102400)));
+        assert_eq!(
+            child.exchange(3, Some((102400, 102401)), fixed(), false),
+            Err(Errno(1))
+        );
+        child
+            .exchange(3, Some((65536, 102400)), fixed(), false)
+            .unwrap();
+        assert_eq!(child_vfs.memory_resource_limits().stack(), 65536);
+        assert_eq!(vfs.memory_resource_limits().stack(), 102400);
     }
     #[test]
     fn cpu_limit_uses_process_seconds_and_claims_each_soft_threshold_once() {

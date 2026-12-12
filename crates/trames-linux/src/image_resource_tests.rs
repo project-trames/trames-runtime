@@ -181,3 +181,44 @@ fn jit_va_limit_places_stack_trampoline_vdso_and_mmap_below_sixteen_gib() {
     let shared = elf.memory.share();
     assert_eq!(shared.va_limit(), limit);
 }
+
+#[test]
+fn exec_stack_mapping_obeys_the_soft_limit_and_rejects_overflow() {
+    let mut elf = LoadedElf {
+        abi: PhantomData,
+        memory: Memory::new(2 * STACK_SIZE as usize),
+        entry: 0x1000,
+        phdr: None,
+        phnum: 0,
+        start_entry: 0x1000,
+        interpreter_base: 0,
+        code: (0x1000, 0x2000),
+        data: (0, 0),
+        brk_base: 0x2000,
+    };
+
+    let make_stack = |elf: &LoadedElf, size: usize| {
+        InitialStack::with_stack_limit(
+            elf,
+            &[vec![b'a'; size]],
+            &[],
+            &Default::default(),
+            Features {
+                hwcap: 0,
+                hwcap2: 0,
+            },
+            &[],
+            None,
+            102400,
+        )
+    };
+    assert!(matches!(
+        make_stack(&elf, 102400),
+        Err(ImageError::Arguments(_))
+    ));
+    let mut stack = make_stack(&elf, 12).unwrap();
+    stack.run(&mut elf.memory).unwrap();
+    let base = stack.stack_top - 102400;
+    assert!(elf.memory.read_array::<1>(base).is_ok());
+    assert!(elf.memory.read_array::<1>(base - 1).is_err());
+}

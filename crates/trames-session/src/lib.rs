@@ -325,7 +325,7 @@ fn initial_stack_bytes<C: Cpu>(
     options: RuntimeOptions,
     exec_filename: Option<&[u8]>,
 ) -> Result<u64, RuntimeError> {
-    let mut entry = InitialEntry::new(&elf.memory)?;
+    let mut entry = InitialEntry::new(&elf.memory, STACK_SIZE)?;
     let mut wait = None;
     loop {
         match entry.run::<C>(elf, argv, envp, credentials, options, exec_filename) {
@@ -347,11 +347,13 @@ fn initial_stack_bytes<C: Cpu>(
 struct InitialEntry {
     vdso: crate::profile::VdsoInstall,
     stack: Option<crate::profile::InitialStack>,
+    stack_limit: u64,
 }
 impl InitialEntry {
-    fn new(memory: &trames_memory::Memory) -> Result<Self, RuntimeError> {
+    fn new(memory: &trames_memory::Memory, stack_limit: u64) -> Result<Self, RuntimeError> {
         Ok(Self {
             vdso: crate::profile::VdsoInstall::new(memory)?,
+            stack_limit,
             stack: None,
         })
     }
@@ -370,7 +372,7 @@ impl InitialEntry {
             let mut extra = stack_auxv(options);
             extra.push((trames_linux::vdso::AUXV, base));
             self.stack = Some(
-                crate::profile::InitialStack::new(
+                crate::profile::InitialStack::with_stack_limit(
                     elf,
                     argv,
                     envp,
@@ -378,6 +380,7 @@ impl InitialEntry {
                     C::features(),
                     &extra,
                     exec_filename,
+                    self.stack_limit,
                 )
                 .map_err(stack_error)?,
             );
