@@ -44,6 +44,8 @@ def cli(request, directory):
         return dict(status='blocked', reason='missing fixture programs', missing=missing)
     environment = dict(os.environ, PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                        LANG='C', LC_ALL='C', TZ='UTC', HOME=str(directory), TMPDIR=str(directory), PYTHONHASHSEED='0')
+    if request.get('docker_host_port') and case['id'] == 'apps.docker':
+        environment.update(QA_DOCKER_HOST_PORT=str(request['docker_host_port']), QA_TOKEN=request['token'])
     # /work is a manifest-relative fixture root, never a global guest symlink.
     script = case['script'].replace('/work', str(directory))
     argv = ['/bin/sh', '-ec', script]
