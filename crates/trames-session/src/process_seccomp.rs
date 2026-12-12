@@ -4442,57 +4442,45 @@ mod tests {
                 k.workers = crate::workers::Pool::new(slots);
                 k.per_cpu = vec![Duration::ZERO; 4];
                 k.profile_syscalls = true;
-                let mut p = super::super::tests::process();
+                let p = super::super::tests::process();
                 k.install_proc_source(&p, None);
-                p.seccomp.push(Arc::new(
-                    Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
-                ));
                 let words = [
                     0xd2800000u32 | ((address as u32) << 5),
                     0xd2801668,
                     0xd4000001,
                     0x17fffffd,
                 ];
-                p.memory
-                    .write(
-                        0x4000,
-                        &words
-                            .into_iter()
-                            .flat_map(u32::to_le_bytes)
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap();
-                p.memory
-                    .protect(
-                        0x4000,
-                        trames_memory::PAGE_SIZE,
-                        trames_memory::Permissions::RX,
-                    )
-                    .unwrap();
-                p.signals.io.scheduling.set_affinity((1 << slots) - 1);
-                for id in 2..=4 {
-                    let mut peer = super::super::tests::process();
-                    peer.tgid = id;
-                    peer.vm_id = id as u64;
-                    peer.signals.io_directory = p.signals.io_directory.clone();
-                    peer.signals.io.scheduling.set_affinity((1 << slots) - 1);
-                    peer.memory
-                        .write(0x4000, &0x14000000u32.to_le_bytes())
+                // Every runnable PID executes the same probe with its own filter.
+                // A shared instruction budget can expire before any particular PID runs.
+                let directory = p.signals.io_directory.clone();
+                let tasks =
+                    std::iter::once(p).chain((2..=4).map(|_| super::super::tests::process()));
+                for (id, mut p) in (1..=4).zip(tasks) {
+                    p.tgid = id;
+                    p.vm_id = id as u64;
+                    p.signals.io_directory = directory.clone();
+                    p.seccomp.push(Arc::new(
+                        Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
+                    ));
+                    p.memory
+                        .write(
+                            0x4000,
+                            &words
+                                .into_iter()
+                                .flat_map(u32::to_le_bytes)
+                                .collect::<Vec<_>>(),
+                        )
                         .unwrap();
-                    peer.memory
+                    p.memory
                         .protect(
                             0x4000,
                             trames_memory::PAGE_SIZE,
                             trames_memory::Permissions::RX,
                         )
                         .unwrap();
-                    k.processes.insert(id, peer);
+                    p.signals.io.scheduling.set_affinity((1 << slots) - 1);
+                    k.processes.insert(id, p);
                 }
-                k.processes.insert(1, p);
-                // The instruction budget belongs to the entire cohort, not to
-                // each PID. Under concurrent test load peers can consume its
-                // first slice before this task is dispatched. Await real work
-                // with bounded epochs, preserving every accounting assertion.
                 for _ in 0..8 {
                     let limit = k.instructions + 100_000;
                     assert!(k
@@ -4506,16 +4494,19 @@ mod tests {
                 assert_eq!(k.syscalls, k.worker_syscalls);
                 assert!(k.cohort_return_syscalls.is_empty());
                 assert_eq!(k.service_requests, 0);
-                assert_eq!(
-                    k.processes.read(&1).seccomp.evaluations(),
-                    k.worker_syscalls
-                );
-                if decision == ALLOW && address != 0 {
-                    assert_eq!(
-                        k.processes.read(&1).memory.read_u64(0x1020).unwrap(),
-                        k.memory_limits.total as u64
-                    );
+                let mut evaluations = 0;
+                for id in 1..=4 {
+                    let task = k.processes.read(&id);
+                    let count = task.seccomp.evaluations();
+                    evaluations += count;
+                    if count > 0 && decision == ALLOW && address != 0 {
+                        assert_eq!(
+                            task.memory.read_u64(0x1020).unwrap(),
+                            k.memory_limits.total as u64
+                        );
+                    }
                 }
+                assert_eq!(evaluations, k.worker_syscalls);
             }
         }
     }
