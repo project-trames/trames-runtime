@@ -34,15 +34,33 @@ pub trait Platform: Sized {
 mod hosted {
     extern crate std;
     use super::*;
+    // On Apple, the standard mutex allocates on its first acquisition
+    // (once per freshly created ticket). The inline lock is used only
+    // exclusively, with the same poison handling and bucket order.
+    #[cfg(target_vendor = "apple")]
+    impl<T> Lock<T> for std::sync::RwLock<T> {
+        fn guard(&self) -> impl core::ops::DerefMut<Target = T> {
+            self.write().unwrap()
+        }
+    }
     pub struct Hosted<W: ?Sized>(core::marker::PhantomData<fn(&W)>);
     impl<W: ?Sized> Platform for Hosted<W> {
         type Target = W;
+        #[cfg(target_vendor = "apple")]
+        type Mutex<T> = std::sync::RwLock<T>;
+        #[cfg(not(target_vendor = "apple"))]
         type Mutex<T> = std::sync::Mutex<T>;
     }
     impl<W: ?Sized> Table<Hosted<W>> {
         /// Diagnostic for verifying callback lock ordering.
         pub fn buckets_available(&self) -> bool {
-            self.queues.iter().all(|q| q.try_lock().is_ok())
+            self.queues.iter().all(|q| {
+                #[cfg(target_vendor = "apple")]
+                let result = q.try_write();
+                #[cfg(not(target_vendor = "apple"))]
+                let result = q.try_lock();
+                result.is_ok()
+            })
         }
     }
 }
@@ -66,15 +84,26 @@ enum PiRelease {
 }
 type Queues<P> = BTreeMap<Key, VecDeque<Arc<Ticket<P>>>>;
 
+// On Apple the lock word now lives in the bucket itself. Keep hot words
+// of adjacent shards off the same cache line. Do not pad individual tickets.
+#[cfg_attr(all(feature = "hosted", target_vendor = "apple"), repr(align(128)))]
+struct Bucket<T>(T);
+impl<T> core::ops::Deref for Bucket<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 pub struct Table<P: Platform> {
     pi_shards: AtomicU64,
-    queues: [P::Mutex<Queues<P>>; SHARDS],
+    queues: [Bucket<P::Mutex<Queues<P>>>; SHARDS],
 }
 impl<P: Platform> Default for Table<P> {
     fn default() -> Self {
         Self {
             pi_shards: AtomicU64::new(0),
-            queues: core::array::from_fn(|_| P::Mutex::from(Queues::new())),
+            queues: core::array::from_fn(|_| Bucket(P::Mutex::from(Queues::new()))),
         }
     }
 }
