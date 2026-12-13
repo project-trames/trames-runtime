@@ -6,14 +6,14 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct Admin {
-    transaction: std::sync::Mutex<()>,
+    transaction: parking_lot::Mutex<()>,
     readiness: Arc<crate::readiness::Readiness>,
     // Only namespaces with real shared/slave mount relationships share this
     // structural transaction domain. Weak entries never retain a namespace.
     namespaces: std::sync::Mutex<Vec<std::sync::Weak<SharedCell<Table>>>>,
 }
 pub(crate) struct Lease<'a> {
-    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    guard: Option<parking_lot::MutexGuard<'a, ()>>,
     admin: &'a Admin,
 }
 impl Admin {
@@ -31,31 +31,21 @@ impl Admin {
             .collect()
     }
     pub(crate) fn try_enter(&self) -> Option<Lease<'_>> {
-        match self.transaction.try_lock() {
-            Ok(guard) => Some(Lease {
-                guard: Some(guard),
-                admin: self,
-            }),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(std::sync::TryLockError::Poisoned(error)) => {
-                panic!("mount transaction poisoned: {error}")
-            }
-        }
+        Some(Lease {
+            guard: Some(self.transaction.try_lock()?),
+            admin: self,
+        })
     }
     pub(crate) fn enter(&self) -> Lease<'_> {
         Lease {
-            guard: Some(self.transaction.lock().unwrap()),
+            guard: Some(self.transaction.lock()),
             admin: self,
         }
     }
     pub(crate) fn ready(&self) -> bool {
-        match self.transaction.try_lock() {
-            Ok(_) => true,
-            Err(std::sync::TryLockError::WouldBlock) => false,
-            Err(std::sync::TryLockError::Poisoned(error)) => {
-                panic!("mount transaction poisoned: {error}")
-            }
-        }
+        // A probe must not reserve the namespace. Another waiter could see
+        // that temporary guard and park without a real lease to wake it.
+        !self.transaction.is_locked()
     }
     pub(crate) fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.readiness.subscribe(signal)
@@ -67,5 +57,32 @@ impl Drop for Lease<'_> {
         // A waiting executor may fail try_lock without acquiring the mutex.
         // Pair the existing readiness subscription RMW with this real unlock.
         self.admin.readiness.notify_atomic();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle_admin_observers_cannot_block_each_other() {
+        let admin = Admin::default();
+        let start = std::sync::Barrier::new(4);
+        let busy = std::thread::scope(|scope| {
+            let workers = std::array::from_fn::<_, 4, _>(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    (0..16384).filter(|_| !admin.ready()).count()
+                })
+            });
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(busy, 0, "no transaction owns the namespace");
+        let lease = admin.try_enter().unwrap();
+        assert!(!admin.ready());
+        drop(lease);
+        assert!(admin.ready());
     }
 }

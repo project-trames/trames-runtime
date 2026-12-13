@@ -890,21 +890,17 @@ impl<C: Cpu> Starter<C> {
                                 maintenance=true; break SliceOutcome::Yield { instructions:0 };
                             }
                             if let Some(crate::run_queue::WaitState::Policy(wait)) = &job.waiting {
-                                if wait.ready() {
-                                    if let Some(result)=wait.run() {
-                                        work.trace.finish(&mut work.cpu, result.unwrap_or_else(|e|0u64.wrapping_sub(e.0 as u64)));
-                                        job.waiting=None;continue;
-                                    }
+                                if let Some(result)=wait.run() {
+                                    work.trace.finish(&mut work.cpu, result.unwrap_or_else(|e|0u64.wrapping_sub(e.0 as u64)));
+                                    job.waiting=None;continue;
                                 }
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
                             if let Some(crate::run_queue::WaitState::Namespace(wait)) = &job.waiting {
-                                if wait.ready() {
-                                    if let Some((state, result)) = wait.run() {
-                                        work.finish_namespaces(state, result);
-                                        job.waiting = None;
-                                        continue;
-                                    }
+                                if let Some((state, result)) = wait.run() {
+                                    work.finish_namespaces(state, result);
+                                    job.waiting = None;
+                                    continue;
                                 }
                                 maintenance = true;
                                 break SliceOutcome::Yield { instructions: 0 };

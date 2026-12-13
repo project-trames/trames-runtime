@@ -69,13 +69,6 @@ pub(super) enum WaitState {
         remaining: u64,
     },
 }
-/// One accepted namespace operation, including its retained target and state.
-/// The mutex protects transfer between a parked job and its next executor.
-/// It never serializes different tasks or ordinary syscalls.
-pub(super) struct NamespaceWait {
-    work: Mutex<Option<trames_vfs::TaskNamespaceWork>>,
-    subscription: Mutex<Option<trames_vfs::IoSubscription>>,
-}
 pub(super) struct PageWait {
     pending: Arc<trames_memory::PageWait>,
     subscription: Mutex<Option<(Arc<trames_vfs::IoSignal>, Vec<trames_vfs::IoSubscription>)>>,
@@ -101,80 +94,33 @@ impl PageWait {
         }
     }
 }
-impl NamespaceWait {
-    pub fn new(work: trames_vfs::TaskNamespaceWork) -> Arc<Self> {
-        Arc::new(Self {
-            work: Mutex::new(Some(work)),
-            subscription: Mutex::default(),
-        })
-    }
-    pub fn ready(&self) -> bool {
-        self.work
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|w| w.ready())
-    }
-    pub fn bind(&self, signal: &Arc<trames_vfs::IoSignal>) {
-        *self.subscription.lock().unwrap() = self
-            .work
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|w| w.subscribe(signal));
-    }
-    pub fn run(&self) -> Option<(trames_vfs::TaskNamespaces, Result<u64, trames_vfs::Errno>)> {
-        let work = self.work.lock().unwrap().take()?;
-        match work.run() {
-            trames_vfs::TaskNamespaceAttempt::Complete(state, result) => {
-                self.subscription.lock().unwrap().take();
-                Some((state, result))
-            }
-            trames_vfs::TaskNamespaceAttempt::Waiting(work) => {
-                *self.work.lock().unwrap() = Some(work);
-                None
-            }
-        }
+pub(super) type PolicyWait =
+    trames_kernel::sync::operation::HostedOperation<crate::process::seccomp::Install>;
+pub(super) type NamespaceWait = trames_kernel::sync::operation::HostedOperation<Namespace>;
+pub(super) struct Namespace(trames_vfs::TaskNamespaceWork);
+impl From<trames_vfs::TaskNamespaceWork> for Namespace {
+    fn from(work: trames_vfs::TaskNamespaceWork) -> Self {
+        Self(work)
     }
 }
-/// One accepted installation, retained across slot release and cancellation.
-pub(super) struct PolicyWait {
-    work: Mutex<Option<crate::process::seccomp::Install>>,
-    subscription: Mutex<Option<trames_vfs::IoSubscription>>,
-}
-impl PolicyWait {
-    pub fn new(work: crate::process::seccomp::Install) -> Arc<Self> {
-        Arc::new(Self {
-            work: Mutex::new(Some(work)),
-            subscription: Mutex::default(),
-        })
+impl trames_kernel::sync::operation::Work for Namespace {
+    type Target = Arc<trames_vfs::IoSignal>;
+    type Subscription = trames_vfs::IoSubscription;
+    type Output = (trames_vfs::TaskNamespaces, Result<u64, trames_vfs::Errno>);
+    fn ready(&self) -> bool {
+        self.0.ready()
     }
-    pub fn ready(&self) -> bool {
-        self.work
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|w| w.ready())
+    fn subscribe(&self, target: &Self::Target) -> Option<Self::Subscription> {
+        self.0.subscribe(target)
     }
-    pub fn bind(&self, signal: &Arc<trames_vfs::IoSignal>) {
-        *self.subscription.lock().unwrap() = self
-            .work
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|w| w.subscribe(signal));
+    fn notify(target: &Self::Target) {
+        target.notify()
     }
-    pub fn run(&self) -> Option<Result<u64, trames_vfs::Errno>> {
-        let work = self.work.lock().unwrap().take()?;
-        match work.run() {
-            crate::process::seccomp::Attempt::Complete(result) => {
-                self.subscription.lock().unwrap().take();
-                Some(result)
-            }
-            crate::process::seccomp::Attempt::Waiting(work) => {
-                *self.work.lock().unwrap() = Some(*work);
-                None
-            }
+    fn attempt(self) -> std::ops::ControlFlow<Self::Output, Self> {
+        use std::ops::ControlFlow::*;
+        match self.0.run() {
+            trames_vfs::TaskNamespaceAttempt::Complete(state, result) => Break((state, result)),
+            trames_vfs::TaskNamespaceAttempt::Waiting(work) => Continue(Self(work)),
         }
     }
 }

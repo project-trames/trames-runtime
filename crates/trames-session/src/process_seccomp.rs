@@ -453,23 +453,28 @@ pub(crate) struct Install {
     change: Change,
     namespace: trames_vfs::PidNamespace,
 }
-impl Install {
-    pub(crate) fn ready(&self) -> bool {
+impl trames_kernel::sync::operation::Work for Install {
+    type Target = Arc<trames_vfs::IoSignal>;
+    type Subscription = trames_vfs::IoSubscription;
+    type Output = Result<u64, Errno>;
+    fn ready(&self) -> bool {
         self.policy.group.available()
     }
-    pub(crate) fn subscribe(
-        &self,
-        signal: &Arc<trames_vfs::IoSignal>,
-    ) -> trames_vfs::IoSubscription {
-        self.policy.group.subscribe(signal)
+    fn subscribe(&self, target: &Self::Target) -> Option<Self::Subscription> {
+        Some(self.policy.group.subscribe(target))
     }
-    pub(crate) fn run(mut self) -> Attempt {
+    fn notify(target: &Self::Target) {
+        target.notify()
+    }
+    fn attempt(mut self) -> std::ops::ControlFlow<Self::Output, Self> {
         let Some(permit) = self.policy.group.try_admit() else {
-            return Attempt::Waiting(Box::new(self));
+            return std::ops::ControlFlow::Continue(self);
         };
         let result = self.commit(&mut permit.write());
-        Attempt::Complete(result)
+        std::ops::ControlFlow::Break(result)
     }
+}
+impl Install {
     fn commit(&mut self, members: &mut Vec<std::sync::Weak<Policy>>) -> Result<u64, Errno> {
         match &self.change {
             Change::Strict => {
@@ -613,7 +618,10 @@ impl Seccomp {
         namespace: trames_vfs::PidNamespace,
     ) -> Attempt {
         match self.prepare(number, a, memory, credentials, namespace) {
-            Ok(Err(install)) => install.run(),
+            Ok(Err(install)) => match trames_kernel::sync::operation::Work::attempt(install) {
+                std::ops::ControlFlow::Break(result) => Attempt::Complete(result),
+                std::ops::ControlFlow::Continue(work) => Attempt::Waiting(Box::new(work)),
+            },
             Ok(Ok(value)) => Attempt::Complete(Ok(value)),
             Err(e) => Attempt::Complete(Err(e)),
         }

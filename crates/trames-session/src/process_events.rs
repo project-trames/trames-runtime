@@ -435,35 +435,31 @@ impl<C: Cpu> Kernel<C> {
             return false;
         }
         if let State::Policy(wait) = &p.state {
-            if wait.ready() {
-                if let Some(result) = wait.run() {
-                    p.cpu.set_syscall_result(result.unwrap_or_else(error));
-                    p.trace.record(p.cpu.syscall_result());
-                    p.state = State::Ready;
-                    return true;
-                }
+            if let Some(result) = wait.run() {
+                p.cpu.set_syscall_result(result.unwrap_or_else(error));
+                p.trace.record(p.cpu.syscall_result());
+                p.state = State::Ready;
+                return true;
             }
             return false;
         }
         if let State::Namespace(wait) = &p.state {
-            if wait.ready() {
-                if let Some((state, result)) = wait.run() {
-                    p.linux.vfs.adopt_task_namespaces(state);
-                    p.signals.io.credentials().publish_pidfd_resources(
-                        &p.linux.vfs.credentials,
-                        &p.linux.vfs.shared_files(),
-                        p.linux.vfs.dumpable_state(),
-                        p.linux.vfs.pidfd_namespace_source(),
-                    );
-                    p.signals
-                        .io
-                        .proc_view
-                        .replace_resources(p.linux.vfs.proc_resources());
-                    p.cpu.set_syscall_result(result.unwrap_or_else(error));
-                    p.trace.record(p.cpu.syscall_result());
-                    p.state = State::Ready;
-                    return true;
-                }
+            if let Some((state, result)) = wait.run() {
+                p.linux.vfs.adopt_task_namespaces(state);
+                p.signals.io.credentials().publish_pidfd_resources(
+                    &p.linux.vfs.credentials,
+                    &p.linux.vfs.shared_files(),
+                    p.linux.vfs.dumpable_state(),
+                    p.linux.vfs.pidfd_namespace_source(),
+                );
+                p.signals
+                    .io
+                    .proc_view
+                    .replace_resources(p.linux.vfs.proc_resources());
+                p.cpu.set_syscall_result(result.unwrap_or_else(error));
+                p.trace.record(p.cpu.syscall_result());
+                p.state = State::Ready;
+                return true;
             }
             return false;
         }
