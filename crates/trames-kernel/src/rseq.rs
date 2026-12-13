@@ -24,18 +24,7 @@ pub use hosted::{ResumeError, ResumeProgress, Rseq};
 #[cfg(all(test, feature = "hosted"))]
 mod tests;
 
-/// A failed fragment can suspend with an owned page dependency, or fail
-/// permanently. The deployment applies its original ABI and access rules.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure<F> {
-    Page(F),
-    Error(u32),
-}
-pub trait UserMemory {
-    type Fault;
-    fn load(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Failure<Self::Fault>>;
-    fn store(&mut self, address: u64, bytes: &[u8]) -> Result<(), Failure<Self::Fault>>;
-}
+pub use crate::user_access::{Failure, UserMemory};
 
 /// Aligned TLS fields are independent scalar stores. The next index is
 /// advanced only after success and survives suspension without a write log.

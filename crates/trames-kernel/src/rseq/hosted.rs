@@ -2,7 +2,7 @@
 //! Adapt the original faultable memory view without adding access policy.
 use super::*;
 pub use crate::user_copy::CopyError as ResumeError;
-use trames_memory::{CpuMemory, MemoryError, PageFault};
+use trames_memory::{CpuMemory, PageFault};
 use trames_vfs::Errno;
 pub type Rseq = RseqFor<crate::sync::Hosted>;
 pub enum ResumeProgress {
@@ -11,23 +11,7 @@ pub enum ResumeProgress {
     Error { error: Errno, pc: u64 },
 }
 
-const _: () = assert!(trames_memory::PAGE_SIZE == resume::PAGE_SIZE);
-struct View<'a, M>(&'a mut M);
-fn access(error: MemoryError) -> Failure<PageFault> {
-    match error {
-        MemoryError::Pending(fault) => Failure::Page(fault),
-        _ => Failure::Error(14),
-    }
-}
-impl<M: CpuMemory> UserMemory for View<'_, M> {
-    type Fault = PageFault;
-    fn load(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Failure<PageFault>> {
-        self.0.read(address, bytes).map_err(access)
-    }
-    fn store(&mut self, address: u64, bytes: &[u8]) -> Result<(), Failure<PageFault>> {
-        self.0.write(address, bytes).map_err(access)
-    }
-}
+use crate::user_access::View;
 fn convert(error: Failure<PageFault>) -> ResumeError {
     match error {
         Failure::Page(fault) => ResumeError::Page(fault),

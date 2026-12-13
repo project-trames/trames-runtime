@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 const CREATE: u32 = 0x40;
 const EXCLUSIVE: u32 = 0x80;
-pub const DEFAULT_BYTES: u64 = 819_200;
+pub use trames_kernel_files::limits::MESSAGE_QUEUE_BYTES as DEFAULT_BYTES;
 // The real UID's reservation survives unlink and is shared across IPC namespaces.
 // Linux accounts for the ARM64 msg_msg and priority tree headers as well as payload.
 #[derive(Default)]

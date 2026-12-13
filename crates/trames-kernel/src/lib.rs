@@ -12,6 +12,7 @@ pub use trames_kernel_files::credentials;
 pub mod futex;
 pub mod identity;
 pub mod lifecycle;
+pub mod limits;
 pub mod placement;
 pub mod preemption;
 pub mod rseq;
@@ -20,6 +21,7 @@ pub mod signal;
 pub mod sync;
 pub mod task;
 pub mod timers;
+pub mod user_access;
 
 #[cfg(not(feature = "guest-amd64"))]
 pub type GuestAbi = trames_execution::Aarch64Abi;
@@ -31,8 +33,6 @@ pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::Sta
 pub mod children;
 #[cfg(feature = "hosted")]
 pub mod family;
-#[cfg(feature = "hosted")]
-pub mod limits;
 #[cfg(feature = "hosted")]
 pub mod perf;
 #[cfg(feature = "hosted")]

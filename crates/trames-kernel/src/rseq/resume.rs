@@ -2,7 +2,7 @@
 //! One accepted notify-resume. Preserve completed input fragments, the PC
 //! after fixup, and the exact output cursor across backing-page waits.
 use super::*;
-pub(super) const PAGE_SIZE: u64 = 4096;
+use crate::user_access::Cursor;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -27,7 +27,7 @@ pub struct Resume {
     cpu: u32,
     step: Step,
     input: [u8; 32],
-    copied: u8,
+    copied: Cursor,
     ids: Ids,
 }
 impl Resume {
@@ -42,14 +42,7 @@ impl Resume {
         memory: &mut M,
         address: u64,
     ) -> Result<[u8; N], Failure<M::Fault>> {
-        while (self.copied as usize) < N {
-            let start = self.copied as usize;
-            let at = address + start as u64;
-            let end = N.min(start + (PAGE_SIZE - at % PAGE_SIZE) as usize);
-            memory.load(at, &mut self.input[start..end])?;
-            self.copied = end as u8;
-        }
-        self.copied = 0;
+        self.copied.load(memory, address, &mut self.input[..N])?;
         Ok(self.input[..N].try_into().unwrap())
     }
 
@@ -161,7 +154,7 @@ impl<P: ShortLocks> RseqFor<P> {
             interrupted: events & (PREEMPT | SIGNAL | MIGRATE) != 0,
             step: Step::Pointer,
             input: [0; 32],
-            copied: 0,
+            copied: Cursor::default(),
             ids: Ids::default(),
         })
     }

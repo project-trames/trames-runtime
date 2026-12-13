@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Fixed-size user transfers. A completed page fragment is never repeated.
+//! Only the byte cursor and owned data survive suspension.
+const PAGE_SIZE: u64 = 4096;
+
+/// A failed fragment can suspend with an owned page dependency, or fail
+/// permanently. The deployment applies its original ABI and access rules.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure<F> {
+    Page(F),
+    Error(u32),
+}
+pub trait UserMemory {
+    type Fault;
+    fn load(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Failure<Self::Fault>>;
+    fn store(&mut self, address: u64, bytes: &[u8]) -> Result<(), Failure<Self::Fault>>;
+}
+
+/// For short structures of at most 255 bytes. Use the same address and
+/// owned buffer on retry. The cursor resets after a successful transfer.
+#[derive(Default)]
+pub(crate) struct Cursor(u8);
+impl Cursor {
+    fn transfer<F>(
+        &mut self,
+        address: u64,
+        len: usize,
+        mut part: impl FnMut(u64, core::ops::Range<usize>) -> Result<(), Failure<F>>,
+    ) -> Result<(), Failure<F>> {
+        assert!(len <= u8::MAX as usize);
+        while (self.0 as usize) < len {
+            let start = self.0 as usize;
+            let at = address
+                .checked_add(start as u64)
+                .ok_or(Failure::Error(14))?;
+            let end = len.min(start + (PAGE_SIZE - at % PAGE_SIZE) as usize);
+            part(at, start..end)?;
+            self.0 = end as u8;
+        }
+        self.0 = 0;
+        Ok(())
+    }
+    pub(crate) fn load<M: UserMemory>(
+        &mut self,
+        memory: &mut M,
+        address: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), Failure<M::Fault>> {
+        self.transfer(address, bytes.len(), |at, range| {
+            memory.load(at, &mut bytes[range])
+        })
+    }
+    pub(crate) fn store<M: UserMemory>(
+        &mut self,
+        memory: &mut M,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), Failure<M::Fault>> {
+        self.transfer(address, bytes.len(), |at, range| {
+            memory.store(at, &bytes[range])
+        })
+    }
+}
+#[cfg(feature = "hosted")]
+pub(crate) use hosted::View;
+#[cfg(feature = "hosted")]
+mod hosted {
+    use super::*;
+    use trames_memory::{CpuMemory, MemoryError, PageFault};
+    const _: () = assert!(trames_memory::PAGE_SIZE == PAGE_SIZE);
+    pub(crate) struct View<'a, M>(pub(crate) &'a mut M);
+    fn access(error: MemoryError) -> Failure<PageFault> {
+        match error {
+            MemoryError::Pending(fault) => Failure::Page(fault),
+            _ => Failure::Error(14),
+        }
+    }
+    impl<M: CpuMemory> UserMemory for View<'_, M> {
+        type Fault = PageFault;
+        fn load(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Failure<PageFault>> {
+            self.0.read(address, bytes).map_err(access)
+        }
+        fn store(&mut self, address: u64, bytes: &[u8]) -> Result<(), Failure<PageFault>> {
+            self.0.write(address, bytes).map_err(access)
+        }
+    }
+}
