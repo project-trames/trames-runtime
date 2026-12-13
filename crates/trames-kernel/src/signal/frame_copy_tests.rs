@@ -8,7 +8,7 @@ use trames_memory::{Access, Memory, MemoryError, PageWait, Permissions, PAGE_SIZ
 pub(crate) struct Faults {
     pub(crate) memory: Memory,
     blocked: u64,
-    cancel_on_copy: Option<Arc<IoTask>>,
+    pub(crate) on_copy: Option<Box<dyn Fn(u64)>>,
     pub(crate) wait: Arc<PageWait>,
 }
 impl Faults {
@@ -18,13 +18,13 @@ impl Faults {
         Self {
             memory,
             blocked,
-            cancel_on_copy: None,
+            on_copy: None,
             wait: Arc::default(),
         }
     }
     fn check_fault(&self, address: u64, size: usize) -> Result<(), MemoryError> {
-        if let Some(task) = &self.cancel_on_copy {
-            task.discard_frame();
+        if let Some(callback) = &self.on_copy {
+            callback(address);
         }
         if address < self.blocked + PAGE_SIZE
             && address.saturating_add(size as u64) > self.blocked
@@ -391,7 +391,8 @@ fn rseq_user_memory_can_withdraw_a_frame_during_a_repeated_page_wait() {
         ))
     ));
     assert!(task.has_pending_frame());
-    memory.cancel_on_copy = Some(task.clone());
+    let cancel = task.clone();
+    memory.on_copy = Some(Box::new(move |_| cancel.discard_frame()));
     assert!(task.resume_frame(&mut memory).is_none());
     assert!(!task.has_pending_frame());
     memory.wait.finish();

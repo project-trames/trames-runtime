@@ -50,7 +50,7 @@ pub(super) fn read_regset(
 }
 
 pub(super) fn write_regset(
-    cpu: &trames_execution::Aarch64State,
+    mut state: trames_execution::Aarch64State,
     kind: u64,
     iov: u64,
     memory: &mut impl trames_memory::CpuMemory,
@@ -68,29 +68,29 @@ pub(super) fn write_regset(
         return Err(Errno(22));
     }
     let len = requested.min(size) as usize;
-    let mut state = cpu.clone();
     let mut bytes = [0; 528];
     // Partial regsets preserve the bytes beyond the supplied prefix.
     if kind == 1 {
         for (dst, word) in bytes
             .chunks_exact_mut(8)
             .zip(
-                cpu.registers
+                state
+                    .registers
                     .iter()
                     .copied()
-                    .chain([cpu.sp, cpu.pc, cpu.nzcv as u64]),
+                    .chain([state.sp, state.pc, state.nzcv as u64]),
             )
         {
             dst.copy_from_slice(&word.to_le_bytes());
         }
     } else if kind == 0x401 {
-        bytes[..8].copy_from_slice(&cpu.tpidr_el0.to_le_bytes());
+        bytes[..8].copy_from_slice(&state.tpidr_el0.to_le_bytes());
     } else {
-        for (dst, vector) in bytes.chunks_exact_mut(16).zip(cpu.vectors) {
+        for (dst, vector) in bytes.chunks_exact_mut(16).zip(state.vectors) {
             dst.copy_from_slice(&vector.to_le_bytes());
         }
-        bytes[512..516].copy_from_slice(&cpu.fpsr.to_le_bytes());
-        bytes[516..520].copy_from_slice(&cpu.fpcr.to_le_bytes());
+        bytes[512..516].copy_from_slice(&state.fpsr.to_le_bytes());
+        bytes[516..520].copy_from_slice(&state.fpcr.to_le_bytes());
     }
     if len != 0 {
         memory

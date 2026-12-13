@@ -78,6 +78,22 @@ pub(super) struct TraceSlot {
     #[cfg(feature = "guest-amd64")]
     skip_syscall: bool,
 }
+impl TraceSlot {
+    // Only the original tracer thread can change a stop. A user copy may
+    // re-enter task control or outlive detach and a subsequent stop. Keeping
+    // the Arc alive prevents address reuse even for an identical wait status.
+    fn at_stop(&mut self, expected: &Arc<TraceStop>) -> Result<&mut Relationship, Errno> {
+        self.relationship
+            .as_mut()
+            .filter(|rel| {
+                rel.stop
+                    .as_ref()
+                    .is_some_and(|stop| Arc::ptr_eq(stop, expected))
+            })
+            .ok_or(Errno(3))
+    }
+}
+
 struct Relationship {
     cpu_override: Option<crate::GuestState>,
     signal_override: Option<RetainedInfo>,
@@ -1267,32 +1283,34 @@ impl IoRoutes {
                         drop(slot);
                         return registers::legacy_read(&cpu, request, addr, options, memory);
                     }
-                    #[cfg(feature = "guest-amd64")]
-                    6 | 13 => {
-                        let mut cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
-                        let result =
-                            registers::legacy_write(&mut cpu, request, addr, options, memory);
-                        rel.cpu_override = Some(cpu);
-                        result?;
-                        return Ok(0);
-                    }
                     PTRACE_SETREGSET => {
-                        let cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu);
+                        let cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
+                        drop(slot);
                         #[cfg(not(feature = "guest-amd64"))]
                         {
-                            rel.cpu_override =
-                                Some(registers::write_regset(cpu, addr, options, memory)?);
+                            let changed = registers::write_regset(cpu, addr, options, memory)?;
+                            lock.lock().unwrap().at_stop(&stop)?.cpu_override = Some(changed);
                         }
                         #[cfg(feature = "guest-amd64")]
                         {
-                            let mut changed = cpu.clone();
+                            let mut changed = cpu;
                             let result =
                                 registers::write_regset(&mut changed, addr, options, memory);
-                            // Native x86 genregs_set retains earlier words on a
-                            // later invalid register or input/output copy fault.
-                            rel.cpu_override = Some(changed);
+                            // Native x86 retains accepted words on a later validation
+                            // or copy fault, but only for the original trace stop.
+                            lock.lock().unwrap().at_stop(&stop)?.cpu_override = Some(changed);
                             result?;
                         }
+                        return Ok(0);
+                    }
+                    #[cfg(feature = "guest-amd64")]
+                    6 | 13 => {
+                        let mut cpu = rel.cpu_override.as_ref().unwrap_or(&stop.cpu).clone();
+                        drop(slot);
+                        let result =
+                            registers::legacy_write(&mut cpu, request, addr, options, memory);
+                        lock.lock().unwrap().at_stop(&stop)?.cpu_override = Some(cpu);
+                        result?;
                         return Ok(0);
                     }
                     PTRACE_GETREGSET => {
@@ -1362,13 +1380,15 @@ impl IoRoutes {
                         if stop.group_stop.is_some() {
                             return Err(Errno(22));
                         }
+                        drop(slot);
                         let bytes = memory.read_array::<128>(options).map_err(|_| Errno(14))?;
                         let user: [u8; 48] = bytes[..48].try_into().unwrap();
-                        rel.signal_override = Some(RetainedInfo::unretained(Info {
+                        let override_info = RetainedInfo::unretained(Info {
                             code: i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
                             user: Some(user),
                             ..Default::default()
-                        }));
+                        });
+                        lock.lock().unwrap().at_stop(&stop)?.signal_override = Some(override_info);
                         return Ok(0);
                     }
                     PTRACE_KILL => {
@@ -1394,9 +1414,12 @@ impl IoRoutes {
                         if addr != 8 {
                             return Err(Errno(22));
                         }
+                        drop(slot);
                         let mask = u64::from_le_bytes(
                             memory.read_array::<8>(options).map_err(|_| Errno(14))?,
                         );
+                        let mut slot = lock.lock().unwrap();
+                        slot.at_stop(&stop)?;
                         let mut context = target.context.lock().unwrap();
                         context.trace_mask(mask);
                         target.publish_mask(context.mask);
@@ -1626,6 +1649,113 @@ mod tests {
     }
 
     #[test]
+    fn trace_writes_release_the_slot_and_reject_a_replacement_stop() {
+        use crate::signal::frame_copy_tests::Faults;
+        for (op, addr, trigger) in [
+            (PTRACE_SETSIGMASK, 8, 0x1000),
+            (PTRACE_SETSIGINFO, 0, 0x1000),
+            (PTRACE_SETREGSET, 1, 0x1100),
+            (PTRACE_SETREGSET, 1, 0x1008),
+            #[cfg(feature = "guest-amd64")]
+            (13, 0, 0x1000),
+        ] {
+            let (routes, tracer, task, _children, _parentage) = seized_pair();
+            let routes = Arc::new(routes);
+            let mut memory = Faults::new(0x3000);
+            memory
+                .memory
+                .write_array(0x1000, 0x1100u64.to_le_bytes())
+                .unwrap();
+            memory
+                .memory
+                .write_array(0x1008, 8u64.to_le_bytes())
+                .unwrap();
+            memory
+                .memory
+                .write_array(0x1100, 123u64.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                routes.ptrace(&tracer, [PTRACE_INTERRUPT, 43, 0, 0, 0, 0], &mut memory),
+                Ok(0)
+            );
+            assert!(task.trace_control_point(Default::default));
+            let mask = task.mask();
+            memory.on_copy = Some(Box::new({
+                let routes = routes.clone();
+                let tracer = tracer.clone();
+                let task = task.clone();
+                let fired = std::cell::Cell::new(false);
+                move |at| {
+                    assert!(
+                        task.trace.get().unwrap().try_lock().is_ok(),
+                        "trace slot held across user access, op={op} at={at:#x}"
+                    );
+                    if at != trigger || fired.replace(true) {
+                        return;
+                    }
+                    let mut other = trames_memory::Memory::default();
+                    for request in [PTRACE_CONT, PTRACE_INTERRUPT] {
+                        assert_eq!(
+                            routes.ptrace(&tracer, [request, 43, 0, 0, 0, 0], &mut other),
+                            Ok(0)
+                        );
+                    }
+                    assert!(task.trace_control_point(Default::default));
+                }
+            }));
+            assert_eq!(
+                routes.ptrace(&tracer, [op, 43, addr, 0x1000, 0, 0], &mut memory),
+                Err(Errno(3)),
+                "op={op} trigger={trigger:#x}"
+            );
+            let slot = task.trace.get().unwrap().lock().unwrap();
+            let rel = slot.relationship.as_ref().unwrap();
+            assert_eq!(rel.stop.as_ref().unwrap().status, 0x8005);
+            assert!(rel.cpu_override.is_none());
+            assert!(rel.signal_override.is_none());
+            assert_eq!(task.mask(), mask);
+        }
+    }
+
+    #[test]
+    fn regset_late_read_fault_retains_only_the_abi_accepted_prefix() {
+        use crate::signal::frame_copy_tests::Faults;
+        let (routes, tracer, task, _children, _parentage) = seized_pair();
+        let mut memory = Faults::new(0x2000);
+        memory
+            .memory
+            .write_array(0x1000, 0x1ff8u64.to_le_bytes())
+            .unwrap();
+        memory
+            .memory
+            .write_array(0x1008, 16u64.to_le_bytes())
+            .unwrap();
+        memory
+            .memory
+            .write_array(0x1ff8, 123u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            routes.ptrace(&tracer, [PTRACE_INTERRUPT, 43, 0, 0, 0, 0], &mut memory),
+            Ok(0)
+        );
+        assert!(task.trace_control_point(Default::default));
+        assert_eq!(
+            routes.ptrace(
+                &tracer,
+                [PTRACE_SETREGSET, 43, 1, 0x1000, 0, 0],
+                &mut memory
+            ),
+            Err(Errno(14))
+        );
+        let slot = task.trace.get().unwrap().lock().unwrap();
+        let changed = slot.relationship.as_ref().unwrap().cpu_override.as_ref();
+        #[cfg(not(feature = "guest-amd64"))]
+        assert!(changed.is_none());
+        #[cfg(feature = "guest-amd64")]
+        assert_eq!(changed.unwrap().regs.r15, 123);
+    }
+
+    #[test]
     fn continuing_an_observed_stop_cannot_bypass_a_later_group_stop() {
         for repeat in [false, true] {
             let (routes, tracer, task, _children, _parentage) = seized_pair();
@@ -1798,7 +1928,7 @@ mod tests {
             ..Default::default()
         };
         cpu.registers[1] = 456;
-        let changed = write_regset(&cpu, 1, 0x1000, &mut memory).unwrap();
+        let changed = write_regset(cpu.clone(), 1, 0x1000, &mut memory).unwrap();
         assert_eq!(changed.registers[..2], [123, 456]);
         assert_eq!(
             (changed.tpidr_el0, changed.pc, changed.sp),
@@ -1806,9 +1936,15 @@ mod tests {
         );
         memory.write_array(0x1008, 272u64.to_le_bytes()).unwrap();
         memory.write_array(0x1208, 5u64.to_le_bytes()).unwrap();
-        assert_eq!(write_regset(&cpu, 1, 0x1000, &mut memory), Err(Errno(22)));
+        assert_eq!(
+            write_regset(cpu.clone(), 1, 0x1000, &mut memory),
+            Err(Errno(22))
+        );
         memory.write_array(0x1008, 7u64.to_le_bytes()).unwrap();
-        assert_eq!(write_regset(&cpu, 1, 0x1000, &mut memory), Err(Errno(22)));
+        assert_eq!(
+            write_regset(cpu.clone(), 1, 0x1000, &mut memory),
+            Err(Errno(22))
+        );
         memory.write_array(0x1008, 528u64.to_le_bytes()).unwrap();
         memory
             .write_array(0x1300, 0x0800009fu32.to_le_bytes())
@@ -1816,7 +1952,7 @@ mod tests {
         memory
             .write_array(0x1304, 0x03c02007u32.to_le_bytes())
             .unwrap();
-        let changed = write_regset(&cpu, 2, 0x1000, &mut memory).unwrap();
+        let changed = write_regset(cpu.clone(), 2, 0x1000, &mut memory).unwrap();
         assert_eq!(changed.fpsr, 0x0800009f);
         assert_eq!(changed.fpcr, 0x03c02007); // rounding, DN/FZ, EBF16 and AFP
     }
