@@ -2,7 +2,9 @@
 //! Guest user namespaces. Kernel-facing identities stay global; only ABI edges
 //! translate them. The initial namespace requires no map lookup.
 use super::*;
+pub(super) use mapping::{IdMapping, MapKind};
 use std::sync::{Mutex, OnceLock};
+use task_credentials::namespace as mapping;
 pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 const INITIAL: u64 = 0xefff_fffd;
 static NEXT: AtomicU64 = AtomicU64::new(0xb000_0000);
@@ -49,12 +51,7 @@ pub(super) struct UserSpace {
     key_sessions: OnceLock<crate::keyrings::UserSessions>,
     overflow: Arc<OverflowIds>,
     id: u64,
-    parent: UserNamespace,
-    owner: u32,
-    depth: u32,
-    creator_setfcap: bool,
-    maps: [OnceLock<Vec<Extent>>; 2],
-    policy: Mutex<bool>,
+    layer: mapping::Layer<UserNamespace>,
     limits: Arc<UserNamespaceLimits>,
     // From the immediate parent to the initial namespace, under each creator's UID.
     charges: Vec<NamespaceCharge>,
@@ -109,33 +106,9 @@ impl Drop for NamespaceCharge {
         }
     }
 }
-#[derive(Clone, Copy)]
-struct Extent {
-    first: u32,
-    lower: u32,
-    count: u32,
-}
-/// A mount takes a copy, including an empty map. Later uid_map/gid_map writes
-/// to the namespace cannot change the already accepted mount translation.
-pub(super) struct IdMapping([Vec<Extent>; 2]);
-impl IdMapping {
-    pub(super) fn down(&self, group: bool, id: u32) -> Option<u32> {
-        if id == u32::MAX {
-            return None;
-        }
-        let e = self.0[usize::from(group)]
-            .iter()
-            .find(|e| id >= e.first && id - e.first < e.count)?;
-        Some(e.lower + (id - e.first))
-    }
-    pub(super) fn up(&self, group: bool, id: u32) -> Option<u32> {
-        if id == u32::MAX {
-            return None;
-        }
-        let e = self.0[usize::from(group)]
-            .iter()
-            .find(|e| id >= e.lower && id - e.lower < e.count)?;
-        Some(e.first + (id - e.lower))
+impl mapping::Hierarchy for UserNamespace {
+    fn layer(&self) -> Option<&mapping::Layer<Self>> {
+        self.child().map(|ns| &ns.layer)
     }
 }
 impl std::fmt::Debug for UserNamespace {
@@ -155,21 +128,7 @@ impl PartialEq for UserNamespace {
 impl Eq for UserNamespace {}
 impl UserNamespace {
     pub(super) fn idmapping(&self) -> IdMapping {
-        let groups = [false, true].map(|group| {
-            self.child()
-                .and_then(|ns| ns.maps[usize::from(group)].get())
-                .into_iter()
-                .flatten()
-                .map(|e| Extent {
-                    first: e.first,
-                    lower: self
-                        .global_range(group, e.first, e.count)
-                        .expect("published namespace range remains mapped"),
-                    count: e.count,
-                })
-                .collect()
-        });
-        IdMapping(groups)
+        IdMapping::snapshot(self)
     }
     fn child(&self) -> Option<&Arc<UserSpace>> {
         match &self.0 {
@@ -197,42 +156,24 @@ impl UserNamespace {
         self.child().map_or(INITIAL, |n| n.id)
     }
     pub fn parent(&self) -> Option<Self> {
-        self.child().map(|n| n.parent.clone())
+        self.child().map(|n| n.layer.parent().clone())
     }
     pub fn owner(&self) -> Option<u32> {
-        self.child().map(|n| n.owner)
+        self.child().map(|n| n.layer.owner())
     }
     pub fn contains(&self, target: &Self) -> bool {
-        let mut at = target.clone();
-        loop {
-            if at == *self {
-                return true;
-            }
-            let Some(parent) = at.parent() else {
-                return false;
-            };
-            at = parent;
-        }
+        mapping::contains(self, target)
     }
     fn create(credentials: &Credentials, limits: &Arc<UserNamespaceLimits>) -> Result<Self> {
-        let parent = credentials.user_namespace.clone();
-        let depth = parent.child().map_or(1, |n| n.depth + 1);
-        if depth > 32 {
-            return Err(Errno(28));
-        }
-        if parent.from_global(false, credentials.euid).is_none()
-            || parent.from_global(true, credentials.egid).is_none()
-        {
-            return Err(Errno(1));
-        }
-        let mut charges = Vec::with_capacity(depth as usize);
+        let layer = mapping::Layer::<Self>::child(credentials).map_err(Errno)?;
+        let parent = layer.parent();
+        let mut charges = Vec::with_capacity(layer.depth() as usize);
         charges.push(limits.charge(credentials.euid)?);
         if let Some(parent) = parent.child() {
             for ancestor in &parent.charges {
                 charges.push(ancestor.limits.charge(ancestor.uid)?);
             }
         }
-        let allowed = parent.groups_policy();
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Errno(28))?;
@@ -240,57 +181,16 @@ impl UserNamespace {
             key_sessions: OnceLock::new(),
             overflow: parent.overflow().clone(),
             id,
-            parent,
-            owner: credentials.euid,
-            depth,
-            creator_setfcap: credentials.has_local_cap(31),
-            maps: Default::default(),
-            policy: Mutex::new(allowed),
+            layer,
             limits: Arc::new(UserNamespaceLimits::new(i32::MAX as u32)),
             charges,
         }))))
     }
     pub fn to_global(&self, group: bool, id: u32) -> Option<u32> {
-        if id == u32::MAX {
-            return None;
-        }
-        let Some(ns) = self.child() else {
-            return Some(id);
-        };
-        let map = ns.maps[usize::from(group)].get()?;
-        let e = map
-            .iter()
-            .find(|e| id >= e.first && id - e.first < e.count)?;
-        ns.parent.to_global(group, e.lower + (id - e.first))
-    }
-    fn global_range(&self, group: bool, first: u32, count: u32) -> Option<u32> {
-        let end = first.checked_add(count.checked_sub(1)?)?;
-        if end == u32::MAX {
-            return None;
-        }
-        let Some(ns) = self.child() else {
-            return Some(first);
-        };
-        let e = ns.maps[usize::from(group)]
-            .get()?
-            .iter()
-            .find(|e| first >= e.first && end - e.first < e.count)?;
-        ns.parent
-            .global_range(group, e.lower + (first - e.first), count)
+        mapping::global(self, group, id)
     }
     pub fn from_global(&self, group: bool, id: u32) -> Option<u32> {
-        if id == u32::MAX {
-            return None;
-        }
-        let Some(ns) = self.child() else {
-            return Some(id);
-        };
-        let lower = ns.parent.from_global(group, id)?;
-        let e = ns.maps[usize::from(group)]
-            .get()?
-            .iter()
-            .find(|e| lower >= e.lower && lower - e.lower < e.count)?;
-        Some(e.first + (lower - e.lower))
+        mapping::local(self, group, id)
     }
     pub fn visible(&self, group: bool, id: u32) -> u32 {
         self.from_global(group, id)
@@ -306,27 +206,13 @@ impl UserNamespace {
         bytes
     }
     pub fn groups_policy(&self) -> bool {
-        self.child().is_none_or(|n| *n.policy.lock().unwrap())
+        mapping::groups_policy(self)
     }
     pub fn may_setgroups(&self) -> bool {
-        self.child()
-            .is_none_or(|n| n.maps[1].get().is_some() && *n.policy.lock().unwrap())
+        mapping::may_setgroups(self)
     }
     pub fn capable(&self, caller: &Credentials, cap: u32) -> bool {
-        if self == &caller.user_namespace {
-            return caller.has_local_cap(cap);
-        }
-        let mut at = self.clone();
-        while let Some(ns) = at.child() {
-            if ns.parent == caller.user_namespace && ns.owner == caller.euid {
-                return true;
-            }
-            at = ns.parent.clone();
-            if at == caller.user_namespace {
-                return caller.has_local_cap(cap);
-            }
-        }
-        false
+        mapping::capable(self, caller, cap)
     }
     pub(super) fn weak(&self) -> WeakUserNamespace {
         match &self.0 {
@@ -347,37 +233,6 @@ impl UserNamespace {
             WeakUserNamespace::Unspecified => Ok(Self::default()),
         }
     }
-    fn map_text(&self, group: bool, observer: &Self) -> Vec<u8> {
-        let Some(ns) = self.child() else {
-            return format!(
-                "{:10} {:10} 4294967295\n",
-                0,
-                observer.from_global(group, 0).unwrap_or(u32::MAX)
-            )
-            .into_bytes();
-        };
-        let mut bytes = String::new();
-        if let Some(map) = ns.maps[usize::from(group)].get() {
-            for e in map {
-                let lower = if observer == self {
-                    e.lower
-                } else {
-                    ns.parent
-                        .to_global(group, e.lower)
-                        .and_then(|id| observer.from_global(group, id))
-                        .unwrap_or(u32::MAX)
-                };
-                bytes.push_str(&format!("{:10} {:10} {:10}\n", e.first, lower, e.count));
-            }
-        }
-        bytes.into_bytes()
-    }
-}
-#[derive(Clone, Copy)]
-pub(super) enum MapKind {
-    Uid,
-    Gid,
-    Groups,
 }
 pub(super) struct MapFile {
     namespace: UserNamespace,
@@ -393,138 +248,28 @@ impl MapFile {
         }
     }
     pub fn authorized(&self, c: &Credentials) -> bool {
-        c.euid == self.namespace.owner().unwrap_or(0)
-            || self.namespace.capable(c, capabilities::SYS_ADMIN)
+        mapping::authorized(&self.namespace, c)
     }
     pub fn reopen(&self, opener: &Credentials) -> Self {
         Self::new(self.namespace.clone(), opener.clone(), self.kind)
     }
     pub fn read(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
-        let bytes = match self.kind {
-            MapKind::Groups => {
-                if self.namespace.groups_policy() {
-                    b"allow\n".to_vec()
-                } else {
-                    b"deny\n".to_vec()
-                }
-            }
-            MapKind::Uid | MapKind::Gid => self.namespace.map_text(
-                matches!(self.kind, MapKind::Gid),
-                &self.opener.user_namespace,
-            ),
-        };
+        let bytes = mapping::read(&self.namespace, &self.opener.user_namespace, self.kind);
         let offset = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(bytes.len());
         Ok(bytes[offset..offset + count.min(bytes.len() - offset)].to_vec())
     }
     pub fn write(&self, bytes: &[u8], offset: u64, writer: &Credentials) -> Result<usize> {
-        let ns = self.namespace.child().ok_or(Errno(1))?;
-        if offset != 0 || bytes.len() >= 4096 {
-            return Err(Errno(22));
-        }
-        if self.opener.user_namespace != self.namespace && self.opener.user_namespace != ns.parent {
-            return Err(Errno(1));
-        }
-        if !self.namespace.capable(writer, capabilities::SYS_ADMIN)
-            && matches!(self.kind, MapKind::Groups)
-        {
-            return Err(Errno(1));
-        }
-        let text = std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
-            .map_err(|_| Errno(22))?;
-        let mut allowed = ns.policy.lock().unwrap();
-        if matches!(self.kind, MapKind::Groups) {
-            if bytes.len() >= 8 {
-                return Err(Errno(22));
-            }
-            match text.trim_end() {
-                "allow" if *allowed => {}
-                "deny" if ns.maps[1].get().is_none() => *allowed = false,
-                "allow" | "deny" => return Err(Errno(1)),
-                _ => return Err(Errno(22)),
-            }
-            return Ok(bytes.len());
-        }
-        let group = matches!(self.kind, MapKind::Gid);
-        let cap = if group {
-            capabilities::SETGID
-        } else {
-            capabilities::SETUID
-        };
-        if ns.maps[usize::from(group)].get().is_some()
-            || !self.namespace.capable(writer, cap)
-            || !self.namespace.capable(&self.opener, cap)
-        {
-            return Err(Errno(1));
-        }
-        let mut map = Vec::new();
-        for line in text.lines() {
-            let values = line
-                .split_ascii_whitespace()
-                .map(str::parse::<u32>)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| Errno(22))?;
-            if values.len() != 3
-                || values[2] == 0
-                || values[0]
-                    .checked_add(values[2] - 1)
-                    .is_none_or(|end| end == u32::MAX)
-                || values[1]
-                    .checked_add(values[2] - 1)
-                    .is_none_or(|end| end == u32::MAX)
-                || map.len() == 340
-            {
-                return Err(Errno(22));
-            }
-            let e = Extent {
-                first: values[0],
-                lower: values[1],
-                count: values[2],
-            };
-            if map.iter().any(|old: &Extent| {
-                (u64::from(e.first) < u64::from(old.first) + u64::from(old.count)
-                    && u64::from(old.first) < u64::from(e.first) + u64::from(e.count))
-                    || (u64::from(e.lower) < u64::from(old.lower) + u64::from(old.count)
-                        && u64::from(old.lower) < u64::from(e.lower) + u64::from(e.count))
-            }) {
-                return Err(Errno(22));
-            }
-            ns.parent
-                .global_range(group, e.lower, e.count)
-                .ok_or(Errno(1))?;
-            map.push(e);
-        }
-        if map.is_empty() {
-            return Err(Errno(22));
-        }
-        let privileged = ns.parent.capable(writer, cap) && ns.parent.capable(&self.opener, cap);
-        let own = if group {
-            self.opener.egid
-        } else {
-            self.opener.euid
-        };
-        if !privileged
-            && !(map.len() == 1
-                && map[0].count == 1
-                && self.opener.euid == ns.owner
-                && ns.parent.to_global(group, map[0].lower) == Some(own)
-                && (!group || !*allowed))
-        {
-            return Err(Errno(1));
-        }
-        if !group && map.iter().any(|e| e.lower == 0) {
-            let root_allowed = if self.opener.user_namespace == self.namespace {
-                ns.creator_setfcap
-            } else {
-                ns.parent.capable(writer, 31) && ns.parent.capable(&self.opener, 31)
-            };
-            if !root_allowed {
-                return Err(Errno(1));
-            }
-        }
-        ns.maps[usize::from(group)].set(map).map_err(|_| Errno(1))?;
-        Ok(bytes.len())
+        mapping::write(
+            &self.namespace,
+            &self.opener,
+            writer,
+            self.kind,
+            bytes,
+            offset,
+        )
+        .map_err(Errno)
     }
 }
 
@@ -749,6 +494,80 @@ mod tests {
         assert_eq!(c.mapped_id(false, 0), Ok(1000));
         assert_eq!(c.mapped_id(false, 1), Err(Errno(22)));
         assert_eq!(write(&c, MapKind::Uid, b"1 1000 1"), Err(Errno(1)));
+    }
+    #[test]
+    fn nested_ids_flatten_once_but_map_reads_use_the_openers_view() {
+        let root = Credentials::default();
+        let parent = child(&root);
+        for kind in [MapKind::Uid, MapKind::Gid] {
+            let f = MapFile::new(parent.user_namespace.clone(), root.clone(), kind);
+            f.write(b"100 0 1\n200 5000 3\n203 5003 1", 0, &root)
+                .unwrap();
+        }
+        let c = child(&parent);
+        let ns = &c.user_namespace;
+        let before = ns.idmapping();
+        let control = MapFile::new(ns.clone(), parent.clone(), MapKind::Uid);
+        // Adjacent global IDs in separate parent extents cannot be joined.
+        assert_eq!(control.write(b"0 201 3", 0, &parent), Err(Errno(1)));
+        assert_eq!(control.read(0, 128).unwrap(), b"");
+        control.write(b"0 201 2", 0, &parent).unwrap();
+        assert_eq!(before.down(false, 0), None);
+        assert_eq!(ns.idmapping().down(false, 1), Some(5002));
+        assert_eq!(ns.to_global(false, 0), Some(5001));
+        assert_eq!(ns.from_global(false, 5002), Some(1));
+        assert_eq!(ns.from_global(false, 5003), None);
+        for observer in [&parent, &c] {
+            assert_eq!(
+                control.reopen(observer).read(0, 128).unwrap(),
+                b"         0        201          2\n"
+            );
+        }
+        let from_root = control.reopen(&root);
+        assert_eq!(
+            from_root.read(0, 128).unwrap(),
+            b"         0       5001          2\n"
+        );
+        assert_eq!(from_root.read(17, 4).unwrap(), b"5001");
+    }
+
+    #[test]
+    fn first_gid_map_and_deny_race_publish_one_complete_policy() {
+        let root = Credentials::default();
+        for _ in 0..32 {
+            let c = child(&root);
+            let ns = &c.user_namespace;
+            let gid = MapFile::new(ns.clone(), root.clone(), MapKind::Gid);
+            let gate = std::sync::Barrier::new(3);
+            let (first, second, deny) = std::thread::scope(|s| {
+                let a = s.spawn(|| {
+                    gate.wait();
+                    gid.write(b"0 4000 2", 0, &root)
+                });
+                let b = s.spawn(|| {
+                    gate.wait();
+                    gid.write(b"0 5000 2", 0, &root)
+                });
+                gate.wait();
+                let deny = write(&c, MapKind::Groups, b"deny");
+                (a.join().unwrap(), b.join().unwrap(), deny)
+            });
+            let base = match (first, second) {
+                (Ok(8), Err(Errno(1))) => 4000,
+                (Err(Errno(1)), Ok(8)) => 5000,
+                other => panic!("both gid_map writes must compete for the same slot: {other:?}"),
+            };
+            assert_eq!(ns.to_global(true, 0), Some(base));
+            assert_eq!(ns.from_global(true, base + 1), Some(1));
+            let allowed = match deny {
+                Ok(4) => false,
+                Err(Errno(1)) => true,
+                other => panic!("unexpected deny result {other:?}"),
+            };
+            assert_eq!(ns.groups_policy(), allowed);
+            assert_eq!(ns.may_setgroups(), allowed);
+            assert_eq!(write(&c, MapKind::Groups, b"deny"), Err(Errno(1)));
+        }
     }
     #[test]
     fn group_mapping_and_setgroups_policy_commit_atomically() {

@@ -333,14 +333,7 @@ impl task_credentials::Namespace for UserNamespace {
         self.may_setgroups()
     }
     fn root_applies(&self, root: u32) -> bool {
-        let mut current = Some(self.clone());
-        while let Some(level) = current {
-            if level.to_global(false, 0) == Some(root) {
-                return true;
-            }
-            current = level.parent();
-        }
-        false
+        task_credentials::namespace::root_applies(self, root)
     }
 }
 

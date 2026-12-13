@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 mod calls;
 pub mod capabilities;
 pub mod file_caps;
+pub mod namespace;
 pub use calls::{
     credential_call, credential_entry, credential_mutation, CredentialResult, Dumpable, UserMemory,
 };
