@@ -33,7 +33,17 @@ mod scheduling_tests;
 pub(super) use delivery::{Delivered, Delivery};
 pub(super) use domains::{Checkpoint, Domain};
 
+trait Activate: Send + Sync {
+    fn cover(&self, mask: u64);
+}
+impl<C: Cpu> Activate for Epoch<C> {
+    fn cover(&self, mask: u64) {
+        let _ = self.start_slot(mask.trailing_zeros() as usize, Some(mask));
+    }
+}
+
 enum ExecutionRequest {
+    Activate(Weak<dyn Activate>, u64),
     Control(Arc<dyn trames_engine::ExecutionInterrupt>),
     Memory(Arc<dyn trames_engine::ExecutionInterrupt>),
 }
@@ -43,6 +53,11 @@ type ExitRequests = Vec<ExecutionRequest>;
 fn dispatch_exits(requests: ExitRequests) {
     for request in requests {
         match request {
+            ExecutionRequest::Activate(epoch, mask) => {
+                if let Some(epoch) = epoch.upgrade() {
+                    epoch.cover(mask);
+                }
+            }
             ExecutionRequest::Control(cpu) => cpu.request_exit(),
             ExecutionRequest::Memory(cpu) => cpu.request_memory_exit(),
         }
@@ -1168,33 +1183,39 @@ impl<C: Cpu> Epoch<C> {
         self.activation_failed.load(Ordering::Relaxed)
     }
     pub fn activate(&self, slot: usize) -> std::io::Result<()> {
-        let mut q = self.queues.lock();
-        self.activate_locked(&mut q, slot)
+        self.start_slot(slot, None)
     }
-    fn activate_locked(&self, q: &mut Queues<C>, slot: usize) -> std::io::Result<()> {
-        // Registration and completion share the queue boundary. Once joining
-        // observes completion, no late starter may extend the active-slot set.
-        if self.control.stopped() {
-            return Ok(());
-        }
+    fn start_slot(&self, slot: usize, demand: Option<u64>) -> std::io::Result<()> {
         let bit = 1u64 << slot;
-        if self.active_slots.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        let skip = || {
+            self.control.stopped()
+                || self.active_slots() & demand.unwrap_or(bit) != 0
+                || (demand.is_some() && self.host_pause.load(Ordering::Relaxed))
+        };
+        if skip() {
             return Ok(());
         }
-        let starter = self.starter.get().expect("bound CPU pool");
-        let epoch = self.me.upgrade().expect("live execution epoch");
-        if let Err(error) = starter.start(slot, epoch) {
-            self.active_slots.fetch_and(!bit, Ordering::Relaxed);
-            self.refresh_ready(q);
+        // Creating a host thread and waiting for its pool slot can block.
+        // Neither operation may hold the runnable queue. Registration still
+        // serializes with join and rechecks any peer admitted in the meantime.
+        let prepared = self.starter.get().expect("bound CPU pool").prepare(slot);
+        let mut q = self.queues.lock();
+        if skip() {
+            return Ok(());
+        }
+        if let Err(error) = prepared
+            .and_then(|worker| worker.start(self.me.upgrade().expect("live execution epoch")))
+        {
             self.activation_failed.store(true, Ordering::Relaxed);
             self.control.close(crate::execution_control::End::Failed);
-            self.notify(q);
+            self.notify(&mut q);
             return Err(error);
         }
-        self.refresh_ready(q);
+        self.active_slots.fetch_or(bit, Ordering::Relaxed);
+        self.refresh_ready(&q);
         Ok(())
     }
-    fn activate_for(&self, q: &mut Queues<C>, mask: u64) {
+    fn activate_for(&self, exits: &mut ExitRequests, mask: u64) {
         if self.control.stopped() || self.host_pause.load(Ordering::Relaxed) {
             return;
         }
@@ -1203,7 +1224,7 @@ impl<C: Cpu> Epoch<C> {
         };
         let mask = mask & ((1u64 << starter.capacity()) - 1);
         if mask != 0 && mask & self.active_slots() == 0 {
-            let _ = self.activate_locked(q, mask.trailing_zeros() as usize);
+            exits.push(ExecutionRequest::Activate(self.me.clone(), mask));
         }
     }
     pub fn bind_timers(self: &Arc<Self>, timers: Arc<trames_kernel::timers::Timers>) {
@@ -1352,7 +1373,7 @@ impl<C: Cpu> Epoch<C> {
             self.wake_traffic[0].fetch_add(1, Ordering::Relaxed);
             self.slot_changed[slot].notify_one();
         }
-        self.activate_for(q, affinity);
+        self.activate_for(exits, affinity);
         q.ready.push_back(job);
         self.refresh_ready(q);
     }
@@ -3061,7 +3082,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         }) {
             let mask = job.affinity();
             initial_slots.release(&mut job.claim);
-            self.activate_for(&mut q, mask);
+            self.activate_for(&mut exits, mask);
             self.refresh_ready(&q);
             self.notify(&mut q);
         }
@@ -3270,6 +3291,27 @@ mod tests {
             epoch.control.end(),
             Some(crate::execution_control::End::Deadlocked)
         );
+    }
+    #[test]
+    fn deferred_slot_request_rechecks_stop_pause_and_existing_coverage() {
+        for ending in 0..3 {
+            let pool = crate::workers::Pool::<Cpu>::new(2);
+            let epoch = Epoch::with_events(Arc::new(Control::new(1000)), pool.events(), true);
+            epoch.bind_starter(pool.starter());
+            let mut requests = Vec::new();
+            epoch.activate_for(&mut requests, 3);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(epoch.active_slots(), 0);
+            match ending {
+                0 => epoch.cancel(),
+                1 => epoch.pause_host(true),
+                _ => epoch.activate(1).unwrap(),
+            }
+            dispatch_exits(requests);
+            assert_eq!(epoch.active_slots(), if ending == 2 { 2 } else { 0 });
+            assert!(!epoch.activation_failed());
+            epoch.cancel();
+        }
     }
     #[test]
     fn ready_affinity_starts_only_the_required_cold_cpu_without_an_owner_request() {

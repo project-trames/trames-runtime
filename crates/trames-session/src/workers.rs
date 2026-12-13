@@ -506,37 +506,38 @@ impl<C: Cpu> Pool<C> {
     }
 }
 
+/// The pool slot is prepared before entering the epoch queue. Publication
+/// keeps the slot locked so shutdown cannot detach a newly assigned worker.
+pub(super) struct Prepared<'a, C: Cpu>(std::sync::MutexGuard<'a, Option<Worker<C>>>);
+impl<C: Cpu> Prepared<'_, C> {
+    pub fn start(mut self, epoch: Arc<crate::run_queue::Epoch<C>>) -> std::io::Result<()> {
+        let worker = self.0.as_mut().expect("prepared CPU");
+        if worker.control.is_some() {
+            return Err(std::io::Error::other("CPU slot already executing"));
+        }
+        worker
+            .send
+            .send(Command::Epoch(epoch.clone()))
+            .map_err(|_| std::io::Error::other("CPU worker disconnected"))?;
+        worker.control = Some(epoch.control.clone());
+        worker.epoch = Some(epoch);
+        Ok(())
+    }
+}
+
 impl<C: Cpu> Starter<C> {
     pub fn capacity(&self) -> usize {
         self.workers.len()
     }
-    pub fn start(
-        &self,
-        index: usize,
-        epoch: Arc<crate::run_queue::Epoch<C>>,
-    ) -> std::io::Result<()> {
-        self.ensure(index)?;
-        let mut slot = self.workers[index].lock().unwrap();
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other("CPU pool closed"));
-        }
-        let worker = slot.as_mut().expect("started CPU");
-        if worker.control.is_some() {
-            return Err(std::io::Error::other("CPU slot already executing"));
-        }
-        worker.control = Some(epoch.control.clone());
-        worker.epoch = Some(epoch.clone());
-        worker
-            .send
-            .send(Command::Epoch(epoch))
-            .map_err(|_| std::io::Error::other("CPU worker disconnected"))
+    pub fn ensure(&self, index: usize) -> std::io::Result<()> {
+        self.prepare(index).map(drop)
     }
     #[rustfmt::skip]
-    pub fn ensure(&self, index: usize) -> std::io::Result<()> {
+    pub fn prepare(&self, index: usize) -> std::io::Result<Prepared<'_, C>> {
         let mut slot = self.workers[index].lock().unwrap();
         if self.closed.load(Ordering::Relaxed) { return Err(std::io::Error::other("CPU pool closed")); }
         if slot.is_some() {
-            return Ok(());
+            return Ok(Prepared(slot));
         }
         let (send, receive) = mpsc::channel::<Command<C>>();
         let done = self.send.clone();
@@ -1588,7 +1589,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
             control: None,
             epoch: None,
         });
-        Ok(())
+        Ok(Prepared(slot))
     }
 }
 
