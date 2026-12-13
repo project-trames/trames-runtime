@@ -2,134 +2,52 @@
 //! Mapping publication and software capability retirement, shared by backends.
 use super::*;
 use parking_lot::{Condvar, Mutex};
-use std::{any::Any, collections::VecDeque, ops::Range};
-
+use std::{any::Any, ops::Range};
+pub(super) use trames_execution::memory::revocation::Actor;
+use trames_execution::memory::revocation::Revocations;
 pub(super) type Owner = Arc<dyn Any + Send + Sync>;
-const HISTORY: usize = 8;
 
 #[derive(Default)]
-struct Journal {
-    actors: Vec<Weak<AtomicU64>>,
-    changes: VecDeque<(u64, Range<u64>)>,
-    retired: VecDeque<(u64, Vec<Owner>)>,
-}
-
-/// A View's acknowledgement covers its software pointers, including dormant
-/// interpreter capabilities. Hardware page-table owners have their separate
-/// architectural flush proof. Neither proof substitutes for the other.
-#[derive(Default)]
-pub(super) struct Publication(Mutex<Journal>, Condvar);
+pub(super) struct Publication(Mutex<Revocations<Owner>>, Condvar);
 
 impl Publication {
-    fn activate(&self, actor: &AtomicU64, epoch: &AtomicU64) {
-        if actor.load(Ordering::Relaxed) != u64::MAX {
-            return;
+    fn activate(&self, actor: &Actor, epoch: &AtomicU64) {
+        if actor.parked() {
+            self.0.lock().activate(actor, epoch);
         }
-        let _journal = self.0.lock();
-        actor.store(epoch.load(Ordering::Acquire), Ordering::Release);
     }
     pub(super) fn covers(&self, users: &Users) -> bool {
         // Read the all-generation count inside membership custody. Registration
         // increments it before insertion; Drop removes membership before its
-        // decrement. A transient clone/drop therefore only causes a decline,
-        // never hides a surviving actor from an older Snapshot generation.
-        self.0
-            .lock()
-            .actors
-            .iter()
-            .filter(|actor| actor.strong_count() != 0)
-            .count()
-            == users.count.load(Ordering::Acquire)
-    }
-    pub(super) fn unregister(&self, actor: &Arc<AtomicU64>) {
-        let weak = Arc::downgrade(actor);
-        self.0
-            .lock()
-            .actors
-            .retain(|current| !current.ptr_eq(&weak));
-    }
-    pub(super) fn register(&self, epoch: &AtomicU64) -> Arc<AtomicU64> {
-        let mut journal = self.0.lock();
-        let actor = Arc::new(AtomicU64::new(epoch.load(Ordering::Acquire)));
-        journal.actors.retain(|actor| actor.strong_count() != 0);
-        journal.actors.push(Arc::downgrade(&actor));
-        actor
-    }
-
-    /// The caller holds the mm's mapping writer, has updated the live index and
-    /// withdrawn hardware PTEs. Old owners remain local until this publication;
-    /// the Release epoch publishes both the index and the bounded history.
-    pub(super) fn publish(&self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<Owner>) -> u64 {
-        let mut journal = self.0.lock();
-        let next = epoch
-            .load(Ordering::Relaxed)
-            .checked_add(1)
-            .expect("mapping epochs exhausted");
-        if journal.changes.len() == HISTORY {
-            journal.changes.pop_front();
-        }
-        journal.changes.push_back((next, range));
-        if !owners.is_empty() {
-            journal.retired.push_back((next, owners));
-        }
-        epoch.store(next, Ordering::Release);
-        next
-    }
-
-    /// None means the bounded history cannot prove every intervening edit (or
-    /// an original joined admission advanced the epoch without a live edit).
-    pub(super) fn since(&self, previous: u64, current: u64) -> Option<Vec<Range<u64>>> {
+        // decrement. A transient clone/drop therefore only causes a decline.
         let journal = self.0.lock();
-        let mut expected = previous.checked_add(1)?;
-        let mut ranges = Vec::new();
-        for (epoch, range) in &journal.changes {
-            if *epoch < expected {
-                continue;
-            }
-            if *epoch > current {
-                break;
-            }
-            if *epoch != expected {
-                return None;
-            }
-            ranges.push(range.clone());
-            expected = expected.checked_add(1)?;
-        }
-        (expected == current.checked_add(1)?).then_some(ranges)
+        journal.members() == users.count.load(Ordering::Acquire)
     }
-
-    pub(super) fn reclaim(&self) {
+    pub(super) fn unregister(&self, actor: &Actor) {
         let mut journal = self.0.lock();
-        let mut oldest = u64::MAX;
-        journal.actors.retain(|actor| {
-            if let Some(actor) = actor.upgrade() {
-                oldest = oldest.min(actor.load(Ordering::Acquire));
-                true
-            } else {
-                false
-            }
-        });
-        let mut released = Vec::new();
-        while journal
-            .retired
-            .front()
-            .is_some_and(|(epoch, _)| *epoch <= oldest)
-        {
-            released.push(journal.retired.pop_front().expect("retirement head"));
-        }
+        journal.unregister(actor);
+        let released = journal.reclaim();
         drop(journal);
         self.1.notify_all();
-        // Allocator/provider destruction must never run under publication custody.
+        drop(released);
+    }
+    pub(super) fn register(&self, epoch: &AtomicU64) -> Actor {
+        self.0.lock().register(epoch)
+    }
+    pub(super) fn publish(&self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<Owner>) -> u64 {
+        self.0.lock().publish(epoch, range, owners)
+    }
+    pub(super) fn since(&self, previous: u64, current: u64) -> Option<Vec<Range<u64>>> {
+        self.0.lock().since(previous, current)
+    }
+    pub(super) fn reclaim(&self) {
+        let released = self.0.lock().reclaim();
+        self.1.notify_all();
         drop(released);
     }
     fn wait(&self, target: u64) {
         let mut journal = self.0.lock();
-        while journal
-            .actors
-            .iter()
-            .filter_map(Weak::upgrade)
-            .any(|actor| actor.load(Ordering::Acquire) < target)
-        {
+        while journal.pending(target) {
             self.1.wait(&mut journal);
         }
     }
@@ -217,7 +135,7 @@ impl View {
         }
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
-        self.mapping_actor.store(u64::MAX, Ordering::Release);
+        self.mapping_actor.park();
         self.snapshot.mapping.reclaim();
     }
     /// End the previous CPU/native access scope and admit the current mapping
@@ -262,7 +180,7 @@ impl View {
             hint.set((u64::MAX, 0));
         }
         self.cached_tlb_epoch = epoch;
-        self.mapping_actor.store(epoch, Ordering::Release);
+        self.mapping_actor.acknowledge(epoch);
         self.snapshot.mapping.reclaim();
     }
 }
@@ -407,6 +325,53 @@ mod tests {
     }
 
     #[test]
+    fn live_discard_replaces_bytes_without_widening_the_writable_cohort() {
+        let base = 0x1000_0000;
+        let len = 2 * 1024 * 1024;
+        let immutable = base + len;
+        let temp = immutable - PAGE_SIZE;
+        let mut memory = Memory::default();
+        memory.map(base, len, Permissions::RW).unwrap();
+        memory.map(immutable, len, Permissions::R).unwrap();
+        memory.prepare_interpreter_mappings().unwrap();
+        let mut a = memory.parallel_view(&mut Registry::default()).unwrap();
+        let mut b = a.clone();
+        // SAFETY: the two idle Views are the entire private execution set.
+        assert!(unsafe { View::try_shared_raw_epoch(&mut [&mut a, &mut b]) });
+        a.write_array(temp, [17; 8]).unwrap();
+        let old = a.frame(temp, Access::Read).unwrap().bytes.clone();
+        for (length, edit) in [
+            (PAGE_SIZE, AnonymousEdit::Protect(Permissions::R)),
+            (2 * PAGE_SIZE, AnonymousEdit::Discard),
+        ] {
+            memory
+                .edit_anonymous_live(temp, length, edit)
+                .unwrap()
+                .unwrap();
+            a.refresh_mappings();
+            b.refresh_mappings();
+        }
+        let fresh = a.frame(temp, Access::Read).unwrap();
+        assert!(!Arc::ptr_eq(&old, &fresh.bytes));
+        assert_eq!(fresh.private_access & PrivateMode::ReadOnly as u8, 0);
+        assert_eq!(a.read_array::<8>(temp).unwrap(), [0; 8]);
+        assert!(a.check(temp, 1, Access::Write).is_err());
+        assert_eq!(b.read_array::<8>(immutable).unwrap(), [0; 8]);
+        assert!(memory
+            .edit_anonymous_live(temp, 2 * PAGE_SIZE, AnonymousEdit::Protect(Permissions::RW))
+            .is_none());
+        memory
+            .edit_anonymous_live(temp, PAGE_SIZE, AnonymousEdit::Protect(Permissions::RW))
+            .unwrap()
+            .unwrap();
+        a.refresh_mappings();
+        b.refresh_mappings();
+        b.write_array(temp, [23; 8]).unwrap();
+        assert_eq!(a.read_array::<8>(temp).unwrap(), [23; 8]);
+        assert!(b.check(immutable, 1, Access::Write).is_err());
+    }
+
+    #[test]
     fn history_requires_contiguous_epochs_and_falls_back_after_eight_edits() {
         let publication = Publication::default();
         let epoch = AtomicU64::new(0);
@@ -435,7 +400,7 @@ mod tests {
         let generation = publication.publish(&epoch, 0..PAGE_SIZE, vec![owner]);
         publication.reclaim();
         assert!(weak.upgrade().is_some());
-        a.store(generation, Ordering::Release);
+        a.acknowledge(generation);
         publication.reclaim();
         assert!(weak.upgrade().is_some());
         drop(b);

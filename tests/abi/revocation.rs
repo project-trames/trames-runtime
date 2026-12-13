@@ -301,8 +301,180 @@ fn concurrent_cow<E: Default>(
     }
 }
 
+// Keep each CPU on its original thread across all mapping changes. Send its
+// View back only after parking the software scope. The barrier starts the
+// controller and admitted accessors together, never imposing a race winner.
+enum Custody<E> {
+    Live,
+    Joined { init: fn(&mut E), verify: fn(&E) },
+}
+
+fn concurrent_revocation<E: Default>(
+    code: &[u8],
+    custody: Custody<E>,
+    prepare: impl Fn(&mut Memory, &mut Registry) -> View,
+    run: impl Fn(&mut E, &mut View, u64, bool) -> Result<u64, MemoryError> + Sync,
+) {
+    use std::{sync::mpsc, time::Duration};
+    use trames_memory::parallel::AnonymousEdit::{self, Discard, Protect, Unmap};
+    const WORKERS: usize = 4;
+    const BASE: u64 = 0x1000_0000;
+    const LEN: u64 = 2 * 1024 * 1024;
+    let mut memory = setup(code, 11);
+    memory.map(BASE, LEN, Permissions::RW).unwrap();
+    let live = matches!(custody, Custody::Live);
+    let custody = &custody;
+    let mut registry = Registry::default();
+    let issuer = prepare(&mut memory, &mut registry);
+    let mut views: Vec<_> = (0..WORKERS).map(|_| Box::new(issuer.clone())).collect();
+    let mut issuer = Some(issuer);
+    let start = Barrier::new(WORKERS + 1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let (send, commands) = mpsc::channel::<(Box<View>, u64, bool)>();
+                let (reply, receive) = mpsc::channel();
+                let (run, start) = (&run, &start);
+                scope.spawn(move || {
+                    let mut engine = E::default();
+                    if let Custody::Joined { init, .. } = custody {
+                        init(&mut engine);
+                    }
+                    while let Ok((mut view, address, store)) = commands.recv() {
+                        view.refresh_mappings();
+                        start.wait();
+                        let result = run(&mut engine, &mut view, address, store);
+                        view.park_mappings();
+                        reply.send((view, result)).unwrap();
+                    }
+                    if let Custody::Joined { verify, .. } = custody {
+                        verify(&engine);
+                    }
+                });
+                (send, receive)
+            })
+            .collect();
+        // Each worker touches a separate word in the same leaf. The product
+        // JIT currently edits at a full join. Require its live attempt to
+        // decline before effects; every other executor must accept it.
+        use Access::{Read, Write};
+        use Expected::*;
+        use Transition::*;
+        #[derive(Clone, Copy, Debug)]
+        enum Expected {
+            Value(u64),
+            Denied,
+            Missing,
+        }
+        impl Expected {
+            fn at(self, address: u64) -> Result<u64, MemoryError> {
+                match self {
+                    Value(value) => Ok(value),
+                    Denied => Err(MemoryError::Permission {
+                        address,
+                        access: Write,
+                    }),
+                    Missing => Err(MemoryError::Unmapped(address)),
+                }
+            }
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Transition {
+            Check,
+            Race(AnonymousEdit, Expected),
+            Remap,
+        }
+        let steps = [
+            (Read, Value(0), Check),
+            (Write, Value(STORED), Check),
+            (Write, Value(STORED), Race(Protect(Permissions::R), Denied)),
+            (Write, Denied, Check),
+            (Read, Value(STORED), Race(Discard, Value(0))),
+            (Read, Value(0), Check),
+            (Write, Denied, Check),
+            (Write, Denied, Race(Protect(Permissions::RW), Value(STORED))),
+            (Write, Value(STORED), Check),
+            (Read, Value(STORED), Race(Unmap, Missing)),
+            (Read, Missing, Check),
+            (Write, Missing, Check),
+            // An unaffected page must stay reachable while BASE is absent.
+            (Read, Value(0), Remap),
+        ];
+        for round in 0..4 {
+            for (access, before, transition) in steps {
+                let base = if matches!(transition, Remap) {
+                    NEIGHBOR + PAGE_SIZE
+                } else {
+                    BASE
+                };
+                let address = |i: usize| base + 8 * i as u64;
+                for (i, ((send, _), view)) in workers.iter().zip(views.drain(..)).enumerate() {
+                    send.send((view, address(i), access == Write)).unwrap();
+                }
+                start.wait();
+                if let Race(change, _) = transition {
+                    let result = memory.edit_anonymous_live(BASE, LEN, change);
+                    if live {
+                        result
+                            .unwrap_or_else(|| panic!("live mapping required {change:?}"))
+                            .unwrap();
+                        issuer.as_mut().unwrap().finish_mapping_edit();
+                    } else {
+                        assert!(result.is_none());
+                    }
+                }
+                for (i, (_, receive)) in workers.iter().enumerate() {
+                    let (view, observed) = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+                    views.push(view);
+                    let expected = match transition {
+                        Race(_, after) if live && observed != before.at(address(i)) => after,
+                        _ => before,
+                    };
+                    assert_eq!(
+                        observed,
+                        expected.at(address(i)),
+                        "live={live} round {round} worker {i}, {access:?} {transition:?}"
+                    );
+                }
+                if matches!(transition, Check) {
+                    continue;
+                }
+                if live {
+                    if matches!(transition, Remap) {
+                        memory.map_anonymous_live(BASE, LEN).unwrap();
+                    }
+                } else {
+                    views.clear();
+                    drop(issuer.take());
+                    memory.commit_parallel().unwrap();
+                    match transition {
+                        Race(Unmap, _) => memory.unmap(BASE, LEN),
+                        Race(Discard, _) => memory.discard(BASE, LEN),
+                        Race(Protect(permissions), _) => memory.protect(BASE, LEN, permissions),
+                        Remap => memory.map(BASE, LEN, Permissions::RW),
+                        Check => unreachable!(),
+                    }
+                    .unwrap();
+                    let next = prepare(&mut memory, &mut registry);
+                    views.extend((0..WORKERS).map(|_| Box::new(next.clone())));
+                    issuer = Some(next);
+                }
+            }
+        }
+    });
+    drop(views);
+    drop(issuer);
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.read_u64(BASE), Ok(0));
+    assert_eq!(memory.read_u64(NEIGHBOR), Ok(55));
+    if live {
+        assert_eq!(registry.metrics.full_rebuilds, 1);
+    }
+}
+
 fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
     engine: &mut C::Engine,
+    custody: Custody<C::Engine>,
     code: &[u8],
     configure: impl Fn(&mut C, u64) + Sync,
     value: impl Fn(&C) -> u64 + Sync,
@@ -341,6 +513,7 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
         memory.commit_parallel().unwrap();
         result
     });
+    concurrent_revocation(code, custody, prepare, run);
     concurrent_cow(code, prepare, |engine, view, address| {
         run(engine, view, address, true)
     });
@@ -348,6 +521,20 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
 
 #[allow(dead_code)]
 pub fn arm<C: trames_engine::Aarch64Cpu>(engine: &mut C::Engine) {
+    arm_with_custody::<C>(engine, Custody::Live);
+}
+#[allow(dead_code)]
+pub fn arm_joined<C: trames_engine::Aarch64Cpu>(
+    engine: &mut C::Engine,
+    init: fn(&mut C::Engine),
+    verify: fn(&C::Engine),
+) {
+    arm_with_custody::<C>(engine, Custody::Joined { init, verify });
+}
+fn arm_with_custody<C: trames_engine::Aarch64Cpu>(
+    engine: &mut C::Engine,
+    custody: Custody<C::Engine>,
+) {
     // ldr x1, [x0]; svc #0; str x1, [x0]; svc #0
     let words: [u32; 4] = [0xf9400001, 0xd4000001, 0xf9000001, 0xd4000001];
     let code = words
@@ -356,6 +543,7 @@ pub fn arm<C: trames_engine::Aarch64Cpu>(engine: &mut C::Engine) {
         .collect::<Vec<_>>();
     scheduled::<_, C>(
         engine,
+        custody,
         &code,
         |cpu, address| {
             cpu.set_x(0, address);
@@ -374,6 +562,7 @@ pub fn amd64<C: Cpu<X86_64Abi> + X86_64RegisterFile>(engine: &mut C::Engine) {
     ];
     scheduled::<_, C>(
         engine,
+        Custody::Live,
         &code,
         |cpu, address| {
             let regs = cpu.general_registers_mut();
@@ -403,6 +592,15 @@ pub fn native() {
         })
     }
     trace(&[0], run);
+    concurrent_revocation::<()>(
+        &[0],
+        Custody::Live,
+        |m, r| {
+            m.prepare_interpreter_mappings().unwrap();
+            m.parallel_view(r).unwrap()
+        },
+        |_, view, address, store| run(view, address, store),
+    );
     concurrent_cow::<()>(
         &[0],
         |m, r| m.parallel_view(r).unwrap(),

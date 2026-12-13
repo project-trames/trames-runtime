@@ -185,7 +185,22 @@ impl Anonymous {
                     .iter()
                     .find(|(a, r)| *a <= base && base < r.end)
                     .map(|(_, r)| r.as_ref());
-                (base, Arc::new(Self::freeze_range(range, old)))
+                let mut next = Self::freeze_range(range, old);
+                // Live discard replaces storage, not the access protocol of
+                // this VMA. A formerly writable range temporarily under RO
+                // must keep guarded reads even on its new, empty store. Never
+                // carry frames or permissions across a storage replacement.
+                if base >= start
+                    && next.end <= end
+                    && old.is_some_and(|old| {
+                        old.mutable_cohort
+                            && next.end <= old.end
+                            && !Arc::ptr_eq(&old.store, &next.store)
+                    })
+                {
+                    next.mutable_cohort = true;
+                }
+                (base, Arc::new(next))
             })
             .collect();
         for frame in old_frames {

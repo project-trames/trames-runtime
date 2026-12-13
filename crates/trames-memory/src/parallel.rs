@@ -494,9 +494,7 @@ pub(super) struct Snapshot {
     hardware: bool,
     hardware_generation: u64,
     hardware_chunks: BTreeMap<u64, u64>,
-    hardware_changes: std::collections::VecDeque<snapshot::HardwareChange>,
-    hardware_change_ranges: usize,
-    hardware_reset: HardwareMappingReset,
+    hardware_changes: trames_execution::memory::revocation::HardwareHistory,
     hardware_writes: AtomicU64,
     hardware_private_dirty: std::sync::atomic::AtomicBool,
     anonymous_dirty: Arc<std::sync::atomic::AtomicBool>,
@@ -600,7 +598,7 @@ pub struct View {
     publication: Option<Arc<layout::Publication>>,
     translations: translation::Table,
     cached_tlb_epoch: u64,
-    mapping_actor: Arc<AtomicU64>,
+    mapping_actor: mapping::Actor,
     mmu_cache: mmu::Cache,
     hardware_chunks: [Cell<(u64, u64)>; 16],
     private_mode: PrivateMode,
@@ -633,9 +631,7 @@ impl Drop for View {
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
         self.retire_tlb();
-        self.mapping_actor.store(u64::MAX, Ordering::Release);
         self.snapshot.mapping.unregister(&self.mapping_actor);
-        self.snapshot.mapping.reclaim();
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
                 idle.notify_atomic();
@@ -657,7 +653,7 @@ impl View {
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
         let mapping_actor = snapshot.mapping.register(&snapshot.tlb_epoch);
-        let cached_tlb_epoch = mapping_actor.load(Ordering::Relaxed);
+        let cached_tlb_epoch = mapping_actor.epoch();
         let translations = snapshot.take_tlb();
         Self {
             snapshot,
@@ -815,7 +811,7 @@ impl View {
         if let Some(epoch) = reset_epoch {
             for view in views.iter_mut() {
                 view.cached_tlb_epoch = epoch;
-                view.mapping_actor.store(epoch, Ordering::Release);
+                view.mapping_actor.acknowledge(epoch);
             }
         }
         let mode = if views.len() == 1 {

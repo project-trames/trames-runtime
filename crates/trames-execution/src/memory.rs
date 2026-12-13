@@ -5,6 +5,7 @@
 pub mod changes;
 pub mod dirty;
 pub mod residency;
+pub mod revocation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {

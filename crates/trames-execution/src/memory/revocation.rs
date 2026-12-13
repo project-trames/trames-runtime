@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Lifetime of revoked mappings. The original address space serializes
+//! membership and publication; only the owning worker advances an actor.
+//! Software acknowledgement never replaces a hardware TLB flush.
+extern crate alloc;
+use alloc::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const HISTORY: usize = 8;
+const PARKED: u64 = u64::MAX;
+
+/// One software access scope. A parked scope may retain exact frame owners,
+/// but cannot use them until refreshing its translations on re-entry.
+pub struct Actor(Arc<AtomicU64>);
+impl Actor {
+    pub fn epoch(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn parked(&self) -> bool {
+        self.epoch() == PARKED
+    }
+    pub fn park(&self) {
+        self.0.store(PARKED, Ordering::Release);
+    }
+    pub fn acknowledge(&self, epoch: u64) {
+        debug_assert_ne!(epoch, PARKED);
+        self.0.store(epoch, Ordering::Release);
+    }
+}
+
+/// The owner type is opaque. Release retired storage outside the caller's
+/// lock; destruction may call an allocator or wake a blocked provider.
+pub struct Revocations<T> {
+    actors: Vec<Weak<AtomicU64>>,
+    changes: VecDeque<(u64, Range<u64>)>,
+    retired: VecDeque<(u64, Vec<T>)>,
+}
+impl<T> Default for Revocations<T> {
+    fn default() -> Self {
+        Self {
+            actors: Vec::new(),
+            changes: VecDeque::new(),
+            retired: VecDeque::new(),
+        }
+    }
+}
+impl<T> Revocations<T> {
+    pub fn members(&self) -> usize {
+        self.actors
+            .iter()
+            .filter(|actor| actor.strong_count() != 0)
+            .count()
+    }
+    pub fn register(&mut self, epoch: &AtomicU64) -> Actor {
+        let actor = Arc::new(AtomicU64::new(epoch.load(Ordering::Acquire)));
+        self.actors.retain(|actor| actor.strong_count() != 0);
+        self.actors.push(Arc::downgrade(&actor));
+        Actor(actor)
+    }
+    pub fn unregister(&mut self, actor: &Actor) {
+        let weak = Arc::downgrade(&actor.0);
+        self.actors.retain(|current| !current.ptr_eq(&weak));
+    }
+    pub fn activate(&self, actor: &Actor, epoch: &AtomicU64) {
+        actor.acknowledge(epoch.load(Ordering::Acquire));
+    }
+    pub fn pending(&self, target: u64) -> bool {
+        self.actors
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|actor| actor.load(Ordering::Acquire) < target)
+    }
+    /// The caller holds the mm's mapping writer, has updated the live index and
+    /// withdrawn hardware PTEs. Old owners remain local until this publication;
+    /// the Release epoch publishes both the index and the bounded history.
+    pub fn publish(&mut self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<T>) -> u64 {
+        let next = epoch
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .filter(|v| *v != PARKED)
+            .expect("mapping epochs exhausted");
+        if self.changes.len() == HISTORY {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((next, range));
+        if !owners.is_empty() {
+            self.retired.push_back((next, owners));
+        }
+        epoch.store(next, Ordering::Release);
+        next
+    }
+
+    /// None means the bounded history cannot prove every intervening edit (or
+    /// an original joined admission advanced the epoch without a live edit).
+    pub fn since(&self, previous: u64, current: u64) -> Option<Vec<Range<u64>>> {
+        let mut expected = previous.checked_add(1)?;
+        let mut ranges = Vec::new();
+        for (epoch, range) in &self.changes {
+            if *epoch < expected {
+                continue;
+            }
+            if *epoch > current {
+                break;
+            }
+            if *epoch != expected {
+                return None;
+            }
+            ranges.push(range.clone());
+            expected = expected.checked_add(1)?;
+        }
+        (expected == current.checked_add(1)?).then_some(ranges)
+    }
+
+    pub fn reclaim(&mut self) -> Vec<(u64, Vec<T>)> {
+        if self.retired.is_empty() {
+            return Vec::new();
+        }
+        let mut oldest = u64::MAX;
+        self.actors.retain(|actor| {
+            if let Some(actor) = actor.upgrade() {
+                oldest = oldest.min(actor.load(Ordering::Acquire));
+                true
+            } else {
+                false
+            }
+        });
+        let mut released = Vec::new();
+        while self
+            .retired
+            .front()
+            .is_some_and(|(epoch, _)| *epoch <= oldest)
+        {
+            released.push(self.retired.pop_front().expect("retirement head"));
+        }
+        released
+    }
+}
+
+/// Why the bounded mapping journal cannot describe an older hardware view.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HardwareMappingReset {
+    Cow,
+    #[default]
+    Snapshot,
+    OversizedChange,
+    HistoryExpired,
+}
+
+struct HardwareChange {
+    before: u64,
+    ranges: Vec<Range<u64>>,
+}
+pub const HARDWARE_HISTORY_ENTRIES: usize = 2048;
+const HARDWARE_HISTORY_RANGES: usize = 4096;
+
+/// Joined generations are opaque IDs, not consecutive software epochs.
+/// A late vCPU can resume incrementally while both retention limits hold.
+#[derive(Default)]
+pub struct HardwareHistory {
+    changes: VecDeque<HardwareChange>,
+    ranges: usize,
+    reset: HardwareMappingReset,
+}
+impl HardwareHistory {
+    pub fn range_count(&self) -> usize {
+        self.ranges
+    }
+    pub fn record(&mut self, before: u64, merged: Vec<Range<u64>>) {
+        if merged.len() > HARDWARE_HISTORY_RANGES {
+            self.changes.clear();
+            self.ranges = 0;
+            self.reset = HardwareMappingReset::OversizedChange;
+            return;
+        }
+        self.ranges += merged.len();
+        self.changes.push_back(HardwareChange {
+            before,
+            ranges: merged,
+        });
+        // Track the bounded journal's own capacity as entries are added/removed.
+        // Recounting every retained interval on every edit would make a longer
+        // history increase the cost of every joined-mm checkpoint.
+        while self.changes.len() > HARDWARE_HISTORY_ENTRIES || self.ranges > HARDWARE_HISTORY_RANGES
+        {
+            self.ranges -= self.changes.pop_front().unwrap().ranges.len();
+            self.reset = HardwareMappingReset::HistoryExpired;
+        }
+    }
+
+    pub fn delta(
+        &self,
+        since: u64,
+        current: u64,
+        cow: u64,
+    ) -> Result<impl Iterator<Item = Range<u64>> + Clone + '_, HardwareMappingReset> {
+        let changes = &self.changes;
+        let start = if cow > current {
+            if since != cow {
+                return Err(HardwareMappingReset::Cow);
+            }
+            changes.len()
+        } else if since == current {
+            changes.len()
+        } else {
+            // Active workers normally consume the newest entry. Search from
+            // that end; retaining more history must not penalize current views.
+            changes
+                .iter()
+                .rposition(|change| change.before == since)
+                .ok_or(self.reset)?
+        };
+        Ok(changes
+            .iter()
+            .skip(start)
+            .flat_map(|change| change.ranges.iter().cloned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn retired_prefix_tracks_the_slowest_active_observer() {
+        let mut journal = Revocations::default();
+        let epoch = AtomicU64::new(4);
+        let a = journal.register(&epoch);
+        let b = journal.register(&epoch);
+        let parked = journal.register(&epoch);
+        parked.park();
+        let first = journal.publish(&epoch, 0..1, vec![13]);
+        let last = journal.publish(&epoch, 1..2, vec![21, 34]);
+        a.acknowledge(last);
+        assert!(journal.pending(first));
+        assert!(journal.reclaim().is_empty());
+        b.acknowledge(first);
+        assert!(!journal.pending(first));
+        assert!(journal.pending(last));
+        assert_eq!(journal.reclaim(), vec![(first, vec![13])]);
+        journal.unregister(&b);
+        assert_eq!(journal.members(), 2);
+        assert_eq!(journal.reclaim(), vec![(last, vec![21, 34])]);
+        journal.activate(&parked, &epoch);
+        assert_eq!(parked.epoch(), last);
+        let next = journal.publish(&epoch, 2..3, vec![55]);
+        a.park();
+        assert!(journal.pending(next));
+        drop(parked);
+        assert!(!journal.pending(next));
+        assert_eq!(journal.reclaim(), vec![(next, vec![55])]);
+    }
+
+    #[test]
+    fn history_loss_requires_full_refresh_but_cannot_release_an_active_owner() {
+        let mut journal = Revocations::default();
+        let epoch = AtomicU64::new(0);
+        let old = journal.register(&epoch);
+        for i in 0..=HISTORY as u64 {
+            journal.publish(&epoch, i..i + 1, vec![i]);
+        }
+        let current = epoch.load(Ordering::Relaxed);
+        assert!(journal.since(0, current).is_none());
+        assert_eq!(journal.since(1, current).unwrap().len(), HISTORY);
+        assert!(journal.reclaim().is_empty());
+        old.acknowledge(current);
+        assert_eq!(journal.reclaim().len(), HISTORY + 1);
+        epoch.store(current + 1, Ordering::Relaxed);
+        let next = journal.publish(&epoch, 40..50, vec![]);
+        assert!(journal.since(current, next).is_none());
+    }
+
+    #[test]
+    fn joined_history_counts_ranges_and_distinguishes_cow_from_eviction() {
+        let mut h = HardwareHistory::default();
+        let spans = |n: usize| (0..n as u64).map(|i| 2 * i..2 * i + 1).collect();
+        assert!(matches!(
+            h.delta(1, 3, 0),
+            Err(HardwareMappingReset::Snapshot)
+        ));
+        h.record(3, spans(3));
+        h.record(8, spans(HARDWARE_HISTORY_RANGES - 2));
+        assert_eq!(h.range_count(), HARDWARE_HISTORY_RANGES - 2);
+        assert!(matches!(
+            h.delta(3, 12, 0),
+            Err(HardwareMappingReset::HistoryExpired)
+        ));
+        assert_eq!(h.delta(8, 12, 0).unwrap().count(), h.range_count());
+        assert!(matches!(
+            h.delta(12, 12, 20),
+            Err(HardwareMappingReset::Cow)
+        ));
+        assert_eq!(h.delta(20, 12, 20).unwrap().count(), 0);
+        h.record(12, spans(HARDWARE_HISTORY_RANGES + 1));
+        assert_eq!(h.range_count(), 0);
+        assert!(matches!(
+            h.delta(8, 30, 0),
+            Err(HardwareMappingReset::OversizedChange)
+        ));
+        h.record(30, spans(2));
+        assert_eq!(h.delta(30, 40, 0).unwrap().count(), 2);
+    }
+}

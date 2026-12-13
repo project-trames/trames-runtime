@@ -9,14 +9,7 @@ pub struct HardwareAdmission {
     pub write: Option<crate::HardwareWriteFrame>,
 }
 
-/// Why the bounded mapping journal cannot describe an older hardware view.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HardwareMappingReset {
-    Cow,
-    Snapshot,
-    OversizedChange,
-    HistoryExpired,
-}
+pub use trames_execution::memory::revocation::HardwareMappingReset;
 
 impl Snapshot {
     pub(super) fn refresh_mmu_all(&mut self) {
@@ -251,27 +244,11 @@ impl View {
         &self,
         since: u64,
     ) -> Result<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_, HardwareMappingReset> {
-        let changes = &self.snapshot.hardware_changes;
-        let cow = self.snapshot.account.cow_epoch();
-        let start = if cow > self.snapshot.hardware_generation {
-            if since != cow {
-                return Err(HardwareMappingReset::Cow);
-            }
-            changes.len()
-        } else if since == self.snapshot.hardware_generation {
-            changes.len()
-        } else {
-            // Active workers normally consume the newest entry. Search from
-            // that end; retaining more history must not penalize current views.
-            changes
-                .iter()
-                .rposition(|change| change.before == since)
-                .ok_or(self.snapshot.hardware_reset)?
-        };
-        Ok(changes
-            .iter()
-            .skip(start)
-            .flat_map(|change| change.ranges.iter().cloned()))
+        self.snapshot.hardware_changes.delta(
+            since,
+            self.snapshot.hardware_generation,
+            self.snapshot.account.cow_epoch(),
+        )
     }
     /// Persistent metadata stamp for the 2MiB chunk containing `address`.
     /// Unlike the bounded interval journal this survives arbitrarily many joined

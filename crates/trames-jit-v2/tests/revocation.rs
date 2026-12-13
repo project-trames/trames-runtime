@@ -11,7 +11,18 @@ mod common;
 fn joined_mapping_revocation() {
     let mut engine = trames_jit_v2::Engine::default();
     engine.set_statistics(true);
-    common::arm::<trames_jit_v2::Cpu>(&mut engine);
+    common::arm_joined::<trames_jit_v2::Cpu>(
+        &mut engine,
+        |worker| worker.set_statistics(true),
+        |worker| {
+            let stats = worker.stats;
+            eprintln!("revocation worker {stats:?}");
+            assert!(stats.native_entries >= 52);
+            if trames_memory::host_mapping_granule() == 4096 {
+                assert_eq!(stats.fallback_instructions, 0);
+            }
+        },
+    );
     // Unbounded blocks omit instruction accounting. Require actual native
     // entries and repaired fastmem faults, including a reprojection.
     let stats = engine.stats;

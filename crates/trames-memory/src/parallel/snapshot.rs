@@ -225,12 +225,8 @@ impl Memory {
     }
 }
 
-pub(super) struct HardwareChange {
-    pub(super) before: u64,
-    pub(super) ranges: Vec<std::ops::Range<u64>>,
-}
-const HARDWARE_HISTORY_ENTRIES: usize = 2048;
-const HARDWARE_HISTORY_RANGES: usize = 4096;
+#[cfg(test)]
+use trames_execution::memory::revocation::HARDWARE_HISTORY_ENTRIES;
 // Different journal entries can overlap or arrive out of address order.
 // Normalize once before sharing the delta between table and writer indexes.
 pub(super) use trames_execution::memory::changes::merge_ranges;
@@ -256,26 +252,7 @@ impl Snapshot {
         }
         self.anonymous
             .note_changes(&merged, self.hardware_generation);
-        if merged.len() > HARDWARE_HISTORY_RANGES {
-            self.hardware_changes.clear();
-            self.hardware_change_ranges = 0;
-            self.hardware_reset = super::HardwareMappingReset::OversizedChange;
-            return;
-        }
-        self.hardware_change_ranges += merged.len();
-        self.hardware_changes.push_back(HardwareChange {
-            before,
-            ranges: merged,
-        });
-        // Track the bounded journal's own capacity as entries are added/removed.
-        // Recounting every retained interval on every edit would make a longer
-        // history increase the cost of every joined-mm checkpoint.
-        while self.hardware_changes.len() > HARDWARE_HISTORY_ENTRIES
-            || self.hardware_change_ranges > HARDWARE_HISTORY_RANGES
-        {
-            self.hardware_change_ranges -= self.hardware_changes.pop_front().unwrap().ranges.len();
-            self.hardware_reset = super::HardwareMappingReset::HistoryExpired;
-        }
+        self.hardware_changes.record(before, merged);
     }
     fn note_hardware_changes(
         &mut self,
@@ -754,12 +731,8 @@ mod tests {
                 );
             }
             assert_eq!(
-                view.snapshot.hardware_change_ranges,
-                view.snapshot
-                    .hardware_changes
-                    .iter()
-                    .map(|change| change.ranges.len())
-                    .sum::<usize>()
+                view.snapshot.hardware_changes.range_count(),
+                (i + 1).min(HARDWARE_HISTORY_ENTRIES)
             );
             drop(view);
         }
