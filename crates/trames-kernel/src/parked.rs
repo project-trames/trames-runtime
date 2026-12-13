@@ -196,7 +196,18 @@ impl<J: Wait> Parked<J> {
     /// Recheck due records only. Keep the original job in the queue: delivering
     /// an earlier expiry can transfer its siblings to an address-space owner.
     pub fn expired(&mut self, now: J::Time) -> Vec<u32> {
-        let mut due = Vec::new();
+        core::iter::from_fn(|| self.due_id(now, || now)).collect()
+    }
+
+    /// Keep the scan bounded by the initial cutoff. A resource that just
+    /// became ready may return the time of the query itself. If its new
+    /// deadline advanced, sample time after the query before rearming it.
+    pub fn pop_expired(&mut self, now: J::Time, clock: impl FnMut() -> J::Time) -> Option<J> {
+        let id = self.due_id(now, clock)?;
+        self.remove(&id)
+    }
+
+    fn due_id(&mut self, now: J::Time, mut clock: impl FnMut() -> J::Time) -> Option<u32> {
         while let Some(&(at, id)) = self.index.deadlines.first() {
             if at > now {
                 break;
@@ -204,15 +215,15 @@ impl<J: Wait> Parked<J> {
             self.index.deadlines.pop_first();
             self.index.indexed.remove(&id);
             if let Some(current) = self.jobs[&id].deadline() {
-                if current <= now {
-                    due.push(id);
+                if current <= now || current <= clock() {
+                    return Some(id);
                 } else {
                     self.index.deadlines.insert((current, id));
                     self.index.indexed.insert(id, current);
                 }
             }
         }
-        due
+        None
     }
     pub fn into_values(self) -> alloc::collections::btree_map::IntoValues<u32, J> {
         self.jobs.into_values()

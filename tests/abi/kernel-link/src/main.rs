@@ -171,6 +171,7 @@ fn transaction() -> Result<(), u32> {
     process_transfer()?;
     copy_resume()?;
     place_chain()?;
+    resource_review()?;
     futex_delivery()?;
     sleep_entry()?;
     accepted_wait()?;
@@ -907,6 +908,58 @@ fn futex_delivery() -> Result<(), u32> {
     };
     if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
         return Err(108);
+    }
+    Ok(())
+}
+
+fn resource_review() -> Result<(), u32> {
+    use core::cell::Cell;
+    use trames_kernel::parked::{Expiry, Interest, Parked, Wait};
+    struct Resource {
+        clock: Cell<u64>,
+        registration: Interest,
+    }
+    impl Wait for Resource {
+        type Time = u64;
+        fn deadline(&self) -> Option<u64> {
+            let next = self.clock.get() + 1;
+            self.clock.set(next);
+            Some(next)
+        }
+        fn interest(&self) -> Interest {
+            Interest {
+                external: true,
+                ..Default::default()
+            }
+        }
+        fn registration(&mut self) -> &mut Interest {
+            &mut self.registration
+        }
+    }
+    let mut queue = Parked::default();
+    let id = black_box(5);
+    queue.insert(
+        id,
+        Resource {
+            clock: Cell::new(0),
+            registration: Interest::default(),
+        },
+    );
+    let before = arena::remaining();
+    let Some(job) = queue.pop_expired(black_box(1), || black_box(2)) else {
+        return Err(202);
+    };
+    let mut pending = Some(job);
+    if !queue.is_empty()
+        || queue.external()
+        || black_box(Expiry::Recheck)
+            .apply(&mut pending, |_| 7)
+            .is_some()
+        || Expiry::Complete.apply(&mut pending, |j| j.clock.get()) != Some(2)
+        || pending.is_some()
+        || before != arena::remaining()
+    {
+        return Err(203);
     }
     Ok(())
 }

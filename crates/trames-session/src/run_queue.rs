@@ -564,11 +564,11 @@ impl<C: Cpu> Job<C> {
             },
         })
     }
-    fn review_deadline(&mut self, now: Instant) {
+    fn review_deadline(&mut self, now: impl FnOnce() -> Instant) {
         let Some((at, action)) = self.waiting.as_ref().and_then(WaitState::expiry) else {
             return;
         };
-        if at > now || self.stopped() || self.restart_sleep_after_stop() {
+        if at > now() || self.stopped() || self.restart_sleep_after_stop() {
             return;
         }
         if let Some(value) = action.apply(&mut self.waiting, WaitState::expire) {
@@ -2266,14 +2266,10 @@ impl<C: Cpu> Epoch<C> {
                 }
             }
             let now = Instant::now();
-            let expired = q.parked.expired(now);
-            for pid in expired {
-                // The first dormant wake may already hold expired siblings of
-                // the same mm in its preparation scope.
-                let Some(mut job) = q.parked.remove(&pid) else {
-                    continue;
-                };
-                job.review_deadline(now);
+            // Each wake can transfer dormant siblings into a checkpoint.
+            // Withdraw one original job at a time without a temporary PID list.
+            while let Some(mut job) = q.parked.pop_expired(now, Instant::now) {
+                job.review_deadline(|| now);
                 // I/O must perform a final resource check and scatter, even on
                 // timeout. Keep its pending call and do not execute SVC twice.
                 job.stats.resumes += 1;
@@ -2625,7 +2621,7 @@ impl<C: Cpu> Epoch<C> {
                 job.waiting = None;
                 job.work.trace.finish(&mut job.work.cpu, value);
             } else {
-                job.review_deadline(Instant::now());
+                job.review_deadline(Instant::now);
             }
             if job.ring_ready() || !job.guest_waiting() {
                 self.ready(&mut q, job, &mut exits);

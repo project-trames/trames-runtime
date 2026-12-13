@@ -177,3 +177,31 @@ fn resource_deadlines_preserve_ownership_until_the_operation_finishes() {
     assert_eq!(Expiry::Retry.apply(&mut delay, |_| 1), None);
     assert!(delay.is_none());
 }
+
+#[test]
+fn recheck_observes_provider_time_without_extending_the_scan() {
+    let mut queue = Parked::default();
+    for (id, at) in [(1, 5), (2, 5), (3, 5), (4, 6)] {
+        queue.insert(id, Job::at(at));
+    }
+    queue[&1].when.set(Some(6)); // provider reports ready as of its query
+    queue[&2].when.set(Some(9)); // actual deferral
+    let mut reads = 0;
+    let mut clock = || {
+        reads += 1;
+        6
+    };
+    assert_eq!(
+        queue.pop_expired(5, &mut clock).unwrap().when.get(),
+        Some(6)
+    );
+    assert_eq!(
+        queue.pop_expired(5, &mut clock).unwrap().when.get(),
+        Some(5)
+    );
+    assert!(queue.pop_expired(5, &mut clock).is_none());
+    assert_eq!(reads, 2);
+    assert_eq!(queue[&4].reads.get(), 1);
+    assert_eq!(queue.expired(6), [4]);
+    assert_eq!(queue.next_deadline(), Some(9));
+}

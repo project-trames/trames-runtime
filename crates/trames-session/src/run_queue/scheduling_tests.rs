@@ -518,3 +518,41 @@ fn page_review_after_parking_preserves_wait_and_registers() {
 fn page_review_after_maintenance_preserves_wait_and_registers() {
     page_review(true);
 }
+
+#[test]
+fn page_reporting_the_query_time_can_resume_without_an_external_wake() {
+    struct Credit(AtomicBool);
+    impl trames_shared::ResourceWait for Credit {
+        fn ready(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn subscribe(
+            &self,
+            _: &Arc<trames_shared::IoSignal>,
+        ) -> Vec<trames_shared::IoSubscription> {
+            Vec::new()
+        }
+        fn deadline(&self) -> Option<Instant> {
+            Some(Instant::now())
+        }
+    }
+    let e = epoch::<false>(1);
+    let mut m = memory();
+    let credit = Arc::new(Credit(AtomicBool::new(false)));
+    let wait = PageWait::new(trames_memory::PageWait::resource(credit.clone()));
+    let mut task = job(1, &e, &mut m);
+    task.waiting = Some(WaitState::Page(wait.clone()));
+    e.add(task);
+    assert_eq!(e.queues.lock().parked.len(), 1);
+    // A runnable peer keeps this regression bounded even if the resource
+    // were erroneously rearmed at every query.
+    e.add(job(2, &e, &mut m));
+    credit.0.store(true, Ordering::Relaxed);
+    let peer = e.take_with_engine(0, &mut ()).unwrap();
+    assert_eq!(peer.work.pid, 2);
+    let q = e.queues.lock();
+    assert!(q.parked.is_empty());
+    assert!(
+        matches!(&q.ready.front().unwrap().waiting, Some(WaitState::Page(w)) if Arc::ptr_eq(w, &wait))
+    );
+}
