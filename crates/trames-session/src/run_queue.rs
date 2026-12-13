@@ -577,7 +577,8 @@ impl WaitState {
     }
     fn bind<C: Cpu>(&self, epoch: &Arc<Epoch<C>>) {
         if let Self::Futex { wait, .. } = self {
-            wait.ticket.bind(epoch);
+            let target = Arc::downgrade(epoch);
+            wait.ticket.bind(target);
         }
     }
     fn matches_ticket(&self, ticket: &Arc<Ticket>) -> bool {
@@ -1901,7 +1902,7 @@ impl<C: Cpu> Epoch<C> {
             }),
             active,
             maintenance,
-            &mut exits,
+            |interrupt| exits.push(ExecutionRequest::Control(interrupt.clone())),
         );
         let next = next
             .into_iter()

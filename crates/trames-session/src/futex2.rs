@@ -4,7 +4,7 @@
 use crate::{futex, run_queue::WaitState};
 use std::{
     sync::Weak,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use trames_memory::{CopiedInput, CpuMemory, MemoryError, PageFault, ADDRESS_LIMIT};
 use trames_vfs::Errno;
@@ -38,41 +38,29 @@ pub(super) enum Ready {
     Wait(WaitState),
     Queue(futex::Effect),
 }
-struct Word {
-    address: u64,
-    value: u32,
-    flags: u32,
-}
+use trames_kernel::futex::{resolve_key, timespec_duration, validate_word, WaitWord};
 pub(super) struct Call {
     pub number: u32,
     args: [u64; 6],
     input: CopiedInput,
-    words: Vec<Word>,
+    words: Vec<WaitWord>,
     deadline: Option<Option<futex::Deadline>>,
 }
 fn flags(flags: u32, value: u64) -> Result<(), Errno> {
-    // The advertised ABI supports the same U32 private/shared form as Linux
-    // v6.12. Other word sizes and optional NUMA policies are not advertised.
-    if flags & !0x83 != 0 || flags & 3 != 2 || value > u32::MAX as u64 {
-        return Err(Errno(22));
-    }
-    Ok(())
+    validate_word(flags, value).map_err(Errno)
 }
 fn key(memory: &impl CpuMemory, vm: u64, address: u64, flags: u32) -> Result<futex::Key, Error> {
     if address & 3 != 0 {
         return Err(Errno(22).into());
     }
-    let address = address & 0x00ff_ffff_ffff_ffff;
-    if address > ADDRESS_LIMIT - 4 {
-        return Err(Errno(14).into());
-    }
-    let private = flags & 128 != 0;
-    if !private {
-        if let Some(key) = memory.shared_futex_key(address)? {
-            return Ok(key);
-        }
-    }
-    Ok((if private { 0 } else { 2 }, vm, address))
+    resolve_key(
+        vm,
+        address,
+        flags & 128 != 0,
+        ADDRESS_LIMIT,
+        |word| memory.shared_futex_key(word).map_err(Error::from),
+        || Errno(14).into(),
+    )
 }
 impl Call {
     pub fn new(number: u32, args: [u64; 6]) -> Self {
@@ -103,11 +91,7 @@ impl Call {
             }
             let mut bytes = [0; 16];
             self.input.read(memory, address, &mut bytes)?;
-            let seconds = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let nanos = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
-                return Err(Errno(22).into());
-            }
+            let duration = timespec_duration(bytes).map_err(Errno)?;
             let now = if clock == 0 {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -122,7 +106,7 @@ impl Call {
             Some(futex::Deadline::new(
                 clock
                     .now()
-                    .checked_add(Duration::new(seconds, nanos as u32).saturating_sub(now))
+                    .checked_add(duration.saturating_sub(now))
                     .ok_or(Errno(22))?,
                 clock,
             ))
@@ -137,17 +121,7 @@ impl Call {
                 .ok_or(Errno(14))?;
             let mut bytes = [0; 24];
             self.input.read(memory, address, &mut bytes)?;
-            let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let f = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-            if bytes[20..24] != [0; 4] {
-                return Err(Errno(22).into());
-            }
-            flags(f, value)?;
-            self.words.push(Word {
-                address: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-                value: value as u32,
-                flags: f,
-            });
+            self.words.push(WaitWord::decode(bytes).map_err(Errno)?);
         }
         Ok(())
     }
@@ -244,7 +218,7 @@ impl Call {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
     use trames_memory::{Access, Memory, PageWait, Permissions, PAGE_SIZE};
     struct Faults {
         memory: Memory,

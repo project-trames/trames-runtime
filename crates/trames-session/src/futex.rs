@@ -1,16 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared keyed futex queues. Owned tasks retain synchronized registrations;
-//! tickets cross workers without Process/Memory/Rc. No host thread waits here.
+//! Hosted futex adapter. Kernel tickets retain only scheduler targets, never
+//! Process, Memory or Rc. Notification follows the kernel queue transaction.
 use std::{
     cell::Cell,
-    collections::{BTreeMap, VecDeque},
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Mutex, OnceLock, Weak,
-    },
+    collections::VecDeque,
+    sync::{atomic::Ordering, Arc, Mutex, Weak},
 };
+#[cfg(all(test, trames_interpreter_conformance))]
+use trames_kernel::futex::queue::shard;
+use trames_kernel::futex::queue::{self, Hosted, Selection, Table, Words};
+#[cfg(test)]
+use trames_kernel::futex::State;
+use trames_vfs::Errno;
 
-use trames_kernel::futex::{Decision as WaitDecision, State};
+pub(super) use queue::Key;
+type Backend = Hosted<dyn Wake>;
+pub(super) type Ticket = queue::Ticket<Backend>;
+pub(super) type Wait = queue::Wait<Backend>;
+
+struct GuestWords<'a, M>(&'a mut M);
+impl<M: trames_memory::CpuMemory> Words for GuestWords<'_, M> {
+    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], u32> {
+        self.0.read_array(address).map_err(|_| 14)
+    }
+    fn compare_exchange(&mut self, address: u64, expected: u32, next: u32) -> Result<u32, u32> {
+        self.0
+            .atomic_op(
+                address,
+                4,
+                trames_memory::AtomicOp::CompareExchange {
+                    expected: expected as u128,
+                    replacement: next as u128,
+                },
+            )
+            .map(|old| old as u32)
+            .map_err(|_| 14)
+    }
+    fn fence(&mut self, order: Ordering) {
+        self.0.fence(order);
+    }
+    fn key(&self, vm: u64, address: u64) -> Result<Key, u32> {
+        crate::worker_syscalls::futex_key(self.0, vm, address, false).map_err(|error| error.0)
+    }
+}
 
 pub(super) trait Wake: Send + Sync {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool;
@@ -30,81 +62,9 @@ impl<C: crate::profile::Cpu> Wake for crate::run_queue::Epoch<C> {
         self.wake_many(tickets)
     }
 }
-pub(super) type Key = (u64, u64, u64);
-const SHARDS: usize = 64;
-#[derive(Clone, Copy, PartialEq)]
-enum PiRelease {
-    Unlock,
-    RobustEntry,
-    WaiterSnapshot,
-}
-type Queues = BTreeMap<Key, VecDeque<Arc<Ticket>>>;
-
-pub(super) struct Ticket {
-    pub pid: u32,
-    pi_tid: u32,
-    pi_owner: AtomicU32,
-    bits: u32,
-    decision: Decision,
-    index: Option<u8>,
-    key: Mutex<Key>,
-}
-enum Decision {
-    Single(Outcome),
-    Vector(Arc<Outcome>),
-}
-struct Outcome {
-    // A single winner includes the vector index; wake/cancel/timeout cannot
-    // publish a result belonging to a different member of the same wait.
-    result: WaitDecision,
-    target: Mutex<Option<Weak<dyn Wake>>>,
-    original: OnceLock<Weak<Ticket>>,
-}
-impl Outcome {
-    fn new(target: Option<Weak<dyn Wake>>) -> Self {
-        Self {
-            result: WaitDecision::default(),
-            target: Mutex::new(target),
-            original: OnceLock::new(),
-        }
-    }
-}
-impl Decision {
-    fn new(target: Option<Weak<dyn Wake>>) -> Self {
-        Self::Single(Outcome::new(target))
-    }
-}
-impl std::ops::Deref for Decision {
-    type Target = Outcome;
-    fn deref(&self) -> &Outcome {
-        match self {
-            Self::Single(outcome) => outcome,
-            Self::Vector(outcome) => outcome,
-        }
-    }
-}
-impl Ticket {
-    pub fn bind<C: crate::profile::Cpu>(&self, epoch: &Arc<crate::run_queue::Epoch<C>>) {
-        let target = Arc::downgrade(epoch);
-        let target: Weak<dyn Wake> = target;
-        *self.decision.target.lock().unwrap() = Some(target);
-    }
-    fn state(&self) -> State {
-        self.decision.result.state()
-    }
-    pub fn value(&self) -> u64 {
-        self.decision.result.value()
-    }
-    fn wake(&self) -> bool {
-        self.decision.result.wake(self.index)
-    }
-}
-
+#[derive(Default)]
 struct Inner {
-    // Only shards with contended PI locks need owner-exit work. Queue locks
-    // protect the tickets. This hint can conservatively include empty shards.
-    pi_shards: std::sync::atomic::AtomicU64,
-    queues: [Mutex<Queues>; SHARDS],
+    table: Arc<Table<Backend>>,
     ready: Mutex<Ready>,
 }
 #[derive(Default)]
@@ -184,15 +144,6 @@ impl Drop for ReadyDriver {
         notify(target);
     }
 }
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            pi_shards: Default::default(),
-            queues: std::array::from_fn(|_| Mutex::default()),
-            ready: Default::default(),
-        }
-    }
-}
 #[derive(Clone, Default)]
 pub(super) struct Futexes(Arc<Inner>, trames_shared::monotonic::Monotonic);
 impl Futexes {
@@ -228,67 +179,6 @@ impl From<std::time::Instant> for Deadline {
     }
 }
 
-/// Cloned task states retain the same synchronized registration. Interruption
-/// and exit cancel it explicitly; final-owner Drop is a cleanup backstop.
-/// Queues retain Ticket, not Wait (no ownership cycle).
-/// Wake notifies the scheduler only after releasing its futex bucket.
-pub(super) struct Wait {
-    pub ticket: Arc<Ticket>,
-    members: Vec<Arc<Ticket>>,
-    table: Futexes,
-}
-impl Wait {
-    pub fn woken(&self) -> bool {
-        self.ticket.state() == State::Woken
-    }
-    pub fn value(&self) -> u64 {
-        self.ticket.value()
-    }
-    pub fn timeout(&self) -> bool {
-        self.ticket.decision.result.timeout()
-    }
-    /// Retire the logical wait even while an owner checkpoint retains a clone.
-    /// Dropping just the executing worker's Arc must not leave a ticket that
-    /// can consume a later wake intended for the task's new wait.
-    pub fn cancel(&self) {
-        self.ticket.decision.result.cancel();
-        if self.members.is_empty() && self.woken() {
-            return;
-        }
-        for ticket in std::iter::once(&self.ticket).chain(&self.members) {
-            self.unlink(ticket);
-        }
-    }
-    fn unlink(&self, ticket: &Arc<Ticket>) {
-        loop {
-            let key = *ticket.key.lock().unwrap();
-            let mut queues = self.table.0.queues[shard(key)].lock().unwrap();
-            // Requeue owns the old/new buckets before updating this key. A
-            // cancellation that raced that move retries the new bucket; it
-            // cannot strand a cancelled ticket there or invert key/bucket locks.
-            if *ticket.key.lock().unwrap() != key {
-                continue;
-            }
-            if let Some(queue) = queues.get_mut(&key) {
-                queue.retain(|queued| !Arc::ptr_eq(queued, ticket));
-                if queue.is_empty() {
-                    queues.remove(&key);
-                }
-            }
-            break;
-        }
-    }
-}
-impl Drop for Wait {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-fn shard((a, b, c): Key) -> usize {
-    // Word offset must participate (page-aligned addresses otherwise collide).
-    ((a ^ b.rotate_left(17) ^ (c >> 2) ^ (c >> 12)) as usize) & (SHARDS - 1)
-}
 impl Futexes {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn wait<E>(
@@ -308,25 +198,7 @@ impl Futexes {
         target: Option<Weak<dyn Wake>>,
         compare: impl FnOnce() -> Result<(), E>,
     ) -> Result<Arc<Wait>, E> {
-        let mut queues = self.0.queues[shard(key)].lock().unwrap();
-        // Compare and registration share the wake lock, so a concurrent wake
-        // cannot fall between them. Mapping edits still require joined views.
-        compare()?;
-        let ticket = Arc::new(Ticket {
-            pid,
-            pi_tid: 0,
-            pi_owner: AtomicU32::new(0),
-            bits,
-            decision: Decision::new(target),
-            index: None,
-            key: Mutex::new(key),
-        });
-        queues.entry(key).or_default().push_back(ticket.clone());
-        Ok(Arc::new(Wait {
-            ticket,
-            members: Vec::new(),
-            table: self.clone(),
-        }))
+        self.0.table.wait_target(key, pid, bits, target, compare)
     }
     pub fn wait_vector<E>(
         &self,
@@ -335,51 +207,7 @@ impl Futexes {
         target: Option<Weak<dyn Wake>>,
         compare: impl FnOnce() -> Result<(), E>,
     ) -> Result<Arc<Wait>, E> {
-        assert!(!keys.is_empty() && keys.len() <= 128);
-        let mut shards: Vec<_> = keys.iter().map(|&key| shard(key)).collect();
-        shards.sort_unstable();
-        shards.dedup();
-        // Same ascending bucket order as requeue/wake-op. Only the actual
-        // address buckets are held, and no callback runs while they are held.
-        let mut queues: BTreeMap<_, _> = shards
-            .into_iter()
-            .map(|index| (index, self.0.queues[index].lock().unwrap()))
-            .collect();
-        compare()?;
-        let decision = Arc::new(Outcome::new(target));
-        let tickets: Vec<_> = keys
-            .iter()
-            .enumerate()
-            .map(|(index, &key)| {
-                Arc::new(Ticket {
-                    pid,
-                    pi_tid: 0,
-                    pi_owner: AtomicU32::new(0),
-                    bits: u32::MAX,
-                    decision: Decision::Vector(decision.clone()),
-                    index: Some(index as u8),
-                    key: Mutex::new(key),
-                })
-            })
-            .collect();
-        let ticket = tickets[0].clone();
-        decision
-            .original
-            .set(Arc::downgrade(&ticket))
-            .expect("new vector wait");
-        for (&key, ticket) in keys.iter().zip(&tickets) {
-            queues
-                .get_mut(&shard(key))
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .push_back(ticket.clone());
-        }
-        Ok(Arc::new(Wait {
-            ticket,
-            members: tickets.into_iter().skip(1).collect(),
-            table: self.clone(),
-        }))
+        self.0.table.wait_vector(keys, pid, target, compare)
     }
     pub fn wake(&self, key: Key, count: u32, bits: u32) -> u64 {
         self.wake_local(key, count, bits).woken
@@ -390,52 +218,15 @@ impl Futexes {
         count: u32,
         bits: u32,
     ) -> Result<Effect, trames_vfs::Errno> {
-        self.wake_impl(key, count, bits, true)
+        self.0
+            .table
+            .wake_regular(key, count, bits)
+            .map(|s| self.publish(s))
+            .map_err(Errno)
     }
     pub fn wake_local(&self, key: Key, count: u32, bits: u32) -> Effect {
-        self.wake_impl(key, count, bits, false)
-            .expect("internal futex wake")
+        self.publish(self.0.table.wake_local(key, count, bits))
     }
-    fn wake_impl(
-        &self,
-        key: Key,
-        count: u32,
-        bits: u32,
-        ordinary: bool,
-    ) -> Result<Effect, trames_vfs::Errno> {
-        if count == 0 {
-            return Ok(Effect::default());
-        }
-        let mut selected = Vec::new();
-        {
-            let mut queues = self.0.queues[shard(key)].lock().unwrap();
-            let Some(queue) = queues.get_mut(&key) else {
-                return Ok(Effect::default());
-            };
-            if ordinary
-                && queue
-                    .iter()
-                    .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
-            {
-                return Err(trames_vfs::Errno(22));
-            }
-            queue.retain(|ticket| {
-                if selected.len() < count as usize && ticket.bits & bits != 0 && ticket.wake() {
-                    selected.push(ticket.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            if queue.is_empty() {
-                queues.remove(&key);
-            }
-        }
-        Ok(self.publish(selected, 0))
-    }
-    /// PI lock admission and guest-word transition share the keyed wait lock.
-    /// Contended tasks release their execution slot, using ordinary retained
-    /// tickets; no host mutex is held while executing guest code.
     #[allow(clippy::too_many_arguments)]
     pub fn pi_lock(
         &self,
@@ -447,70 +238,18 @@ impl Futexes {
         target: Option<Weak<dyn Wake>>,
         try_only: bool,
     ) -> Result<Option<Arc<Wait>>, trames_vfs::Errno> {
-        use trames_vfs::Errno;
-        let mut queues = self.0.queues[shard(key)].lock().unwrap();
-        let queue = queues.entry(key).or_default();
-        queue.retain(|t| t.state() == State::Waiting);
-        if queue.iter().any(|t| t.pi_tid == 0) {
-            return Err(Errno(22));
-        }
-        let (result, owner) = loop {
-            let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
-            let owner = word & 0x3fff_ffff;
-            let (next, result) = if owner == tid {
-                (word, Err(Errno(35)))
-            } else if owner == 0 {
-                (tid | (word & 0x4000_0000), Ok(true))
-            } else if try_only {
-                (word, Err(Errno(11)))
-            } else {
-                (word | 0x8000_0000, Ok(false))
-            };
-            if next == word {
-                break (result, owner);
-            }
-            let old = memory
-                .atomic_op(
-                    address,
-                    4,
-                    trames_memory::AtomicOp::CompareExchange {
-                        expected: word as u128,
-                        replacement: next as u128,
-                    },
-                )
-                .map_err(|_| Errno(14))? as u32;
-            if old == word {
-                memory.fence(Ordering::Acquire);
-                break (result, owner);
-            }
-        };
-        match result {
-            Ok(false) => {}
-            result => {
-                if queue.is_empty() {
-                    queues.remove(&key);
-                }
-                return result.map(|_| None);
-            }
-        }
-        let ticket = Arc::new(Ticket {
-            pid,
-            pi_tid: tid,
-            pi_owner: AtomicU32::new(owner),
-            bits: u32::MAX,
-            decision: Decision::new(target),
-            index: None,
-            key: Mutex::new(key),
-        });
-        queue.push_back(ticket.clone());
         self.0
-            .pi_shards
-            .fetch_or(1 << shard(key), Ordering::Relaxed);
-        Ok(Some(Arc::new(Wait {
-            ticket,
-            members: Vec::new(),
-            table: self.clone(),
-        })))
+            .table
+            .pi_lock(
+                key,
+                &mut GuestWords(memory),
+                address,
+                pid,
+                tid,
+                target,
+                try_only,
+            )
+            .map_err(Errno)
     }
     pub fn pi_unlock(
         &self,
@@ -519,111 +258,27 @@ impl Futexes {
         address: u64,
         tid: u32,
     ) -> Result<Effect, trames_vfs::Errno> {
-        self.pi_release(key, memory, address, tid, PiRelease::Unlock)
+        let selected = self
+            .0
+            .table
+            .pi_unlock(key, &mut GuestWords(memory), address, tid)
+            .map_err(Errno)?;
+        Ok(self.publish(selected))
     }
-    fn pi_release(
-        &self,
-        key: Key,
-        memory: &mut impl trames_memory::CpuMemory,
-        address: u64,
-        tid: u32,
-        reason: PiRelease,
-    ) -> Result<Effect, trames_vfs::Errno> {
-        use trames_vfs::Errno;
-        let mut selected = Vec::new();
-        {
-            let mut queues = self.0.queues[shard(key)].lock().unwrap();
-            let mut empty = VecDeque::new();
-            let queue = queues.get_mut(&key).unwrap_or(&mut empty);
-            queue.retain(|t| t.state() == State::Waiting);
-            if queue.iter().any(|t| t.pi_tid == 0) {
-                return Err(Errno(22));
-            }
-            if reason == PiRelease::WaiterSnapshot
-                && !queue
-                    .front()
-                    .is_some_and(|ticket| ticket.pi_owner.load(Ordering::Relaxed) == tid)
-            {
-                return Err(Errno(1));
-            }
-            let owner_died = reason != PiRelease::Unlock;
-            memory.fence(Ordering::Release);
-            let mut owner = tid;
-            loop {
-                queue.retain(|ticket| ticket.state() == State::Waiting);
-                let word = u32::from_le_bytes(memory.read_array(address).map_err(|_| Errno(14))?);
-                // Some libcs unlink the mutex and publish OWNER_DIED before
-                // exit. The waiter still belongs to the exiting owner. Recheck
-                // under the original bucket lock after the exit snapshot.
-                let abandoned = owner_died
-                    && word & 0x7fff_ffff == 0x4000_0000
-                    && queue
-                        .front()
-                        .is_some_and(|t| t.pi_owner.load(Ordering::Relaxed) == owner);
-                if word & 0x3fff_ffff != owner && !abandoned {
-                    return Err(Errno(1));
-                }
-                let candidate = queue.front().cloned();
-                let next = candidate
-                    .as_ref()
-                    .map_or(0, |ticket| ticket.pi_tid | 0x8000_0000)
-                    | if owner_died { 0x4000_0000 } else { 0 };
-                let old = memory
-                    .atomic_op(
-                        address,
-                        4,
-                        trames_memory::AtomicOp::CompareExchange {
-                            expected: word as u128,
-                            replacement: next as u128,
-                        },
-                    )
-                    .map_err(|_| Errno(14))? as u32;
-                if old != word {
-                    continue;
-                }
-                let Some(ticket) = candidate else {
-                    break;
-                };
-                queue.pop_front();
-                if ticket.wake() {
-                    for pending in queue.iter() {
-                        pending.pi_owner.store(ticket.pi_tid, Ordering::Relaxed);
-                    }
-                    selected.push(ticket);
-                    break;
-                }
-                // Cancellation won after selecting the candidate. Transfer the
-                // still kernel-owned word onward before releasing this existing
-                // bucket lock. No callback/state change is replayed by CAS retry.
-                owner = ticket.pi_tid;
-            }
-            if queue.is_empty() {
-                queues.remove(&key);
-            }
-        }
-        Ok(self.publish(selected, 0))
-    }
-    fn publish(&self, selected: Vec<Arc<Ticket>>, moved: u64) -> Effect {
+    fn publish(&self, selection: Selection<Backend>) -> Effect {
+        let Selection {
+            tickets: selected,
+            moved,
+        } = selection;
         // Scheduler callbacks run after unlocking all buckets and keys.
         let woken = selected.len() as u64;
         let mut unbound = Vec::new();
         let batch = selected.len() > 1;
         let mut groups: Vec<WakeBatch> = Vec::new();
         for ticket in selected {
-            let ticket = match ticket.decision.original.get() {
-                Some(original) => match original.upgrade() {
-                    Some(ticket) => ticket,
-                    None => continue,
-                },
-                None => ticket,
+            let Some((ticket, target)) = ticket.delivery() else {
+                continue;
             };
-            let target = ticket
-                .decision
-                .target
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(Weak::upgrade);
             if let Some(target) = target {
                 if batch {
                     if let Some(group) = groups
@@ -751,75 +406,9 @@ impl Futexes {
         counts: [u32; 2],
         update: impl FnOnce() -> Result<bool, trames_vfs::Errno>,
     ) -> Result<Effect, trames_vfs::Errno> {
-        self.wake_op_impl(first, second, counts, update, Some(trames_vfs::Errno(22)))
+        let selected = self.0.table.wake_op(first, second, counts, update, Errno)?;
+        Ok(self.publish(selected))
     }
-    fn wake_op_impl<E>(
-        &self,
-        first: Key,
-        second: Key,
-        counts: [u32; 2],
-        update: impl FnOnce() -> Result<bool, E>,
-        invalid: Option<E>,
-    ) -> Result<Effect, E> {
-        fn select(queues: &mut Queues, key: Key, count: u32, selected: &mut Vec<Arc<Ticket>>) {
-            let mut remaining = count;
-            if let Some(queue) = queues.get_mut(&key) {
-                queue.retain(|ticket| {
-                    if remaining != 0 && ticket.wake() {
-                        remaining -= 1;
-                        selected.push(ticket.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if queue.is_empty() {
-                    queues.remove(&key);
-                }
-            }
-        }
-        let mut selected = Vec::new();
-        {
-            let (a, b) = (shard(first), shard(second));
-            let mut low = self.0.queues[a.min(b)].lock().unwrap();
-            let mut high = (a != b).then(|| self.0.queues[a.max(b)].lock().unwrap());
-            let comparison = update()?;
-            if let Some(error) = invalid {
-                let pi = |queues: &Queues, key| {
-                    queues.get(&key).is_some_and(|q| {
-                        q.iter()
-                            .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
-                    })
-                };
-                if pi(&low, first)
-                    || pi(&low, second)
-                    || high.as_ref().is_some_and(|q| pi(q, first) || pi(q, second))
-                {
-                    return Err(error);
-                }
-            }
-            if a == b {
-                select(&mut low, first, counts[0], &mut selected);
-                if comparison {
-                    select(&mut low, second, counts[1], &mut selected);
-                }
-            } else {
-                let high = high.as_mut().unwrap();
-                let (one, two) = if a < b {
-                    (&mut low, high)
-                } else {
-                    (high, &mut low)
-                };
-                select(one, first, counts[0], &mut selected);
-                if comparison {
-                    select(two, second, counts[1], &mut selected);
-                }
-            }
-        }
-        Ok(self.publish(selected, 0))
-    }
-    /// Compare, wake and move under the same ordered bucket locks. Tickets keep
-    /// their original deadline/epoch target; no Process walk or callback is needed.
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn requeue<E>(
         &self,
@@ -829,7 +418,10 @@ impl Futexes {
         count: u32,
         compare: impl FnOnce() -> Result<(), E>,
     ) -> Result<Effect, E> {
-        self.requeue_impl(old, new, wake, count, compare, None)
+        let selected = self.0.table.requeue(old, new, wake, count, compare, |_| {
+            unreachable!("ordinary waiters")
+        })?;
+        Ok(self.publish(selected))
     }
     pub fn requeue_regular<E: From<trames_vfs::Errno>>(
         &self,
@@ -839,132 +431,13 @@ impl Futexes {
         count: u32,
         compare: impl FnOnce() -> Result<(), E>,
     ) -> Result<Effect, E> {
-        self.requeue_impl(
-            old,
-            new,
-            wake,
-            count,
-            compare,
-            Some(trames_vfs::Errno(22).into()),
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn requeue_impl<E>(
-        &self,
-        old: Key,
-        new: Key,
-        wake: u32,
-        count: u32,
-        compare: impl FnOnce() -> Result<(), E>,
-        invalid: Option<E>,
-    ) -> Result<Effect, E> {
-        fn select(queue: &mut VecDeque<Arc<Ticket>>, count: u32, out: &mut Vec<Arc<Ticket>>) {
-            queue.retain(|ticket| {
-                if out.len() < count as usize && ticket.wake() {
-                    out.push(ticket.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        fn transfer(
-            source: &mut VecDeque<Arc<Ticket>>,
-            target: &mut VecDeque<Arc<Ticket>>,
-            count: u32,
-            new: Key,
-        ) -> u64 {
-            let mut n = 0;
-            while n < count as u64 {
-                let Some(ticket) = source.pop_front() else {
-                    break;
-                };
-                if ticket.state() != State::Waiting {
-                    continue;
-                }
-                *ticket.key.lock().unwrap() = new;
-                target.push_back(ticket);
-                n += 1;
-            }
-            n
-        }
-        let mut selected = Vec::new();
-        let moved;
-        {
-            let (a, b) = (shard(old), shard(new));
-            let (lo, hi) = (a.min(b), a.max(b));
-            let mut first = self.0.queues[lo].lock().unwrap();
-            let mut second = (a != b).then(|| self.0.queues[hi].lock().unwrap());
-            if let Some(error) = invalid {
-                let pi = |queues: &Queues, key| {
-                    queues.get(&key).is_some_and(|q| {
-                        q.iter()
-                            .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
-                    })
-                };
-                if pi(&first, old)
-                    || pi(&first, new)
-                    || second.as_ref().is_some_and(|q| pi(q, old) || pi(q, new))
-                {
-                    return Err(error);
-                }
-            }
-            // Even an empty queue must perform CMP_REQUEUE's comparison.
-            compare()?;
-            if old == new {
-                moved = if let Some(queue) = first.get_mut(&old) {
-                    select(queue, wake, &mut selected);
-                    queue
-                        .iter()
-                        .filter(|t| t.state() == State::Waiting)
-                        .take(count as usize)
-                        .count() as u64
-                } else {
-                    0
-                };
-                if first.get(&old).is_some_and(VecDeque::is_empty) {
-                    first.remove(&old);
-                }
-            } else if a == b {
-                let mut source = first.remove(&old).unwrap_or_default();
-                select(&mut source, wake, &mut selected);
-                moved = if count == 0 {
-                    0
-                } else {
-                    transfer(&mut source, first.entry(new).or_default(), count, new)
-                };
-                if first.get(&new).is_some_and(VecDeque::is_empty) {
-                    first.remove(&new);
-                }
-                if !source.is_empty() {
-                    first.insert(old, source);
-                }
-            } else {
-                let second = second.as_mut().unwrap();
-                let (from, to) = if a == lo {
-                    (&mut first, second)
-                } else {
-                    (second, &mut first)
-                };
-                let mut source = from.remove(&old).unwrap_or_default();
-                select(&mut source, wake, &mut selected);
-                moved = if count == 0 {
-                    0
-                } else {
-                    transfer(&mut source, to.entry(new).or_default(), count, new)
-                };
-                if to.get(&new).is_some_and(VecDeque::is_empty) {
-                    to.remove(&new);
-                }
-                if !source.is_empty() {
-                    from.insert(old, source);
-                }
-            }
-        }
-        Ok(self.publish(selected, moved))
+        let selected = self
+            .0
+            .table
+            .requeue(old, new, wake, count, compare, |e| Errno(e).into())?;
+        Ok(self.publish(selected))
     }
 }
-
 #[derive(Default, Debug)]
 pub(super) struct Effect {
     pub woken: u64,
@@ -1020,134 +493,12 @@ impl Authority {
 
 impl Authority {
     pub fn robust_exit(&self, memory: &mut impl trames_memory::CpuMemory, head: u64, tid: u32) {
-        // Private and anonymous same-mm keys carry the original virtual
-        // address. Never interpret a shared backing offset as a guest pointer.
-        let mut shards = self.table.0.pi_shards.load(Ordering::Relaxed);
-        while shards != 0 {
-            let i = shards.trailing_zeros() as usize;
-            shards &= shards - 1;
-            let mut owned = Vec::new();
-            {
-                let queues = self.table.0.queues[i].lock().unwrap();
-                let mut active = false;
-                for (&key, queue) in queues.iter() {
-                    let Some(waiter) = queue
-                        .iter()
-                        .find(|t| t.pi_tid != 0 && t.state() == State::Waiting)
-                    else {
-                        continue;
-                    };
-                    active = true;
-                    if matches!(key.0, 0 | 2)
-                        && key.1 == self.vm
-                        && waiter.pi_owner.load(Ordering::Relaxed) == tid
-                    {
-                        owned.push(key);
-                    }
-                }
-                if !active {
-                    self.table
-                        .0
-                        .pi_shards
-                        .fetch_and(!(1 << i), Ordering::Relaxed);
-                }
-            }
-            for key in owned {
-                if let Ok(effect) =
-                    self.table
-                        .pi_release(key, memory, key.2, tid, PiRelease::WaiterSnapshot)
-                {
-                    self.record(&effect, false);
-                }
-            }
-        }
-        if head == 0 {
-            return;
-        }
-        let Ok(header) = memory.read_array::<24>(head) else {
-            return;
-        };
-        let first = u64::from_le_bytes(header[..8].try_into().unwrap());
-        let offset = i64::from_le_bytes(header[8..16].try_into().unwrap());
-        let pending = u64::from_le_bytes(header[16..].try_into().unwrap());
-        fn release(
-            authority: &Authority,
-            memory: &mut impl trames_memory::CpuMemory,
-            entry: u64,
-            offset: i64,
-            tid: u32,
-        ) {
-            // PI lists use bit zero as a tag. Ordinary robust pthread mutexes
-            // use the same atomic word and shared-key wake as Linux do_exit.
-            let address = (entry & !1).wrapping_add_signed(offset);
-            if address & 3 != 0 {
-                return;
-            }
-            // A tagged PI owner must pass ownership to the queued waiter
-            // and publish OWNER_DIED in the same CAS. A plain wake cannot
-            // complete FUTEX_LOCK_PI or give its caller the mutex.
-            if entry & 1 != 0 {
-                if let Ok(key) =
-                    crate::worker_syscalls::futex_key(memory, authority.vm, address, false)
-                {
-                    if let Ok(effect) = authority.table.pi_release(
-                        key,
-                        memory,
-                        address,
-                        tid,
-                        PiRelease::RobustEntry,
-                    ) {
-                        authority.record(&effect, false);
-                    }
-                }
-                return;
-            }
-            let old = (|| -> Result<(u32, bool), trames_memory::MemoryError> {
-                loop {
-                    let word = u32::from_le_bytes(memory.read_array(address)?);
-                    if word & 0x3fff_ffff != tid {
-                        return Ok((word, false));
-                    }
-                    let next = (word & 0x8000_0000) | 0x4000_0000;
-                    let observed = memory.atomic_op(
-                        address,
-                        4,
-                        trames_memory::AtomicOp::CompareExchange {
-                            expected: word as u128,
-                            replacement: next as u128,
-                        },
-                    )? as u32;
-                    if observed == word {
-                        return Ok((word, true));
-                    }
-                }
-            })();
-            if let Ok((word, true)) = old {
-                if word & 0x8000_0000 != 0 {
-                    if let Ok(key) =
-                        crate::worker_syscalls::futex_key(memory, authority.vm, address, false)
-                    {
-                        authority.record(&authority.table.wake_local(key, 1, u32::MAX), false);
-                    }
-                }
-            }
-        }
-        let mut entry = first;
-        for _ in 0..2048 {
-            if entry & !1 == head || entry & !1 == 0 {
-                break;
-            }
-            let Ok(next) = memory.read_array::<8>(entry & !1) else {
-                break;
-            };
-            if entry & !1 != pending & !1 {
-                release(self, memory, entry, offset, tid);
-            }
-            entry = u64::from_le_bytes(next);
-        }
-        if pending & !1 != 0 {
-            release(self, memory, pending, offset, tid);
-        }
+        self.table
+            .0
+            .table
+            .robust_exit(&mut GuestWords(memory), head, tid, self.vm, |selection| {
+                self.record(&self.table.publish(selection), false);
+            });
     }
 }
 
@@ -1167,7 +518,7 @@ mod tests {
         }
         fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>> {
             let table = self.table.upgrade().unwrap();
-            assert!(table.queues.iter().all(|q| q.try_lock().is_ok()));
+            assert!(table.table.buckets_available());
             assert!(table.ready.try_lock().is_ok());
             self.batches
                 .lock()
@@ -1338,7 +689,7 @@ mod tests {
         table.wait(key, pid, bits, || Ok::<_, ()>(())).unwrap()
     }
     fn empty(table: &Futexes) {
-        assert!(table.0.queues.iter().all(|q| q.lock().unwrap().is_empty()));
+        assert!(table.0.table.is_empty());
     }
     struct ReadyWake {
         table: Weak<Inner>,
@@ -1350,7 +701,7 @@ mod tests {
             // Both readiness and futex bucket locks must be released before
             // callbacks can enter the original executor queue.
             assert!(table.ready.try_lock().is_ok());
-            assert!(table.queues.iter().all(|q| q.try_lock().is_ok()));
+            assert!(table.table.buckets_available());
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1452,15 +803,11 @@ mod tests {
                 .unwrap_err(),
             11
         );
-        assert!(waits
-            .iter()
-            .all(|w| !w.woken() && *w.ticket.key.lock().unwrap() == old));
+        assert!(waits.iter().all(|w| !w.woken() && w.ticket.key() == old));
         let effect = table.requeue(old, new, 1, 2, || Ok::<_, ()>(())).unwrap();
         assert_eq!((effect.woken, effect.moved), (1, 2));
         assert!(waits[0].woken());
-        assert!(waits[1..]
-            .iter()
-            .all(|w| *w.ticket.key.lock().unwrap() == new));
+        assert!(waits[1..].iter().all(|w| w.ticket.key() == new));
         assert_eq!(table.wake(old, 3, u32::MAX), 0);
         assert_eq!(table.wake(new, 3, 1 << 2), 1);
         assert!(waits[1].woken() && !waits[2].woken());
@@ -1569,7 +916,7 @@ mod tests {
         let table = Futexes::default();
         let key = (0, 7, 0x1000);
         let waits: Vec<_> = (1..=512).map(|pid| register(&table, key, pid, 1)).collect();
-        let tickets: Vec<_> = waits.iter().map(|w| w.ticket.clone()).collect();
+        let tickets = waits.clone();
         let barrier = Arc::new(Barrier::new(2));
         let (peer, start) = (table.clone(), barrier.clone());
         let waker = thread::spawn(move || {
@@ -1578,10 +925,7 @@ mod tests {
         });
         let timer = thread::spawn(move || {
             barrier.wait();
-            tickets
-                .iter()
-                .filter(|t| t.decision.result.timeout())
-                .count() as u64
+            tickets.iter().filter(|t| t.timeout()).count() as u64
         });
         let (woke, timed) = (waker.join().unwrap(), timer.join().unwrap());
         assert_eq!(woke + timed, 512);

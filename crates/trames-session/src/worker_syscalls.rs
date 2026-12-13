@@ -464,16 +464,14 @@ pub(super) fn futex_key(
     address: u64,
     private: bool,
 ) -> Result<crate::futex::Key, Errno> {
-    let address = address & 0x00ff_ffff_ffff_ffff;
-    if address > trames_memory::ADDRESS_LIMIT - 4 {
-        return Err(Errno(14));
-    }
-    if !private {
-        if let Some(key) = memory.shared_futex_key(address).map_err(|_| Errno(14))? {
-            return Ok(key);
-        }
-    }
-    Ok((if private { 0 } else { 2 }, vm, address))
+    trames_kernel::futex::resolve_key(
+        vm,
+        address,
+        private,
+        trames_memory::ADDRESS_LIMIT,
+        |word| memory.shared_futex_key(word).map_err(|_| Errno(14)),
+        || Errno(14),
+    )
 }
 pub(super) fn futex_parameters(
     memory: &impl CpuMemory,

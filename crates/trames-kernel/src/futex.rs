@@ -1,9 +1,72 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One terminal outcome per futex wait, shared by every waitv member.
-//! Queue ownership and readiness publication stay with the executor.
+//! The kernel selects waiters. Executors deliver the selected tickets.
+pub mod queue;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use core::time::Duration;
+
+/// The caller performs the syscall-specific alignment and access checks
+/// before resolving a key. A retained copy fault must survive resolution.
+pub fn resolve_key<E>(
+    vm: u64,
+    address: u64,
+    private: bool,
+    limit: u64,
+    shared: impl FnOnce(u64) -> Result<Option<queue::Key>, E>,
+    fault: impl FnOnce() -> E,
+) -> Result<queue::Key, E> {
+    let address = address & 0x00ff_ffff_ffff_ffff;
+    if address + 4 > limit {
+        return Err(fault());
+    }
+    if !private {
+        if let Some(key) = shared(address)? {
+            return Ok(key);
+        }
+    }
+    Ok((if private { 0 } else { 2 }, vm, address))
+}
+
+/// Futex2 supports U32 private/shared words. Other sizes and NUMA
+/// policies are not advertised.
+pub fn validate_word(flags: u32, value: u64) -> Result<(), u32> {
+    if flags & !0x83 != 0 || flags & 3 != 2 || value > u32::MAX as u64 {
+        return Err(22);
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WaitWord {
+    pub address: u64,
+    pub value: u32,
+    pub flags: u32,
+}
+impl WaitWord {
+    pub fn decode(bytes: [u8; 24]) -> Result<Self, u32> {
+        let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        if bytes[20..] != [0; 4] {
+            return Err(22);
+        }
+        validate_word(flags, value)?;
+        Ok(Self {
+            address: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            value: value as u32,
+            flags,
+        })
+    }
+}
+
+pub fn timespec_duration(bytes: [u8; 16]) -> Result<Duration, u32> {
+    let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+        return Err(22);
+    }
+    Ok(Duration::new(sec, ns as u32))
+}
 
 /// The shared WAIT/WAIT_BITSET policy after address and key validation.
 /// Only the clock owner knows the task's monotonic epoch. Fetch a timespec
@@ -32,13 +95,7 @@ impl WaitRequest {
         let delay = if args[3] == 0 {
             None
         } else {
-            let bytes = timespec(args[3])?;
-            let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
-                return Err(22);
-            }
-            let time = Duration::new(sec, ns as u32);
+            let time = timespec_duration(timespec(args[3])?)?;
             let realtime = args[1] & 256 != 0;
             Some(if bitset {
                 time.saturating_sub(elapsed(realtime)?)

@@ -8,6 +8,8 @@ pub mod clock;
 pub mod futex;
 pub mod identity;
 pub mod placement;
+pub mod preemption;
+pub mod scheduling;
 
 #[cfg(not(feature = "guest-amd64"))]
 pub type GuestAbi = trames_execution::Aarch64Abi;
@@ -33,8 +35,6 @@ pub mod power;
 pub mod query;
 #[cfg(feature = "hosted")]
 pub mod rseq;
-#[cfg(feature = "hosted")]
-pub mod scheduling;
 #[cfg(feature = "hosted")]
 pub mod signal;
 #[cfg(feature = "hosted")]

@@ -19,7 +19,6 @@ impl trames_engine::ExecutionInterrupt for Interrupt {
 enum ExecutionRequest {
     Control(Arc<dyn trames_engine::ExecutionInterrupt>),
 }
-type ExitRequests = Vec<ExecutionRequest>;
 // The standalone harness mirrors the real caller: collect under custody and
 // dispatch physical interrupts only after the planning method returns.
 fn service(
@@ -31,7 +30,9 @@ fn service(
 ) -> Option<Instant> {
     let mut exits = Vec::new();
     let maintenance = maintenance.then(|| slots.oldest(active)).flatten();
-    let next = slots.service(now, ready, active, maintenance, &mut exits);
+    let next = slots.service(now, ready, active, maintenance, |interrupt| {
+        exits.push(ExecutionRequest::Control(interrupt.clone()));
+    });
     for ExecutionRequest::Control(interrupt) in exits {
         interrupt.request_exit();
     }

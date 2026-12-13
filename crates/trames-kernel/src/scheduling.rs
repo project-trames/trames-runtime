@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest affinity and ready-queue policy; no execution engine or host threads.
-use std::sync::{
-    atomic::{AtomicU32, AtomicU64, Ordering},
-    Arc,
-};
+#[cfg(feature = "hosted")]
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use crate::placement::{assign_cpus, FAIR_QUANTUM_NS};
 
+#[cfg(feature = "hosted")]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Authority {
     pub uid: u32,
@@ -16,16 +16,15 @@ pub(crate) struct Authority {
 }
 /// The original task's scheduling attributes, shared by its CPU job and owner.
 /// Single-field guest updates use relaxed atomics; there is no host priority change.
-pub struct Attributes {
+pub struct Policy {
     affinity: AtomicU64,
     // High word: policy. Low word: signed nice. sched_setattr changes both.
     cpu: AtomicU64,
     io: AtomicU32,
     timer_slack: AtomicU64,
     default_timer_slack: AtomicU64,
-    credentials: Arc<trames_vfs::CredentialState>,
 }
-impl Default for Attributes {
+impl Default for Policy {
     fn default() -> Self {
         Self {
             affinity: AtomicU64::new(u64::MAX),
@@ -33,11 +32,10 @@ impl Default for Attributes {
             io: AtomicU32::new(NO_IO_CONTEXT),
             timer_slack: AtomicU64::new(50_000),
             default_timer_slack: AtomicU64::new(50_000),
-            credentials: Arc::default(),
         }
     }
 }
-impl Attributes {
+impl Policy {
     pub fn affinity(&self) -> u64 {
         self.affinity.load(Ordering::Relaxed)
     }
@@ -119,6 +117,25 @@ impl Attributes {
             self.set_io_priority(priority);
         }
     }
+}
+
+/// Hosted credentials remain on the original task. Every policy field
+/// and the fork inheritance rules above also work without a VFS.
+#[cfg(feature = "hosted")]
+#[derive(Default)]
+pub struct Attributes {
+    policy: Policy,
+    credentials: Arc<trames_vfs::CredentialState>,
+}
+#[cfg(feature = "hosted")]
+impl core::ops::Deref for Attributes {
+    type Target = Policy;
+    fn deref(&self) -> &Policy {
+        &self.policy
+    }
+}
+#[cfg(feature = "hosted")]
+impl Attributes {
     pub fn credentials(&self) -> &Arc<trames_vfs::CredentialState> {
         &self.credentials
     }
@@ -148,10 +165,10 @@ mod timer_slack_tests {
     use super::*;
     #[test]
     fn fork_default_is_the_parents_current_slack_and_rt_set_is_ignored() {
-        let parent = Attributes::default();
+        let parent = Policy::default();
         assert_eq!(parent.timer_slack(), 50_000);
         parent.set_timer_slack(123456);
-        let child = Attributes::default();
+        let child = Policy::default();
         child.inherit(&parent);
         child.set_timer_slack(17);
         child.set_timer_slack(0);
