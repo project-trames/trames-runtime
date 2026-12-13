@@ -19,7 +19,7 @@ pub(crate) struct Domain {
 struct Active {
     interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
     pending: Arc<AtomicBool>,
-    barriers: Vec<Arc<crate::barrier::Request>>,
+    barriers: crate::barrier::Participants,
     parked: Option<Arc<Paused>>,
 }
 
@@ -41,14 +41,7 @@ impl Drop for ExecutionGuard {
             .unwrap()
             .remove(&self.slot)
             .expect("original execution lease");
-        // Actual barrier requests order both guest CPU and synchronous native
-        // accesses on this host executor. Ordinary lease retirement adds no fence.
-        if !active.barriers.is_empty() {
-            std::sync::atomic::fence(Ordering::SeqCst);
-            for barrier in active.barriers {
-                barrier.acknowledge();
-            }
-        }
+        active.barriers.retire();
     }
 }
 impl ExecutionGuard {
@@ -60,8 +53,11 @@ impl ExecutionGuard {
         let running = active
             .get_mut(&self.slot)
             .expect("original execution lease");
-        running.interrupt = Some(interrupt);
-        (self.scoped || !self.domain.paused()) && !self.pending()
+        let previous = running.interrupt.replace(interrupt);
+        let ready = (self.scoped || !self.domain.paused()) && !self.pending();
+        drop(active);
+        drop(previous);
+        ready
     }
 }
 impl Domain {
@@ -106,7 +102,7 @@ impl Domain {
                     Active {
                         interrupt: None,
                         pending: pending.clone(),
-                        barriers: Vec::new(),
+                        barriers: Default::default(),
                         parked: None,
                     }
                 )
@@ -120,16 +116,16 @@ impl Domain {
             scoped,
         })
     }
-    pub fn barrier(&self, request: &Arc<crate::barrier::Request>, caller: usize) {
+    pub fn barrier(&self, request: &crate::barrier::Dispatch, caller: usize) {
         let mut exits = Vec::new();
         let mut active = self.interrupts.lock().unwrap();
         for (&slot, running) in active.iter_mut() {
-            if slot == caller {
+            if !running
+                .barriers
+                .enlist(request, slot, caller, &running.pending)
+            {
                 continue;
             }
-            request.add();
-            running.barriers.push(request.clone());
-            running.pending.store(true, Ordering::Relaxed);
             if let Some(interrupt) = &running.interrupt {
                 exits.push(ExecutionRequest::Control(interrupt.clone()));
             }
@@ -239,27 +235,20 @@ pub(crate) struct Checkpoint<C: Cpu> {
 }
 impl<C: Cpu> Domains<C> {
     pub fn barrier_domains(&self, original: u64, scope: crate::barrier::Scope) -> Vec<Arc<Domain>> {
-        use crate::barrier::{Scope, REGISTER_GLOBAL};
-        match scope {
-            Scope::Private => vec![self.entries[&original].domain.clone()],
-            Scope::Global => self
-                .entries
-                .values()
-                .map(|entry| entry.domain.clone())
-                .collect(),
-            Scope::RegisteredGlobal => self
-                .entries
-                .values()
-                .filter(|entry| {
-                    entry
-                        .domain
-                        .membarrier_registered
-                        .as_ref()
-                        .is_some_and(|state| state.load(Ordering::Relaxed) & REGISTER_GLOBAL != 0)
-                })
-                .map(|entry| entry.domain.clone())
-                .collect(),
+        if matches!(scope, crate::barrier::Scope::Private) {
+            return vec![self.entries[&original].domain.clone()];
         }
+        self.entries
+            .values()
+            .filter(|entry| {
+                scope.includes(
+                    original,
+                    entry.domain.id,
+                    entry.domain.membarrier_registered.as_deref(),
+                )
+            })
+            .map(|entry| entry.domain.clone())
+            .collect()
     }
     pub fn interrupt_host_pause(&self, exits: &mut ExitRequests) {
         for entry in self.entries.values() {
@@ -923,9 +912,9 @@ mod tests {
         let other = unrelated
             .enter(2, Arc::new(AtomicBool::new(false)))
             .unwrap();
-        let request = crate::barrier::Request::new();
+        let request = crate::barrier::Dispatch::begin();
         original.barrier(&request, 0);
-        request.acknowledge();
+        let request = request.publish();
         assert!(native.pending() && !first.pending() && !other.pending());
         assert!(!request.ready() && !original.paused());
         let interrupt = Arc::new(Interrupt(Default::default()));
@@ -937,9 +926,9 @@ mod tests {
         drop((late, first, other));
         send(|exits| original.pause(exits));
         let scope = original.enter_scoped(0);
-        let request = crate::barrier::Request::new();
+        let request = crate::barrier::Dispatch::begin();
         original.barrier(&request, 1);
-        request.acknowledge();
+        let request = request.publish();
         assert!(scope.pending() && !request.ready());
         drop(scope);
         assert_eq!(request.finish(), Some(0));
@@ -964,10 +953,9 @@ mod tests {
         ready.recv().unwrap();
         let requests: Vec<_> = (0..16)
             .map(|_| {
-                let r = crate::barrier::Request::new();
+                let r = crate::barrier::Dispatch::begin();
                 original.barrier(&r, 1);
-                r.acknowledge();
-                r
+                r.publish()
             })
             .collect();
         assert!(requests.iter().all(|r| !r.ready()));

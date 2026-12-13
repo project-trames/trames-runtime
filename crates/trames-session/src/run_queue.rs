@@ -1405,14 +1405,13 @@ impl<C: Cpu> Epoch<C> {
         scope: crate::barrier::Scope,
         caller: usize,
     ) -> Arc<crate::barrier::Request> {
-        let request = crate::barrier::Request::new();
+        let request = crate::barrier::Dispatch::begin();
         let domains = self.queues.lock().domains.barrier_domains(original, scope);
         // Do not notify/drop acknowledgement resources under the queue lock.
         for domain in domains {
             domain.barrier(&request, caller);
         }
-        request.acknowledge();
-        request
+        request.publish()
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn new(control: Arc<Control>) -> Arc<Self> {

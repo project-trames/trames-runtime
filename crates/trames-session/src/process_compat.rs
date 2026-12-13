@@ -34,7 +34,7 @@ impl<C: Cpu> Kernel<C> {
             crate::barrier::Action::Complete(value) => Ok(value),
             crate::barrier::Action::Fence(_) => {
                 // Joined/solo callers already own all guest execution actors.
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                trames_kernel::barrier::joined();
                 Ok(0)
             }
         }

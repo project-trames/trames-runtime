@@ -4,6 +4,7 @@
 #![cfg_attr(not(feature = "hosted"), no_std)]
 #![recursion_limit = "512"]
 extern crate alloc;
+pub mod barrier;
 pub mod clock;
 pub mod clone;
 pub mod completion;
