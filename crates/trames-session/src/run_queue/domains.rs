@@ -506,6 +506,9 @@ impl<C: Cpu> Domains<C> {
     pub fn paused(&self, pid: u32) -> bool {
         self.entries[&self.tasks[&pid]].domain.paused()
     }
+    pub fn all_paused(&self) -> bool {
+        self.entries.values().all(|entry| entry.domain.paused())
+    }
     pub fn any_paused(&self) -> bool {
         self.entries.values().any(|entry| entry.domain.paused())
     }
@@ -1370,6 +1373,59 @@ mod tests {
         assert!(!pause.can_extend_slice());
     }
 
+    #[test]
+    fn checkpoint_keeps_foreign_queue_order_and_registered_deadlines() {
+        let epoch = Epoch::new(Arc::new(Control::new(1000)));
+        let mut first = memory();
+        let mut second = memory();
+        let mut registry = Default::default();
+        let mut id = None;
+        let now = Instant::now();
+        for pid in 1..=7 {
+            let selected = pid == 2 || pid == 5;
+            let m = if selected { &mut first } else { &mut second };
+            let view = Box::new(m.parallel_view(&mut registry).unwrap());
+            let mut job = job(pid, view, &epoch);
+            if pid >= 5 {
+                job.waiting = Some(WaitState::Sleep {
+                    deadline: now + Duration::from_secs(pid as u64),
+                    remaining: 0,
+                });
+            }
+            if selected {
+                id = Some(job.work.memory.as_deref().unwrap().instruction_identity().0);
+            }
+            epoch.add(job);
+        }
+        let mut q = epoch.queues.lock();
+        q.ready.reserve(32);
+        let capacity = q.ready.capacity();
+        assert_eq!(q.parked.len(), 3);
+        let mut exits = Vec::new();
+        q.domains.pause_bytes(id.unwrap(), &mut exits);
+        epoch.capture_paused(&mut q);
+        assert_eq!(
+            q.ready.iter().map(|job| job.work.pid).collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert_eq!(q.ready.capacity(), capacity);
+        assert_eq!(q.parked.keys().copied().collect::<Vec<_>>(), [6, 7]);
+        assert_eq!(q.parked.next_deadline(), Some(now + Duration::from_secs(6)));
+        let checkpoint = q.domains.take(false).unwrap();
+        assert_eq!(
+            checkpoint
+                .jobs
+                .iter()
+                .map(|job| job.work.pid)
+                .collect::<Vec<_>>(),
+            [2, 5]
+        );
+        drop(q);
+        dispatch_exits(exits);
+        epoch.restore_checkpoint(checkpoint, true);
+        epoch.stop();
+        assert_eq!(epoch.drain().len(), 7);
+    }
     #[test]
     fn mapping_pause_batches_callers_and_keeps_unrelated_mm_and_original_worker() {
         let epoch = Epoch::new(Arc::new(Control::new(10000)));

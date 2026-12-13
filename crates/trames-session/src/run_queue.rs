@@ -2170,19 +2170,28 @@ impl<C: Cpu> Epoch<C> {
         self.refresh_ready(&q);
     }
     fn capture_paused(&self, q: &mut Queues<C>) {
-        for job in std::mem::take(&mut q.ready) {
-            if q.domains.paused(job.work.pid) {
+        if q.domains.all_paused() {
+            for job in q.ready.drain(..) {
                 q.domains.hold(job);
-            } else {
-                q.ready.push_back(job);
             }
-        }
-        for (pid, job) in std::mem::take(&mut q.parked) {
-            if q.domains.paused(pid) {
+            for job in std::mem::take(&mut q.parked).into_values() {
                 q.domains.hold(job);
-            } else {
-                q.parked.insert(pid, job);
             }
+        } else {
+            // Queue membership retains the original registered domain. Rotate
+            // exactly the initial length, preserving FIFO and deque capacity.
+            for _ in 0..q.ready.len() {
+                let job = q.ready.pop_front().unwrap();
+                if job.domain.as_ref().expect("registered ready job").paused() {
+                    q.domains.hold(job);
+                } else {
+                    q.ready.push_back(job);
+                }
+            }
+            q.parked.transfer_if(
+                |job| job.domain.as_ref().expect("registered parked job").paused(),
+                |job| q.domains.hold(job),
+            );
         }
         self.refresh_ready(q);
         q.domains.notify_ready();

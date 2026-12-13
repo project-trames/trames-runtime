@@ -94,3 +94,70 @@ fn reproject_after_clock_change_and_replace_original_number() {
         vec![6, 7]
     );
 }
+
+#[test]
+fn partial_extraction_never_rearms_untouched_records() {
+    let mut queue = Parked::default();
+    for id in 1..=1024 {
+        let job = Job::at(id as u64);
+        job.current.set(Interest {
+            external: true,
+            device: true,
+            compiling: true,
+        });
+        queue.insert(id, job);
+    }
+    for job in queue.values() {
+        job.current.set(Interest::default());
+    }
+    let first = queue
+        .extract_if(|job| job.when.get().unwrap() % 2 == 0)
+        .next()
+        .unwrap();
+    assert_eq!(first.when.get(), Some(2));
+    assert_eq!(queue.compile_count(), 1023);
+    assert_eq!(
+        queue
+            .extract_if(|job| job.when.get().unwrap() % 2 == 0)
+            .count(),
+        511
+    );
+    assert_eq!(queue.compile_count(), 512);
+    assert!(queue.external() && queue.device_pending());
+    assert!(queue.values().all(|job| job.reads.get() == 1));
+    assert_eq!(queue.expired(6), vec![1, 3, 5]);
+    assert_eq!(queue.next_deadline(), Some(7));
+    assert_eq!(queue.extract_if(|_| true).count(), 512);
+    assert!(!queue.external() && !queue.device_pending());
+    assert_eq!(queue.compile_count(), 0);
+    assert!(queue.is_empty() && queue.next_deadline().is_none());
+}
+
+#[test]
+fn bulk_transfer_preserves_original_interests_and_already_issued_expiries() {
+    let mut queue = Parked::default();
+    for id in 1..=100 {
+        let job = Job::at(id as u64);
+        job.current.set(Interest {
+            external: true,
+            device: true,
+            compiling: true,
+        });
+        queue.insert(id, job);
+    }
+    assert_eq!(queue.expired(1), vec![1]);
+    for job in queue.values() {
+        job.current.set(Interest::default());
+    }
+    let mut moved = 0;
+    queue.transfer_if(|job| job.when.get().unwrap() > 3, |_| moved += 1);
+    assert_eq!(moved, 97);
+    assert_eq!(queue.compile_count(), 3);
+    assert_eq!(queue.next_deadline(), Some(2));
+    assert_eq!(queue[&1].reads.get(), 2);
+    assert_eq!(queue[&2].reads.get(), 1);
+    assert_eq!(queue.expired(3), vec![2, 3]);
+    queue.transfer_if(|_| true, |_| moved += 1);
+    assert!(queue.is_empty() && !queue.external() && !queue.device_pending());
+    assert_eq!(moved, 100);
+}
