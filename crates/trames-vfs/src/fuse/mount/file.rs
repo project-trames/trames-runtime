@@ -950,32 +950,23 @@ impl File {
                     });
                     position.snapshot()
                 };
-                let mut len = match command {
+                let requested = match command {
                     FileCommand::Read { count, .. } => *count,
                     FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
                         bytes.len()
                     }
                     _ => unreachable!(),
-                }
-                .min(self.reference.fs.connection.data_limit());
-                if start > i64::MAX as u64 || (len as u64) > i64::MAX as u64 - start {
-                    return Err(Errno(22));
-                }
+                };
+                Vfs::check_io_range(start, requested as u64)?;
+                let mut len = requested.min(self.reference.fs.connection.data_limit());
                 if write && flags & 0x400 != 0 {
                     start =
                         u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap());
                 }
                 if write && len != 0 {
-                    let limit = v.file_size_limit.get();
-                    if start >= limit {
-                        v.file_size_signal.set(true);
-                        return Err(Errno(27));
-                    }
-                    if start >= i64::MAX as u64 {
-                        return Err(Errno(27));
-                    }
-                    len = len.min((limit - start) as usize);
-                    len = len.min((i64::MAX as u64 - start) as usize);
+                    len = Vfs::write_length(start, len, v.file_size_limit.get(), || {
+                        v.file_size_signal.set(true)
+                    })?;
                 }
                 let mut body = vec![0; 40];
                 body[..8].copy_from_slice(&fh.to_le_bytes());

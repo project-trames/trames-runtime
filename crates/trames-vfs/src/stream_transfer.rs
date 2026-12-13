@@ -425,12 +425,13 @@ impl StreamTransfer {
             if self.mode != TransferMode::Sendfile && self.flags & !15 != 0 {
                 return Err(Errno(22));
             }
-            if !fd_can_read(source.flags.get()) || !fd_can_write(dest.flags.get()) {
-                return Err(Errno(9));
-            }
-            if self.mode != TransferMode::Tee && dest.flags.get() & 0x400 != 0 {
-                return Err(Errno(22));
-            }
+            use trames_kernel_files::io::Transfer;
+            let kind = if self.mode == TransferMode::Tee {
+                Transfer::Tee
+            } else {
+                Transfer::SendfileOrSplice
+            };
+            Vfs::check_transfer_modes(kind, source.flags.get(), dest.flags.get())?;
         }
         let source_pipe = source.pipe.as_ref().map(|p| p.data.clone());
         let dest_pipe = dest.pipe.as_ref().map(|p| p.data.clone());

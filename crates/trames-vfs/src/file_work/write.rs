@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One accepted regular-file write, including its byte cursor and OFD position.
 use super::*;
+use trames_kernel_files::{io::WriteProgress, status::O_APPEND};
 use trames_shared::FileTransactionLease;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Policy<'a> {
-    pub append: bool,
-    pub defer_sync: bool,
-    pub range_offset: u64,
-    pub range_count: usize,
-    pub limit: u64,
+    pub progress: &'a WriteProgress,
     pub end: &'a std::cell::Cell<Option<u64>>,
 }
 pub(super) struct CopyTail {
@@ -20,21 +17,14 @@ pub(super) struct CopyTail {
 pub(super) struct Cursor {
     lease: Option<FileTransactionLease>,
     position: Option<Position>,
-    offset: u64,
-    range_offset: u64,
-    limit: usize,
-    size_limit: u64,
-    done: usize,
-    data_done: bool,
+    progress: WriteProgress,
     sync: Option<Sync>,
     signal: bool,
-    append: bool,
 }
 struct Position {
     file: SharedFd,
     original: u64,
-    end: u64,
-    commit: bool,
+    end: Option<u64>,
 }
 impl Position {
     fn begin(file: SharedFd) -> Result<Self> {
@@ -44,17 +34,21 @@ impl Position {
         Ok(Self {
             file,
             original,
-            end: original,
-            commit: true,
+            end: None,
         })
     }
 }
 impl Drop for Position {
     fn drop(&mut self) {
-        self.file
-            .open
-            .file_position
-            .finish(self.commit.then_some(self.end));
+        self.file.open.file_position.finish(self.end);
+    }
+}
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        // Position releases after the data transaction on every exit path.
+        if let Some(position) = &mut self.position {
+            position.end = self.progress.committed_end();
+        }
     }
 }
 pub(super) struct Sync {
@@ -149,10 +143,10 @@ enum Start {
 }
 impl Cursor {
     pub(super) fn interruptible(&self) -> bool {
-        !self.data_done && !self.signal
+        self.progress.writing() && !self.signal
     }
     pub(super) fn progress(&self) -> usize {
-        self.done
+        self.progress.done()
     }
     pub(super) fn file_size_signal(&self) -> bool {
         self.signal
@@ -187,17 +181,14 @@ impl Cursor {
         };
         let range_offset = explicit.unwrap_or_else(|| position.as_ref().unwrap().original);
         let flags = target.0.open.flags.get();
-        let offset = if flags & 0x400 != 0 {
-            data.len()
-        } else {
-            range_offset
-        };
+        let append_eof = (flags & O_APPEND != 0).then(|| data.len());
         let sync = fd_status::write_sync(flags, requested_sync).map(Sync::new);
         let bytes = match &mut work.command {
             FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => bytes,
             _ => unreachable!(),
         };
         if let Some(tail) = &work.copy_tail {
+            let offset = append_eof.unwrap_or(range_offset);
             if !bytes.is_empty()
                 && offset == data.len()
                 && tail.from.checked_add(bytes.len() as u64) == Some(offset)
@@ -211,33 +202,19 @@ impl Cursor {
         Start::Ready(Box::new(Self {
             lease,
             position,
-            offset,
-            range_offset,
-            limit: bytes.len().min(crate::MAX_FILE_WRITE),
-            size_limit: work.paths.view.borrow().file_size_limit.get(),
-            done: 0,
-            data_done: false,
+            progress: WriteProgress::new(
+                range_offset,
+                bytes.len().min(crate::MAX_FILE_WRITE),
+                work.paths.view.borrow().file_size_limit.get(),
+                append_eof,
+            ),
             sync,
             signal: false,
-            append: flags & 0x400 != 0,
         }))
     }
-    fn record(&mut self, count: usize) {
-        self.done += count;
-        if count != 0 {
-            if let Some(position) = &mut self.position {
-                position.end = self.offset + self.done as u64;
-            }
-        }
-    }
     fn finish_data(&mut self) {
-        self.data_done = true;
+        self.progress.finish_data(self.sync.is_some());
         self.lease.take();
-        if self.sync.is_some() {
-            if let Some(position) = &mut self.position {
-                position.commit = false;
-            }
-        }
     }
 }
 impl FileWork {
@@ -259,13 +236,9 @@ impl FileWork {
         self
     }
     pub(crate) fn cancelled_write_progress(&self) -> usize {
-        self.write.as_ref().map_or(0, |cursor| {
-            if cursor.data_done && cursor.sync.is_some() {
-                0
-            } else {
-                cursor.done
-            }
-        })
+        self.write
+            .as_ref()
+            .map_or(0, |cursor| cursor.progress.visible_prefix())
     }
     pub(super) fn cursor_sync(&self) -> bool {
         let valid = match self.command {
@@ -365,7 +338,7 @@ impl FileWork {
         }
         let target = self.target.as_ref().unwrap().clone();
         let cursor = self.write.as_mut().unwrap();
-        if !cursor.data_done {
+        if cursor.progress.writing() {
             let scope = resource_io::Scope::enter();
             let _transaction = cursor.lease.as_ref().map(FileTransactionLease::enter);
             let bytes = match &self.command {
@@ -374,11 +347,7 @@ impl FileWork {
             };
             let end = std::cell::Cell::new(None);
             let policy = Policy {
-                append: cursor.append && cursor.done == 0,
-                defer_sync: true,
-                range_offset: cursor.range_offset,
-                range_count: cursor.limit,
-                limit: cursor.size_limit,
+                progress: &cursor.progress,
                 end: &end,
             };
             let reply = self.paths.file_operation(self.exclusive, |v| {
@@ -388,8 +357,8 @@ impl FileWork {
                 };
                 v.file_write_description_inner::<false>(
                     &descriptor,
-                    &bytes[cursor.done..cursor.limit],
-                    Some(cursor.offset + cursor.done as u64),
+                    &bytes[cursor.progress.remaining()],
+                    Some(cursor.progress.offset()),
                     None,
                     (0, 0),
                     &mut 0,
@@ -411,24 +380,14 @@ impl FileWork {
             let count = match result {
                 Ok(FileValue::Count(count)) => count as usize,
                 Err(_) if pending.is_some() => pending.as_ref().unwrap().progress,
-                Err(error) if cursor.done == 0 => return self.finish_write(Err(error)),
+                Err(error) if cursor.progress.done() == 0 => return self.finish_write(Err(error)),
                 Err(_) => 0,
                 _ => unreachable!("file write returns a byte count"),
             };
-            if count != 0 {
-                if let Some(end) = end.get() {
-                    // HostFS must keep its original atomic append. Its native
-                    // writer can choose a later EOF than the cached inode; use
-                    // that actual first prefix to pin all following offsets.
-                    cursor.offset = end
-                        .checked_sub((cursor.done + count) as u64)
-                        .expect("backend end precedes its committed prefix");
-                }
-            }
-            cursor.record(count);
+            cursor.progress.record(count, end.get());
             if count != 0 {
                 if let Some(end) = &self.write_end {
-                    end.store(cursor.offset + cursor.done as u64, Ordering::Relaxed);
+                    end.store(cursor.progress.offset(), Ordering::Relaxed);
                 }
             }
             drop(_transaction);
@@ -453,16 +412,14 @@ impl FileWork {
                 Some((Err(error), _)) => return self.finish_write(Err(error)),
                 None => return self.defer_operation(),
             }
+            cursor.progress.synced();
         }
-        if let Some(position) = &mut self.write.as_mut().unwrap().position {
-            position.commit = true;
-        }
-        let count = self.write.as_ref().unwrap().done as u64;
+        let count = cursor.progress.done() as u64;
         self.finish_write(Ok(count))
     }
     pub(super) fn fail_write(mut self, error: Errno) -> FileOutcome {
         let cursor = self.write.as_mut().unwrap();
-        if cursor.done == 0 || cursor.data_done {
+        if cursor.progress.done() == 0 || !cursor.progress.writing() {
             return self.finish_write(Err(error));
         }
         cursor.finish_data();
@@ -792,7 +749,7 @@ mod tests {
         let Start::Ready(cursor) = Cursor::begin(&mut work) else {
             panic!("original append admission");
         };
-        assert_eq!(cursor.offset, 4);
+        assert_eq!(cursor.progress.offset(), 4);
         work.write = Some(cursor);
         std::fs::OpenOptions::new()
             .append(true)

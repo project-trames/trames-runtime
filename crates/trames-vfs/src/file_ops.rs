@@ -627,15 +627,20 @@ impl Vfs {
         offered: &mut usize,
         policy: Option<file_work::WritePolicy>,
     ) -> Result<usize> {
-        let file_size_limit =
-            policy.map_or_else(|| self.file_size_limit.get(), |policy| policy.limit);
+        let file_size_limit = policy.map_or_else(
+            || self.file_size_limit.get(),
+            |policy| policy.progress.size_limit(),
+        );
         let o = descriptor.open.borrow();
-        let synchronous = if policy.is_some_and(|policy| policy.defer_sync) {
+        let synchronous = if policy.is_some() {
             None
         } else {
             fd_status::write_sync(o.flags.get(), sync)
         };
-        let append = policy.map_or_else(|| o.flags.get() & 0x400 != 0, |policy| policy.append);
+        let append = policy.map_or_else(
+            || o.flags.get() & 0x400 != 0,
+            |policy| policy.progress.append(),
+        );
         if offset.is_some() && o.pipe.is_some() {
             return Err(Errno(29));
         }
@@ -723,10 +728,9 @@ impl Vfs {
                         return Err(Errno(11));
                     }
                     let at = offset.unwrap_or(position.value);
-                    Self::check_io_range(
-                        policy.map_or(at, |policy| policy.range_offset),
-                        policy.map_or(bytes.len(), |policy| policy.range_count) as u64,
-                    )?;
+                    let (start, requested) =
+                        policy.map_or((at, bytes.len()), |p| p.progress.original_range());
+                    Self::check_io_range(start, requested as u64)?;
                     let result = data.write_limited(at, bytes, append, file_size_limit, || {
                         self.file_size_signal.set(true)
                     });
@@ -792,12 +796,11 @@ impl Vfs {
                 if offset.is_none() && file_position.pending() {
                     return Err(Errno(11));
                 }
-                Self::check_io_range(
-                    policy.map_or(offset.unwrap_or(file_position.value), |policy| {
-                        policy.range_offset
-                    }),
-                    policy.map_or(bytes.len(), |policy| policy.range_count) as u64,
-                )?;
+                let (start, requested) = policy
+                    .map_or((offset.unwrap_or(file_position.value), bytes.len()), |p| {
+                        p.progress.original_range()
+                    });
+                Self::check_io_range(start, requested as u64)?;
                 let position = if append {
                     b.len()
                 } else {
@@ -823,17 +826,11 @@ impl Vfs {
                 let bytes = if plain {
                     bytes
                 } else {
-                    if position >= file_size_limit {
-                        self.file_size_signal.set(true);
-                        return Err(Errno(27));
-                    }
-                    let bytes = &bytes[..bytes
-                        .len()
-                        .min(usize::try_from(file_size_limit - position).unwrap_or(usize::MAX))];
-                    let end = position
-                        .checked_add(bytes.len() as u64)
-                        .filter(|&n| n <= i64::MAX as u64)
-                        .ok_or(Errno(27))?;
+                    let count = Self::write_length(position, bytes.len(), file_size_limit, || {
+                        self.file_size_signal.set(true)
+                    })?;
+                    let bytes = &bytes[..count];
+                    let end = position + count as u64;
                     if seals.is_some_and(|s| s & 0x18 != 0 || s & 4 != 0 && end > b.len()) {
                         return Err(Errno(1));
                     }

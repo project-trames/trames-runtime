@@ -219,6 +219,7 @@ impl Vfs {
         // when a caller did not use the optional batch conflict check.
         let mut guard = offset.is_none().then(|| o.file_position.lock().unwrap());
         let start = offset.unwrap_or_else(|| guard.as_ref().unwrap().value);
+        Self::check_io_range(start, count as u64)?;
         let size = count.min(usize::try_from(length.saturating_sub(start)).unwrap_or(usize::MAX));
         if size == 0 {
             return Ok(None);

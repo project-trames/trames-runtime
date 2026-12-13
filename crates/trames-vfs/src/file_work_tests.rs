@@ -579,3 +579,75 @@ fn file_copy_resumes_after_a_committed_chunk_and_a_layout_wait() {
     assert_eq!(count(contender), Ok(1));
     assert_eq!(v.pread(output, 8, block as u64 - 1).unwrap(), b"XQQQQQQQ");
 }
+
+fn limited_copy(
+    v: &Vfs,
+    fd: u32,
+    out: u32,
+    from: Option<u64>,
+    to: Option<u64>,
+    count: u64,
+) -> FileReply {
+    let work = FileWork::from_vfs(
+        v,
+        target(v, out),
+        FileCommand::Copy {
+            input: target(v, fd),
+            transfer: Arc::new(std::sync::Mutex::new(FileCopy::new(
+                Ok(from),
+                Ok(to),
+                count,
+                true,
+            ))),
+        },
+    );
+    let FileOutcome::Complete(reply) = work.run() else {
+        panic!("in-memory copy should complete")
+    };
+    reply
+}
+
+#[test]
+fn copy_limit_at_internal_boundary_returns_the_prefix_without_an_extra_signal() {
+    let mut v = Vfs::default();
+    let block = storage::MAX_TRANSFER as u64;
+    v.import_file(b"/src", vec![0x41; block as usize + 4096])
+        .unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/src", 0, 0).unwrap();
+    let out = v.open_at(AT_FDCWD, b"/out", 0x42, 0o600).unwrap();
+    v.set_file_size_limit(block);
+    let reply = limited_copy(&v, fd, out, None, None, block + 4096);
+    assert!(matches!(reply.result,Ok(FileValue::Transfer{count,..}) if count == block));
+    assert!(!reply.file_size_signal);
+    assert_eq!(v.seek(fd, 0, 1), Ok(block));
+    assert_eq!(v.seek(out, 0, 1), Ok(block));
+    assert_eq!(v.pread(out, 2, block - 1).unwrap(), b"A");
+    let next = limited_copy(&v, fd, out, None, None, 1);
+    assert_eq!(next.result.err(), Some(Errno(27)));
+    assert!(next.file_size_signal);
+}
+
+#[test]
+fn copy_limit_precedes_eof_and_clips_before_testing_same_inode_overlap() {
+    let mut v = Vfs::default();
+    v.import_file(b"/data", b"abcdefgh".to_vec()).unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/data", 2, 0).unwrap();
+    v.set_file_size_limit(6);
+    for n in [0, 2] {
+        let eof = limited_copy(&v, fd, fd, Some(8), Some(6), n);
+        assert_eq!(eof.result.err(), Some(Errno(27)));
+        assert!(eof.file_size_signal);
+    }
+    let short = limited_copy(&v, fd, fd, Some(0), Some(4), 6);
+    assert!(matches!(
+        short.result,
+        Ok(FileValue::Transfer {
+            count: 2,
+            from: 2,
+            to: Some(6)
+        })
+    ));
+    assert!(!short.file_size_signal);
+    assert_eq!(v.pread(fd, 8, 0).unwrap(), b"abcdabgh");
+    assert_eq!(v.seek(fd, 0, 1), Ok(0));
+}

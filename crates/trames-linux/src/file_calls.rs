@@ -113,15 +113,13 @@ impl CopyParameters {
         }
         let to_offset = if copy {
             let to = regular_file(vfs, output, true)?;
-            if vfs.flags(output)? & 0x400 != 0 {
-                return Err(Errno(9));
-            }
+            Vfs::check_copy_modes(vfs.flags(input)?, vfs.flags(output)?)?;
             let offset = if out_pointer == 0 {
                 vfs.seek(output, 0, 1)?
             } else {
                 copy_offset(vfs, output, out_pointer, memory)?
             };
-            count = Vfs::copy_file_range_length(&from, &to, from_offset, offset, count)?;
+            count = vfs.copy_file_range_length(&from, &to, from_offset, offset, count)?;
             Some(offset)
         } else {
             None
@@ -383,6 +381,41 @@ mod tests {
         assert_eq!(l.file_syscall(285, a, &mut memory, &mut io), Ok(3));
         assert_eq!(l.vfs.seek(from, 0, 1).unwrap(), 3);
         assert_eq!(l.vfs.pread(to, 3, 0).unwrap(), b"abc");
+    }
+    #[test]
+    fn copy_checks_access_even_at_eof_and_signals_only_at_the_size_limit() {
+        let mut l = Linux::new(0x3000);
+        let mut memory = Memory::default();
+        memory.map(0x1000, 4096, Permissions::RW).unwrap();
+        l.vfs.import_file(b"/src", b"abcdefgh".to_vec()).unwrap();
+        let from = l.vfs.open_at(-100, b"/src", 0, 0).unwrap();
+        let to = l.vfs.open_at(-100, b"/dst", 0x42, 0o600).unwrap();
+        let mut io = CapturedOutput::default();
+        l.vfs.set_file_size_limit(3);
+        let args = [from as u64, 0x1000, to as u64, 0x1008, 8, 0];
+        assert_eq!(l.file_syscall(285, args, &mut memory, &mut io), Ok(3));
+        assert!(!l.take_file_size_signal());
+        assert_eq!(memory.read_u64(0x1000).unwrap(), 3);
+        assert_eq!(memory.read_u64(0x1008).unwrap(), 3);
+        memory.write_array(0x1000, 8u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            l.file_syscall(285, args, &mut memory, &mut io),
+            Err(Errno(27))
+        );
+        assert!(l.take_file_size_signal());
+        assert_eq!(memory.read_u64(0x1000).unwrap(), 8);
+        assert_eq!(memory.read_u64(0x1008).unwrap(), 3);
+        assert_eq!(l.vfs.seek(from, 0, 1), Ok(0));
+        assert_eq!(l.vfs.seek(to, 0, 1), Ok(0));
+        assert_eq!(l.vfs.pread(to, 8, 0).unwrap(), b"abc");
+        let mut bad = args;
+        bad[2] = from as u64;
+        bad[4] = 0;
+        assert_eq!(
+            l.file_syscall(285, bad, &mut memory, &mut io),
+            Err(Errno(9))
+        );
+        assert!(!l.take_file_size_signal());
     }
     #[test]
     fn copy_checks_the_full_range_before_eof_and_has_no_effect_on_error() {

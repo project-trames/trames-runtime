@@ -694,17 +694,9 @@ impl PlainFile {
         self.check_transaction()?;
         let old_length = data.len();
         let position = if append { old_length } else { offset };
-        if position >= limit {
-            signal();
-            return Err(Errno(27));
-        }
-        let bytes = &bytes[..bytes
-            .len()
-            .min(usize::try_from(limit - position).unwrap_or(usize::MAX))];
-        let end = position
-            .checked_add(bytes.len() as u64)
-            .filter(|end| *end <= i64::MAX as u64)
-            .ok_or(Errno(27))?;
+        let count = Vfs::write_length(position, bytes.len(), limit, signal)?;
+        let bytes = &bytes[..count];
+        let end = position + count as u64;
         let growth = self
             .charge
             .get()

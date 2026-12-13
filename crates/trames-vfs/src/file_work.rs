@@ -3,6 +3,7 @@
 //! guest pointers, source task execution and descriptor membership stay outside.
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use trames_kernel_files::io::{self as file_io_policy, Transfer};
 mod open;
 mod read;
 pub(super) use open::Request as ResourceOpen;
@@ -2661,32 +2662,49 @@ impl Drop for FileCopy {
         drop(self.cancel_pending());
     }
 }
+fn io_errno(error: file_io_policy::Error, signal: impl FnOnce()) -> Errno {
+    use file_io_policy::Error::*;
+    Errno(match error {
+        BadAccess => 9,
+        Invalid => 22,
+        Overflow => 75,
+        FileTooLarge => 27,
+        SizeLimit => {
+            signal();
+            27
+        }
+    })
+}
 impl Vfs {
     pub const MAX_RW_COUNT: u64 = i32::MAX as u64 & !(trames_memory::PAGE_SIZE - 1);
     /// Linux rw_verify_area validates the requested range before EOF or append
     /// placement can shorten or redirect a transfer.
     pub fn check_io_range(offset: u64, count: u64) -> Result<()> {
-        if offset
-            .checked_add(count)
-            .is_some_and(|end| end <= i64::MAX as u64)
-        {
-            Ok(())
-        } else {
-            Err(Errno(22))
-        }
+        file_io_policy::check_range(offset, count).map_err(|e| io_errno(e, || {}))
+    }
+    pub(super) fn write_length(
+        start: u64,
+        count: usize,
+        limit: u64,
+        signal: impl FnOnce(),
+    ) -> Result<usize> {
+        file_io_policy::write_length(start, count as u64, limit)
+            .map(|n| n as usize)
+            .map_err(|e| io_errno(e, signal))
+    }
+    pub(super) fn check_transfer_modes(kind: Transfer, input: u32, output: u32) -> Result<()> {
+        kind.check(input, output).map_err(|e| io_errno(e, || {}))
     }
     pub fn check_sendfile_modes(input: u32, output: u32) -> Result<()> {
-        if !fd_can_read(input) || !fd_can_write(output) {
-            return Err(Errno(9));
-        }
-        if output & 0x400 != 0 {
-            return Err(Errno(22));
-        }
-        Ok(())
+        Self::check_transfer_modes(Transfer::SendfileOrSplice, input, output)
     }
-    /// Linux copy_file_range validates the original unsigned range before EOF
-    /// shortening. Both embedding and retained native I/O use this prelude.
+    pub fn check_copy_modes(input: u32, output: u32) -> Result<()> {
+        Self::check_transfer_modes(Transfer::CopyRange, input, output)
+    }
+    /// Both embedding and retained I/O apply the caller's size limit once to
+    /// the full request, before splitting the transfer into provider chunks.
     pub fn copy_file_range_length(
+        &self,
         source: &[u8; 128],
         target: &[u8; 128],
         from: u64,
@@ -2702,20 +2720,16 @@ impl Vfs {
                 return Err(Errno(22));
             }
         }
-        from.checked_add(count).ok_or(Errno(75))?;
-        to.checked_add(count).ok_or(Errno(75))?;
-        if from > i64::MAX as u64 || to > i64::MAX as u64 {
-            return Err(Errno(22));
-        }
         let size = u64::from_le_bytes(source[48..56].try_into().expect("size"));
-        let count = count.min(size.saturating_sub(from));
-        if source[..16] == target[..16]
-            && from < to.saturating_add(count)
-            && to < from.saturating_add(count)
-        {
-            return Err(Errno(22));
-        }
-        Ok(count)
+        file_io_policy::copy_length(
+            from,
+            to,
+            count,
+            size,
+            self.file_size_limit.get(),
+            source[..16] == target[..16],
+        )
+        .map_err(|e| io_errno(e, || self.file_size_signal.set(true)))
     }
 }
 pub(super) fn repeat_tail(seed: &[u8], count: usize) -> Vec<u8> {
@@ -2837,9 +2851,7 @@ impl FileCopy {
                     )?)?);
                 }
                 let target = self.target_stat.unwrap();
-                if v.flags(output)? & 0x400 != 0 {
-                    return Err(Errno(9));
-                }
+                Vfs::check_copy_modes(v.flags(input)?, v.flags(output)?)?;
                 let offset = if let Some(to) = self.start_to {
                     to
                 } else {
@@ -2851,7 +2863,7 @@ impl FileCopy {
                     to
                 };
                 self.count =
-                    Vfs::copy_file_range_length(&source, &target, from, offset, self.count)?;
+                    v.copy_file_range_length(&source, &target, from, offset, self.count)?;
                 Some(offset)
             } else {
                 None

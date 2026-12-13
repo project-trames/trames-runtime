@@ -2525,3 +2525,18 @@ fn linked_disk_tmpfile_reopens_with_its_original_object_identity() {
     let fd = v.open_at(AT_FDCWD, b"/published", 0, 0).unwrap();
     assert_eq!(v.read(fd, 64).unwrap(), b"published temporary file");
 }
+
+#[test]
+fn disk_read_checks_signed_range_before_eof_or_reserving_position() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    v.import_file(b"/data", b"abcdef".to_vec()).unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/data", 0, 0).unwrap();
+    let end = i64::MAX - 2;
+    assert_eq!(v.seek(fd, end, 0), Ok(end as u64));
+    for offset in [None, Some(end as u64)] {
+        assert_eq!(v.prepare_disk_read(fd, 8, offset).err(), Some(Errno(22)));
+        assert!(v.prepare_disk_read(fd, 2, offset).unwrap().is_none());
+        assert_eq!(v.seek(fd, 0, 1), Ok(end as u64));
+    }
+}
