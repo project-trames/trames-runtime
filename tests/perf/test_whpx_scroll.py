@@ -4,7 +4,8 @@ from pathlib import Path
 import runpy
 import unittest
 
-summarize = runpy.run_path(str(Path(__file__).with_name("whpx-scroll.py")))["summarize"]
+tools = runpy.run_path(str(Path(__file__).with_name("whpx-scroll.py")))
+summarize = tools["summarize"]
 
 
 class ScrollTest(unittest.TestCase):
@@ -81,6 +82,56 @@ class ScrollTest(unittest.TestCase):
         self.samples.reverse()
         with self.assertRaises(ValueError):
             self.result()
+
+    def timed_frames(self):
+        for sample in self.samples:
+            sample.update(origin_unix_ns=10_000_000_000, pauses_ns=[], pause_lost=0)
+        return [{"kind": "frame", "window": 8, "sequence": i,
+                 "queued_us": t - 4000, "delivered_us": t + 1000,
+                 "timing": {"apply_us": t - 3000, "ack_us": t, "software": False},
+                 "presented": True}
+                for i, t in enumerate((11_151_000, 11_152_000, 13_450_000, 15_000_000))]
+
+    def test_clipped_concurrent_pauses_and_frame_intervals(self):
+        events = self.timed_frames()
+        self.samples[3]["pauses_ns"] = [[1_100_000_000, 100_000_000],
+                                        [1_180_000_000, 50_000_000]]
+        # An arbitrary copy timestamp must not move the page on the timeline.
+        result = summarize(self.report, self.samples, 0, events)
+        first = result["passes"][0]
+        self.assertEqual(first["pause_union_ns"], 130_000_000)
+        self.assertEqual(first["pause_in_longest_gap_ns"], 80_000_000)
+        p = first["presentation"]
+        self.assertEqual(p["acks"], 3)
+        self.assertEqual(p["in_flight_ns"], 11_000_000)
+        self.assertEqual(p["in_longest_gap"]["acks"], 2)
+        self.assertEqual(p["in_longest_gap"]["applying_ns"], 5_000_000)
+        # Two early frames overlap the pause. Only the late frame adds 4 ms.
+        self.assertEqual(p["gaps_over_500ms"][-1]["outside_both_ns"], 2_216_000_000)
+        self.assertEqual(p["queue_to_apply_p95_ns"], 1_000_000)
+        self.assertEqual(p["apply_to_ack_p95_ns"], 3_000_000)
+
+    def test_reject_mixed_windows_and_bad_clocks(self):
+        events = self.timed_frames()
+        events[1]["window"] = 9
+        with self.assertRaises(ValueError):
+            summarize(self.report, self.samples, 0, events)
+        aligned = summarize(self.report, self.samples, 0, events, 8)
+        self.assertEqual(aligned["passes"][0]["presentation"]["acks"], 2)
+        events[0]["delivered_us"] = events[0]["queued_us"]
+        with self.assertRaises(ValueError):
+            summarize(self.report, self.samples, 0, events, 8)
+
+    def test_wheel_excludes_pending_frames_and_later_actions(self):
+        events = self.timed_frames()
+        report = {"origin": 11000, "valid": True, "wheels": [[100, 149], [2000, 2010]],
+                  "actions_us": [[11_080_000, 11_110_000], [12_950_000, 13_010_000]]}
+        first, second = tools["wheel_timings"](report, events)
+        self.assertEqual(first, {"dom_us": 20000, "raf_us": 69000, "next_ack_us": None})
+        self.assertEqual(second["next_ack_us"], 500000)
+        report["wheels"].pop()
+        with self.assertRaises(ValueError):
+            tools["wheel_timings"](report, events)
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Align a Firefox scroll report with a single, closed WHPX profile.
 
-Use the original Windows file's last write time. The final counter sample is
-written on shutdown. Page and host wall clocks must agree during the capture.
+For legacy profiles use the original Windows file's last write time. New
+profiles record their UTC origin. Page and host wall clocks must agree.
 Pass totals use whole intervals inside the pass. For the longest callback gap
 we also report the enclosing samples, which can include time outside the gap.
 Concurrent timers overlap. For fully loaded pages the image timings match
@@ -47,7 +47,117 @@ def image_timings(report):
     }
 
 
-def summarize(report, samples, last_write_ns):
+def covered(spans, start, end):
+    """Wall time in the union of half-open intervals, clipped to this window."""
+    total, cursor = 0, start
+    for left, right in sorted(spans):
+        if left >= end:
+            break
+        total += max(0, min(end, right) - max(cursor, left))
+        cursor = max(cursor, right)
+    return total
+
+
+def frame_timeline(events, origin, results, window_id, phases, pauses):
+    # Use the same window for both passes. Never pool multiple HWNDs, even
+    # if one contributes most of the frame traffic.
+    rows = []
+    seen = set()
+    begin, finish = results[0]["pass_ns"][0], results[-1]["pass_ns"][1]
+    for event in events:
+        if event["kind"] != "frame":
+            continue
+        queued = event["queued_us"] * 1000 - origin
+        delivered = event["delivered_us"] * 1000 - origin
+        if delivered < begin or queued >= finish:
+            continue
+        if window_id is not None and event["window"] != window_id:
+            continue
+        if event["sequence"] in seen:
+            raise ValueError("duplicate frame sequence")
+        seen.add(event["sequence"])
+        if not event["presented"]:
+            continue
+        timing = event["timing"]
+        if not timing:
+            raise ValueError("missing WinUI timing")
+        apply = timing["apply_us"] * 1000 - origin
+        ack = timing["ack_us"] * 1000 - origin
+        if not queued <= apply <= ack <= delivered:
+            raise ValueError("frame timestamps out of order")
+        rows.append((queued, apply, ack, delivered, timing["software"], event["window"]))
+    if len({row[-1] for row in rows}) != 1:
+        raise ValueError("expected a single active presenter window, specify --window")
+
+    def interval(start, end):
+        acks = sorted(row[2] for row in rows if start <= row[2] < end)
+        return {
+            "queued": sum(start <= r[0] < end for r in rows),
+            "acks": len(acks),
+            "max_silence_ns": max(b - a for a, b in zip([start] + acks, acks + [end])),
+            "in_flight_ns": covered(((r[0], r[3]) for r in rows), start, end),
+            "applying_ns": covered(((r[1], r[2]) for r in rows), start, end),
+        }
+
+    in_flight = [(r[0], r[3]) for r in rows]
+    for result, phase in zip(results, phases):
+        start, end = result["pass_ns"]
+        active = [r for r in rows if start <= r[2] < end]
+        if not active:
+            raise ValueError("no timed presentations in pass")
+        result["presentation"] = {
+            "window": rows[0][-1],
+            **interval(start, end),
+            "software": sum(r[4] for r in active),
+            "ack_hz": len(active) * 1e9 / (end - start),
+            "in_longest_gap": interval(*result["longest_gap_ns"]),
+        }
+        for i, label in enumerate(("queue_to_apply", "apply_to_ack", "ack_to_delivery")):
+            times = sorted(r[i + 1] - r[i] for r in active)
+            result["presentation"][label + "_p95_ns"] = times[math.ceil(.95 * len(times)) - 1]
+        long_gaps = []
+        frames = phase["frames"]
+        for a, b in zip([0] + frames, frames):
+            if b - a <= 500:
+                continue
+            left = start + round(a * 1_000_000)
+            right = start + round(b * 1_000_000)
+            long_gaps.append({
+                "gap_ns": [left, right],
+                **interval(left, right),
+                "pause_union_ns": covered(pauses, left, right),
+                "outside_both_ns": right - left - covered(pauses + in_flight, left, right),
+            })
+        result["presentation"]["gaps_over_500ms"] = long_gaps
+
+
+def wheel_timings(report, events, window_id=None):
+    """Bound each response by the following action. A later frame need not
+    contain the changed pixel, so report correlation, not display latency.
+    """
+    actions = report["actions_us"]
+    if not report["valid"] or not actions or len(actions) != len(report["wheels"]):
+        raise ValueError("expected one trusted wheel event per action")
+    rows = [r for r in events if r["kind"] == "frame" and r["presented"]
+            and actions[0][0] <= r["queued_us"] < actions[-1][1] + 750_000
+            and (window_id is None or r["window"] == window_id)]
+    if len({r["window"] for r in rows}) != 1:
+        raise ValueError("expected one active wheel probe window")
+    result = []
+    for i, ((sent, returned), (event, callback)) in enumerate(zip(actions, report["wheels"])):
+        stop = actions[i + 1][0] if i + 1 < len(actions) else returned + 750_000
+        dom = round((report["origin"] + event) * 1000)
+        raf = round((report["origin"] + callback) * 1000)
+        if not (sent <= returned < stop and sent - 1000 <= dom <= raf < stop):
+            raise ValueError("ambiguous wheel timing or unsynchronized clocks")
+        later = [r["timing"]["ack_us"] for r in rows
+                 if raf <= r["queued_us"] <= r["timing"]["ack_us"] < stop]
+        result.append({"dom_us": dom - sent, "raf_us": raf - sent,
+                       "next_ack_us": min(later) - sent if later else None})
+    return result
+
+
+def summarize(report, samples, last_write_ns, events=None, window_id=None):
     if not report["valid"] or len(report["passes"]) != 2:
         raise ValueError("expected a valid two-pass scroll report")
     if len(samples) < 2 or len({s["pid"] for s in samples}) != 1:
@@ -55,9 +165,21 @@ def summarize(report, samples, last_write_ns):
     elapsed = [s["elapsed_ns"] for s in samples]
     if any(a >= b for a, b in zip(elapsed, elapsed[1:])):
         raise ValueError("unordered samples or multiple boots")
-    # Approximate to sample granularity. Formatting and final file I/O
-    # happen after the profiler reads the host's monotonic clock.
-    origin = last_write_ns - elapsed[-1]
+    origins = {s.get("origin_unix_ns") for s in samples}
+    if len(origins) != 1:
+        raise ValueError("inconsistent profile origins")
+    origin = origins.pop()
+    pauses = []
+    if origin is None:
+        if events is not None:
+            raise ValueError("frame alignment requires an explicit UTC origin")
+        origin = last_write_ns - elapsed[-1]
+    else:
+        for s in samples:
+            for offset, duration in s["pauses_ns"]:
+                if offset < 0 or duration < 1_000_000:
+                    raise ValueError("invalid pause span")
+                pauses.append((offset, offset + duration))
     page = round(report["origin"] * 1_000_000) - origin
     keys = [key for key in OPERATIONS if key in samples[0]["calls"]]
 
@@ -94,6 +216,13 @@ def summarize(report, samples, last_write_ns):
             "enclosing_samples": window(before, after),
         })
     aligned = {"profile_origin_unix_ns": origin, "passes": results}
+    if "origin_unix_ns" in samples[0]:
+        aligned["pause_lost"] = sum(s["pause_lost"] for s in samples)
+        for result in results:
+            result["pause_union_ns"] = covered(pauses, *result["pass_ns"])
+            result["pause_in_longest_gap_ns"] = covered(pauses, *result["longest_gap_ns"])
+    if events is not None:
+        frame_timeline(events, origin, results, window_id, report["passes"], pauses)
     # A valid slow run can still have outstanding requests. Keep the WHPX
     # timeline without biasing the latency summary toward completed images.
     if (report.get("requested") and len(report["requests"]) == report["requested"]
@@ -105,10 +234,21 @@ def summarize(report, samples, last_write_ns):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scroll", type=Path)
-    parser.add_argument("profile", type=Path)
+    parser.add_argument("profile", type=Path, nargs="?", help="WHPX JSONL (omit for --wheel reports)")
     parser.add_argument("--last-write-ns", type=int, help="original profile mtime if copied")
+    parser.add_argument("--frames", type=Path, help="TRAMES_FRAME_PROFILE JSONL from the same boot")
+    parser.add_argument("--window", type=int, help="numeric window id in the frame profile")
     args = parser.parse_args()
     report = json.loads(args.scroll.read_text())
-    samples = [json.loads(line) for line in args.profile.read_text().splitlines()]
-    print(json.dumps(summarize(report, samples, args.last_write_ns or args.profile.stat().st_mtime_ns),
-                     indent=2))
+    events = [json.loads(s) for s in args.frames.read_text().splitlines()] if args.frames else None
+    if "actions_us" in report:
+        if events is None:
+            parser.error("wheel reports require --frames")
+        data = wheel_timings(report, events, args.window)
+    else:
+        if args.profile is None:
+            parser.error("scroll reports require a WHPX profile")
+        samples = [json.loads(line) for line in args.profile.read_text().splitlines()]
+        data = summarize(report, samples, args.last_write_ns or args.profile.stat().st_mtime_ns,
+                         events, args.window)
+    print(json.dumps(data, indent=2))

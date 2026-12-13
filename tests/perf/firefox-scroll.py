@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run inside a graphical Linux guest. Reports page callbacks, not presentation."""
+"""Run inside a graphical Linux guest. Reports page callbacks, not presentation.
+
+Pass --wheel for an isolated WebDriver wheel action test without OS input.
+"""
 import http.server
 import json
 from pathlib import Path
@@ -70,6 +73,26 @@ run().catch(e=>document.body.dataset.result=JSON.stringify({error:String(e)}));
 </script>"""
 
 
+WHEEL_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Trames wheel latency probe</title>
+<style>html{background:#1932ec}</style><body><script>
+let hidden = document.hidden;
+const wheels = [];
+function save() {
+  document.body.dataset.result = JSON.stringify({origin:performance.timeOrigin, hidden, wheels});
+}
+document.onvisibilitychange = () => { hidden ||= document.hidden; save(); };
+addEventListener("wheel", event => {
+  event.preventDefault();
+  if (!event.isTrusted) return;
+  const entry = [performance.now()];
+  wheels.push(entry);
+  document.documentElement.style.background = wheels.length % 2 ? "#ed3219" : "#1932ec";
+  requestAnimationFrame(() => { entry.push(performance.now()); save(); });
+}, {passive:false});
+save();
+</script>"""
+
+
 def image(index):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
@@ -83,9 +106,9 @@ def image(index):
             + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
 
 
-def measure(directory, helpers):
-    files = {f"/{i}.png": image(i) for i in range(112)}
-    files["/"] = PAGE
+def measure(directory, helpers, wheel=False):
+    files = {} if wheel else {f"/{i}.png": image(i) for i in range(112)}
+    files["/"] = WHEEL_PAGE if wheel else PAGE
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -140,7 +163,19 @@ def measure(directory, helpers):
                 mark("session_ready")
                 client.command("WebDriver:Navigate", {"url": f"http://127.0.0.1:{server.server_port}/"})
                 mark("navigated")
-                time.sleep(24)
+                if wheel:
+                    actions = []
+                    time.sleep(2)
+                    for _ in range(10):
+                        sent = time.time_ns() // 1000
+                        client.command("WebDriver:PerformActions", {"actions": [
+                            {"type": "wheel", "id": "probe", "actions": [
+                                {"type": "scroll", "duration": 0, "origin": "viewport",
+                                 "x": 300, "y": 300, "deltaX": 0, "deltaY": 120}]}]})
+                        actions.append([sent, time.time_ns() // 1000])
+                        time.sleep(.75)
+                else:
+                    time.sleep(24)
                 while time.monotonic() < deadline:
                     data = client.command("WebDriver:ExecuteScript", {
                         "script": "return document.body.dataset.result || null", "args": [],
@@ -161,6 +196,11 @@ def measure(directory, helpers):
             mark("browser_exit")
             result["milestones_s"] = marks
             result["startup_s"] = startup
+            if wheel:
+                result["actions_us"] = actions
+                result["valid"] = (not result["hidden"] and len(result["wheels"]) == len(actions)
+                                   and all(len(pair) == 2 for pair in result["wheels"]))
+                return result
             result["valid"] = (not result["hidden"] and not result["failed"]
                                and all(p["y"] == 3840 and p["view"] == result["viewport"]
                                        for p in result["passes"]))
@@ -174,4 +214,4 @@ def measure(directory, helpers):
 if __name__ == "__main__":
     qa = runpy.run_path(str(Path(__file__).resolve().parents[1] / "acceptance/release/guest.py"))
     with tempfile.TemporaryDirectory() as tmp:
-        print(json.dumps(measure(Path(tmp), qa)))
+        print(json.dumps(measure(Path(tmp), qa, wheel="--wheel" in sys.argv)))
