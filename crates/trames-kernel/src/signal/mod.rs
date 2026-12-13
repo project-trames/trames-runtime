@@ -40,6 +40,8 @@ mod fault;
 mod frame;
 #[cfg(all(feature = "hosted", test, not(feature = "guest-amd64")))]
 mod frame_failure_tests;
+mod frame_slot;
+pub use frame_slot::FrameSlot;
 mod frame_state;
 pub use frame_state::SignalFrame;
 pub mod x86_64;

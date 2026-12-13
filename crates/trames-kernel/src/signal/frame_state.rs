@@ -34,10 +34,9 @@ impl Signals {
         state: &mut crate::GuestState,
         memory: &mut impl CpuMemory,
     ) -> Result<Option<trames_memory::PageFault>, Errno> {
-        let progress = self
-            .io
-            .resume_frame(memory)
-            .expect("accepted original handler frame");
+        let Some(progress) = self.io.resume_frame(memory) else {
+            return Ok(None);
+        };
         self.apply_pending_frame(state, progress)
     }
     pub(super) fn apply_pending_frame(

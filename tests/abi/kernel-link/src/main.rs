@@ -423,6 +423,24 @@ fn signal_frame() -> Result<(), u32> {
 }
 
 fn signals() -> Result<(), u32> {
+    let slot = trames_kernel::signal::FrameSlot::<Local, u64>::default();
+    slot.park(alloc::boxed::Box::new(black_box(7)));
+    if slot.resume(|entry| {
+        *entry += 1;
+        (*entry, true)
+    }) != Some(8)
+        || slot
+            .resume(|_| {
+                slot.discard();
+                slot.park(alloc::boxed::Box::new(black_box(9)));
+                ((), true)
+            })
+            .is_some()
+        || slot.resume(|entry| (*entry, false)) != Some(9)
+        || slot.pending()
+    {
+        return Err(91);
+    }
     use core::sync::atomic::AtomicU64;
     use trames_kernel::signal::{Action, ActionTable, Info, Mailbox, PendingQueue, Sighand};
     type SignalQueue = Mailbox<u32, Gate<PendingQueue<u32>>>;

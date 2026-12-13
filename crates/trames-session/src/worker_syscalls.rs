@@ -875,10 +875,9 @@ impl Snapshot {
         cpu: &mut C,
         memory: &mut impl CpuMemory,
     ) -> Result<(Option<trames_memory::PageFault>, bool), (Errno, bool)> {
-        let progress = self
-            .io_signals
-            .resume_frame(memory)
-            .expect("accepted original handler entry");
+        let Some(progress) = self.io_signals.resume_frame(memory) else {
+            return Ok((None, false));
+        };
         self.apply_io_frame(cpu, progress)
     }
     fn apply_io_frame<C: Cpu>(

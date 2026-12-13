@@ -2271,11 +2271,9 @@ impl<C: Cpu> Kernel<C> {
         if matches!(&p.state, State::Page(wait) if !wait.ready()) {
             return Ok(false);
         }
-        let progress = p
-            .signals
-            .io
-            .resume_frame(&mut p.memory)
-            .expect("original signal continuation");
+        let Some(progress) = p.signals.io.resume_frame(&mut p.memory) else {
+            return Ok(false);
+        };
         self.finish_signal_frame(pid, p, progress)?;
         Ok(true)
     }

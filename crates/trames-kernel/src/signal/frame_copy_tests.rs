@@ -8,6 +8,7 @@ use trames_memory::{Access, Memory, MemoryError, PageWait, Permissions, PAGE_SIZ
 pub(crate) struct Faults {
     pub(crate) memory: Memory,
     blocked: u64,
+    cancel_on_copy: Option<Arc<IoTask>>,
     pub(crate) wait: Arc<PageWait>,
 }
 impl Faults {
@@ -17,10 +18,14 @@ impl Faults {
         Self {
             memory,
             blocked,
+            cancel_on_copy: None,
             wait: Arc::default(),
         }
     }
     fn check_fault(&self, address: u64, size: usize) -> Result<(), MemoryError> {
+        if let Some(task) = &self.cancel_on_copy {
+            task.discard_frame();
+        }
         if address < self.blocked + PAGE_SIZE
             && address.saturating_add(size as u64) > self.blocked
             && !self.wait.ready()
@@ -365,4 +370,27 @@ fn sigreturn_permanent_tail_failure_preserves_restored_scalars_and_finishes_the_
     assert_eq!(state.pc, 0x5000);
     assert_eq!(signals.frames, 1);
     assert_eq!(task.context.lock().unwrap().frames, 1);
+}
+
+#[test]
+fn rseq_user_memory_can_withdraw_a_frame_during_a_repeated_page_wait() {
+    let signals = Signals::default();
+    let task = signals.io.clone();
+    let mut memory = Faults::new(0x1000);
+    task.rseq
+        .call(&mut memory.memory, [0x1000, 32, 0, 0, 0, 0])
+        .unwrap();
+    task.rseq.preempt();
+    assert!(matches!(
+        task.start_rseq_resume(0x4010, 3, &mut memory),
+        Some(FrameProgress::Rseq(
+            crate::rseq::ResumeProgress::Page { .. }
+        ))
+    ));
+    assert!(task.has_pending_frame());
+    memory.cancel_on_copy = Some(task.clone());
+    assert!(task.resume_frame(&mut memory).is_none());
+    assert!(!task.has_pending_frame());
+    memory.wait.finish();
+    assert!(task.resume_frame(&mut memory).is_none());
 }

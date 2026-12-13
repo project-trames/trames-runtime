@@ -204,38 +204,21 @@ impl IoTask {
         );
         let result = crate::GuestAbi::with_user(memory, |memory| entry.progress(self, memory));
         if result.pending() {
-            let mut slot = self.frame.lock().unwrap();
-            assert!(slot.is_none(), "one original handler entry per task");
-            *slot = Some(Box::new(entry));
-            self.frame_pending
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.frame.park(Box::new(entry));
         }
         result
     }
     pub fn has_pending_frame(&self) -> bool {
-        self.frame_pending
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.frame.pending()
     }
     pub fn resume_frame(&self, memory: &mut impl CpuMemory) -> Option<FrameProgress> {
-        if !self.has_pending_frame() {
-            return None;
-        }
-        let mut slot = self.frame.lock().unwrap();
-        let entry = slot.as_mut()?;
-        let result = crate::GuestAbi::with_user(memory, |memory| entry.progress(self, memory));
-        if !result.pending() {
-            slot.take();
-            self.frame_pending
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        Some(result)
+        self.frame.resume(|entry| {
+            let result = crate::GuestAbi::with_user(memory, |memory| entry.progress(self, memory));
+            let pending = result.pending();
+            (result, pending)
+        })
     }
     pub fn discard_frame(&self) {
-        if !self.has_pending_frame() {
-            return;
-        }
-        self.frame.lock().unwrap().take();
-        self.frame_pending
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.frame.discard();
     }
 }
