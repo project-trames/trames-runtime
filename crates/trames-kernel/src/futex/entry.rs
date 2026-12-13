@@ -4,7 +4,7 @@
 pub mod legacy;
 use super::{
     queue::{Key, Platform, Selection, Table, Wait},
-    resolve_key, timespec_duration, validate_word, WaitWord,
+    resolve_key, timespec_duration, validate_word, Timeout, WaitWord,
 };
 use crate::user_access::{Cursor, Failure};
 use alloc::{
@@ -86,6 +86,41 @@ impl<D> Call<D> {
     pub fn is_wait(&self) -> bool {
         matches!(self.number, 449 | 455)
             || (self.is_legacy() && matches!(self.args[1] & 127, 0 | 6 | 9))
+    }
+
+    /// Keep syscall selection, queue ownership and clock interpretation
+    /// together. A platform only resolves a fully imported timeout once.
+    pub fn run<P: Platform, M>(
+        &mut self,
+        table: &Arc<Table<P>>,
+        memory: &mut M,
+        identity: (u64, u32, u32),
+        target: impl FnOnce() -> Option<Weak<P::Target>>,
+        deadline: impl FnOnce(Timeout) -> Result<D, u32>,
+    ) -> Result<Ready<P, D>, Failure<M::Fault>>
+    where
+        M: legacy::Modify + super::queue::Words<Error = Failure<<M as Access>::Fault>>,
+    {
+        let target = if self.is_wait() { target() } else { None };
+        if self.is_pi() {
+            return self.pi(table, memory, identity, target, |at| {
+                deadline(Timeout::Realtime(at))
+            });
+        }
+        let caller = (identity.0, identity.1);
+        if !self.is_legacy() {
+            self.progress(table, memory, caller, target, |real, at| {
+                deadline(if real {
+                    Timeout::Realtime(at)
+                } else {
+                    Timeout::Monotonic(at)
+                })
+            })
+        } else if self.is_wait() {
+            self.legacy_wait(table, memory, caller, target, deadline)
+        } else {
+            self.legacy_queue(table, memory, caller.0)
+        }
     }
 
     fn timeout<M: Access>(

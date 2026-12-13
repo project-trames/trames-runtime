@@ -395,34 +395,16 @@ pub(super) fn futex_wait_parameters(
     a: [u64; 6],
     started: Instant,
 ) -> Result<(u32, Option<Instant>), Errno> {
-    futex_wait_time(memory, a, started, &Default::default()).map(|(request, at)| (request.bits, at))
-}
-#[cfg(all(test, trames_interpreter_conformance))]
-fn futex_wait_time(
-    memory: &impl CpuMemory,
-    a: [u64; 6],
-    started: Instant,
-    clock: &trames_shared::monotonic::Monotonic,
-) -> Result<(trames_kernel::futex::WaitRequest, Option<Instant>), Errno> {
-    let request = trames_kernel::futex::WaitRequest::parse(
-        a,
-        |address| memory.read_array::<16>(address).map_err(|_| 14u32),
-        |realtime| {
-            if realtime {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| 5u32)
-            } else {
-                Ok(clock.now().saturating_duration_since(clock.epoch(started)))
-            }
-        },
-    )
+    let request = trames_kernel::futex::WaitRequest::parse(a, |address| {
+        memory.read_array::<16>(address).map_err(|_| 14u32)
+    })
     .map_err(Errno)?;
     let deadline = request
-        .delay
-        .map(|delay| clock.now().checked_add(delay).ok_or(Errno(22)))
-        .transpose()?;
-    Ok((request, deadline))
+        .timeout
+        .map(|timeout| crate::futex_entry::deadline(timeout, started, &Default::default()))
+        .transpose()
+        .map_err(Errno)?;
+    Ok((request.bits, deadline.and_then(|at| at.host())))
 }
 
 pub(super) fn futex_key(
@@ -447,7 +429,14 @@ pub(super) fn futex_queue(
     a: [u64; 6],
 ) -> Result<crate::futex::Effect, Errno> {
     match crate::futex_entry::Call::new(98, a)
-        .legacy_queue(table, memory, vm)
+        .run(
+            table,
+            memory,
+            (vm, 0, 0),
+            Instant::now(),
+            table.clock(),
+            || None,
+        )
         .map_err(crate::futex_entry::Error::errno)?
     {
         crate::futex_entry::Ready::Queue(effect) => Ok(effect),

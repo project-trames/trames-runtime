@@ -138,33 +138,6 @@ impl Call {
             effect.total()
         }
     }
-    pub fn pi(
-        &mut self,
-        table: &futex::Futexes,
-        memory: &mut impl CpuMemory,
-        identity: (u64, u32, u32),
-        target: Option<Weak<dyn futex::Wake>>,
-    ) -> Result<Ready, Error> {
-        let result = self.0.pi(
-            table.kernel(),
-            &mut View(memory),
-            identity,
-            target,
-            |absolute| {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| 5u32)?;
-                Instant::now()
-                    .checked_add(absolute.saturating_sub(now))
-                    .map(Into::into)
-                    .ok_or(22)
-            },
-        )?;
-        Ok(match result {
-            entry::Ready::Wait(wait, deadline) => Ready::Wait(WaitState::Futex { wait, deadline }),
-            entry::Ready::Queue(selection) => Ready::Queue(table.publish(selection)),
-        })
-    }
     pub fn run(
         &mut self,
         table: &futex::Futexes,
@@ -174,101 +147,19 @@ impl Call {
         monotonic: &trames_shared::monotonic::Monotonic,
         target: impl FnOnce() -> Option<Weak<dyn futex::Wake>>,
     ) -> Result<Ready, Error> {
-        let target = if self.is_wait() { target() } else { None };
-        if self.0.is_pi() {
-            return self.pi(table, memory, identity, target);
-        }
-        let caller = (identity.0, identity.1);
-        if !self.0.is_legacy() {
-            self.progress(table, memory, caller, started, target)
-        } else if self.is_wait() {
-            self.legacy_wait(table, memory, caller, started, monotonic, target)
-        } else {
-            self.legacy_queue(table, memory, caller.0)
-        }
-    }
-    pub fn legacy_queue(
-        &self,
-        table: &futex::Futexes,
-        memory: &mut impl CpuMemory,
-        vm: u64,
-    ) -> Result<Ready, Error> {
-        let result = self.0.legacy_queue(table.kernel(), &mut View(memory), vm)?;
-        let entry::Ready::Queue(selected) = result else {
-            unreachable!()
-        };
-        Ok(Ready::Queue(table.publish(selected)))
-    }
-    pub fn legacy_wait(
-        &mut self,
-        table: &futex::Futexes,
-        memory: &impl CpuMemory,
-        caller: (u64, u32),
-        started: Instant,
-        monotonic: &trames_shared::monotonic::Monotonic,
-        target: Option<Weak<dyn futex::Wake>>,
-    ) -> Result<Ready, Error> {
-        let result = self.0.legacy_wait(
+        let self_is_legacy = self.0.is_legacy();
+        let result = self.0.run(
             table.kernel(),
-            &View(memory),
-            caller,
+            &mut View(memory),
+            identity,
             target,
-            |realtime| {
-                if realtime {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| 5u32)
+            |timeout| {
+                let clock = if self_is_legacy {
+                    monotonic
                 } else {
-                    Ok(monotonic
-                        .now()
-                        .saturating_duration_since(monotonic.epoch(started)))
-                }
-            },
-            |realtime, delay| {
-                let host = Default::default();
-                let clock = if realtime { &host } else { monotonic };
-                Ok(futex::Deadline::new(
-                    clock.now().checked_add(delay).ok_or(22u32)?,
-                    clock,
-                ))
-            },
-        )?;
-        let entry::Ready::Wait(wait, deadline) = result else {
-            unreachable!()
-        };
-        Ok(Ready::Wait(WaitState::Futex { wait, deadline }))
-    }
-    pub fn progress(
-        &mut self,
-        table: &futex::Futexes,
-        memory: &impl CpuMemory,
-        caller: (u64, u32),
-        started: Instant,
-        target: Option<Weak<dyn futex::Wake>>,
-    ) -> Result<Ready, Error> {
-        let result = self.0.progress(
-            table.kernel(),
-            &View(memory),
-            caller,
-            target,
-            |realtime, duration| {
-                let monotonic = table.clock();
-                let host = Default::default();
-                let clock = if realtime { &host } else { monotonic };
-                let instant = clock.now();
-                let now = if realtime {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| 5u32)?
-                } else {
-                    instant.saturating_duration_since(monotonic.epoch(started))
+                    table.clock()
                 };
-                Ok(futex::Deadline::new(
-                    instant
-                        .checked_add(duration.saturating_sub(now))
-                        .ok_or(22u32)?,
-                    clock,
-                ))
+                deadline(timeout, started, clock)
             },
         )?;
         Ok(match result {
@@ -276,6 +167,30 @@ impl Call {
             entry::Ready::Queue(selection) => Ready::Queue(table.publish(selection)),
         })
     }
+}
+
+pub(super) fn deadline(
+    timeout: trames_kernel::futex::Timeout,
+    started: Instant,
+    monotonic: &trames_shared::monotonic::Monotonic,
+) -> Result<futex::Deadline, u32> {
+    let host = Default::default();
+    let clock = if matches!(timeout, trames_kernel::futex::Timeout::Realtime(_)) {
+        &host
+    } else {
+        monotonic
+    };
+    let at = timeout.resolve(
+        || clock.epoch(started),
+        || clock.now(),
+        || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| 5u32)
+        },
+        |origin, delay| origin.checked_add(delay),
+    )?;
+    Ok(futex::Deadline::new(at, clock))
 }
 
 #[cfg(test)]
@@ -358,9 +273,28 @@ mod tests {
             .unwrap();
         memory.write_array(at + 20, 0u32.to_le_bytes()).unwrap();
     }
+    impl Call {
+        fn progress(
+            &mut self,
+            table: &futex::Futexes,
+            memory: &mut impl CpuMemory,
+            (vm, pid): (u64, u32),
+            started: Instant,
+            target: Option<Weak<dyn futex::Wake>>,
+        ) -> Result<Ready, Error> {
+            self.run(
+                table,
+                memory,
+                (vm, pid, pid),
+                started,
+                table.clock(),
+                || target,
+            )
+        }
+    }
     fn waiter(
         table: &futex::Futexes,
-        memory: &impl CpuMemory,
+        memory: &mut impl CpuMemory,
         address: u64,
         private: bool,
     ) -> WaitState {
@@ -381,11 +315,11 @@ mod tests {
             let mut memory = memory();
             word(&mut memory, 0x1000, 0x3000, source_private);
             word(&mut memory, 0x1018, 0x3004, !source_private);
-            let wait = waiter(&table, &memory, 0x3000, source_private);
+            let wait = waiter(&table, &mut memory, 0x3000, source_private);
             assert!(matches!(
                 Call::new(456, [0x1000, 0, 0, 1, 0, 0]).progress(
                     &table,
-                    &memory,
+                    &mut memory,
                     (7, 2),
                     Instant::now(),
                     None
@@ -405,13 +339,13 @@ mod tests {
     #[test]
     fn strict_zero_and_negative_wake_counts_follow_linux_selection() {
         let table = futex::Futexes::default();
-        let memory = memory();
-        let first = waiter(&table, &memory, 0x3000, true);
-        let second = waiter(&table, &memory, 0x3000, true);
+        let mut memory = memory();
+        let first = waiter(&table, &mut memory, 0x3000, true);
+        let second = waiter(&table, &mut memory, 0x3000, true);
         for (count, expected) in [(0, 0), (u64::MAX, 1), (u64::MAX, 1), (u64::MAX, 0)] {
             let Ok(Ready::Queue(effect)) = Call::new(454, [0x3000, 1, count, 130, 0, 0]).progress(
                 &table,
-                &memory,
+                &mut memory,
                 (7, 2),
                 Instant::now(),
                 None,
@@ -434,7 +368,7 @@ mod tests {
         };
         let mut call = Call::new(449, [0x1ff8, 1, 0, 0, 1, 0]);
         assert!(matches!(
-            call.progress(&table, &memory, (7, 1), Instant::now(), None),
+            call.progress(&table, &mut memory, (7, 1), Instant::now(), None),
             Err(Error::Page(_))
         ));
         assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
@@ -444,7 +378,8 @@ mod tests {
             .write_array(0x1ff8, 99u64.to_le_bytes())
             .unwrap();
         memory.wait.finish();
-        let Ok(Ready::Wait(wait)) = call.progress(&table, &memory, (7, 1), Instant::now(), None)
+        let Ok(Ready::Wait(wait)) =
+            call.progress(&table, &mut memory, (7, 1), Instant::now(), None)
         else {
             panic!("original copied value must remain zero");
         };
@@ -465,7 +400,7 @@ mod tests {
         let started = Instant::now();
         let mut call = Call::new(449, [0x1000, 1, 0, 0x1100, 1, 0]);
         assert!(matches!(
-            call.progress(&table, &memory, (7, 1), started, None),
+            call.progress(&table, &mut memory, (7, 1), started, None),
             Err(Error::Page(_))
         ));
         word(&mut memory.memory, 0x1000, 0x3004, true);
@@ -474,7 +409,8 @@ mod tests {
             .write_array(0x1100, 1000u64.to_le_bytes())
             .unwrap();
         memory.wait.finish();
-        let Ok(Ready::Wait(wait)) = call.progress(&table, &memory, (7, 1), started, None) else {
+        let Ok(Ready::Wait(wait)) = call.progress(&table, &mut memory, (7, 1), started, None)
+        else {
             panic!("original vector");
         };
         assert!(
@@ -496,10 +432,10 @@ mod tests {
                 at: 0x1018,
                 wait: Arc::new(PageWait::default()),
             };
-            let original = waiter(&table, &memory, 0x3000, true);
+            let original = waiter(&table, &mut memory, 0x3000, true);
             let mut call = Call::new(456, [0x1000, 0, 0, 1, 0, 0]);
             assert!(matches!(
-                call.progress(&table, &memory, (7, 2), Instant::now(), None),
+                call.progress(&table, &mut memory, (7, 2), Instant::now(), None),
                 Err(Error::Page(_))
             ));
             assert!(!woken(&original));
@@ -511,7 +447,7 @@ mod tests {
                     .unwrap();
             }
             memory.wait.finish();
-            let result = call.progress(&table, &memory, (7, 2), Instant::now(), None);
+            let result = call.progress(&table, &mut memory, (7, 2), Instant::now(), None);
             if changed {
                 assert!(matches!(result, Err(Error::Errno(Errno(11)))));
                 assert_eq!(table.wake((0, 7, 0x3004), 1, 1), 0);
@@ -548,7 +484,7 @@ mod tests {
             .unwrap();
         let mut lock = Call::new(98, [0x3000, 134, 0, 0x1000, 0, 0]);
         assert!(matches!(
-            lock.pi(&table, &mut memory, (7, 2, 2), None),
+            lock.progress(&table, &mut memory, (7, 2), Instant::now(), None),
             Err(Error::Page(_))
         ));
         assert!(table.kernel().is_empty());
@@ -560,18 +496,20 @@ mod tests {
         let Ok(Ready::Wait(WaitState::Futex {
             wait,
             deadline: Some(deadline),
-        })) = lock.pi(&table, &mut memory, (7, 2, 2), None)
+        })) = lock.progress(&table, &mut memory, (7, 2), Instant::now(), None)
         else {
             panic!("contended lock")
         };
         assert!(deadline.host().unwrap() < Instant::now() + Duration::from_secs(31));
         let mut attempt = Call::new(98, [0x3000, 136, 0, u64::MAX, 0, 0]);
         assert!(matches!(
-            attempt.pi(&table, &mut memory, (7, 3, 3), None),
+            attempt.progress(&table, &mut memory, (7, 3), Instant::now(), None),
             Err(Error::Errno(Errno(11)))
         ));
         let mut unlock = Call::new(98, [0x3000, 135, 0, 0, 0, 0]);
-        let Ok(Ready::Queue(effect)) = unlock.pi(&table, &mut memory, (7, 1, 1), None) else {
+        let Ok(Ready::Queue(effect)) =
+            unlock.progress(&table, &mut memory, (7, 1), Instant::now(), None)
+        else {
             panic!("unlock")
         };
         assert_eq!(effect.woken, 1);

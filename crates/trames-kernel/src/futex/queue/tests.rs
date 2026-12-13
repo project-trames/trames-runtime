@@ -474,19 +474,14 @@ fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
     let mut memory = Memory::default();
     let mut call = Call::new(98, [A.2, 128, 0, 0x2ff8, 0, 0]);
     let mut run = || {
-        call.legacy_wait(
-            &table,
-            &memory,
-            (1, 1),
-            None,
-            |_| unreachable!(),
-            |real, delay| {
-                assert!(!real);
-                assert_eq!(delay, Duration::from_secs(3));
-                assert_eq!(memory.reads.get(), 3);
-                Ok(9)
-            },
-        )
+        call.legacy_wait(&table, &memory, (1, 1), None, |timeout| {
+            assert_eq!(
+                timeout,
+                crate::futex::Timeout::Relative(Duration::from_secs(3))
+            );
+            assert_eq!(memory.reads.get(), 3);
+            Ok(9)
+        })
     };
     assert!(matches!(run(), Err(Failure::Page(0x3000))));
     assert!(matches!(run(), Err(Failure::Page(0x1000))));
@@ -560,4 +555,51 @@ fn pi_handoff_survives_a_fault_after_the_first_candidate_times_out() {
     assert!(Arc::ptr_eq(&handoff.tickets[0], &three.ticket));
     assert_eq!(word.value, 0x8000_0003);
     assert!(table.is_empty());
+}
+
+#[test]
+fn absolute_bitset_deadline_does_not_move_when_preempted_during_conversion() {
+    use crate::{
+        futex::entry::{legacy::Checked, Access, Call, Ready},
+        user_access::Failure,
+    };
+    use core::time::Duration;
+    struct Memory;
+    impl Access for Memory {
+        type Fault = ();
+        fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<()>> {
+            match (at, bytes.len()) {
+                (0x2000, 16) => bytes.copy_from_slice(&5u128.to_le_bytes()),
+                (0x1000, 4) => bytes.fill(0),
+                _ => unreachable!(),
+            }
+            Ok(())
+        }
+        fn shared_key(&self, _: u64) -> Result<Option<Key>, Failure<()>> {
+            unreachable!()
+        }
+    }
+    impl Checked for Memory {
+        fn check(&self, _: u64, _: bool) -> Result<(), Failure<()>> {
+            Ok(())
+        }
+    }
+    let table: Arc<Table<Local>> = Arc::default();
+    let mut call = Call::new(98, [A.2, 137, 0, 0x2000, 0, 1]);
+    let epoch = Duration::from_secs(100);
+    let expected = epoch + Duration::from_secs(5);
+    // Guest time is 2 s at import and 3 s when the executor next runs.
+    let Ok(Ready::Wait(_wait, Some(deadline))) =
+        call.legacy_wait(&table, &Memory, (1, 1), None, |timeout| {
+            timeout.resolve(
+                || epoch,
+                || epoch + Duration::from_secs(3),
+                || unreachable!(),
+                Duration::checked_add,
+            )
+        })
+    else {
+        panic!("missing deadline")
+    };
+    assert_eq!(deadline, expected);
 }

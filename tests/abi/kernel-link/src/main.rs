@@ -784,7 +784,6 @@ fn futex_delivery() -> Result<(), u32> {
         (2, 20),
         None,
         |_| Err(22),
-        |_, _| Err(22),
     ) else {
         return Err(103);
     };
@@ -797,10 +796,20 @@ fn futex_delivery() -> Result<(), u32> {
     }
     // One synthetic PI word for a contended lock and ownership transfer.
     struct Owner(u32);
+    impl Modify for Owner {
+        fn update(&mut self, _: u64, _: Update) -> Result<u32, Failure<()>> {
+            unreachable!()
+        }
+    }
     impl Access for Owner {
         type Fault = ();
-        fn read(&self, _: u64, _: &mut [u8]) -> Result<(), Failure<()>> {
-            Err(Failure::Error(14))
+        fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<()>> {
+            match (at, bytes.len()) {
+                (0x4000, 4) => bytes.copy_from_slice(&self.0.to_le_bytes()),
+                (0x5000, 16) => bytes.copy_from_slice(&5u128.to_le_bytes()),
+                _ => return Err(Failure::Error(14)),
+            }
+            Ok(())
         }
         fn shared_key(&self, _: u64) -> Result<Option<(u64, u64, u64)>, Failure<()>> {
             Err(Failure::Error(14))
@@ -842,13 +851,36 @@ fn futex_delivery() -> Result<(), u32> {
             Err(14)
         }
     }
+    use core::time::Duration;
+    let mut bitset = Call::new(98, [0x4000, 137, 0, 0x5000, 0, 1]);
+    let Ok(Ready::Wait(wait, Some(at))) = bitset.run(
+        &table,
+        &mut Owner(0),
+        (2, 1, 1),
+        || None,
+        |time| {
+            time.resolve(
+                || Duration::from_secs(100),
+                || Duration::from_secs(103),
+                || Err(22),
+                Duration::checked_add,
+            )
+        },
+    ) else {
+        return Err(119);
+    };
+    wait.cancel();
+    drop(wait);
+    if at != Duration::from_secs(105) || !table.is_empty() {
+        return Err(120);
+    }
     let mut owner = Owner(1);
     let mut pi = |tid, op| {
-        Call::<()>::new(98, [0x4000, black_box(op), 0, 0, 0, 0]).pi(
+        Call::<()>::new(98, [0x4000, black_box(op), 0, 0, 0, 0]).run(
             &table,
             &mut owner,
             (2, tid, tid),
-            None,
+            || None,
             |_| Err(22),
         )
     };

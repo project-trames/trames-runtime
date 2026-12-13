@@ -5,7 +5,7 @@ use super::{compare, key, Access, Call, Ready};
 use crate::{
     futex::{
         queue::{Key, Platform, Table, Words},
-        WaitRequest,
+        Timeout, WaitRequest,
     },
     user_access::Failure,
 };
@@ -80,8 +80,7 @@ impl<D> Call<D> {
         memory: &M,
         (vm, pid): (u64, u32),
         target: Option<Weak<P::Target>>,
-        elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
-        deadline: impl FnOnce(bool, Duration) -> Result<D, u32>,
+        deadline: impl FnOnce(Timeout) -> Result<D, u32>,
     ) -> Result<Ready<P, D>, Failure<M::Fault>> {
         let mut a = self.args;
         let first = parameters(memory, vm, a)?;
@@ -99,11 +98,10 @@ impl<D> Call<D> {
                     })?;
                 Ok(self.record[..16].try_into().unwrap())
             },
-            elapsed,
             Error,
         )?;
-        if let Some(delay) = request.delay {
-            self.deadline = Some(deadline(a[1] & 256 != 0, delay).map_err(Error)?);
+        if let Some(timeout) = request.timeout {
+            self.deadline = Some(deadline(timeout).map_err(Error)?);
         }
         let wait = table.wait_target(first, pid, request.bits, target, || {
             request

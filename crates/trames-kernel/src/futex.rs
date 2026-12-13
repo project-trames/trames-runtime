@@ -63,27 +63,50 @@ impl WaitWord {
 
 pub use crate::clock::timespec_duration;
 
+/// Preserve the user's clock and absolute value until the embedding
+/// anchors the deadline. A preemption must not extend an absolute wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    Relative(Duration),
+    Monotonic(Duration),
+    Realtime(Duration),
+}
+impl Timeout {
+    pub fn resolve<T>(
+        self,
+        epoch: impl FnOnce() -> T,
+        now: impl FnOnce() -> T,
+        realtime: impl FnOnce() -> Result<Duration, u32>,
+        add: impl FnOnce(T, Duration) -> Option<T>,
+    ) -> Result<T, u32> {
+        let (origin, offset) = match self {
+            Self::Relative(delay) => (now(), delay),
+            Self::Monotonic(at) => (epoch(), at),
+            Self::Realtime(at) => (now(), at.saturating_sub(realtime()?)),
+        };
+        add(origin, offset).ok_or(22)
+    }
+}
+
 /// The shared WAIT/WAIT_BITSET policy after address and key validation.
 /// Only the clock owner knows the task's monotonic epoch. Fetch a timespec
 /// before consulting that clock, and never touch either for an untimed wait.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WaitRequest {
     pub bits: u32,
-    pub delay: Option<Duration>,
+    pub timeout: Option<Timeout>,
     expected: u32,
 }
 impl WaitRequest {
     pub fn parse(
         args: [u64; 6],
         timespec: impl FnOnce(u64) -> Result<[u8; 16], u32>,
-        elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
     ) -> Result<Self, u32> {
-        Self::parse_with(args, timespec, elapsed, |n| n)
+        Self::parse_with(args, timespec, |n| n)
     }
     fn parse_with<E>(
         args: [u64; 6],
         timespec: impl FnOnce(u64) -> Result<[u8; 16], E>,
-        elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
         error: impl Fn(u32) -> E,
     ) -> Result<Self, E> {
         let bitset = match args[1] & 127 {
@@ -95,22 +118,26 @@ impl WaitRequest {
         if bits == 0 {
             return Err(error(22));
         }
-        let delay = if args[3] == 0 {
+        let timeout = if args[3] == 0 {
             None
         } else {
             let time = timespec_duration(timespec(args[3])?).map_err(&error)?;
             let realtime = args[1] & 256 != 0;
             Some(if bitset {
-                time.saturating_sub(elapsed(realtime).map_err(&error)?)
+                if realtime {
+                    Timeout::Realtime(time)
+                } else {
+                    Timeout::Monotonic(time)
+                }
             } else if realtime {
                 return Err(error(38));
             } else {
-                time
+                Timeout::Relative(time)
             })
         };
         Ok(Self {
             bits,
-            delay,
+            timeout,
             expected: args[2] as u32,
         })
     }
@@ -186,39 +213,38 @@ mod tests {
             assert_eq!(addr, 0x2000);
             Ok(5u128.to_le_bytes())
         };
-        let req = WaitRequest::parse(args, time, |real| {
-            assert!(!real);
-            Ok(Duration::from_secs(2))
-        })
-        .unwrap();
-        assert_eq!((req.bits, req.delay), (4, Some(Duration::from_secs(3))));
+        let req = WaitRequest::parse(args, time).unwrap();
+        assert_eq!(
+            (req.bits, req.timeout),
+            (4, Some(Timeout::Monotonic(Duration::from_secs(5))))
+        );
         assert_eq!(req.compare(7u32.to_le_bytes()), Ok(()));
         assert_eq!(req.compare(8u32.to_le_bytes()), Err(11));
         let mut a = args;
         a[1] |= 256;
+        let realtime = WaitRequest::parse(a, time).unwrap().timeout.unwrap();
+        assert_eq!(realtime, Timeout::Realtime(Duration::from_secs(5)));
+        let now = || Duration::from_secs(42);
         assert_eq!(
-            WaitRequest::parse(a, time, |real| {
-                assert!(real);
-                Ok(Duration::MAX)
-            })
-            .unwrap()
-            .delay,
-            Some(Duration::ZERO)
+            realtime.resolve(
+                || panic!(),
+                now,
+                || Ok(Duration::MAX),
+                Duration::checked_add
+            ),
+            Ok(now())
         );
         a[5] = 0;
-        assert_eq!(WaitRequest::parse(a, |_| panic!(), |_| panic!()), Err(22));
+        assert_eq!(WaitRequest::parse(a, |_| panic!()), Err(22));
         a[1] = 128;
+        let relative = WaitRequest::parse(a, time).unwrap().timeout.unwrap();
+        assert_eq!(relative, Timeout::Relative(Duration::from_secs(5)));
         assert_eq!(
-            WaitRequest::parse(a, time, |_| panic!()).unwrap().delay,
-            Some(Duration::from_secs(5))
+            relative.resolve(|| panic!(), now, || panic!(), Duration::checked_add),
+            Ok(Duration::from_secs(47))
         );
         a[3] = 0;
-        assert_eq!(
-            WaitRequest::parse(a, |_| panic!(), |_| panic!())
-                .unwrap()
-                .delay,
-            None
-        );
+        assert_eq!(WaitRequest::parse(a, |_| panic!()).unwrap().timeout, None);
     }
 
     #[test]
