@@ -1,48 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted futex adapter. Kernel tickets retain only scheduler targets, never
 //! Process, Memory or Rc. Notification follows the kernel queue transaction.
+#[cfg(all(test, trames_interpreter_conformance))]
+use std::sync::atomic::Ordering;
 use std::{
     cell::Cell,
     collections::VecDeque,
-    sync::{atomic::Ordering, Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::futex::queue::shard;
-use trames_kernel::futex::queue::{self, Hosted, Selection, Table, Words};
+use trames_kernel::futex::queue::{self, Hosted, Selection, Table};
 #[cfg(test)]
 use trames_kernel::futex::State;
+#[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::Errno;
 
 pub(super) use queue::{Effect, Key};
 type Backend = Hosted<dyn Wake>;
 pub(super) type Ticket = queue::Ticket<Backend>;
 pub(super) type Wait = queue::Wait<Backend>;
-
-struct GuestWords<'a, M>(&'a mut M);
-impl<M: trames_memory::CpuMemory> Words for GuestWords<'_, M> {
-    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], u32> {
-        self.0.read_array(address).map_err(|_| 14)
-    }
-    fn compare_exchange(&mut self, address: u64, expected: u32, next: u32) -> Result<u32, u32> {
-        self.0
-            .atomic_op(
-                address,
-                4,
-                trames_memory::AtomicOp::CompareExchange {
-                    expected: expected as u128,
-                    replacement: next as u128,
-                },
-            )
-            .map(|old| old as u32)
-            .map_err(|_| 14)
-    }
-    fn fence(&mut self, order: Ordering) {
-        self.0.fence(order);
-    }
-    fn key(&self, vm: u64, address: u64) -> Result<Key, u32> {
-        crate::worker_syscalls::futex_key(self.0, vm, address, false).map_err(|error| error.0)
-    }
-}
 
 pub(super) trait Wake: Send + Sync {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool;
@@ -216,6 +193,7 @@ impl Futexes {
     pub fn wake_local(&self, key: Key, count: u32, bits: u32) -> Effect {
         self.publish(self.0.table.wake_local(key, count, bits))
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn pi_lock(
         &self,
@@ -231,15 +209,16 @@ impl Futexes {
             .table
             .pi_lock(
                 key,
-                &mut GuestWords(memory),
+                &mut crate::futex_entry::View(memory),
                 address,
                 pid,
                 tid,
                 target,
                 try_only,
             )
-            .map_err(Errno)
+            .map_err(|e| crate::futex_entry::Error::from(e).errno())
     }
+    #[cfg(test)]
     pub fn pi_unlock(
         &self,
         key: Key,
@@ -250,8 +229,14 @@ impl Futexes {
         let selected = self
             .0
             .table
-            .pi_unlock(key, &mut GuestWords(memory), address, tid)
-            .map_err(Errno)?;
+            .pi_unlock(
+                key,
+                &mut crate::futex_entry::View(memory),
+                address,
+                tid,
+                &mut Default::default(),
+            )
+            .map_err(|e| crate::futex_entry::Error::from(e).errno())?;
         Ok(self.publish(selected))
     }
     pub(super) fn publish(&self, selection: Selection<Backend>) -> Effect {
@@ -428,12 +413,15 @@ impl Authority {
 
 impl Authority {
     pub fn robust_exit(&self, memory: &mut impl trames_memory::CpuMemory, head: u64, tid: u32) {
-        self.table
-            .0
-            .table
-            .robust_exit(&mut GuestWords(memory), head, tid, self.vm, |selection| {
+        self.table.0.table.robust_exit(
+            &mut crate::futex_entry::View(memory),
+            head,
+            tid,
+            self.vm,
+            |selection| {
                 self.record(&self.table.publish(selection), false);
-            });
+            },
+        );
     }
 }
 

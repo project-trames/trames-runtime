@@ -792,6 +792,72 @@ fn futex_delivery() -> Result<(), u32> {
     if !wait.woken() || selected.tickets.len() != 1 || !table.is_empty() {
         return Err(105);
     }
+    // One synthetic PI word for a contended lock and ownership transfer.
+    struct Owner(u32);
+    impl Access for Owner {
+        type Fault = ();
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<(), Failure<()>> {
+            Err(Failure::Error(14))
+        }
+        fn shared_key(&self, _: u64) -> Result<Option<(u64, u64, u64)>, Failure<()>> {
+            Err(Failure::Error(14))
+        }
+    }
+    impl Checked for Owner {
+        fn check(&self, address: u64, write: bool) -> Result<(), Failure<()>> {
+            Words.check(address, write)
+        }
+    }
+    impl trames_kernel::futex::queue::Words for Owner {
+        type Error = Failure<()>;
+        fn error(n: u32) -> Self::Error {
+            Failure::Error(n)
+        }
+        fn read<const N: usize>(&self, _: u64) -> Result<[u8; N], Self::Error> {
+            self.0
+                .to_le_bytes()
+                .as_slice()
+                .try_into()
+                .map_err(|_| Failure::Error(14))
+        }
+        fn compare_exchange(
+            &mut self,
+            _: u64,
+            expected: u32,
+            next: u32,
+        ) -> Result<u32, Self::Error> {
+            let old = self.0;
+            if old == expected {
+                self.0 = next;
+            }
+            Ok(old)
+        }
+        fn fence(&mut self, order: core::sync::atomic::Ordering) {
+            core::sync::atomic::fence(order);
+        }
+        fn key(&self, _: u64, _: u64) -> Result<(u64, u64, u64), u32> {
+            Err(14)
+        }
+    }
+    let mut owner = Owner(1);
+    let mut pi = |tid, op| {
+        Call::<()>::new(98, [0x4000, black_box(op), 0, 0, 0, 0]).pi(
+            &table,
+            &mut owner,
+            (2, tid, tid),
+            None,
+            |_| Err(22),
+        )
+    };
+    let Ok(Ready::Wait(wait, None)) = pi(2, 134) else {
+        return Err(106);
+    };
+    let Ok(Ready::Queue(winners)) = pi(1, 135) else {
+        return Err(107);
+    };
+    if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
+        return Err(108);
+    }
     Ok(())
 }
 

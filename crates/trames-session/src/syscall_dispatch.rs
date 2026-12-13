@@ -233,7 +233,7 @@ fn execute_user<C: Cpu>(
                 match call.run(
                     &snapshot.futex.table,
                     &mut *memory,
-                    (snapshot.futex.vm, work.pid),
+                    (snapshot.futex.vm, work.pid, snapshot.task_ids.tid),
                     snapshot.started,
                     snapshot.direct.monotonic(),
                     || epoch.futex_target(),
@@ -245,7 +245,7 @@ fn execute_user<C: Cpu>(
                     }
                     Ok(crate::futex_entry::Ready::Queue(effect)) => {
                         snapshot.futex.record(&effect, call.requeues());
-                        work.trace.finish(&mut work.cpu, effect.total());
+                        work.trace.finish(&mut work.cpu, call.result(&effect));
                         syscalls += 1;
                         break 'entry None;
                     }

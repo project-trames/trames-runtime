@@ -38,6 +38,7 @@ pub struct Call<D> {
     deadline: Option<D>,
     record: [u8; 24],
     cursor: Cursor,
+    handoff: super::queue::Handoff,
 }
 
 fn key<M: Access>(memory: &M, vm: u64, address: u64, flags: u32) -> Result<Key, Failure<M::Fault>> {
@@ -70,6 +71,7 @@ impl<D> Call<D> {
             deadline: None,
             record: [0; 24],
             cursor: Cursor::default(),
+            handoff: Default::default(),
         }
     }
     pub fn is_legacy(&self) -> bool {
@@ -77,7 +79,7 @@ impl<D> Call<D> {
     }
     pub fn is_wait(&self) -> bool {
         matches!(self.number, 449 | 455)
-            || (self.is_legacy() && matches!(self.args[1] & 127, 0 | 9))
+            || (self.is_legacy() && matches!(self.args[1] & 127, 0 | 6 | 9))
     }
 
     fn timeout<M: Access>(

@@ -70,15 +70,26 @@ pub use hosted::Hosted;
 /// Accesses use the same memory, faults and barriers as the CPU. PI and
 /// robust cleanup need no VFS or executor types in the kernel.
 pub trait Words {
-    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], u32>;
-    fn compare_exchange(&mut self, address: u64, expected: u32, next: u32) -> Result<u32, u32>;
+    type Error;
+    fn error(errno: u32) -> Self::Error;
+    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], Self::Error>;
+    fn compare_exchange(
+        &mut self,
+        address: u64,
+        expected: u32,
+        next: u32,
+    ) -> Result<u32, Self::Error>;
     fn fence(&mut self, order: Ordering);
     fn key(&self, vm: u64, address: u64) -> Result<Key, u32>;
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum PiRelease {
-    Unlock,
+/// A successful CAS can lose its candidate to a simultaneous timeout.
+/// Only the original unlock may finish transferring this exact word.
+#[derive(Default)]
+pub struct Handoff(Option<(Key, u32, u32)>);
+
+enum PiRelease<'a> {
+    Unlock(&'a mut Handoff),
     RobustEntry,
     WaiterSnapshot,
 }
@@ -398,23 +409,23 @@ impl<P: Platform> Table<P> {
     /// Contended tasks release their execution slot, using ordinary retained
     /// tickets; no host mutex is held while executing guest code.
     #[allow(clippy::too_many_arguments)]
-    pub fn pi_lock(
+    pub fn pi_lock<M: Words>(
         self: &Arc<Self>,
         key: Key,
-        memory: &mut impl Words,
+        memory: &mut M,
         address: u64,
         pid: u32,
         tid: u32,
         target: Option<Weak<P::Target>>,
         try_only: bool,
-    ) -> Result<Option<Arc<Wait<P>>>, u32> {
+    ) -> Result<Option<Arc<Wait<P>>>, M::Error> {
         let mut queues = self.queues[shard(key)].guard();
         // Do not allocate an empty queue on an uncontended lock or a
         // guest-word fault. A retry will check the same bucket again.
         if let Some(queue) = queues.get_mut(&key) {
             queue.retain(|t| t.state() == State::Waiting);
             if queue.iter().any(|t| t.pi_tid == 0) {
-                return Err(22);
+                return Err(M::error(22));
             }
             if queue.is_empty() {
                 queues.remove(&key);
@@ -441,7 +452,7 @@ impl<P: Platform> Table<P> {
                 break (result, owner);
             }
         };
-        if result? {
+        if result.map_err(M::error)? {
             return Ok(None);
         }
         let ticket = Arc::new(Ticket {
@@ -461,23 +472,24 @@ impl<P: Platform> Table<P> {
             table: self.clone(),
         })))
     }
-    pub fn pi_unlock(
+    pub fn pi_unlock<M: Words>(
         &self,
         key: Key,
-        memory: &mut impl Words,
+        memory: &mut M,
         address: u64,
         tid: u32,
-    ) -> Result<Selection<P>, u32> {
-        self.pi_release(key, memory, address, tid, PiRelease::Unlock)
+        handoff: &mut Handoff,
+    ) -> Result<Selection<P>, M::Error> {
+        self.pi_release(key, memory, address, tid, PiRelease::Unlock(handoff))
     }
-    fn pi_release(
+    fn pi_release<M: Words>(
         &self,
         key: Key,
-        memory: &mut impl Words,
+        memory: &mut M,
         address: u64,
         tid: u32,
-        reason: PiRelease,
-    ) -> Result<Selection<P>, u32> {
+        mut reason: PiRelease<'_>,
+    ) -> Result<Selection<P>, M::Error> {
         let mut selected = Vec::new();
         {
             let mut queues = self.queues[shard(key)].guard();
@@ -485,21 +497,34 @@ impl<P: Platform> Table<P> {
             let queue = queues.get_mut(&key).unwrap_or(&mut empty);
             queue.retain(|t| t.state() == State::Waiting);
             if queue.iter().any(|t| t.pi_tid == 0) {
-                return Err(22);
+                return Err(M::error(22));
             }
-            if reason == PiRelease::WaiterSnapshot
+            if matches!(reason, PiRelease::WaiterSnapshot)
                 && !queue
                     .front()
                     .is_some_and(|ticket| ticket.pi_owner.load(Ordering::Relaxed) == tid)
             {
-                return Err(1);
+                return Err(M::error(1));
             }
-            let owner_died = reason != PiRelease::Unlock;
+            let owner_died = !matches!(reason, PiRelease::Unlock(_));
             memory.fence(Ordering::Release);
-            let mut owner = tid;
+            let mut expected = match &reason {
+                PiRelease::Unlock(progress) => match progress.0 {
+                    Some((original, caller, word)) if original == key && caller == tid => {
+                        Some(word)
+                    }
+                    Some(_) => return Err(M::error(1)),
+                    None => None,
+                },
+                _ => None,
+            };
+            let mut owner = expected.map_or(tid, |word| word & 0x3fff_ffff);
             loop {
                 queue.retain(|ticket| ticket.state() == State::Waiting);
                 let word = u32::from_le_bytes(memory.read(address)?);
+                if expected.is_some_and(|saved| saved != word) {
+                    return Err(M::error(1));
+                }
                 // Some libcs unlink the mutex and publish OWNER_DIED before
                 // exit. The waiter still belongs to the exiting owner. Recheck
                 // under the original bucket lock after the exit snapshot.
@@ -509,7 +534,7 @@ impl<P: Platform> Table<P> {
                         .front()
                         .is_some_and(|t| t.pi_owner.load(Ordering::Relaxed) == owner);
                 if word & 0x3fff_ffff != owner && !abandoned {
-                    return Err(1);
+                    return Err(M::error(1));
                 }
                 let candidate = queue.front().cloned();
                 let next = candidate
@@ -535,6 +560,13 @@ impl<P: Platform> Table<P> {
                 // still kernel-owned word onward before releasing this existing
                 // bucket lock. No callback/state change is replayed by CAS retry.
                 owner = ticket.pi_tid;
+                if let PiRelease::Unlock(progress) = &mut reason {
+                    expected = Some(next);
+                    progress.0 = Some((key, tid, next));
+                }
+            }
+            if let PiRelease::Unlock(progress) = reason {
+                progress.0 = None;
             }
             if queue.is_empty() {
                 queues.remove(&key);
@@ -701,11 +733,11 @@ impl<P: Platform> Table<P> {
         let first = u64::from_le_bytes(header[..8].try_into().unwrap());
         let offset = i64::from_le_bytes(header[8..16].try_into().unwrap());
         let pending = u64::from_le_bytes(header[16..].try_into().unwrap());
-        fn release<P: Platform>(
+        fn release<P: Platform, M: Words>(
             table: &Table<P>,
             vm: u64,
             publish: &mut impl FnMut(Selection<P>),
-            memory: &mut impl Words,
+            memory: &mut M,
             entry: u64,
             offset: i64,
             tid: u32,
@@ -729,7 +761,7 @@ impl<P: Platform> Table<P> {
                 }
                 return;
             }
-            let old = (|| -> Result<(u32, bool), u32> {
+            let old = (|| -> Result<(u32, bool), M::Error> {
                 loop {
                     let word = u32::from_le_bytes(memory.read(address)?);
                     if word & 0x3fff_ffff != tid {

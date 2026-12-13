@@ -4,7 +4,7 @@
 use super::{compare, key, Access, Call, Ready};
 use crate::{
     futex::{
-        queue::{Key, Platform, Table},
+        queue::{Key, Platform, Table, Words},
         WaitRequest,
     },
     user_access::Failure,
@@ -28,7 +28,7 @@ pub trait Modify: Checked {
 }
 
 pub fn accepts(number: u32, op: u64) -> bool {
-    number == 98 && matches!(op & 127, 0 | 1 | 3 | 4 | 5 | 9 | 10)
+    number == 98 && matches!(op & 127, 0 | 1 | 3..=10)
 }
 
 pub fn parameters<M: Checked>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, Failure<M::Fault>> {
@@ -42,6 +42,39 @@ pub fn parameters<M: Checked>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, F
 }
 
 impl<D> Call<D> {
+    pub fn is_pi(&self) -> bool {
+        self.is_legacy() && matches!(self.args[1] & 127, 6..=8)
+    }
+
+    /// LOCK_PI, UNLOCK_PI and TRYLOCK_PI return zero on success, even when
+    /// an unlock handed a real ticket to the executor.
+    pub fn pi<P: Platform, M: Checked + Words<Error = Failure<<M as Access>::Fault>>>(
+        &mut self,
+        table: &Arc<Table<P>>,
+        memory: &mut M,
+        (vm, pid, tid): (u64, u32, u32),
+        target: Option<Weak<P::Target>>,
+        deadline: impl FnOnce(Duration) -> Result<D, u32>,
+    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+        let a = self.args;
+        let key = parameters(memory, vm, a)?;
+        match a[1] & 127 {
+            op @ (6 | 8) => {
+                if op == 6 {
+                    self.timeout(memory, a[3], 0, |_, at| deadline(at))?;
+                }
+                match table.pi_lock(key, memory, a[0], pid, tid, target, op == 8)? {
+                    Some(wait) => Ok(Ready::Wait(wait, self.deadline.take())),
+                    None => Ok(Ready::Queue(Default::default())),
+                }
+            }
+            7 => table
+                .pi_unlock(key, memory, a[0], tid, &mut self.handoff)
+                .map(Ready::Queue),
+            _ => Err(Error(38)),
+        }
+    }
+
     pub fn requeues(&self) -> bool {
         self.number == 456 || (self.number == 98 && matches!(self.args[1] & 127, 3 | 4))
     }

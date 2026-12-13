@@ -44,7 +44,7 @@ fn fault(error: MemoryError) -> Failure<PageFault> {
         _ => Failure::Error(14),
     }
 }
-struct View<T>(T);
+pub(super) struct View<T>(pub(super) T);
 impl<T: std::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
     type Fault = PageFault;
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Failure<PageFault>> {
@@ -86,12 +86,38 @@ impl<M: CpuMemory> legacy::Modify for View<&mut M> {
             .map_err(fault)
     }
 }
-pub(super) fn parameters(
-    memory: &impl CpuMemory,
-    vm: u64,
-    a: [u64; 6],
-) -> Result<futex::Key, Errno> {
-    legacy::parameters(&View(memory), vm, a).map_err(|e| Error::from(e).errno())
+impl<M: trames_memory::CpuMemory> trames_kernel::futex::queue::Words for View<&mut M> {
+    type Error = Failure<PageFault>;
+    fn error(errno: u32) -> Self::Error {
+        Failure::Error(errno)
+    }
+    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], Self::Error> {
+        self.0.read_array(address).map_err(fault)
+    }
+    fn compare_exchange(
+        &mut self,
+        address: u64,
+        expected: u32,
+        next: u32,
+    ) -> Result<u32, Self::Error> {
+        self.0
+            .atomic_op(
+                address,
+                4,
+                trames_memory::AtomicOp::CompareExchange {
+                    expected: expected as u128,
+                    replacement: next as u128,
+                },
+            )
+            .map(|old| old as u32)
+            .map_err(fault)
+    }
+    fn fence(&mut self, order: std::sync::atomic::Ordering) {
+        self.0.fence(order);
+    }
+    fn key(&self, vm: u64, address: u64) -> Result<futex::Key, u32> {
+        crate::worker_syscalls::futex_key(self.0, vm, address, false).map_err(|error| error.0)
+    }
 }
 
 pub(super) struct Call(entry::Call<futex::Deadline>);
@@ -102,15 +128,53 @@ impl Call {
     pub fn requeues(&self) -> bool {
         self.0.requeues()
     }
+    pub fn result(&self, effect: &futex::Effect) -> u64 {
+        if self.0.is_pi() {
+            0
+        } else {
+            effect.total()
+        }
+    }
+    pub fn pi(
+        &mut self,
+        table: &futex::Futexes,
+        memory: &mut impl CpuMemory,
+        identity: (u64, u32, u32),
+        target: Option<Weak<dyn futex::Wake>>,
+    ) -> Result<Ready, Error> {
+        let result = self.0.pi(
+            table.kernel(),
+            &mut View(memory),
+            identity,
+            target,
+            |absolute| {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| 5u32)?;
+                Instant::now()
+                    .checked_add(absolute.saturating_sub(now))
+                    .map(Into::into)
+                    .ok_or(22)
+            },
+        )?;
+        Ok(match result {
+            entry::Ready::Wait(wait, deadline) => Ready::Wait(WaitState::Futex { wait, deadline }),
+            entry::Ready::Queue(selection) => Ready::Queue(table.publish(selection)),
+        })
+    }
     pub fn run(
         &mut self,
         table: &futex::Futexes,
         memory: &mut impl CpuMemory,
-        caller: (u64, u32),
+        identity: (u64, u32, u32),
         started: Instant,
         monotonic: &trames_shared::monotonic::Monotonic,
         target: impl FnOnce() -> Weak<dyn futex::Wake>,
     ) -> Result<Ready, Error> {
+        if self.0.is_pi() {
+            return self.pi(table, memory, identity, self.0.is_wait().then(target));
+        }
+        let caller = (identity.0, identity.1);
         if !self.0.is_legacy() {
             return self.progress(
                 table,
@@ -462,5 +526,64 @@ mod tests {
             }
             assert!(woken(&original));
         }
+    }
+
+    #[test]
+    fn pi_page_wait_preserves_deadline_and_unlock_returns_zero_after_delivery() {
+        let table = futex::Futexes::default();
+        let mut memory = Faults {
+            memory: memory(),
+            at: 0x3000,
+            wait: Arc::default(),
+        };
+        memory
+            .memory
+            .write_array(0x3000, 1u32.to_le_bytes())
+            .unwrap();
+        let absolute = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 30;
+        memory
+            .memory
+            .write_array(0x1000, absolute.to_le_bytes())
+            .unwrap();
+        let mut lock = Call::new(98, [0x3000, 134, 0, 0x1000, 0, 0]);
+        assert!(matches!(
+            lock.pi(&table, &mut memory, (7, 2, 2), None),
+            Err(Error::Page(_))
+        ));
+        assert!(table.kernel().is_empty());
+        memory
+            .memory
+            .write_array(0x1000, (absolute + 1000).to_le_bytes())
+            .unwrap();
+        memory.wait.finish();
+        let Ok(Ready::Wait(WaitState::Futex {
+            wait,
+            deadline: Some(deadline),
+        })) = lock.pi(&table, &mut memory, (7, 2, 2), None)
+        else {
+            panic!("contended lock")
+        };
+        assert!(deadline.host().unwrap() < Instant::now() + Duration::from_secs(31));
+        let mut attempt = Call::new(98, [0x3000, 136, 0, u64::MAX, 0, 0]);
+        assert!(matches!(
+            attempt.pi(&table, &mut memory, (7, 3, 3), None),
+            Err(Error::Errno(Errno(11)))
+        ));
+        let mut unlock = Call::new(98, [0x3000, 135, 0, 0, 0, 0]);
+        let Ok(Ready::Queue(effect)) = unlock.pi(&table, &mut memory, (7, 1, 1), None) else {
+            panic!("unlock")
+        };
+        assert_eq!(effect.woken, 1);
+        assert_eq!(unlock.result(&effect), 0);
+        assert!(wait.woken());
+        assert_eq!(
+            memory.memory.read_array::<4>(0x3000).unwrap(),
+            0x8000_0002u32.to_le_bytes()
+        );
+        assert!(table.kernel().is_empty());
     }
 }

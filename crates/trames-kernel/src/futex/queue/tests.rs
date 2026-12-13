@@ -118,8 +118,13 @@ struct Word {
     value: u32,
     cancel_during_transfer: Option<Arc<Wait<Local>>>,
     fault: bool,
+    delay_after_cancel: bool,
 }
 impl Words for Word {
+    type Error = u32;
+    fn error(n: u32) -> u32 {
+        n
+    }
     fn read<const N: usize>(&self, _: u64) -> Result<[u8; N], u32> {
         if self.fault {
             return Err(14);
@@ -132,6 +137,7 @@ impl Words for Word {
             self.value = next;
             if let Some(wait) = self.cancel_during_transfer.take() {
                 assert!(wait.timeout());
+                self.fault = self.delay_after_cancel;
             }
         }
         Ok(old)
@@ -162,7 +168,9 @@ fn pi_faults_leave_no_bucket_and_timeout_retries_the_owner_transfer() {
         Err(22)
     ));
     word.cancel_during_transfer = Some(two.clone());
-    let handoff = table.pi_unlock(A, &mut word, A.2, 1).unwrap();
+    let handoff = table
+        .pi_unlock(A, &mut word, A.2, 1, &mut Handoff::default())
+        .unwrap();
     assert_eq!(handoff.tickets.len(), 1);
     assert_eq!(handoff.tickets[0].pid, 3);
     assert_eq!(word.value, 0x8000_0003);
@@ -501,5 +509,55 @@ fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
     );
     assert_eq!(memory.value, 1);
     assert!(wait.woken() && other.woken());
+    assert!(table.is_empty());
+}
+
+#[test]
+fn pi_handoff_survives_a_fault_after_the_first_candidate_times_out() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let mut word = Word {
+        value: 1,
+        delay_after_cancel: true,
+        ..Default::default()
+    };
+    let lock = |memory: &mut Word, tid| {
+        table
+            .pi_lock(A, memory, A.2, tid, tid, None, false)
+            .unwrap()
+            .unwrap()
+    };
+    let two = lock(&mut word, 2);
+    let three = lock(&mut word, 3);
+    word.cancel_during_transfer = Some(two.clone());
+    let mut transfer = Handoff::default();
+    assert!(matches!(
+        table.pi_unlock(A, &mut word, A.2, 1, &mut transfer),
+        Err(14)
+    ));
+    assert_eq!(two.ticket.state(), State::TimedOut);
+    assert_eq!(three.ticket.state(), State::Waiting);
+    assert_eq!(word.value, 0x8000_0002);
+    word.fault = false;
+    assert!(matches!(
+        table.pi_unlock(B, &mut word, B.2, 1, &mut transfer),
+        Err(1)
+    ));
+    assert!(matches!(
+        table.pi_unlock(A, &mut word, A.2, 4, &mut transfer),
+        Err(1)
+    ));
+    word.value = 0xc000_0002;
+    assert!(matches!(
+        table.pi_unlock(A, &mut word, A.2, 1, &mut transfer),
+        Err(1)
+    ));
+    assert_eq!(three.ticket.state(), State::Waiting);
+    word.value = 0x8000_0002;
+    let handoff = table
+        .pi_unlock(A, &mut word, A.2, 1, &mut transfer)
+        .expect("resume original unlock after page-in");
+    assert_eq!(handoff.tickets.len(), 1);
+    assert!(Arc::ptr_eq(&handoff.tickets[0], &three.ticket));
+    assert_eq!(word.value, 0x8000_0003);
     assert!(table.is_empty());
 }

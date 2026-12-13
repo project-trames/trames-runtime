@@ -376,25 +376,6 @@ pub(super) fn sleep_wait(
     })
 }
 
-fn pi_deadline(memory: &impl CpuMemory, address: u64) -> Result<Option<Instant>, Errno> {
-    if address == 0 {
-        return Ok(None);
-    }
-    let ts = memory.read_array::<16>(address).map_err(|_| Errno(14))?;
-    let seconds = u64::from_le_bytes(ts[..8].try_into().unwrap());
-    let nanos = u64::from_le_bytes(ts[8..].try_into().unwrap());
-    if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
-        return Err(Errno(22));
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Errno(5))?;
-    Instant::now()
-        .checked_add(Duration::new(seconds, nanos as u32).saturating_sub(now))
-        .map(Some)
-        .ok_or(Errno(22))
-}
-
 #[cfg(all(test, trames_interpreter_conformance))]
 pub(super) fn futex_wait_parameters(
     memory: &impl CpuMemory,
@@ -465,14 +446,6 @@ pub(super) fn futex_key(
         || Errno(14),
     )
 }
-pub(super) fn futex_parameters(
-    memory: &impl CpuMemory,
-    vm: u64,
-    a: [u64; 6],
-) -> Result<crate::futex::Key, Errno> {
-    crate::futex_entry::parameters(memory, vm, a)
-}
-
 // Resident legacy/conformance entry points share the production ABI parser.
 pub(super) fn futex2_wait(
     table: &crate::futex::Futexes,
@@ -1006,23 +979,17 @@ impl Snapshot {
         Some((|| {
             let args = std::array::from_fn(|i| crate::profile::argument(cpu, i));
             if args[1] & 127 == 6 {
-                let key = futex_parameters(memory, self.futex.vm, args)?;
-                let deadline = pi_deadline(memory, crate::profile::argument(cpu, 3))?;
-                let wait = self.futex.table.pi_lock(
-                    key,
-                    memory,
-                    crate::profile::argument(cpu, 0),
-                    pid,
-                    self.task_ids.tid,
-                    Some(epoch.futex_target()),
-                    false,
-                )?;
-                return match wait {
-                    Some(wait) => Ok(crate::run_queue::WaitState::Futex {
-                        wait,
-                        deadline: deadline.map(Into::into),
-                    }),
-                    None => Ok(crate::run_queue::WaitState::Sleep {
+                return match crate::futex_entry::Call::new(98, args)
+                    .pi(
+                        &self.futex.table,
+                        memory,
+                        (self.futex.vm, pid, self.task_ids.tid),
+                        Some(epoch.futex_target()),
+                    )
+                    .map_err(crate::futex_entry::Error::errno)?
+                {
+                    crate::futex_entry::Ready::Wait(wait) => Ok(wait),
+                    crate::futex_entry::Ready::Queue(_) => Ok(crate::run_queue::WaitState::Sleep {
                         deadline: Instant::now(),
                         remaining: 0,
                     }),
@@ -1430,36 +1397,21 @@ impl Snapshot {
             // Every non-wait futex command shares the canonical validation and
             // terminal unsupported result; unknown operations are not owner work.
             98 if matches!(crate::profile::argument(cpu, 1) & 127, 7 | 8) => (|| {
-                let key = futex_parameters(
-                    memory,
-                    self.futex.vm,
-                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-                )?;
-                if crate::profile::argument(cpu, 1) & 127 == 8 {
-                    self.futex.table.pi_lock(
-                        key,
+                let args = std::array::from_fn(|i| crate::profile::argument(cpu, i));
+                let mut call = crate::futex_entry::Call::new(98, args);
+                let crate::futex_entry::Ready::Queue(effect) = call
+                    .pi(
+                        &self.futex.table,
                         memory,
-                        crate::profile::argument(cpu, 0),
-                        self.io_signals.tid(),
-                        self.task_ids.tid,
+                        (self.futex.vm, self.io_signals.tid(), self.task_ids.tid),
                         None,
-                        true,
-                    )?;
-                    Ok(0)
-                } else {
-                    self.futex
-                        .table
-                        .pi_unlock(
-                            key,
-                            memory,
-                            crate::profile::argument(cpu, 0),
-                            self.task_ids.tid,
-                        )
-                        .map(|effect| {
-                            self.futex.record(&effect, false);
-                            0
-                        })
-                }
+                    )
+                    .map_err(crate::futex_entry::Error::errno)?
+                else {
+                    unreachable!("nonblocking PI command")
+                };
+                self.futex.record(&effect, false);
+                Ok(call.result(&effect))
             })(),
             98 if !self.futex_wait(cpu) => futex_queue(
                 &self.futex.table,
