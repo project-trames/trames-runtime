@@ -373,11 +373,23 @@ impl Group {
     /// Generation and enqueue share the group lock. CONT cannot discard a stop
     /// before a concurrent sender has actually put it in its original queue.
     pub fn generate<T>(&self, signal: u32, enqueue: impl FnOnce() -> T) -> T {
+        self.generate_with_commit(signal, enqueue, |_| {})
+    }
+    /// Commit the producer's result after the group transaction but before
+    /// parent notification, trace events, or a reentrant executor callback.
+    pub(crate) fn generate_with_commit<T>(
+        &self,
+        signal: u32,
+        enqueue: impl FnOnce() -> T,
+        commit: impl FnOnce(&T),
+    ) -> T {
         // Only stop/continue discard opposing signals. SIGKILL closes
         // admission after enqueue. Other signals need only the original
         // disposition and mailbox transaction, not a membership snapshot.
         if !crate::signal::group_transition(signal) {
-            return enqueue();
+            let value = enqueue();
+            commit(&value);
+            return value;
         }
         let (value, tasks, notice) = {
             let mut state = self.state.lock().unwrap();
@@ -423,6 +435,7 @@ impl Group {
             }
             (value, tasks, notice)
         };
+        commit(&value);
         if let Some(notice) = notice {
             notice.publish();
         }

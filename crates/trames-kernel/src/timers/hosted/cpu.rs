@@ -59,7 +59,7 @@ impl CpuClock {
         &self,
         id: i32,
         timer: &Arc<Timer>,
-        state: &mut State,
+        mut state: MutexGuard<'_, State>,
         new: Option<(Times, bool)>,
         output: Option<u64>,
         memory: &mut Output,
@@ -208,8 +208,8 @@ impl CpuSchedule {
             let Some(timer) = timer.upgrade() else {
                 continue;
             };
-            let mut state = timer.state.lock().unwrap();
-            self.expire_one(id, &timer, &mut state, Some(deadline), deadline, now);
+            let state = timer.state.lock().unwrap();
+            self.expire_one(id, &timer, state, Some(deadline), deadline, now);
         }
     }
 
@@ -217,7 +217,7 @@ impl CpuSchedule {
         &self,
         id: i32,
         timer: &Arc<Timer>,
-        state: &mut State,
+        mut state: MutexGuard<'_, State>,
         old: Option<Duration>,
         deadline: Duration,
         now: Duration,

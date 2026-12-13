@@ -104,10 +104,13 @@ impl State {
     /// One pending POSIX notification per timer ID. The recipient folds
     /// further expirations into that notification and returns the total.
     pub fn notify(&mut self, id: i32, value: u64, enqueue: impl FnOnce(Info) -> i32) {
-        self.overrun = enqueue(Info {
+        self.overrun = enqueue(self.notification(id, value));
+    }
+    pub fn notification(&self, id: i32, value: u64) -> Info {
+        Info {
             code: if id < 0 { 128 } else { -2 },
             timer: (id >= 0).then_some((id, self.overrun, value)),
             ..Info::default()
-        });
+        }
     }
 }

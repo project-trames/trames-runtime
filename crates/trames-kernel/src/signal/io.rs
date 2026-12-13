@@ -57,8 +57,13 @@ impl Inbox {
         self.queue
             .timer_quiet(sig, info, |pid| self.retain_sender(pid))
     }
+    #[cfg(test)]
     fn timer(&self, sig: u32, info: Info) -> i32 {
+        self.timer_with_commit(sig, info, |_| {})
+    }
+    fn timer_with_commit(&self, sig: u32, info: Info, commit: impl FnOnce(i32)) -> i32 {
         let (overrun, queued) = self.timer_quiet(sig, info);
+        commit(overrun);
         if queued {
             self.changed();
         }
@@ -352,6 +357,7 @@ impl IoTask {
         forced: bool,
         enqueue: impl FnOnce() -> T,
         ignored: impl FnOnce() -> T,
+        commit: impl FnOnce(&T),
     ) -> T {
         let bit = 1u64.checked_shl(sig.wrapping_sub(1)).unwrap_or(0);
         let masked = if shared {
@@ -362,21 +368,26 @@ impl IoTask {
         // Capture tracing before the lifecycle/action locks; ptrace controls
         // also publish child status and must not invert that object-lock order.
         let traced = self.is_traced();
-        self.lifecycle().generate(sig, || {
-            let policy = self.policy.read().unwrap();
-            let Some(policy) = policy.as_ref() else {
-                return enqueue();
-            };
-            policy.actions.with_action(sig, |action| {
-                let init = policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
-                let protected = init && !(matches!(sig, 9 | 19) && forced);
-                if !action.admits(masked, traced, protected) {
-                    ignored()
-                } else {
-                    enqueue()
-                }
-            })
-        })
+        self.lifecycle().generate_with_commit(
+            sig,
+            || {
+                let policy = self.policy.read().unwrap();
+                let Some(policy) = policy.as_ref() else {
+                    return enqueue();
+                };
+                policy.actions.with_action(sig, |action| {
+                    let init =
+                        policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
+                    let protected = init && !(matches!(sig, 9 | 19) && forced);
+                    if !action.admits(masked, traced, protected) {
+                        ignored()
+                    } else {
+                        enqueue()
+                    }
+                })
+            },
+            commit,
+        )
     }
     fn wake_job(&self, shared: bool) {
         if shared {
@@ -405,6 +416,7 @@ impl IoTask {
             forced,
             || queue.enqueue_quiet(sig, info),
             || Ok(false),
+            |_| {},
         )? {
             queue.changed();
         }
@@ -422,7 +434,7 @@ impl IoTask {
         }
         Ok(())
     }
-    fn job_timer(&self, sig: u32, shared: bool, info: Info) -> i32 {
+    fn job_timer(&self, sig: u32, shared: bool, info: Info, commit: impl FnOnce(i32)) -> i32 {
         let queue = if shared {
             self.process().as_ref()
         } else {
@@ -434,6 +446,7 @@ impl IoTask {
             false,
             || queue.timer_quiet(sig, info),
             || (0, false),
+            |&(overrun, _)| commit(overrun),
         );
         if queued {
             queue.changed();
@@ -723,42 +736,53 @@ pub struct TimerTarget {
 }
 impl TimerTarget {
     pub fn signal(&self, sig: u32, info: Info) -> i32 {
+        self.signal_with_commit(sig, info, |_| {})
+    }
+    /// Complete the overrun update and release the producer lock before
+    /// readiness, task, or job-control wakeup may call back into the timer.
+    pub(crate) fn signal_with_commit(&self, sig: u32, info: Info, commit: impl FnOnce(i32)) -> i32 {
         if let Some(thread) = &self.thread {
             let Some(task) = thread.upgrade().filter(|t| t.belongs(0, self.id)) else {
+                commit(0);
                 return 0;
             };
-            if matches!(sig, 9 | 18..=22) {
-                return task.job_timer(sig, false, info);
+            if group_transition(sig) {
+                return task.job_timer(sig, false, info, commit);
             }
-            let overrun = task.inbox.timer(sig, info);
+            let overrun = task.inbox.timer_with_commit(sig, info, commit);
             task.wake();
-            overrun
-        } else {
-            if matches!(sig, 9 | 18..=22) {
-                let target = self
-                    .group
-                    .members
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .find(|t| t.belongs(1, self.id));
-                return target.map_or(0, |t| t.job_timer(sig, true, info));
-            }
-            let overrun = self.process.timer(sig, info);
-            if let Some(task) = self
+            return overrun;
+        }
+        if group_transition(sig) {
+            let target = self
                 .group
                 .members
                 .read()
                 .unwrap()
                 .iter()
                 .filter_map(Weak::upgrade)
-                .find(|t| t.belongs(1, self.id) && t.ready())
-            {
-                task.wake();
-            }
-            overrun
+                .find(|t| t.belongs(1, self.id));
+            let Some(task) = target else {
+                commit(0);
+                return 0;
+            };
+            return task.job_timer(sig, true, info, commit);
         }
+        let overrun = self.process.timer_with_commit(sig, info, commit);
+        // A synchronous wake can change membership. End the read guard
+        // before entering the callback, including on edition 2021.
+        let target = self
+            .group
+            .members
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|t| t.belongs(1, self.id) && t.ready());
+        if let Some(task) = target {
+            task.wake();
+        }
+        overrun
     }
 }
 impl IoDirectory {

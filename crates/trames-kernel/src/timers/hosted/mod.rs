@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, MutexGuard, RwLock, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -40,9 +40,13 @@ struct Timer {
     state: Mutex<State>,
 }
 impl Timer {
-    fn deliver(&self, id: i32, state: &mut State) {
+    fn deliver(&self, id: i32, mut state: MutexGuard<'_, State>) {
         if let Some(target) = &self.target {
-            state.notify(id, self.value, |info| target.signal(self.signal, info));
+            let info = state.notification(id, self.value);
+            target.signal_with_commit(self.signal, info, move |overrun| {
+                state.overrun = overrun;
+                drop(state);
+            });
         }
     }
 }
@@ -266,7 +270,7 @@ impl Timers {
             let mut state = timer.state.lock().unwrap();
             if state.expire(deadline, index.now()) {
                 earlier |= self.reschedule(timer.clock, id, Some(deadline), state.deadline);
-                timer.deliver(id, &mut state);
+                timer.deliver(id, state);
             }
         }
         self.wake_earlier(earlier);
@@ -458,7 +462,7 @@ impl Timers {
                             cpu.update(
                                 id,
                                 &timer,
-                                &mut state,
+                                state,
                                 new.map(|t| (t, absolute)),
                                 address,
                                 &mut output,
@@ -832,3 +836,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod reentry;
