@@ -6,17 +6,11 @@ use crate::{
     signal::{Info, IoTask},
 };
 use std::sync::{
-    atomic::{AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     Arc, Mutex, Weak,
 };
 
 type InterruptTarget = Arc<dyn trames_execution::ExecutionInterrupt>;
-
-fn interrupt_all(targets: Vec<InterruptTarget>) {
-    for target in targets {
-        target.request_exit();
-    }
-}
 
 #[derive(Default)]
 pub struct Group {
@@ -27,7 +21,7 @@ pub struct Group {
     image_peak: AtomicUsize,
     controlling: std::sync::OnceLock<Weak<trames_vfs::ControllingTerminal>>,
     stops: crate::lifecycle::job::Stops,
-    termination: AtomicU32,
+    termination: crate::lifecycle::group::Termination,
     state: Mutex<State>,
     exit_ready: Arc<trames_shared::Readiness>,
     job_ready: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
@@ -71,9 +65,6 @@ impl crate::lifecycle::group::Accounting for IoTask {
     }
 }
 impl State {
-    fn interrupts(&self) -> Vec<InterruptTarget> {
-        self.group.interrupt_targets().cloned().collect()
-    }
     fn tasks(&self) -> Vec<Arc<IoTask>> {
         self.group.live_members().map(|(_, t)| t).collect()
     }
@@ -144,20 +135,16 @@ impl Group {
     /// Original members observe one terminal request at their next boundary.
     /// Kicks and readiness target existing executors; no owner RPC is needed.
     pub fn request_exit(&self, status: i32) -> i32 {
-        let (status, tasks, targets) = {
-            let mut state = self.state.lock().unwrap();
-            let status = state.group.begin_group_exit(status);
-            if self.termination.load(Ordering::Relaxed) != 0 {
-                return status;
-            }
-            self.termination.store(status as u32 + 1, Ordering::Relaxed);
-            state.group.kill();
-            (status, state.tasks(), state.interrupts())
+        let (status, targets) = self
+            .state
+            .lock()
+            .unwrap()
+            .group
+            .request_exit(&self.termination, status);
+        let Some(targets) = targets else {
+            return status;
         };
-        interrupt_all(targets);
-        for task in tasks {
-            task.wake_control();
-        }
+        targets.deliver(|cpu| cpu.request_exit(), || {}, |task| task.wake_control());
         self.exit_ready.notify_atomic();
         if let Some(ready) = self.job_ready.get() {
             ready.notify_atomic();
@@ -183,10 +170,7 @@ impl Group {
         self.job_ready.get_or_init(Arc::default).subscribe(signal)
     }
     pub fn termination(&self) -> Option<i32> {
-        self.termination
-            .load(Ordering::Relaxed)
-            .checked_sub(1)
-            .map(|status| status as i32)
+        self.termination.pending()
     }
     /// Task birth checks the original fatal-group state at publication. A kill
     /// accepted after this check is ordered after that birth decision.
@@ -350,7 +334,7 @@ impl Group {
         }
     }
     pub fn consume_stop(&self, signal: u32, take: impl FnOnce() -> bool) -> bool {
-        let (tasks, notice, targets) = {
+        let (targets, notice) = {
             let mut state = self.state.lock().unwrap();
             let Some(first) = state.group.begin_stop(signal, take) else {
                 return false;
@@ -358,18 +342,20 @@ impl Group {
             if first {
                 self.stops.begin();
             }
-            let tasks = state.tasks();
-            let notice = state.acknowledge();
-            (tasks, notice, state.interrupts())
+            (state.group.targets(), state.acknowledge())
         };
-        interrupt_all(targets);
-        if let Some(notice) = notice {
-            notice.publish();
-        }
-        for task in tasks {
-            task.trace_job_event(false);
-            task.wake_control();
-        }
+        targets.deliver(
+            |cpu| cpu.request_exit(),
+            || {
+                if let Some(notice) = notice {
+                    notice.publish();
+                }
+            },
+            |task| {
+                task.trace_job_event(false);
+                task.wake_control();
+            },
+        );
         true
     }
     /// Generation and enqueue share the group lock. CONT cannot discard a stop
@@ -832,6 +818,25 @@ mod tests {
         task.wake_control();
         assert!(replacement.ready());
         assert_eq!(target.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn group_exit_request_preserves_every_status_bit_and_notifies_once() {
+        for status in [0, 9, 255 << 8, i32::MAX, i32::MIN, -1] {
+            let (a, _peer, _) = family();
+            let group = a.lifecycle();
+            let running = group.enter(&a, 42);
+            let kick = Arc::new(Interrupt(AtomicBool::new(false)));
+            assert!(running.bind_interrupt(kick.clone()));
+            group.begin_group_exit(status);
+            assert_eq!(group.termination(), None);
+            assert_eq!(group.request_exit(9), status);
+            assert!(kick.0.swap(false, Ordering::Relaxed));
+            assert_eq!(group.termination(), Some(status));
+            assert_eq!(group.request_exit(1), status);
+            assert!(!kick.0.load(Ordering::Relaxed));
+            assert_eq!(group.exit_status(), None);
+        }
     }
 
     #[test]

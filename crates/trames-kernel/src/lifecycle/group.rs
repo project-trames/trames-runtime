@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Thread group policy. The caller owns the group lock and delivers migration
 //! completions and child notifications outside it.
+mod control;
 use super::Task;
 use crate::usage::{IoUsage, Usage};
+pub use control::{Targets, Termination};
 use core::time::Duration;
 
 use alloc::{
@@ -275,9 +277,6 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
     }
     pub fn interrupt_target(&self, task: &T) -> Option<&I> {
         self.original(task)?.interrupt.as_ref()
-    }
-    pub fn interrupt_targets(&self) -> impl Iterator<Item = &I> {
-        self.members.values().filter_map(|m| m.interrupt.as_ref())
     }
     pub fn quiescent(&self, task: &T) -> bool {
         self.original(task).is_none_or(|m| !m.running && !m.held)

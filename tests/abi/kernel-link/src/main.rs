@@ -187,6 +187,7 @@ fn transaction() -> Result<(), u32> {
     reap_batch()?;
     pidfd_wait()?;
     child_copy()?;
+    group_exit()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1664,6 +1665,68 @@ fn child_copy() -> Result<(), u32> {
         || arena::remaining() != before
     {
         return Err(161);
+    }
+    Ok(())
+}
+
+fn group_exit() -> Result<(), u32> {
+    use trames_kernel::{
+        lifecycle::{
+            group::{Accounting, TaskGroup, Termination},
+            Task,
+        },
+        usage::IoUsage,
+    };
+    struct Thread(u32);
+    impl Task for Thread {
+        fn tid(&self) -> u32 {
+            self.0
+        }
+        fn tgid(&self) -> u32 {
+            3
+        }
+        fn live(&self) -> bool {
+            true
+        }
+        fn kill_pending(&self) -> bool {
+            false
+        }
+    }
+    impl Accounting for Thread {
+        fn cpu_time(&self) -> core::time::Duration {
+            core::time::Duration::ZERO
+        }
+        fn io_usage(&self) -> IoUsage {
+            IoUsage::default()
+        }
+    }
+    let task = Arc::new(Thread(black_box(4)));
+    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let termination = Termination::default();
+    group.enter(&task, 4);
+    group
+        .bind_interrupt(4, &Arc::downgrade(&task), 23)
+        .map_err(|_| 162u32)?;
+    group.register(&task, 3);
+    let before = arena::remaining();
+    if group.quiescent(&task) || group.interrupt_target(&task) != Some(&23) {
+        return Err(163);
+    }
+    let (status, targets) = group.request_exit(&termination, black_box(-1));
+    if status != -1
+        || termination.pending() != Some(-1)
+        || group.request_exit(&termination, 9).1.is_some()
+    {
+        return Err(164);
+    }
+    let order = core::cell::Cell::new(0u32);
+    targets.ok_or(165u32)?.deliver(
+        |interrupt| order.set(interrupt),
+        || order.set(order.get() * 10),
+        |member| order.set(order.get() + member.tid()),
+    );
+    if order.get() != 234 || arena::remaining() != before {
+        return Err(166);
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! Shared process identity. The graph serializes relationship changes.
 //! Numeric PID reuse never transfers these fields to a new process.
 use super::Identity;
+use crate::lifecycle::{decode_status, encode_status};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub struct Process<R = ()> {
@@ -49,11 +50,10 @@ impl<R> Process<R> {
     // Acquire pairs with the original completion publication. Retirement and
     // status are independent while namespace victims finish.
     pub fn status(&self) -> Option<i32> {
-        let word = self.status.load(Ordering::Acquire);
-        (word != 0).then_some(word as i32)
+        decode_status(self.status.load(Ordering::Acquire))
     }
     pub fn publish_status(&self, status: i32) -> bool {
-        let word = (1u64 << 32) | u64::from(status as u32);
+        let word = encode_status(status);
         self.status
             .compare_exchange(0, word, Ordering::Release, Ordering::Relaxed)
             .is_ok()

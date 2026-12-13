@@ -265,17 +265,17 @@ fn slot_tokens_follow_rekeyed_leases_and_pending_work_without_backend_callbacks(
     assert_eq!(group.interrupt_target(&b), Some(&11));
     assert!(group.quiescent(&a));
     assert!(!group.quiescent(&b));
-    assert_eq!(
-        group
-            .interrupt_targets()
-            .copied()
-            .collect::<alloc::vec::Vec<_>>(),
-        [11]
+    let calls = core::cell::RefCell::new(alloc::vec::Vec::new());
+    group.targets().deliver(
+        |target| calls.borrow_mut().push(target),
+        || calls.borrow_mut().push(0),
+        |task| calls.borrow_mut().push(task.tid()),
     );
+    assert_eq!(calls.into_inner(), [11, 0, 4]);
     let released = group.finish(4, &live, None).unwrap();
     assert_eq!(released.interrupt, Some(11));
     assert!(released.migrations[0].ptr_eq(&Arc::downgrade(&wait)));
-    assert!(group.interrupt_targets().next().is_none());
+    group.targets().deliver(|_| panic!(), || {}, |_| {});
     assert_eq!(group.bind_interrupt(3, &live, 12).err(), Some(12));
     group.enter(&b, 3);
     group.kill();
@@ -283,4 +283,36 @@ fn slot_tokens_follow_rekeyed_leases_and_pending_work_without_backend_callbacks(
         group.bind_interrupt(3, &live, 13).unwrap().pending,
         Some(13)
     );
+}
+
+#[test]
+fn original_exit_targets_survive_cleanup_and_are_delivered_once() {
+    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let termination = group::Termination::default();
+    let (a, b) = (thread(3), thread(4));
+    group.enter(&a, 3);
+    group.enter(&b, 4);
+    group.bind_interrupt(3, &Arc::downgrade(&a), 30).unwrap();
+    group.bind_interrupt(4, &Arc::downgrade(&b), 40).unwrap();
+    group
+        .begin_exit(3, &a, 0, false, || a.1.store(false, Relaxed))
+        .unwrap();
+    group.begin_group_exit(-1);
+    let (status, targets) = group.request_exit(&termination, 9);
+    assert_eq!(status, -1);
+    assert!(group.killed());
+    assert_eq!(termination.pending(), Some(-1));
+    assert!(group.request_exit(&termination, 2).1.is_none());
+    group.finish_exit(3, &a).unwrap();
+    group
+        .begin_exit(4, &b, 0, false, || b.1.store(false, Relaxed))
+        .unwrap();
+    assert_eq!(group.finish_exit(4, &b).unwrap().status, Some(-1));
+    let calls = core::cell::RefCell::new(alloc::vec::Vec::new());
+    targets.unwrap().deliver(
+        |target| calls.borrow_mut().push(target),
+        || calls.borrow_mut().push(0),
+        |task| calls.borrow_mut().push(task.tid()),
+    );
+    assert_eq!(calls.into_inner(), [30, 40, 0, 4]);
 }
