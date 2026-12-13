@@ -7,6 +7,10 @@ use crate::{
     GuestAbi,
 };
 use alloc::vec::Vec;
+mod local;
+mod remote;
+pub use local::Local;
+pub use remote::{Payload as RemotePayload, Remote, Target};
 use trames_execution::GuestAbi as _;
 
 /// Requests routed to the address-space owner, before ordinary ptrace dispatch.

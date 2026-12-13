@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::process_memory::Local;
+use crate::process_memory::{copy_local, Caller};
 use trames_kernel::{
-    process_vm::{Buffer, Import, Span, Transfer},
+    process_vm::{Import, Local, Remote, RemotePayload, Target, Transfer},
     user_access::Failure,
 };
 use trames_memory::{
@@ -19,17 +19,13 @@ pub(super) struct Copy {
 enum Operation {
     Import(Import, Option<Admission>),
     Local(Local),
-    Remote(Remote),
+    Remote(Remote<Peer>),
 }
 
 impl Operation {
     fn admitted(transfer: Transfer, target: Option<TransferTarget>) -> Self {
         match target {
-            Some(target) => Self::Remote(Remote {
-                target,
-                transfer,
-                stage: Stage::Ready,
-            }),
+            Some(target) => Self::Remote(Remote::new(transfer, Peer(target))),
             None => Self::Local(Local::new(transfer)),
         }
     }
@@ -37,14 +33,10 @@ impl Operation {
 
 fn import(
     input: &mut Import,
-    memory: &impl CpuMemory,
+    memory: &mut impl CpuMemory,
 ) -> Result<Option<Transfer>, Failure<Arc<trames_memory::PageWait>>> {
-    input.progress(|at, bytes| {
-        memory.read(at, bytes).map_err(|error| match error {
-            trames_memory::MemoryError::Pending(fault) => Failure::Page(fault.wait),
-            _ => Failure::Error(14),
-        })
-    })
+    use trames_kernel::user_access::UserMemory;
+    input.progress(|at, bytes| Caller(memory).load(at, bytes))
 }
 
 impl Copy {
@@ -71,141 +63,58 @@ impl Copy {
             self.operation = Operation::admitted(transfer, target);
         }
         match &mut self.operation {
-            Operation::Local(local) => match local.progress(memory) {
+            Operation::Local(local) => match copy_local(local, memory) {
                 Ok(result) => result.map(Some),
                 Err(wait) => {
                     self.page = Some(wait);
                     Ok(None)
                 }
             },
-            Operation::Remote(remote) => match remote.step(memory, signal, &mut self.page) {
-                Err(error) => remote.transfer.failure(error).map(Some),
-                result => result,
+            Operation::Remote(remote) => match remote.progress(&mut Caller(memory), signal) {
+                Ok(result) => Ok(result),
+                Err(Failure::Error(code)) => Err(Errno(code)),
+                Err(Failure::Page(wait)) => {
+                    self.page = Some(wait);
+                    Ok(None)
+                }
             },
             Operation::Import(..) => unreachable!(),
         }
     }
 }
 
-struct Remote {
-    target: TransferTarget,
-    transfer: Transfer,
-    stage: Stage,
-}
-enum Stage {
-    Ready,
-    Remote(Arc<TransferRequest>, Span),
-    Input(Buffer),
-    Output(Buffer),
-}
+struct Peer(TransferTarget);
+impl Target for Peer {
+    const WINDOW: usize = TRANSFER_WINDOW;
+    type Request = Arc<TransferRequest>;
+    type Page = Arc<trames_memory::PageWait>;
+    type Signal = Arc<IoSignal>;
 
-impl Remote {
-    fn step(
-        &mut self,
-        memory: &mut impl CpuMemory,
-        signal: &Arc<IoSignal>,
-        page: &mut Option<Arc<trames_memory::PageWait>>,
-    ) -> Result<Option<u64>, Errno> {
-        let write = self.transfer.write();
-        let word = self.transfer.word();
-        loop {
-            match &mut self.stage {
-                Stage::Remote(request, part) => {
-                    let result = match request.progress() {
-                        TransferProgress::Complete(result) => result,
-                        TransferProgress::Pending => return Ok(None),
-                        TransferProgress::Page(wait) => {
-                            *page = Some(wait);
-                            return Ok(None);
-                        }
-                    };
-                    let bytes = result.map_err(|e| match e {
-                        TransferError::Fault if word => Errno(5),
-                        other => errno(other),
-                    })?;
-                    if word && bytes.len() != 8 {
-                        return Err(Errno(5));
-                    }
-                    if !write {
-                        self.stage = Stage::Output(Buffer::new(*part, bytes));
-                        continue;
-                    }
-                    if let Some(result) = self.transfer.accept(*part, bytes.len())? {
-                        return Ok(Some(result));
-                    }
-                    self.stage = Stage::Ready;
-                }
-                Stage::Input(buffer) | Stage::Output(buffer) => {
-                    let result = buffer.progress(|at, bytes| {
-                        let result = if write {
-                            memory.read(at, bytes)
-                        } else {
-                            memory.write(at, bytes)
-                        };
-                        result.map_err(|error| match error {
-                            trames_memory::MemoryError::Pending(fault) => Failure::Page(fault.wait),
-                            _ => Failure::Error(14),
-                        })
-                    });
-                    let count = match result {
-                        Ok(count) => count,
-                        Err(wait) => {
-                            *page = Some(wait);
-                            return Ok(None);
-                        }
-                    };
-                    let part = buffer.part();
-                    if !write {
-                        if word && count != 8 {
-                            return Err(Errno(14));
-                        }
-                        if let Some(result) = self.transfer.accept(part, count)? {
-                            return Ok(Some(result));
-                        }
-                        self.stage = Stage::Ready;
-                        continue;
-                    }
-                    if count == 0 {
-                        return Err(Errno(14));
-                    }
-                    let Stage::Input(input) = core::mem::replace(&mut self.stage, Stage::Ready)
-                    else {
-                        unreachable!()
-                    };
-                    let request = self
-                        .target
-                        .submit(part.remote, true, input.into_prefix(), signal.clone())
-                        .map_err(errno)?;
-                    self.stage = Stage::Remote(request, part);
-                    return Ok(None);
-                }
-                Stage::Ready => {
-                    let Some(part) = self.transfer.span(TRANSFER_WINDOW, false)? else {
-                        return Ok(Some(self.transfer.copied()));
-                    };
-                    let request = if word {
-                        let data = if write {
-                            part.local.to_le_bytes()
-                        } else {
-                            [0; 8]
-                        };
-                        self.target
-                            .submit_ptrace(part.remote, write, data, signal.clone())
-                    } else if write {
-                        self.stage = Stage::Input(Buffer::new(part, vec![0; part.len]));
-                        continue;
-                    } else {
-                        self.target
-                            .submit(part.remote, false, vec![0; part.len], signal.clone())
-                    }
-                    .map_err(errno)?;
-                    self.stage = Stage::Remote(request, part);
-                    return Ok(None);
-                }
+    fn submit(
+        &self,
+        address: u64,
+        write: bool,
+        payload: RemotePayload,
+        signal: &Self::Signal,
+    ) -> Result<Self::Request, Errno> {
+        match payload {
+            RemotePayload::Word(data) => self.0.submit_ptrace(address, write, data, signal.clone()),
+            RemotePayload::Bytes(data) => self.0.submit(address, write, data, signal.clone()),
+        }
+        .map_err(errno)
+    }
+
+    fn progress(&self, request: &Self::Request) -> Result<Option<Vec<u8>>, Failure<Self::Page>> {
+        match request.progress() {
+            TransferProgress::Pending => Ok(None),
+            TransferProgress::Page(wait) => Err(Failure::Page(wait)),
+            TransferProgress::Complete(result) => {
+                result.map(Some).map_err(|e| Failure::Error(errno(e).0))
             }
         }
     }
 }
+
 fn errno(error: TransferError) -> Errno {
     Errno(match error {
         TransferError::Retired => 3,
@@ -241,8 +150,7 @@ impl PendingIo {
         self.target = wake.clone();
         self.signal = IoSignal::new(tid, wake.clone());
         let ready = matches!(&copy.operation,
-            Operation::Remote(Remote { stage: Stage::Remote(request, _), .. })
-                if request.rebind(&self.signal));
+            Operation::Remote(remote) if remote.request().is_some_and(|request| request.rebind(&self.signal)));
         // A reported target fault already inspected by this task waits on
         // the page itself. A newly reported fault needs a first inspection.
         if !subscribe_page(self) && ready {
@@ -270,7 +178,7 @@ impl DirectSyscalls {
                     Err(error) => return IoAttempt::Complete(Err(error)),
                 };
                 let page = if let Operation::Local(local) = &mut operation {
-                    match local.progress(memory) {
+                    match copy_local(local, memory) {
                         Ok(result) => return IoAttempt::Complete(result),
                         Err(wait) => Some(wait),
                     }

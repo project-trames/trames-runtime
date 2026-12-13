@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted memory adapter for process_vm and ptrace word access.
 use std::sync::Arc;
-use trames_kernel::process_vm::Transfer;
+use trames_kernel::{
+    process_vm::{Local, Transfer},
+    user_access::{Failure, UserMemory},
+};
 use trames_memory::{CpuMemory, MemoryError, PageWait, PAGE_SIZE};
 use trames_vfs::Errno;
 
@@ -27,76 +30,35 @@ pub fn process_vm_transfer(
     };
     admit_local_mm()?;
     let mut local = Local::new(transfer);
-    match local.progress(memory) {
+    match copy_local(&mut local, memory) {
         Ok(result) => result,
-        Err(_) => local.transfer.failure(Errno(14)),
+        Err(_) => local.failure(Errno(14)),
     }
 }
 
-pub(crate) struct Local {
-    transfer: Transfer,
-    // Preserve exactly the source bytes accepted before a destination wait.
-    saved: Option<Vec<u8>>,
+pub(crate) struct Caller<'a, M>(pub &'a mut M);
+fn access(error: MemoryError) -> Failure<Arc<PageWait>> {
+    match error {
+        MemoryError::Pending(fault) => Failure::Page(fault.wait),
+        _ => Failure::Error(14),
+    }
 }
-impl Local {
-    pub(crate) fn new(transfer: Transfer) -> Self {
-        Self {
-            transfer,
-            saved: None,
-        }
-    }
 
-    pub(crate) fn progress(
-        &mut self,
-        memory: &mut impl CpuMemory,
-    ) -> Result<Result<u64, Errno>, Arc<PageWait>> {
-        let mut buffer = [0; PAGE_SIZE as usize];
-        loop {
-            let part = match self.transfer.span(buffer.len(), true) {
-                Ok(Some(part)) => part,
-                Ok(None) => return Ok(Ok(self.transfer.copied())),
-                Err(error) => return Ok(self.transfer.failure(error)),
-            };
-            let write = self.transfer.write();
-            let word = self.transfer.word();
-            let (src, dst) = if write {
-                (part.local, part.remote)
-            } else {
-                (part.remote, part.local)
-            };
-            let bytes = if let Some(saved) = &self.saved {
-                saved.as_slice()
-            } else {
-                let bytes = &mut buffer[..part.len];
-                if word && write {
-                    bytes.copy_from_slice(&src.to_le_bytes());
-                } else if let Err(error) = memory.read(src, bytes) {
-                    if let MemoryError::Pending(fault) = error {
-                        return Err(fault.wait);
-                    }
-                    return Ok(self.transfer.failure(Errno(if word { 5 } else { 14 })));
-                }
-                bytes
-            };
-            if let Err(error) = memory.write(dst, bytes) {
-                if let MemoryError::Pending(fault) = error {
-                    if self.saved.is_none() {
-                        self.saved = Some(bytes.to_vec());
-                    }
-                    return Err(fault.wait);
-                }
-                return Ok(self
-                    .transfer
-                    .failure(Errno(if word && write { 5 } else { 14 })));
-            }
-            self.saved = None;
-            match self.transfer.accept(part, part.len) {
-                Ok(None) => {}
-                Ok(Some(n)) => return Ok(Ok(n)),
-                Err(error) => return Ok(Err(error)),
-            }
-        }
+impl<M: CpuMemory> UserMemory for Caller<'_, M> {
+    type Fault = Arc<PageWait>;
+    fn load(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Failure<Self::Fault>> {
+        self.0.read(address, bytes).map_err(access)
     }
+    fn store(&mut self, address: u64, bytes: &[u8]) -> Result<(), Failure<Self::Fault>> {
+        self.0.write(address, bytes).map_err(access)
+    }
+}
+
+pub(crate) fn copy_local(
+    local: &mut Local,
+    memory: &mut impl CpuMemory,
+) -> Result<Result<u64, Errno>, Arc<PageWait>> {
+    local.progress(&mut Caller(memory), &mut [0; PAGE_SIZE as usize])
 }
 
 #[cfg(test)]

@@ -169,6 +169,7 @@ fn transaction() -> Result<(), u32> {
     }
     pipe.close(true, false);
     process_transfer()?;
+    copy_resume()?;
     futex_delivery()?;
     sleep_entry()?;
     accepted_wait()?;
@@ -905,6 +906,104 @@ fn futex_delivery() -> Result<(), u32> {
     };
     if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
         return Err(108);
+    }
+    Ok(())
+}
+
+fn copy_resume() -> Result<(), u32> {
+    use core::cell::Cell;
+    use trames_kernel::{
+        files::Errno,
+        process_vm::{Local, Remote, RemotePayload, Target, Transfer},
+        user_access::{Failure, UserMemory},
+    };
+    struct Pages {
+        loads: usize,
+        stores: usize,
+    }
+    impl UserMemory for Pages {
+        type Fault = u32;
+        fn load(&mut self, at: u64, out: &mut [u8]) -> Result<(), Failure<u32>> {
+            assert_eq!(at, 0x3000);
+            self.loads += 1;
+            out.fill(7);
+            Ok(())
+        }
+        fn store(&mut self, at: u64, bytes: &[u8]) -> Result<(), Failure<u32>> {
+            assert_eq!(at, 0x1000);
+            assert_eq!(bytes, &[7; 8]);
+            self.stores += 1;
+            if self.stores == 1 {
+                Err(Failure::Page(1))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct Peer(Cell<usize>);
+    impl Target for Peer {
+        const WINDOW: usize = 4096;
+        type Signal = Cell<usize>;
+        type Request = u64;
+        type Page = u32;
+        fn submit(
+            &self,
+            at: u64,
+            write: bool,
+            data: RemotePayload,
+            signal: &Self::Signal,
+        ) -> Result<u64, Errno> {
+            assert!(!write && matches!(data, RemotePayload::Word([0, 0, 0, 0, 0, 0, 0, 0])));
+            signal.set(signal.get() + 1);
+            Ok(at)
+        }
+        fn progress(&self, request: &u64) -> Result<Option<Vec<u8>>, Failure<u32>> {
+            assert_eq!(*request, 0x3000);
+            self.0.set(self.0.get() + 1);
+            match self.0.get() {
+                1 => Err(Failure::Page(2)),
+                2 => Ok(Some(alloc::vec![7; 8])),
+                _ => unreachable!(),
+            }
+        }
+    }
+    let word = || {
+        Transfer::import(
+            black_box(117),
+            [2, 42, 0x3000, 0x1000, 0, 0],
+            |_, _| unreachable!(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut memory = Pages {
+        loads: 0,
+        stores: 0,
+    };
+    let mut scratch = alloc::vec![0u8; 4096];
+    let mut local = Local::new(word());
+    if local.progress(&mut memory, scratch.as_mut_slice().try_into().unwrap()) != Err(1) {
+        return Err(169);
+    }
+    scratch.fill(0);
+    if local.progress(&mut memory, scratch.as_mut_slice().try_into().unwrap()) != Ok(Ok(0))
+        || memory.loads != 1
+    {
+        return Err(170);
+    }
+    memory.stores = 0;
+    let mut remote = Remote::new(word(), Peer(Cell::new(0)));
+    let requests = Cell::new(0);
+    if remote.progress(&mut memory, &requests) != Ok(None)
+        || remote.progress(&mut memory, &requests) != Err(Failure::Page(2))
+        || remote.request() != Some(&0x3000)
+        || remote.progress(&mut memory, &requests) != Err(Failure::Page(1))
+        || remote.request().is_some()
+        || remote.progress(&mut memory, &requests) != Ok(Some(0))
+        || requests.get() != 1
+        || memory.stores != 2
+    {
+        return Err(171);
     }
     Ok(())
 }
