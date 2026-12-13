@@ -1913,6 +1913,43 @@ fn rseq_abort_pc_is_kept_when_later_signal_frame_publication_waits_and_fails() {
 }
 
 #[test]
+fn child_wait_skips_immediate_registration_and_rechecks_exit_before_subscribing() {
+    use std::ops::ControlFlow::Continue;
+    use trames_kernel::children::{Child, Wait, WaitCall};
+    let snapshot = syscall_snapshot();
+    let mut memory = memory();
+    let family = &snapshot.children;
+    let ns = &snapshot.io_routes.namespace;
+    let task = &snapshot.io_signals;
+    let call =
+        |options| WaitCall::accepted(Wait::prepare(1, 260, [42, 0, options, 0, 0, 0]).unwrap());
+    let immediate = |call, memory: &mut Memory| {
+        ChildWait::start(call, family, task, ns, 1, memory, || {
+            panic!("registered an immediate wait")
+        })
+    };
+    assert!(matches!(
+        immediate(call(0), &mut memory),
+        Continue(Err(trames_vfs::Errno(10)))
+    ));
+    let original = Arc::new(Child::default());
+    original.attach(Some(family), 42, 1, 0);
+    assert!(matches!(immediate(call(1), &mut memory), Continue(Ok(0))));
+    original.exited(0);
+    assert!(matches!(immediate(call(0), &mut memory), Continue(Ok(42))));
+
+    let next = Arc::new(Child::default());
+    next.attach(Some(family), 42, 1, 0);
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+    let result = ChildWait::start(call(0), family, task, ns, 1, &mut memory, || {
+        next.exited(0);
+        trames_shared::IoSignal::new(7, Arc::downgrade(&target))
+    });
+    assert!(matches!(result, Continue(Ok(42))));
+    assert!(next.reaped());
+}
+
+#[test]
 fn child_copy_callback_can_rebind_the_wait_while_output_is_owned() {
     let snapshot = syscall_snapshot();
     let mut memory = memory();

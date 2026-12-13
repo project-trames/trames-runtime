@@ -155,28 +155,25 @@ impl<C: Cpu> Kernel<C> {
         p: &mut Process<C>,
         call: trames_kernel::children::WaitCall,
     ) -> Result<Option<u64>, Errno> {
-        let wait = crate::run_queue::ChildWait::accepted(call);
-        wait.bind(
-            &p.children,
-            &p.signals.io,
-            &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
-        );
-        let result = wait.check(
+        let result = crate::run_queue::ChildWait::start(
+            call,
             &p.children,
             &p.signals.io,
             p.linux.vfs.pid_namespace(),
             p.group(),
             &mut p.memory,
-            None,
+            || trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
         if p.children.take_reaped() {
             self.reap_waited();
         }
-        if let Some(result) = result {
-            return result.map(Some);
+        match result {
+            std::ops::ControlFlow::Continue(result) => result.map(Some),
+            std::ops::ControlFlow::Break(wait) => {
+                p.state = State::Child(wait);
+                Ok(None)
+            }
         }
-        p.state = State::Child(wait);
-        Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn begin_task_copy_call(

@@ -491,18 +491,6 @@ impl Snapshot {
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             )
     }
-    pub fn begin_child_wait(
-        &self,
-        request: trames_kernel::children::WaitCall,
-    ) -> crate::run_queue::WaitState {
-        let wait = crate::run_queue::ChildWait::accepted(request);
-        wait.bind(
-            &self.children,
-            &self.io_signals,
-            self.io_wake.as_ref().expect("child wait wake"),
-        );
-        crate::run_queue::WaitState::Child(wait)
-    }
     pub fn begin_signal_wait(
         &self,
         request: trames_kernel::signal::WaitCall,

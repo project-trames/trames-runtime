@@ -94,6 +94,34 @@ impl ChildWait {
             call: Mutex::new(Slot::new(call)),
         })
     }
+    /// Complete local waits before allocating a receipt or touching any
+    /// subscriptions. Recheck only a pending child lookup after registration.
+    /// A selected result waiting for a page has its own subscribe/recheck.
+    pub fn start(
+        mut call: ChildCall,
+        family: &Arc<Children>,
+        task: &Arc<IoTask>,
+        namespace: &PidNamespace,
+        group: u32,
+        memory: &mut impl trames_memory::CpuMemory,
+        wake: impl FnOnce() -> Arc<IoSignal>,
+    ) -> std::ops::ControlFlow<Arc<Self>, Result<u64, Errno>> {
+        use std::ops::ControlFlow::{Break, Continue};
+        if let Some(result) = call.check(family, namespace, group, memory) {
+            return Continue(result);
+        }
+        let retry = call.interruptible();
+        let signal = wake();
+        let wait = Self::accepted(call);
+        wait.bind(family, task, &signal);
+        if retry {
+            if let Some(result) = wait.check(family, task, namespace, group, memory, Some(&signal))
+            {
+                return Continue(result);
+            }
+        }
+        Break(wait)
+    }
     fn interest(call: &ChildCall) -> Interest {
         Interest {
             fault: call.fault(),

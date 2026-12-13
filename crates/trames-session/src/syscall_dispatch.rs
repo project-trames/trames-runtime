@@ -1055,29 +1055,27 @@ fn execute_user<C: Cpu>(
                         &snapshot.fd_flags,
                         &snapshot.io_routes.namespace,
                     );
-                    // Subscribe before checking: an exit between checking and
-                    // parking cannot strand the accepted source wait.
-                    let waiting = snapshot.begin_child_wait(request);
-                    let crate::run_queue::WaitState::Child(wait) = &waiting else {
-                        unreachable!()
-                    };
-                    let attempt = wait.check(
+                    match crate::run_queue::ChildWait::start(
+                        request,
                         &snapshot.children,
                         &snapshot.io_signals,
                         &snapshot.io_routes.namespace,
                         snapshot.io_signals.group(),
                         &mut *memory,
-                        snapshot.io_wake.as_ref(),
-                    );
-                    if let Some(value) = attempt {
-                        work.trace.finish(
-                            &mut work.cpu,
-                            value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                        );
-                        syscalls += 1;
-                        break 'entry None;
+                        || snapshot.io_wake.clone().expect("child wait wake"),
+                    ) {
+                        std::ops::ControlFlow::Continue(value) => {
+                            work.trace.finish(
+                                &mut work.cpu,
+                                value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
+                            );
+                            syscalls += 1;
+                            break 'entry None;
+                        }
+                        std::ops::ControlFlow::Break(wait) => {
+                            parked = Some(crate::run_queue::WaitState::Child(wait));
+                        }
                     }
-                    parked = Some(waiting);
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
