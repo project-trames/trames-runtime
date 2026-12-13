@@ -179,7 +179,7 @@ fn trap_and_group_events_are_distinct_and_pidfd_is_resolved_once() {
     assert!(record.trace_event(Some(5)));
     let req = Wait::parse(1, 95, [3, 9, 0, 14, 0, 0], |fd| {
         assert_eq!(fd, 9);
-        Ok((key, true))
+        Ok((13, key, true))
     })
     .unwrap();
     assert!(req.matches(&record, |_| panic!(), 0));

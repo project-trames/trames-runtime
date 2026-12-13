@@ -3,7 +3,10 @@
 //! family transaction until selection and consumption have both finished.
 pub mod exit;
 pub mod output;
-use super::parents::Parentage;
+use super::{
+    members::{Iter, Members},
+    parents::Parentage,
+};
 use crate::files::pid::descriptor::WaitKey;
 use alloc::sync::Arc;
 
@@ -136,7 +139,7 @@ const WCLONE: u64 = 0x8000_0000;
 #[derive(Clone, Copy, Debug)]
 pub struct Wait {
     pub(crate) caller: u32,
-    pub(crate) pidfd_target: Option<WaitKey>,
+    pub(crate) pidfd_target: Option<(u32, WaitKey)>,
     pub(crate) nonblocking_pidfd: bool,
     pub number: u32,
     pub args: [u64; 6],
@@ -148,7 +151,7 @@ impl Wait {
         caller: u32,
         number: u32,
         args: [u64; 6],
-        resolve: impl FnOnce(u32) -> Result<(WaitKey, bool), u32>,
+        resolve: impl FnOnce(u32) -> Result<(u32, WaitKey, bool), u32>,
     ) -> Result<Self, u32> {
         let mut pidfd = (None, false);
         match number {
@@ -170,8 +173,8 @@ impl Wait {
                     return Err(22);
                 }
                 if which == 3 {
-                    let (key, nonblocking) = resolve(id as u32)?;
-                    pidfd = (Some(key), nonblocking);
+                    let (id, key, nonblocking) = resolve(id as u32)?;
+                    pidfd = (Some((id, key)), nonblocking);
                 }
             }
             _ => return Err(38),
@@ -184,6 +187,22 @@ impl Wait {
             args,
         })
     }
+    /// Narrow the parent index before acquiring any child guard. Keep
+    /// matches() authoritative for ownership, namespaces and pidfd identity.
+    pub fn candidates<'a, T>(
+        &self,
+        members: &'a Members<T>,
+        global: impl FnOnce(u32) -> Option<u32>,
+    ) -> Iter<'a, T> {
+        let range = match (self.number, self.args[0] as u32) {
+            (260, pid) if pid as i32 > 0 => global(pid).map(|id| members.for_pid(id)),
+            (95, 1) => global(self.args[1] as u32).map(|id| members.for_pid(id)),
+            (95, 3) => self.pidfd_target.map(|(id, _)| members.for_pid(id)),
+            _ => Some(members.iter()),
+        };
+        range.unwrap_or_else(Iter::empty)
+    }
+
     fn options(&self) -> u64 {
         if self.number == 260 {
             self.args[2] as u32 as u64 | 4
@@ -233,7 +252,9 @@ impl Wait {
             match self.args[0] as u32 {
                 0 => true,
                 1 => local(child.id) == self.args[1] as u32,
-                3 => self.pidfd_target.is_some() && child.pidfd_key == self.pidfd_target,
+                3 => self
+                    .pidfd_target
+                    .is_some_and(|(id, key)| child.id == id && child.pidfd_key == Some(key)),
                 _ if self.args[1] as u32 == 0 => child.group == group,
                 _ => local(child.group) == self.args[1] as u32,
             }

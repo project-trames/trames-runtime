@@ -1592,7 +1592,7 @@ fn pidfd_wait() -> Result<(), u32> {
     let before = arena::remaining();
     let key = WaitKey::fresh();
     let fd = Descriptor::new(42, key, false, false);
-    let request = Wait::parse(1, 95, [3, 9, 0, 4, 0, 0], |_| Ok((fd.key, false)))?;
+    let request = Wait::parse(1, 95, [3, 9, 0, 4, 0, 0], |_| Ok((fd.pid, fd.key, false)))?;
     let mut child = Record {
         id: black_box(42),
         pidfd_key: Some(key),
@@ -1609,6 +1609,19 @@ fn pidfd_wait() -> Result<(), u32> {
         || before != arena::remaining()
     {
         return Err(157);
+    }
+    let mut family = trames_kernel::lifecycle::members::Members::default();
+    let sibling = Arc::new(41);
+    let original = Arc::new(42);
+    family.attach(41, &sibling);
+    family.attach(42, &original);
+    let before = arena::remaining();
+    let mut targets = request.candidates(&family, |_| unreachable!());
+    if targets.next().as_deref() != Some(&42)
+        || targets.next().is_some()
+        || before != arena::remaining()
+    {
+        return Err(158);
     }
     Ok(())
 }

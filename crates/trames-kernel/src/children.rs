@@ -480,7 +480,7 @@ impl Wait {
             if namespace.local(target.pid()) == 0 {
                 return Err(10);
             }
-            Ok((target.wait_key(), nonblocking))
+            Ok((target.pid(), target.wait_key(), nonblocking))
         })
         .map_err(Errno)
     }
@@ -538,7 +538,7 @@ impl Children {
     pub fn ready(self: &Arc<Self>, request: Wait, namespace: &PidNamespace, group: u32) -> bool {
         let entries = self.entries.lock().unwrap();
         let mut found = false;
-        for child in entries.iter() {
+        for child in request.candidates(&entries, |pid| namespace.global(pid)) {
             let state = child.0.lock().unwrap();
             if state.parent.as_ptr() == Arc::as_ptr(self)
                 && request.matches(&state.record, |id| namespace.local(id), group)
@@ -602,9 +602,8 @@ impl Children {
         group: u32,
     ) -> Option<Output> {
         let mut entries = self.entries.lock().unwrap();
-        entries.prune();
         let mut found = false;
-        for child in entries.iter() {
+        for child in request.candidates(&entries, |pid| namespace.global(pid)) {
             let mut state = child.0.lock().unwrap();
             if state.parent.as_ptr() != Arc::as_ptr(self)
                 || !request.matches(&state.record, |id| namespace.local(id), group)
@@ -628,6 +627,7 @@ impl Children {
             let mut cleanup = None;
             if state.record.reaped {
                 if !state.record.observer_only {
+                    entries.detach(state.record.id, &child);
                     self.collected.lock().unwrap().include(usage);
                     self.reaped.store(true, Ordering::Relaxed);
                     state.presence.reap();
@@ -830,7 +830,7 @@ mod tests {
             let ns = PidNamespace::default();
             let mut mem = memory();
             let by_fd = Wait::parse(1, 95, [3, 9, 0x1000, 4, 0, 0], |_| {
-                Ok((pid.wait_key(), false))
+                Ok((pid.pid(), pid.wait_key(), false))
             })
             .unwrap();
             assert_eq!(tracer.wait(by_fd, &ns, 1, &mut mem), Ok(Some(0)));
@@ -929,6 +929,40 @@ mod tests {
         }
         assert_eq!(memory.read_array::<128>(0x1000).unwrap(), expected);
         assert_eq!(family.wait(wait4(0), &ns, 1, &mut memory), Ok(None));
+    }
+    #[test]
+    fn targeted_wait_skips_locked_siblings() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let family = Arc::new(Children::default());
+        let sibling = child(&family, 41, 1);
+        let target = child(&family, 42, 1);
+        let (sent, received) = mpsc::channel();
+        let locked = sibling.0.lock().unwrap();
+        let worker = thread::spawn(move || {
+            let ns = PidNamespace::default();
+            let by_pid = Wait::prepare(1, 95, [1, 42, 0x1000, 4, 0, 0]).unwrap();
+            let mut by_wait4 = wait4(0);
+            by_wait4.args[0] = 42;
+            let pid = target.pidfd(42);
+            let by_fd = Wait::parse(1, 95, [3, 9, 0x1000, 4, 0, 0], |_| {
+                Ok((pid.pid(), pid.wait_key(), false))
+            })
+            .unwrap();
+            let mut mem = memory();
+            for wait in [by_pid, by_wait4, by_fd] {
+                assert!(!family.ready(wait, &ns, 1));
+                assert_eq!(family.wait(wait, &ns, 1, &mut mem), Ok(None));
+            }
+            target.exited(0);
+            assert!(family.ready(by_fd, &ns, 1));
+            assert_eq!(family.wait(by_fd, &ns, 1, &mut mem), Ok(Some(0)));
+            assert_eq!(family.wait(by_wait4, &ns, 1, &mut mem), Err(Errno(10)));
+            sent.send(()).unwrap();
+        });
+        let result = received.recv_timeout(Duration::from_secs(2));
+        drop(locked);
+        worker.join().unwrap();
+        result.expect("targeted wait took an unrelated child's lock");
     }
     #[test]
     fn pidfd_wait_does_not_follow_a_recycled_pid() {
