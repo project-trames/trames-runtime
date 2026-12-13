@@ -196,6 +196,10 @@ impl Futexes {
     ) -> Result<Arc<Wait>, E> {
         self.0.table.wait_target(key, pid, bits, target, compare)
     }
+    pub(super) fn kernel(&self) -> &Arc<Table<Backend>> {
+        &self.0.table
+    }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn wait_vector<E>(
         &self,
         keys: &[Key],
@@ -261,7 +265,7 @@ impl Futexes {
             .map_err(Errno)?;
         Ok(self.publish(selected))
     }
-    fn publish(&self, selection: Selection<Backend>) -> Effect {
+    pub(super) fn publish(&self, selection: Selection<Backend>) -> Effect {
         let (effect, unbound) = selection.dispatch(
             |target, ticket| target.wake(ticket),
             |target, tickets| target.wake_many(tickets),

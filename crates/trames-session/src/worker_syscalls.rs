@@ -461,7 +461,6 @@ pub(super) fn futex_key(
         vm,
         address,
         private,
-        trames_memory::ADDRESS_LIMIT,
         |word| memory.shared_futex_key(word).map_err(|_| Errno(14)),
         || Errno(14),
     )

@@ -705,11 +705,45 @@ fn futex_delivery() -> Result<(), u32> {
         return Err(98);
     }
     drop(waits);
-    let other = (0, 2, 0x4004);
-    let wait = table.wait_vector(&[key, other], 19, Some(Arc::downgrade(&target)), || {
-        Ok::<_, u32>(())
-    })?;
-    let selected = table.wake_regular(other, 1, 1)?;
+    use trames_kernel::{
+        futex::entry::{Access, Call, Ready},
+        user_access::Failure,
+    };
+    struct Words;
+    impl Access for Words {
+        type Fault = ();
+        fn read(&self, at: u64, out: &mut [u8]) -> Result<(), Failure<()>> {
+            out.fill(0);
+            match (at, out.len()) {
+                (0x1000 | 0x1018, 24) => {
+                    let word = if at == 0x1000 { 0x4000u64 } else { 0x4004 };
+                    out[8..16].copy_from_slice(&word.to_le_bytes());
+                    out[16] = 130;
+                }
+                (0x4000 | 0x4004, 4) => (),
+                _ => return Err(Failure::Error(14)),
+            }
+            Ok(())
+        }
+        fn shared_key(&self, _: u64) -> Result<Option<(u64, u64, u64)>, Failure<()>> {
+            Err(Failure::Error(14))
+        }
+    }
+    let invoke = |number, args| {
+        Call::<()>::new(black_box(number), args).progress(
+            &table,
+            &Words,
+            (2, 19),
+            Some(Arc::downgrade(&target)),
+            |_, _| Err(22),
+        )
+    };
+    let Ok(Ready::Wait(wait, None)) = invoke(449, [0x1000, 2, 0, 0, 0, 0]) else {
+        return Err(101);
+    };
+    let Ok(Ready::Queue(selected)) = invoke(454, [0x4004, 1, 1, 130, 0, 0]) else {
+        return Err(102);
+    };
     let (effect, rejected) = selected.dispatch(|_, _| false, |_, _| Vec::new());
     if effect.total() != 1
         || wait.value() != 1

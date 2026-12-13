@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Futex2 inputs belong to one accepted entry, including across backing faults.
-//! Queue comparison remains live and atomic with publication in the keyed table.
+//! Hosted futex2 memory, clock and delivery adapters.
 use crate::{futex, run_queue::WaitState};
 use std::{
     sync::Weak,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use trames_memory::{CopiedInput, CpuMemory, MemoryError, PageFault, ADDRESS_LIMIT};
+use trames_kernel::{futex::entry, user_access::Failure};
+use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_vfs::Errno;
 
 pub(super) enum Error {
     Page(PageFault),
     Errno(Errno),
 }
-impl From<Errno> for Error {
-    fn from(error: Errno) -> Self {
-        Self::Errno(error)
-    }
-}
-impl From<MemoryError> for Error {
-    fn from(error: MemoryError) -> Self {
+
+impl From<Failure<PageFault>> for Error {
+    fn from(error: Failure<PageFault>) -> Self {
         match error {
-            MemoryError::Pending(fault) => Self::Page(fault),
-            _ => Self::Errno(Errno(14)),
+            Failure::Page(fault) => Self::Page(fault),
+            Failure::Error(errno) => Self::Errno(Errno(errno)),
         }
     }
 }
@@ -38,92 +34,37 @@ pub(super) enum Ready {
     Wait(WaitState),
     Queue(futex::Effect),
 }
-use trames_kernel::futex::{resolve_key, timespec_duration, validate_word, WaitWord};
-pub(super) struct Call {
-    pub number: u32,
-    args: [u64; 6],
-    input: CopiedInput,
-    words: Vec<WaitWord>,
-    deadline: Option<Option<futex::Deadline>>,
-}
-fn flags(flags: u32, value: u64) -> Result<(), Errno> {
-    validate_word(flags, value).map_err(Errno)
-}
-fn key(memory: &impl CpuMemory, vm: u64, address: u64, flags: u32) -> Result<futex::Key, Error> {
-    if address & 3 != 0 {
-        return Err(Errno(22).into());
+
+fn fault(error: MemoryError) -> Failure<PageFault> {
+    match error {
+        MemoryError::Pending(fault) => Failure::Page(fault),
+        _ => Failure::Error(14),
     }
-    resolve_key(
-        vm,
-        address,
-        flags & 128 != 0,
-        ADDRESS_LIMIT,
-        |word| memory.shared_futex_key(word).map_err(Error::from),
-        || Errno(14).into(),
-    )
 }
+struct View<'a, M>(&'a M);
+impl<M: CpuMemory> entry::Access for View<'_, M> {
+    type Fault = PageFault;
+    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Failure<PageFault>> {
+        self.0.read(address, out).map_err(fault)
+    }
+    fn word(&self, address: u64) -> Result<u32, Failure<PageFault>> {
+        self.0
+            .read_array(address)
+            .map(u32::from_le_bytes)
+            .map_err(fault)
+    }
+    fn shared_key(&self, address: u64) -> Result<Option<futex::Key>, Failure<PageFault>> {
+        self.0.shared_futex_key(address).map_err(fault)
+    }
+}
+
+pub(super) struct Call(entry::Call<futex::Deadline>);
 impl Call {
     pub fn new(number: u32, args: [u64; 6]) -> Self {
-        Self {
-            number,
-            args,
-            input: Default::default(),
-            words: Vec::new(),
-            deadline: None,
-        }
+        Self(entry::Call::new(number, args))
     }
-    fn timeout(
-        &mut self,
-        memory: &impl CpuMemory,
-        address: u64,
-        clock: u32,
-        started: Instant,
-        monotonic: &trames_shared::monotonic::Monotonic,
-    ) -> Result<Option<futex::Deadline>, Error> {
-        if let Some(deadline) = &self.deadline {
-            return Ok(deadline.clone());
-        }
-        let deadline = if address == 0 {
-            None
-        } else {
-            if !matches!(clock, 0 | 1) {
-                return Err(Errno(22).into());
-            }
-            let mut bytes = [0; 16];
-            self.input.read(memory, address, &mut bytes)?;
-            let duration = timespec_duration(bytes).map_err(Errno)?;
-            let now = if clock == 0 {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Errno(5))?
-            } else {
-                monotonic
-                    .now()
-                    .saturating_duration_since(monotonic.epoch(started))
-            };
-            let host = Default::default();
-            let clock = if clock == 1 { monotonic } else { &host };
-            Some(futex::Deadline::new(
-                clock
-                    .now()
-                    .checked_add(duration.saturating_sub(now))
-                    .ok_or(Errno(22))?,
-                clock,
-            ))
-        };
-        self.deadline = Some(deadline.clone());
-        Ok(deadline)
-    }
-    fn vector(&mut self, memory: &impl CpuMemory, count: usize) -> Result<(), Error> {
-        while self.words.len() < count {
-            let address = self.args[0]
-                .checked_add(self.words.len() as u64 * 24)
-                .ok_or(Errno(14))?;
-            let mut bytes = [0; 24];
-            self.input.read(memory, address, &mut bytes)?;
-            self.words.push(WaitWord::decode(bytes).map_err(Errno)?);
-        }
-        Ok(())
+    pub fn number(&self) -> u32 {
+        self.0.number()
     }
     pub fn progress(
         &mut self,
@@ -133,85 +74,35 @@ impl Call {
         started: Instant,
         target: Option<Weak<dyn futex::Wake>>,
     ) -> Result<Ready, Error> {
-        let (vm, pid) = caller;
-        let a = self.args;
-        match self.number {
-            449 => {
-                let count = a[1] as u32;
-                if a[2] as u32 != 0 || !(1..=128).contains(&count) || a[0] == 0 {
-                    return Err(Errno(22).into());
-                }
-                let deadline = self.timeout(memory, a[3], a[4] as u32, started, table.clock())?;
-                self.vector(memory, count as usize)?;
-                let keys = self
-                    .words
-                    .iter()
-                    .map(|word| key(memory, vm, word.address, word.flags))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let wait = table.wait_vector(&keys, pid, target, || {
-                    for word in &self.words {
-                        if u32::from_le_bytes(memory.read_array::<4>(word.address)?) != word.value {
-                            return Err(Errno(11).into());
-                        }
-                    }
-                    Ok::<_, Error>(())
-                })?;
-                Ok(Ready::Wait(WaitState::Futex { wait, deadline }))
-            }
-            455 => {
-                let f = a[3] as u32;
-                flags(f, a[1])?;
-                flags(f, a[2])?;
-                let deadline = self.timeout(memory, a[4], a[5] as u32, started, table.clock())?;
-                if a[2] == 0 {
-                    return Err(Errno(22).into());
-                }
-                let key = key(memory, vm, a[0], f)?;
-                let wait = table.wait_target(key, pid, a[2] as u32, target, || {
-                    if u32::from_le_bytes(memory.read_array::<4>(a[0])?) != a[1] as u32 {
-                        return Err(Errno(11).into());
-                    }
-                    Ok::<_, Error>(())
-                })?;
-                Ok(Ready::Wait(WaitState::Futex { wait, deadline }))
-            }
-            454 => {
-                flags(a[3] as u32, a[1])?;
-                if a[1] == 0 {
-                    return Err(Errno(22).into());
-                }
-                let key = key(memory, vm, a[0], a[3] as u32)?;
-                // Linux compares the number woken after selecting a waiter;
-                // a negative int therefore wakes one, while strict zero wakes none.
-                let count = if (a[2] as i32) < 0 { 1 } else { a[2] as u32 };
-                Ok(Ready::Queue(table.wake_regular(key, count, a[1] as u32)?))
-            }
-            456 => {
-                if a[1] as u32 != 0 || a[0] == 0 {
-                    return Err(Errno(22).into());
-                }
-                self.vector(memory, 2)?;
-                // Current Linux mandates identical per-word flags for requeue.
-                if self.words[0].flags != self.words[1].flags {
-                    return Err(Errno(22).into());
-                }
-                if (a[2] as i32) < 0 || (a[3] as i32) < 0 {
-                    return Err(Errno(22).into());
-                }
-                let old = key(memory, vm, self.words[0].address, self.words[0].flags)?;
-                let new = key(memory, vm, self.words[1].address, self.words[1].flags)?;
-                let effect = table.requeue_regular(old, new, a[2] as u32, a[3] as u32, || {
-                    if u32::from_le_bytes(memory.read_array::<4>(self.words[0].address)?)
-                        != self.words[0].value
-                    {
-                        return Err(Errno(11).into());
-                    }
-                    Ok::<_, Error>(())
-                })?;
-                Ok(Ready::Queue(effect))
-            }
-            _ => unreachable!("accepted futex2 entry"),
-        }
+        let result = self.0.progress(
+            table.kernel(),
+            &View(memory),
+            caller,
+            target,
+            |realtime, duration| {
+                let monotonic = table.clock();
+                let host = Default::default();
+                let clock = if realtime { &host } else { monotonic };
+                let instant = clock.now();
+                let now = if realtime {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| 5u32)?
+                } else {
+                    instant.saturating_duration_since(monotonic.epoch(started))
+                };
+                Ok(futex::Deadline::new(
+                    instant
+                        .checked_add(duration.saturating_sub(now))
+                        .ok_or(22u32)?,
+                    clock,
+                ))
+            },
+        )?;
+        Ok(match result {
+            entry::Ready::Wait(wait, deadline) => Ready::Wait(WaitState::Futex { wait, deadline }),
+            entry::Ready::Queue(selection) => Ready::Queue(table.publish(selection)),
+        })
     }
 }
 
@@ -330,17 +221,10 @@ mod tests {
                 Err(Error::Errno(Errno(22)))
             ));
             assert!(!woken(&wait));
-            let source = key(&memory, 7, 0x3000, 2 | if source_private { 128 } else { 0 })
-                .ok()
-                .unwrap();
-            let destination = key(
-                &memory,
-                7,
-                0x3004,
-                2 | if !source_private { 128 } else { 0 },
-            )
-            .ok()
-            .unwrap();
+            let source =
+                crate::worker_syscalls::futex_key(&memory, 7, 0x3000, source_private).unwrap();
+            let destination =
+                crate::worker_syscalls::futex_key(&memory, 7, 0x3004, !source_private).unwrap();
             assert_eq!(table.wake(destination, 1, 1), 0);
             assert_eq!(table.wake(source, 1, 1), 1);
             assert!(woken(&wait));

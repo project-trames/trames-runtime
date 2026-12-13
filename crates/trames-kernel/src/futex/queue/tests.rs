@@ -16,18 +16,18 @@ const C: Key = (0, 1, 0x1100);
 
 #[test]
 fn keys_preserve_private_scope_shared_aliases_and_pending_faults() {
-    let tagged = 0xab00_0000_0000_1000;
+    let tagged = if cfg!(feature = "guest-amd64") {
+        0x1000u64
+    } else {
+        0xab00_0000_0000_1000
+    };
     let limit = 1 << 48;
-    assert_eq!(
-        resolve_key(1, tagged, true, limit, |_| panic!(), || 14),
-        Ok(A)
-    );
+    assert_eq!(resolve_key(1, tagged, true, |_| panic!(), || 14), Ok(A));
     assert_eq!(
         resolve_key(
             2,
             tagged,
             false,
-            limit,
             |a| {
                 assert_eq!(a, A.2);
                 Ok(Some(B))
@@ -37,17 +37,11 @@ fn keys_preserve_private_scope_shared_aliases_and_pending_faults() {
         Ok(B)
     );
     assert_eq!(
-        resolve_key(2, tagged, false, limit, |_| Ok(None), || 14),
+        resolve_key(2, tagged, false, |_| Ok(None), || 14),
         Ok((2, 2, A.2))
     );
-    assert_eq!(
-        resolve_key(1, limit, false, limit, |_| panic!(), || 14),
-        Err(14)
-    );
-    assert_eq!(
-        resolve_key(1, tagged, false, limit, |_| Err(77), || 14),
-        Err(77)
-    );
+    assert_eq!(resolve_key(1, limit, false, |_| panic!(), || 14), Err(14));
+    assert_eq!(resolve_key(1, tagged, false, |_| Err(77), || 14), Err(77));
     let mut word = [0; 24];
     word[0] = 9;
     word[8..16].copy_from_slice(&tagged.to_le_bytes());
@@ -279,4 +273,141 @@ fn dispatch_routes_by_identity_in_original_order_and_returns_unaccepted_tickets_
     assert_eq!(effect.total(), 66);
     drop(waits);
     assert!(table.is_empty());
+}
+
+#[cfg(feature = "guest-amd64")]
+#[test]
+fn invalid_amd64_wake_cannot_alias_a_private_waiter() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let wait = table
+        .wait_target(A, 9, 1, None, || Ok::<_, ()>(()))
+        .unwrap();
+    for bad in [0xab00_0000_0000_1000, (1u64 << 47) - 4096, u64::MAX - 3] {
+        let result = resolve_key(1, bad, true, |_| panic!(), || 14u32)
+            .and_then(|key| table.wake_regular(key, 1, 1));
+        assert!(!wait.woken(), "aliased private wait at {bad:#x}");
+        assert!(matches!(result, Err(14)));
+    }
+    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets.len(), 1);
+}
+
+#[test]
+fn futex2_reuses_only_accepted_input_and_resolves_live_keys_on_resume() {
+    use crate::{
+        futex::entry::{Access, Call, Ready},
+        user_access::Failure,
+    };
+    use core::cell::Cell;
+    struct Input {
+        step: Cell<u8>,
+        record_reads: Cell<u8>,
+        key: Cell<Key>,
+    }
+    impl Access for Input {
+        type Fault = u64;
+        fn read(&self, at: u64, out: &mut [u8]) -> Result<(), Failure<u64>> {
+            out.fill(0);
+            match (at, out.len()) {
+                (0x1ff8, 8) => {
+                    assert_eq!(self.step.replace(1), 0);
+                    out[0] = 9;
+                }
+                (0x2000, 8) if self.step.replace(2) == 1 => return Err(Failure::Page(at)),
+                (0x2000, 8) => out[0] = 7,
+                (0x2ff8, 8) => {
+                    self.record_reads.set(self.record_reads.get() + 1);
+                    out[0] = 11;
+                }
+                (0x3000, 16) => {
+                    out[..8].copy_from_slice(&0x4000u64.to_le_bytes());
+                    out[8] = 2;
+                }
+                (0x4000, 4) if self.key.get() == A => return Err(Failure::Page(at)),
+                (0x4000, 4) => out[0] = 11,
+                _ => panic!("unexpected read {at:#x}"),
+            }
+            Ok(())
+        }
+        fn shared_key(&self, at: u64) -> Result<Option<Key>, Failure<u64>> {
+            assert_eq!(at, 0x4000);
+            Ok(Some(self.key.get()))
+        }
+    }
+    let table: Arc<Table<Local>> = Arc::default();
+    let memory = Input {
+        step: Cell::new(0),
+        record_reads: Cell::new(0),
+        key: Cell::new(A),
+    };
+    let mut call = Call::new(449, [0x2ff8, 1, 0, 0x1ff8, 1, 0]);
+    let mut resume = || {
+        call.progress(&table, &memory, (1, 3), None, |realtime, duration| {
+            assert!(!realtime);
+            assert_eq!(duration, core::time::Duration::new(9, 7));
+            assert_eq!(memory.record_reads.get(), 0);
+            Ok(18)
+        })
+    };
+    assert!(matches!(resume(), Err(Failure::Page(0x2000))));
+    assert!(matches!(resume(), Err(Failure::Page(0x4000))));
+    assert!(table.is_empty());
+    memory.key.set(B);
+    let Ok(Ready::Wait(wait, Some(18))) = resume() else {
+        panic!("missing timed wait")
+    };
+    assert_eq!(memory.record_reads.get(), 1);
+    assert!(table.wake_regular(A, 1, 1).unwrap().tickets.is_empty());
+    assert_eq!(table.wake_regular(B, 1, 1).unwrap().tickets.len(), 1);
+    assert!(wait.woken());
+}
+
+#[test]
+fn futex2_requeue_preserves_ticket_and_rechecks_the_source_word() {
+    use crate::{
+        futex::entry::{Access, Call, Ready},
+        user_access::Failure,
+    };
+    struct Words(u8);
+    impl Access for Words {
+        type Fault = ();
+        fn read(&self, at: u64, out: &mut [u8]) -> Result<(), Failure<()>> {
+            out.fill(0);
+            match (at, out.len()) {
+                (0x2000 | 0x2018, 24) => {
+                    let addr = if at == 0x2000 { A.2 } else { B.2 };
+                    out[8..16].copy_from_slice(&addr.to_le_bytes());
+                    out[16] = 130;
+                }
+                (0x1000, 4) => out[0] = self.0,
+                _ => panic!("unexpected word"),
+            }
+            Ok(())
+        }
+        fn shared_key(&self, _: u64) -> Result<Option<Key>, Failure<()>> {
+            unreachable!()
+        }
+    }
+    let table: Arc<Table<Local>> = Arc::default();
+    let run = |number, args, value| {
+        Call::<()>::new(number, args).progress(
+            &table,
+            &Words(value),
+            (1, 2),
+            None,
+            |_, _| unreachable!(),
+        )
+    };
+    let Ok(Ready::Wait(wait, None)) = run(455, [A.2, 0, 1, 130, 0, 0], 0) else {
+        panic!("wait")
+    };
+    let args = [0x2000, 0, 0, 1, 0, 0];
+    assert!(matches!(run(456, args, 1), Err(Failure::Error(11))));
+    assert_eq!(wait.ticket.key(), A);
+    assert!(matches!(run(456,args,0),Ok(Ready::Queue(s)) if s.moved==1));
+    assert_eq!(wait.ticket.key(), B);
+    let Ok(Ready::Queue(s)) = run(454, [B.2, 1, 1, 130, 0, 0], 0) else {
+        panic!("wake")
+    };
+    assert_eq!(s.tickets.len(), 1);
+    assert!(Arc::ptr_eq(&s.tickets[0], &wait.ticket));
 }

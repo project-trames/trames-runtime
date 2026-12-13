@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One terminal outcome per futex wait, shared by every waitv member.
 //! The kernel selects waiters. Executors deliver the selected tickets.
+pub mod entry;
 pub mod queue;
+use crate::GuestAbi;
 use core::sync::atomic::{AtomicU32, Ordering};
+use trames_execution::GuestAbi as _;
 
 use core::time::Duration;
 
@@ -12,12 +15,11 @@ pub fn resolve_key<E>(
     vm: u64,
     address: u64,
     private: bool,
-    limit: u64,
     shared: impl FnOnce(u64) -> Result<Option<queue::Key>, E>,
     fault: impl FnOnce() -> E,
 ) -> Result<queue::Key, E> {
-    let address = address & 0x00ff_ffff_ffff_ffff;
-    if address + 4 > limit {
+    let address = address & GuestAbi::FAULT_ADDRESS_MASK;
+    if address > GuestAbi::ADDRESS_LIMIT - 4 {
         return Err(fault());
     }
     if !private {

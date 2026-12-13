@@ -234,7 +234,7 @@ fn execute_user<C: Cpu>(
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
                     Ok(crate::futex2::Ready::Queue(effect)) => {
-                        snapshot.futex.record(&effect, call.number == 456);
+                        snapshot.futex.record(&effect, call.number() == 456);
                         work.trace.finish(&mut work.cpu, effect.total());
                         syscalls += 1;
                         break 'entry None;
