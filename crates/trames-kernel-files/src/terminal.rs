@@ -5,6 +5,7 @@ use crate::Errno;
 use alloc::vec;
 use alloc::{collections::VecDeque, vec::Vec};
 
+pub mod control;
 mod output;
 pub use output::ConsoleOutput;
 
@@ -27,6 +28,7 @@ pub struct Terminal {
     edit: Vec<u8>,
     packets: VecDeque<VecDeque<u8>>,
     queued_charge: usize,
+    empty_eofs: usize,
     pub echo: VecDeque<u8>,
     pub eof: bool,
     pub output_queue: VecDeque<u8>,
@@ -59,6 +61,7 @@ impl Default for Terminal {
             edit: Vec::new(),
             packets: VecDeque::new(),
             queued_charge: 0,
+            empty_eofs: 0,
             echo: VecDeque::new(),
             eof: false,
             output_queue: VecDeque::new(),
@@ -167,6 +170,7 @@ impl Terminal {
         self.edit.clear();
         self.packets.clear();
         self.queued_charge = 0;
+        self.empty_eofs = 0;
     }
     pub fn queue_output(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         if !self.echo.is_empty() && !bytes.is_empty() {
@@ -209,8 +213,17 @@ impl Terminal {
     pub fn lflag(&self) -> u32 {
         u32::from_le_bytes(self.attributes[12..16].try_into().expect("termios"))
     }
+    /// FIONREAD covers all committed lines. A zero-byte VEOF record
+    /// consumes capacity and can complete a read, but contributes no bytes.
     pub fn available(&self) -> usize {
-        self.packets.front().map_or(0, VecDeque::len)
+        self.queued_charge - self.empty_eofs
+    }
+    pub fn readable_bytes(&self, master: bool) -> usize {
+        if master {
+            self.output_queue.len()
+        } else {
+            self.available()
+        }
     }
     pub fn resize(&mut self, rows: u16, columns: u16) {
         self.window[0..2].copy_from_slice(&rows.to_le_bytes());
@@ -235,6 +248,7 @@ impl Terminal {
                     || self.lflag() & IEXTEN != 0 && c == self.attributes[33])
     }
     fn commit_line(&mut self) {
+        self.empty_eofs += usize::from(self.edit.is_empty());
         self.queued_charge += self.edit.len().max(1);
         self.packets
             .push_back(core::mem::take(&mut self.edit).into());
@@ -300,6 +314,7 @@ impl Terminal {
             let mut pending: VecDeque<u8> = self.packets.drain(..).flatten().collect();
             pending.extend(self.edit.drain(..));
             self.queued_charge = 0;
+            self.empty_eofs = 0;
             if !pending.is_empty() {
                 if was_canonical || pending.len() <= CANON_PAYLOAD {
                     self.queued_charge = pending.len();
@@ -395,9 +410,7 @@ impl Terminal {
             if local & 1 != 0 {
                 let sig = self.input_signal(raw);
                 if let Some(sig) = sig {
-                    self.edit.clear();
-                    self.packets.clear();
-                    self.queued_charge = 0;
+                    self.flush_input();
                     if local & 8 != 0 {
                         if local & 512 != 0 {
                             self.echo_bytes(&[b'^', c.wrapping_add(64)]);
@@ -475,6 +488,7 @@ impl Terminal {
         let take = count.min(p.len());
         self.input_space_epoch = self.input_space_epoch.wrapping_add(1);
         let bytes = p.drain(..take).collect();
+        self.empty_eofs -= usize::from(take == 0);
         self.queued_charge -= take.max(1);
         if p.is_empty() {
             self.packets.pop_front();
@@ -619,6 +633,46 @@ mod boundary_tests {
         assert_eq!(tty.read(12).unwrap(), b"abc");
         assert!(!tty.readable());
     }
+    #[test]
+    fn canonical_fionread_counts_complete_lines_across_eof_and_partial_reads() {
+        // Linux PTY oracle, ICANON, VEOF=4, two-byte reads.
+        let mut t = Terminal::default();
+        t.input(b"a\nbc\npartial");
+        assert_eq!(t.available(), 5);
+        assert_eq!(t.read(8).unwrap(), b"a\n");
+        assert_eq!(t.available(), 3);
+        t.flush_input();
+        t.input(b"\x04abc\ndef\x04tail");
+        for (count, data) in [
+            (7, &b""[..]),
+            (7, b"ab"),
+            (5, b"c\n"),
+            (3, b"de"),
+            (1, b"f"),
+        ] {
+            assert_eq!(t.available(), count);
+            assert_eq!(t.read(2).unwrap(), data);
+        }
+        assert_eq!(t.available(), 0);
+        assert_eq!(t.read(2), Err(Errno(11)));
+        t.flush_input();
+        t.input(b"\n\n\x04\x04z\n");
+        for (count, data) in [(4, &b"\n"[..]), (3, b"\n"), (2, b""), (2, b""), (2, b"z\n")] {
+            assert_eq!(t.available(), count);
+            assert_eq!(t.read(2).unwrap(), data);
+        }
+        assert_eq!(t.input_capacity(), CAPACITY);
+        t.input(b"\x04\x04abc\x03next\n");
+        assert_eq!(t.available(), 5);
+        t.input(b"\x04pending");
+        let mut attr = t.attributes;
+        attr[12] &= !2;
+        t.set_attributes(attr, None, false).unwrap();
+        assert_eq!(t.available(), 12);
+        assert_eq!(t.read(16).unwrap(), b"next\npending");
+        assert_eq!(t.input_capacity(), CAPACITY);
+    }
+
     #[test]
     fn empty_eof_records_consume_capacity_and_read_frees_it() {
         let mut t = Terminal::default();

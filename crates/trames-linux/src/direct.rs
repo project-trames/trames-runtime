@@ -1840,12 +1840,13 @@ impl DirectSyscalls {
                     return Ok(0);
                 }
                 if args[1] as u32 != 0x541b {
-                    let Some(bytes) = fd.terminal_query(args[1] as u32) else {
+                    let Some(snapshot) = fd.terminal_snapshot(args[1] as u32) else {
                         deferred.set(true);
                         return Err(Errno(11));
                     };
+                    let bytes = snapshot.bytes();
                     Linux::check(memory, args[2], bytes.len(), Access::Write)?;
-                    memory.write(args[2], &bytes).map_err(|_| Errno(14))?;
+                    memory.write(args[2], bytes).map_err(|_| Errno(14))?;
                     return Ok(0);
                 }
                 Linux::check(memory, args[2], 4, Access::Write)?;

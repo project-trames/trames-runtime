@@ -396,21 +396,10 @@ impl PtyIo {
         Some(tty.queue_output(bytes))
     }
     pub(crate) fn readable_bytes(&self, master: bool) -> usize {
-        let tty = self.terminal.borrow();
-        if master {
-            tty.output_queue.len()
-        } else {
-            tty.available()
-        }
+        self.terminal.borrow().readable_bytes(master)
     }
-    pub(crate) fn query(&self, request: u32) -> Option<Vec<u8>> {
-        let tty = self.terminal.borrow();
-        match request {
-            0x5401 => Some(tty.attributes.to_vec()),
-            0x802c542a => Some(tty.termios2().to_vec()),
-            0x5413 => Some(tty.window.to_vec()),
-            _ => None,
-        }
+    pub(crate) fn query(&self, request: u32) -> Option<terminal::control::Snapshot> {
+        self.terminal.borrow().snapshot(request)
     }
 }
 

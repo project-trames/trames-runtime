@@ -793,18 +793,25 @@ fn direct(
             },
         );
     }
-    let bytes = if request == 0x5411 {
-        (fd.local_outgoing_bytes()? as u32).to_le_bytes().to_vec()
-    } else if request == 0x541b {
-        (fd.readable_bytes().min(i32::MAX as usize) as i32)
-            .to_le_bytes()
-            .to_vec()
-    } else {
-        fd.terminal_query(request)?
+    let scalar;
+    let snapshot;
+    let bytes: &[u8] = match request {
+        0x5411 | 0x541b => {
+            scalar = if request == 0x5411 {
+                (fd.local_outgoing_bytes()? as u32).to_le_bytes()
+            } else {
+                (fd.readable_bytes().min(i32::MAX as usize) as i32).to_le_bytes()
+            };
+            &scalar
+        }
+        _ => {
+            snapshot = fd.terminal_snapshot(request)?;
+            snapshot.bytes()
+        }
     };
     Some(
         memory
-            .write(args[2], &bytes)
+            .write(args[2], bytes)
             .map(|()| 0)
             .map_err(|_| Errno(14)),
     )

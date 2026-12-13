@@ -9,15 +9,8 @@ pub fn pty_control_request(request: u32) -> bool {
         0x80045430 | 0x40045431 | 0x80045439 | 0x5420 | 0x80045438
     )
 }
-pub(crate) fn terminal_job_request(request: u32) -> bool {
-    matches!(request, 0x5402..=0x5404 | 0x5409 | 0x540b | 0x5410 | 0x402c542b..=0x402c542d)
-}
-pub fn terminal_query_request(request: u32) -> bool {
-    matches!(
-        request,
-        0x5401 | 0x802c542a | 0x540f | 0x5413 | 0x541b | 0x5429
-    )
-}
+pub(crate) use trames_vfs::terminal::control::terminal_job_request;
+pub use trames_vfs::terminal::control::terminal_query_request;
 
 pub fn pty_control(
     end: &PtyEnd,
@@ -74,18 +67,10 @@ pub fn terminal_query(
     }
     let mut output = CopiedOutput::default();
     match request {
-        0x5401 => output.push_slice(address, &tty.attributes),
-        0x802c542a => output.push_slice(address, &tty.termios2()),
         0x540f => output.push_scalar(address, &task.visible(tty.foreground).to_le_bytes()),
-        0x5413 => output.push_slice(address, &tty.window),
         0x541b => output.push_scalar(
             address,
-            &((if end.master {
-                tty.output_queue.len()
-            } else {
-                tty.available()
-            }) as u32)
-                .to_le_bytes(),
+            &(tty.readable_bytes(end.master) as u32).to_le_bytes(),
         ),
         0x5429 => {
             if tty.session == 0 {
@@ -93,7 +78,7 @@ pub fn terminal_query(
             }
             output.push_scalar(address, &task.visible(tty.session).to_le_bytes());
         }
-        _ => return Err(Errno(25)),
+        _ => output.push_slice(address, tty.snapshot(request).ok_or(Errno(25))?.bytes()),
     }
     drop(tty);
     output.progress(memory).map_err(|_| Errno(14))?;
@@ -180,13 +165,7 @@ fn terminal_control_impl(
         // Faultable input is imported before taking the terminal state lock.
         // The original job-control check has already completed for this call.
         let mut input = [0; 44];
-        let count = match request {
-            0x5402..=0x5404 => 36,
-            0x402c542b..=0x402c542d => 44,
-            0x5410 => 4,
-            0x5414 => 8,
-            _ => 0,
-        };
+        let count = trames_vfs::terminal::control::input_len(request);
         if count != 0 {
             memory
                 .read(address, &mut input[..count])
@@ -203,22 +182,7 @@ fn terminal_control_impl(
             }
         }
         match request {
-            0x5402..=0x5404 => {
-                let attr = input[..36].try_into().unwrap();
-                tty.set_attributes(attr, None, request == 0x5404)?;
-            }
-            0x402c542b..=0x402c542d => {
-                let raw = input;
-                let speeds = [
-                    u32::from_le_bytes(raw[36..40].try_into().unwrap()),
-                    u32::from_le_bytes(raw[40..].try_into().unwrap()),
-                ];
-                tty.set_attributes(
-                    raw[..36].try_into().unwrap(),
-                    Some(speeds),
-                    request == 0x402c542d,
-                )?;
-            }
+            0x5402..=0x5404 | 0x402c542b..=0x402c542d => tty.set_termios(request, &input)?,
             0x5409 => {} // A pseudoterminal has no physical break or transmitter to drain.
             0x5410 => {
                 let local = u32::from_le_bytes(input[..4].try_into().unwrap());
@@ -237,20 +201,10 @@ fn terminal_control_impl(
                 return Ok(0);
             }
             0x540b => {
-                if address > 2 {
-                    return Err(Errno(22));
-                }
-                if address == u64::from(end.master) || address == 2 {
-                    tty.flush_input();
-                }
-                if address == u64::from(!end.master) || address == 2 {
-                    tty.flush_output();
-                }
-                if !end.master && pair.packet.load(std::sync::atomic::Ordering::Relaxed) {
-                    pair.packet_status.fetch_or(
-                        [1, 2, 3][address as usize],
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                let status = tty.flush_queues(end.master, address)?;
+                if status != 0 && pair.packet.load(std::sync::atomic::Ordering::Relaxed) {
+                    pair.packet_status
+                        .fetch_or(status, std::sync::atomic::Ordering::Relaxed);
                     tty.output_epoch = tty.output_epoch.wrapping_add(1);
                 }
             }

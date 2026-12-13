@@ -1274,6 +1274,9 @@ impl DirectFd {
         queue.remove_watch(wd).map(|()| 0)
     }
     pub fn terminal_query(&self, request: u32) -> Option<Vec<u8>> {
+        self.terminal_snapshot(request).map(|s| s.bytes().to_vec())
+    }
+    pub fn terminal_snapshot(&self, request: u32) -> Option<crate::terminal::control::Snapshot> {
         if self.flags & O_PATH != 0 {
             return None;
         }
