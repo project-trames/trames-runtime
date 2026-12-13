@@ -232,7 +232,7 @@ impl State {
             Finish::Child(wait) => {
                 let result = wait.interrupt(memory);
                 fault = wait.fault();
-                result.map(|result| Interrupted::child(self.action, wait.args, result))
+                result.map(|result| Interrupted::child(self.action, wait.arguments(), result))
             }
             Finish::Remainder(left) => {
                 let result = left.progress(|at, part| {

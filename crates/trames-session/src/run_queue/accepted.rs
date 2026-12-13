@@ -44,8 +44,12 @@ impl Source for Interest {
     fn subscribe(&self, target: &Target) -> (Self::Subscription, bool) {
         let signal = &target.signal;
         let mut subs = target.task.subscribe(signal);
-        if let Some(family) = self.family.as_ref().or(target.family.as_ref()) {
-            subs.push(family.subscribe(signal));
+        // A faulting child wait already owns its result. A later child
+        // event cannot advance the copy, including after executor rebinding.
+        if self.fault.is_none() {
+            if let Some(family) = self.family.as_ref().or(target.family.as_ref()) {
+                subs.push(family.subscribe(signal));
+            }
         }
         if let Some(fault) = &self.fault {
             subs.extend(fault.wait.subscribe(signal));

@@ -186,6 +186,7 @@ fn transaction() -> Result<(), u32> {
     process_completion()?;
     reap_batch()?;
     pidfd_wait()?;
+    child_copy()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1622,6 +1623,47 @@ fn pidfd_wait() -> Result<(), u32> {
         || before != arena::remaining()
     {
         return Err(158);
+    }
+    Ok(())
+}
+
+fn child_copy() -> Result<(), u32> {
+    use trames_kernel::{
+        lifecycle::wait::{call::Call, output::Output, Wait},
+        user_access::Failure,
+    };
+    let args = [0, 0, 8, 4, 0, 0];
+    let request = Wait::parse(1, 95, args, |_| unreachable!())?;
+    let mut call = Call::accepted(request);
+    let mut bytes = [0xff; 40];
+    let mut memory = HandlerMemory {
+        bytes: &mut bytes,
+        blocked: black_box(24),
+    };
+    let before = arena::remaining();
+    if call.check(|| 17u32, |_, _| None, &mut memory).is_some() || !call.interruptible() {
+        return Err(159);
+    }
+    let result = call.check(
+        || unreachable!(),
+        |group, wait| {
+            assert_eq!(*group, 17);
+            Some(Output::empty(wait.number, wait.args, Err(10)))
+        },
+        &mut memory,
+    );
+    if result != Some(Err(Failure::Page(24))) || call.waiting().is_some() || call.interruptible() {
+        return Err(160);
+    }
+    memory.bytes[8] = black_box(99);
+    memory.blocked = 0;
+    if call.interrupt(&mut memory) != Err(Failure::Error(10))
+        || memory.bytes[8] != 99
+        || memory.bytes[24] != 0
+        || call.arguments() != args
+        || arena::remaining() != before
+    {
+        return Err(161);
     }
     Ok(())
 }

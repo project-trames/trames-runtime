@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux child state and wait selection. The caller holds the child and
 //! family transaction until selection and consumption have both finished.
+pub mod call;
 pub mod exit;
 pub mod output;
 use super::{

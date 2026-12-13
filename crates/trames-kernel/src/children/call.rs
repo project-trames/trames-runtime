@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The original selected/reaped child and captured ABI outputs are one wait.
+//! Hosted bindings for the common child wait transaction.
 use super::*;
+use crate::lifecycle::wait::call::Call;
 use trames_memory::PageFault;
 
+type Binding = (Arc<Children>, PidNamespace, u32);
+
 pub struct WaitCall {
-    pub number: u32,
-    pub args: [u64; 6],
-    request: Result<Wait, Errno>,
-    output: Option<Output>,
+    call: Call<Binding>,
     fault: Option<PageFault>,
-    binding: Option<(Arc<Children>, PidNamespace, u32)>,
 }
 impl WaitCall {
     pub fn prepare(
@@ -19,33 +18,30 @@ impl WaitCall {
         files: &trames_vfs::FdFlags,
         namespace: &PidNamespace,
     ) -> Self {
-        Self::new(
-            number,
-            args,
-            Wait::prepare_with_files(caller, number, args, files, namespace),
-        )
+        let call = match Wait::prepare_with_files(caller, number, args, files, namespace) {
+            Ok(request) => Call::accepted(request),
+            Err(error) => Call::rejected(number, args, error.0),
+        };
+        Self { call, fault: None }
     }
     pub fn accepted(request: Wait) -> Self {
-        Self::new(request.number, request.args, Ok(request))
-    }
-    fn new(number: u32, args: [u64; 6], request: Result<Wait, Errno>) -> Self {
         Self {
-            number,
-            args,
-            request,
-            output: None,
+            call: Call::accepted(request),
             fault: None,
-            binding: None,
         }
     }
+    pub fn arguments(&self) -> [u64; 6] {
+        self.call.arguments()
+    }
     pub fn interruptible(&self) -> bool {
-        self.output.is_none()
+        self.call.interruptible()
     }
     pub fn fault(&self) -> Option<PageFault> {
         self.fault.clone()
     }
     pub fn family(&self) -> Option<Arc<Children>> {
-        self.binding.as_ref().map(|(family, _, _)| family.clone())
+        let (_, binding) = self.call.waiting()?;
+        Some(binding?.0.clone())
     }
     pub fn readiness(
         &self,
@@ -54,14 +50,19 @@ impl WaitCall {
         group: u32,
     ) -> impl FnOnce() -> bool + use<> {
         let fault = self.fault();
-        let request = self.request.ok().filter(|_| self.output.is_none());
-        let (family, namespace, group) = self
-            .binding
-            .clone()
-            .unwrap_or_else(|| (family.clone(), namespace.clone(), group));
+        let waiting = self.call.waiting().map(|(request, binding)| {
+            (
+                *request,
+                binding
+                    .cloned()
+                    .unwrap_or_else(|| (family.clone(), namespace.clone(), group)),
+            )
+        });
         move || match fault {
             Some(fault) => fault.wait.ready(),
-            None => request.is_none_or(|request| family.ready(request, &namespace, group)),
+            None => waiting.is_none_or(|(request, (family, namespace, group))| {
+                family.ready(request, &namespace, group)
+            }),
         }
     }
     pub fn ready(&self, family: &Arc<Children>, namespace: &PidNamespace, group: u32) -> bool {
@@ -74,27 +75,21 @@ impl WaitCall {
         group: u32,
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        if self.output.is_none() {
-            let (family, namespace, group) = self
-                .binding
-                .get_or_insert_with(|| (family.clone(), namespace.clone(), group));
-            self.output = Some(match self.request {
-                Ok(request) => family.select_output(request, namespace, *group)?,
-                Err(error) => Output::empty(self.number, self.args, Err(error.0)),
-            });
-        }
-        self.copy(memory)
+        self.fault = None;
+        let result = self.call.check(
+            || (family.clone(), namespace.clone(), group),
+            |(family, namespace, group), request| family.select_output(request, namespace, *group),
+            &mut View(memory),
+        )?;
+        self.finish(result)
     }
     pub fn interrupt(&mut self, memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
-        if self.output.is_none() {
-            self.output = Some(Output::empty(self.number, self.args, Err(4)));
-        }
-        self.copy(memory)
-    }
-    fn copy(&mut self, memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
         self.fault = None;
-        let output = self.output.as_mut().expect("selected wait outcome");
-        Some(match output.progress(&mut View(memory)) {
+        let result = self.call.interrupt(&mut View(memory));
+        self.finish(result)
+    }
+    fn finish(&mut self, result: Result<u64, Failure<PageFault>>) -> Option<Result<u64, Errno>> {
+        Some(match result {
             Ok(value) => Ok(value),
             Err(Failure::Page(fault)) => {
                 self.fault = Some(fault);

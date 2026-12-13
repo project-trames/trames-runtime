@@ -1952,6 +1952,13 @@ fn child_copy_callback_can_rebind_the_wait_while_output_is_owned() {
     };
     assert_eq!(check(&mut memory), None);
     assert!(wait.external());
+    assert!(!current.ready());
+    let unrelated = Arc::new(trames_kernel::children::Child::default());
+    unrelated.attach(Some(&family), 42, 1, 0);
+    assert!(
+        !current.ready(),
+        "child event woke a wait copying a fixed result"
+    );
     memory.write(0x1ff0, b"KEEP").unwrap();
     page.wait.finish();
     assert!(current.ready());
