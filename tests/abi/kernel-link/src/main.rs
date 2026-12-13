@@ -834,6 +834,22 @@ fn syscall_policy() -> Result<(), u32> {
     {
         return Err(196);
     }
+    let trap = Filter::validate(alloc::vec![op(6, black_box(0x30042))]).map_err(|e| e.0)?;
+    owner.0.install(&Arc::new(trap)).map_err(|e| e.0)?;
+    let before = arena::remaining();
+    if !entries.begin(call)
+        || !entries
+            .denied()
+            .and_then(|entry| entry.trap_info())
+            .is_some_and(|info| {
+                (info.fault, info.status) == (Some(call.pc), call.number as i32)
+                    && (info.code, info.sender, info.uid) == (1, 0x42, ARCH)
+                    && !info.has_sender()
+            })
+        || arena::remaining() != before
+    {
+        return Err(197);
+    }
     Ok(())
 }
 

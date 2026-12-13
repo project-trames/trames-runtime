@@ -51,6 +51,9 @@ impl Verdict {
             31
         }
     }
+    pub fn thread_exit_signal(&self) -> Option<i32> {
+        (self.action() == 0).then(|| self.fatal_signal())
+    }
     pub fn action(&self) -> u32 {
         self.value & 0xffff_0000
     }

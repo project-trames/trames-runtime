@@ -21,6 +21,18 @@ impl<M> Accepted<M> {
     pub fn verdict(&self) -> &Verdict {
         &self.verdict
     }
+    /// Construct SIGSYS metadata from the sealed input, even when delivery
+    /// runs after the CPU bank was returned to the scheduler.
+    pub fn trap_info(&self) -> Option<crate::signal::Info> {
+        (self.verdict.action() == 0x0003_0000).then(|| crate::signal::Info {
+            sender: self.verdict.data(),
+            uid: super::ARCH,
+            status: self.call.number as i32,
+            code: 1,
+            fault: Some(self.call.pc),
+            ..Default::default()
+        })
+    }
     pub fn for_call(&self, owner: &Arc<M>, call: Call) -> Option<Verdict> {
         (Arc::ptr_eq(owner, &self.owner) && self.call == call).then_some(self.verdict)
     }
@@ -108,13 +120,14 @@ impl<M: Member> Entries<M> {
             verdict: self.verdict(call, evaluated),
         }
     }
-    pub fn denied(&self, call: Call, evaluated: impl FnOnce()) -> Option<Accepted<M>> {
-        self.verdict.as_ref()?;
-        let verdict = self.verdict(call, evaluated);
+    /// Only the captured call can be denied. No arguments are supplied by
+    /// the dispatcher, so it cannot attach a cached decision to another call.
+    pub fn denied(&self) -> Option<Accepted<M>> {
+        let (call, verdict) = self.verdict.as_ref()?;
         (!verdict.allowed()).then(|| Accepted {
             owner: self.owner.clone(),
-            call,
-            verdict,
+            call: *call,
+            verdict: *verdict,
         })
     }
     pub fn restore(&mut self, saved: &Accepted<M>, call: Call) -> bool {
@@ -175,7 +188,7 @@ mod tests {
         let mut saved = entries.accept(CALL, || panic!());
         install(&owner, 0x50007);
         assert!(entries.begin(CALL));
-        assert!(entries.denied(CALL, || panic!()).is_some());
+        assert!(entries.denied().is_some());
         for n in 0..8 {
             let mut other = CALL;
             match n {
@@ -195,6 +208,32 @@ mod tests {
         assert!(!entries.restore(&saved, CALL));
         assert!(resumed.restore(&saved, CALL));
         assert!(resumed.verdict(CALL, || panic!()).allowed());
+    }
+
+    #[test]
+    fn trap_metadata_is_bound_to_the_sealed_registers_and_abi() {
+        let owner = task();
+        install(&owner, 0x30042);
+        let mut entries = Entries::new(owner.clone());
+        assert!(entries.begin(CALL));
+        let saved = entries.denied().unwrap();
+        install(&owner, super::super::KILL_PROCESS);
+        assert!(entries.begin(Call {
+            number: 63,
+            pc: 0x9004,
+            ..CALL
+        }));
+        assert!(entries.denied().unwrap().trap_info().is_none());
+        let info = saved.trap_info().unwrap();
+        assert_eq!(
+            (info.fault, info.status),
+            (Some(CALL.pc), CALL.number as i32)
+        );
+        assert_eq!(
+            (info.code, info.sender, info.uid),
+            (1, 0x42, super::super::ARCH)
+        );
+        assert!(!info.has_sender());
     }
 
     #[test]
@@ -222,13 +261,10 @@ mod tests {
         let mut other = CALL;
         other.args[5] |= 1 << 32;
         let mut evaluated = 0;
-        assert_eq!(
-            e.denied(other, || evaluated += 1).unwrap().verdict().data(),
-            13
-        );
+        assert_eq!(e.verdict(other, || evaluated += 1).data(), 13);
         assert_eq!(e.accept(other, || evaluated += 1).verdict().data(), 13);
         assert_eq!(evaluated, 2);
-        assert!(e.denied(CALL, || panic!()).is_none());
+        assert!(e.denied().is_none());
         assert!(e.accept(CALL, || panic!()).verdict().allowed());
     }
 }

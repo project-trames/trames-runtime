@@ -9,7 +9,7 @@ use trames_kernel::seccomp::{
     Published, Verdict, Version,
 };
 #[cfg(all(test, trames_interpreter_conformance))]
-use trames_kernel::seccomp::{Filter, Instruction, ALLOW, ARCH, KILL_PROCESS, LOG};
+use trames_kernel::seccomp::{Filter, Instruction, ALLOW, ARCH, KILL_PROCESS};
 
 /// Original per-task policy. Readers retain this allocation and dereference an
 /// immutable published version; installing a filter never locks syscall entry.
@@ -148,15 +148,8 @@ impl Seccomp {
             self.note_evaluation();
         }
     }
-    pub(crate) fn denied_entry(
-        &self,
-        number: u32,
-        pc: u64,
-        args: [u64; 6],
-    ) -> Option<EntryDecision> {
-        self.entries
-            .denied(Call { number, pc, args }, || self.note_evaluation())
-            .map(EntryDecision)
+    pub(crate) fn denied_entry(&self) -> Option<EntryDecision> {
+        self.entries.denied().map(EntryDecision)
     }
     fn version(&self) -> &Version {
         self.entries.version()
@@ -188,8 +181,11 @@ impl core::ops::Deref for EntryDecision {
         self.0.verdict()
     }
 }
-#[cfg(all(test, trames_interpreter_conformance))]
 impl EntryDecision {
+    pub(crate) fn trap_info(&self) -> Option<trames_kernel::signal::Info> {
+        self.0.trap_info()
+    }
+    #[cfg(all(test, trames_interpreter_conformance))]
     fn value_for(&self, policy: &Seccomp, number: u32, pc: u64, args: [u64; 6]) -> Option<u32> {
         self.0
             .for_call(policy.entries.owner(), Call { number, pc, args })
@@ -427,58 +423,34 @@ impl<C: Cpu> Kernel<C> {
                 p.seccomp
                     .entry_decision(number, p.cpu.program_counter(), args)
             });
-        let decision = entry
-            .value_for(&p.seccomp, number, p.cpu.program_counter(), args)
-            .expect("same accepted syscall entry");
-        match decision & 0xffff_0000 {
-            ALLOW | LOG => {
-                p.seccomp_entry = Some(entry);
-                return false;
+        if entry.allowed() {
+            p.seccomp_entry = Some(entry);
+            return false;
+        }
+        if let Some(value) = entry.completed() {
+            p.cpu.set_syscall_result(value);
+            p.state = State::Ready;
+        } else if let Some(info) = entry.trap_info() {
+            p.trace.trapped();
+            // force_sig_seccomp cannot be suppressed by ignoring or
+            // blocking SIGSYS; Linux forces its fatal default action.
+            if p.signals.mask & (1u64 << 30) != 0 || p.signals.actions.get(31).handler == 1 {
+                self.exit(pid, p, 31);
+                return true;
             }
-            0x0005_0000 => {
-                p.cpu
-                    .set_syscall_result(error(Errno((decision & 0xffff).min(4095))));
-                p.state = State::Ready;
+            // ARM64 syscall_rollback restores the original x0 argument.
+            // The syscall number lives in x8 and siginfo; replacing x0
+            // would corrupt the arguments inspected by a SIGSYS broker.
+            p.state = State::Ready;
+            p.signals.io.inbox.discard(31);
+            let _ = p.signals.io.inbox.enqueue(31, info);
+            if self.deliver(pid, p).is_err() {
+                self.exit(pid, p, 31);
             }
-            0x7ff0_0000 | 0x7fc0_0000 => {
-                p.cpu.set_syscall_result(error(Errno(38)));
-                p.state = State::Ready;
-            }
-            0x0003_0000 => {
-                p.trace.trapped();
-                // force_sig_seccomp cannot be suppressed by ignoring or
-                // blocking SIGSYS; Linux forces its fatal default action.
-                if p.signals.mask & (1u64 << 30) != 0 || p.signals.actions.get(31).handler == 1 {
-                    self.exit(pid, p, 31);
-                    return true;
-                }
-                // ARM64 syscall_rollback restores the original x0 argument.
-                // The syscall number lives in x8 and siginfo; replacing x0
-                // would corrupt the arguments inspected by a SIGSYS broker.
-                p.state = State::Ready;
-                p.signals.io.inbox.discard(31);
-                let _ = p.signals.io.inbox.enqueue(
-                    31,
-                    Info {
-                        user: None,
-                        sender: decision & 0xffff,
-                        uid: ARCH,
-                        status: number as i32,
-                        code: 1,
-                        timer: None,
-                        fault: Some(p.cpu.program_counter()),
-                        poll: None,
-                    },
-                );
-                if self.deliver(pid, p).is_err() {
-                    self.exit(pid, p, 31);
-                }
-            }
-            0 => {
-                let signal = entry.fatal_signal();
-                self.exit_one(pid, p, signal);
-            }
-            _ => self.exit(pid, p, 31), // Unknown actions fail closed, as Linux does.
+        } else if let Some(signal) = entry.thread_exit_signal() {
+            self.exit_one(pid, p, signal);
+        } else {
+            self.exit(pid, p, 31);
         }
         true
     }

@@ -107,11 +107,7 @@ fn execute_user<C: Cpu>(
             if let Some(began) = began {
                 syscall_time += began.elapsed();
             }
-            if let Some(entry) =
-                snapshot
-                    .seccomp
-                    .denied_entry(number, work.cpu.program_counter(), args)
-            {
+            if let Some(entry) = snapshot.seccomp.denied_entry() {
                 if let Some(value) = entry.completed() {
                     work.trace.finish(&mut work.cpu, value);
                     syscalls += 1;
@@ -121,12 +117,10 @@ fn execute_user<C: Cpu>(
                     job.seccomp_entry = Some(entry);
                     break 'entry Some(result);
                 }
-                if entry.action() == 0 {
+                if let Some(signal) = entry.thread_exit_signal() {
                     if snapshot
                         .io_signals
-                        .trace_exit_stop(entry.fatal_signal(), || {
-                            execution_state(&mut work.cpu, &mut engine)
-                        })
+                        .trace_exit_stop(signal, || execution_state(&mut work.cpu, &mut engine))
                     {
                         job.seccomp_entry = Some(entry);
                         job.pending_cpu = Some(result);
@@ -134,9 +128,7 @@ fn execute_user<C: Cpu>(
                         maintenance = true;
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
-                    if let Some(exit) =
-                        snapshot.exit_thread(work.pid, entry.fatal_signal(), &mut *memory)
-                    {
+                    if let Some(exit) = snapshot.exit_thread(work.pid, signal, &mut *memory) {
                         thread_exit = Some(exit);
                         syscalls += 1;
                     } else {
@@ -145,21 +137,11 @@ fn execute_user<C: Cpu>(
                     break 'entry Some(result);
                 }
                 syscalls += 1;
-                if entry.action() == 0x0003_0000
-                    && snapshot.io_signals.mask() & (1 << 30) == 0
-                    && snapshot.actions.get(31).handler > 1
-                {
+                if let Some(info) = entry.trap_info().filter(|_| {
+                    snapshot.io_signals.mask() & (1 << 30) == 0
+                        && snapshot.actions.get(31).handler > 1
+                }) {
                     snapshot.io_signals.inbox.discard(31);
-                    let info = trames_kernel::signal::Info {
-                        user: None,
-                        sender: entry.data(),
-                        uid: <crate::profile::GuestAbi as trames_execution::SyscallAbi>::AUDIT_ARCH,
-                        status: number as i32,
-                        code: 1,
-                        timer: None,
-                        fault: Some(work.cpu.program_counter()),
-                        poll: None,
-                    };
                     if snapshot.io_signals.inbox.enqueue(31, info).is_ok() {
                         work.trace.trapped();
                         break 'entry None;
