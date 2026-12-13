@@ -711,7 +711,7 @@ impl trames_kernel::futex::queue::Platform for BootCpu {
 }
 
 fn syscall_policy() -> Result<(), u32> {
-    use trames_kernel::seccomp::{evaluate, Filter, Instruction, ARCH, KILL_PROCESS};
+    use trames_kernel::seccomp::{Filter, Instruction, Published, Version, ARCH, KILL_PROCESS};
     let op = |code, value| Instruction {
         code,
         value,
@@ -732,16 +732,26 @@ fn syscall_policy() -> Result<(), u32> {
     if before - arena::remaining() > 256 * core::mem::size_of::<Option<u16>>() + 1 {
         return Err(189);
     }
+    let policy = Published::new(Version::default());
+    let accepted = policy.current();
+    let filter = Arc::new(filter);
+    policy.install(&filter).map_err(|e| e.0)?;
+    let child = Published::new(policy.current().clone());
+    policy.install(&filter).map_err(|e| e.0)?;
+    if !child.current().ancestor_of(policy.current()) || child.current().count() != 1 {
+        return Err(191);
+    }
     let before = arena::remaining();
-    let verdict = evaluate(
-        false,
-        black_box(99),
-        0x4004,
-        [0; 6],
-        core::iter::once(&filter),
-    );
+    if !accepted.evaluate(99, 0x4004, [0; 6]).allowed() {
+        return Err(192);
+    }
+    let verdict = policy.current().evaluate(black_box(99), 0x4004, [0; 6]);
     if verdict.completed() != Some(0u64.wrapping_sub(13)) || arena::remaining() != before {
         return Err(190);
+    }
+    drop(policy);
+    if child.current().evaluate(99, 0x4004, [0; 6]) != verdict {
+        return Err(193);
     }
     Ok(())
 }

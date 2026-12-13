@@ -4,10 +4,9 @@
 use super::*;
 use std::sync::Arc;
 
-use trames_kernel::seccomp::{Filter, Verdict};
+use trames_kernel::seccomp::{Filter, Published, Verdict, Version};
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::seccomp::{Instruction, ALLOW, ARCH, KILL_PROCESS, LOG};
-const MAX_PATH: usize = 32768;
 
 /// Original per-task policy. Readers retain this allocation and dereference an
 /// immutable published version; installing a filter never locks syscall entry.
@@ -26,52 +25,12 @@ struct Binding {
 }
 pub(super) struct Policy {
     binding: std::sync::OnceLock<Binding>,
-    current: std::sync::atomic::AtomicPtr<Version>,
-    // Stable allocations are retained until the original task and all captured
-    // consumers retire. Filter chains share tails, so retained versions consume
-    // O(installed filters), not O(chain length squared). Successful installation
-    // is bounded by Linux's MAX_PATH; ordinary reads allocate nothing.
-    #[allow(clippy::vec_box)] // Stable addresses are the publication contract.
-    versions: std::sync::Mutex<Vec<Box<Version>>>,
+    published: Published,
 }
 impl trames_vfs::SeccompView for Policy {
     fn seccomp(&self) -> (u32, usize) {
-        // SAFETY: same stable immutable publication contract as Seccomp::version.
-        let version = unsafe { &*self.current.load(std::sync::atomic::Ordering::Acquire) };
-        (
-            if version.strict {
-                1
-            } else if version.filters.is_some() {
-                2
-            } else {
-                0
-            },
-            version.filters.as_ref().map_or(0, |chain| chain.count),
-        )
-    }
-}
-#[derive(Default, Clone)]
-struct Version {
-    strict: bool,
-    filters: Option<Arc<Chain>>,
-}
-struct Chain {
-    filter: Arc<Filter>,
-    parent: Option<Arc<Chain>>,
-    count: usize,
-    path: usize,
-}
-impl Drop for Chain {
-    fn drop(&mut self) {
-        // A long inherited chain can have no intermediate version owners.
-        // Release its unique suffix iteratively rather than on the host stack.
-        let mut parent = self.parent.take();
-        while let Some(node) = parent {
-            match Arc::try_unwrap(node) {
-                Ok(mut node) => parent = node.parent.take(),
-                Err(_) => break,
-            }
-        }
+        let version = self.published.current();
+        (version.mode(), version.count())
     }
 }
 impl Default for Seccomp {
@@ -88,12 +47,9 @@ impl Seccomp {
         )
     }
     fn from_version(version: Version) -> Self {
-        let mut version = Box::new(version);
-        let current = std::sync::atomic::AtomicPtr::new(&mut *version);
         let original = Arc::new(Policy {
             binding: Default::default(),
-            current,
-            versions: std::sync::Mutex::new(vec![version]),
+            published: Published::new(version),
         });
         Self {
             group: trames_shared::Custody::new(vec![Arc::downgrade(&original)]),
@@ -190,17 +146,10 @@ impl Seccomp {
     /// one acquire load and no lock, allocation or filter-chain refcount update.
     pub(crate) fn capture_entry(&mut self) {
         self.entry_value = None;
-        let pointer = self
-            .original
-            .current
-            .load(std::sync::atomic::Ordering::Acquire);
-        if self
-            .captured
-            .as_ref()
-            .is_none_or(|(id, _)| *id != pointer as usize)
-        {
-            // SAFETY: same stable immutable allocation contract as version().
-            self.captured = Some((pointer as usize, unsafe { (&*pointer).clone() }));
+        let version = self.original.published.current();
+        let id = std::ptr::from_ref(version).addr();
+        if self.captured.as_ref().is_none_or(|(old, _)| *old != id) {
+            self.captured = Some((id, version.clone()));
         }
     }
     pub(crate) fn begin_entry(&mut self, number: u32, pc: u64, args: [u64; 6]) {
@@ -223,25 +172,7 @@ impl Seccomp {
         if let Some((_, version)) = &self.captured {
             return version;
         }
-        // SAFETY: publication points only to an immutable Box in versions.
-        // Boxes never move or retire while this original Arc is alive. Acquire
-        // pairs with the install release; this is policy publication, not a
-        // guest-byte barrier or a lock around a native/syscall body.
-        unsafe {
-            &*self
-                .original
-                .current
-                .load(std::sync::atomic::Ordering::Acquire)
-        }
-    }
-    fn publish(&self, change: impl FnOnce(&Version) -> Version) {
-        let mut versions = self.original.versions.lock().unwrap();
-        let mut next = Box::new(change(versions.last().unwrap()));
-        let pointer = &mut *next as *mut Version;
-        versions.push(next);
-        self.original
-            .current
-            .store(pointer, std::sync::atomic::Ordering::Release);
+        self.original.published.current()
     }
     pub(super) fn fork(&self) -> Self {
         let child = Self::from_version(self.version().clone());
@@ -253,22 +184,13 @@ impl Seccomp {
         child
     }
     fn replace(&self, other: &Self) {
-        let version = other.version().clone();
-        self.publish(|_| version);
+        self.original.published.inherit(other.version());
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     fn set_strict(&mut self) {
         self.captured = None;
         self.entry_value = None;
-        self.publish(|old| Version {
-            strict: true,
-            filters: old.filters.clone(),
-        });
-    }
-    fn path(&self) -> usize {
-        self.version()
-            .filters
-            .as_ref()
-            .map_or(0, |chain| chain.path)
+        self.original.published.set_strict().unwrap();
     }
 }
 /// A single immutable BPF result, bound to its exact architectural entry and
@@ -297,55 +219,23 @@ impl EntryDecision {
     }
 }
 impl Seccomp {
+    #[cfg(all(test, trames_interpreter_conformance))]
     fn push(&mut self, filter: Arc<Filter>) {
         self.captured = None;
         self.entry_value = None;
-        self.publish(|old| Version {
-            strict: old.strict,
-            filters: Some(Arc::new(Chain {
-                count: old.filters.as_ref().map_or(0, |chain| chain.count) + 1,
-                path: old.filters.as_ref().map_or(0, |chain| chain.path)
-                    + filter.instructions()
-                    + 4,
-                parent: old.filters.clone(),
-                filter,
-            })),
-        });
+        self.original.published.install(&filter).unwrap();
     }
     pub fn allows(&self, number: u32, pc: u64, args: [u64; 6]) -> bool {
         self.verdict(number, pc, args).allowed()
     }
     pub fn mode(&self) -> u32 {
-        let version = self.version();
-        if version.strict {
-            1
-        } else if version.filters.is_none() {
-            0
-        } else {
-            2
-        }
+        self.version().mode()
     }
     pub fn count(&self) -> usize {
-        self.version()
-            .filters
-            .as_ref()
-            .map_or(0, |chain| chain.count)
+        self.version().count()
     }
     fn ancestor_of(&self, other: &Self) -> bool {
-        let ancestor = self.version();
-        if ancestor.strict {
-            return false;
-        }
-        let mut node = other.version().filters.as_ref();
-        let count = ancestor.filters.as_ref().map_or(0, |chain| chain.count);
-        while node.is_some_and(|chain| chain.count > count) {
-            node = node.unwrap().parent.as_ref();
-        }
-        match (&ancestor.filters, node) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        self.version().ancestor_of(other.version())
     }
     pub(crate) fn entry_decision(&self, number: u32, pc: u64, args: [u64; 6]) -> EntryDecision {
         EntryDecision {
@@ -374,15 +264,7 @@ impl Seccomp {
         #[cfg(all(test, trames_interpreter_conformance))]
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let chain =
-            std::iter::successors(version.filters.as_deref(), |node| node.parent.as_deref());
-        trames_kernel::seccomp::evaluate(
-            version.strict,
-            number,
-            pc,
-            args,
-            chain.map(|node| node.filter.as_ref()),
-        )
+        version.evaluate(number, pc, args)
     }
 }
 /// All supported policy controls run on the calling executor.
@@ -440,23 +322,13 @@ impl trames_kernel::sync::operation::Work for Install {
 impl Install {
     fn commit(&mut self, members: &mut Vec<std::sync::Weak<Policy>>) -> Result<u64, Errno> {
         match &self.change {
-            Change::Strict => {
-                if self.policy.mode() != 0 {
-                    return Err(Errno(22));
-                }
-                self.policy.set_strict();
-            }
+            Change::Strict => self.policy.original.published.set_strict()?,
             Change::Filter {
                 filter,
                 sync,
                 no_new_privs,
             } => {
-                if self.policy.version().strict {
-                    return Err(Errno(22));
-                }
-                if self.policy.path() + filter.instructions() > MAX_PATH {
-                    return Err(Errno(12));
-                }
+                self.policy.version().check_append(filter)?;
                 let mut peers = Vec::new();
                 if *sync {
                     members.retain(|p| p.strong_count() != 0);
@@ -481,7 +353,7 @@ impl Install {
                         peers.push((peer, task));
                     }
                 }
-                self.policy.push(filter.clone());
+                self.policy.original.published.install(filter)?;
                 for (peer, task) in peers {
                     // Publish the monotonic flag before the filter release so
                     // a task observing the new policy also observes its NNP.
@@ -536,7 +408,7 @@ impl Seccomp {
                 Change::Strict
             }
             1 => {
-                if a[1] & !1 != 0 || policy.version().strict {
+                if a[1] & !1 != 0 || policy.mode() == 1 {
                     return Err(Errno(22));
                 }
                 let no_new_privs = credentials.caps.no_new_privs.get();
@@ -694,7 +566,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             }
             0 => {
-                let signal = if p.seccomp.version().strict { 9 } else { 31 };
+                let signal = entry.fatal_signal();
                 self.exit_one(pid, p, signal);
             }
             _ => self.exit(pid, p, 31), // Unknown actions fail closed, as Linux does.
@@ -1787,19 +1659,20 @@ mod tests {
     }
 
     #[test]
-    fn original_policy_readers_do_not_wait_for_the_publication_mutex() {
-        let policy = Seccomp::default();
+    fn original_policy_reader_keeps_exact_entry_during_peer_publication() {
+        let mut policy = Seccomp::default();
         let mut reader = policy.clone();
-        let publication = policy.original.versions.lock().unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            reader.capture_entry();
-            send.send(reader.allows(172, 0, [0; 6])).unwrap();
-        });
-        let result = receive.recv_timeout(Duration::from_secs(2));
-        drop(publication);
-        thread.join().unwrap();
-        assert_eq!(result, Ok(true));
+        reader.capture_entry();
+        std::thread::spawn(move || {
+            policy.push(Arc::new(
+                Filter::validate(vec![i(6, 0, 0, 0x50007)]).unwrap(),
+            ));
+        })
+        .join()
+        .unwrap();
+        assert!(reader.allows(172, 0, [0; 6]));
+        reader.capture_entry();
+        assert_eq!(reader.decision(172, 0, [0; 6]), 0x50007);
     }
 
     #[test]
@@ -3962,8 +3835,16 @@ mod tests {
                 assert_eq!(snapshot.admit(&cpu), decision == ALLOW);
                 assert!(!wait.woken());
             }
+            // Strict mode is a separate initial policy. Installing it over
+            // the last filter would be rejected by the syscall path.
+            assert_eq!(
+                snapshot.seccomp.original.published.set_strict(),
+                Err(Errno(22))
+            );
+            snapshot.seccomp = Seccomp::default();
             snapshot.seccomp.set_strict();
             assert!(!snapshot.admit(&cpu));
+            assert!(!wait.woken());
         }
     }
 

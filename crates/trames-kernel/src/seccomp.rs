@@ -3,6 +3,8 @@
 //! and memory access. Only the selected guest ABI supplies the audit identity.
 use crate::files::Errno;
 use alloc::{vec, vec::Vec};
+mod policy;
+pub use policy::{Published, Version};
 
 pub const ALLOW: u32 = 0x7fff_0000;
 // LOG executes the syscall; this runtime has no Linux audit subsystem.
