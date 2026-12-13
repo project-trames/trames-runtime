@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared guest terminal line discipline; queues are bounded to 64 KiB.
 use crate::Errno;
-use std::collections::VecDeque;
+#[cfg(test)]
+use alloc::vec;
+use alloc::{collections::VecDeque, vec::Vec};
+
+const CAPACITY: usize = 65536;
 
 const CANON_PAYLOAD: usize = 4095;
 const IUTF8: u16 = 0x4000;
@@ -20,7 +24,7 @@ pub struct Terminal {
     edit: Vec<u8>,
     packets: VecDeque<VecDeque<u8>>,
     queued_charge: usize,
-    pub echo: Vec<u8>,
+    pub echo: VecDeque<u8>,
     pub eof: bool,
     pub output_queue: VecDeque<u8>,
     pub flow_stopped: bool,
@@ -52,7 +56,7 @@ impl Default for Terminal {
             edit: Vec::new(),
             packets: VecDeque::new(),
             queued_charge: 0,
-            echo: Vec::new(),
+            echo: VecDeque::new(),
             eof: false,
             output_queue: VecDeque::new(),
             flow_stopped: false,
@@ -65,18 +69,78 @@ impl Default for Terminal {
 }
 impl Terminal {
     fn echo_bytes(&mut self, bytes: &[u8]) {
-        let take = bytes.len().min(65536 - self.echo.len());
-        self.echo.extend_from_slice(&bytes[..take]);
+        let take = bytes.len().min(CAPACITY - self.echo.len());
+        self.echo.extend(&bytes[..take]);
+    }
+    // A resumed session can prepend a previously accepted, partially
+    // delivered host write to a full queue. Preserve the entire prefix.
+    fn output_capacity(&self) -> usize {
+        CAPACITY.saturating_sub(self.output_queue.len())
+    }
+    pub fn output_writable(&self) -> bool {
+        self.output_capacity() != 0 && self.echo.is_empty()
+    }
+    pub fn flush_output(&mut self) {
+        self.echo.clear();
+        self.output_queue.clear();
+        self.output_space_epoch = self.output_space_epoch.wrapping_add(1);
+    }
+    pub fn flush_echo(&mut self) {
+        if self.echo.is_empty() {
+            return;
+        }
+        let mut echo = core::mem::take(&mut self.echo);
+        // At most two slices, even after many one-byte reads. Never copy
+        // or compact the outstanding suffix just to retry a short write.
+        while !echo.is_empty() {
+            let (front, _) = echo.as_slices();
+            let len = front.len();
+            let count = self.enqueue(front).unwrap_or(0);
+            echo.drain(..count);
+            if count < len {
+                break;
+            }
+        }
+        self.echo = echo;
     }
     pub fn drain_output(&mut self, maximum: usize) -> Vec<u8> {
+        self.drain(maximum, false)
+    }
+    fn drain(&mut self, maximum: usize, packet: bool) -> Vec<u8> {
         let take = maximum.min(self.output_queue.len());
         if take != 0 {
             self.output_space_epoch = self.output_space_epoch.wrapping_add(1);
         }
-        self.output_queue.drain(..take).collect()
+        let mut bytes = Vec::with_capacity(take + usize::from(packet));
+        if packet {
+            bytes.push(0);
+        }
+        bytes.extend(self.output_queue.drain(..take));
+        if take != 0 {
+            self.flush_echo();
+        }
+        bytes
+    }
+    /// The endpoint handles packet status before requesting data.
+    pub fn master_data(
+        &mut self,
+        count: usize,
+        packet: bool,
+        closed: bool,
+    ) -> Result<Vec<u8>, Errno> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if self.flow_stopped {
+            return Err(Errno(11));
+        }
+        if self.output_queue.is_empty() {
+            return Err(Errno(if closed { 5 } else { 11 }));
+        }
+        Ok(self.drain(count - usize::from(packet), packet))
     }
     pub fn input_capacity(&self) -> usize {
-        65536 - self.edit.len() - self.queued_charge
+        CAPACITY - self.edit.len() - self.queued_charge
     }
     pub fn readable(&self) -> bool {
         !self.packets.is_empty() || self.eof
@@ -88,10 +152,19 @@ impl Terminal {
         self.queued_charge = 0;
     }
     pub fn queue_output(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        if !self.echo.is_empty() && !bytes.is_empty() {
+            self.flush_echo();
+            if !self.echo.is_empty() {
+                return Err(Errno(11));
+            }
+        }
+        self.enqueue(bytes)
+    }
+    fn enqueue(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         let flags = self.attributes[4];
         let mut count = 0;
         if flags & 1 == 0 {
-            count = bytes.len().min(65536 - self.output_queue.len());
+            count = bytes.len().min(self.output_capacity());
             self.output_queue.extend(&bytes[..count]);
         } else {
             let utf8 = self.iflag() & IUTF8 != 0;
@@ -99,7 +172,7 @@ impl Terminal {
                 let mut column = self.column;
                 let mut scratch = [byte];
                 let out = Self::output_char(&mut scratch, flags, utf8, &mut column);
-                if out.len() > 65536 - self.output_queue.len() {
+                if out.len() > self.output_capacity() {
                     break;
                 }
                 self.output_queue.extend(out);
@@ -147,7 +220,7 @@ impl Terminal {
     fn commit_line(&mut self) {
         self.queued_charge += self.edit.len().max(1);
         self.packets
-            .push_back(std::mem::take(&mut self.edit).into());
+            .push_back(core::mem::take(&mut self.edit).into());
     }
     fn erase(&mut self, word: bool) {
         let visible = self.lflag() & (ECHO | ECHOE) == ECHO | ECHOE;
@@ -256,6 +329,28 @@ impl Terminal {
         } else {
             None
         }
+    }
+    /// Return the packet status bits separately. The endpoint publishes
+    /// them and delivers signals to the original foreground group.
+    pub fn master_input(&mut self, bytes: &[u8]) -> Result<(usize, Vec<u32>, u8), Errno> {
+        let count = bytes.len().min(self.input_capacity());
+        if count == 0 && !bytes.is_empty() {
+            return Err(Errno(11));
+        }
+        let stopped = self.flow_stopped;
+        let signals = self.input(&bytes[..count]);
+        let status = if stopped != self.flow_stopped {
+            self.output_epoch = self.output_epoch.wrapping_add(1);
+            if self.flow_stopped {
+                4
+            } else {
+                8
+            }
+        } else {
+            0
+        };
+        self.flush_echo();
+        Ok((count, signals, status))
     }
     /// Input is bounded to 64 KiB; returns terminal-generated signals for the foreground group.
     pub fn input(&mut self, bytes: &[u8]) -> Vec<u32> {
@@ -538,6 +633,42 @@ mod boundary_tests {
 #[cfg(test)]
 mod echo_tests {
     use super::*;
+    #[test]
+    fn restored_prefix_and_pending_echo_precede_new_writes() {
+        let mut tty = Terminal::default();
+        tty.output_queue.resize(CAPACITY, b'z');
+        tty.output_queue.push_front(b'!');
+        assert_eq!(tty.queue_output(b"a"), Err(Errno(11)));
+        assert_eq!(tty.master_input(b"\r"), Ok((1, vec![], 0)));
+        assert_eq!(tty.master_data(3, true, false), Ok(b"\0!z".to_vec()));
+        assert!(!tty.output_writable());
+        assert_eq!(tty.queue_output(b"a"), Err(Errno(11)));
+        assert_eq!(tty.drain_output(CAPACITY), vec![b'z'; CAPACITY - 1]);
+        assert!(tty.output_writable());
+        assert_eq!(tty.queue_output(b"a"), Ok(1));
+        assert_eq!(tty.master_data(1, true, false), Ok(vec![0]));
+        assert_eq!(tty.master_data(4, true, false), Ok(b"\0\r\na".to_vec()));
+        assert_eq!(tty.master_data(4, true, true), Err(Errno(5)));
+    }
+
+    #[test]
+    fn single_byte_reads_retry_wrapped_echo_in_order_and_flush_cancels_it() {
+        let mut tty = Terminal::default();
+        tty.output_queue.resize(CAPACITY, b'z');
+        tty.master_input(b"abcdefg").unwrap();
+        for &c in b"hijklmnop" {
+            assert_eq!(tty.drain_output(1), b"z");
+            tty.master_input(&[c]).unwrap();
+        }
+        assert_eq!(tty.drain_output(CAPACITY - 9), vec![b'z'; CAPACITY - 9]);
+        assert_eq!(tty.drain_output(CAPACITY), b"abcdefghijklmnop");
+        tty.output_queue.resize(CAPACITY, b'z');
+        tty.master_input(b"skip").unwrap();
+        tty.flush_output();
+        assert_eq!(tty.master_data(4, false, false), Err(Errno(11)));
+        assert!(tty.output_writable());
+    }
+
     #[test]
     fn repeated_erases_cannot_grow_echo_past_the_budget() {
         let mut t = Terminal::default();

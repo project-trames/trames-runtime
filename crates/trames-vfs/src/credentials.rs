@@ -377,15 +377,6 @@ impl core::ops::DerefMut for Credentials {
         &mut self.identity
     }
 }
-impl Errno {
-    pub(super) fn chown(error: dac::ChownError) -> Self {
-        match error {
-            dac::ChownError::Denied => Errno(1),
-            dac::ChownError::Overflow => Errno(75),
-        }
-    }
-}
-
 impl dac::Subject for Credentials {
     fn fsuid(&self) -> u32 {
         self.fsuid

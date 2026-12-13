@@ -244,9 +244,7 @@ fn terminal_control_impl(
                     tty.flush_input();
                 }
                 if address == u64::from(!end.master) || address == 2 {
-                    tty.echo.clear();
-                    tty.output_queue.clear();
-                    tty.output_space_epoch = tty.output_space_epoch.wrapping_add(1);
+                    tty.flush_output();
                 }
                 if !end.master && pair.packet.load(std::sync::atomic::Ordering::Relaxed) {
                     pair.packet_status.fetch_or(

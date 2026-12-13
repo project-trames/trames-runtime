@@ -7,6 +7,8 @@ extern crate alloc;
 
 pub mod acl;
 pub mod credentials;
+mod errno;
+pub use errno::Errno;
 pub mod io;
 pub mod limits;
 pub mod locks;
@@ -16,6 +18,7 @@ pub mod permission;
 pub mod pid;
 mod position;
 pub mod status;
+pub mod terminal;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

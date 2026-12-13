@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VFS open ops; original resource and namespace boundaries.
 use super::*;
-impl Errno {
-    pub fn open(error: open::Error) -> Self {
-        Self(match error {
-            open::Error::NotFound => 2,
-            open::Error::Again => 11,
-            open::Error::CrossDevice => 18,
-            open::Error::Invalid => 22,
-            open::Error::TooLong => 36,
-            open::Error::Loop => 40,
-        })
-    }
-}
-
 // Pre-decoded syscall and ring submissions bypass these raw VFS helpers.
 pub(super) fn options(flags: u32, mode: u32, policy: u64) -> Result<OpenHow> {
     if policy == 0 {

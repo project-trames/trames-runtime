@@ -16,7 +16,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use trames_kernel::{
-    files::Table,
+    files::{terminal::Terminal, Table},
     identity::Ids,
     net::channel::Channel,
     sync::{
@@ -151,6 +151,16 @@ fn transaction() -> Result<(), u32> {
     }
     if files.remove(&tx) != Some(0) || files.available(0, 64) != Some(tx) {
         return Err(14);
+    }
+    let mut tty = Terminal::default();
+    let (n, signals, status) = tty.master_input(black_box(b"ab\x7fc\r")).map_err(|e| e.0)?;
+    if n != 5
+        || !signals.is_empty()
+        || status != 0
+        || tty.read(8).map_err(|e| e.0)? != b"ac\n"
+        || tty.master_data(16, true, false).map_err(|e| e.0)? != b"\0ab\x08 \x08c\r\n"
+    {
+        return Err(18);
     }
     #[cfg(target_arch = "x86_64")]
     tls()?;

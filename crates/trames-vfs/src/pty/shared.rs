@@ -145,27 +145,10 @@ impl PtyIo {
             }
         }
         let mut tty = self.terminal.borrow_mut();
-        if tty.flow_stopped {
-            return Err(Errno(11));
-        }
-        if tty.output_queue.is_empty() {
-            return Err(Errno(
-                if self.slave_opened.load(Ordering::Relaxed)
-                    && self.slaves.load(Ordering::Relaxed) == 0
-                {
-                    5
-                } else {
-                    11
-                },
-            ));
-        }
-        let mut bytes = Vec::new();
-        if packet {
-            bytes.push(0);
-        }
-        let take = (count - bytes.len()).min(tty.output_queue.len());
-        bytes.extend(tty.drain_output(take));
-        Ok(bytes)
+        let closed = tty.output_queue.is_empty()
+            && self.slave_opened.load(Ordering::Relaxed)
+            && self.slaves.load(Ordering::Relaxed) == 0;
+        tty.master_data(count, packet, closed)
     }
     fn poll_locked(&self, tty: &Terminal, master: bool, events: u16) -> u16 {
         if master {
@@ -194,7 +177,7 @@ impl PtyIo {
                 events & (1 | 0x40)
             } else {
                 0
-            }) | (if tty.output_queue.len() < PIPE_CAPACITY && alive {
+            }) | (if tty.output_writable() && alive {
                 events & (4 | 0x100)
             } else {
                 0
@@ -218,27 +201,14 @@ impl PtyIo {
     pub(crate) fn poll_epoch(&self, master: bool) -> [u64; 2] {
         self.poll_state(master, 0).1
     }
-    fn flush_echo_locked(tty: &mut Terminal) {
-        let echo = std::mem::take(&mut tty.echo);
-        let count = tty.queue_output(&echo).unwrap_or(0);
-        tty.echo = echo[count..].to_vec();
-    }
     pub fn flush_echo(&self) {
-        Self::flush_echo_locked(&mut self.terminal.borrow_mut());
+        self.terminal.borrow_mut().flush_echo();
     }
     fn input_locked(&self, tty: &mut Terminal, bytes: &[u8]) -> Result<(usize, Vec<u32>)> {
-        let count = bytes.len().min(tty.input_capacity());
-        if count == 0 && !bytes.is_empty() {
-            return Err(Errno(11));
+        let (count, signals, status) = tty.master_input(bytes)?;
+        if status != 0 {
+            self.packet_status.fetch_or(status, Ordering::Relaxed);
         }
-        let stopped = tty.flow_stopped;
-        let signals = tty.input(&bytes[..count]);
-        if stopped != tty.flow_stopped {
-            tty.output_epoch = tty.output_epoch.wrapping_add(1);
-            self.packet_status
-                .fetch_or(if tty.flow_stopped { 4 } else { 8 }, Ordering::Relaxed);
-        }
-        Self::flush_echo_locked(tty);
         Ok((count, signals))
     }
     /// Owner input also uses this operation, then delivers the returned signals.
@@ -488,6 +458,24 @@ mod tests {
         assert_eq!(io.write(true, &[19], None), Some(Ok(1)));
         io.terminal.borrow_mut().attributes[17] = b'\n';
         assert_eq!(io.write(true, b"\r", None), None); // ICRNL
+    }
+    #[test]
+    fn master_drain_releases_queued_echo_without_more_input() {
+        let io = PtyIo::new(17, Terminal::default());
+        let fill = vec![b'x'; 65536];
+        assert_eq!(
+            io.write(false, &fill, Some(access(1))),
+            Some(Ok(fill.len()))
+        );
+        assert_eq!(io.master_write(b"\r"), Ok((1, vec![])));
+        assert_eq!(io.master_read(1), Ok(vec![b'x']));
+        // ONLCR needs two free bytes, so the newline must still be pending.
+        assert_eq!(io.readable_bytes(true), fill.len() - 1);
+        assert_eq!(io.master_read(65536).unwrap(), fill[1..]);
+        assert_eq!(io.poll(true, 1), 1);
+        assert_eq!(io.master_read(2), Ok(b"\r\n".to_vec()));
+        assert_eq!(io.master_read(2), Err(Errno(11)));
+        assert_eq!(io.read(false, 2, Some(access(1))), Some(Ok(vec![b'\n'])));
     }
     #[test]
     fn worker_packet_flow_and_output_translation_use_the_original_discipline() {

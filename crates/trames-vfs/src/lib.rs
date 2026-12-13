@@ -193,11 +193,11 @@ pub use proc_source::{
     ProcessView, SeccompView,
 };
 mod pty;
-pub mod terminal;
 pub use pty::{
     ControllingTerminal, Pty, PtyEnd, PtyIo, PtySlaveEndpoint, TerminalAccess, TerminalIo,
     TerminalSignals, TerminalTask,
 };
+pub use trames_kernel_files::terminal;
 mod storage;
 #[cfg(test)]
 mod storage_tests;
@@ -211,7 +211,6 @@ pub use pseudo::{FdInfo, ProcessInfo, RuntimeInfo};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, VecDeque},
-    fmt,
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -282,14 +281,7 @@ pub use trames_kernel_files::status::{
 };
 pub const UTIME_NOW: i64 = 1_073_741_823;
 pub const UTIME_OMIT: i64 = 1_073_741_822;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Errno(pub u32);
-impl fmt::Display for Errno {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "virtual filesystem errno {}", self.0)
-    }
-}
-impl std::error::Error for Errno {}
+pub use trames_kernel_files::Errno;
 type Result<T> = std::result::Result<T, Errno>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FdKind {
