@@ -380,6 +380,12 @@ impl Group {
     /// Generation and enqueue share the group lock. CONT cannot discard a stop
     /// before a concurrent sender has actually put it in its original queue.
     pub fn generate<T>(&self, signal: u32, enqueue: impl FnOnce() -> T) -> T {
+        // Only stop/continue discard opposing signals. SIGKILL closes
+        // admission after enqueue. Other signals need only the original
+        // disposition and mailbox transaction, not a membership snapshot.
+        if !crate::signal::group_transition(signal) {
+            return enqueue();
+        }
         let (value, tasks, notice) = {
             let mut state = self.state.lock().unwrap();
             let tasks = state.tasks();
@@ -493,7 +499,19 @@ impl Group {
         child.and_then(|child| child.parent_group())
     }
     pub fn live_task(&self) -> Option<Arc<IoTask>> {
-        self.state.lock().unwrap().tasks().into_iter().next()
+        let state = self.state.lock().unwrap();
+        let task = state.group.live_members().next();
+        task.map(|(_, t)| t)
+    }
+    pub(crate) fn any_masked(&self, bit: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        let mut members = state.group.live_members();
+        members.any(|(_, task)| task.mask() & bit != 0)
+    }
+    pub(crate) fn first_ready(&self) -> Option<Arc<IoTask>> {
+        let state = self.state.lock().unwrap();
+        let mut members = state.group.live_members();
+        members.find(|(_, task)| task.ready()).map(|(_, task)| task)
     }
     fn finish(&self, pid: u32, task: &Weak<IoTask>, held: Option<bool>) {
         let (notice, release) = {
@@ -727,6 +745,50 @@ mod tests {
         group.bind(&child, None, 42, 1000);
         (a, b, child)
     }
+    #[test]
+    fn normal_generation_skips_group_transaction_but_job_control_remains_serialized() {
+        let (a, _b, _child) = family();
+        let group = a.lifecycle();
+        for sig in 1..=64 {
+            let free = group.generate(sig, || group.state.try_lock().is_ok());
+            assert_eq!(free, !matches!(sig, 9 | 18..=22), "signal {sig}");
+        }
+    }
+
+    #[test]
+    fn ordinary_and_control_wakes_allow_rebinding_and_skip_masked_peers() {
+        struct Target {
+            task: Arc<IoTask>,
+            next: std::sync::OnceLock<Arc<trames_shared::IoSignal>>,
+            calls: AtomicUsize,
+        }
+        impl trames_shared::IoWake for Target {
+            fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
+                assert!(self.task.lifecycle().state.try_lock().is_ok());
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.task.set_wake(self.next.get().unwrap());
+            }
+        }
+        let (first, task, _child) = family();
+        first.publish_mask(1 << 9);
+        let target = Arc::new(Target {
+            task: task.clone(),
+            next: Default::default(),
+            calls: AtomicUsize::new(0),
+        });
+        let wake: Arc<dyn trames_shared::IoWake> = target.clone();
+        let original = trames_shared::IoSignal::new(1, Arc::downgrade(&wake));
+        let replacement = trames_shared::IoSignal::new(2, Arc::downgrade(&wake));
+        assert!(target.next.set(replacement.clone()).is_ok());
+        task.set_wake(&original);
+        first.job_signal(10, true, Info::default(), false).unwrap();
+        assert!(original.ready());
+        assert!(!replacement.ready());
+        task.wake_control();
+        assert!(replacement.ready());
+        assert_eq!(target.calls.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn accepted_group_exit_closes_new_task_publication() {
         let (a, _, _) = family();

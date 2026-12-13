@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Idle-slot wake selection. The caller publishes sleep, plans a wake, and
 //! withdraws those sleep registrations under the same scheduler guard.
+mod binding;
 use crate::placement::cover;
+pub use binding::Binding;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub struct Capacity {

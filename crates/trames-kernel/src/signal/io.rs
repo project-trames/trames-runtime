@@ -164,7 +164,7 @@ pub struct IoTask {
     tgid: AtomicU32,
     published_group: AtomicU32,
     pid_references: Mutex<[Option<trames_vfs::PidReference>; 4]>,
-    wake: Mutex<Weak<IoSignal>>,
+    wake: crate::wake::Binding<crate::sync::Hosted, IoSignal>,
 }
 #[derive(Default)]
 enum ThreadWait {
@@ -213,7 +213,7 @@ impl Default for IoTask {
             tgid: AtomicU32::new(0),
             published_group: AtomicU32::new(0),
             pid_references: Mutex::new(Default::default()),
-            wake: Mutex::new(Weak::new()),
+            wake: Default::default(),
         }
     }
 }
@@ -343,9 +343,7 @@ impl IoTask {
             != 0
     }
     pub(crate) fn wake_control(&self) {
-        if let Some(signal) = self.wake.lock().unwrap().upgrade() {
-            signal.notify();
-        }
+        self.wake.notify(IoSignal::notify);
     }
     fn job_enqueue<T>(
         &self,
@@ -355,13 +353,11 @@ impl IoTask {
         enqueue: impl FnOnce() -> T,
         ignored: impl FnOnce() -> T,
     ) -> T {
-        let mask = if shared {
-            self.lifecycle()
-                .tasks()
-                .iter()
-                .fold(0, |mask, t| mask | t.mask())
+        let bit = 1u64.checked_shl(sig.wrapping_sub(1)).unwrap_or(0);
+        let masked = if shared {
+            self.lifecycle().any_masked(bit)
         } else {
-            self.mask()
+            self.mask() & bit != 0
         };
         // Capture tracing before the lifecycle/action locks; ptrace controls
         // also publish child status and must not invert that object-lock order.
@@ -372,7 +368,6 @@ impl IoTask {
                 return enqueue();
             };
             policy.actions.with_action(sig, |action| {
-                let masked = mask & (1u64 << (sig - 1)) != 0;
                 let init = policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
                 let protected = init && !(matches!(sig, 9 | 19) && forced);
                 if !action.admits(masked, traced, protected) {
@@ -385,11 +380,8 @@ impl IoTask {
     }
     fn wake_job(&self, shared: bool) {
         if shared {
-            for task in self.lifecycle().tasks() {
-                if task.ready() {
-                    task.wake();
-                    break;
-                }
+            if let Some(task) = self.lifecycle().first_ready() {
+                task.wake();
             }
         } else {
             self.wake();
@@ -483,13 +475,11 @@ impl IoTask {
         queued
     }
     pub fn set_wake(&self, signal: &Arc<IoSignal>) {
-        *self.wake.lock().unwrap() = Arc::downgrade(signal);
+        self.wake.bind(signal);
     }
     fn wake(&self) {
         if self.ready() {
-            if let Some(signal) = self.wake.lock().unwrap().upgrade() {
-                signal.notify();
-            }
+            self.wake_control();
         }
     }
     pub fn exit(&self) {

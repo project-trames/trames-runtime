@@ -103,3 +103,9 @@ pub fn discard_opposing(signal: u32, mut discard: impl FnMut(u32)) {
         _ => {}
     }
 }
+
+/// Signals whose generation changes group state or discards opposing
+/// pending records. Other senders synchronize on the mailbox and sighand.
+pub fn group_transition(signal: u32) -> bool {
+    matches!(signal, 9 | 18..=22)
+}

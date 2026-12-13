@@ -23,6 +23,7 @@ pub use pending::{Delivery, PendingQueue};
 pub use policy::{
     disposition, ignored, Action, ActionTable, Disposition, Fault, MaskInput, UNBLOCKABLE,
 };
+pub use selection::group_transition;
 pub use selection::{discard_opposing, DeliverySource};
 #[cfg(feature = "hosted")]
 mod actions;
