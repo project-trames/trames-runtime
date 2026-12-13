@@ -11,6 +11,7 @@ use core::{
 };
 
 pub mod batch;
+pub mod channel;
 mod control;
 mod progress;
 mod send;

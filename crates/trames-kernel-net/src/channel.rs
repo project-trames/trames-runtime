@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! AF_UNIX channel state. The owner provides exclusive access, a local
+//! clock and optional sender accounting. Release retired charges and
+//! disconnected queues after leaving the channel critical section.
+use crate::{NetError, Result};
+use alloc::{collections::VecDeque, vec::Vec};
+
+// Keep the queued record aligned for AArch64 vector loads/stores. Sender
+// metadata replaces the old per-packet source Vec rather than enlarging it.
+#[repr(align(16))]
+pub struct Packet<R, C> {
+    data: Vec<u8>,
+    rights: Option<R>,
+    credentials: Option<[u32; 3]>,
+    timestamp: Option<[u64; 2]>,
+    source: Option<C>,
+}
+
+pub struct Options {
+    send_limit: usize,
+    receive_limit: usize,
+    passcred: bool,
+    timestamp: u32,
+    low_water: usize,
+}
+pub struct Channel<R, C> {
+    kind: u32,
+    // Consumed prefix of the first stream record only. Never changes packet charges.
+    head: [usize; 2],
+    queues: [VecDeque<Packet<R, C>>; 2],
+    used: [usize; 2],
+    alive: [bool; 2],
+    read_closed: [bool; 2],
+    write_closed: [bool; 2],
+    error: [u32; 2],
+    epochs: [[u64; 2]; 2],
+    passcred: [bool; 2],
+    timestamp: [u32; 2],
+    send_limit: [usize; 2],
+    receive_limit: [usize; 2],
+    receive_low_water: [usize; 2],
+}
+pub struct Received<R> {
+    pub data: Vec<u8>,
+    pub length: usize,
+    pub truncated: bool,
+    pub has_sender: bool,
+    pub rights: Option<R>,
+    pub credentials: Option<[u32; 3]>,
+    pub timestamp: Option<[u64; 2]>,
+    pub source: Vec<u8>,
+    pub options: [u32; 2],
+}
+
+pub fn buffer_bytes(receive: bool, requested: u32) -> usize {
+    // Linux clamps before doubling, including negative force requests.
+    // No backing allocation is reserved by this observable socket hint.
+    (u64::from(requested) * 2).clamp(if receive { 2304 } else { 2048 }, i32::MAX as u64) as usize
+}
+pub fn check_send_flags(flags: u32) -> Result<()> {
+    if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
+        return Err(NetError(95));
+    }
+    Ok(())
+}
+pub fn check_receive(kind: u32, count: usize, flags: u32, capacity: usize) -> Result<()> {
+    // Linux accepts the output-only MSG_CTRUNC bit on input. Android's
+    // ReceiveFileDescriptorVector passes it on every Zygote receive.
+    if flags & !(2 | 8 | 0x20 | 0x40 | 0x100 | 0x4000 | 0x40000000) != 0 {
+        return Err(NetError(95));
+    }
+    if kind == 1 && flags & 0x100 != 0 && flags & 0x40 == 0 && count > capacity {
+        return Err(NetError(95));
+    }
+    Ok(())
+}
+impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
+    pub fn new(kind: u32, connected: bool, capacity: usize) -> Self {
+        Self {
+            kind,
+            head: [0; 2],
+            queues: [VecDeque::new(), VecDeque::new()],
+            used: [0; 2],
+            alive: [connected || kind == 2; 2],
+            read_closed: [false; 2],
+            write_closed: [false; 2],
+            error: [0; 2],
+            epochs: [[0; 2]; 2],
+            passcred: [false; 2],
+            timestamp: [0; 2],
+            send_limit: [
+                capacity,
+                if kind == 2 && !connected {
+                    usize::MAX
+                } else {
+                    capacity
+                },
+            ],
+            receive_limit: [capacity; 2],
+            receive_low_water: [1; 2],
+        }
+    }
+    pub fn epochs(&self) -> [[u64; 2]; 2] {
+        self.epochs
+    }
+    pub fn outgoing_bytes(&self, side: usize) -> usize {
+        self.used[1 - side]
+    }
+    pub fn readable_bytes(&self, side: usize) -> usize {
+        if self.kind == 2 {
+            self.queues[side].front().map_or(0, |p| p.data.len())
+        } else {
+            self.used[side]
+        }
+    }
+    pub fn set_passcred(&mut self, side: usize, enabled: bool) {
+        self.passcred[side] = enabled;
+    }
+    pub fn set_timestamp(&mut self, side: usize, mode: u32) {
+        self.timestamp[side] = mode;
+    }
+    pub fn set_low_water(&mut self, side: usize, value: u32) {
+        self.receive_low_water[side] = if (value as i32) < 0 {
+            i32::MAX as usize
+        } else {
+            value.max(1) as usize
+        };
+    }
+    pub fn low_water(&self, side: usize) -> u32 {
+        self.receive_low_water[side] as u32
+    }
+    pub fn buffer_size(&self, side: usize, receive: bool) -> usize {
+        if receive {
+            self.receive_limit[side]
+        } else {
+            self.send_limit[side]
+        }
+    }
+
+    pub fn options(&self, side: usize) -> Options {
+        Options {
+            send_limit: self.send_limit[side],
+            receive_limit: self.receive_limit[side],
+            passcred: self.passcred[side],
+            timestamp: self.timestamp[side],
+            low_water: self.receive_low_water[side],
+        }
+    }
+    pub fn inherit_options(&mut self, side: usize, options: Options) {
+        self.send_limit[side] = options.send_limit;
+        self.receive_limit[side] = options.receive_limit;
+        self.passcred[side] = options.passcred;
+        self.timestamp[side] = options.timestamp;
+        self.receive_low_water[side] = options.low_water;
+    }
+    pub fn set_buffer(&mut self, side: usize, receive: bool, bytes: usize) {
+        if receive {
+            self.receive_limit[side] = bytes;
+        } else {
+            self.send_limit[side] = bytes;
+        }
+        self.epochs[side][1] = self.epochs[side][1].wrapping_add(1);
+        self.epochs[1 - side][1] = self.epochs[1 - side][1].wrapping_add(1);
+    }
+    pub fn shutdown(&mut self, side: usize, how: u32) -> Result<()> {
+        if how > 2 {
+            return Err(NetError(22));
+        }
+        if how != 1 {
+            self.read_closed[side] = true;
+            if self.kind != 2 {
+                self.write_closed[1 - side] = true;
+            }
+        }
+        if how != 0 {
+            self.write_closed[side] = true;
+            if self.kind != 2 {
+                self.read_closed[1 - side] = true;
+            }
+        }
+        for epoch in &mut self.epochs {
+            for counter in epoch {
+                *counter = counter.wrapping_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use = "retire detached messages outside the channel lock"]
+    pub fn close(&mut self, side: usize, reset: bool) -> VecDeque<Packet<R, C>> {
+        self.head[side] = 0;
+        if self.kind != 2 && (reset || !self.queues[side].is_empty()) {
+            self.error[1 - side] = 104;
+        }
+        self.alive[side] = false;
+        self.read_closed[side] = true;
+        self.write_closed[side] = true;
+        if self.kind != 2 {
+            // Shutdown/close publish the endpoint's own receive state.
+            // Ordinary read/poll need not infer it again from the peer.
+            self.read_closed[1 - side] = true;
+            self.write_closed[1 - side] = true;
+        }
+        self.used[side] = 0;
+        for counter in &mut self.epochs[1 - side] {
+            *counter = counter.wrapping_add(1);
+        }
+        core::mem::take(&mut self.queues[side])
+    }
+    pub fn take_error(&mut self, side: usize) -> u32 {
+        core::mem::take(&mut self.error[side])
+    }
+    pub fn send_check(&self, side: usize) -> Result<()> {
+        if self.write_closed[side] {
+            return Err(NetError(32));
+        }
+        if !self.alive[1 - side] {
+            return Err(NetError(if self.kind == 2 { 111 } else { 32 }));
+        }
+        if self.read_closed[1 - side] {
+            return Err(NetError(32));
+        }
+        Ok(())
+    }
+
+    /// Keep an owning reference outside the queue until the operation returns.
+    /// The clock and reservation callbacks must not block or reenter the channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send<const ADDRESSED: bool, const WHOLE: bool>(
+        &mut self,
+        side: usize,
+        bytes: &[u8],
+        rights: Option<&R>,
+        identity: Option<[u32; 3]>,
+        explicit: bool,
+        clock: impl FnOnce() -> [u64; 2],
+        charge: impl FnOnce(usize) -> Result<C>,
+    ) -> Result<usize> {
+        self.send_check(side)?;
+        if self.kind == 1 && bytes.is_empty() {
+            return Ok(0);
+        }
+        let peer = 1 - side;
+        let credentials = if explicit || self.passcred[side] || self.passcred[peer] {
+            Some(identity.ok_or(NetError(95))?)
+        } else {
+            None
+        };
+
+        let timestamp = (self.timestamp[peer] != 0).then(clock);
+        let queue = &mut self.queues[peer];
+        if self.kind != 1 && bytes.len() > self.send_limit[side].saturating_sub(32) {
+            return Err(NetError(90));
+        }
+        // AF_UNIX flow control uses the sender's SO_SNDBUF. SO_RCVBUF is
+        // observable but does not constrain the peer's write budget.
+        let room = self.send_limit[side].saturating_sub(self.used[peer]);
+        if (WHOLE && room < bytes.len())
+            || (self.kind != 1 && (room < bytes.len() || queue.len() >= 128))
+            || (self.kind == 1 && room == 0 && !bytes.is_empty())
+        {
+            return Err(NetError(11));
+        }
+        let count = room.min(bytes.len());
+        let merge = self.kind == 1
+            && rights.is_none()
+            && queue.back().is_some_and(|p| {
+                p.rights.is_none() && p.credentials == credentials && p.timestamp == timestamp
+            });
+        if !merge && queue.len() >= 128 {
+            return Err(NetError(11));
+        }
+        if merge && count != 0 {
+            // Compact only on append, and only if the bytes already consumed
+            // cover the cost of moving the live suffix. For multiple records the
+            // offset belongs to a different packet and must stay untouched.
+            let single = queue.len() == 1;
+            let tail = &mut queue.back_mut().expect("stream queue").data;
+            let head = self.head[peer];
+            if single && head != 0 && head >= tail.len() - head {
+                tail.drain(..head);
+                self.head[peer] = 0;
+            }
+            tail.extend_from_slice(&bytes[..count]);
+        } else if count != 0 || self.kind != 1 {
+            // Compile distinct paired/addressed entry points. Ordinary
+            // streams and socketpairs never execute sender-budget code.
+            let charge = if ADDRESSED {
+                Some(charge(count)?)
+            } else {
+                None
+            };
+            queue.push_back(Packet {
+                data: bytes[..count].to_vec(),
+                rights: rights.cloned(),
+                credentials,
+                timestamp,
+                source: charge,
+            });
+        }
+        self.used[peer] += count;
+        self.epochs[peer][0] = self.epochs[peer][0].wrapping_add(1);
+        Ok(count)
+    }
+    /// None defers an ancillary receive without consuming any stream bytes.
+    /// A charge returned in the second slot may wake senders on drop.
+    pub fn receive<const ADDRESSED: bool>(
+        &mut self,
+        side: usize,
+        count: usize,
+        flags: u32,
+        ancillary: bool,
+        message: bool,
+    ) -> (Option<Result<Received<R>>>, Option<C>) {
+        let mut retired = None;
+        let result = (|| {
+            let options = [u32::from(self.passcred[side]), self.timestamp[side]];
+            let peer = 1 - side;
+            let eof = self.read_closed[side];
+            let queue = &mut self.queues[side];
+            // read(0) does not wait or consume a pending error. Socket receive
+            // APIs instead inspect the queue, error and shutdown state.
+            if self.kind == 1 && count == 0 && !message {
+                return Some(Ok(Received::empty(options)));
+            }
+            if queue.is_empty() {
+                let error = core::mem::take(&mut self.error[side]);
+                return Some(if error != 0 {
+                    Err(NetError(error))
+                } else if eof {
+                    Ok(Received::empty(options))
+                } else {
+                    Err(NetError(11))
+                });
+            }
+            if self.kind == 1 && count == 0 && message {
+                let mut rights = None;
+                let mut credentials = None;
+                let mut timestamp = None;
+                if let Some(packet) = queue.front_mut() {
+                    if !ancillary
+                        && (packet.rights.is_some()
+                            || packet.credentials.is_some()
+                            || packet.timestamp.is_some())
+                    {
+                        return None;
+                    }
+                    // recvmsg(0) detaches SCM_RIGHTS without consuming payload.
+                    // PEEK duplicates the same original OFDs and leaves metadata.
+                    rights = if flags & 2 != 0 {
+                        packet.rights.clone()
+                    } else {
+                        packet.rights.take()
+                    };
+                    credentials = packet.credentials;
+                    timestamp = packet.timestamp;
+                }
+                return Some(Ok(Received {
+                    has_sender: true,
+                    data: Vec::new(),
+                    length: 0,
+                    truncated: false,
+                    rights,
+                    credentials,
+                    timestamp,
+                    source: Vec::new(),
+                    options,
+                }));
+            }
+            if self.kind != 1 {
+                let packet = queue.front().expect("packet");
+                if !ancillary
+                    && (packet.rights.is_some()
+                        || packet.credentials.is_some()
+                        || packet.timestamp.is_some())
+                {
+                    return None;
+                }
+                let length = packet.data.len();
+                let out = Received {
+                    has_sender: true,
+                    data: packet.data[..count.min(length)].to_vec(),
+                    length,
+                    truncated: count < length,
+                    rights: packet.rights.clone(),
+                    credentials: packet.credentials,
+                    timestamp: packet.timestamp,
+                    source: packet
+                        .source
+                        .as_ref()
+                        .map_or_else(Vec::new, |charge| charge.as_ref().to_vec()),
+                    options,
+                };
+                if flags & 2 == 0 {
+                    // The returned rights clone keeps every original OFD
+                    // alive. Only the sender charge can notify on retirement;
+                    // carry that small token out of Data, not a whole Packet.
+                    if ADDRESSED {
+                        retired = queue
+                            .pop_front()
+                            .and_then(|mut packet| packet.source.take());
+                    } else {
+                        queue.pop_front();
+                    }
+                    self.used[side] -= length;
+                    self.epochs[peer][1] = self.epochs[peer][1].wrapping_add(1);
+                }
+                return Some(Ok(out));
+            }
+            let mut bytes = Vec::new();
+            let mut rights = None;
+            let credentials = queue.front().and_then(|p| p.credentials);
+            let timestamp = queue.front().and_then(|p| p.timestamp);
+            let mut boundary = false;
+            let mut skip = self.head[side];
+            for packet in queue.iter() {
+                if self.passcred[side] && packet.credentials != credentials
+                    || packet.timestamp != timestamp
+                {
+                    boundary = true;
+                    break;
+                }
+                if !ancillary && (packet.credentials.is_some() || packet.timestamp.is_some()) {
+                    return None;
+                }
+                let payload = &packet.data[skip..];
+                skip = 0;
+                let n = (count - bytes.len()).min(payload.len());
+                bytes.extend_from_slice(&payload[..n]);
+                if packet.rights.is_some() {
+                    // A plain prefix ending before the rights-bearing packet
+                    // can complete locally. Crossing its boundary defers the
+                    // entire call before any queue or guest-memory effects.
+                    if !ancillary {
+                        return None;
+                    }
+                    rights = packet.rights.clone();
+                    break;
+                }
+                if bytes.len() == count {
+                    break;
+                }
+            }
+            if flags & 2 == 0 {
+                if (flags & 0x100 != 0 || self.receive_low_water[side] > 1)
+                    && flags & 0x40 == 0
+                    && !eof
+                    && !boundary
+                    && bytes.len()
+                        < if flags & 0x100 != 0 {
+                            count
+                        } else {
+                            count.min(self.receive_low_water[side])
+                        }
+                    && rights.is_none()
+                {
+                    return Some(Err(NetError(11)));
+                }
+                let mut remaining = bytes.len();
+                while remaining != 0 {
+                    let packet = queue.front_mut().expect("stream bytes");
+                    let n = remaining.min(packet.data.len() - self.head[side]);
+                    self.head[side] += n;
+                    packet.rights = None;
+                    remaining -= n;
+                    if self.head[side] == packet.data.len() {
+                        self.head[side] = 0;
+                        queue.pop_front();
+                    }
+                }
+                self.used[side] -= bytes.len();
+                if !bytes.is_empty() {
+                    self.epochs[peer][1] = self.epochs[peer][1].wrapping_add(1);
+                }
+            }
+            let length = bytes.len();
+            Some(Ok(Received {
+                has_sender: true,
+                data: bytes,
+                length,
+                truncated: false,
+                rights,
+                credentials,
+                timestamp,
+                source: Vec::new(),
+                options,
+            }))
+        })();
+        (result, retired)
+    }
+    pub fn poll(
+        &self,
+        side: usize,
+        events: u16,
+        budget: Option<(usize, usize, u64)>,
+    ) -> (u16, [u64; 2]) {
+        let peer = 1 - side;
+        let eof = self.read_closed[side];
+        let queue = &self.queues[side];
+        let send_queue = &self.queues[peer];
+        let room = self.send_limit[side].saturating_sub(self.used[peer]);
+        let writable = if let Some((used, limit, _)) = budget {
+            used <= limit / 4
+        } else {
+            room != 0
+                && (send_queue.len() < 128
+                    || self.kind == 1 && send_queue.back().is_some_and(|p| p.rights.is_none()))
+        };
+        let ready = (if !queue.is_empty() || eof {
+            events & 1
+        } else {
+            0
+        }) | (if writable { events & 4 } else { 0 })
+            | (if eof { events & 0x2000 } else { 0 })
+            | (if !self.alive[peer] || (eof && self.write_closed[side]) {
+                16
+            } else {
+                0
+            })
+            | if self.error[side] != 0 { 8 } else { 0 };
+        let mut epochs = self.epochs[side];
+
+        if let Some((_, _, epoch)) = budget {
+            epochs[1] = epochs[1].wrapping_add(epoch);
+        }
+        (ready, epochs)
+    }
+}
+impl<R> Received<R> {
+    fn empty(options: [u32; 2]) -> Self {
+        Self {
+            has_sender: false,
+            data: Vec::new(),
+            length: 0,
+            truncated: false,
+            rights: None,
+            credentials: None,
+            timestamp: None,
+            source: Vec::new(),
+            options,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    type Queue = Channel<u32, Vec<u8>>;
+    fn send(q: &mut Queue, bytes: &[u8], rights: Option<&u32>) {
+        assert_eq!(
+            q.send::<false, true>(
+                0,
+                bytes,
+                rights,
+                None,
+                false,
+                || unreachable!(),
+                |_| unreachable!()
+            ),
+            Ok(bytes.len())
+        );
+    }
+    fn read(q: &mut Queue, count: usize, flags: u32) -> Received<u32> {
+        q.receive::<false>(1, count, flags, true, true)
+            .0
+            .unwrap()
+            .unwrap()
+    }
+    #[test]
+    fn short_reads_do_not_slide_payload_and_only_detach_rights_once() {
+        let mut q = Queue::new(1, true, 65536);
+        let input: Vec<_> = (0..65536).map(|n| n as u8).collect();
+        send(&mut q, &input, Some(&9));
+        assert_eq!(read(&mut q, 1, 2).rights, Some(9));
+        for (i, &byte) in input.iter().enumerate() {
+            let out = read(&mut q, 1, 0);
+            assert_eq!(out.data, [byte]);
+            assert_eq!(out.rights, (i == 0).then_some(9));
+            if i + 1 < input.len() {
+                let record = &q.queues[1][0];
+                assert_eq!(record.data.len(), input.len());
+                assert_eq!(record.data[0], 0);
+            }
+        }
+        assert_eq!(q.head[1], 0);
+        assert_eq!(q.outgoing_bytes(0), 0);
+        assert_eq!(q.poll(1, 1, None).0, 0);
+    }
+    #[test]
+    fn alternating_append_compacts_only_the_consumed_front() {
+        let mut q = Queue::new(1, true, 64);
+        let initial: Vec<_> = (0..64).collect();
+        send(&mut q, &initial, None);
+        for i in 0..4096 {
+            assert_eq!(read(&mut q, 1, 0).data, [i as u8]);
+            send(&mut q, &[(i + 64) as u8], None);
+            assert_eq!(q.readable_bytes(1), 64);
+            assert!(q.queues[1][0].data.len() <= 128);
+        }
+        assert_eq!(read(&mut q, 64, 2).data, initial);
+        assert_eq!(read(&mut q, 64, 0).data, initial);
+    }
+    #[test]
+    fn wait_peek_and_ancillary_deferral_preserve_partial_head_and_epochs() {
+        let mut q = Queue::new(1, true, 128);
+        send(&mut q, b"abcdefgh", None);
+        assert_eq!(read(&mut q, 7, 0).data, b"abcdefg");
+        q.set_low_water(1, 3);
+        let before = q.epochs();
+        for flags in [0, 0x100] {
+            assert!(matches!(
+                q.receive::<false>(1, 4, flags, true, true).0,
+                Some(Err(NetError(11)))
+            ));
+        }
+        assert_eq!(read(&mut q, 8, 2).data, b"h");
+        assert_eq!(before, q.epochs());
+        send(&mut q, b"ij", Some(&7));
+        send(&mut q, b"k", None);
+        send(&mut q, b"l", None);
+        let before = q.epochs();
+        assert!(q.receive::<false>(1, 8, 0, false, true).0.is_none());
+        assert_eq!(read(&mut q, 8, 2).data, b"hij");
+        assert_eq!(before, q.epochs());
+        let out = read(&mut q, 2, 0);
+        assert_eq!(out.data, b"hi");
+        assert_eq!(out.rights, Some(7));
+        assert_eq!(read(&mut q, 8, 0).data, b"jkl");
+    }
+    #[test]
+    fn closing_a_partial_record_resets_cursor_and_returns_owners() {
+        let mut q = Queue::new(1, true, 128);
+        send(&mut q, b"abc", None);
+        assert_eq!(read(&mut q, 1, 0).data, b"a");
+        send(&mut q, b"x", Some(&3));
+        q.shutdown(0, 1).unwrap();
+        assert_eq!(q.send_check(0), Err(NetError(32)));
+        let detached = q.close(1, false);
+        assert_eq!(detached[1].rights, Some(3));
+        assert_eq!(q.head[1], 0);
+        assert_eq!(q.readable_bytes(1), 0);
+        assert_eq!(q.take_error(0), 104);
+    }
+    #[test]
+    fn empty_datagram_retires_sender_only_on_consumption() {
+        let mut q = Queue::new(2, false, 128);
+        assert_eq!(
+            q.send::<true, false>(
+                1,
+                b"",
+                None,
+                None,
+                false,
+                || unreachable!(),
+                |len| {
+                    assert_eq!(len, 0);
+                    Ok(b"src".to_vec())
+                }
+            ),
+            Ok(0)
+        );
+        for flags in [2, 0] {
+            let (msg, token) = q.receive::<true>(0, 8, flags, true, true);
+            let msg = msg.unwrap().unwrap();
+            assert!(msg.has_sender && msg.data.is_empty());
+            assert_eq!(msg.source, b"src");
+            assert_eq!(token.is_some(), flags == 0);
+        }
+        assert_eq!(q.poll(0, 1, None).0, 0);
+    }
+}

@@ -39,7 +39,8 @@ mod test_wait {
 }
 pub use socket_quota::GUEST_SOCKET_LIMIT;
 pub use trames_kernel_net::{
-    batch, local_control, local_input, SocketCall, LOCAL_CONTROL_INLINE, MAX_RIGHTS,
+    batch, channel as local_channel, local_control, local_input, SocketCall, LOCAL_CONTROL_INLINE,
+    MAX_RIGHTS,
 };
 pub mod tun;
 pub use netdev::{Address as DeviceAddress, Device, DeviceKind, Ipv4Ingress, Route as DeviceRoute};

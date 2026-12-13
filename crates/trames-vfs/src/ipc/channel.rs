@@ -9,15 +9,13 @@ use std::sync::{
     Mutex,
 };
 
-// Keep the queued record aligned for AArch64 vector loads/stores. Sender
-// metadata replaces the old per-packet source Vec rather than enlarging it.
-#[repr(align(16))]
-struct Packet {
-    data: Vec<u8>,
-    rights: Option<QueuedRights>,
-    credentials: Option<[u32; 3]>,
-    timestamp: Option<[u64; 2]>,
-    source: Option<DatagramCharge>,
+use trames_net::{local_channel, NetError};
+type Data = local_channel::Channel<QueuedRights, DatagramCharge>;
+type Packet = local_channel::Packet<QueuedRights, DatagramCharge>;
+impl AsRef<[u8]> for DatagramCharge {
+    fn as_ref(&self) -> &[u8] {
+        &self.source.name
+    }
 }
 
 // Only addressed datagrams need accounting shared across different receivers.
@@ -64,20 +62,6 @@ impl Drop for DatagramCharge {
         self.source.budget.readiness.notify_locked();
     }
 }
-struct Data {
-    queues: [VecDeque<Packet>; 2],
-    used: [usize; 2],
-    alive: [bool; 2],
-    read_closed: [bool; 2],
-    write_closed: [bool; 2],
-    error: [u32; 2],
-    epochs: [[u64; 2]; 2],
-    passcred: [bool; 2],
-    timestamp: [u32; 2],
-    send_limit: [usize; 2],
-    receive_limit: [usize; 2],
-    receive_low_water: [usize; 2],
-}
 pub(crate) struct Received {
     pub data: Vec<u8>,
     pub length: usize,
@@ -88,6 +72,22 @@ pub(crate) struct Received {
     pub timestamp: Option<[u64; 2]>,
     pub source: Vec<u8>,
     pub(super) options: [u32; 2],
+}
+
+impl From<local_channel::Received<QueuedRights>> for Received {
+    fn from(value: local_channel::Received<QueuedRights>) -> Self {
+        Self {
+            data: value.data,
+            length: value.length,
+            truncated: value.truncated,
+            has_sender: value.has_sender,
+            rights: value.rights,
+            credentials: value.credentials,
+            timestamp: value.timestamp,
+            source: value.source,
+            options: value.options,
+        }
+    }
 }
 pub(crate) struct Resource {
     pub(super) ends: [std::sync::Weak<super::LocalResource>; 2],
@@ -119,36 +119,16 @@ impl Resource {
             }),
             ends: Default::default(),
             kind,
-            data: Mutex::new(Data {
-                queues: [VecDeque::new(), VecDeque::new()],
-                used: [0; 2],
-                alive: [connected || kind == 2; 2],
-                read_closed: [false; 2],
-                write_closed: [false; 2],
-                error: [0; 2],
-                epochs: [[0; 2]; 2],
-                passcred: [false; 2],
-                timestamp: [0; 2],
-                send_limit: [
-                    PIPE_CAPACITY,
-                    if kind == 2 && !connected {
-                        usize::MAX
-                    } else {
-                        PIPE_CAPACITY
-                    },
-                ],
-                receive_limit: [PIPE_CAPACITY; 2],
-                receive_low_water: [1; 2],
-            }),
+            data: Mutex::new(Data::new(kind, connected, PIPE_CAPACITY)),
             readiness,
         })
     }
     // Notifications must leave the channel lock before entering the run queue.
     fn change<T>(&self, f: impl FnOnce(&mut Data) -> T) -> T {
         let mut data = self.data.lock().unwrap();
-        let before = data.epochs;
+        let before = data.epochs();
         let result = f(&mut data);
-        let changed = before != data.epochs;
+        let changed = before != data.epochs();
         drop(data);
         if changed {
             self.readiness.notify_locked();
@@ -156,99 +136,40 @@ impl Resource {
         result
     }
     pub fn readable_bytes(&self, side: usize) -> usize {
-        let data = self.data.lock().unwrap();
-        if self.kind == 2 {
-            data.queues[side].front().map_or(0, |p| p.data.len())
-        } else {
-            data.used[side]
-        }
+        self.data.lock().unwrap().readable_bytes(side)
     }
     pub fn set_passcred(&self, side: usize, enabled: bool) {
-        self.data.lock().unwrap().passcred[side] = enabled;
+        self.data.lock().unwrap().set_passcred(side, enabled);
     }
     pub fn set_timestamp(&self, side: usize, mode: u32) {
-        self.data.lock().unwrap().timestamp[side] = mode;
+        self.data.lock().unwrap().set_timestamp(side, mode);
     }
     pub fn set_low_water(&self, side: usize, value: u32) {
-        self.data.lock().unwrap().receive_low_water[side] = if (value as i32) < 0 {
-            i32::MAX as usize
-        } else {
-            value.max(1) as usize
-        };
+        self.data.lock().unwrap().set_low_water(side, value);
     }
     pub fn low_water(&self, side: usize) -> u32 {
-        self.data.lock().unwrap().receive_low_water[side] as u32
+        self.data.lock().unwrap().low_water(side)
     }
     pub fn buffer_size(&self, side: usize, receive: bool) -> usize {
-        let data = self.data.lock().unwrap();
-        if receive {
-            data.receive_limit[side]
-        } else {
-            data.send_limit[side]
-        }
+        self.data.lock().unwrap().buffer_size(side, receive)
     }
     pub(super) fn inherit_options(&self, side: usize, original: &Resource, from: usize) {
-        let values = {
-            let data = original.data.lock().unwrap();
-            (
-                data.send_limit[from],
-                data.receive_limit[from],
-                data.passcred[from],
-                data.timestamp[from],
-                data.receive_low_water[from],
-            )
-        };
-        let mut data = self.data.lock().unwrap();
-        data.send_limit[side] = values.0;
-        data.receive_limit[side] = values.1;
-        data.passcred[side] = values.2;
-        data.timestamp[side] = values.3;
-        data.receive_low_water[side] = values.4;
+        let values = original.data.lock().unwrap().options(from);
+        self.data.lock().unwrap().inherit_options(side, values);
     }
     pub(super) fn set_buffer_unnotified(&self, side: usize, receive: bool, requested: u32) {
-        // Linux clamps before doubling, including negative force requests.
-        // No backing allocation is reserved by this observable socket hint.
-        let bytes = (u64::from(requested) * 2)
-            .clamp(if receive { 2304 } else { 2048 }, i32::MAX as u64) as usize;
+        let bytes = local_channel::buffer_bytes(receive, requested);
         if !receive {
             if let Some(budget) = &self.datagram_budget {
                 budget.limit.store(bytes, Ordering::Relaxed);
                 budget.epoch.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut data = self.data.lock().unwrap();
-        if receive {
-            data.receive_limit[side] = bytes;
-        } else {
-            data.send_limit[side] = bytes;
-        }
-        data.epochs[side][1] = data.epochs[side][1].wrapping_add(1);
-        data.epochs[1 - side][1] = data.epochs[1 - side][1].wrapping_add(1);
+        self.data.lock().unwrap().set_buffer(side, receive, bytes);
     }
     pub fn shutdown(&self, side: usize, how: u32) -> Result<()> {
-        if how > 2 {
-            return Err(Errno(22));
-        }
-        self.change(|data| {
-            if how != 1 {
-                data.read_closed[side] = true;
-                if self.kind != 2 {
-                    data.write_closed[1 - side] = true;
-                }
-            }
-            if how != 0 {
-                data.write_closed[side] = true;
-                if self.kind != 2 {
-                    data.read_closed[1 - side] = true;
-                }
-            }
-            for epoch in &mut data.epochs {
-                for counter in epoch {
-                    *counter = counter.wrapping_add(1);
-                }
-            }
-        });
-        Ok(())
+        self.change(|data| data.shutdown(side, how))
+            .map_err(|e| Errno(e.0))
     }
     pub fn close(&self, side: usize) {
         self.close_mode(side, false);
@@ -257,35 +178,19 @@ impl Resource {
         self.close_mode(side, true);
     }
     fn close_mode(&self, side: usize, reset: bool) {
-        let packets = self.change(|data| {
-            if self.kind != 2 && (reset || !data.queues[side].is_empty()) {
-                data.error[1 - side] = 104;
-            }
-            data.alive[side] = false;
-            data.read_closed[side] = true;
-            data.write_closed[side] = true;
-            if self.kind != 2 {
-                // Shutdown/close publish the endpoint's own receive state.
-                // Ordinary read/poll need not infer it again from the peer.
-                data.read_closed[1 - side] = true;
-                data.write_closed[1 - side] = true;
-            }
-            data.used[side] = 0;
-            for counter in &mut data.epochs[1 - side] {
-                *counter = counter.wrapping_add(1);
-            }
-            std::mem::take(&mut data.queues[side])
-        });
+        let packets = self.change(|data| data.close(side, reset));
         drop(packets); // Final close and owning-graph retirement run outside Data.
     }
     pub(super) fn take_error(&self, side: usize) -> u32 {
-        std::mem::take(&mut self.data.lock().unwrap().error[side])
+        self.data.lock().unwrap().take_error(side)
     }
     pub fn send_check(&self, side: usize, flags: u32) -> Result<()> {
-        if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
-            return Err(Errno(95));
-        }
-        self.data.lock().unwrap().send_check(side, self.kind)
+        local_channel::check_send_flags(flags).map_err(|e| Errno(e.0))?;
+        self.data
+            .lock()
+            .unwrap()
+            .send_check(side)
+            .map_err(|e| Errno(e.0))
     }
     pub fn send_credentials(
         &self,
@@ -305,9 +210,7 @@ impl Resource {
         flags: u32,
         identity: Option<[u32; 3]>,
     ) -> Result<usize> {
-        if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
-            return Err(Errno(95));
-        }
+        local_channel::check_send_flags(flags).map_err(|e| Errno(e.0))?;
         self.send_ancillary_charged::<false, true>(side, bytes, flags, None, identity, false, None)
     }
     pub(super) fn send_shared(
@@ -352,7 +255,7 @@ impl Resource {
     }
     pub fn outgoing_bytes(&self, side: usize) -> usize {
         self.datagram_budget.as_ref().map_or_else(
-            || self.data.lock().unwrap().used[1 - side],
+            || self.data.lock().unwrap().outgoing_bytes(side),
             |budget| budget.used.load(Ordering::Relaxed),
         )
     }
@@ -387,9 +290,7 @@ impl Resource {
         identity: Option<[u32; 3]>,
         explicit: bool,
     ) -> Result<usize> {
-        if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
-            return Err(Errno(95));
-        }
+        local_channel::check_send_flags(flags).map_err(|e| Errno(e.0))?;
         self.send_ancillary_charged::<false, false>(
             side, bytes, flags, rights, identity, explicit, None,
         )
@@ -405,77 +306,30 @@ impl Resource {
         explicit: bool,
         mut source: Option<Arc<DatagramSource>>,
     ) -> Result<usize> {
-        debug_assert_eq!(flags & !(0x40 | 0x4000 | 0x40000000), 0);
+        debug_assert!(local_channel::check_send_flags(flags).is_ok());
         self.change(|data| {
-            data.send_check(side, self.kind)?;
-            if self.kind == 1 && bytes.is_empty() {
-                return Ok(0);
-            }
-            let peer = 1 - side;
-            let credentials = if explicit || data.passcred[side] || data.passcred[peer] {
-                Some(identity.ok_or(Errno(95))?)
-            } else {
-                None
-            };
-            let timestamp = (data.timestamp[peer] != 0).then(|| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                [now.as_secs(), u64::from(now.subsec_nanos())]
-            });
-            let queue = &mut data.queues[peer];
-            if self.kind != 1 && bytes.len() > data.send_limit[side].saturating_sub(32) {
-                return Err(Errno(90));
-            }
-            // AF_UNIX flow control uses the sender's SO_SNDBUF. SO_RCVBUF is
-            // observable but does not constrain the peer's write budget.
-            let room = data.send_limit[side].saturating_sub(data.used[peer]);
-            if (WHOLE && room < bytes.len())
-                || (self.kind != 1 && (room < bytes.len() || queue.len() >= 128))
-                || (self.kind == 1 && room == 0 && !bytes.is_empty())
-            {
-                return Err(Errno(11));
-            }
-            let count = room.min(bytes.len());
-            let merge = self.kind == 1
-                && rights.is_none()
-                && queue.back().is_some_and(|p| {
-                    p.rights.is_none() && p.credentials == credentials && p.timestamp == timestamp
-                });
-            if !merge && queue.len() >= 128 {
-                return Err(Errno(11));
-            }
-            if merge && count != 0 {
-                queue
-                    .back_mut()
-                    .expect("stream queue")
-                    .data
-                    .extend_from_slice(&bytes[..count]);
-            } else if count != 0 || self.kind != 1 {
-                // Compile distinct paired/addressed entry points. Ordinary
-                // streams and socketpairs never execute sender-budget code.
-                let charge = if ADDRESSED {
-                    Some(
-                        source
-                            .take()
-                            .expect("addressed sender source")
-                            .charge(count)?,
-                    )
-                } else {
-                    None
-                };
-                queue.push_back(Packet {
-                    data: bytes[..count].to_vec(),
-                    rights: rights.clone(),
-                    credentials,
-                    timestamp,
-                    source: charge,
-                });
-            }
-            data.used[peer] += count;
-            data.epochs[peer][0] = data.epochs[peer][0].wrapping_add(1);
-            Ok(count)
+            data.send::<ADDRESSED, WHOLE>(
+                side,
+                bytes,
+                rights.as_ref(),
+                identity,
+                explicit,
+                || {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    [now.as_secs(), u64::from(now.subsec_nanos())]
+                },
+                |count| {
+                    source
+                        .take()
+                        .expect("addressed sender source")
+                        .charge(count)
+                        .map_err(|e| NetError(e.0))
+                },
+            )
         })
+        .map_err(|e| Errno(e.0))
     }
     /// Ancillary data leaves Data before final-close callbacks. Plain byte
     /// projections may defer before consuming a packet requiring ancillary ABI.
@@ -536,247 +390,25 @@ impl Resource {
         ancillary: bool,
         message: bool,
     ) -> Option<Result<Received>> {
-        // Linux accepts the output-only MSG_CTRUNC bit on input. Android's
-        // ReceiveFileDescriptorVector passes it on every Zygote receive.
-        if flags & !(2 | 8 | 0x20 | 0x40 | 0x100 | 0x4000 | 0x40000000) != 0 {
-            return Some(Err(Errno(95)));
+        if let Err(e) = local_channel::check_receive(self.kind, count, flags, PIPE_CAPACITY) {
+            return Some(Err(Errno(e.0)));
         }
-        if self.kind == 1 && flags & 0x100 != 0 && flags & 0x40 == 0 && count > PIPE_CAPACITY {
-            return Some(Err(Errno(95)));
-        }
-        let mut retired = None;
-        let result = self.change(|data| {
-            let options = [u32::from(data.passcred[side]), data.timestamp[side]];
-            let peer = 1 - side;
-            let eof = data.read_closed[side];
-            let queue = &mut data.queues[side];
-            // read(0) does not wait or consume a pending error. Socket receive
-            // APIs instead inspect the queue, error and shutdown state.
-            if self.kind == 1 && count == 0 && !message {
-                return Some(Ok(Received::empty(options)));
-            }
-            if queue.is_empty() {
-                let error = std::mem::take(&mut data.error[side]);
-                return Some(if error != 0 {
-                    Err(Errno(error))
-                } else if eof {
-                    Ok(Received::empty(options))
-                } else {
-                    Err(Errno(11))
-                });
-            }
-            if self.kind == 1 && count == 0 && message {
-                let mut rights = None;
-                let mut credentials = None;
-                let mut timestamp = None;
-                if let Some(packet) = queue.front_mut() {
-                    if !ancillary
-                        && (packet.rights.is_some()
-                            || packet.credentials.is_some()
-                            || packet.timestamp.is_some())
-                    {
-                        return None;
-                    }
-                    // recvmsg(0) detaches SCM_RIGHTS without consuming payload.
-                    // PEEK duplicates the same original OFDs and leaves metadata.
-                    rights = if flags & 2 != 0 {
-                        packet.rights.clone()
-                    } else {
-                        packet.rights.take()
-                    };
-                    credentials = packet.credentials;
-                    timestamp = packet.timestamp;
-                }
-                return Some(Ok(Received {
-                    has_sender: true,
-                    data: Vec::new(),
-                    length: 0,
-                    truncated: false,
-                    rights,
-                    credentials,
-                    timestamp,
-                    source: Vec::new(),
-                    options,
-                }));
-            }
-            if self.kind != 1 {
-                let packet = queue.front().expect("packet");
-                if !ancillary
-                    && (packet.rights.is_some()
-                        || packet.credentials.is_some()
-                        || packet.timestamp.is_some())
-                {
-                    return None;
-                }
-                let length = packet.data.len();
-                let out = Received {
-                    has_sender: true,
-                    data: packet.data[..count.min(length)].to_vec(),
-                    length,
-                    truncated: count < length,
-                    rights: packet.rights.clone(),
-                    credentials: packet.credentials,
-                    timestamp: packet.timestamp,
-                    source: packet
-                        .source
-                        .as_ref()
-                        .map_or_else(Vec::new, |charge| charge.source.name.clone()),
-                    options,
-                };
-                if flags & 2 == 0 {
-                    // The returned rights clone keeps every original OFD
-                    // alive. Only the sender charge can notify on retirement;
-                    // carry that small token out of Data, not a whole Packet.
-                    if ADDRESSED {
-                        retired = queue
-                            .pop_front()
-                            .and_then(|mut packet| packet.source.take());
-                    } else {
-                        queue.pop_front();
-                    }
-                    data.used[side] -= length;
-                    data.epochs[peer][1] = data.epochs[peer][1].wrapping_add(1);
-                }
-                return Some(Ok(out));
-            }
-            let mut bytes = Vec::new();
-            let mut rights = None;
-            let credentials = queue.front().and_then(|p| p.credentials);
-            let timestamp = queue.front().and_then(|p| p.timestamp);
-            let mut boundary = false;
-            for packet in queue.iter() {
-                if data.passcred[side] && packet.credentials != credentials
-                    || packet.timestamp != timestamp
-                {
-                    boundary = true;
-                    break;
-                }
-                if !ancillary && (packet.credentials.is_some() || packet.timestamp.is_some()) {
-                    return None;
-                }
-                let n = (count - bytes.len()).min(packet.data.len());
-                bytes.extend_from_slice(&packet.data[..n]);
-                if packet.rights.is_some() {
-                    // A plain prefix ending before the rights-bearing packet
-                    // can complete locally. Crossing its boundary defers the
-                    // entire call before any queue or guest-memory effects.
-                    if !ancillary {
-                        return None;
-                    }
-                    rights = packet.rights.clone();
-                    break;
-                }
-                if bytes.len() == count {
-                    break;
-                }
-            }
-            if flags & 2 == 0 {
-                if (flags & 0x100 != 0 || data.receive_low_water[side] > 1)
-                    && flags & 0x40 == 0
-                    && !eof
-                    && !boundary
-                    && bytes.len()
-                        < if flags & 0x100 != 0 {
-                            count
-                        } else {
-                            count.min(data.receive_low_water[side])
-                        }
-                    && rights.is_none()
-                {
-                    return Some(Err(Errno(11)));
-                }
-                let mut remaining = bytes.len();
-                while remaining != 0 {
-                    let packet = queue.front_mut().expect("stream bytes");
-                    let n = remaining.min(packet.data.len());
-                    packet.data.drain(..n);
-                    packet.rights = None;
-                    remaining -= n;
-                    if packet.data.is_empty() {
-                        queue.pop_front();
-                    }
-                }
-                data.used[side] -= bytes.len();
-                if !bytes.is_empty() {
-                    data.epochs[peer][1] = data.epochs[peer][1].wrapping_add(1);
-                }
-            }
-            let length = bytes.len();
-            Some(Ok(Received {
-                has_sender: true,
-                data: bytes,
-                length,
-                truncated: false,
-                rights,
-                credentials,
-                timestamp,
-                source: Vec::new(),
-                options,
-            }))
-        });
+        let (result, retired) =
+            self.change(|data| data.receive::<ADDRESSED>(side, count, flags, ancillary, message));
         drop(retired);
-        result
+        result.map(|result| result.map(Into::into).map_err(|e| Errno(e.0)))
     }
     pub fn poll(&self, side: usize, events: u16) -> (u16, [u64; 2]) {
         let data = self.data.lock().unwrap();
-        let peer = 1 - side;
-        let eof = data.read_closed[side];
-        let queue = &data.queues[side];
-        let send_queue = &data.queues[peer];
-        let room = data.send_limit[side].saturating_sub(data.used[peer]);
-        let writable = if let Some(budget) = &self.datagram_budget {
-            budget.used.load(Ordering::Relaxed) <= budget.limit.load(Ordering::Relaxed) / 4
-        } else {
-            room != 0
-                && (send_queue.len() < 128
-                    || self.kind == 1 && send_queue.back().is_some_and(|p| p.rights.is_none()))
-        };
-        let ready = (if !queue.is_empty() || eof {
-            events & 1
-        } else {
-            0
-        }) | (if writable { events & 4 } else { 0 })
-            | (if eof { events & 0x2000 } else { 0 })
-            | (if !data.alive[peer] || (eof && data.write_closed[side]) {
-                16
-            } else {
-                0
-            })
-            | if data.error[side] != 0 { 8 } else { 0 };
-        let mut epochs = data.epochs[side];
-        if let Some(budget) = &self.datagram_budget {
-            epochs[1] = epochs[1].wrapping_add(budget.epoch.load(Ordering::Relaxed));
-        }
-        (ready, epochs)
-    }
-}
-impl Received {
-    fn empty(options: [u32; 2]) -> Self {
-        Self {
-            has_sender: false,
-            data: Vec::new(),
-            length: 0,
-            truncated: false,
-            rights: None,
-            credentials: None,
-            timestamp: None,
-            source: Vec::new(),
-            options,
-        }
-    }
-}
-impl Data {
-    fn send_check(&self, side: usize, kind: u32) -> Result<()> {
-        if self.write_closed[side] {
-            return Err(Errno(32));
-        }
-        if !self.alive[1 - side] {
-            return Err(Errno(if kind == 2 { 111 } else { 32 }));
-        }
-        if self.read_closed[1 - side] {
-            return Err(Errno(32));
-        }
-        Ok(())
+
+        let budget = self.datagram_budget.as_ref().map(|b| {
+            (
+                b.used.load(Ordering::Relaxed),
+                b.limit.load(Ordering::Relaxed),
+                b.epoch.load(Ordering::Relaxed),
+            )
+        });
+        data.poll(side, events, budget)
     }
 }
 
