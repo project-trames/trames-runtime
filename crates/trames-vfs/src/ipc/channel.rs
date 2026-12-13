@@ -4,64 +4,22 @@
 use super::super::*;
 use super::shared_rights::{QueuedRights, SharedRights};
 use crate::readiness::Readiness;
-use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
+use trames_net::local_channel;
 
-use trames_net::{local_channel, NetError};
+pub(super) struct SenderReady(Arc<Readiness>);
+impl local_channel::SenderWake for SenderReady {
+    fn publish(&self) {
+        // Releasing a packet from another receiver does not lock the sender.
+        // Pair with Readiness::subscribe before the sender checks its budget.
+        self.0.notify_atomic();
+    }
+}
+type DatagramBudget = local_channel::DatagramBudget<SenderReady>;
+pub(super) type DatagramSource = local_channel::DatagramSource<SenderReady>;
+type DatagramCharge = local_channel::DatagramCharge<SenderReady>;
 type Data = local_channel::Channel<QueuedRights, DatagramCharge>;
-type Packet = local_channel::Packet<QueuedRights, DatagramCharge>;
-impl AsRef<[u8]> for DatagramCharge {
-    fn as_ref(&self) -> &[u8] {
-        &self.source.name
-    }
-}
 
-// Only addressed datagrams need accounting shared across different receivers.
-// A charge owns no endpoint or OFD: queued self-sends cannot create a cycle.
-struct DatagramBudget {
-    used: AtomicUsize,
-    limit: AtomicUsize,
-    epoch: AtomicU64,
-    readiness: Arc<Readiness>,
-}
-pub(super) struct DatagramSource {
-    budget: Arc<DatagramBudget>,
-    name: Vec<u8>,
-}
-struct DatagramCharge {
-    source: Arc<DatagramSource>,
-    bytes: usize,
-}
-impl DatagramSource {
-    fn charge(self: Arc<Self>, length: usize) -> Result<DatagramCharge> {
-        // Even an empty packet consumes queue metadata. Ordinary paired queues
-        // keep their existing single-lock accounting and need no atomic charge.
-        let bytes = length + std::mem::size_of::<Packet>();
-        self.budget
-            .used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < self.budget.limit.load(Ordering::Relaxed)).then_some(used + bytes)
-            })
-            .map_err(|_| Errno(11))?;
-        Ok(DatagramCharge {
-            source: self,
-            bytes,
-        })
-    }
-}
-impl Drop for DatagramCharge {
-    fn drop(&mut self) {
-        self.source
-            .budget
-            .used
-            .fetch_sub(self.bytes, Ordering::Relaxed);
-        self.source.budget.epoch.fetch_add(1, Ordering::Relaxed);
-        // The packet retires outside the receiving queue lock.
-        self.source.budget.readiness.notify_locked();
-    }
-}
 pub(crate) struct Received {
     pub data: Vec<u8>,
     pub length: usize,
@@ -110,12 +68,10 @@ impl Resource {
     ) -> Arc<Self> {
         Arc::new(Self {
             datagram_budget: (kind == 2 && !connected).then(|| {
-                Arc::new(DatagramBudget {
-                    used: AtomicUsize::new(0),
-                    limit: AtomicUsize::new(PIPE_CAPACITY),
-                    epoch: AtomicU64::new(0),
-                    readiness: readiness.clone(),
-                })
+                Arc::new(DatagramBudget::new(
+                    PIPE_CAPACITY,
+                    SenderReady(readiness.clone()),
+                ))
             }),
             ends: Default::default(),
             kind,
@@ -161,8 +117,7 @@ impl Resource {
         let bytes = local_channel::buffer_bytes(receive, requested);
         if !receive {
             if let Some(budget) = &self.datagram_budget {
-                budget.limit.store(bytes, Ordering::Relaxed);
-                budget.epoch.fetch_add(1, Ordering::Relaxed);
+                budget.set_limit_unnotified(bytes);
             }
         }
         self.data.lock().unwrap().set_buffer(side, receive, bytes);
@@ -244,19 +199,22 @@ impl Resource {
         self.send_ancillary(side, bytes, flags, rights, identity, explicit)
     }
     pub(super) fn datagram_source(&self, name: Vec<u8>) -> Arc<DatagramSource> {
-        Arc::new(DatagramSource {
-            budget: self
-                .datagram_budget
-                .as_ref()
-                .expect("addressed datagram")
-                .clone(),
-            name,
-        })
+        self.datagram_budget
+            .as_ref()
+            .expect("addressed datagram")
+            .source(name)
+    }
+    pub(super) fn check_datagram_send(&self, length: usize) -> Result<()> {
+        self.data
+            .lock()
+            .unwrap()
+            .check_datagram_send(length)
+            .map_err(|e| Errno(e.0))
     }
     pub fn outgoing_bytes(&self, side: usize) -> usize {
         self.datagram_budget.as_ref().map_or_else(
             || self.data.lock().unwrap().outgoing_bytes(side),
-            |budget| budget.used.load(Ordering::Relaxed),
+            |budget| budget.used(),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -324,8 +282,7 @@ impl Resource {
                     source
                         .take()
                         .expect("addressed sender source")
-                        .charge(count)
-                        .map_err(|e| NetError(e.0))
+                        .charge::<QueuedRights>(count)
                 },
             )
         })
@@ -401,13 +358,7 @@ impl Resource {
     pub fn poll(&self, side: usize, events: u16) -> (u16, [u64; 2]) {
         let data = self.data.lock().unwrap();
 
-        let budget = self.datagram_budget.as_ref().map(|b| {
-            (
-                b.used.load(Ordering::Relaxed),
-                b.limit.load(Ordering::Relaxed),
-                b.epoch.load(Ordering::Relaxed),
-            )
-        });
+        let budget = self.datagram_budget.as_ref().map(|b| b.snapshot());
         data.poll(side, events, budget)
     }
 }
@@ -415,6 +366,56 @@ impl Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn addressed_validation_preserves_error_priority_after_shutdown() {
+        let socket = Resource::new(2, false);
+        socket.set_buffer_unnotified(0, false, 1024);
+        assert_eq!(socket.check_datagram_send(2016), Ok(()));
+        socket.shutdown(0, 1).unwrap();
+        assert_eq!(socket.check_datagram_send(2017), Err(Errno(90)));
+        assert_eq!(socket.check_datagram_send(2016), Err(Errno(32)));
+    }
+    #[test]
+    fn sender_retry_observes_retirement_or_a_wake_across_independent_channels() {
+        struct Wake;
+        impl IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let sender = Resource::new(2, false);
+        let receiver = Resource::new(2, false);
+        sender.set_buffer_unnotified(0, false, 1024);
+        let source = sender.datagram_source(Vec::new());
+        let (start, started) = std::sync::mpsc::sync_channel(0);
+        let (finish, finished) = std::sync::mpsc::sync_channel(0);
+        let mut missed = 0;
+        const ROUNDS: usize = 4096;
+        std::thread::scope(|scope| {
+            let rx = receiver.clone();
+            scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    started.recv().unwrap();
+                    let out = rx.recv_portable(0, 0, 0).unwrap().unwrap();
+                    finish.send(()).unwrap();
+                    assert!(out.truncated);
+                }
+            });
+            for _ in 0..ROUNDS {
+                receiver
+                    .send_addressed(&[0; 2016], 0, None, [0; 3], source.clone(), false)
+                    .unwrap();
+                assert_eq!(sender.poll(0, 4).0, 0);
+                let signal = IoSignal::new(1, std::sync::Weak::<Wake>::new());
+                start.send(()).unwrap();
+                let subscription = sender.readiness.subscribe(&signal);
+                let writable = sender.poll(0, 4).0;
+                finished.recv().unwrap();
+                missed += usize::from(writable == 0 && !signal.ready());
+                drop(subscription);
+            }
+        });
+        assert_eq!(missed, 0);
+        assert_eq!(sender.outgoing_bytes(0), 0);
+    }
     #[test]
     fn raw_unix_sockets_are_datagrams_before_publication_and_keep_fd_flags() {
         let mut v = Vfs::default();

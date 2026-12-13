@@ -204,16 +204,8 @@ impl LocalResource {
         self.kind == 2 && self.channel.paired.get().is_none()
     }
     fn check_datagram_send(&self, length: usize, flags: u32) -> Result<()> {
-        if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
-            return Err(Errno(95));
-        }
-        if length > self.buffer_size(false).saturating_sub(32) {
-            return Err(Errno(90));
-        }
-        if self.channel.borrow().resource.send_check(0, flags).is_err() {
-            return Err(Errno(32));
-        }
-        Ok(())
+        trames_net::local_channel::check_send_flags(flags).map_err(|e| Errno(e.0))?;
+        self.channel.borrow().resource.check_datagram_send(length)
     }
     pub(crate) fn datagram_resource(&self) -> Arc<channel::Resource> {
         self.channel.borrow().resource.clone()

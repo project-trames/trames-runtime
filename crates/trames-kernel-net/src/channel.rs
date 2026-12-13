@@ -2,8 +2,10 @@
 //! AF_UNIX channel state. The owner provides exclusive access, a local
 //! clock and optional sender accounting. Release retired charges and
 //! disconnected queues after leaving the channel critical section.
+mod budget;
 use crate::{NetError, Result};
 use alloc::{collections::VecDeque, vec::Vec};
+pub use budget::{DatagramBudget, DatagramCharge, DatagramSource, SenderWake};
 
 // Keep the queued record aligned for AArch64 vector loads/stores. Sender
 // metadata replaces the old per-packet source Vec rather than enlarging it.
@@ -209,6 +211,15 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
     }
     pub fn take_error(&mut self, side: usize) -> u32 {
         core::mem::take(&mut self.error[side])
+    }
+    /// Admission before resolving an addressed destination. Keep size errors
+    /// ahead of shutdown, which appears as EPIPE at the sending endpoint.
+    pub fn check_datagram_send(&self, length: usize) -> Result<()> {
+        // The local endpoint of an addressed datagram is always side zero.
+        if length > self.send_limit[0].saturating_sub(32) {
+            return Err(NetError(90));
+        }
+        self.send_check(0).map_err(|_| NetError(32))
     }
     pub fn send_check(&self, side: usize) -> Result<()> {
         if self.write_closed[side] {
