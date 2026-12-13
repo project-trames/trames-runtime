@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use crate::user_access::{Cursor, Failure, UserMemory};
 use core::time::Duration;
 
 /// Internal operation selected by the AMD64 syscall frontend, not a wire ID.
@@ -73,6 +74,26 @@ impl Input {
         read_times: impl FnOnce(u64) -> Result<[u8; 32], u32>,
         read_event: impl FnOnce(u64) -> Result<[u8; 64], u32>,
     ) -> Result<Self, u32> {
+        Self::parse_with(
+            number,
+            args,
+            |at, len| {
+                if len == 64 {
+                    return read_event(at);
+                }
+                let mut bytes = [0; 64];
+                bytes[..32].copy_from_slice(&read_times(at)?);
+                Ok(bytes)
+            },
+            core::convert::identity,
+        )
+    }
+    fn parse_with<E>(
+        number: u32,
+        args: [u64; 6],
+        read: impl FnOnce(u64, usize) -> Result<[u8; 64], E>,
+        error: impl Fn(u32) -> E,
+    ) -> Result<Self, E> {
         match number {
             #[cfg(feature = "guest-amd64")]
             ALARM => Ok(Self::Alarm(args[0] as u32)),
@@ -80,21 +101,54 @@ impl Input {
             103 => Ok(Self::Interval(Some(if args[1] == 0 {
                 Times::default()
             } else {
-                Times::decode(read_times(args[1])?, true)?
+                Times::decode(read(args[1], 32)?[..32].try_into().unwrap(), true).map_err(error)?
             }))),
             107 => Ok(Self::Create(if args[1] == 0 {
                 None
             } else {
-                Some(read_event(args[1])?)
+                Some(read(args[1], 64)?)
             })),
-            110 if args[2] == 0 => Err(22),
-            110 => Ok(Self::Posix(Some(Times::decode(
-                read_times(args[2])?,
-                false,
-            )?))),
+            110 if args[2] == 0 => Err(error(22)),
+            110 => Ok(Self::Posix(Some(
+                Times::decode(read(args[2], 32)?[..32].try_into().unwrap(), false)
+                    .map_err(error)?,
+            ))),
             108 | 109 | 111 => Ok(Self::Posix(None)),
-            _ => Err(38),
+            _ => Err(error(38)),
         }
+    }
+}
+
+/// A timer request imports at most one itimerval, itimerspec or sigevent.
+/// No clock, registry or task is borrowed during a page wait.
+pub struct Import {
+    cursor: Cursor,
+    bytes: [u8; 64],
+}
+impl Default for Import {
+    fn default() -> Self {
+        Self {
+            cursor: Default::default(),
+            bytes: [0; 64],
+        }
+    }
+}
+impl Import {
+    pub fn progress<M: UserMemory>(
+        &mut self,
+        number: u32,
+        args: [u64; 6],
+        memory: &mut M,
+    ) -> Result<Input, Failure<M::Fault>> {
+        Input::parse_with(
+            number,
+            args,
+            |at, len| {
+                self.cursor.load(memory, at, &mut self.bytes[..len])?;
+                Ok(self.bytes)
+            },
+            Failure::Error,
+        )
     }
 }
 #[derive(Debug, PartialEq, Eq)]

@@ -62,7 +62,7 @@ impl CpuClock {
         state: &mut State,
         new: Option<(Times, bool)>,
         output: Option<u64>,
-        memory: &mut impl CpuMemory,
+        memory: &mut Output,
     ) -> Result<u64, Errno> {
         let now = self.now();
         let new = new
@@ -79,7 +79,7 @@ impl CpuClock {
                 }
                 _ => Times::default(),
             };
-            write_times(memory, out, prior.interval, prior.value, false)?;
+            memory.record(out, &prior.encode(false));
         }
         if let Some((arm, now)) = new {
             let old = state.set(arm).map_err(Errno)?;

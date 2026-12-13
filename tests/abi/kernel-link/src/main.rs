@@ -180,6 +180,7 @@ fn transaction() -> Result<(), u32> {
     signal_wait_copy()?;
     signal_controls()?;
     descriptor_status()?;
+    policy_and_timer()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1347,6 +1348,83 @@ fn descriptor_status() -> Result<(), u32> {
     open.0.set(9);
     if run() != Ok(Ok(0)) || run() != Ok(Ok(0)) || stores != 2 || arena::remaining() != before {
         return Err(138);
+    }
+    Ok(())
+}
+
+fn policy_and_timer() -> Result<(), u32> {
+    use trames_kernel::{
+        scheduling, timers,
+        user_access::{Failure, UserMemory, WriteBack},
+    };
+    struct Image {
+        resumed: bool,
+        stores: u8,
+    }
+    impl UserMemory for Image {
+        type Fault = ();
+        fn load(&mut self, at: u64, b: &mut [u8]) -> Result<(), Failure<()>> {
+            b.fill(0);
+            match (self.resumed, at, b.len()) {
+                (false, 0x1fc0, 4 | 48) => {
+                    b[..4].copy_from_slice(&96u32.to_le_bytes());
+                    if b.len() == 48 {
+                        b[16] = 6;
+                    }
+                }
+                (false, 0x1ff0, 16) => {}
+                (false, 0x3ff0, 16) => b[8] = 5,
+                (false, 0x2000 | 0x4000, _) => return Err(Failure::Page(())),
+                (true, 0x2000, 32) => {}
+                (true, 0x4000, 16) => b[8] = 2,
+                _ => return Err(Failure::Error(14)),
+            }
+            Ok(())
+        }
+        fn store(&mut self, at: u64, b: &[u8]) -> Result<(), Failure<()>> {
+            self.stores += 1;
+            match (self.stores, at, b.len()) {
+                (1, 0x5ff0, 16) if b[8] == 5 => Ok(()),
+                (2, 0x6000, 16) => Err(Failure::Page(())),
+                (3, 0x6000, 16) if b[8] == 2 => Ok(()),
+                (4, 0x6ffe, 4) if b == 48u32.to_le_bytes() => Ok(()),
+                _ => Err(Failure::Error(14)),
+            }
+        }
+    }
+    let before = arena::remaining();
+    let mut mem = Image {
+        resumed: false,
+        stores: 0,
+    };
+    let mut policy = scheduling::Import::default();
+    let a = black_box([0, 0x1fc0, 0, 0, 0, 0]);
+    let mut timer = timers::Import::default();
+    let b = black_box([0, 0, 0x3ff0, 0, 0, 0]);
+    if !matches!(policy.progress(274, a, &mut mem), Err(Failure::Page(())))
+        || !matches!(timer.progress(110, b, &mut mem), Err(Failure::Page(())))
+    {
+        return Err(139);
+    }
+    mem.resumed = true;
+    if !matches!(policy.progress(274,a,&mut mem),Ok(scheduling::Input::Attribute(attr)) if attr.nice==Some(6))
+    {
+        return Err(140);
+    }
+    let Ok(timers::Input::Posix(Some(times))) = timer.progress(110, b, &mut mem) else {
+        return Err(141);
+    };
+    let mut out = WriteBack::<32>::default();
+    out.record(0x5ff0, &times.encode(false));
+    if out.progress(&mut mem) != Err(Failure::Page(()))
+        || out.progress(&mut mem).is_err()
+        || out.progress(&mut mem).is_err()
+    {
+        return Err(142);
+    }
+    out.scalar(0x6ffe, &scheduling::FairAttr::SIZE.to_le_bytes());
+    if out.progress(&mut mem).is_err() || mem.stores != 4 || arena::remaining() != before {
+        return Err(143);
     }
     Ok(())
 }

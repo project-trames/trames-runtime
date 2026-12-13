@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use trames_memory::CpuMemory;
+type Output = crate::user_access::WriteBack<32>;
 use trames_vfs::{Errno, PidNamespace};
 
 type Registry = super::Registry<Arc<Timer>>;
@@ -79,6 +80,7 @@ impl Timers {
         }
     }
 }
+#[cfg(test)]
 fn write_times(
     memory: &mut impl CpuMemory,
     address: u64,
@@ -117,14 +119,14 @@ impl CpuIntervals {
         now: impl FnOnce() -> Duration,
         new: Option<Times>,
         output: Option<u64>,
-        memory: &mut impl CpuMemory,
+        memory: &mut Output,
     ) -> Result<u64, Errno> {
         let mut entries = self.entries.lock().unwrap();
         let entry = &mut entries[index];
         let now = now();
         if let Some(address) = output {
             let times = entry.read(now, false, Duration::from_micros(1));
-            write_times(memory, address, times.interval, times.value, true)?;
+            memory.record(address, &times.encode(true));
         }
         if let Some(times) = new {
             entry
@@ -282,7 +284,10 @@ impl Timers {
     ) -> Result<u64, Errno> {
         let input = Input::import(number, a, memory)?;
         let mut prepared = self.prepare(number, a, input, started, caller, directory, namespace)?;
-        prepared.output.progress(memory).map_err(|_| Errno(14))?;
+        prepared
+            .output
+            .progress(&mut crate::user_access::View(memory))
+            .map_err(|_| Errno(14))?;
         if let Some(create) = prepared.create.take() {
             create.publish(caller, directory)?;
         }
@@ -318,7 +323,7 @@ impl Timers {
         #[cfg(not(feature = "guest-amd64"))]
         let value = 0;
         let tgid = caller.tgid();
-        let mut output = crate::user_copy::Output::default();
+        let mut output = Output::default();
         match input {
             Input::Interval(times) => {
                 let which = a[0] as u32;
@@ -378,7 +383,7 @@ impl Timers {
                         }
                         if let Some(address) = address {
                             let prior = state.read(index.now(), false, Duration::ZERO);
-                            write_times(&mut output, address, prior.interval, prior.value, true)?;
+                            output.record(address, &prior.encode(true));
                         }
                         if let Some(arm) = new {
                             let old = state.set(arm).map_err(Errno)?;
@@ -387,7 +392,7 @@ impl Timers {
                             self.wake_earlier(earlier);
                         }
                     } else if let Some(address) = address {
-                        write_times(&mut output, address, Duration::ZERO, Duration::ZERO, true)?;
+                        output.record(address, &[0; 32]);
                     }
                 }
             }
@@ -411,9 +416,7 @@ impl Timers {
                 } else {
                     Some(directory.timer_target(tgid, thread)?)
                 };
-                output
-                    .write_array(a[2], create.id.to_le_bytes())
-                    .map_err(|_| Errno(14))?;
+                output.record(a[2], &create.id.to_le_bytes());
                 return Ok(call::Prepared {
                     output,
                     create: Some(create),
@@ -468,13 +471,7 @@ impl Timers {
                             if let Some(address) = address {
                                 let prior =
                                     state.read(index.now(), timer.signal == 0, Duration::ZERO);
-                                write_times(
-                                    &mut output,
-                                    address,
-                                    prior.interval,
-                                    prior.value,
-                                    false,
-                                )?;
+                                output.record(address, &prior.encode(false));
                             }
                             if let Some(arm) = new {
                                 let old = state.set(arm).map_err(Errno)?;

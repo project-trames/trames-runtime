@@ -78,6 +78,55 @@ impl Cursor {
         self.transfer(address, bytes.len(), |at, range| write(at, &bytes[range]))
     }
 }
+/// A single frozen result. Scalar stores stay indivisible at the memory API
+/// boundary. Structure copies resume at the first unfinished page fragment.
+pub struct WriteBack<const N: usize> {
+    address: u64,
+    bytes: [u8; N],
+    len: u8,
+    scalar: bool,
+    cursor: Cursor,
+}
+impl<const N: usize> Default for WriteBack<N> {
+    fn default() -> Self {
+        const {
+            assert!(N <= u8::MAX as usize);
+        }
+        Self {
+            address: 0,
+            bytes: [0; N],
+            len: 0,
+            scalar: false,
+            cursor: Cursor::default(),
+        }
+    }
+}
+impl<const N: usize> WriteBack<N> {
+    pub fn record(&mut self, address: u64, bytes: &[u8]) {
+        assert_eq!(self.len, 0);
+        self.address = address;
+        self.bytes[..bytes.len()].copy_from_slice(bytes);
+        self.len = bytes.len() as u8;
+        self.scalar = false;
+    }
+    pub fn scalar(&mut self, address: u64, bytes: &[u8]) {
+        self.record(address, bytes);
+        self.scalar = true;
+    }
+    pub fn progress<M: UserMemory>(&mut self, memory: &mut M) -> Result<(), Failure<M::Fault>> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let bytes = &self.bytes[..self.len as usize];
+        if self.scalar {
+            memory.store(self.address, bytes)?
+        } else {
+            self.cursor.store(memory, self.address, bytes)?
+        }
+        self.len = 0;
+        Ok(())
+    }
+}
 #[cfg(feature = "hosted")]
 pub(crate) use hosted::View;
 #[cfg(feature = "hosted")]

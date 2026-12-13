@@ -5,6 +5,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod abi;
 pub mod acl;
 pub mod credentials;
 pub mod epoll;

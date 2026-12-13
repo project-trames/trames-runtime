@@ -35,59 +35,19 @@ impl Validated {
     }
 }
 
-pub struct Import {
-    bytes: [u8; SIZE],
-    tail: [u8; 64],
-    size: usize,
-    offset: usize,
-}
-impl Default for Import {
-    fn default() -> Self {
-        Self {
-            bytes: [0; SIZE],
-            tail: [0; 64],
-            size: 0,
-            offset: 0,
-        }
-    }
-}
+#[derive(Default)]
+pub struct Import(crate::abi::Extensible<SIZE>);
 impl Import {
-    /// The caller owns the page cursor for each read. Resume with the same
-    /// address and cursor only on a temporary fault. None requests E2BIG.
     pub fn read<E>(
         &mut self,
         address: u64,
-        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+        read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
         error: impl Fn(Errno) -> E,
     ) -> Result<Option<Validated>, E> {
-        if self.size == 0 {
-            let at = address.checked_add(4).ok_or_else(|| error(Errno(14)))?;
-            read(at, &mut self.bytes[4..8])?;
-            let supplied = u32::from_le_bytes(self.bytes[4..8].try_into().unwrap()) as usize;
-            self.size = if supplied == 0 { 64 } else { supplied };
-        }
-        if !(64..=4096).contains(&self.size) {
-            return Ok(None);
-        }
-        if self.offset == 0 {
-            read(address, &mut self.bytes[..self.size.min(SIZE)])?;
-            self.offset = SIZE;
-        }
-        while self.offset < self.size {
-            let n = (self.size - self.offset).min(self.tail.len());
-            let at = address
-                .checked_add(self.offset as u64)
-                .ok_or_else(|| error(Errno(14)))?;
-            read(at, &mut self.tail[..n])?;
-            if self.tail[..n].iter().any(|byte| *byte != 0) {
-                return Ok(None);
-            }
-            self.offset += n;
-        }
-        Attributes::decode(&self.bytes)
-            .map(Validated)
-            .map(Some)
-            .map_err(error)
+        self.0
+            .read(address, 4, 64, read, || error(Errno(14)))?
+            .map(|bytes| Attributes::decode(bytes).map(Validated).map_err(error))
+            .transpose()
     }
 }
 impl Attributes {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One timer input, one native state change, then its retained user output.
 use super::*;
-use crate::user_copy::{Copies, CopyError, Output};
-use trames_memory::{MemoryError, PageFault};
+use crate::timers::Import;
+use crate::user_access::View;
+use crate::user_copy::CopyError;
+use trames_memory::PageFault;
 #[cfg(test)]
 mod tests;
 
@@ -101,7 +103,7 @@ pub struct Call {
     number: u32,
     args: [u64; 6],
     started: Instant,
-    input: Copies,
+    input: Import,
     prepared: Option<Prepared>,
     fault: Option<PageFault>,
     result: Option<Result<u64, Errno>>,
@@ -168,7 +170,7 @@ impl Call {
         if self.prepared.is_none() {
             let input = self
                 .input
-                .run(memory, |view| Input::import(self.number, self.args, view))?;
+                .progress(self.number, self.args, &mut View(memory))?;
             self.prepared = Some(
                 owner
                     .timers
@@ -186,13 +188,7 @@ impl Call {
             self.input = Default::default();
         }
         let prepared = self.prepared.as_mut().unwrap();
-        prepared
-            .output
-            .progress(memory)
-            .map_err(|error| match error {
-                MemoryError::Pending(fault) => CopyError::Page(fault),
-                _ => CopyError::Error(Errno(14)),
-            })?;
+        prepared.output.progress(&mut View(memory))?;
         if let Some(create) = prepared.create.take() {
             create
                 .publish(&owner.caller, &owner.directory)

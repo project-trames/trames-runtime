@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Source/owner scheduling ABI over original task identities and attributes.
 use super::*;
-use crate::scheduling::RESET_ON_FORK;
+use crate::scheduling::{FairAttr, RESET_ON_FORK};
 #[path = "io_scheduling_call.rs"]
 mod retained;
 pub use retained::Call;
+type Output = crate::user_access::WriteBack<48>;
 
 impl IoRoutes {
     fn schedule_target(&self, source: &Arc<IoTask>, pid: u32) -> Result<Arc<IoTask>, Errno> {
@@ -137,7 +138,12 @@ impl IoRoutes {
     ) -> Result<(u64, Option<Arc<crate::completion::Completion>>), Errno> {
         let input = retained::Input::read(number, a, memory)?;
         let mut prepared = self.scheduling_prepared(source, cpus, number, a, input);
-        if prepared.output.progress(memory).is_err() && !prepared.size_error {
+        if prepared
+            .output
+            .progress(&mut crate::user_access::View(memory))
+            .is_err()
+            && !prepared.size_error
+        {
             return Err(Errno(14));
         }
         prepared.value.map(|value| (value, prepared.migration))
@@ -150,7 +156,7 @@ impl IoRoutes {
         args: [u64; 6],
         input: retained::Input,
     ) -> retained::Prepared {
-        let mut output = crate::user_copy::Output::default();
+        let mut output = Output::default();
         let mut migration = None;
         let size_error = matches!(&input, retained::Input::SizeError);
         let value = if size_error {
@@ -182,7 +188,7 @@ impl IoRoutes {
         number: u32,
         a: [u64; 6],
         input: retained::Input,
-        memory: &mut crate::user_copy::Output,
+        memory: &mut Output,
         migration: &mut Option<Arc<crate::completion::Completion>>,
     ) -> Result<u64, Errno> {
         if matches!(number, 30 | 31) {
@@ -204,7 +210,8 @@ impl IoRoutes {
             {
                 return Err(Errno(14));
             }
-            return FairAttr::write(&target, memory, a[1]);
+            FairAttr::write(&target, memory, a[1]);
+            return Ok(0);
         }
         if matches!(number, 125 | 126) {
             return match a[0] as u32 {
@@ -271,10 +278,10 @@ impl IoRoutes {
                 attr.apply(source, &target)
             }
             120 => Ok(target.scheduling.cpu().0 as u64),
-            121 => memory
-                .write_array(a[1], 0u32.to_le_bytes())
-                .map(|()| 0)
-                .map_err(|_| Errno(14)),
+            121 => {
+                memory.record(a[1], &0u32.to_le_bytes());
+                Ok(0)
+            }
             122 => {
                 let retained::Input::Affinity(bytes) = input else {
                     unreachable!("accepted cpu mask");
@@ -294,10 +301,10 @@ impl IoRoutes {
                 *migration = target.lifecycle().affinity(&target, mask);
                 Ok(0)
             }
-            123 => memory
-                .write_array(a[2], target.effective_affinity().to_le_bytes())
-                .map(|()| 8)
-                .map_err(|_| Errno(14)),
+            123 => {
+                memory.record(a[2], &target.effective_affinity().to_le_bytes());
+                Ok(8)
+            }
             _ => Err(Errno(38)),
         }
     }
@@ -315,79 +322,7 @@ fn check_scheduler_owner(source: &IoTask, target: &IoTask) -> Result<bool, Errno
     Ok(caller.privileged)
 }
 
-// Linux sched_attr version 0. Newer zero-filled tails are accepted so callers
-// built with utilization-clamp fields can still use the supported fair policies.
-struct FairAttr {
-    policy: Option<u32>,
-    reset: Option<bool>,
-    nice: Option<i32>,
-    priority: u32,
-}
 impl FairAttr {
-    const SIZE: u32 = 48;
-
-    fn read(memory: &impl CpuMemory, addr: u64) -> Result<retained::Input, Errno> {
-        let mut size = u32::from_le_bytes(memory.read_array::<4>(addr).map_err(|_| Errno(14))?);
-        if size == 0 {
-            size = Self::SIZE;
-        }
-        if !(Self::SIZE..=4096).contains(&size) {
-            return Ok(retained::Input::SizeError);
-        }
-        // copy_struct_from_user copies the supported body before examining an
-        // unknown tail; a later page wait must not reread that accepted body.
-        let bytes: [u8; 48] = memory.read_array(addr).map_err(|_| Errno(14))?;
-        let mut offset = Self::SIZE;
-        let mut tail = [0; 64];
-        while offset < size {
-            let count = ((size - offset) as usize).min(tail.len());
-            memory
-                .read(
-                    addr.checked_add(offset as u64).ok_or(Errno(14))?,
-                    &mut tail[..count],
-                )
-                .map_err(|_| Errno(14))?;
-            if tail[..count].iter().any(|byte| *byte != 0) {
-                return Ok(retained::Input::SizeError);
-            }
-            offset += count as u32;
-        }
-        let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        let flags = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        const RESET: u64 = 1;
-        const KEEP_POLICY: u64 = 8;
-        const KEEP_PARAMS: u64 = 16;
-        if flags & !(RESET | KEEP_POLICY | KEEP_PARAMS) != 0 {
-            return Err(Errno(22));
-        }
-        let policy = (flags & KEEP_POLICY == 0).then(|| word(4));
-        if policy == Some(6) {
-            let value = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-            let (runtime, deadline, period) = (value(24), value(32), value(40));
-            return Err(Errno(
-                if runtime < 1024
-                    || runtime > deadline
-                    || (period != 0 && deadline > period)
-                    || deadline as i64 <= 0
-                    || (period as i64) < 0
-                {
-                    22
-                } else {
-                    95
-                },
-            ));
-        }
-        if (word(4) as i32) < 0 {
-            return Err(Errno(22));
-        }
-        Ok(retained::Input::Attribute(Self {
-            policy,
-            reset: Some(flags & RESET != 0),
-            nice: (flags & KEEP_PARAMS == 0).then(|| (word(16) as i32).clamp(-20, 19)),
-            priority: word(20),
-        }))
-    }
-
     fn apply(&self, source: &IoTask, target: &IoTask) -> Result<u64, Errno> {
         match self.policy {
             Some(1 | 2) if (1..=99).contains(&self.priority) => return Err(Errno(95)),
@@ -420,17 +355,14 @@ impl FairAttr {
         }
     }
 
-    fn write(target: &IoTask, memory: &mut impl CpuMemory, addr: u64) -> Result<u64, Errno> {
+    fn write(target: &IoTask, memory: &mut Output, addr: u64) {
         let (policy, nice) = target.scheduling.cpu();
         let mut bytes = [0; Self::SIZE as usize];
         bytes[..4].copy_from_slice(&Self::SIZE.to_le_bytes());
         bytes[4..8].copy_from_slice(&(policy & !RESET_ON_FORK).to_le_bytes());
         bytes[8..16].copy_from_slice(&u64::from(policy & RESET_ON_FORK != 0).to_le_bytes());
         bytes[16..20].copy_from_slice(&nice.to_le_bytes());
-        memory
-            .write(addr, &bytes)
-            .map(|()| 0)
-            .map_err(|_| Errno(14))
+        memory.record(addr, &bytes);
     }
 }
 

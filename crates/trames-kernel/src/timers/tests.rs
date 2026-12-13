@@ -145,3 +145,39 @@ fn timer_abi_validates_subseconds_and_preserves_ktime_boundary() {
         matches!(Input::parse(103,[0;6],|_|panic!(),|_|panic!()),Ok(Input::Interval(Some(t))) if t==Times::default())
     );
 }
+
+#[test]
+fn event_and_interval_keep_completed_pages_and_units() {
+    use crate::user_access::{Failure, UserMemory};
+    struct Split(bool);
+    impl UserMemory for Split {
+        type Fault = ();
+        fn load(&mut self, at: u64, b: &mut [u8]) -> Result<(), Failure<()>> {
+            b.fill(0);
+            match (self.0, at) {
+                (false, 0x1ff0) => b[8] = 9,
+                (false, 0x2000) => return Err(Failure::Page(())),
+                (true, 0x2000) => b[8] = 7,
+                _ => panic!(),
+            }
+            Ok(())
+        }
+        fn store(&mut self, _: u64, _: &[u8]) -> Result<(), Failure<()>> {
+            panic!()
+        }
+    }
+    for number in [103, 107, 110] {
+        let mut op = Import::default();
+        let args = [0, 0x1ff0, 0x1ff0, 0, 0, 0];
+        assert!(matches!(
+            op.progress(number, args, &mut Split(false)),
+            Err(Failure::Page(()))
+        ));
+        match op.progress(number, args, &mut Split(true)).unwrap() {
+            Input::Interval(Some(t)) => assert_eq!((number, t), (103, times(9000, 7000))),
+            Input::Posix(Some(t)) => assert_eq!((number, t), (110, times(9, 7))),
+            Input::Create(Some(event)) => assert_eq!((number, event[8], event[24]), (107, 9, 7)),
+            _ => panic!(),
+        }
+    }
+}

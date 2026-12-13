@@ -5,7 +5,7 @@ mod abi;
 mod index;
 mod registry;
 mod state;
-pub use abi::{timer_call, Event, Input, Times, ALARM};
+pub use abi::{timer_call, Event, Import, Input, Times, ALARM};
 pub use index::DeadlineQueue;
 pub use registry::Registry;
 pub use state::{Arm, State};

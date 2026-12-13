@@ -5,6 +5,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use crate::placement::{assign_cpus, FAIR_QUANTUM_NS};
+mod input;
+pub use input::{FairAttr, Import, Input};
 
 #[cfg(feature = "hosted")]
 #[derive(Clone, Copy, Default)]
