@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
+use trames_vfs::task_credentials::namespace::transition::Sharing;
 
 #[derive(Default)]
 pub(super) struct Devices {
@@ -31,14 +32,31 @@ pub(super) struct Native {
     cache: Arc<Cache>,
 }
 impl Native {
-    pub fn share(&self) -> Self {
+    pub fn share(&self, shared_actions: bool) -> Self {
         Self {
-            owner: self.owner.share(),
+            owner: self.owner.share(shared_actions),
             cache: self.cache.clone(),
         }
     }
     pub fn retire(&self) {
         self.owner.retire();
+    }
+    pub fn unshare_state(
+        space: Option<&Self>,
+        flags: u64,
+        in_group: impl FnOnce() -> bool,
+    ) -> Sharing {
+        if !Sharing::needs_group_check(flags) {
+            return Sharing::default();
+        }
+        let task = space.map(|s| &s.owner.0);
+        Sharing {
+            thread_group: in_group(),
+            vm: task.is_some_and(|t| t.space.tasks.load(Ordering::Relaxed) > 1),
+            sighand: task
+                .and_then(|t| t.sighand.get())
+                .is_some_and(|n| n.load(Ordering::Relaxed) > 1),
+        }
     }
     pub fn gpu(
         &self,
@@ -88,6 +106,9 @@ pub(super) struct Owner<R>(Arc<Task<R>>);
 struct Task<R> {
     live: AtomicBool,
     space: Arc<Space<R>>,
+    // CLONE_SIGHAND requires CLONE_VM. A subset of the tasks in this mm
+    // may share dispositions. Allocate one counter only on the first share.
+    sighand: OnceLock<Arc<AtomicUsize>>,
 }
 struct Space<R> {
     tasks: AtomicUsize,
@@ -97,6 +118,7 @@ impl<R: Default> Default for Owner<R> {
     fn default() -> Self {
         Self(Arc::new(Task {
             live: AtomicBool::new(true),
+            sighand: OnceLock::new(),
             space: Arc::new(Space {
                 tasks: AtomicUsize::new(1),
                 resources: Mutex::new(Some(R::default())),
@@ -114,6 +136,9 @@ impl<R> Task<R> {
         if !self.live.swap(false, Ordering::Relaxed) {
             return;
         }
+        if let Some(count) = self.sighand.get() {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
         if self.space.tasks.fetch_sub(1, Ordering::Relaxed) != 1 {
             return;
         }
@@ -130,13 +155,21 @@ impl<R> Drop for Task<R> {
 }
 impl<R> Owner<R> {
     /// Structural fork/clone custody holds this actual parent task alive.
-    pub fn share(&self) -> Self {
+    pub fn share(&self, shared_actions: bool) -> Self {
         debug_assert!(self.0.live.load(Ordering::Relaxed));
+        let sighand = if shared_actions {
+            let count = self.0.sighand.get_or_init(|| Arc::new(AtomicUsize::new(1)));
+            count.fetch_add(1, Ordering::Relaxed);
+            OnceLock::from(count.clone())
+        } else {
+            OnceLock::new()
+        };
         let previous = self.0.space.tasks.fetch_add(1, Ordering::Relaxed);
         debug_assert!(previous != 0);
         Self(Arc::new(Task {
             live: AtomicBool::new(true),
             space: self.0.space.clone(),
+            sighand,
         }))
     }
     pub fn retire(&self) {
@@ -196,7 +229,7 @@ mod tests {
     #[test]
     fn task_references_not_capability_clones_decide_mm_retirement() {
         let owner = Owner::<Resources>::default();
-        let peer = owner.share();
+        let peer = owner.share(false);
         let saved = owner.clone();
         let drops = Arc::new(AtomicU32::new(0));
         owner.with(|r| {
@@ -251,7 +284,7 @@ mod tests {
                 on_drop: None,
             }))
         });
-        let peers: Vec<_> = (0..16).map(|_| owner.share()).collect();
+        let peers: Vec<_> = (0..16).map(|_| owner.share(false)).collect();
         let saved: Vec<_> = peers.to_vec();
         owner.retire();
         let gate = Arc::new(std::sync::Barrier::new(peers.len()));

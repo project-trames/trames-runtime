@@ -689,7 +689,7 @@ impl<C: Cpu> Process<C> {
             cpu_time: Duration::ZERO,
             vm_id: self.vm_id,
             space: if shared_vm {
-                self.space.share()
+                self.space.share(shared_actions)
             } else {
                 Default::default()
             },
@@ -2555,19 +2555,13 @@ impl<C: Cpu> Kernel<C> {
                 Ok(None)
             },
             97 | 268 | 436 => {
-                let single_threaded = pid == p.tgid && p.signals.io.lifecycle().members().iter().all(|(other, _)| *other == pid);
+                let in_group = || pid != p.tgid || p.signals.io.lifecycle().has_other_member(pid);
                 let attempt = if number == 97 {
-                    let allowed = pid == p.tgid
-                        && p.signals
-                            .io
-                            .lifecycle()
-                            .members()
-                            .iter()
-                            .all(|(other, _)| *other == pid);
+                    let sharing = crate::space::Native::unshare_state(Some(&p.space), a[0], in_group);
                     p.linux
                         .vfs
                         .task_namespaces()
-                        .unshare(a[0], allowed)
+                        .unshare(a[0], sharing)
                         .run_owner(&mut p.linux.vfs)
                 } else if number == 436 {
                     p.linux
@@ -2580,7 +2574,7 @@ impl<C: Cpu> Kernel<C> {
                         uid: p.linux.vfs.credentials.uid,
                         euid: p.linux.vfs.credentials.euid,
                     };
-                    p.linux.vfs.setns_task_with_pidfd(a[0] as u32, a[1] as u32 as u64, single_threaded,
+                    p.linux.vfs.setns_task_with_pidfd(a[0] as u32, a[1] as u32 as u64, !in_group(),
                         |pidfd, flags| routes.pidfd_namespaces(&p.signals.io, pidfd, flags))
                 };
                 match attempt {

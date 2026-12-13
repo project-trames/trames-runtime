@@ -6,8 +6,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, Weak,
 };
+pub use task_credentials::namespace::transition::CLONE_NEWPID;
 use trames_kernel_files::pid::{self, Numbers, State};
-pub const CLONE_NEWPID: u64 = 0x2000_0000;
 static NEXT: AtomicU64 = AtomicU64::new(0xd000_0000);
 
 pub(super) struct PidSpace {

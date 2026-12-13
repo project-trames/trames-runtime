@@ -2,11 +2,12 @@
 //! Linux namespace identities are owned objects, never host namespace handles.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
+use task_credentials::namespace::transition::{Join, Target};
 
-pub const CLONE_NEWUTS: u64 = 0x0400_0000;
-pub const CLONE_NEWNET: u64 = 0x4000_0000;
-pub const CLONE_NEWIPC: u64 = 0x0800_0000;
-pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+pub use task_credentials::namespace::transition::CLONE_NEWCGROUP;
+pub use task_credentials::namespace::transition::CLONE_NEWIPC;
+pub use task_credentials::namespace::transition::CLONE_NEWNET;
+pub use task_credentials::namespace::transition::CLONE_NEWUTS;
 const MAX_NAMESPACES: usize = 128;
 static NEXT_INODE: AtomicU64 = AtomicU64::new(0xf000_0000);
 
@@ -417,37 +418,27 @@ pub struct PidfdNamespaces(pub(super) Vec<NamespaceHandle>);
 
 impl SharedNamespaceSnapshot {
     pub(super) fn select(&self, flags: u64) -> Result<PidfdNamespaces> {
+        let join = Join::pidfd(flags).map_err(Errno)?;
         let mut handles = Vec::with_capacity(flags.count_ones() as usize);
-        if flags & CLONE_NEWUSER != 0 {
-            handles.push(NamespaceHandle::User(
-                UserNamespace::upgrade(&self.user).map_err(|_| Errno(3))?,
-            ));
-        }
-        if flags & CLONE_NEWNS != 0 {
-            handles.push(NamespaceHandle::Mount(MountNamespace(
-                self.mount.upgrade().ok_or(Errno(3))?,
-            )));
-        }
-        if flags & CLONE_NEWUTS != 0 {
-            handles.push(NamespaceHandle::Uts(UtsNamespace(
-                self.uts.upgrade().ok_or(Errno(3))?,
-            )));
-        }
-        if flags & CLONE_NEWIPC != 0 {
-            handles.push(NamespaceHandle::Ipc(self.ipc.upgrade().ok_or(Errno(3))?));
-        }
-        if flags & CLONE_NEWPID != 0 {
-            handles.push(NamespaceHandle::Pid(PidNamespace(
-                self.pid.upgrade().ok_or(Errno(3))?,
-            )));
-        }
-        if flags & CLONE_NEWCGROUP != 0 {
-            handles.push(NamespaceHandle::Cgroup(
-                self.cgroup.upgrade().ok_or(Errno(3))?,
-            ));
-        }
-        if flags & CLONE_NEWNET != 0 {
-            handles.push(NamespaceHandle::Net(self.net.upgrade().ok_or(Errno(3))?));
+        for kind in join.kinds() {
+            handles.push(match kind {
+                CLONE_NEWUSER => {
+                    NamespaceHandle::User(UserNamespace::upgrade(&self.user).map_err(|_| Errno(3))?)
+                }
+                CLONE_NEWNS => {
+                    NamespaceHandle::Mount(MountNamespace(self.mount.upgrade().ok_or(Errno(3))?))
+                }
+                CLONE_NEWUTS => {
+                    NamespaceHandle::Uts(UtsNamespace(self.uts.upgrade().ok_or(Errno(3))?))
+                }
+                CLONE_NEWIPC => NamespaceHandle::Ipc(self.ipc.upgrade().ok_or(Errno(3))?),
+                CLONE_NEWPID => {
+                    NamespaceHandle::Pid(PidNamespace(self.pid.upgrade().ok_or(Errno(3))?))
+                }
+                CLONE_NEWCGROUP => NamespaceHandle::Cgroup(self.cgroup.upgrade().ok_or(Errno(3))?),
+                CLONE_NEWNET => NamespaceHandle::Net(self.net.upgrade().ok_or(Errno(3))?),
+                _ => unreachable!("validated namespace kind"),
+            });
         }
         Ok(PidfdNamespaces(handles))
     }
@@ -642,53 +633,43 @@ impl Vfs {
             .namespace
             .clone()
             .ok_or(Errno(22))?;
-        self.set_namespace(ns, kind)
+        self.set_namespace(ns, kind, true)
     }
-    pub(super) fn check_namespace(&self, ns: &NamespaceHandle, kind: u64) -> Result<()> {
-        if kind != 0 && kind != ns.kind() {
-            return Err(Errno(22));
-        }
-        self.check_namespace_in(ns, &self.credentials.user_namespace, false)
+    pub(super) fn authorize_join(
+        &self,
+        join: Join,
+        targets: &[NamespaceHandle],
+        single_threaded: bool,
+    ) -> Result<()> {
+        join.authorize(&self.credentials, single_threaded, || self.context_shared(),
+            targets.iter().map(|ns| Target {
+                kind: ns.kind(),
+                authority: match ns {
+                    NamespaceHandle::User(user) => user.clone(),
+                    _ => ns.owner(),
+                },
+                pid_descendant: !matches!(ns, NamespaceHandle::Pid(pid) if !self.pid_ns.contains(pid)),
+            })).map_err(Errno)
     }
-    pub(super) fn check_namespace_in(
+    pub(super) fn check_namespace(
         &self,
         ns: &NamespaceHandle,
-        user: &UserNamespace,
-        private_mount_fs: bool,
+        kind: u64,
+        single_threaded: bool,
     ) -> Result<()> {
-        if let NamespaceHandle::User(target) = ns {
-            if target == &self.credentials.user_namespace || self.context_shared() {
-                return Err(Errno(22));
-            }
-            if !self.credentials.has_ns_cap(target, capabilities::SYS_ADMIN) {
-                return Err(Errno(1));
-            }
-            return Ok(());
-        }
-        if !self
-            .credentials
-            .has_ns_cap(&ns.owner(), capabilities::SYS_ADMIN)
-            || !self.credentials.has_ns_cap(user, capabilities::SYS_ADMIN)
-        {
-            return Err(Errno(1));
-        }
-        if let NamespaceHandle::Pid(ns) = ns {
-            if !self.pid_ns.contains(ns) {
-                return Err(Errno(22));
-            }
-        }
-        if matches!(ns, NamespaceHandle::Mount(_)) {
-            if !self.credentials.has_ns_cap(user, capabilities::SYS_CHROOT) {
-                return Err(Errno(1));
-            }
-            if !private_mount_fs && self.context_shared() {
-                return Err(Errno(22));
-            }
-        }
-        Ok(())
+        let join = Join::descriptor(kind, ns.kind()).map_err(Errno)?;
+        self.authorize_join(join, std::slice::from_ref(ns), single_threaded)
     }
-    pub(super) fn set_namespace(&mut self, ns: NamespaceHandle, kind: u64) -> Result<()> {
-        self.check_namespace(&ns, kind)?;
+    pub(super) fn set_namespace(
+        &mut self,
+        ns: NamespaceHandle,
+        kind: u64,
+        single_threaded: bool,
+    ) -> Result<()> {
+        self.check_namespace(&ns, kind, single_threaded)?;
+        self.install_single_namespace(ns)
+    }
+    pub(super) fn install_single_namespace(&mut self, ns: NamespaceHandle) -> Result<()> {
         let ipc = matches!(ns, NamespaceHandle::Ipc(_));
         self.install_namespace(ns)?;
         if ipc {

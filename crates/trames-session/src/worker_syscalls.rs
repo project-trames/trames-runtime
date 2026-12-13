@@ -187,28 +187,21 @@ impl<C: Cpu> crate::workers::Work<C> {
         let snapshot = self.syscalls.as_mut().expect("namespace task");
         let state = snapshot.namespaces.take().expect("current namespace state");
         let task = &snapshot.io_signals;
-        let single_threaded = self.pid == task.tgid()
-            && task
-                .lifecycle()
-                .members()
-                .iter()
-                .all(|(pid, _)| *pid == self.pid);
+        let in_group = || self.pid != task.tgid() || task.lifecycle().has_other_member(self.pid);
         if number == 97 {
-            let task = &snapshot.io_signals;
-            let allowed = self.pid == task.tgid()
-                && task
-                    .lifecycle()
-                    .members()
-                    .iter()
-                    .all(|(pid, _)| *pid == self.pid);
-            state.unshare(args[0], allowed)
+            let sharing = crate::space::Native::unshare_state(
+                snapshot.native_space.as_ref(),
+                args[0],
+                in_group,
+            );
+            state.unshare(args[0], sharing)
         } else if number == 436 {
             state.close_range(args[0] as u32, args[1] as u32, args[2] as u32)
         } else {
             state.setns_with_pidfd(
                 args[0] as u32,
                 args[1] as u32 as u64,
-                single_threaded,
+                !in_group(),
                 |pidfd, flags| snapshot.io_routes.pidfd_namespaces(task, pidfd, flags),
             )
         }

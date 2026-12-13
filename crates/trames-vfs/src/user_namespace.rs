@@ -4,8 +4,8 @@
 use super::*;
 pub(super) use mapping::{IdMapping, MapKind};
 use std::sync::{Mutex, OnceLock};
+pub use task_credentials::namespace::transition::CLONE_NEWUSER;
 use task_credentials::namespace::{self as mapping, quota};
-pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 const INITIAL: u64 = 0xefff_fffd;
 static NEXT: AtomicU64 = AtomicU64::new(0xb000_0000);
 #[derive(Clone)]

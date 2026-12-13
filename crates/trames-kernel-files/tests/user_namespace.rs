@@ -288,3 +288,103 @@ fn inspection_privilege_is_scoped_to_the_task_and_its_original_image() {
         || panic!()
     ));
 }
+
+#[test]
+fn namespace_join_checks_selection_scope_and_original_authority() {
+    use ns::transition::*;
+    use trames_kernel_files::credentials::capabilities::SYS_CHROOT;
+    let mut caller = Task::default();
+    let proposed = child(&caller).user_namespace;
+    let target = |kind, user: &Handle| Target {
+        kind,
+        authority: user.clone(),
+        pid_descendant: true,
+    };
+    let root = Handle::default();
+    let user = || target(CLONE_NEWUSER, &proposed);
+    let mount = || target(CLONE_NEWNS, &proposed);
+    let both = Join::pidfd(CLONE_NEWUSER | CLONE_NEWNS).unwrap();
+    assert_eq!(
+        both.kinds().collect::<Vec<_>>(),
+        [CLONE_NEWUSER, CLONE_NEWNS]
+    );
+    assert!(Join::pidfd(0).is_err());
+    assert!(Join::pidfd(CLONE_NEWUSER | FS).is_err());
+    assert!(Join::descriptor(CLONE_NEWNS, CLONE_NEWUSER).is_err());
+    assert_eq!(
+        both.authorize(&caller, false, || false, [user(), mount()]),
+        Err(22)
+    );
+    assert_eq!(
+        both.authorize(&caller, true, || true, [user(), mount()]),
+        Err(22)
+    );
+    assert_eq!(
+        both.authorize(&caller, true, || false, [mount(), user()]),
+        Err(22)
+    );
+    assert_eq!(both.authorize(&caller, true, || false, [user()]), Err(22));
+    let single = Join::descriptor(0, CLONE_NEWNS).unwrap();
+    assert_eq!(
+        single.authorize(&caller, true, || false, [mount(), mount()]),
+        Err(22)
+    );
+    caller.caps.effective &= !(1 << SYS_CHROOT);
+    assert_eq!(single.authorize(&caller, true, || false, [mount()]), Err(1));
+    caller.caps.effective &= !(1 << SYS_ADMIN);
+    // The caller owns the proposed namespace, but still lacks authority over
+    // a mount belonging to the initial namespace.
+    assert_eq!(
+        both.authorize(
+            &caller,
+            true,
+            || false,
+            [user(), target(CLONE_NEWNS, &root)]
+        ),
+        Err(1)
+    );
+    assert_eq!(
+        both.authorize(&caller, true, || false, [user(), mount()]),
+        Ok(())
+    );
+    assert!(caller.user_namespace == root);
+}
+
+#[test]
+fn unshare_validates_real_owners_before_returning_only_required_changes() {
+    use ns::transition::*;
+    for shared in [false, true] {
+        let owners = Sharing {
+            vm: shared,
+            sighand: shared,
+            thread_group: shared,
+        };
+        for flags in [
+            0,
+            VM,
+            SIGHAND,
+            THREAD,
+            FS,
+            FILES,
+            CLONE_NEWPID,
+            CLONE_NEWUTS,
+            VM | CLONE_NEWUTS,
+            1,
+        ] {
+            let expected = if flags == 1 || shared && flags & (VM | SIGHAND | THREAD) != 0 {
+                Err(22)
+            } else {
+                Ok(flags & !(VM | SIGHAND | THREAD))
+            };
+            assert_eq!(owners.unshare(flags, || true), expected);
+        }
+    }
+    let single = Sharing::default();
+    assert_eq!(single.unshare(CLONE_NEWUTS, || false), Err(1));
+    assert_eq!(
+        single.unshare(CLONE_NEWUSER | CLONE_NEWUTS, || unreachable!()),
+        Ok(CLONE_NEWUSER | CLONE_NEWUTS)
+    );
+    assert_eq!(single.unshare(FILES | THREAD, || unreachable!()), Ok(FILES));
+    assert_eq!(single.unshare(VM | 1, || unreachable!()), Err(22));
+}

@@ -5,6 +5,7 @@
 mod map;
 pub mod quota;
 mod slot;
+pub mod transition;
 use super::{capabilities as caps, Identity, Namespace, Result};
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;

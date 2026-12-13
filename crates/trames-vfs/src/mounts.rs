@@ -19,7 +19,7 @@ pub(super) mod watch;
 mod worker_tests;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const CLONE_NEWNS: u64 = 0x0002_0000;
+pub use task_credentials::namespace::transition::CLONE_NEWNS;
 pub(super) const MS_RDONLY: u64 = 1;
 pub(super) const MS_NOSUID: u64 = 2;
 pub(super) const MS_NODEV: u64 = 4;

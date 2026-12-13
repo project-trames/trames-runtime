@@ -594,7 +594,7 @@ fn source_thread_exit_releases_resources_and_notifies_children_without_stopping_
                 vfs.epoll_create(0).unwrap();
             }
             let space = crate::space::Native::default();
-            let native_peer = space.share();
+            let native_peer = space.share(false);
             let context = trames_vulkan::Context::new(Default::default());
             let native = context.downgrade();
             space.with(|resources| resources.gpu = Some(context));
@@ -3987,4 +3987,47 @@ fn request_and_pool_teardown_stop_endless_guest_workers() {
         .unwrap();
     // Drop requests a stop before joining, even without a caller-held control.
     drop(pool);
+}
+
+#[test]
+fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
+    use trames_vfs::task_credentials::namespace::transition::{SIGHAND, THREAD, VM};
+    let mut caller = work(21, &[0xd4000001], 0, Arc::new(Control::new(1000)));
+    let mut vfs = trames_vfs::Vfs::default();
+    let mut snapshot = syscall_snapshot();
+    let signals = trames_kernel::signal::Signals::default();
+    signals.publish_policy(vfs.pid_namespace(), true);
+    snapshot.io_signals = signals.io.clone();
+    let directory = snapshot.io_routes.directory.clone();
+    directory.publish(&signals.io, 21, 21, 21, 0, 0);
+    let space = crate::space::Native::default();
+    let peer = space.share(false);
+    let subgroup = peer.share(true);
+    let other = space.share(true);
+    snapshot.native_space = Some(space.clone());
+    caller.syscalls = Some(snapshot);
+    let mut attempt = |flags| {
+        caller.syscalls.as_mut().unwrap().namespaces = Some(vfs.task_namespaces());
+        let trames_vfs::TaskNamespaceAttempt::Complete(state, result) =
+            caller.namespace_work(97, [flags, 0, 0, 0, 0, 0]).run()
+        else {
+            panic!("unshare cannot wait here")
+        };
+        vfs.adopt_task_namespaces(state);
+        result
+    };
+    assert_eq!(attempt(THREAD), Ok(0));
+    assert_eq!(attempt(SIGHAND), Err(trames_vfs::Errno(22)));
+    other.retire();
+    assert_eq!(attempt(SIGHAND), Ok(0));
+    assert_eq!(attempt(VM), Err(trames_vfs::Errno(22)));
+    peer.retire();
+    subgroup.retire();
+    assert_eq!(attempt(VM), Ok(0));
+    let thread = Arc::new(trames_kernel::signal::IoTask::default());
+    thread.share_process(&signals.io);
+    directory.publish(&thread, 22, 21, 21, 0, 0);
+    assert_eq!(attempt(THREAD), Err(trames_vfs::Errno(22)));
+    assert_eq!(attempt(trames_vfs::CLONE_NEWPID), Ok(0));
+    assert_ne!(vfs.pid_namespace().id(), vfs.pid_children_namespace().id());
 }

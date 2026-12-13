@@ -44,6 +44,36 @@ fn mount_through_a_fresh_proc_fd_refreshes_descriptor_identity() {
     );
 }
 #[test]
+fn linux_unshare_vm_and_sighand_track_separate_processes_and_retirement() {
+    // tests/abi/linux-unshare.c. A shared worker snapshot can outlive a task.
+    use trames_vfs::task_credentials::namespace::transition::{SIGHAND, THREAD, VM};
+    for shared in [false, true] {
+        let mut k = kernel();
+        let mut p = process();
+        let mut io = trames_linux::CapturedOutput::default();
+        let memory = p.memory.share();
+        let peer = p.fork_state(memory, false, false, shared, Arc::default());
+        let observer = peer.space.clone();
+        let snapshot = p.space.clone();
+        for retired in [false, true] {
+            if retired {
+                peer.space.retire();
+                peer.space.retire();
+            }
+            for flags in [THREAD, SIGHAND, VM, VM | SIGHAND] {
+                let reject = !retired && (flags & VM != 0 || shared && flags & SIGHAND != 0);
+                let result = if reject { Err(22) } else { Ok(0) };
+                let state = crate::space::Native::unshare_state(Some(&snapshot), flags, || false);
+                assert_eq!(state.unshare(flags, || unreachable!()), result);
+                k.call(1, &mut p, 97, [flags, 0, 0, 0, 0, 0], &mut io);
+                assert_eq!(p.cpu.x(0), if reject { (-22i64) as u64 } else { 0 });
+            }
+        }
+        drop(observer);
+    }
+}
+
+#[test]
 fn shared_resources_are_visible_without_propagation_and_private_domains_remain_separate() {
     let mut k = kernel();
     let mut p = process();

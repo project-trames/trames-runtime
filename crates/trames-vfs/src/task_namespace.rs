@@ -4,6 +4,7 @@
 use super::*;
 use linux_namespace::NamespaceHandle;
 use std::sync::{atomic::AtomicBool, Mutex};
+use task_credentials::namespace::transition::{Join, Sharing, FILES, FS, SYSVSEM};
 
 /// Cold original task binding. Only actual membership commits publish here;
 /// normal worker operations use their retained handles without a version check.
@@ -88,19 +89,6 @@ impl Publication {
     }
 }
 
-const FILES: u64 = 0x400;
-const FS: u64 = 0x200;
-const ALLOWED: u64 = CLONE_NEWUSER
-    | CLONE_NEWUTS
-    | CLONE_NEWNS
-    | CLONE_NEWPID
-    | CLONE_NEWNET
-    | CLONE_NEWIPC
-    | 0x40000 // CLONE_SYSVSEM
-    | CLONE_NEWCGROUP
-    | FILES
-    | FS;
-
 /// Owned new-call capabilities. No reference to a private VFS cache escapes.
 pub struct TaskNamespaceResources {
     pub dumpable: Dumpable,
@@ -128,7 +116,7 @@ pub struct TaskNamespaces {
 enum Change {
     Unshare(u64),
     CloseRange(u32, u32, u32),
-    Setns(NamespaceHandle, u64),
+    Setns(NamespaceHandle),
     Join(PidfdNamespaces, u64),
 }
 pub struct TaskNamespaceWork {
@@ -206,16 +194,14 @@ impl Vfs {
                 .task_namespaces()
                 .join_pidfd(pidfd, kind, single_threaded, resolve)
                 .run_owner(self),
-            Ok(SetnsDescriptor::Namespace(NamespaceHandle::User(_))) if !single_threaded => {
-                TaskNamespaceOwnerAttempt::Complete(Err(Errno(22)))
-            }
             Ok(SetnsDescriptor::Namespace(namespace @ NamespaceHandle::Mount(_))) => self
                 .task_namespaces()
-                .setns_target(Ok(namespace), kind)
+                .setns_target(Ok(namespace), kind, single_threaded)
                 .run_owner(self),
-            Ok(SetnsDescriptor::Namespace(namespace)) => {
-                TaskNamespaceOwnerAttempt::Complete(self.set_namespace(namespace, kind).map(|()| 0))
-            }
+            Ok(SetnsDescriptor::Namespace(namespace)) => TaskNamespaceOwnerAttempt::Complete(
+                self.set_namespace(namespace, kind, single_threaded)
+                    .map(|()| 0),
+            ),
             Err(error) => TaskNamespaceOwnerAttempt::Complete(Err(error)),
         }
     }
@@ -345,24 +331,18 @@ impl TaskNamespaces {
     pub fn proc_resources(&self) -> ProcResources {
         self.view.view.borrow().proc_resources()
     }
-    pub fn unshare(self, flags: u64, pid_allowed: bool) -> TaskNamespaceWork {
+    pub fn unshare(self, flags: u64, sharing: Sharing) -> TaskNamespaceWork {
         let mut admin = None;
         let change = (|| {
-            if flags & !ALLOWED != 0 || flags & (CLONE_NEWPID | CLONE_NEWUSER) != 0 && !pid_allowed
-            {
-                return Err(Errno(22));
-            }
-            if flags & !(FILES | FS | CLONE_NEWUSER | 0x40000) != 0
-                && flags & CLONE_NEWUSER == 0
-                && !self
-                    .view
-                    .view
-                    .borrow()
-                    .credentials
-                    .has_local_cap(capabilities::SYS_ADMIN)
-            {
-                return Err(Errno(1));
-            }
+            let flags = sharing
+                .unshare(flags, || {
+                    self.view
+                        .view
+                        .borrow()
+                        .credentials
+                        .has_local_cap(capabilities::SYS_ADMIN)
+                })
+                .map_err(Errno)?;
             if flags & CLONE_NEWNS != 0 {
                 admin = Some(self.view.view.borrow().mount_admin()?);
             }
@@ -404,11 +384,8 @@ impl TaskNamespaces {
             Ok(SetnsDescriptor::Pid(pidfd)) => {
                 self.join_pidfd(pidfd, kind, single_threaded, resolve)
             }
-            Ok(SetnsDescriptor::Namespace(NamespaceHandle::User(_))) if !single_threaded => {
-                self.setns_target(Err(Errno(22)), kind)
-            }
-            Ok(SetnsDescriptor::Namespace(ns)) => self.setns_target(Ok(ns), kind),
-            Err(error) => self.setns_target(Err(error), kind),
+            Ok(SetnsDescriptor::Namespace(ns)) => self.setns_target(Ok(ns), kind, single_threaded),
+            Err(error) => self.setns_target(Err(error), kind, single_threaded),
         }
     }
     fn join_pidfd(
@@ -418,38 +395,21 @@ impl TaskNamespaces {
         single_threaded: bool,
         resolve: impl FnOnce(&Arc<PidFd>, u64) -> Result<PidfdNamespaces>,
     ) -> TaskNamespaceWork {
-        const TYPES: u64 = CLONE_NEWUSER
-            | CLONE_NEWNS
-            | CLONE_NEWUTS
-            | CLONE_NEWIPC
-            | CLONE_NEWPID
-            | CLONE_NEWCGROUP
-            | CLONE_NEWNET;
         let mut admin = None;
         let change = (|| {
-            if flags == 0 || flags & !TYPES != 0 {
-                return Err(Errno(22));
-            }
+            let join = Join::pidfd(flags).map_err(Errno)?;
             let namespaces = resolve(&pidfd, flags)?;
-            let view = self.view.view.borrow();
-            let mut user = &view.credentials.user_namespace;
-            let mut mount = None;
-            for ns in &namespaces.0 {
-                if matches!(ns, NamespaceHandle::User(_)) && !single_threaded {
-                    return Err(Errno(22));
-                }
-                // Linux checks the original caller's authority in both the
-                // destination and the proposed user namespace before commit.
-                view.check_namespace_in(ns, user, flags != CLONE_NEWNS)?;
-                match ns {
-                    NamespaceHandle::User(proposed) => user = proposed,
-                    NamespaceHandle::Mount(ns) => mount = Some(ns),
-                    _ => {}
-                }
+            self.view
+                .view
+                .borrow()
+                .authorize_join(join, &namespaces.0, single_threaded)?;
+            // Only accepted work can subscribe to or wait for a mount.
+            if flags & CLONE_NEWNS != 0 {
+                admin = namespaces.0.iter().find_map(|ns| match ns {
+                    NamespaceHandle::Mount(ns) => Some(ns.0.borrow().admin.clone()),
+                    _ => None,
+                });
             }
-            // A later PID or ownership check may reject this whole join.
-            // Only accepted work can subscribe to or wait for the mount.
-            admin = mount.map(|ns| ns.0.borrow().admin.clone());
             Ok(Change::Join(namespaces, flags))
         })();
         TaskNamespaceWork {
@@ -458,17 +418,22 @@ impl TaskNamespaces {
             admin,
         }
     }
-    fn setns_target(self, namespace: Result<NamespaceHandle>, kind: u64) -> TaskNamespaceWork {
+    fn setns_target(
+        self,
+        namespace: Result<NamespaceHandle>,
+        kind: u64,
+        single_threaded: bool,
+    ) -> TaskNamespaceWork {
         let mut admin = None;
         let change = (|| {
             let view = self.view.view.borrow();
             let namespace = namespace?;
-            view.check_namespace(&namespace, kind)?;
+            view.check_namespace(&namespace, kind, single_threaded)?;
             if let NamespaceHandle::Mount(ns) = &namespace {
                 let original = ns.original().ok_or(Errno(2))?;
                 admin = Some(original.0.borrow().admin.clone());
             }
-            Ok(Change::Setns(namespace, kind))
+            Ok(Change::Setns(namespace))
         })();
         TaskNamespaceWork {
             state: self,
@@ -525,7 +490,7 @@ impl Change {
                 flags & 2 != 0 && original.shared_files().task_shared(),
                 false,
             ),
-            Change::Setns(NamespaceHandle::Mount(_), _) => (false, true),
+            Change::Setns(NamespaceHandle::Mount(_)) => (false, true),
             Change::Setns(..) => (false, false),
             Change::Join(..) => (false, false),
         };
@@ -580,12 +545,12 @@ impl Change {
                 if flags & CLONE_NEWCGROUP != 0 {
                     view.unshare_cgroup()?;
                 }
-                if flags & (0x40000 | CLONE_NEWIPC) != 0 {
+                if flags & (SYSVSEM | CLONE_NEWIPC) != 0 {
                     view.retire_sem_undo(view.lock_owner);
                 }
             }
             Change::CloseRange(first, last, flags) => view.close_range(first, last, flags)?,
-            Change::Setns(namespace, kind) => view.set_namespace(namespace, kind)?,
+            Change::Setns(namespace) => view.install_single_namespace(namespace)?,
             Change::Join(namespaces, flags) => {
                 // All memberships are validated. Mount is the only fallible
                 // install and updates shared root/cwd only after it succeeds.
@@ -695,7 +660,7 @@ mod tests {
         let peer = owner.clone_with_resources(true, true);
         let TaskNamespaceOwnerAttempt::Complete(result) = owner
             .task_namespaces()
-            .unshare(FILES | FS | CLONE_NEWUTS | CLONE_NEWPID, true)
+            .unshare(FILES | FS | CLONE_NEWUTS | CLONE_NEWPID, Sharing::default())
             .run_owner(&mut owner)
         else {
             panic!("uncontended owner");
@@ -709,7 +674,7 @@ mod tests {
         let second_peer = owner.clone_with_resources(true, true);
         let TaskNamespaceOwnerAttempt::Complete(result) = owner
             .task_namespaces()
-            .unshare(FILES | FS | CLONE_NEWUTS | CLONE_NEWPID, true)
+            .unshare(FILES | FS | CLONE_NEWUTS | CLONE_NEWPID, Sharing::default())
             .run_owner(&mut owner)
         else {
             panic!("uncontended owner");
@@ -730,7 +695,7 @@ mod tests {
         let lease = admin.enter();
         let TaskNamespaceOwnerAttempt::Waiting(work) = owner
             .task_namespaces()
-            .unshare(FILES | CLONE_NEWNS, true)
+            .unshare(FILES | CLONE_NEWNS, Sharing::default())
             .run_owner(&mut owner)
         else {
             panic!("busy original namespace");
@@ -765,7 +730,10 @@ mod tests {
         let publication = process.clone();
         let state = owner.task_namespaces();
         let (state, fresh) = std::thread::spawn(move || {
-            let (state, result) = complete(state.unshare(ALLOWED, true));
+            let (state, result) = complete(state.unshare(
+                task_credentials::namespace::transition::UNSHARE,
+                Sharing::default(),
+            ));
             assert_eq!(result, Ok(0));
             let fresh = {
                 let mut v = state.view.view.borrow_mut();
@@ -814,7 +782,11 @@ mod tests {
     fn publication_survives_snapshot_drop_and_repeated_owner_import() {
         let mut owner = Vfs::default();
         let peer = owner.clone_with_resources(true, true);
-        let (state, result) = complete(owner.task_namespaces().unshare(FILES | FS, true));
+        let (state, result) = complete(
+            owner
+                .task_namespaces()
+                .unshare(FILES | FS, Sharing::default()),
+        );
         assert_eq!(result, Ok(0));
         let fd = state.view.view.borrow_mut().eventfd(13, 0).unwrap();
         drop(state);
@@ -822,7 +794,7 @@ mod tests {
         let state = owner.task_namespaces();
         assert_eq!(owner.flags(fd), Ok(2));
         assert_eq!(peer.flags(fd), Err(Errno(9)));
-        let (state, result) = complete(state.unshare(CLONE_NEWUTS, true));
+        let (state, result) = complete(state.unshare(CLONE_NEWUTS, Sharing::default()));
         assert_eq!(result, Ok(0));
         assert!(owner.sync_task_namespaces());
         assert!(!owner.sync_task_namespaces());
@@ -837,13 +809,18 @@ mod tests {
     fn latest_publication_retires_superseded_membership_without_collection() {
         let mut owner = Vfs::default();
         let peer = owner.clone_with_resources(true, true);
-        let (state, result) = complete(owner.task_namespaces().unshare(FILES | FS, true));
+        let (state, result) = complete(
+            owner
+                .task_namespaces()
+                .unshare(FILES | FS, Sharing::default()),
+        );
         assert_eq!(result, Ok(0));
         drop(peer);
         let peer = state.view.view.borrow().clone_with_resources(true, true);
         let fd = state.view.view.borrow_mut().eventfd(17, 0).unwrap();
         let old_files = state.view.view.borrow().shared_files();
-        let (state, result) = complete(state.unshare(FILES | FS | CLONE_NEWUTS, true));
+        let (state, result) =
+            complete(state.unshare(FILES | FS | CLONE_NEWUTS, Sharing::default()));
         assert_eq!(result, Ok(0));
         drop(peer);
         assert!(old_files.lookup(fd).unwrap().is_err());
@@ -862,7 +839,7 @@ mod tests {
         let mut peer = owner.clone_with_resources(true, true);
         let factory = owner.native_events();
         let accepted = factory.event(fd).unwrap();
-        let (state, result) = complete(owner.task_namespaces().unshare(FILES, true));
+        let (state, result) = complete(owner.task_namespaces().unshare(FILES, Sharing::default()));
         assert_eq!(result, Ok(0));
         let resources = state.resources();
         let current = factory.with_files(resources.files.clone());
@@ -883,7 +860,7 @@ mod tests {
         let peer = owner.clone_with_resources(true, true);
         let state = owner.task_namespaces();
         let (state, result) = std::thread::spawn(move || {
-            complete(state.unshare(FILES | FS | CLONE_NEWPID | CLONE_NEWUTS, true))
+            complete(state.unshare(FILES | FS | CLONE_NEWPID | CLONE_NEWUTS, Sharing::default()))
         })
         .join()
         .unwrap();
@@ -1052,6 +1029,124 @@ mod tests {
         assert_eq!(owner.namespace_type(40), Ok(Some(CLONE_NEWUTS)));
     }
     #[test]
+    fn linux_setns_matrix_matches_membership_and_shared_working_directory() {
+        // tests/abi/linux-setns.py. Exercise both the owner and the worker.
+        for via_worker in [false, true] {
+            for shared in [false, true] {
+                for (pidfd, flags, allowed, mount, uts) in [
+                    (false, 0, !shared, true, false),
+                    (false, CLONE_NEWNS, !shared, true, false),
+                    (false, CLONE_NEWUTS, false, false, false),
+                    (false, CLONE_NEWNS | CLONE_NEWUTS, false, false, false),
+                    (true, 0, false, false, false),
+                    (true, CLONE_NEWNS, !shared, true, false),
+                    (true, CLONE_NEWUTS, true, false, true),
+                    (true, CLONE_NEWNS | CLONE_NEWUTS, true, true, true),
+                    (true, CLONE_NEWNS | CLONE_NEWPID, true, true, false),
+                    (true, CLONE_NEWNS | CLONE_NEWUSER, false, false, false),
+                    (true, CLONE_NEWNS | FS, false, false, false),
+                ] {
+                    let mut owner = Vfs::default();
+                    owner.mkdir_at(AT_FDCWD, b"/start", 0o755).unwrap();
+                    owner.chdir(b"/start").unwrap();
+                    let mut target = owner.clone_with_resources(false, false);
+                    target.unshare_mounts().unwrap();
+                    target.unshare_uts().unwrap();
+                    let peer = shared.then(|| owner.clone_with_resources(false, true));
+                    let source = target.pidfd_namespace_source();
+                    let fd = if pidfd {
+                        owner
+                            .descriptor_factory()
+                            .reserve_pidfd(Arc::new(PidFd::new(2, false, false)), 0)
+                            .unwrap()
+                            .publish()
+                            .unwrap()
+                    } else {
+                        namespace_fd(
+                            &mut owner,
+                            40,
+                            NamespaceHandle::Mount(target.mounts.clone().unwrap()),
+                        );
+                        40
+                    };
+                    let original_mount = owner.mounts.as_ref().unwrap().id();
+                    let original_uts = owner.uts.id();
+                    let result = if via_worker {
+                        let (state, result) = complete(owner.task_namespaces().setns_with_pidfd(
+                            fd,
+                            flags,
+                            !shared,
+                            |_, mask| source.select(mask),
+                        ));
+                        owner.adopt_task_namespaces(state);
+                        result
+                    } else {
+                        let TaskNamespaceOwnerAttempt::Complete(result) = owner
+                            .setns_task_with_pidfd(fd, flags, !shared, |_, mask| {
+                                source.select(mask)
+                            })
+                        else {
+                            panic!("uncontended join")
+                        };
+                        result
+                    };
+                    assert_eq!(
+                        result,
+                        if allowed { Ok(0) } else { Err(Errno(22)) },
+                        "worker={via_worker} pidfd={pidfd} shared={shared} flags={flags:#x}"
+                    );
+                    assert_eq!(
+                        owner.mounts.as_ref().unwrap().id(),
+                        if allowed && mount {
+                            target.mounts.as_ref().unwrap().id()
+                        } else {
+                            original_mount
+                        }
+                    );
+                    assert_eq!(
+                        owner.uts.id(),
+                        if allowed && uts {
+                            target.uts.id()
+                        } else {
+                            original_uts
+                        }
+                    );
+                    let cwd: &[u8] = if allowed && mount { b"/" } else { b"/start" };
+                    assert_eq!(owner.cwd().unwrap(), cwd);
+                    if let Some(peer) = peer {
+                        assert!(owner.shares_context_with(&peer));
+                        assert_eq!(peer.cwd().unwrap(), cwd);
+                        assert_eq!(peer.mounts.as_ref().unwrap().id(), original_mount);
+                        assert_eq!(peer.uts.id(), original_uts);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unshare_pid_in_a_thread_changes_only_the_callers_future_children() {
+        let mut caller = Vfs::default();
+        let peer = caller.clone_with_resources(true, true);
+        let sharing = Sharing {
+            thread_group: true,
+            vm: true,
+            sighand: true,
+        };
+        let initial = caller.pid_ns.id();
+        let (state, result) = complete(caller.task_namespaces().unshare(CLONE_NEWPID, sharing));
+        assert_eq!(result, Ok(0));
+        caller.adopt_task_namespaces(state);
+        assert_eq!(caller.pid_ns.id(), initial);
+        assert_ne!(caller.pid_children.id(), initial);
+        assert_eq!(peer.pid_children.id(), initial);
+        assert!(caller.shares_context_with(&peer));
+        let (state, result) = complete(caller.task_namespaces().unshare(CLONE_NEWUSER, sharing));
+        assert_eq!(result, Err(Errno(22)));
+        assert!(!state.changed());
+    }
+
+    #[test]
     fn shared_fs_rejects_mount_setns_before_detaching_any_context() {
         let mut owner = Vfs::default();
         let mount = owner.mounts.clone().unwrap();
@@ -1070,12 +1165,14 @@ mod tests {
         let (state, result) = complete(
             owner
                 .task_namespaces()
-                .unshare(FILES | FS | CLONE_NEWUTS, true),
+                .unshare(FILES | FS | CLONE_NEWUTS, Sharing::default()),
         );
         assert_eq!(result, Ok(0));
         let admin = state.view.view.borrow().mount_admin().unwrap();
         let lease = admin.enter();
-        let TaskNamespaceAttempt::Waiting(work) = state.unshare(CLONE_NEWNS, true).run() else {
+        let TaskNamespaceAttempt::Waiting(work) =
+            state.unshare(CLONE_NEWNS, Sharing::default()).run()
+        else {
             panic!("busy namespace");
         };
         let state = work.cancel();

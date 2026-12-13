@@ -1233,8 +1233,11 @@ fn namespace_switch_preserves_accepted_sqe_context_and_refreshes_new_submissions
     let actor = l.uring_actor_root().get().unwrap().clone();
     let mut background = d.uring_background(7, &Arc::downgrade(&t)).unwrap();
     assert!(background.progress(&mut m).unwrap());
-    let trames_vfs::TaskNamespaceAttempt::Complete(state, result) =
-        l.vfs.task_namespaces().unshare(0x600, true).run()
+    let trames_vfs::TaskNamespaceAttempt::Complete(state, result) = l
+        .vfs
+        .task_namespaces()
+        .unshare(0x600, Default::default())
+        .run()
     else {
         panic!("uncontended Files/fs");
     };

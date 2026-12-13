@@ -191,6 +191,15 @@ impl Group {
     pub fn permits_birth(&self) -> bool {
         !self.state.lock().unwrap().group.killed()
     }
+    /// Namespace admission needs a predicate, not a retained task snapshot.
+    pub fn has_other_member(&self, pid: u32) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .group
+            .live_members()
+            .any(|(id, _)| id != pid)
+    }
     pub fn members(&self) -> Vec<(u32, Arc<IoTask>)> {
         self.state.lock().unwrap().group.live_members().collect()
     }
