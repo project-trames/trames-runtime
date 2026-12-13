@@ -21,7 +21,7 @@ fn interrupt_all(targets: Vec<InterruptTarget>) {
 #[derive(Default)]
 pub struct Group {
     pub(crate) posix_timers: std::sync::OnceLock<Arc<crate::timers::CpuSchedule>>,
-    pub(crate) cpu_intervals: crate::timers::CpuIntervals,
+    pub(crate) cpu_intervals: crate::timers::CpuIntervals<Mutex<[crate::timers::State; 2]>>,
     job_ids: crate::lifecycle::job::Ids,
     wait_children: std::sync::OnceLock<Weak<crate::children::Children>>,
     image_peak: AtomicUsize,

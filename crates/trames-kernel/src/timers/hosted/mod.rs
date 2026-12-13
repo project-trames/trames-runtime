@@ -100,59 +100,6 @@ fn write_times(
     memory.write_array(address, bytes).map_err(|_| Errno(14))
 }
 
-/// Process-owned ITIMER_VIRTUAL and ITIMER_PROF. Guest CPU accounting currently
-/// attributes all charged execution to user time, so both use the group clock.
-#[derive(Default)]
-pub(crate) struct CpuIntervals {
-    armed: AtomicBool,
-    entries: Mutex<[State; 2]>,
-}
-impl CpuIntervals {
-    pub(crate) fn armed(&self) -> bool {
-        self.armed.load(Ordering::Relaxed)
-    }
-    fn publish(&self, entries: &[State; 2]) {
-        self.armed.store(
-            entries.iter().any(|e| e.deadline.is_some()),
-            Ordering::Relaxed,
-        );
-    }
-    fn call(
-        &self,
-        index: usize,
-        now: impl FnOnce() -> Duration,
-        new: Option<Times>,
-        output: Option<u64>,
-        memory: &mut Output,
-    ) -> Result<u64, Errno> {
-        let mut entries = self.entries.lock().unwrap();
-        let entry = &mut entries[index];
-        let now = now();
-        if let Some(address) = output {
-            let times = entry.read(now, false, Duration::from_micros(1));
-            memory.record(address, &times.encode(true));
-        }
-        if let Some(times) = new {
-            entry
-                .set(Arm::new(times, now, None).map_err(Errno)?)
-                .map_err(Errno)?;
-            self.publish(&entries);
-        }
-        Ok(0)
-    }
-    pub(crate) fn expire(&self, now: Duration) -> [bool; 2] {
-        let mut entries = self.entries.lock().unwrap();
-        let mut expired = [false; 2];
-        for (entry, due) in entries.iter_mut().zip(&mut expired) {
-            *due = entry.deadline.is_some_and(|d| entry.expire(d, now));
-        }
-        if expired.contains(&true) {
-            self.publish(&entries);
-        }
-        expired
-    }
-}
-
 impl Timers {
     pub fn bind(&self, wake: Weak<dyn TimerWake>) {
         *self.wake.lock().unwrap() = Some(wake);
@@ -341,13 +288,13 @@ impl Timers {
                 };
                 if which != 0 {
                     let group = caller.lifecycle();
-                    group.cpu_intervals.call(
-                        (which - 1) as usize,
-                        || group.cpu_time(),
-                        times,
-                        address,
-                        &mut output,
-                    )?;
+                    let prior = group
+                        .cpu_intervals
+                        .update(which, || group.cpu_time(), times, address.is_some())
+                        .map_err(Errno)?;
+                    if let (Some(address), Some(times)) = (address, prior) {
+                        output.record(address, &times.encode(true));
+                    }
                 } else {
                     let id = -(tgid as i32);
                     let index = &self.schedules[1];

@@ -181,6 +181,7 @@ fn transaction() -> Result<(), u32> {
     signal_controls()?;
     descriptor_status()?;
     policy_and_timer()?;
+    interval_expiration()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1425,6 +1426,36 @@ fn policy_and_timer() -> Result<(), u32> {
     out.scalar(0x6ffe, &scheduling::FairAttr::SIZE.to_le_bytes());
     if out.progress(&mut mem).is_err() || mem.stores != 4 || arena::remaining() != before {
         return Err(143);
+    }
+    Ok(())
+}
+
+fn interval_expiration() -> Result<(), u32> {
+    use trames_kernel::timers::{CpuIntervals, State, Times};
+    let before = arena::remaining();
+    let timers = CpuIntervals::<Gate<[State; 2]>>::default();
+    let us = core::time::Duration::from_micros;
+    let input = Times {
+        interval: us(7),
+        value: us(10),
+    };
+    timers.update(1, || us(0), Some(black_box(input)), false)?;
+    if timers.charge(|| us(9)) != [false; 2]
+        || timers.charge(|| us(26)) != [true, false]
+        || timers.charge(|| us(26)) != [false; 2]
+    {
+        return Err(144);
+    }
+    let prior = timers.update(1, || us(26), Some(Times::default()), true)?;
+    if timers.armed()
+        || prior
+            != Some(Times {
+                interval: us(7),
+                value: us(5),
+            })
+        || arena::remaining() != before
+    {
+        return Err(145);
     }
     Ok(())
 }

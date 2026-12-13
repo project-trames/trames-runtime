@@ -8,17 +8,40 @@ use core::{
 
 type Entries<K, V> = BTreeMap<(Duration, K), V>;
 
+/// A truncated hint can request an early recheck, never a late one.
+/// The state under the object lock always owns the exact Duration.
+pub(super) struct Hint(AtomicU64);
+impl Default for Hint {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+impl Hint {
+    pub fn next(&self) -> Option<Duration> {
+        let ns = self.0.load(Ordering::Relaxed);
+        (ns != u64::MAX).then(|| Duration::from_nanos(ns))
+    }
+    pub fn set(&self, first: Option<Duration>) {
+        self.0.store(
+            first.map_or(u64::MAX, |d| {
+                d.as_nanos().min((u64::MAX - 1) as u128) as u64
+            }),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// The atomic is a hint for idle workers. Ownership and removal are always
 /// decided under the queue's object lock. This lock must support allocation.
 pub struct DeadlineQueue<K, V, L: Lock<Entries<K, V>>> {
-    next_ns: AtomicU64,
+    hint: Hint,
     entries: L,
     marker: core::marker::PhantomData<fn(K, V)>,
 }
 impl<K, V, L: Lock<Entries<K, V>>> Default for DeadlineQueue<K, V, L> {
     fn default() -> Self {
         Self {
-            next_ns: AtomicU64::new(u64::MAX),
+            hint: Hint::default(),
             entries: L::from(BTreeMap::new()),
             marker: core::marker::PhantomData,
         }
@@ -26,17 +49,11 @@ impl<K, V, L: Lock<Entries<K, V>>> Default for DeadlineQueue<K, V, L> {
 }
 impl<K: Copy + Ord, V, L: Lock<Entries<K, V>>> DeadlineQueue<K, V, L> {
     pub fn next(&self) -> Option<Duration> {
-        let ns = self.next_ns.load(Ordering::Relaxed);
-        (ns != u64::MAX).then(|| Duration::from_nanos(ns))
+        self.hint.next()
     }
     fn publish(&self, entries: &Entries<K, V>) -> Option<Duration> {
         let first = entries.first_key_value().map(|((d, _), _)| *d);
-        self.next_ns.store(
-            first.map_or(u64::MAX, |d| {
-                d.as_nanos().min((u64::MAX - 1) as u128) as u64
-            }),
-            Ordering::Relaxed,
-        );
+        self.hint.set(first);
         first
     }
     /// Returns true only if a parked worker might need an earlier wake.

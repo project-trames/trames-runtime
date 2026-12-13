@@ -150,19 +150,22 @@ impl IoTask {
         if let Some(schedule) = group.posix_timers.get() {
             schedule.charge(&mut now);
         }
-        if group.cpu_intervals.armed() {
-            for (due, sig) in group.cpu_intervals.expire(now()).into_iter().zip([26, 27]) {
-                if due {
-                    let _ = self.job_signal(
-                        sig,
-                        true,
-                        Info {
-                            code: 128,
-                            ..Info::default()
-                        },
-                        false,
-                    );
-                }
+        for (due, sig) in group
+            .cpu_intervals
+            .charge(&mut now)
+            .into_iter()
+            .zip([26, 27])
+        {
+            if due {
+                let _ = self.job_signal(
+                    sig,
+                    true,
+                    Info {
+                        code: 128,
+                        ..Info::default()
+                    },
+                    false,
+                );
             }
         }
         if let Some(signal) = self
