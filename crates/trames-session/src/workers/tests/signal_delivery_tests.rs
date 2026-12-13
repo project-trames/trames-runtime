@@ -8,6 +8,7 @@ use trames_memory::{
 };
 
 struct Deferred {
+    probe: std::sync::OnceLock<(std::sync::Weak<Delivery>, bool)>,
     wait: Arc<PageWait>,
     page: Arc<SharedPage>,
     identity: u64,
@@ -15,6 +16,7 @@ struct Deferred {
 impl Deferred {
     fn install(memory: &mut Memory, address: u64) -> Arc<Self> {
         let page = Arc::new(Self {
+            probe: Default::default(),
             wait: Arc::default(),
             page: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
             identity: trames_memory::new_backing_identity(),
@@ -33,6 +35,16 @@ impl Deferred {
 }
 impl PageSource for Deferred {
     fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
+        if let Some(delivery) = self.probe.get().and_then(|(owner, _)| owner.upgrade()) {
+            assert!(
+                delivery.available(),
+                "page load entered while delivery state was locked"
+            );
+            assert!(!delivery.ready());
+            if self.probe.get().unwrap().1 {
+                delivery.cancel();
+            }
+        }
         if self.wait.ready() {
             Ok(self.page.clone())
         } else {
@@ -121,6 +133,7 @@ fn interrupted_sleep_retains_its_signal_and_original_remaining_time_through_a_co
         }),
         None,
     );
+    assert!(page.probe.set((Arc::downgrade(&delivery), false)).is_ok());
     assert!(delivery.progress(&mut memory).is_none());
     assert!(!delivery.ready());
     assert!(
@@ -378,6 +391,37 @@ fn cancelling_a_parked_delivery_invalidates_old_snapshots_and_keeps_the_signal_c
     delivery.cancel();
     page.wait.finish();
     assert!(old.progress(&mut memory).is_none());
+    assert!(snapshot.io_signals.dequeue(1 << 34).is_none());
+}
+
+#[test]
+fn cancellation_from_a_page_provider_cannot_restore_retired_signal_delivery() {
+    let snapshot = syscall_snapshot();
+    let mut memory = memory();
+    let page = Deferred::install(&mut memory, 0x2000);
+    let delivery = Delivery::new(
+        35,
+        selected(&snapshot, 17),
+        Action {
+            handler: 0x20000,
+            ..Default::default()
+        },
+        Some(WaitState::Sleep {
+            deadline: Instant::now() + Duration::from_secs(60),
+            remaining: 0x1ff8,
+        }),
+        None,
+    );
+    assert!(page.probe.set((Arc::downgrade(&delivery), true)).is_ok());
+    assert!(delivery.progress(&mut memory).is_none());
+    assert!(!delivery.external());
+    assert!(!delivery.ready());
+    let wake: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+    let signal = trames_shared::IoSignal::new(133, Arc::downgrade(&wake));
+    delivery.bind(&signal);
+    page.wait.finish();
+    assert!(!signal.ready());
+    assert!(delivery.progress(&mut memory).is_none());
     assert!(snapshot.io_signals.dequeue(1 << 34).is_none());
 }
 

@@ -932,5 +932,29 @@ fn sleep_entry() -> Result<(), u32> {
     {
         return Err(111);
     }
+    let mut left = trames_kernel::clock::sleep::Remainder::new(black_box(0x1ff8), request.value)
+        .ok_or(112u32)?;
+    if left.progress(|at, part| {
+        if at == 0x2000 {
+            return Err(Failure::Page(at));
+        }
+        if part != 7u64.to_le_bytes() {
+            return Err(Failure::Error(14));
+        }
+        Ok(())
+    }) != Err(0x2000)
+    {
+        return Err(113);
+    }
+    if left.progress::<()>(|at, part| {
+        if at != 0x2000 || part != [0; 8] {
+            return Err(Failure::Error(14));
+        }
+        Ok(())
+    }) != Ok(4)
+        || arena::remaining() != before
+    {
+        return Err(114);
+    }
     Ok(())
 }

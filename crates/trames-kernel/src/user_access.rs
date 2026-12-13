@@ -67,9 +67,15 @@ impl Cursor {
         address: u64,
         bytes: &[u8],
     ) -> Result<(), Failure<M::Fault>> {
-        self.transfer(address, bytes.len(), |at, range| {
-            memory.store(at, &bytes[range])
-        })
+        self.store_with(address, bytes, |at, part| memory.store(at, part))
+    }
+    pub(crate) fn store_with<F>(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), Failure<F>>,
+    ) -> Result<(), Failure<F>> {
+        self.transfer(address, bytes.len(), |at, range| write(at, &bytes[range]))
     }
 }
 #[cfg(feature = "hosted")]
