@@ -5,7 +5,9 @@ use trames_kernel::{
     process_vm::{Buffer, Import, Span, Transfer},
     user_access::Failure,
 };
-use trames_memory::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
+use trames_memory::{
+    TransferError, TransferProgress, TransferRequest, TransferTarget, TRANSFER_WINDOW,
+};
 
 type Admission = Box<dyn FnOnce() -> Result<Option<TransferTarget>, Errno> + Send + Sync>;
 
@@ -109,8 +111,13 @@ impl Remote {
         loop {
             match &mut self.stage {
                 Stage::Remote(request, part) => {
-                    let Some(result) = request.take() else {
-                        return Ok(None);
+                    let result = match request.progress() {
+                        TransferProgress::Complete(result) => result,
+                        TransferProgress::Pending => return Ok(None),
+                        TransferProgress::Page(wait) => {
+                            *page = Some(wait);
+                            return Ok(None);
+                        }
                     };
                     let bytes = result.map_err(|e| match e {
                         TransferError::Fault if word => Errno(5),
@@ -322,6 +329,73 @@ mod tests {
     struct Wake;
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+
+    #[test]
+    fn process_vm_userfault_wakes_the_original_actor_for_the_remaining_remote_bytes() {
+        let mut local = Memory::default();
+        let mut remote = Memory::default();
+        local.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        remote.map(0x10000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+        remote.write(0x10ffc, b"abcd").unwrap();
+        let report = remote.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        let file = remote.userfaultfd(false);
+        file.initialize().unwrap();
+        let register = file.register(0x11000, PAGE_SIZE).unwrap();
+        assert!(remote.activate_proc_reads());
+        register.result().unwrap().unwrap();
+        for (at, base) in [(0x1000, 0x1200u64), (0x1100, 0x10ffc)] {
+            local.write_array(at, base.to_le_bytes()).unwrap();
+            local.write_array(at + 8, 8u64.to_le_bytes()).unwrap();
+        }
+        let direct = DirectSyscalls::new(trames_vfs::Vfs::default().direct_descriptors());
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let target = remote.transfer_target();
+        let IoAttempt::Blocked(wait) = direct.start_process_vm(
+            270,
+            [2, 0x1000, 1, 0x1100, 1, 0],
+            &mut local,
+            1,
+            &Arc::downgrade(&wake),
+            move || Ok(Some(target)),
+        ) else {
+            panic!("expected remote request")
+        };
+        assert!(remote.activate_proc_reads());
+        assert!(wait.signal.ready());
+        let IoAttempt::Blocked(wait) = direct.resume(wait, &mut local) else {
+            panic!("missing remote page wait")
+        };
+        assert!(!wait.signal.ready());
+        assert!(wait.notification_external());
+        assert!(!report.has_requested_reads());
+        let message = file.read(32).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(message[16..24].try_into().unwrap()),
+            0x11000
+        );
+        remote.write(0x10ffc, b"1234").unwrap();
+        let fill = file
+            .fill(0x11000, Some(vec![9; PAGE_SIZE as usize]), true)
+            .unwrap();
+        assert!(remote.activate_proc_reads());
+        fill.result().unwrap().unwrap();
+        assert!(wait.signal.ready());
+        let IoAttempt::Blocked(wait) = direct.resume(wait, &mut local) else {
+            panic!("missing remote suffix request")
+        };
+        assert!(report.has_requested_reads());
+        assert!(remote.activate_proc_reads());
+        assert!(wait.signal.ready());
+        assert!(matches!(
+            direct.resume(wait, &mut local),
+            IoAttempt::Complete(Ok(8))
+        ));
+        assert_eq!(
+            local.read_array::<8>(0x1200).unwrap(),
+            [97, 98, 99, 100, 9, 9, 9, 9]
+        );
     }
 
     #[test]

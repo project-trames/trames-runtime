@@ -83,7 +83,9 @@ pub mod userfault;
 pub use mm_control::{ControlError, MmControl};
 mod process_transfer;
 mod raw;
-pub use process_transfer::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
+pub use process_transfer::{
+    TransferError, TransferProgress, TransferRequest, TransferTarget, TRANSFER_WINDOW,
+};
 mod read_export;
 pub use read_export::MemoryRead;
 mod proc_maps;

@@ -254,3 +254,120 @@ fn resource_faults_keep_all_ancestor_notifications_and_a_live_deadline() {
     ));
     assert!(ResourcePending::from_io(&std::io::Error::from_raw_os_error(11)).is_none());
 }
+
+#[test]
+fn target_transfer_does_not_report_a_short_copy_for_a_deferred_page() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    for write in [false, true] {
+        let page = Deferred::new();
+        let mut mm = mapping(&page);
+        mm.map(0xf000, PAGE_SIZE, Permissions::RW).unwrap();
+        mm.write(0xfffc, b"abcd").unwrap();
+        let report = mm.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        let signal = IoSignal::new(1, Arc::downgrade(&wake));
+        let request = mm
+            .transfer_target()
+            .submit(0xfffc, write, b"EFGHIJKL".to_vec(), signal.clone())
+            .unwrap();
+        assert!(mm.activate_proc_reads());
+        assert!(signal.ready());
+        assert!(
+            !request.ready(),
+            "deferred remote page completed a four-byte prefix"
+        );
+        assert!(!report.has_requested_reads());
+        assert!(request.take().is_none());
+        signal.reset();
+        let TransferProgress::Page(wait) = request.progress() else {
+            panic!("missing target dependency")
+        };
+        let _subscriptions = wait.subscribe(&signal);
+        assert!(!wait.ready());
+        assert!(matches!(request.progress(), TransferProgress::Page(_)));
+        assert!(!report.has_requested_reads());
+        mm.write(0xfffc, b"1234").unwrap();
+        page.complete(Ok(Arc::new(SharedPage::new([7; PAGE_SIZE as usize]))));
+        assert!(signal.ready() && wait.ready());
+        signal.reset();
+        assert!(matches!(request.progress(), TransferProgress::Pending));
+        assert!(report.has_requested_reads());
+        assert!(matches!(request.progress(), TransferProgress::Pending));
+        assert!(mm.activate_proc_reads());
+        assert!(signal.ready() && request.ready());
+        let TransferProgress::Complete(Ok(bytes)) = request.progress() else {
+            panic!("missing transfer result")
+        };
+        if write {
+            assert_eq!(mm.read_array::<8>(0xfffc).unwrap(), *b"1234IJKL");
+            assert_eq!(bytes, b"EFGHIJKL");
+        } else {
+            assert_eq!(bytes, [97, 98, 99, 100, 7, 7, 7, 7]);
+        }
+        assert!(!report.has_requested_reads());
+        assert!(request.take().is_none());
+    }
+}
+
+#[test]
+fn target_transfer_retires_or_cancels_without_requiring_page_completion() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    for (offset, cancel, early) in [
+        (0, false, false),
+        (4, false, false),
+        (4, false, true),
+        (4, true, false),
+    ] {
+        let page = Deferred::new();
+        let mut mm = mapping(&page);
+        mm.map(0xf000, PAGE_SIZE, Permissions::RW).unwrap();
+        let report = mm.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        let signal = IoSignal::new(1, Arc::downgrade(&wake));
+        let request = mm
+            .transfer_target()
+            .submit(0x10000 - offset, true, b"ABCDEFGH".to_vec(), signal.clone())
+            .unwrap();
+        assert!(mm.activate_proc_reads());
+        signal.reset();
+        if early {
+            mm.retire_memory_report();
+        }
+        if !early {
+            let TransferProgress::Page(wait) = request.progress() else {
+                panic!("expected target page wait")
+            };
+            let subscriptions = wait.subscribe(&signal);
+            assert!(!wait.ready());
+            if cancel {
+                drop(subscriptions);
+                drop(request);
+                page.complete(Ok(Arc::new(SharedPage::new([7; PAGE_SIZE as usize]))));
+                assert!(!signal.ready());
+                assert!(!report.has_requested_reads());
+                assert_eq!(mm.read_array::<4>(0x10000).unwrap(), [7; 4]);
+                continue;
+            }
+            mm.retire_memory_report();
+            assert!(signal.ready() && wait.ready());
+        }
+        assert!(!page.wait.ready());
+        let TransferProgress::Complete(result) = request.progress() else {
+            panic!("retirement did not release transfer")
+        };
+        if offset == 0 {
+            assert_eq!(result, Err(TransferError::Retired));
+        } else {
+            assert_eq!(result, Ok(b"ABCD".to_vec()));
+        }
+        assert!(!report.has_requested_reads());
+    }
+}

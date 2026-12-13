@@ -27,7 +27,13 @@ enum TransferMode {
     Forced,
 }
 enum TransferState {
-    Queued(Vec<u8>),
+    Queued(Vec<u8>, usize),
+    Waiting {
+        data: Vec<u8>,
+        done: usize,
+        report: MemoryReport,
+        wait: Arc<PageWait>,
+    },
     Completed(Result<Vec<u8>, TransferError>),
     Consumed,
 }
@@ -37,7 +43,56 @@ pub enum TransferError {
     Fault,
     Unavailable,
 }
-pub(super) type Transfers = Mutex<Vec<Weak<TransferRequest>>>;
+#[derive(Default)]
+pub(super) struct Transfers {
+    queued: Mutex<Vec<Weak<TransferRequest>>>,
+    // Only an actual target page wait needs a retirement subscription.
+    retired: std::sync::OnceLock<Arc<Readiness>>,
+}
+
+struct TargetPage {
+    report: MemoryReport,
+    page: Arc<PageWait>,
+}
+impl trames_shared::ResourceWait for TargetPage {
+    fn ready(&self) -> bool {
+        !self.report.alive() || self.page.ready()
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+        let mut subscriptions = self.page.subscribe(signal);
+        subscriptions.push(
+            self.report
+                .0
+                .transfers
+                .get()
+                .unwrap()
+                .retired
+                .get_or_init(Default::default)
+                .subscribe(signal),
+        );
+        subscriptions
+    }
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.page.deadline()
+    }
+}
+
+/// Only the original caller drives a suspended cross-mm request. The target
+/// owner serves runnable transfers and never scans parked requests.
+pub enum TransferProgress {
+    Pending,
+    Page(Arc<PageWait>),
+    Complete(Result<Vec<u8>, TransferError>),
+}
+
+fn prefix(mut data: Vec<u8>, done: usize, error: TransferError) -> Result<Vec<u8>, TransferError> {
+    if done == 0 {
+        Err(error)
+    } else {
+        data.truncate(done);
+        Ok(data)
+    }
+}
 
 impl Memory {
     pub fn transfer_target(&self) -> TransferTarget {
@@ -226,7 +281,7 @@ impl TransferTarget {
             address,
             write,
             mode,
-            state: Mutex::new(TransferState::Queued(data)),
+            state: Mutex::new(TransferState::Queued(data, 0)),
             signal,
             ready: Arc::default(),
             completion,
@@ -237,6 +292,7 @@ impl TransferTarget {
                 .0
                 .transfers
                 .get_or_init(Default::default)
+                .queued
                 .lock()
                 .unwrap();
             if !self.report.alive() {
@@ -250,7 +306,7 @@ impl TransferTarget {
 }
 impl Drop for TransferRequest {
     fn drop(&mut self) {
-        if let (TransferState::Queued(_), Some(finish)) =
+        if let (TransferState::Queued(..), Some(finish)) =
             (self.state.get_mut().unwrap(), &self.completion)
         {
             finish(None);
@@ -278,11 +334,57 @@ impl TransferRequest {
             None
         }
     }
-    fn finish(&self, memory: Option<&mut Memory>) {
+    /// A page-ready notification can race retirement of the original image.
+    /// Recheck under its queue transaction before handing the suffix back.
+    pub fn progress(self: &Arc<Self>) -> TransferProgress {
+        let (report, wait) = {
+            let mut state = self.state.lock().unwrap();
+            match &*state {
+                TransferState::Waiting { report, wait, .. } => (report.clone(), wait.clone()),
+                TransferState::Completed(_) => {
+                    let TransferState::Completed(result) =
+                        std::mem::replace(&mut *state, TransferState::Consumed)
+                    else {
+                        unreachable!()
+                    };
+                    return TransferProgress::Complete(result);
+                }
+                _ => return TransferProgress::Pending,
+            }
+        };
+        // Providers can re-enter their own resource graph. Query outside locks.
+        if !wait.ready() {
+            return TransferProgress::Page(wait);
+        }
+        let mut queue = report.0.transfers.get().unwrap().queued.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if !matches!(&*state,TransferState::Waiting{wait:current,..} if Arc::ptr_eq(current,&wait))
+        {
+            return TransferProgress::Pending;
+        }
+        let TransferState::Waiting { data, done, .. } =
+            std::mem::replace(&mut *state, TransferState::Consumed)
+        else {
+            unreachable!()
+        };
+        if !report.alive() {
+            drop(state);
+            drop(queue);
+            return TransferProgress::Complete(prefix(data, done, TransferError::Retired));
+        }
+        *state = TransferState::Queued(data, done);
+        queue.push(Arc::downgrade(self));
+        drop(state);
+        drop(queue);
+        report.wake_reads();
+        TransferProgress::Pending
+    }
+
+    fn finish(&self, report: &MemoryReport, memory: Option<&mut Memory>) {
         // A spurious caller wake can check completion while this owner's
         // guest file or memory access runs. Keep the result lock out of I/O.
         let queued = std::mem::replace(&mut *self.state.lock().unwrap(), TransferState::Consumed);
-        let TransferState::Queued(mut data) = queued else {
+        let TransferState::Queued(mut data, mut done) = queued else {
             unreachable!()
         };
         let result = if let Some(memory) = memory {
@@ -304,7 +406,7 @@ impl TransferRequest {
                     .map(|b| b.to_vec())
                     .map_err(|_| TransferError::Fault)
             } else {
-                let mut done = 0;
+                let mut failure = TransferError::Fault;
                 while done < data.len() {
                     let Some(address) = self.address.checked_add(done as u64) else {
                         break;
@@ -317,20 +419,44 @@ impl TransferRequest {
                     } else {
                         memory.read(address, &mut data[done..end])
                     };
-                    if result.is_err() {
-                        break;
+                    match result {
+                        Ok(()) => done = end,
+                        Err(MemoryError::Pending(fault)) => {
+                            // Establish the retirement source before exposing the
+                            // wait. The queue transaction pairs with retirement,
+                            // even when the owner left while memory was accessed.
+                            let transfers = report.0.transfers.get().unwrap();
+                            transfers.retired.get_or_init(Default::default);
+                            let live = {
+                                let _queue = transfers.queued.lock().unwrap();
+                                report.alive()
+                            };
+                            if !live {
+                                failure = TransferError::Retired;
+                                break;
+                            }
+                            let wait = PageWait::resource(Arc::new(TargetPage {
+                                report: report.clone(),
+                                page: fault.wait,
+                            }));
+                            *self.state.lock().unwrap() = TransferState::Waiting {
+                                data,
+                                done,
+                                report: report.clone(),
+                                wait,
+                            };
+                            if let Some(signal) = &self.signal {
+                                signal.notify();
+                            }
+                            return;
+                        }
+                        Err(_) => break,
                     }
-                    done = end;
                 }
-                data.truncate(done);
-                if done == 0 {
-                    Err(TransferError::Fault)
-                } else {
-                    Ok(data)
-                }
+                prefix(data, done, failure)
             }
         } else {
-            Err(TransferError::Retired)
+            prefix(data, done, TransferError::Retired)
         };
         if let Some(finish) = &self.completion {
             finish(result.as_ref().ok().map(Vec::len));
@@ -347,13 +473,18 @@ impl MemoryReport {
         self.0
             .transfers
             .get()
-            .is_some_and(|queue| !queue.lock().unwrap().is_empty())
+            .is_some_and(|queue| !queue.queued.lock().unwrap().is_empty())
     }
     pub(super) fn finish_transfers(&self, mut memory: Option<&mut Memory>) {
         if let Some(queue) = self.0.transfers.get() {
-            let batch = std::mem::take(&mut *queue.lock().unwrap());
+            let batch = std::mem::take(&mut *queue.queued.lock().unwrap());
+            if memory.is_none() {
+                if let Some(retired) = queue.retired.get() {
+                    retired.notify_atomic();
+                }
+            }
             for request in batch.into_iter().filter_map(|r| r.upgrade()) {
-                request.finish(memory.as_deref_mut());
+                request.finish(self, memory.as_deref_mut());
             }
         }
     }
