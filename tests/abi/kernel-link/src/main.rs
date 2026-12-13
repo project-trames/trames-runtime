@@ -20,8 +20,9 @@ use trames_kernel::{
     identity::Ids,
     net::channel::Channel,
     sync::{
+        guest::{Local as GuestLocks, Preemption, SingleCpu, SpinLock},
         mutex::{Mutex, Park, Wake},
-        Lock, ShortLocks,
+        Lock,
     },
 };
 
@@ -61,7 +62,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 // Single-threaded harness only. A conflicting borrow is a test failure.
 // Never use this gate as a preemption or inter-vCPU primitive.
-struct Local;
+type Local = GuestLocks<BootCpu>;
 struct Gate<T>(RefCell<T>);
 impl<T> From<T> for Gate<T> {
     fn from(value: T) -> Self {
@@ -73,12 +74,19 @@ impl<T> Lock<T> for Gate<T> {
         self.0.borrow_mut()
     }
 }
-impl ShortLocks for Local {
-    type Gate<T> = Gate<T>;
+// This probe has one execution slot and no asynchronous interrupt handler.
+struct BootCpu;
+static PREEMPT: Preemption = Preemption::new();
+impl SingleCpu for BootCpu {
+    fn preemption() -> &'static Preemption {
+        &PREEMPT
+    }
 }
+#[derive(Clone)]
 struct WakeCount(Arc<AtomicUsize>);
 impl Wake for WakeCount {
     fn wake(&self) {
+        assert!(!PREEMPT.disabled());
         self.0.fetch_add(1, Relaxed);
     }
 }
@@ -111,7 +119,9 @@ fn transaction() -> Result<(), u32> {
     if written != bytes.len() {
         return Err(11);
     }
-    let lock = Arc::new(Mutex::<Local, WakeCount>::default());
+    short_gates()?;
+    local_completion()?;
+    let lock = Arc::<Mutex<Local, WakeCount>>::default();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wait = lock
         .enter(
@@ -127,7 +137,7 @@ fn transaction() -> Result<(), u32> {
         )
         .ok()
         .unwrap();
-    if wakes.load(Relaxed) != 1 {
+    if PREEMPT.disabled() || wakes.load(Relaxed) != 1 {
         return Err(12);
     }
     let side = files[&rx];
@@ -538,6 +548,7 @@ fn signals() -> Result<(), u32> {
     let slot = trames_kernel::signal::FrameSlot::<Local, u64>::default();
     slot.park(alloc::boxed::Box::new(black_box(7)));
     if slot.resume(|entry| {
+        assert!(!PREEMPT.disabled());
         *entry += 1;
         (*entry, true)
     }) != Some(8)
@@ -691,14 +702,14 @@ fn tls() -> Result<(), u32> {
     Ok(())
 }
 
-impl trames_kernel::futex::queue::Platform for Local {
+impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
     type Mutex<T> = Gate<T>;
 }
 
 fn futex_delivery() -> Result<(), u32> {
     use trames_kernel::futex::queue::Table;
-    let table: Arc<Table<Local>> = Arc::default();
+    let table: Arc<Table<BootCpu>> = Arc::default();
     let target = Arc::new(black_box(71));
     let key = (0, 2, 0x4000);
     let mut waits = Vec::new();
@@ -909,6 +920,63 @@ fn futex_delivery() -> Result<(), u32> {
     };
     if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
         return Err(108);
+    }
+    Ok(())
+}
+
+fn local_completion() -> Result<(), u32> {
+    use trames_kernel::completion::{CompletionFor, Local as Queue};
+    let done = CompletionFor::<Queue<Local, WakeCount>, ()>::default();
+    let target = WakeCount(Arc::new(AtomicUsize::new(0)));
+    let sleeping = done.listen(&target).unwrap();
+    let cancelled = done.listen(&target).unwrap();
+    let early = done.listen(&target).unwrap();
+    let before = arena::remaining();
+    if sleeping.commit_park() != Park::Sleep || cancelled.commit_park() != Park::Sleep {
+        return Err(208);
+    }
+    drop(cancelled);
+    done.finish();
+    done.finish();
+    if target.0.load(Relaxed) != 1
+        || early.commit_park() != Park::Ready
+        || done.listen(&target).is_some()
+        || PREEMPT.disabled()
+        || arena::remaining() != before
+    {
+        return Err(209);
+    }
+    Ok(())
+}
+
+fn short_gates() -> Result<(), u32> {
+    let before = arena::remaining();
+    let original = SpinLock::new(black_box(10));
+    let nested = SpinLock::new(black_box(2));
+    let peer = Preemption::new();
+    {
+        let mut owner = original.try_lock(&PREEMPT, 0).unwrap();
+        PREEMPT.request();
+        let inner = nested.try_lock(&PREEMPT, 0).unwrap();
+        *owner += *inner;
+        if PREEMPT.take_request()
+            || original.try_lock(&peer, black_box(16)).is_some()
+            || peer.disabled()
+        {
+            return Err(205);
+        }
+        drop(inner);
+        if !PREEMPT.disabled() || PREEMPT.take_request() {
+            return Err(206);
+        }
+    }
+    if PREEMPT.disabled()
+        || !PREEMPT.take_request()
+        || PREEMPT.take_request()
+        || *original.try_lock(&peer, 0).unwrap() != 12
+        || before != arena::remaining()
+    {
+        return Err(207);
     }
     Ok(())
 }
@@ -1708,6 +1776,7 @@ fn cpu_sleep_wake() -> Result<(), u32> {
     wait.expire(ns(4), |_| calls += 1);
     wait.bind(&last);
     wait.expire(black_box(ns(5)), |target| {
+        assert!(!PREEMPT.disabled());
         if Arc::ptr_eq(target, &last) && wait.ready() {
             calls += 1;
         }
