@@ -4064,3 +4064,64 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
     assert_eq!(attempt(trames_vfs::CLONE_NEWPID), Ok(0));
     assert_ne!(vfs.pid_namespace().id(), vfs.pid_children_namespace().id());
 }
+
+#[test]
+fn futex_pi_fast_acquire_and_unlock_retire_in_place_without_a_sleep() {
+    use trames_memory::CpuMemory;
+    let control = Arc::new(Control::new(100));
+    let epoch = crate::run_queue::Epoch::unpreempted(control.clone());
+    let mut memory = Memory::default();
+    memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut item = work(22, &[0xd4000001], 0, control);
+    item.memory = None;
+    item.syscalls = Some(syscall_snapshot());
+    let mut job = crate::run_queue::Job::new(item, 1, 0, None);
+    for (op, address, result, word) in [
+        (134, 0x2000, 0, 22),
+        (135, 0x2000, 0, 0),
+        (136, 0x2000, 0, 22),
+        (135, 0x2000, 0, 0),
+        (130, 0x2000, -38, 0),
+        (130, 0x2001, -22, 0),
+    ] {
+        job.work.cpu.set_x(8, 98);
+        job.work.cpu.set_x(0, address);
+        job.work.cpu.set_x(1, op);
+        let step = crate::syscall_dispatch::execute(
+            &mut job,
+            &mut memory,
+            Some(&epoch),
+            0,
+            false,
+            SliceOutcome::Syscall { instructions: 0 },
+        );
+        assert_eq!(step.syscalls, 1);
+        assert!(step.parked.is_none() && step.outcome.is_none(), "op={op}");
+        assert_eq!(job.work.cpu.x(0) as i64, result, "op={op}");
+        assert_eq!(
+            memory.read_array::<4>(0x2000).unwrap(),
+            u32::to_le_bytes(word)
+        );
+    }
+}
+
+#[test]
+fn resident_futex_calls_without_an_epoch_do_not_enqueue_waiters() {
+    let snapshot = syscall_snapshot();
+    let mut memory = Memory::default();
+    memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    for (nr, op) in [(98, 128), (98, 134), (98, 137), (449, 1), (455, 0)] {
+        let mut cpu = Cpu::new(0x1004, 0);
+        cpu.set_x(8, nr);
+        cpu.set_x(0, 0x2000);
+        cpu.set_x(1, op);
+        assert_eq!(snapshot.invoke(&cpu, &mut memory), None);
+    }
+    assert_eq!(
+        snapshot
+            .futex
+            .table
+            .wake((0, snapshot.futex.vm, 0x2000), 1, u32::MAX),
+        0
+    );
+}

@@ -425,26 +425,6 @@ fn futex_wait_time(
     Ok((request, deadline))
 }
 
-pub(super) fn wait_word(
-    table: &crate::futex::Futexes,
-    memory: &impl CpuMemory,
-    (vm, pid): (u64, u32),
-    a: [u64; 6],
-    started: Instant,
-    monotonic: &trames_shared::monotonic::Monotonic,
-    target: Option<std::sync::Weak<dyn crate::futex::Wake>>,
-) -> Result<(Arc<crate::futex::Wait>, Option<crate::futex::Deadline>), Errno> {
-    match crate::futex_entry::Call::new(98, a)
-        .legacy_wait(table, memory, (vm, pid), started, monotonic, target)
-        .map_err(crate::futex_entry::Error::errno)?
-    {
-        crate::futex_entry::Ready::Wait(crate::run_queue::WaitState::Futex { wait, deadline }) => {
-            Ok((wait, deadline))
-        }
-        _ => unreachable!("legacy wait"),
-    }
-}
-
 pub(super) fn futex_key(
     memory: &impl CpuMemory,
     vm: u64,
@@ -459,40 +439,7 @@ pub(super) fn futex_key(
         || Errno(14),
     )
 }
-// Resident legacy/conformance entry points share the production ABI parser.
-pub(super) fn futex2_wait(
-    table: &crate::futex::Futexes,
-    memory: &impl CpuMemory,
-    caller: (u64, u32),
-    number: u32,
-    args: [u64; 6],
-    started: Instant,
-    target: Option<std::sync::Weak<dyn crate::futex::Wake>>,
-) -> Result<crate::run_queue::WaitState, Errno> {
-    match crate::futex_entry::Call::new(number, args)
-        .progress(table, memory, caller, started, target)
-        .map_err(crate::futex_entry::Error::errno)?
-    {
-        crate::futex_entry::Ready::Wait(wait) => Ok(wait),
-        _ => unreachable!("futex2 wait"),
-    }
-}
-pub(super) fn futex2_queue(
-    table: &crate::futex::Futexes,
-    memory: &impl CpuMemory,
-    vm: u64,
-    number: u32,
-    args: [u64; 6],
-) -> Result<crate::futex::Effect, Errno> {
-    match crate::futex_entry::Call::new(number, args)
-        .progress(table, memory, (vm, 0), Instant::now(), None)
-        .map_err(crate::futex_entry::Error::errno)?
-    {
-        crate::futex_entry::Ready::Queue(effect) => Ok(effect),
-        _ => unreachable!("futex2 queue operation"),
-    }
-}
-/// One ABI/validation implementation for owner and worker queue operations.
+#[cfg(all(test, trames_interpreter_conformance))]
 pub(super) fn futex_queue(
     table: &crate::futex::Futexes,
     memory: &mut impl CpuMemory,
@@ -917,71 +864,6 @@ impl Snapshot {
             .map(|(fault, _)| fault)
             .map_err(|(error, _)| error)
     }
-    fn futex_wait<C: Cpu>(&self, cpu: &C) -> bool {
-        matches!(crate::profile::number(cpu), 449 | 455)
-            || crate::profile::number(cpu) == 98
-                && matches!(crate::profile::argument(cpu, 1) & 127, 0 | 9 | 6)
-    }
-    pub fn wait<C: Cpu>(
-        &self,
-        cpu: &C,
-        memory: &mut impl CpuMemory,
-        pid: u32,
-        epoch: &crate::run_queue::Epoch<C>,
-    ) -> Option<Result<crate::run_queue::WaitState, Errno>> {
-        if !self.futex_wait(cpu) {
-            return None;
-        }
-        if matches!(crate::profile::number(cpu), 449 | 455) {
-            return Some(futex2_wait(
-                &self.futex.table,
-                memory,
-                (self.futex.vm, pid),
-                crate::profile::number(cpu),
-                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-                self.started,
-                Some(epoch.futex_target()),
-            ));
-        }
-        Some((|| {
-            let args = std::array::from_fn(|i| crate::profile::argument(cpu, i));
-            if args[1] & 127 == 6 {
-                return match crate::futex_entry::Call::new(98, args)
-                    .pi(
-                        &self.futex.table,
-                        memory,
-                        (self.futex.vm, pid, self.task_ids.tid),
-                        Some(epoch.futex_target()),
-                    )
-                    .map_err(crate::futex_entry::Error::errno)?
-                {
-                    crate::futex_entry::Ready::Wait(wait) => Ok(wait),
-                    crate::futex_entry::Ready::Queue(_) => Ok(crate::run_queue::WaitState::Sleep {
-                        deadline: Instant::now(),
-                        remaining: 0,
-                    }),
-                };
-            }
-            let (wait, deadline) = wait_word(
-                &self.futex.table,
-                memory,
-                (self.futex.vm, pid),
-                args,
-                self.started,
-                self.direct.monotonic(),
-                Some(epoch.futex_target()),
-            )?;
-            Ok(crate::run_queue::WaitState::Futex { wait, deadline })
-        })())
-    }
-    fn futex_queue<C: Cpu>(&self, cpu: &C) -> bool {
-        matches!(crate::profile::number(cpu), 454 | 456)
-            || crate::profile::number(cpu) == 98
-                && matches!(
-                    crate::profile::argument(cpu, 1) & 127,
-                    1 | 10 | 3 | 4 | 5 | 7 | 8
-                )
-    }
     pub fn event_entry<C: Cpu>(&self, cpu: &C) -> Option<crate::process::seccomp::EntryDecision> {
         (self.seccomp.mode() != 0 && trames_linux::event_wait(crate::profile::number(cpu)))
             .then(|| self.seccomp.entry_cpu(cpu))
@@ -1131,7 +1013,7 @@ impl Snapshot {
         // futex/epoll checkpoint. Ordinary unfiltered calls keep the old path.
         if !matches!(
             crate::profile::number(cpu),
-            25 | 92 | 219 | 98..=101 | 113..=115 | 117 | 124 | 139 | 154..=157 | 163 | 164 | 261 | 166 | 168 | 169 | 172..=179 | 270 | 271 | 278 | 293
+            25 | 92 | 219 | 99..=101 | 113..=115 | 117 | 124 | 139 | 154..=157 | 163 | 164 | 261 | 166 | 168 | 169 | 172..=179 | 270 | 271 | 278 | 293
         ) && !(crate::profile::number(cpu) == 29
             && trames_vfs::DescriptorControl::status_ioctl_request(
                 crate::profile::argument(cpu, 1) as u32,
@@ -1148,8 +1030,7 @@ impl Snapshot {
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             )
             && !self.direct.supports_path_query(crate::profile::number(cpu))
-            && !self.futex_queue(cpu)
-            && !self.futex_wait(cpu)
+            && !trames_kernel::futex::entry::handles(crate::profile::number(cpu))
             && !self.unknown_entry(cpu)
         {
             return false;
@@ -1350,49 +1231,31 @@ impl Snapshot {
                 memory,
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             ),
-            number @ (454 | 456) => futex2_queue(
-                &self.futex.table,
-                memory,
-                self.futex.vm,
-                number,
-                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-            )
-            .map(|effect| {
-                self.futex.record(&effect, number == 456);
-                effect.total()
-            }),
-            // Every non-wait futex command shares the canonical validation and
-            // terminal unsupported result; unknown operations are not owner work.
-            98 if matches!(crate::profile::argument(cpu, 1) & 127, 7 | 8) => (|| {
-                let args = std::array::from_fn(|i| crate::profile::argument(cpu, i));
-                let mut call = crate::futex_entry::Call::new(98, args);
-                let crate::futex_entry::Ready::Queue(effect) = call
-                    .pi(
-                        &self.futex.table,
-                        memory,
-                        (self.futex.vm, self.io_signals.tid(), self.task_ids.tid),
-                        None,
-                    )
-                    .map_err(crate::futex_entry::Error::errno)?
-                else {
-                    unreachable!("nonblocking PI command")
-                };
-                self.futex.record(&effect, false);
-                Ok(call.result(&effect))
-            })(),
-            98 if !self.futex_wait(cpu) => futex_queue(
-                &self.futex.table,
-                memory,
-                self.futex.vm,
-                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-            )
-            .map(|effect| {
-                self.futex.record(
-                    &effect,
-                    matches!(crate::profile::argument(cpu, 1) & 127, 3 | 4),
-                );
-                effect.total()
-            }),
+            number if trames_kernel::futex::entry::handles(number) => {
+                // A resident caller without an execution epoch can only
+                // complete queue operations. Never register an orphan wait.
+                let mut call =
+                    crate::futex_entry::Call::new(number, crate::profile::arguments(cpu));
+                if call.is_wait() {
+                    return None;
+                }
+                call.run(
+                    &self.futex.table,
+                    memory,
+                    (self.futex.vm, self.io_signals.tid(), self.task_ids.tid),
+                    self.started,
+                    self.direct.monotonic(),
+                    || None,
+                )
+                .map_err(crate::futex_entry::Error::errno)
+                .map(|ready| {
+                    let crate::futex_entry::Ready::Queue(effect) = ready else {
+                        unreachable!("queue-only entry")
+                    };
+                    self.futex.record(&effect, call.requeues());
+                    call.result(&effect)
+                })
+            }
             25 if matches!(crate::profile::argument(cpu, 1), 1..=4) => {
                 let result = if crate::profile::argument(cpu, 1) == 4 {
                     if let Some(value) = self

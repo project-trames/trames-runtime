@@ -277,14 +277,7 @@ fn execute_user<C: Cpu>(
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
         if matches!(job.pending_entry.as_deref(), Some(PendingEntry::Futex(_)))
-            || match crate::profile::number(&work.cpu) {
-                449 | 454..=456 => true,
-                98 => trames_kernel::futex::entry::legacy::accepts(
-                    98,
-                    crate::profile::argument(&work.cpu, 1),
-                ),
-                _ => false,
-            }
+            || trames_kernel::futex::entry::handles(crate::profile::number(&work.cpu))
         {
             if let (Some(snapshot), Some(epoch)) = (work.syscalls.as_ref(), epoch) {
                 // The normal resident entry stays on the stack. Only a real
@@ -293,7 +286,7 @@ fn execute_user<C: Cpu>(
                     || {
                         crate::futex_entry::Call::new(
                             crate::profile::number(&work.cpu),
-                            std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                            crate::profile::arguments(&work.cpu),
                         )
                     },
                     |call| match *call {
@@ -307,7 +300,7 @@ fn execute_user<C: Cpu>(
                     (snapshot.futex.vm, work.pid, snapshot.task_ids.tid),
                     snapshot.started,
                     snapshot.direct.monotonic(),
-                    || epoch.futex_target(),
+                    || Some(epoch.futex_target()),
                 ) {
                     Ok(crate::futex_entry::Ready::Wait(wait)) => {
                         syscalls += 1;
@@ -1679,23 +1672,6 @@ fn execute_user<C: Cpu>(
                     }
                     yielded = true;
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                }
-                if let Some(result) = snapshot.wait(&work.cpu, &mut *memory, work.pid, epoch) {
-                    if let Some(began) = began {
-                        syscall_time += began.elapsed();
-                    }
-                    syscalls += 1;
-                    match result {
-                        Ok(waiting) => {
-                            parked = Some(waiting);
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        Err(error) => {
-                            work.trace
-                                .finish(&mut work.cpu, 0u64.wrapping_sub(error.0 as u64));
-                            break 'entry None;
-                        }
-                    }
                 }
             }
             if let Some(epoch) = &epoch {

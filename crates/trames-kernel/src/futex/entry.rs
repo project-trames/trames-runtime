@@ -26,6 +26,12 @@ pub trait Access {
     fn shared_key(&self, address: u64) -> Result<Option<Key>, Failure<Self::Fault>>;
 }
 
+/// Normalized ABI numbers. Even unsupported legacy operations need the
+/// same address/flag validation before returning their terminal errno.
+pub fn handles(number: u32) -> bool {
+    matches!(number, 98 | 449 | 454..=456)
+}
+
 pub enum Ready<P: Platform, D> {
     Wait(Arc<Wait<P>>, Option<D>),
     Queue(Selection<P>),

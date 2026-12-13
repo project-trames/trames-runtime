@@ -125,6 +125,9 @@ impl Call {
     pub fn new(number: u32, args: [u64; 6]) -> Self {
         Self(entry::Call::new(number, args))
     }
+    pub fn is_wait(&self) -> bool {
+        self.0.is_wait()
+    }
     pub fn requeues(&self) -> bool {
         self.0.requeues()
     }
@@ -169,23 +172,17 @@ impl Call {
         identity: (u64, u32, u32),
         started: Instant,
         monotonic: &trames_shared::monotonic::Monotonic,
-        target: impl FnOnce() -> Weak<dyn futex::Wake>,
+        target: impl FnOnce() -> Option<Weak<dyn futex::Wake>>,
     ) -> Result<Ready, Error> {
+        let target = if self.is_wait() { target() } else { None };
         if self.0.is_pi() {
-            return self.pi(table, memory, identity, self.0.is_wait().then(target));
+            return self.pi(table, memory, identity, target);
         }
         let caller = (identity.0, identity.1);
         if !self.0.is_legacy() {
-            return self.progress(
-                table,
-                memory,
-                caller,
-                started,
-                self.0.is_wait().then(target),
-            );
-        }
-        if self.0.is_wait() {
-            self.legacy_wait(table, memory, caller, started, monotonic, Some(target()))
+            self.progress(table, memory, caller, started, target)
+        } else if self.is_wait() {
+            self.legacy_wait(table, memory, caller, started, monotonic, target)
         } else {
             self.legacy_queue(table, memory, caller.0)
         }

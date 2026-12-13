@@ -27,10 +27,6 @@ pub trait Modify: Checked {
     fn update(&mut self, address: u64, operation: Update) -> Result<u32, Failure<Self::Fault>>;
 }
 
-pub fn accepts(number: u32, op: u64) -> bool {
-    number == 98 && matches!(op & 127, 0 | 1 | 3..=10)
-}
-
 pub fn parameters<M: Checked>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, Failure<M::Fault>> {
     if a[0] & 3 != 0 || a[1] & !0x1ff != 0 {
         return Err(Error(22));

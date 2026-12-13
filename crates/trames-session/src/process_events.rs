@@ -546,59 +546,34 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
     ) -> Result<Option<u64>, Errno> {
         match number {
-            449 | 455 => {
-                let wait = crate::worker_syscalls::futex2_wait(
-                    &self.futexes,
-                    &p.memory,
-                    (p.vm_id, pid),
-                    number,
-                    a,
-                    self.started,
-                    None,
-                )?;
-                let crate::run_queue::WaitState::Futex { wait, deadline } = wait else {
-                    unreachable!()
-                };
-                p.state = State::Futex { wait, deadline };
-                Ok(None)
-            }
-            454 | 456 => {
-                let effect = crate::worker_syscalls::futex2_queue(
-                    &self.futexes,
-                    &p.memory,
-                    p.vm_id,
-                    number,
-                    a,
-                )?;
-                if effect.woken != 0 {
-                    self.resume_futex_ready();
-                }
-                Ok(Some(effect.total()))
-            }
-            98 => {
-                if matches!(a[1] & 127, 0 | 9) {
-                    let (wait, deadline) = crate::worker_syscalls::wait_word(
-                        &self.futexes,
-                        &p.memory,
-                        (p.vm_id, pid),
-                        a,
-                        self.started,
-                        &Default::default(),
-                        None,
-                    )?;
-                    p.state = State::Futex { wait, deadline };
-                    Ok(None)
-                } else {
-                    let effect = crate::worker_syscalls::futex_queue(
+            number if trames_kernel::futex::entry::handles(number) => {
+                let mut call = crate::futex_entry::Call::new(number, a);
+                let identity = (p.vm_id, pid, p.linux.vfs.visible_pid(pid));
+                match call
+                    .run(
                         &self.futexes,
                         &mut p.memory,
-                        p.vm_id,
-                        a,
-                    )?;
-                    if effect.woken != 0 {
-                        self.resume_futex_ready();
+                        identity,
+                        self.started,
+                        &p.linux.vfs.monotonic,
+                        || None,
+                    )
+                    .map_err(crate::futex_entry::Error::errno)?
+                {
+                    crate::futex_entry::Ready::Wait(crate::run_queue::WaitState::Futex {
+                        wait,
+                        deadline,
+                    }) => {
+                        p.state = State::Futex { wait, deadline };
+                        Ok(None)
                     }
-                    Ok(Some(effect.total()))
+                    crate::futex_entry::Ready::Wait(_) => unreachable!("futex registration"),
+                    crate::futex_entry::Ready::Queue(effect) => {
+                        if effect.woken != 0 {
+                            self.resume_futex_ready();
+                        }
+                        Ok(Some(call.result(&effect)))
+                    }
                 }
             }
             137 => self.begin_signal_call(pid, p, number, a),
