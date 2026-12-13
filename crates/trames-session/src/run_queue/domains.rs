@@ -7,6 +7,7 @@
 use super::mm_pause::Paused;
 use super::*;
 use std::sync::{atomic::AtomicBool, mpsc::Sender};
+use trames_kernel::execution::checkpoint::{Publication, Ready};
 
 pub(crate) struct Domain {
     pub id: u64,
@@ -152,9 +153,7 @@ struct Entry<C: Cpu> {
     parked: BTreeMap<u32, Arc<Paused>>,
     running: usize,
     members: usize,
-    notified: bool,
-    owned: bool,
-    source_owned: bool,
+    publication: Publication,
     repeat_bytes: bool,
     mm_only: bool,
     proc_reads: bool,
@@ -164,17 +163,29 @@ struct Entry<C: Cpu> {
 }
 impl<C: Cpu> Entry<C> {
     fn quiescent(&self) -> bool {
-        let paused = if self.domain.memory_pause_requested() {
-            self.parked
+        Self::all_returned(&self.domain, self.running, &self.parked)
+    }
+    fn all_returned(domain: &Domain, running: usize, parked: &BTreeMap<u32, Arc<Paused>>) -> bool {
+        let paused = if domain.memory_pause_requested() {
+            parked
                 .values()
                 .filter(|p| !p.returned.load(Ordering::Relaxed) && !p.aborted())
                 .count()
         } else {
             0
         };
-        self.running == paused
+        running == paused
     }
-    fn abort_memory(&self) {
+    // An aborted mapping rendezvous no longer accounts for a running CPU.
+    // Its earlier notification may already have been consumed. Leave an
+    // owned checkpoint alone, and rearm the rest for the final cold return.
+    fn require_return(&mut self, ready: &mut Ready) {
+        if self.running != 0 && self.publication.withdraw(ready) {
+            self.quiescent = None;
+        }
+    }
+    fn abort_memory(&mut self, ready: &mut Ready) {
+        self.require_return(ready);
         self.domain.memory_pause.store(false, Ordering::Relaxed);
         for paused in self.parked.values() {
             paused.abort();
@@ -187,7 +198,7 @@ pub(super) struct Domains<C: Cpu> {
     entries: BTreeMap<u64, Entry<C>>,
     tasks: BTreeMap<u32, u64>,
     retired: Vec<u64>,
-    ready_checkpoints: BTreeSet<u64>,
+    ready_checkpoints: Ready,
     #[cfg(all(test, trames_interpreter_conformance))]
     pub events: Option<Sender<crate::workers::Event<C>>>,
     pub source_lifecycle: bool,
@@ -254,8 +265,9 @@ impl<C: Cpu> Domains<C> {
             .map(|entry| entry.domain.clone())
             .collect()
     }
-    pub fn interrupt_host_pause(&self, exits: &mut ExitRequests) {
-        for entry in self.entries.values() {
+    pub fn interrupt_host_pause(&mut self, exits: &mut ExitRequests) {
+        for entry in self.entries.values_mut() {
+            entry.require_return(&mut self.ready_checkpoints);
             entry.domain.interrupt(exits);
         }
     }
@@ -297,9 +309,7 @@ impl<C: Cpu> Domains<C> {
             parked: BTreeMap::new(),
             running: 0,
             members: 0,
-            notified: false,
-            owned: false,
-            source_owned: false,
+            publication: Publication::default(),
             repeat_bytes: false,
             mm_only: false,
             proc_reads: false,
@@ -319,9 +329,9 @@ impl<C: Cpu> Domains<C> {
             assert_eq!(entry.running, 0);
 
             assert!(entry.jobs.is_empty());
-            if !entry.owned {
+            if !entry.publication.owned() {
+                entry.publication.withdraw(&mut self.ready_checkpoints);
                 self.entries.remove(&id);
-                self.ready_checkpoints.remove(&id);
                 if self.source_lifecycle {
                     self.retired.push(id);
                 }
@@ -333,7 +343,7 @@ impl<C: Cpu> Domains<C> {
     pub fn forget_owned(&mut self, pid: u32) {
         let id = self.tasks.remove(&pid).expect("owned original task");
         let entry = self.entries.get_mut(&id).unwrap();
-        assert!(entry.owned && entry.domain.paused());
+        assert!(entry.publication.owned() && entry.domain.paused());
         assert_eq!(entry.running, 0);
 
         entry.members -= 1;
@@ -345,7 +355,7 @@ impl<C: Cpu> Domains<C> {
         !self.retired.is_empty()
     }
     pub fn has_ready_checkpoint(&self) -> bool {
-        !self.ready_checkpoints.is_empty()
+        self.ready_checkpoints.any()
     }
     pub fn take_retired(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.retired)
@@ -359,14 +369,14 @@ impl<C: Cpu> Domains<C> {
     pub fn memory_owned(&self, id: u64) -> bool {
         self.entries
             .get(&id)
-            .is_none_or(|entry| entry.owned && !entry.source_owned)
+            .is_none_or(|entry| entry.publication.owned() && !entry.publication.owned_by_source())
     }
     pub fn pause_bytes(&mut self, id: u64, exits: &mut ExitRequests) {
         let entry = self.entries.get_mut(&id).unwrap();
         if entry.domain.memory_pause_requested() {
-            entry.abort_memory();
+            entry.abort_memory(&mut self.ready_checkpoints);
         }
-        if entry.owned {
+        if entry.publication.owned() {
             // A request published after this executor took its work belongs to
             // a subsequent scope. Keep the pause across its eventual restore.
             entry.repeat_bytes = true;
@@ -412,7 +422,7 @@ impl<C: Cpu> Domains<C> {
             "only an aborted hardware pause returns a Job"
         );
         paused.returned.store(true, Ordering::Relaxed);
-        if entry.owned {
+        if entry.publication.owned() {
             return None;
         }
         let mut view = entry.parked.remove(&pid).unwrap().take_prepared()?;
@@ -423,7 +433,7 @@ impl<C: Cpu> Domains<C> {
     pub fn pause_mappings(&mut self, id: u64, exits: &mut ExitRequests) -> bool {
         let entry = self.entries.get_mut(&id).unwrap();
         if !entry.keys.is_empty()
-            || entry.owned
+            || entry.publication.owned()
             || (entry.domain.paused() && !entry.domain.memory_pause_requested())
         {
             return false;
@@ -447,7 +457,7 @@ impl<C: Cpu> Domains<C> {
         }
         let entry = self.entry(pid);
         if !entry.domain.memory_pause_requested()
-            || entry.owned
+            || entry.publication.owned()
             || entry.domain.host_pause.load(Ordering::Relaxed)
         {
             return None;
@@ -466,7 +476,8 @@ impl<C: Cpu> Domains<C> {
     pub fn hold(&mut self, job: Box<Job<C>>) {
         let entry = self.entry(job.work.pid);
         assert!(
-            entry.domain.paused() && (!entry.owned || entry.parked.contains_key(&job.work.pid))
+            entry.domain.paused()
+                && (!entry.publication.owned() || entry.parked.contains_key(&job.work.pid))
         );
         entry.jobs.push(job);
     }
@@ -493,7 +504,7 @@ impl<C: Cpu> Domains<C> {
         for id in self.closure(ids) {
             let entry = self.entries.get_mut(&id).unwrap();
             entry.mm_only = false;
-            entry.abort_memory();
+            entry.abort_memory(&mut self.ready_checkpoints);
             if !entry.domain.paused() {
                 entry.requested = Some(Instant::now());
                 entry.quiescent = None;
@@ -512,33 +523,36 @@ impl<C: Cpu> Domains<C> {
     pub fn any_paused(&self) -> bool {
         self.entries.values().any(|entry| entry.domain.paused())
     }
-    pub fn abort_memory_waiters(&self) {
-        for entry in self.entries.values() {
-            entry.abort_memory();
+    pub fn abort_memory_waiters(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.abort_memory(&mut self.ready_checkpoints);
         }
     }
     pub fn notify_ready(&mut self) -> bool {
-        let ready: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(&id, entry)| {
-                (entry.domain.paused() && entry.quiescent() && !entry.owned && !entry.notified)
-                    .then_some(id)
-            })
-            .collect();
-        let changed = !ready.is_empty();
-        for id in ready {
-            let entry = self.entries.get_mut(&id).unwrap();
-            entry.notified = true;
-            self.ready_checkpoints.insert(id);
-            entry.quiescent = Some(Instant::now());
-            #[cfg(all(test, trames_interpreter_conformance))]
-            let ids = if entry.mm_only {
+        let mut changed = false;
+        #[cfg(all(test, trames_interpreter_conformance))]
+        let mut notifications = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry
+                .publication
+                .publish_if(&mut self.ready_checkpoints, || {
+                    entry.domain.paused()
+                        && Entry::<C>::all_returned(&entry.domain, entry.running, &entry.parked)
+                })
+            {
+                entry.quiescent = Some(Instant::now());
+                changed = true;
+                #[cfg(all(test, trames_interpreter_conformance))]
+                notifications.push((entry.domain.id, entry.mm_only));
+            }
+        }
+        #[cfg(all(test, trames_interpreter_conformance))]
+        for (id, mm_only) in notifications {
+            let ids = if mm_only {
                 BTreeSet::from([id])
             } else {
                 self.closure(BTreeSet::from([id]))
             };
-            #[cfg(all(test, trames_interpreter_conformance))]
             if !self.source_group(&ids) {
                 if let Some(events) = &self.events {
                     let _ = events.send(crate::workers::Event::<C>::VmReady);
@@ -573,15 +587,13 @@ impl<C: Cpu> Domains<C> {
         let id = self.entries.iter().find_map(|(&id, entry)| {
             (entry.layouts
                 && entry.domain.paused()
-                && !entry.owned
+                && !entry.publication.owned()
                 && entry.running == 0
                 && entry.jobs.iter().all(|job| job.work.task.is_some()))
             .then_some(id)
         })?;
         let entry = self.entries.get_mut(&id).unwrap();
-        entry.owned = true;
-        self.ready_checkpoints.remove(&id);
-        entry.source_owned = true;
+        entry.publication.claim(&mut self.ready_checkpoints, true);
         entry.layouts = false;
         let jobs = std::mem::take(&mut entry.jobs);
         let now = Instant::now();
@@ -613,7 +625,7 @@ impl<C: Cpu> Domains<C> {
         }
         let mut seen = BTreeSet::new();
         for (&id, entry) in &self.entries {
-            if !entry.domain.paused() || entry.owned || seen.contains(&id) {
+            if !entry.domain.paused() || entry.publication.owned() || seen.contains(&id) {
                 continue;
             }
             let ids = if entry.mm_only {
@@ -624,7 +636,7 @@ impl<C: Cpu> Domains<C> {
             seen.extend(ids.iter().copied());
             if ids.iter().any(|id| {
                 let entry = &self.entries[id];
-                !entry.domain.paused() || entry.owned || !entry.quiescent()
+                !entry.domain.paused() || entry.publication.owned() || !entry.quiescent()
             }) {
                 continue;
             }
@@ -646,9 +658,7 @@ impl<C: Cpu> Domains<C> {
             let mut peers = Vec::new();
             for id in &ids {
                 let entry = self.entries.get_mut(id).unwrap();
-                entry.owned = true;
-                self.ready_checkpoints.remove(id);
-                entry.source_owned = source;
+                entry.publication.claim(&mut self.ready_checkpoints, source);
                 jobs.append(&mut entry.jobs);
                 peers.extend(entry.parked.values().cloned());
             }
@@ -689,15 +699,16 @@ impl<C: Cpu> Domains<C> {
 
             assert!(entry.jobs.is_empty());
             entry.domain.pause(exits);
-            entry.owned = true;
-            entry.source_owned = checkpoint.source_owned;
+            entry
+                .publication
+                .claim(&mut self.ready_checkpoints, checkpoint.source_owned);
             entry.mm_only = checkpoint.mm_only;
             entry.proc_reads = checkpoint.proc_reads;
             entry.layouts = checkpoint.layouts;
             entry.requested = Some(checkpoint.requested);
             entry.quiescent = Some(checkpoint.quiescent);
         } else {
-            assert!(entry.owned);
+            assert!(entry.publication.owned());
         }
         checkpoint.jobs.push(job);
     }
@@ -743,11 +754,7 @@ impl<C: Cpu> Domains<C> {
         }
         for id in &ids {
             let entry = self.entries.get_mut(id).unwrap();
-            assert!(entry.owned);
-            entry.owned = false;
-            entry.source_owned = false;
-            entry.notified = false;
-            self.ready_checkpoints.remove(id);
+            entry.publication.release();
         }
         ids.retain(|id| {
             if self.entries[id].members != 0 {
@@ -762,7 +769,10 @@ impl<C: Cpu> Domains<C> {
         });
         if !resume {
             for id in &ids {
-                self.entries[id].abort_memory();
+                self.entries
+                    .get_mut(id)
+                    .unwrap()
+                    .abort_memory(&mut self.ready_checkpoints);
             }
             return (Vec::new(), peers);
         }
@@ -770,7 +780,7 @@ impl<C: Cpu> Domains<C> {
             for id in &ids {
                 let entry = self.entries.get_mut(id).unwrap();
                 entry.repeat_bytes = false;
-                entry.abort_memory();
+                entry.abort_memory(&mut self.ready_checkpoints);
             }
             return (Vec::new(), peers);
         }
@@ -819,7 +829,10 @@ impl<C: Cpu> Domains<C> {
         for entry in self.entries.values_mut() {
             assert_eq!(entry.running, 0);
 
-            assert!(!entry.owned, "coordinator still owns a VM checkpoint");
+            assert!(
+                !entry.publication.owned(),
+                "coordinator still owns a VM checkpoint"
+            );
             jobs.append(&mut entry.jobs);
         }
         jobs
@@ -1582,7 +1595,7 @@ mod tests {
 
     #[test]
     fn mapping_pause_upgrade_and_stop_require_cold_return_before_new_checkpoint() {
-        for reason in 0..3 {
+        for reason in 0..4 {
             let epoch = Epoch::new(Arc::new(Control::new(10000)));
             let mut domains = Domains::<Cpu> {
                 source_lifecycle: true,
@@ -1606,12 +1619,21 @@ mod tests {
                 .pause_memory_worker(1, 0, &mut peer.work.memory)
                 .unwrap();
             assert!(domains.suspended(original.id));
+            assert!(domains.notify_ready());
+            assert!(domains.has_ready_checkpoint());
+            assert!(!domains.notify_ready());
             match reason {
                 0 => send(|exits| domains.pause_bytes(original.id, exits)), // fork / proc / layout
                 1 => send(|exits| domains.pause(BTreeSet::from([original.id]), exits)), // closure / signal
-                _ => domains.abort_memory_waiters(),                                    // stop
+                2 => send(|exits| domains.interrupt_host_pause(exits)),
+                _ => domains.abort_memory_waiters(), // stop
             }
             assert!(!domains.suspended(original.id));
+            assert!(
+                !domains.has_ready_checkpoint(),
+                "stale mapping notification {reason}"
+            );
+            assert!(!domains.notify_ready());
             assert!(domains.take(false).is_none());
             assert!(paused.wait().is_none());
             assert!(memory.parallel_views_quiescent());
@@ -1619,7 +1641,13 @@ mod tests {
             assert!(domains.returned(1).is_none());
             domains.hold(peer);
             assert!(domains.suspended(original.id));
+            assert!(
+                domains.notify_ready(),
+                "missing cold return notification {reason}"
+            );
+            assert!(!domains.notify_ready());
             assert!(domains.take(false).is_some());
+            assert!(!domains.has_ready_checkpoint());
         }
     }
 

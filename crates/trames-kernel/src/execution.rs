@@ -9,6 +9,7 @@ use crate::{
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+pub mod checkpoint;
 pub mod handoff;
 
 pub struct Lease<I, P, E: Events> {
