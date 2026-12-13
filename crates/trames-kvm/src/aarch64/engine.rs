@@ -636,17 +636,25 @@ impl Executor {
             .ok_or_else(|| Error("missing prepared ARM KVM SharedSpace".into()))?;
         #[cfg(test)]
         let before = (
-            space.inspections.load(std::sync::atomic::Ordering::Relaxed),
             space
+                .metrics
+                .inspections
+                .load(std::sync::atomic::Ordering::Relaxed),
+            space
+                .metrics
                 .write_queries
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         space.ensure_prepared(memory)?;
         #[cfg(test)]
         {
-            self.mapping_inspections +=
-                space.inspections.load(std::sync::atomic::Ordering::Relaxed) - before.0;
+            self.mapping_inspections += space
+                .metrics
+                .inspections
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before.0;
             self.write_frame_inspections += space
+                .metrics
                 .write_queries
                 .load(std::sync::atomic::Ordering::Relaxed)
                 - before.1;
@@ -2265,33 +2273,62 @@ mod hardware_checkpoints {
             parallel::{AnonymousEdit, Registry},
             Memory, Permissions,
         };
-        let mut memory = Memory::default();
-        let addresses = [0x1000, 0x7fff_1234_5000, 0x1234_5678_9000];
-        for va in addresses {
-            memory.map(va, PAGE as u64, Permissions::RW).unwrap();
+        // A one-page VMA has direct descriptors and requires a join. A
+        // range-only VMA permits live edits. Populate the same three 4 KiB
+        // leaves in disjoint subtrees and verify retirement for both.
+        for (len, live) in [(PAGE as u64, false), (128 * 1024, true)] {
+            let mut memory = Memory::default();
+            let addresses = [0x1000, 0x7fff_1234_5000, 0x1234_5678_9000];
+            for va in addresses {
+                memory.map(va, len, Permissions::RW).unwrap();
+            }
+            memory.prepare_shared().unwrap();
+            let mut registry = Registry::default();
+            registry.use_hardware();
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            let mut executor = Executor::new().unwrap();
+            executor.synchronize(&view).unwrap();
+            for va in addresses {
+                executor.map_page(&mut view, va, Access::Write).unwrap();
+            }
+            let space = executor.space().clone();
+            assert_eq!(space.tables.mapped_pages(), 3);
+            let before = space.tables.generation();
+            for va in addresses {
+                let edited = memory.edit_anonymous_live(va, PAGE as u64, AnonymousEdit::Unmap);
+                if live {
+                    edited
+                        .expect("range-only mapping must accept live unmap")
+                        .unwrap();
+                    assert!(space.tables.binding(va).is_none());
+                } else {
+                    assert!(edited.is_none());
+                    assert!(space.tables.binding(va).is_some());
+                }
+            }
+            if live {
+                view.refresh_mappings();
+                executor.service_shared().unwrap();
+            } else {
+                assert_eq!(space.tables.generation(), before);
+                drop(view);
+                memory.commit_parallel().unwrap();
+                for va in addresses {
+                    memory.unmap(va, PAGE as u64).unwrap();
+                }
+                view = memory.parallel_view(&mut registry).unwrap();
+                view.enable_hardware();
+                executor.synchronize(&view).unwrap();
+            }
+            assert!(Arc::ptr_eq(&space, executor.space()));
+            assert!(space.tables.generation() > before);
+            for va in addresses {
+                assert_eq!(view.read_array::<1>(va), Err(MemoryError::Unmapped(va)));
+            }
+            assert_eq!(space.tables.mapped_pages(), 0);
+            assert_eq!(space.tables.retired_count(), 0);
         }
-        memory.prepare_shared().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let mut executor = Executor::new().unwrap();
-        executor.synchronize(&view).unwrap();
-        for va in addresses {
-            executor.map_page(&mut view, va, Access::Write).unwrap();
-        }
-        let space = executor.space().clone();
-        assert_eq!(space.tables.mapped_pages(), 3);
-        for va in addresses {
-            memory
-                .edit_anonymous_live(va, PAGE as u64, AnonymousEdit::Unmap)
-                .unwrap()
-                .unwrap();
-        }
-        view.refresh_mappings();
-        executor.service_shared().unwrap();
-        assert_eq!(space.tables.mapped_pages(), 0);
-        assert_eq!(space.tables.retired_count(), 0);
     }
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
