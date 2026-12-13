@@ -11,7 +11,13 @@ use core::{
 };
 
 mod control;
+mod progress;
+mod send;
+mod settings;
 pub use control::*;
+pub use progress::*;
+pub use send::packet_control;
+pub use settings::*;
 
 type Result<T> = core::result::Result<T, NetError>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

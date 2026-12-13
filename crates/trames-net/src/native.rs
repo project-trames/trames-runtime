@@ -61,13 +61,9 @@ use std::{
 };
 
 pub const MAX_SOCKETS: usize = 64;
-pub const MAX_BUFFER: usize = 256 * 1024;
-pub const MAX_TRANSFER: usize = 1024 * 1024;
-pub const MSG_OOB: u32 = 1;
-pub const MSG_PEEK: u32 = 2;
-pub const MSG_TRUNC: u32 = 0x20;
-pub const MSG_DONTWAIT: u32 = 0x40;
-pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub use trames_kernel_net::{
+    MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
+};
 
 /// One level sample per fabric transaction, rather than one poll/recv per idle
 /// gateway flow per packet round. Scheduler sleep/wakeup remains in HostEvents.

@@ -7,10 +7,6 @@ enum Buffer {
     Vectored(Vectors),
     RawVectors(Vec<(u64, usize)>, usize),
 }
-const MSG_PEEK: u32 = 2;
-const MSG_DONTWAIT: u32 = 0x40;
-const MSG_WAITALL: u32 = 0x100;
-
 impl Buffer {
     fn size(&self) -> usize {
         match self {
@@ -76,8 +72,7 @@ enum Transfer {
     },
 }
 pub(crate) struct Prepared {
-    transferred: usize,
-    flags: u32,
+    progress: trames_net::MessageProgress,
     address_size: usize,
     transfer: Transfer,
     pending: Option<Box<ReceiveCopy>>,
@@ -91,7 +86,7 @@ impl Prepared {
     /// Only a parked receive needs to revalidate its captured destinations.
     /// No guest header or send input is imported again after acceptance.
     pub fn recheck(&self, memory: &impl CpuMemory) -> Result<()> {
-        if self.transferred != 0 {
+        if self.progress.partial().is_some() {
             return Ok(());
         }
         if self
@@ -179,8 +174,7 @@ impl Prepared {
         }
         Ok(Self {
             pending: memory.async_faults_possible().then(Default::default),
-            transferred: 0,
-            flags: 0,
+            progress: trames_net::MessageProgress::new(0),
             address_size: 0,
             transfer,
         })
@@ -239,7 +233,12 @@ impl Prepared {
                 let info = if receive {
                     None
                 } else {
-                    packet_control(memory, control, control_size)?
+                    trames_net::packet_control(control_size, |offset, bytes| {
+                        memory
+                            .read(control + offset, bytes)
+                            .map_err(|_| NetError(14))
+                    })
+                    .map_err(net)?
                 };
                 let vectors = Vectors::prepare_prefix(
                     memory,
@@ -280,14 +279,15 @@ impl Prepared {
         };
         Ok(Self {
             pending: memory.async_faults_possible().then(Default::default),
-            transferred: 0,
             address_size,
-            flags: a[if matches!(number, 206 | 207) { 3 } else { 2 }] as u32,
+            progress: trames_net::MessageProgress::new(
+                a[if matches!(number, 206 | 207) { 3 } else { 2 }] as u32,
+            ),
             transfer,
         })
     }
     pub fn partial(&self) -> Option<u64> {
-        (self.transferred != 0).then_some(self.transferred as u64)
+        self.progress.partial()
     }
     pub fn progress(
         &mut self,
@@ -338,7 +338,7 @@ impl Prepared {
     ) -> Result<u64> {
         match &self.transfer {
             Transfer::Send { bytes, peer, info } => loop {
-                let remaining = &bytes[self.transferred..];
+                let remaining = &bytes[self.progress.offset()..];
                 let result = if let Some(info) = info {
                     let peer = peer
                         .as_deref()
@@ -346,26 +346,19 @@ impl Prepared {
                         .transpose()
                         .map_err(net)?;
                     socket
-                        .send_datagram(remaining, self.flags, peer, *info)
+                        .send_datagram(remaining, self.progress.flags(), peer, *info)
                         .map_err(net)
                 } else {
-                    send(remaining, self.flags, peer.as_deref())
+                    send(remaining, self.progress.flags(), peer.as_deref())
                 };
                 let sent = match result {
-                    Ok(sent) => sent,
-                    Err(Errno(11)) => return Err(Errno(11)),
-                    Err(_) if self.transferred != 0 => return Ok(self.transferred as u64),
-                    Err(error) => return Err(error),
+                    Ok(n) => n,
+                    Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),
                 };
-                self.transferred += sent;
-                if self.transferred >= bytes.len()
-                    || sent == 0
-                    || !retained
-                    || self.flags & MSG_DONTWAIT != 0
-                    || socket.flags() & trames_vfs::O_NONBLOCK != 0
-                    || !socket.is_guest_tcp()
-                {
-                    return Ok(self.transferred as u64);
+                if let Some(total) = self.progress.sent(sent, bytes.len(), retained, || {
+                    socket.flags() & trames_vfs::O_NONBLOCK == 0 && socket.is_guest_tcp()
+                }) {
+                    return Ok(total);
                 }
             },
             Transfer::Receive {
@@ -373,27 +366,24 @@ impl Prepared {
                 address,
                 message,
             } => {
-                let flags = self.flags
-                    | if socket.flags() & trames_vfs::O_NONBLOCK != 0 {
-                        0x40
-                    } else {
-                        0
-                    };
-                let offset = if flags & MSG_PEEK != 0 {
-                    0
-                } else {
-                    self.transferred
-                };
+                let request = self
+                    .progress
+                    .receive(socket.flags() & trames_vfs::O_NONBLOCK != 0);
+                let offset = request.offset;
                 if packet.is_none() {
-                    *packet = Some(match socket.recv(buffer.size() - offset, flags) {
+                    *packet = Some(match socket.recv(buffer.size() - offset, request.flags) {
                         Ok(packet) => packet,
-                        Err(e) if e.0 != 11 && self.transferred != 0 => {
-                            return Ok(self.transferred as u64)
-                        }
-                        Err(e) => return Err(net(e)),
+                        Err(e) => return self.progress.failed(e).map_err(net),
                     });
                 }
                 let received = packet.as_ref().unwrap();
+                let record = trames_net::ReceiveRecord {
+                    length: received.length,
+                    copied: received.data.len(),
+                    stream_minimum: received.stream_minimum,
+                    error: received.ip.error.is_some(),
+                    truncated: received.truncated,
+                };
                 buffer.write_at(memory, offset, &received.data)?;
                 if let Some(output) = address {
                     output.write_bytes(
@@ -425,39 +415,14 @@ impl Prepared {
                     memory
                         .write(output.header + 40, &(count as u64).to_le_bytes())
                         .map_err(|_| Errno(14))?;
-                    let flags = (flags & trames_net::MSG_OOB)
-                        | (if received.truncated { MSG_TRUNC } else { 0 })
-                        | if ip.error.is_some() {
-                            trames_net::MSG_ERRQUEUE
-                        } else {
-                            0
-                        }
-                        | if truncated { 8 } else { 0 };
+                    let flags = record.output_flags(&request, truncated);
                     memory
                         .write(output.header + 48, &flags.to_le_bytes())
                         .map_err(|_| Errno(14))?;
                 }
-                let copied = if flags & MSG_TRUNC != 0 && received.ip.error.is_none() {
-                    received.length
-                } else {
-                    received.data.len()
-                };
-                self.transferred = offset + copied;
-                let target = if flags & MSG_WAITALL != 0 {
-                    buffer.size()
-                } else {
-                    buffer.size().min(received.stream_minimum)
-                };
-                if retained
-                    && flags & MSG_DONTWAIT == 0
-                    && received.stream_minimum != 0
-                    && copied != 0
-                    && self.transferred < target
-                {
-                    Err(Errno(11))
-                } else {
-                    Ok(self.transferred as u64)
-                }
+                self.progress
+                    .received(request, record, buffer.size(), retained)
+                    .map_err(net)
             }
         }
     }

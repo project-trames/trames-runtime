@@ -73,50 +73,11 @@ pub use trames_kernel_net::{
     IpFields, PacketInfo, ReceiveControl, ReceivedIp, MAX_IP_CONTROL, MSG_ERRQUEUE,
 };
 
-// Linux treats the requested int as unsigned, clamps it, then doubles it.
-fn socket_buffer_size(option: u32, value: i32) -> usize {
-    let requested = if matches!(option, 32 | 33) {
-        value.clamp(0, i32::MAX / 2) as usize
-    } else {
-        (value as u32 as usize).min(MAX_BUFFER / 2)
-    };
-    (2 * requested).max(if matches!(option, 8 | 33) { 2304 } else { 4608 })
-}
+pub use trames_kernel_net::{packet_control, IpSysctl, MessageProgress, ReceiveRecord};
+use trames_kernel_net::{socket_buffer_size, IpSettings};
 
 #[derive(Clone)]
 pub struct Network(Backend, Arc<netlink::Namespace>);
-#[derive(Clone, Copy)]
-pub enum IpSysctl {
-    TcpRecovery,
-    AutoFlowLabels,
-    BindV6Only,
-    Ipv6FragmentTime,
-    Ipv6NonlocalBind,
-}
-pub(crate) struct IpSettings([std::sync::atomic::AtomicI32; 5]);
-impl Default for IpSettings {
-    fn default() -> Self {
-        Self([1, 1, 0, 60, 0].map(std::sync::atomic::AtomicI32::new))
-    }
-}
-impl IpSettings {
-    pub(crate) fn get(&self, knob: IpSysctl) -> i32 {
-        self.0[knob as usize].load(std::sync::atomic::Ordering::Relaxed)
-    }
-    fn set(&self, knob: IpSysctl, value: i32) -> Result<()> {
-        let valid = match knob {
-            IpSysctl::TcpRecovery => true,
-            IpSysctl::AutoFlowLabels => (0..=3).contains(&value),
-            IpSysctl::BindV6Only | IpSysctl::Ipv6NonlocalBind => matches!(value, 0 | 1),
-            IpSysctl::Ipv6FragmentTime => value > 0,
-        };
-        if !valid {
-            return Err(NetError(22));
-        }
-        self.0[knob as usize].store(value, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-}
 #[derive(Clone)]
 enum Backend {
     Native(native::Network),

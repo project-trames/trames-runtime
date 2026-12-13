@@ -21,7 +21,6 @@ pub struct DatagramControl {
     /// IPv4 and IPv6 overrides, selected after resolving the wire destination.
     pub fields: [IpFields; 2],
 }
-pub const MSG_ERRQUEUE: u32 = 0x2000;
 #[derive(Clone, Debug)]
 pub struct ExtendedError {
     pub errno: u32,
