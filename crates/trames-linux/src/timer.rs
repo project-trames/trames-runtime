@@ -39,11 +39,7 @@ pub fn timerfd_control_with_boot(
     }
     Ok(0)
 }
-pub(crate) struct TimerFdInput {
-    interval: Duration,
-    value: Duration,
-    flags: u32,
-}
+pub(crate) use trames_vfs::timerfd::TimerFdInput;
 pub(crate) fn timerfd_input(
     number: u32,
     a: [u64; 6],
@@ -55,23 +51,7 @@ pub(crate) fn timerfd_input(
     // get_itimerspec64 precedes flags, duration validation and fdget. Read the
     // whole descriptor before interpreting either timespec.
     let bytes = memory.read_array::<32>(a[2]).map_err(|_| Errno(14))?;
-    let flags = a[1] as u32;
-    if flags & !3 != 0 {
-        return Err(Errno(22));
-    }
-    let decode = |offset: usize| {
-        let seconds = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
-        let nanos = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
-        if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
-            return Err(Errno(22));
-        }
-        Ok(Duration::new(seconds, nanos as u32))
-    };
-    Ok(Some(TimerFdInput {
-        interval: decode(0)?,
-        value: decode(16)?,
-        flags,
-    }))
+    TimerFdInput::decode(a[1] as u32, &bytes).map(Some)
 }
 pub(crate) fn timerfd_update(
     timer: &TimerFd,
@@ -85,16 +65,6 @@ pub(crate) fn timerfd_update(
         flags,
     }) = input
     {
-        // timerfd_setup converts both validated timespecs through ktime_set;
-        // large positive seconds saturate instead of rejecting the syscall.
-        let ktime = |value: Duration| {
-            if value.as_secs() >= i64::MAX as u64 / 1_000_000_000 {
-                Duration::from_nanos(i64::MAX as u64)
-            } else {
-                value
-            }
-        };
-        let (interval, value) = (ktime(interval), ktime(value));
         let delta = if flags & 1 == 0 {
             value
         } else {
@@ -126,10 +96,5 @@ pub(crate) fn timerfd_update(
         None
     };
     let (interval, remaining) = timer.update_mode(new)?;
-    let mut bytes = [0; 32];
-    for (offset, d) in [(0, interval), (16, remaining)] {
-        bytes[offset..offset + 8].copy_from_slice(&d.as_secs().to_le_bytes());
-        bytes[offset + 8..offset + 16].copy_from_slice(&(d.subsec_nanos() as u64).to_le_bytes());
-    }
-    Ok(bytes)
+    Ok(trames_vfs::timerfd::encode(interval, remaining))
 }

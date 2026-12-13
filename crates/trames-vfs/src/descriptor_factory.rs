@@ -467,15 +467,10 @@ impl DescriptorFactory {
         self.anonymous(flags, events::Anonymous::Userfault(file))
     }
     pub fn eventfd(&self, initial: u32, flags: u32) -> Result<u32> {
-        if flags & !(O_CLOEXEC | O_NONBLOCK | 1) != 0 {
-            return Err(Errno(22));
-        }
+        let semaphore = trames_kernel_files::eventfd::semaphore(flags)?;
         self.anonymous(
             flags,
-            events::Anonymous::Event(Arc::new(direct_io::EventCounter::new(
-                initial as u64,
-                flags & 1 != 0,
-            ))),
+            events::Anonymous::Event(Arc::new(direct_io::EventCounter::new(initial, semaphore))),
         )
     }
     pub fn epoll_create(&self, flags: u32) -> Result<u32> {
@@ -486,9 +481,7 @@ impl DescriptorFactory {
         self.anonymous(flags, events::Anonymous::Epoll(shared))
     }
     pub fn timerfd(&self, clock: u32, flags: u32) -> Result<u32> {
-        if !matches!(clock, 0 | 1 | 7 | 8 | 9) || flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-            return Err(Errno(22));
-        }
+        trames_kernel_files::timerfd::validate(clock, flags)?;
         TimerFd::check_alarm(clock, self.local_credentials())?;
         self.anonymous(
             flags,

@@ -188,12 +188,21 @@ mod tests {
                 std::time::Duration::ZERO,
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
             )));
-            timer.state.lock().unwrap().absolute = Some(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    + std::time::Duration::from_secs(60),
-            );
+            timer
+                .state
+                .lock()
+                .unwrap()
+                .timer
+                .replace(
+                    std::time::Duration::ZERO,
+                    Some(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            + std::time::Duration::from_secs(60),
+                    ),
+                )
+                .unwrap();
             timer.state.lock().unwrap().cancel = Some(watch);
             assert_eq!(unsafe { notify_post(name.as_ptr()) }, 0);
             let mut fd = libc::pollfd {

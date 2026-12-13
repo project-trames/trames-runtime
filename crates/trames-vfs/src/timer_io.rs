@@ -9,15 +9,13 @@ use clock_watch::ClockWatch;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use trames_kernel_files::timerfd::{self, Timer};
+
 struct State {
     deadline: Option<Instant>,
     boot: Option<BootTimer>,
-    interval: Duration,
-    pending: u64,
-    epoch: u64,
+    timer: Timer,
     cancel: Option<ClockWatch>,
-    cancelled: bool,
-    absolute: Option<Duration>,
 }
 pub struct TimerFd {
     pub monotonic: trames_shared::monotonic::Monotonic,
@@ -29,11 +27,7 @@ impl TimerFd {
     /// Alarm capability controls guest wakeups. Host machine sleep remains the
     /// host's policy; retained continuous timers become ready on host resume.
     pub fn check_alarm(clock: u32, credentials: &crate::Credentials) -> Result<()> {
-        if matches!(clock, 8 | 9) && !credentials.has_cap(crate::capabilities::WAKE_ALARM) {
-            Err(Errno(1))
-        } else {
-            Ok(())
-        }
+        timerfd::check_alarm(clock, credentials.has_cap(crate::capabilities::WAKE_ALARM))
     }
     #[cfg(test)]
     pub(crate) fn new(clock: u32) -> Arc<Self> {
@@ -53,21 +47,17 @@ impl TimerFd {
             state: Mutex::new(State {
                 deadline: None,
                 boot: None,
-                interval: Duration::ZERO,
-                pending: 0,
-                epoch: 0,
+                timer: Timer::default(),
                 cancel: None,
-                cancelled: false,
-                absolute: None,
             }),
             readiness: Arc::default(),
         })
     }
     fn change<T>(&self, f: impl FnOnce(&mut State, Instant) -> T) -> T {
         let mut state = self.state.lock().unwrap();
-        let before = state.epoch;
+        let before = (state.timer.epoch(), state.timer.deferred());
         let result = f(&mut state, self.monotonic.now());
-        let changed = state.epoch != before;
+        let changed = (state.timer.epoch(), state.timer.deferred()) != before;
         drop(state);
         if changed {
             self.readiness.notify_locked();
@@ -112,7 +102,7 @@ impl TimerFd {
         self.change(|state, now| {
             state.tick(now);
             let old = (
-                state.interval,
+                state.timer.interval(),
                 state.boot.as_ref().map_or_else(
                     || {
                         state
@@ -125,22 +115,15 @@ impl TimerFd {
                     },
                 ),
             );
-            let was_cancelled = state.cancelled;
             if let Some((interval, deadline, absolute)) = new {
-                state.interval = interval;
                 state.deadline = deadline;
                 state.boot = boot;
-                state.pending = 0;
                 state.cancel = watcher;
-                state.absolute = absolute;
-                state.cancelled = false;
-                state.epoch = state.epoch.wrapping_add(1);
-            }
-            if new.is_some() && was_cancelled {
-                Err(Errno(125))
+                state.timer.replace(interval, absolute)?;
             } else {
-                Ok(old)
+                state.rearm();
             }
+            Ok(old)
         })
     }
     pub(crate) fn native_fds(&self) -> Vec<crate::HostFd> {
@@ -148,6 +131,7 @@ impl TimerFd {
         state
             .boot
             .as_ref()
+            .filter(|_| !state.timer.deferred())
             .and_then(BootTimer::fd)
             .into_iter()
             .chain(state.cancel.as_ref().and_then(ClockWatch::fd))
@@ -166,31 +150,24 @@ impl TimerFd {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         if matches!(self.clock, 7..=9) {
             return self.change(|state, now| {
-                state.tick(now);
-                state.deadline
+                state.observe(now);
+                state.deadline_for_wait()
             });
         }
         self.state
             .lock()
             .unwrap()
-            .deadline
+            .deadline_for_wait()
             .and_then(|d| self.monotonic.host_deadline(d))
     }
     pub(crate) fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         self.change(|state, now| {
-            state.tick(now);
-            (
-                if state.pending != 0 || state.cancelled {
-                    events & 1
-                } else {
-                    0
-                },
-                [state.epoch, 0],
-            )
+            state.observe(now);
+            state.timer.poll(events)
         })
     }
     pub(crate) fn epoch(&self) -> [u64; 2] {
-        [self.state.lock().unwrap().epoch, 0]
+        [self.state.lock().unwrap().timer.epoch(), 0]
     }
     pub(crate) fn read(&self, count: usize) -> Result<Vec<u8>> {
         if count < 8 {
@@ -198,25 +175,40 @@ impl TimerFd {
         }
         self.change(|state, now| {
             state.tick(now);
-            if state.cancelled {
-                state.cancelled = false;
-                state.pending = 0;
-                return Err(Errno(125));
-            }
-            if state.pending == 0 {
-                return Err(Errno(11));
-            }
-            Ok(std::mem::take(&mut state.pending).to_le_bytes().to_vec())
+            state.rearm();
+            state.timer.take_ticks()
         })
+        .map(|count| count.to_le_bytes().to_vec())
     }
 }
 impl State {
+    fn deadline_for_wait(&self) -> Option<Instant> {
+        self.deadline.filter(|_| !self.timer.deferred())
+    }
+    fn observe(&mut self, now: Instant) {
+        // Only read/gettime/reset need to count missed periods. A clock
+        // step is observable even when the previous ticks remain unread.
+        if !self.timer.deferred() || self.cancel.is_some() {
+            self.tick(now);
+        }
+    }
+    fn rearm(&mut self) {
+        if self.timer.rearm() {
+            if let Some(boot) = self.boot.as_mut() {
+                boot.arm(
+                    boot.deadline
+                        .saturating_sub(trames_shared::boottime::continuous()),
+                )
+                .expect("rearm original native boottime timer");
+            }
+        }
+    }
     fn tick_boot(&mut self, now: Instant, continuous: Duration) {
         let Some(boot) = self.boot.as_mut() else {
             return;
         };
         if continuous < boot.deadline {
-            if continuous >= boot.armed || boot.needs_rearm() {
+            if !self.timer.deferred() && (continuous >= boot.armed || boot.needs_rearm()) {
                 boot.drain();
                 boot.arm(boot.deadline - continuous)
                     .expect("rearm original native boottime timer");
@@ -224,27 +216,15 @@ impl State {
             self.deadline = now.checked_add(boot.deadline - continuous);
             return;
         }
-        boot.drain();
-        let elapsed = continuous - boot.deadline;
-        let count = if self.interval.is_zero() {
-            1
+        if !self.timer.deferred() {
+            boot.drain();
+        }
+        if let Some(left) = self.timer.expire(continuous - boot.deadline) {
+            boot.deadline = continuous.saturating_add(left);
+            self.deadline = now.checked_add(left);
         } else {
-            elapsed.as_nanos() / self.interval.as_nanos() + 1
-        };
-        self.pending = self
-            .pending
-            .saturating_add(count.min(u64::MAX as u128) as u64);
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.interval.is_zero() {
             self.boot = None;
             self.deadline = None;
-        } else {
-            let left = self.interval.as_nanos() - elapsed.as_nanos() % self.interval.as_nanos();
-            let left = Duration::new((left / 1_000_000_000) as u64, (left % 1_000_000_000) as u32);
-            boot.deadline = continuous + left;
-            self.deadline = now.checked_add(left);
-            boot.arm(left)
-                .expect("rearm original native boottime timer");
         }
     }
     fn tick(&mut self, now: Instant) {
@@ -252,7 +232,7 @@ impl State {
             // The absolute target remains in realtime coordinates after a
             // clock step. Cancellation is reported once; an unrearmed timer
             // still expires at that target, rather than the stale host Instant.
-            self.deadline = self.absolute.filter(|d| !d.is_zero()).and_then(|target| {
+            self.deadline = self.timer.clock_changed().and_then(|target| {
                 let real = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()?;
@@ -264,46 +244,16 @@ impl State {
                 boot.arm(delay)
                     .expect("rearm original realtime alarm after clock step");
             }
-            self.cancelled = true;
-            self.pending = 0;
-            self.epoch = self.epoch.wrapping_add(1);
         }
         if self.boot.is_some() {
             self.tick_boot(now, trames_shared::boottime::continuous());
             return;
         }
         if let Some(d) = self.deadline.filter(|d| *d <= now) {
-            let elapsed = now.saturating_duration_since(d);
-            let extra = if self.interval.is_zero() {
-                0
-            } else {
-                elapsed.as_nanos() / self.interval.as_nanos()
-            };
-            let expirations = extra.saturating_add(1).min(u64::MAX as u128) as u64;
-            self.pending = self.pending.saturating_add(expirations);
-            self.epoch = self.epoch.wrapping_add(expirations);
-            if let Some(target) = self.absolute {
-                self.absolute = if self.interval.is_zero() {
-                    None
-                } else {
-                    self.interval
-                        .as_nanos()
-                        .checked_mul(expirations as u128)
-                        .and_then(|ns| {
-                            let sec = u64::try_from(ns / 1_000_000_000).ok()?;
-                            target.checked_add(Duration::new(sec, (ns % 1_000_000_000) as u32))
-                        })
-                };
-            }
-            self.deadline = if self.interval.is_zero() {
-                None
-            } else {
-                let left = self.interval.as_nanos() - elapsed.as_nanos() % self.interval.as_nanos();
-                now.checked_add(Duration::new(
-                    (left / 1_000_000_000) as u64,
-                    (left % 1_000_000_000) as u32,
-                ))
-            };
+            self.deadline = self
+                .timer
+                .expire(now - d)
+                .and_then(|left| now.checked_add(left));
         }
     }
 }
@@ -312,6 +262,72 @@ impl State {
 mod tests {
     use super::*;
     use crate::{Vfs, O_NONBLOCK};
+    #[test]
+    fn periodic_rearm_rebuilds_waits_without_consuming_gettime_ticks() {
+        struct Wake;
+        impl crate::IoWake for Wake {
+            fn wake_io(&self, _: &Arc<crate::IoSignal>) {}
+        }
+        let target: Arc<dyn crate::IoWake> = Arc::new(Wake);
+        for clock in [1, 7] {
+            for gettime in [true, false] {
+                let timer = TimerFd::new(clock);
+                let interval = Duration::from_secs(60);
+                timer.update(Some((interval, Some(Instant::now()))));
+                let first = timer.poll(1);
+                assert_eq!(first.0, 1);
+                assert!(timer.native_fds().is_empty());
+                let signal = crate::IoSignal::new(7, Arc::downgrade(&target));
+                let _subs = timer.subscribe(&signal);
+                for _ in 0..1024 {
+                    assert_eq!(timer.poll(1), first);
+                    assert!(timer.deadline().is_none());
+                }
+                assert!(!signal.ready());
+                if gettime {
+                    assert_eq!(timer.update(None).0, interval);
+                    assert_eq!(timer.poll(1), first);
+                } else {
+                    assert_eq!(timer.read(8).unwrap(), 1u64.to_le_bytes());
+                    assert_eq!(timer.poll(1).0, 0);
+                }
+                assert!(signal.ready());
+                assert!(timer.deadline().is_some());
+                assert_eq!(timer.native_fds().len(), usize::from(clock == 7));
+            }
+        }
+    }
+    #[test]
+    fn unread_periodic_timer_waits_for_read_or_gettime_before_another_edge() {
+        let interval = Duration::from_secs(3600);
+        for gettime in [false, true] {
+            let timer = TimerFd::new(1);
+            timer.update(Some((interval, Some(Instant::now()))));
+            let first = timer.poll(1);
+            assert_eq!(first.0, 1);
+            assert_eq!(timer.read(7), Err(Errno(22)));
+            {
+                let mut state = timer.state.lock().unwrap();
+                let next = state.deadline.unwrap();
+                state.tick(next + interval * 3);
+            }
+            assert_eq!(timer.poll(1), first);
+            assert!(timer.deadline().is_none());
+            if gettime {
+                assert_eq!(timer.update(None).0, interval);
+                assert_eq!(timer.poll(1), first);
+                assert!(timer.deadline().is_some());
+                timer.state.lock().unwrap().deadline = Some(Instant::now());
+                assert_ne!(timer.poll(1), first);
+            }
+            assert_eq!(
+                timer.read(8).unwrap(),
+                (5 + u64::from(gettime)).to_le_bytes()
+            );
+            assert!(timer.deadline().is_some());
+            assert_eq!(timer.read(8), Err(Errno(11)));
+        }
+    }
     #[test]
     fn monotonic_timer_keeps_its_remaining_time_across_session_pause() {
         let clock = trames_shared::monotonic::Monotonic::session(true, true);
@@ -349,34 +365,13 @@ mod tests {
             let mut state = timer.state.lock().unwrap();
             let deadline = state.boot.as_ref().unwrap().deadline;
             state.tick_boot(now, deadline + Duration::from_secs(10));
-            assert_eq!(state.pending, 1);
+            assert_eq!(state.timer.take_ticks(), Ok(1));
             drop(state);
             v.credentials = crate::Credentials::user(1000, 1000);
             assert_eq!(TimerFd::check_alarm(clock, &v.credentials), Err(Errno(1)));
             assert_eq!(v.timerfd(clock, O_NONBLOCK), Err(Errno(1)));
             v.credentials = crate::Credentials::default();
         }
-    }
-    #[test]
-    fn periodic_expirations_keep_phase_accumulate_and_saturate() {
-        let now = Instant::now();
-        let mut state = State {
-            deadline: Some(now - Duration::from_millis(9)),
-            boot: None,
-            interval: Duration::from_millis(1),
-            pending: 0,
-            epoch: 0,
-            cancel: None,
-            cancelled: false,
-            absolute: None,
-        };
-        state.tick(now);
-        assert_eq!(state.pending, 10);
-        assert_eq!(state.deadline, Some(now + Duration::from_millis(1)));
-        state.pending = u64::MAX - 1;
-        state.tick(now + Duration::from_millis(5));
-        assert_eq!(state.pending, u64::MAX);
-        assert_eq!(state.deadline, Some(now + Duration::from_millis(6)));
     }
     #[test]
     fn owner_worker_read_and_edge_oneshot_epoll_share_timer_state() {
@@ -430,13 +425,13 @@ mod sleep_tests {
         let mut state = timer.state.lock().unwrap();
         let target = state.boot.as_ref().unwrap().deadline;
         state.tick_boot(now, target + Duration::from_secs(9));
-        assert_eq!(state.pending, 5);
+        assert_eq!(state.timer.take_ticks(), Ok(5));
         assert_eq!(state.deadline, Some(now + Duration::from_secs(1)));
         drop(state);
         let monotonic = TimerFd::new(1);
         monotonic.update(Some((Duration::ZERO, Some(now + Duration::from_secs(1)))));
         monotonic.state.lock().unwrap().tick(now);
-        assert_eq!(monotonic.state.lock().unwrap().pending, 0);
+        assert_eq!(monotonic.poll(1).0, 0);
     }
     #[test]
     fn large_boottime_interval_keeps_canonical_remaining_without_overflowing_native_units() {
@@ -446,7 +441,7 @@ mod sleep_tests {
         let mut state = timer.state.lock().unwrap();
         let target = state.boot.as_ref().unwrap().deadline;
         state.tick_boot(now, target + Duration::from_millis(1));
-        assert_eq!(state.pending, 1);
+        assert_eq!(state.timer.take_ticks(), Ok(1));
         assert!(state.boot.as_ref().unwrap().deadline > target + Duration::from_secs(100));
     }
     #[test]

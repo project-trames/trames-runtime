@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod epoll;
 mod errno;
 pub use errno::Errno;
+pub mod eventfd;
 pub mod io;
 pub mod limits;
 pub mod locks;
@@ -22,6 +23,7 @@ pub mod poll_mask;
 mod position;
 pub mod status;
 pub mod terminal;
+pub mod timerfd;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

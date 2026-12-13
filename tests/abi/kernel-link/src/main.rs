@@ -168,6 +168,7 @@ fn transaction() -> Result<(), u32> {
         return Err(19);
     }
     pipe.close(true, false);
+    periodic_event()?;
     let mut tty = Terminal::default();
     let (n, signals, status) = tty.master_input(black_box(b"ab\x7fc\r")).map_err(|e| e.0)?;
     if n != 5
@@ -182,6 +183,37 @@ fn transaction() -> Result<(), u32> {
     tls()?;
     Ok(())
 }
+
+fn periodic_event() -> Result<(), u32> {
+    use core::time::Duration;
+    use trames_kernel::files::{epoll::WatchState, eventfd::Counter, timerfd::Timer};
+    let mut timer = Timer::default();
+    let period = Duration::from_nanos(black_box(100));
+    timer.replace(period, None).map_err(|e| e.0)?;
+    let mut watch = WatchState::new(0x80000001, 29, false);
+    if timer.expire(Duration::ZERO) != Some(period) {
+        return Err(20);
+    }
+    let (ready, epoch) = timer.poll(1);
+    if watch.observe(ready, epoch) != Some((1, 29))
+        || timer.expire(Duration::from_nanos(black_box(310))) != Some(Duration::from_nanos(90))
+    {
+        return Err(21);
+    }
+    let (ready, epoch) = timer.poll(1);
+    if watch.observe(ready, epoch).is_some() || !timer.rearm() {
+        return Err(22);
+    }
+    let event = Counter::new(0, false);
+    event
+        .write(&timer.take_ticks().map_err(|e| e.0)?.to_le_bytes())
+        .map_err(|e| e.0)?;
+    if event.poll(5) != 5 || event.read() != Ok(5) || event.poll(5) != 4 {
+        return Err(23);
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "x86_64")]
 fn tls() -> Result<(), u32> {
     use trames_execution::{SyscallEntry, X86_64UserState};

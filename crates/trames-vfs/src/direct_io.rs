@@ -49,11 +49,9 @@ type NativeSources = Mutex<Vec<std::sync::Weak<dyn trames_shared::ReadinessDrive
 pub(super) struct EventCounter {
     // No allocation for ordinary eventfds, GPU or callback-only producers.
     native_sources: std::sync::OnceLock<Box<NativeSources>>,
-    count: AtomicU64,
+    counter: trames_kernel_files::eventfd::Counter,
     native_writers: AtomicU64,
-    semaphore: bool,
     readiness: Arc<Readiness>,
-    epoch: [AtomicU64; 2],
 }
 impl trames_shared::ReadinessDriver for EventCounter {
     fn external(&self) -> bool {
@@ -99,14 +97,12 @@ impl EventCounter {
         }
         Ok(())
     }
-    pub(super) fn new(count: u64, semaphore: bool) -> Self {
+    pub(super) fn new(count: u32, semaphore: bool) -> Self {
         Self {
             native_sources: Default::default(),
-            count: AtomicU64::new(count),
+            counter: trames_kernel_files::eventfd::Counter::new(count, semaphore),
             native_writers: AtomicU64::new(0),
-            semaphore,
             readiness: Arc::default(),
-            epoch: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
     pub(super) fn read(&self, count: usize) -> Result<Vec<u8>> {
@@ -114,47 +110,23 @@ impl EventCounter {
             return Err(Errno(22));
         }
         self.refresh_native().map_err(|_| Errno(5))?;
-        // Eventfd is an actual synchronization operation: acquiring the counter
-        // observes data published before a successful writer's release RMW.
-        let old = self
-            .count
-            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-                (n != 0).then(|| if self.semaphore { n - 1 } else { 0 })
-            })
-            .map_err(|_| Errno(11))?;
-        self.epoch[1].fetch_add(1, Ordering::Relaxed);
+        let value = self.counter.read()?;
         self.readiness.notify_atomic();
-        Ok((if self.semaphore { 1 } else { old })
-            .to_le_bytes()
-            .to_vec())
+        Ok(value.to_le_bytes().to_vec())
     }
     pub(super) fn write(&self, bytes: &[u8]) -> Result<usize> {
-        if bytes.len() != 8 {
-            return Err(Errno(22));
-        }
-        let value = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-        if value == u64::MAX {
-            return Err(Errno(22));
-        }
-        self.count
-            .try_update(Ordering::Release, Ordering::Relaxed, |n| {
-                n.checked_add(value).filter(|n| *n < u64::MAX)
-            })
-            .map_err(|_| Errno(11))?;
-        self.epoch[0].fetch_add(1, Ordering::Relaxed);
+        let written = self.counter.write(bytes)?;
         self.readiness.notify_atomic();
-        Ok(8)
+        Ok(written)
     }
     pub(super) fn poll(&self, events: u16) -> u16 {
         if self.refresh_native().is_err() {
             return 8;
         }
-        let count = self.count.load(Ordering::Relaxed);
-        (if count > 0 { events & 1 } else { 0 })
-            | (if count < u64::MAX - 1 { events & 4 } else { 0 })
+        self.counter.poll(events)
     }
     pub(super) fn epoch(&self) -> [u64; 2] {
-        self.epoch.each_ref().map(|n| n.load(Ordering::Relaxed))
+        self.counter.epoch()
     }
 }
 

@@ -198,6 +198,7 @@ pub use pty::{
     TerminalSignals, TerminalTask,
 };
 pub use trames_kernel_files::terminal;
+pub use trames_kernel_files::timerfd;
 mod storage;
 #[cfg(test)]
 mod storage_tests;
