@@ -5,6 +5,9 @@ use crate::Errno;
 use alloc::vec;
 use alloc::{collections::VecDeque, vec::Vec};
 
+mod output;
+pub use output::ConsoleOutput;
+
 const CAPACITY: usize = 65536;
 
 const CANON_PAYLOAD: usize = 4095;
@@ -104,14 +107,16 @@ impl Terminal {
         self.echo = echo;
     }
     pub fn drain_output(&mut self, maximum: usize) -> Vec<u8> {
-        self.drain(maximum, false)
+        let mut bytes = Vec::new();
+        self.drain_into(maximum, false, &mut bytes);
+        bytes
     }
-    fn drain(&mut self, maximum: usize, packet: bool) -> Vec<u8> {
+    fn drain_into(&mut self, maximum: usize, packet: bool, bytes: &mut Vec<u8>) {
         let take = maximum.min(self.output_queue.len());
         if take != 0 {
             self.output_space_epoch = self.output_space_epoch.wrapping_add(1);
         }
-        let mut bytes = Vec::with_capacity(take + usize::from(packet));
+        bytes.reserve(take + usize::from(packet));
         if packet {
             bytes.push(0);
         }
@@ -119,7 +124,6 @@ impl Terminal {
         if take != 0 {
             self.flush_echo();
         }
-        bytes
     }
     /// The endpoint handles packet status before requesting data.
     pub fn master_data(
@@ -128,8 +132,20 @@ impl Terminal {
         packet: bool,
         closed: bool,
     ) -> Result<Vec<u8>, Errno> {
+        let mut bytes = Vec::new();
+        self.master_data_into(count, packet, closed, &mut bytes)?;
+        Ok(bytes)
+    }
+    /// Append one master read to a caller-owned buffer.
+    pub fn master_data_into(
+        &mut self,
+        count: usize,
+        packet: bool,
+        closed: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if self.flow_stopped {
             return Err(Errno(11));
@@ -137,7 +153,8 @@ impl Terminal {
         if self.output_queue.is_empty() {
             return Err(Errno(if closed { 5 } else { 11 }));
         }
-        Ok(self.drain(count - usize::from(packet), packet))
+        self.drain_into(count - usize::from(packet), packet, bytes);
+        Ok(())
     }
     pub fn input_capacity(&self) -> usize {
         CAPACITY - self.edit.len() - self.queued_charge

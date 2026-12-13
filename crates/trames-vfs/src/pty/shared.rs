@@ -133,22 +133,31 @@ impl PtyIo {
         self.terminal.readiness.notify_locked();
     }
     pub fn master_read(&self, count: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.master_read_into(count, &mut bytes)?;
+        Ok(bytes)
+    }
+    pub fn read_console(&self, output: &mut terminal::ConsoleOutput) -> Result<()> {
+        output.refill(|bytes| self.master_read_into(4096, bytes))
+    }
+    fn master_read_into(&self, count: usize, bytes: &mut Vec<u8>) -> Result<()> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let packet = self.packet.load(Ordering::Relaxed);
         if packet {
             let status = self.packet_status.swap(0, Ordering::Relaxed);
             if status != 0 {
                 self.notify();
-                return Ok(vec![status]);
+                bytes.push(status);
+                return Ok(());
             }
         }
         let mut tty = self.terminal.borrow_mut();
         let closed = tty.output_queue.is_empty()
             && self.slave_opened.load(Ordering::Relaxed)
             && self.slaves.load(Ordering::Relaxed) == 0;
-        tty.master_data(count, packet, closed)
+        tty.master_data_into(count, packet, closed, bytes)
     }
     fn poll_locked(&self, tty: &Terminal, master: bool, events: u16) -> u16 {
         if master {

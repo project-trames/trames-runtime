@@ -3,45 +3,39 @@
 use std::{io, sync::Arc};
 use trames_linux::{GuestOutput, HostMemoryInfo, HostSpawn, OutputFd, TerminalEvent};
 pub use trames_vfs::terminal::Terminal;
-use trames_vfs::{Errno, Pty, Vfs};
+use trames_vfs::{terminal::ConsoleOutput, Errno, Pty, Vfs};
 
 pub(crate) trait Executor: Send + Sync {
     fn write(&self, work: Write);
 }
 pub(crate) struct Write {
-    pub source: Arc<dyn trames_vfs::ConsoleIo>,
-    pub pair: Arc<Pty>,
-    pub bytes: Vec<u8>,
-    pub offset: usize,
-    pub result: Arc<Pending>,
+    source: Arc<dyn trames_vfs::ConsoleIo>,
+    pair: Arc<Pty>,
+    output: ConsoleOutput,
+    result: Arc<Pending>,
 }
 impl Write {
+    pub(crate) fn fail(self) {
+        self.result.complete(self.output, Err(Errno(5)));
+    }
     pub(crate) fn run(mut self) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.flush()))
             .unwrap_or(Err(Errno(5)));
-        self.result
-            .complete(self.bytes, self.offset, result.map(|()| 0));
+        self.result.complete(self.output, result);
     }
     fn flush(&mut self) -> Result<(), Errno> {
         // Continue on this original I/O worker, not through the host poller for
         // every 4 KiB. Bound one assignment so unrelated native files can run.
         for step in 0..16 {
-            let n = self.source.write(
-                trames_vfs::ConsoleStream::Output,
-                &self.bytes[self.offset..],
-            )?;
-            if n > self.bytes.len() - self.offset {
-                return Err(Errno(5));
-            }
-            self.offset += n;
-            if self.offset != self.bytes.len() || step == 15 {
+            let n = self
+                .source
+                .write(trames_vfs::ConsoleStream::Output, self.output.pending())?;
+            self.output.advance(n)?;
+            if !self.output.pending().is_empty() || step == 15 {
                 return Ok(());
             }
-            match self.pair.master_read(4096) {
-                Ok(bytes) => {
-                    self.bytes = bytes;
-                    self.offset = 0;
-                }
+            match self.pair.read_console(&mut self.output) {
+                Ok(()) => {}
                 Err(Errno(5 | 11)) => return Ok(()),
                 Err(error) => return Err(error),
             }
@@ -49,14 +43,14 @@ impl Write {
         unreachable!()
     }
 }
-type Reply = (Vec<u8>, usize, Result<usize, Errno>);
-pub(crate) struct Pending(
+type Reply = (ConsoleOutput, Result<(), Errno>);
+struct Pending(
     std::sync::Mutex<Option<Reply>>,
     Option<Arc<trames_linux::HostWake>>,
 );
 impl Pending {
-    pub(crate) fn complete(&self, bytes: Vec<u8>, offset: usize, result: Result<usize, Errno>) {
-        *self.0.lock().unwrap() = Some((bytes, offset, result));
+    fn complete(&self, output: ConsoleOutput, result: Result<(), Errno>) {
+        *self.0.lock().unwrap() = Some((output, result));
         if let Some(wake) = &self.1 {
             wake.notify();
         }
@@ -66,8 +60,7 @@ impl Pending {
 pub(crate) struct Adapter<'a, T: GuestOutput> {
     inner: &'a mut T,
     terminal: Option<Arc<Pty>>,
-    output: Vec<u8>,
-    consumed: usize,
+    output: ConsoleOutput,
     console: Option<Arc<dyn trames_vfs::ConsoleIo>>,
     executor: Arc<dyn Executor>,
     pending: Option<Arc<Pending>>,
@@ -79,8 +72,7 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
         Self {
             inner,
             terminal,
-            output: Vec::new(),
-            consumed: 0,
+            output: ConsoleOutput::default(),
             console,
             executor,
             pending: None,
@@ -92,17 +84,14 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
             return Ok(true);
         };
         let result = pending.0.lock().unwrap().take();
-        let Some((bytes, offset, result)) = result else {
+        let Some((output, result)) = result else {
             return Ok(false);
         };
         self.pending = None;
-        self.output = bytes;
-        self.consumed = offset;
+        self.output = output;
         match result {
-            Ok(n) if n <= self.output.len() - offset => self.consumed += n,
-            Err(Errno(11)) => {}
+            Ok(()) | Err(Errno(11)) => {}
             Err(error) => return Err(io_error(error)),
-            _ => return Err(io::Error::other("invalid terminal output count")),
         }
         Ok(true)
     }
@@ -149,40 +138,32 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
             return Ok(());
         }
         let pair = self.terminal.as_ref().expect("embedding transport");
-        if self.consumed == self.output.len() {
-            self.output.clear();
-            self.consumed = 0;
-            match pair.master_read(4096) {
-                Ok(bytes) => self.output = bytes,
+        if self.output.pending().is_empty() {
+            match pair.read_console(&mut self.output) {
+                Ok(()) => {}
                 Err(Errno(5 | 11)) => {}
                 Err(error) => return Err(io_error(error)),
             }
         }
-        if self.consumed != self.output.len() {
+        if !self.output.pending().is_empty() {
             if let Some(console) = self.console.as_ref().filter(|c| c.host_work()) {
                 if console.poll(trames_vfs::ConsoleStream::Output, 4).0 != 0 {
                     let result = Arc::new(Pending(Default::default(), self.wake.clone()));
                     let work = Write {
                         source: console.clone(),
                         pair: pair.clone(),
-                        bytes: std::mem::take(&mut self.output),
-                        offset: self.consumed,
+                        output: std::mem::take(&mut self.output),
                         result: result.clone(),
                     };
-                    self.consumed = 0;
                     self.pending = Some(result);
                     self.executor.write(work);
                 }
                 return Ok(());
             }
-            match self
-                .inner
-                .write(OutputFd::Stdout, &self.output[self.consumed..])
-            {
-                Ok(n) if n <= self.output.len() - self.consumed => self.consumed += n,
+            match self.inner.write(OutputFd::Stdout, self.output.pending()) {
+                Ok(n) => self.output.advance(n).map_err(io_error)?,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
-                _ => return Err(io::Error::other("invalid terminal output count")),
             }
         }
         Ok(())
@@ -195,9 +176,7 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
         let mut tty = pair.terminal.borrow_mut();
         // CPUs have stopped. Unwritten accepted host bytes remain first on a
         // resumable Runtime; a guest flush can never discard a later write.
-        for &byte in self.output[self.consumed..].iter().rev() {
-            tty.output_queue.push_front(byte);
-        }
+        self.output.restore(&mut tty);
         Some(tty.clone())
     }
 }
@@ -255,7 +234,7 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
                         }
                     }
                 }
-                if self.pending.is_none() && self.consumed != self.output.len() {
+                if self.pending.is_none() && !self.output.pending().is_empty() {
                     if console.poll(trames_vfs::ConsoleStream::Output, 4).0 != 0 {
                         wait.wake().notify();
                     } else {
@@ -314,7 +293,7 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
         let empty = self.terminal.as_ref().is_none_or(|pair| {
             let tty = pair.terminal.borrow();
             self.pending.is_none()
-                && self.consumed == self.output.len()
+                && self.output.pending().is_empty()
                 && tty.output_queue.is_empty()
                 && tty.echo.is_empty()
         });
@@ -419,6 +398,62 @@ mod tests {
         adapter.finish();
         assert_eq!(host.output, b"abcdZ");
     }
+    #[test]
+    fn worker_stall_then_rejection_returns_only_the_unsent_suffix() {
+        struct Queue(Mutex<Option<Write>>);
+        impl Executor for Queue {
+            fn write(&self, work: Write) {
+                assert!(self.0.lock().unwrap().replace(work).is_none());
+            }
+        }
+        let (vfs, pair) = terminal();
+        let queue = Arc::new(Queue(Mutex::new(None)));
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let written = sink.clone();
+        let source = trames_vfs::ConsoleCallbacks::new(
+            |_| Err(Errno(11)),
+            move |_, bytes| {
+                let mut dst = written.lock().unwrap();
+                let n = match dst.len() {
+                    0 => bytes.len(),
+                    4096 => 2,
+                    _ => return Err(Errno(11)),
+                };
+                dst.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            },
+            |_, events| (events & 4, [0; 2]),
+        )
+        .host();
+        let mut host = Host {
+            source: Arc::new(source),
+            ..Host::default()
+        };
+        let mut input = vec![b'x'; 4096];
+        input.extend_from_slice(b"abcd");
+        pair.terminal.borrow_mut().queue_output(&input).unwrap();
+        let mut adapter = Adapter::new(&mut host, Some(pair.clone()), queue.clone());
+        adapter.poll_host(&vfs).unwrap();
+        let work = queue.0.lock().unwrap().take().unwrap();
+        work.run();
+        assert_eq!(*sink.lock().unwrap(), &input[..4098]);
+        for retry in 0..2 {
+            adapter.poll_host(&vfs).unwrap();
+            let work = queue.0.lock().unwrap().take().unwrap();
+            assert_eq!(work.output.pending(), b"cd");
+            if retry == 0 {
+                work.run();
+            } else {
+                work.fail();
+            }
+        }
+        pair.terminal.borrow_mut().queue_output(b"new").unwrap();
+        assert!(adapter.poll_host(&vfs).is_err());
+        let mut saved = adapter.finish().unwrap();
+        assert_eq!(saved.drain_output(64), b"cdnew");
+        assert_eq!(*sink.lock().unwrap(), &input[..4098]);
+    }
+
     #[test]
     fn host_input_eof_is_a_half_close_and_keeps_guest_output_alive() {
         let (vfs, pair) = terminal();

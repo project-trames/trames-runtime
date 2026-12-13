@@ -258,10 +258,7 @@ impl<C: Cpu> DiskJob<C> {
     fn fail(self) {
         match self {
             Self::File(_, result) => result.fail(5),
-            Self::Console(work) => {
-                work.result
-                    .complete(work.bytes, work.offset, Err(trames_vfs::Errno(5)))
-            }
+            Self::Console(work) => work.fail(),
             Self::Image(_, result) => result.complete(Err(trames_vfs::Errno(5).into())),
             Self::Host(work, _) => work.fail(),
         }
