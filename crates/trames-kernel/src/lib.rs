@@ -14,6 +14,7 @@ pub mod identity;
 pub mod lifecycle;
 pub mod placement;
 pub mod preemption;
+pub mod rseq;
 pub mod scheduling;
 pub mod signal;
 pub mod sync;
@@ -38,8 +39,6 @@ pub mod perf;
 pub mod power;
 #[cfg(feature = "hosted")]
 pub mod query;
-#[cfg(feature = "hosted")]
-pub mod rseq;
 #[cfg(feature = "hosted")]
 pub mod task_control;
 #[cfg(feature = "hosted")]

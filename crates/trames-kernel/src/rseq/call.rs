@@ -1,53 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unregister resets the original TLS fields before clearing registration.
-//! Its accepted scalar arguments and completed stores survive a page wait.
+//! Unregister clears the original task only after all TLS stores succeed.
 use super::*;
-use trames_memory::{CopiedOutput, MemoryError};
 
 pub struct Call {
-    args: [u64; 6],
-    accepted: bool,
-    unregister: bool,
-    output: CopiedOutput,
-    done: bool,
+    stage: Stage,
+    ids: Ids,
+}
+enum Stage {
+    Start([u64; 4]),
+    Reset(u64),
+    Done,
 }
 impl Call {
-    pub fn new(args: [u64; 6]) -> Self {
+    pub fn new([address, length, flags, signature, _, _]: [u64; 6]) -> Self {
         Self {
-            args,
-            accepted: false,
-            unregister: false,
-            output: Default::default(),
-            done: false,
+            stage: Stage::Start([address, length, flags, signature]),
+            ids: Ids::default(),
         }
     }
-    /// The caller retains the same original task across every progress call.
-    pub fn progress(
+
+    /// Resume on the same original task. Dropping a partial reset leaves
+    /// the registration in force and does not undo completed user stores.
+    pub fn advance<M: UserMemory>(
         &mut self,
-        task: &Rseq,
-        memory: &mut impl CpuMemory,
-    ) -> Result<(), ResumeError> {
-        if self.done {
-            return Ok(());
+        task: &RseqFor<impl ShortLocks>,
+        memory: &mut M,
+    ) -> Result<(), Failure<M::Fault>> {
+        if let Stage::Start(args) = self.stage {
+            self.stage = match task.prepare_call(args).map_err(Failure::Error)? {
+                Some(old) => Stage::Reset(old.address),
+                None => Stage::Done,
+            };
         }
-        if !self.accepted {
-            if let Some(registration) = task.prepare_call(self.args).map_err(ResumeError::Error)? {
-                for (offset, value) in [(0, 0u32), (4, u32::MAX), (20, 0), (24, 0)] {
-                    self.output
-                        .push_slice(registration.address + offset, &value.to_le_bytes());
-                }
-                self.unregister = true;
-            }
-            self.accepted = true;
-        }
-        self.output.progress(memory).map_err(|error| match error {
-            MemoryError::Pending(fault) => ResumeError::Page(fault),
-            _ => ResumeError::Error(Errno(14)),
-        })?;
-        if self.unregister {
+        if let Stage::Reset(address) = self.stage {
+            self.ids.publish(memory, address, None)?;
             task.clear();
+            self.stage = Stage::Done;
         }
-        self.done = true;
         Ok(())
     }
 }
