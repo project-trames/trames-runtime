@@ -102,25 +102,44 @@ struct Connection {
     read: Interest,
     write: Interest,
 }
+// Releasing a pipe reservation can wake the bridge itself. Once the
+// native descriptor stalls, only an event for this descriptor can authorize
+// another host attempt. Ordinary guest notifications still detect last close.
+struct RelayWake {
+    parent: Arc<IoSignal>,
+    native: Arc<IoSignal>,
+}
+impl RelayWake {
+    fn new(parent: &Arc<IoSignal>) -> Arc<Self> {
+        Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
+            parent: parent.clone(),
+            native: IoSignal::new(0, me.clone()),
+        })
+    }
+}
+impl IoWake for RelayWake {
+    fn wake_io(&self, _: &Arc<IoSignal>) {
+        self.parent.notify();
+    }
+}
 // Endpoint ownership is shared; inode metadata remains an owner projection.
 // Keeping that anchor preserves the original unlink/inotify/node lifetime.
-struct PipeRelay {
-    host: trames_shared::NativePipe,
+struct PipeRelay<H = trames_shared::NativePipe> {
+    host: H,
+    wake: Option<Arc<RelayWake>>,
+    waiting_host: bool,
     guest: Arc<PipeEndpoint>,
     _metadata: Option<NodeRef>,
     to_native: bool,
     interest: Interest,
     subscription: Option<IoSubscription>,
 }
-impl PipeRelay {
-    fn new(
-        host: trames_shared::NativePipe,
-        pipe: Pipe,
-        to_native: bool,
-        metadata: Option<NodeRef>,
-    ) -> Self {
+impl<H: Read + Write> PipeRelay<H> {
+    fn new(host: H, pipe: Pipe, to_native: bool, metadata: Option<NodeRef>) -> Self {
         Self {
             host,
+            wake: None,
+            waiting_host: false,
             guest: PipeEndpoint::anonymous(pipe.data, to_native, !to_native),
             _metadata: metadata,
             to_native,
@@ -129,39 +148,55 @@ impl PipeRelay {
         }
     }
     fn pump(&mut self) -> bool {
-        let mut pipe = self.guest.data.lock().unwrap();
+        use crate::stream_transfer::{ReadLease, WriteLease};
+        const LIMIT: usize = 16384;
+        if let Some(wake) = &self.wake {
+            if self.waiting_host && !wake.native.ready() {
+                let pipe = self.guest.data.lock().unwrap();
+                return if self.to_native {
+                    !pipe.eof()
+                } else {
+                    pipe.readers != 0
+                };
+            }
+            wake.native.reset();
+        }
+        self.waiting_host = false;
+        let pipe = self.guest.data.clone();
         if self.to_native {
-            if !pipe.readable() {
-                return !pipe.eof();
-            }
-            let bytes = pipe.prefix(16384);
-            match self.host.write(&bytes) {
-                Ok(n) => {
-                    pipe.consume(n);
-                    true
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                _ => false,
-            }
-        } else {
-            if pipe.readers == 0 {
+            let (lease, bytes) = match ReadLease::take(pipe, LIMIT) {
+                Ok(pair) => pair,
+                Err(Errno(11)) => return true,
+                Err(_) => return false,
+            };
+            if bytes.is_empty() {
                 return false;
             }
-            let room = pipe.write_room().min(16384);
-            if room == 0 {
-                return true;
-            }
-            let mut bytes = vec![0; room];
-            match self.host.read(&mut bytes) {
-                Ok(0) => false,
-                Ok(n) => {
-                    pipe.append(&bytes[..n]);
-                    true
+            // The original prefix stays reserved, but no pipe guard enters
+            // host I/O. A short write commits only its accepted prefix.
+            match self.host.write(&bytes) {
+                Ok(n) if n != 0 && n <= bytes.len() => {
+                    lease.commit(n);
+                    return true;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                _ => false,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                _ => return false,
             }
-        }
+        } else {
+            let mut lease = match WriteLease::take(pipe, LIMIT, false) {
+                Ok(lease) => lease,
+                Err(Errno(11)) => return true,
+                Err(_) => return false,
+            };
+            let mut bytes = vec![0; lease.count];
+            match self.host.read(&mut bytes) {
+                Ok(n) if n != 0 && n <= bytes.len() => return lease.commit(&bytes[..n]).is_ok(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                _ => return false,
+            }
+        };
+        self.waiting_host = true;
+        true
     }
 }
 struct Binding {
@@ -569,16 +604,10 @@ impl IoWake for Bridge {
     }
 }
 impl Connection {
-    fn pump(&mut self, services: &Arc<Services>, signal: &Arc<IoSignal>) -> Result<bool> {
+    fn pump(&mut self, services: &Arc<Services>, signal: &Arc<IoSignal>) -> Result<()> {
         let server = &services.server;
         let importer = &services.importer;
-        let mut progress = false;
-        self.relays.retain_mut(|relay| {
-            let before = relay.guest.data.lock().unwrap().buffered();
-            let alive = relay.pump();
-            progress |= !alive || relay.guest.data.lock().unwrap().buffered() != before;
-            alive
-        });
+        self.relays.retain_mut(PipeRelay::pump);
         self.exports.retain(|(lease, _)| !lease.claimed());
         for _ in 0..16 {
             if self.outgoing.is_none() {
@@ -685,7 +714,6 @@ impl Connection {
                 Ok(count) => {
                     packet.done += count;
                     packet.fds.clear();
-                    progress = true;
                     if packet.done == packet.bytes.len() {
                         self.outgoing = None;
                     }
@@ -748,7 +776,6 @@ impl Connection {
                 Ok(count) => {
                     packet.done += count;
                     packet.rights = SharedRights::default();
-                    progress = true;
                     if packet.done == packet.bytes.len() {
                         self.incoming = None;
                     }
@@ -789,11 +816,12 @@ impl Connection {
                 pipe.write_room() != 0
             };
             drop(pipe);
+            let wake = relay.wake.get_or_insert_with(|| RelayWake::new(signal));
             relay
                 .interest
-                .update(needed, &relay.host, relay.to_native, &events, signal)?;
+                .update(needed, &relay.host, relay.to_native, &events, &wake.native)?;
         }
-        Ok(progress)
+        Ok(())
     }
 }
 impl Vfs {
@@ -1331,6 +1359,101 @@ mod tests {
         assert!(state.as_ref().unwrap().incoming.is_none());
         assert!(state.as_ref().unwrap().read.subscription.is_some());
     }
+    struct Probe {
+        calls: usize,
+        pipe: Arc<crate::direct_io::PipeResource>,
+    }
+    impl Read for Probe {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            assert!(self.pipe.unlocked());
+            self.calls += 1;
+            let pipe = self.pipe.lock().unwrap();
+            assert_eq!(pipe.reserved(), bytes.len());
+            if self.calls == 1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            bytes[..3].copy_from_slice(b"abc");
+            Ok(3)
+        }
+    }
+    impl Write for Probe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(self.pipe.unlocked());
+            self.calls += 1;
+            assert_eq!(bytes, b"abc");
+            let mut pipe = self.pipe.lock().unwrap();
+            assert_eq!(pipe.read(1), Err(Errno(11)));
+            if self.calls == 1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            assert_eq!(pipe.write(b"d"), Ok(1));
+            Ok(2)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn clipboard_relay_unlocks_for_native_io_and_waits_for_the_right_descriptor() {
+        let (_executor, target) = executor();
+        for to_native in [false, true] {
+            let parent = IoSignal::new(0, Arc::downgrade(&target));
+            let pipe = Pipe::new(7);
+            let peer = PipeEndpoint::anonymous(pipe.data.clone(), true, true);
+            let probe = Probe {
+                calls: 0,
+                pipe: pipe.data.clone(),
+            };
+            let mut relay = PipeRelay::new(probe, pipe, to_native, None);
+            let wake = RelayWake::new(&parent);
+            relay.wake = Some(wake.clone());
+            relay.subscription = Some(peer.data.readiness.subscribe(&parent));
+            if to_native {
+                peer.data.lock().unwrap().write(b"abc").unwrap();
+            }
+            parent.reset();
+            assert!(relay.pump());
+            assert_eq!(relay.host.calls, 1);
+            assert!(parent.ready());
+            assert_eq!(peer.data.lock().unwrap().reserved(), 0);
+            // The reservation release and other descriptors may wake this
+            // connection. None is a reason to touch the stalled host pipe.
+            for _ in 0..1024 {
+                parent.reset();
+                assert!(relay.pump());
+                assert!(!parent.ready());
+            }
+            assert_eq!(relay.host.calls, 1);
+            wake.native.notify();
+            assert!(parent.ready());
+            assert!(relay.pump());
+            assert_eq!(relay.host.calls, 2);
+            let mut data = peer.data.lock().unwrap();
+            assert_eq!(data.reserved(), 0);
+            assert_eq!(
+                data.read(8).unwrap(),
+                if to_native { &b"cd"[..] } else { b"abc" }
+            );
+        }
+    }
+    #[test]
+    fn clipboard_host_stall_does_not_hide_the_last_guest_reader_close() {
+        let (_executor, target) = executor();
+        let parent = IoSignal::new(0, Arc::downgrade(&target));
+        let pipe = Pipe::new(8);
+        let peer = PipeEndpoint::anonymous(pipe.data.clone(), true, false);
+        let probe = Probe {
+            calls: 0,
+            pipe: pipe.data.clone(),
+        };
+        let mut relay = PipeRelay::new(probe, pipe, false, None);
+        relay.wake = Some(RelayWake::new(&parent));
+        assert!(relay.pump());
+        drop(peer);
+        assert!(!relay.pump());
+        assert_eq!(relay.host.calls, 1);
+    }
+
     #[test]
     fn clipboard_pipe_relays_preserve_bytes_backpressure_and_eof() {
         let mut vfs = Vfs::default();

@@ -173,6 +173,10 @@ pub(super) struct PipeGuard<'a> {
     before: [u64; 2],
 }
 impl PipeResource {
+    #[cfg(test)]
+    pub(super) fn unlocked(&self) -> bool {
+        self.data.try_lock().is_ok()
+    }
     pub fn new() -> Self {
         Self {
             data: Mutex::new(PipeData::new()),
