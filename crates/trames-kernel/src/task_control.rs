@@ -28,8 +28,6 @@ pub struct Group {
 #[derive(Default)]
 struct State {
     group: crate::lifecycle::group::TaskGroup<IoTask, crate::completion::Completion>,
-    retired_io: crate::usage::IoUsage,
-    retired_cpu: std::time::Duration,
     child: Weak<Child>,
     tgid: u32,
 }
@@ -56,12 +54,15 @@ impl Publication {
         }
     }
 }
-impl State {
-    fn retire_usage(&mut self, task: &IoTask) {
-        self.retired_cpu = self.retired_cpu.saturating_add(task.proc_view.elapsed());
-        self.retired_io.include(task.io.snapshot());
+impl crate::lifecycle::group::Accounting for IoTask {
+    fn cpu_time(&self) -> std::time::Duration {
+        self.proc_view.elapsed()
     }
-
+    fn io_usage(&self) -> crate::usage::IoUsage {
+        self.io.snapshot()
+    }
+}
+impl State {
     fn tasks(&self) -> Vec<Arc<IoTask>> {
         self.group.live_members().map(|(_, t)| t).collect()
     }
@@ -207,7 +208,6 @@ impl Group {
         let (notice, status, migrations) = {
             let mut state = self.state.lock().unwrap();
             let cleanup = state.group.finish_exit(pid, task)?;
-            state.retire_usage(task);
             (state.acknowledge(), cleanup.status, cleanup.migrations)
         };
         complete_migrations(migrations);
@@ -284,9 +284,6 @@ impl Group {
     pub fn register(&self, task: &Arc<IoTask>, pid: u32) {
         let mut state = self.state.lock().unwrap();
         if let Some(displaced) = state.group.register(task, pid) {
-            if let Some(task) = displaced.task {
-                state.retire_usage(&task);
-            }
             drop(state);
             complete_migrations(displaced.migrations);
         }
@@ -310,18 +307,14 @@ impl Group {
             notice.publish();
         }
     }
-    pub(crate) fn retire(&self, pid: u32, mark: impl FnOnce()) {
+    pub(crate) fn retire(&self, pid: u32, original: &IoTask, mark: impl FnOnce()) {
         let (notice, migrations) = {
             let mut s = self.state.lock().unwrap();
             mark();
-            let removed = s.group.retire(pid);
-            if let Some(task) = removed.as_ref().and_then(|m| m.task.as_ref()) {
-                s.retire_usage(task);
-            }
-            (
-                s.acknowledge(),
-                removed.map_or_else(Vec::new, |m| m.migrations),
-            )
+            let Some(removed) = s.group.retire(pid, original) else {
+                return;
+            };
+            (s.acknowledge(), removed.migrations)
         };
         complete_migrations(migrations);
         if let Some(notice) = notice {
@@ -444,21 +437,10 @@ impl Group {
     /// Original process accounting includes retired threads; no host-wide clock
     /// or stopped-task wall time is charged to this process.
     pub fn cpu_time(&self) -> std::time::Duration {
-        let state = self.state.lock().unwrap();
-        state
-            .group
-            .originals()
-            .fold(state.retired_cpu, |total, task| {
-                total.saturating_add(task.proc_view.elapsed())
-            })
+        self.state.lock().unwrap().group.cpu_time()
     }
     pub(crate) fn io_usage(&self) -> crate::usage::IoUsage {
-        let state = self.state.lock().unwrap();
-        let mut total = state.retired_io;
-        for task in state.group.originals() {
-            total.include(task.io.snapshot());
-        }
-        total
+        self.state.lock().unwrap().group.io_usage()
     }
     pub fn retain_image_peak(&self, bytes: usize) {
         if bytes > self.image_peak() {
@@ -469,11 +451,7 @@ impl Group {
         self.image_peak.load(Ordering::Relaxed)
     }
     pub(crate) fn usage(&self) -> crate::usage::Usage {
-        crate::usage::Usage {
-            cpu: self.cpu_time(),
-            io: self.io_usage(),
-            peak_bytes: self.image_peak(),
-        }
+        self.state.lock().unwrap().group.usage(self.image_peak())
     }
     pub fn tasks(&self) -> Vec<Arc<IoTask>> {
         self.state.lock().unwrap().tasks()
@@ -605,6 +583,34 @@ mod tests {
         assert_eq!(wake.seen.load(Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn late_displaced_leader_exit_preserves_successor_and_its_current_usage() {
+        use core::time::Duration;
+        let (a, b, _child) = family();
+        let routes = crate::signal::IoRoutes::default();
+        routes.directory.publish(&a, 42, 42, 42, 1000, 1000);
+        routes.directory.publish(&b, 43, 42, 42, 1000, 1000);
+        let group = a.lifecycle();
+        a.proc_view.account(Duration::from_secs(2), 0);
+        b.proc_view.account(Duration::from_secs(3), 1);
+        a.io.complete(63, 0, Ok(7));
+        b.io.complete(64, 0, Ok(8));
+        routes.directory.publish(&b, 42, 42, 42, 1000, 1000);
+        assert_eq!(group.cpu_time(), Duration::from_secs(5));
+        a.exit();
+        assert!(group.has_live_members());
+        assert!(Arc::ptr_eq(&group.live_task().unwrap(), &b));
+        b.proc_view.account(Duration::from_secs(1), 1);
+        b.io.complete(63, 0, Ok(3));
+        assert_eq!(group.usage().cpu, Duration::from_secs(6));
+        assert_eq!(
+            group.usage().io.text(),
+            b"rchar: 10\nwchar: 8\nsyscr: 2\nsyscw: 1\n"
+        );
+        b.exit();
+        assert!(!group.has_live_members());
+        assert_eq!(group.usage().cpu, Duration::from_secs(6));
+    }
     fn family() -> (Arc<IoTask>, Arc<IoTask>, Arc<Child>) {
         let a = Arc::new(IoTask::default());
         let b = Arc::new(IoTask::default());

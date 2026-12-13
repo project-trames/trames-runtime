@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
-    group::TaskGroup,
+    group::{self, TaskGroup},
     parents::{Parentage, Relationships},
     wait::{ExitSignal, Record, Wait},
     Task,
@@ -21,6 +21,16 @@ impl Task for Thread {
     }
     fn kill_pending(&self) -> bool {
         false
+    }
+}
+impl group::Accounting for Thread {
+    fn cpu_time(&self) -> core::time::Duration {
+        core::time::Duration::from_secs(self.0 as u64)
+    }
+    fn io_usage(&self) -> crate::usage::IoUsage {
+        let io = crate::usage::TaskIo::default();
+        io.complete_return(63, 0, self.0 as u64);
+        io.snapshot()
     }
 }
 fn thread(id: u32) -> Arc<Thread> {
@@ -177,4 +187,54 @@ fn trap_and_group_events_are_distinct_and_pidfd_is_resolved_once() {
     assert!(!record.reaped);
     assert_eq!(req.select(&mut record).unwrap().code, 1);
     assert!(!req.matches(&record, |_| panic!(), 0));
+}
+
+#[test]
+fn displacement_and_late_exit_do_not_steal_a_migration_or_charge_twice() {
+    let mut group = TaskGroup::<Thread, ()>::default();
+    let (a, b) = (thread(3), thread(4));
+    group.register(&a, 3);
+    group.enter(&b, 4);
+    let wait = group.migrate(&b, Arc::default).unwrap();
+    let check = |group: &TaskGroup<Thread, ()>| {
+        let usage = group.usage(8192);
+        assert_eq!(usage.peak_bytes, 8192);
+        assert_eq!(usage.cpu, core::time::Duration::from_secs(7));
+        assert_eq!(usage.io.text(), b"rchar: 7\nwchar: 0\nsyscr: 2\nsyscw: 0\n");
+        assert_eq!(usage.cpu, group.cpu_time());
+        assert_eq!(usage.io.text(), group.io_usage().text());
+    };
+    check(&group);
+    group.register(&b, 3).unwrap();
+    assert!(group.retire(3, &a).is_none());
+    assert!(!group.quiescent(3));
+    check(&group);
+    let departure = group.retire(4, &b).unwrap();
+    assert_eq!(departure.migrations.len(), 1);
+    assert!(departure.migrations[0].ptr_eq(&Arc::downgrade(&wait)));
+    assert!(group.retire(3, &b).is_none());
+    assert!(!group.has_live_members());
+    drop((departure, a, b));
+    check(&group);
+}
+
+#[test]
+fn accounting_moves_only_on_matching_final_cleanup() {
+    let mut group = TaskGroup::<Thread, ()>::default();
+    let a = thread(8);
+    group.register(&a, 8);
+    assert_eq!(
+        group.begin_exit(8, &a, 9, false, || a.1.store(false, Relaxed)),
+        Some(true)
+    );
+    assert_eq!(group.cpu_time().as_secs(), 8);
+    assert!(group.finish_exit(8, &thread(8)).is_none());
+    assert_eq!(group.finish_exit(8, &a).unwrap().status, Some(9));
+    assert!(group.finish_exit(8, &a).is_none());
+    drop(a);
+    assert_eq!(group.cpu_time().as_secs(), 8);
+    assert_eq!(
+        group.io_usage().text(),
+        b"rchar: 8\nwchar: 0\nsyscr: 1\nsyscw: 0\n"
+    );
 }

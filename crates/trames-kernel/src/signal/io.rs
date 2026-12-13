@@ -557,7 +557,7 @@ impl IoTask {
         self.rseq.clear();
         self.trace_thread_exit(0);
         self.lifecycle()
-            .retire(self.pid.load(Ordering::Relaxed), || {
+            .retire(self.pid.load(Ordering::Relaxed), self, || {
                 self.live.store(false, Ordering::Relaxed);
                 self.proc_view.retire_perf();
             });

@@ -110,9 +110,12 @@ pub struct Usage {
 }
 impl Usage {
     pub fn include(&mut self, other: Self) {
-        self.io.include(other.io);
-        self.cpu = self.cpu.saturating_add(other.cpu);
+        self.include_thread(other.cpu, other.io);
         self.peak_bytes = self.peak_bytes.max(other.peak_bytes);
+    }
+    pub(crate) fn include_thread(&mut self, cpu: Duration, io: IoUsage) {
+        self.io.include(io);
+        self.cpu = self.cpu.saturating_add(cpu);
     }
     pub fn encode(self) -> [u8; 144] {
         rusage_bytes(self.cpu, self.peak_bytes)

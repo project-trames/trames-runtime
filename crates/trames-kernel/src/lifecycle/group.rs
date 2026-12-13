@@ -2,6 +2,9 @@
 //! Thread group policy. The caller owns the group lock and delivers migration
 //! completions and child notifications outside it.
 use super::Task;
+use crate::usage::{IoUsage, Usage};
+use core::time::Duration;
+
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -9,8 +12,16 @@ use alloc::{
 };
 use trames_execution::ExecutionInterrupt;
 
+/// Read only local counters inside the existing membership transaction.
+/// Implementations must not call an executor or take another group lock.
+pub trait Accounting: Task {
+    fn cpu_time(&self) -> Duration;
+    fn io_usage(&self) -> IoUsage;
+}
+
 pub struct TaskGroup<T, W> {
     members: BTreeMap<u32, Member<T, W>>,
+    retired: Usage,
     live: usize,
     killed: bool,
     stop: Option<(u32, bool)>,
@@ -21,6 +32,7 @@ impl<T, W> Default for TaskGroup<T, W> {
     fn default() -> Self {
         Self {
             members: BTreeMap::new(),
+            retired: Usage::default(),
             live: 0,
             killed: false,
             stop: None,
@@ -69,7 +81,7 @@ pub struct Continuation {
     pub code: i32,
 }
 
-impl<T: Task, W> TaskGroup<T, W> {
+impl<T: Accounting, W> TaskGroup<T, W> {
     pub fn live_members(&self) -> impl Iterator<Item = (u32, Arc<T>)> + '_ {
         self.members
             .iter()
@@ -79,6 +91,29 @@ impl<T: Task, W> TaskGroup<T, W> {
     pub fn originals(&self) -> impl Iterator<Item = Arc<T>> + '_ {
         self.members.values().filter_map(|m| m.task.upgrade())
     }
+    /// Retiring threads continue contributing here until removal. Include
+    /// both counters in one traversal when collecting a child for wait.
+    pub fn usage(&self, peak_bytes: usize) -> Usage {
+        let mut usage = Usage {
+            peak_bytes,
+            ..self.retired
+        };
+        for task in self.originals() {
+            usage.include_thread(task.cpu_time(), task.io_usage());
+        }
+        usage
+    }
+    pub fn cpu_time(&self) -> Duration {
+        self.originals().fold(self.retired.cpu, |sum, task| {
+            sum.saturating_add(task.cpu_time())
+        })
+    }
+    pub fn io_usage(&self) -> IoUsage {
+        self.originals().fold(self.retired.io, |mut sum, task| {
+            sum.include(task.io_usage());
+            sum
+        })
+    }
     pub fn has_live_members(&self) -> bool {
         self.live != 0
     }
@@ -86,13 +121,28 @@ impl<T: Task, W> TaskGroup<T, W> {
         if !m.retiring {
             self.live -= 1;
         }
+        let task = m.task.upgrade();
+        if let Some(original) = &task {
+            self.retired
+                .include_thread(original.cpu_time(), original.io_usage());
+        }
         Departure {
-            task: m.task.upgrade(),
+            task,
             migrations: m.migrations,
         }
     }
-    pub fn retire(&mut self, pid: u32) -> Option<Departure<T, W>> {
-        let member = self.members.remove(&pid)?;
+    /// A displaced leader can release its last projection after exec has
+    /// assigned the same number to another thread. The number is only a hint.
+    pub fn retire(&mut self, pid: u32, original: &T) -> Option<Departure<T, W>> {
+        let same = |m: &Member<T, W>| core::ptr::eq(m.task.as_ptr(), original);
+        let key = if self.members.get(&pid).is_some_and(same) {
+            pid
+        } else {
+            self.members
+                .iter()
+                .find_map(|(&id, m)| same(m).then_some(id))?
+        };
+        let member = self.members.remove(&key)?;
         Some(self.depart(member))
     }
     /// Rekey the original member on nonleader exec, including its running
@@ -223,6 +273,8 @@ impl<T: Task, W> TaskGroup<T, W> {
             return None;
         }
         let removed = self.members.remove(&pid)?;
+        self.retired
+            .include_thread(task.cpu_time(), task.io_usage());
         let status = if self.members.is_empty() && !self.completed {
             self.completed = true;
             self.exit_status
