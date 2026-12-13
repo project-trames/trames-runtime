@@ -1,107 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original parent-thread relationships. Structural changes lock this graph;
 //! PR_SET/GET_PDEATHSIG operate on the actual task's scalar state.
+pub use crate::lifecycle::parents::Parentage;
+use crate::lifecycle::{parents::Relationships, Task};
 use crate::signal::{Info, IoTask};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Mutex, Weak,
-    },
-};
+use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
-pub struct Parentage {
-    tid: AtomicU32,
-    thread: AtomicU32,
-    signal: AtomicU32,
-}
-impl Parentage {
-    pub fn parent_thread(&self) -> u32 {
-        self.thread.load(Ordering::Relaxed)
+impl Task for IoTask {
+    fn tid(&self) -> u32 {
+        self.tid()
     }
-    pub fn set_parent_thread(&self, tid: u32) {
-        self.thread.store(tid, Ordering::Relaxed);
+    fn tgid(&self) -> u32 {
+        self.tgid()
     }
-    pub fn death_signal(&self) -> u32 {
-        self.signal.load(Ordering::Relaxed)
+    fn live(&self) -> bool {
+        self.live()
     }
-    pub fn set_death_signal(&self, signal: u32) {
-        self.signal.store(signal, Ordering::Relaxed);
+    fn kill_pending(&self) -> bool {
+        self.pending_bits() & (1 << 8) != 0
     }
 }
 
 #[derive(Default)]
-pub struct Parents(Mutex<State>);
-#[derive(Default)]
-struct State {
-    tasks: BTreeMap<usize, Task>,
-    tids: BTreeMap<u32, usize>,
-}
-struct Task {
-    original: Weak<IoTask>,
-    parentage: Arc<Parentage>,
-    tid: u32,
-    parent: Option<usize>,
-    children: BTreeSet<usize>,
-}
-fn key(task: &Arc<IoTask>) -> usize {
-    Arc::as_ptr(task) as usize
-}
-impl State {
-    fn reparent(&mut self, child: usize, parent: Option<usize>, tid: u32) {
-        let previous = self.tasks.get(&child).and_then(|t| t.parent);
-        if previous != parent {
-            if let Some(old) = previous.and_then(|p| self.tasks.get_mut(&p)) {
-                old.children.remove(&child);
-            }
-            if let Some(new) = parent.and_then(|p| self.tasks.get_mut(&p)) {
-                new.children.insert(child);
-            }
-        }
-        if let Some(task) = self.tasks.get_mut(&child) {
-            task.parent = parent;
-            task.parentage.set_parent_thread(tid);
-        }
-    }
-}
+pub struct Parents(Mutex<Relationships<IoTask>>);
 impl Parents {
     pub(crate) fn original(&self, tid: u32) -> Option<Arc<IoTask>> {
-        let state = self.0.lock().unwrap();
-        state.tasks.get(state.tids.get(&tid)?)?.original.upgrade()
+        self.0.lock().unwrap().original(tid)
     }
-    /// Compare original process leaders under the same graph lock as reparent
-    /// and nonleader exec. A recycled numeric PID never becomes an ancestor.
     pub(crate) fn descendant(&self, child: &IoTask, ancestor: &IoTask) -> bool {
-        let state = self.0.lock().unwrap();
-        if [child, ancestor]
-            .into_iter()
-            .any(|task| state.tids.get(&task.tid()) != Some(&(std::ptr::from_ref(task) as usize)))
-        {
-            return false;
-        }
-        let mut at = state.tids.get(&child.tgid()).copied();
-        let wanted = state.tids.get(&ancestor.tgid()).copied();
-        if wanted.is_none() || !ancestor.live() || !child.live() {
-            return false;
-        }
-        for _ in 0..state.tasks.len() {
-            let Some(id) = at else { break };
-            if Some(id) == wanted {
-                return true;
-            }
-            let Some(parent) = state
-                .tasks
-                .get(&id)
-                .and_then(|t| t.parent)
-                .and_then(|p| state.tasks.get(&p))
-                .and_then(|p| p.original.upgrade())
-            else {
-                break;
-            };
-            at = state.tids.get(&parent.tgid()).copied();
-        }
-        false
+        self.0.lock().unwrap().descendant(child, ancestor)
     }
     pub fn publish(&self, task: &Arc<IoTask>, tid: u32, parentage: &Arc<Parentage>) {
         self.publish_from(task, tid, parentage, None);
@@ -116,58 +43,24 @@ impl Parents {
         inherit: Option<&Parentage>,
     ) {
         task.bind_parentage(parentage);
-        // Birth and exec publish identity. Ordinary cohort capture does not
-        // acquire the relationship lock; reparenting commits its own links.
-        if parentage.tid.load(Ordering::Relaxed) == tid {
+        if parentage.published_as(tid) {
             return;
         }
-        let mut state = self.0.lock().unwrap();
-        let id = key(task);
-        let mut wait_notice = None;
-        if let Some(old) = state
-            .tasks
-            .get(&id)
-            .map(|t| t.tid)
-            .filter(|&old| old != tid)
-        {
-            if state.tids.get(&old) == Some(&id) {
-                state.tids.remove(&old);
-            }
-            wait_notice = task
-                .lifecycle()
-                .wait_children()
-                .and_then(|c| c.transfer_owner(old, tid));
-            let children = &state.tasks[&id].children;
-            for child in children {
-                state.tasks[child].parentage.set_parent_thread(tid);
-            }
-        }
-        state.tids.insert(tid, id);
-        state
-            .tasks
-            .entry(id)
-            .or_insert_with(|| Task {
-                original: Arc::downgrade(task),
-                parentage: parentage.clone(),
-                tid,
-                parent: None,
-                children: BTreeSet::new(),
-            })
-            .tid = tid;
-        let parent_tid = inherit.unwrap_or(parentage).parent_thread();
-        let parent = state.tids.get(&parent_tid).copied().filter(|&p| p != id);
-        state.reparent(id, parent, parent_tid);
-        parentage.tid.store(tid, Ordering::Relaxed);
-        drop(state);
-        if let Some(n) = wait_notice {
+        let notice = self
+            .0
+            .lock()
+            .unwrap()
+            .publish(task, tid, parentage, inherit, |old, new| {
+                task.lifecycle()
+                    .wait_children()
+                    .and_then(|c| c.transfer_owner(old, new))
+            });
+        if let Some(n) = notice {
             n.notify();
         }
     }
     pub fn reparent(&self, child: &Arc<IoTask>, parent_tid: u32) {
-        let mut state = self.0.lock().unwrap();
-        let id = key(child);
-        let parent = state.tids.get(&parent_tid).copied().filter(|&p| p != id);
-        state.reparent(id, parent, parent_tid);
+        self.0.lock().unwrap().reparent(child, parent_tid);
     }
     /// Successor retains the original thread, including exec's future TID.
     /// Notifications run after the relationship transaction has completed.
@@ -185,48 +78,19 @@ impl Parents {
         info: Info,
     ) {
         task.release_tracees();
-        let (notifications, wait_notice) = {
-            let mut state = self.0.lock().unwrap();
-            let id = key(task);
-            let Some(removed) = state.tasks.remove(&id) else {
-                return;
-            };
-            if state.tids.get(&removed.tid) == Some(&id) {
-                state.tids.remove(&removed.tid);
-            }
-            if let Some(parent) = removed.parent.and_then(|p| state.tasks.get_mut(&p)) {
-                parent.children.remove(&id);
-            }
-            let wait_children = task.lifecycle().wait_children();
-            if removed.children.is_empty() && wait_children.is_none() {
-                return;
-            }
-            let (next_tid, next) = choose()
-                .filter(|(_, task)| state.tasks.contains_key(&key(task)) && task.live())
-                .map_or((0, None), |(tid, task)| (tid, Some(key(&task))));
-            let wait_notice = if next_tid != 0 && next_tid != removed.tid {
-                wait_children.and_then(|c| c.transfer_owner(removed.tid, next_tid))
-            } else {
-                None
-            };
-            let mut notifications = Vec::new();
-            for child in removed.children {
-                state.reparent(child, next, next_tid);
-                if let Some(child) = state.tasks.get(&child) {
-                    let signal = child.parentage.death_signal();
-                    if signal != 0 {
-                        if let Some(target) = child.original.upgrade().filter(|t| t.live()) {
-                            notifications.push((target, signal));
-                        }
-                    }
-                }
-            }
-            (notifications, wait_notice)
+        let changes = {
+            let mut graph = self.0.lock().unwrap();
+            let waits = task.lifecycle().wait_children();
+            graph.retire(
+                task,
+                choose,
+                waits.map(|children| move |old, new| children.transfer_owner(old, new)),
+            )
         };
-        if let Some(n) = wait_notice {
+        if let Some(n) = changes.wait_notice {
             n.notify();
         }
-        for (target, signal) in notifications {
+        for (target, signal) in changes.deaths {
             target.lifecycle_signal(signal, info);
         }
     }

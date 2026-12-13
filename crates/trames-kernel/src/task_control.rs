@@ -5,12 +5,9 @@ use crate::{
     children::{Child, Notice},
     signal::{Info, IoTask},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, Weak,
 };
 
 #[derive(Default)]
@@ -30,24 +27,11 @@ pub struct Group {
 }
 #[derive(Default)]
 struct State {
-    members: BTreeMap<u32, Member>,
+    group: crate::lifecycle::group::TaskGroup<IoTask, crate::completion::Completion>,
     retired_io: crate::usage::IoUsage,
     retired_cpu: std::time::Duration,
-    live: usize,
     child: Weak<Child>,
     tgid: u32,
-    killed: bool,
-    stop: Option<(u32, bool)>, // signo, fully acknowledged
-    exit_status: Option<i32>,
-    completed: bool,
-}
-struct Member {
-    task: Weak<IoTask>,
-    running: bool,
-    held: bool,
-    interrupt: Option<Arc<dyn trames_execution::ExecutionInterrupt>>,
-    retiring: bool,
-    migrations: Vec<Weak<crate::completion::Completion>>,
 }
 fn complete_migrations(migrations: Vec<Weak<crate::completion::Completion>>) {
     for wait in migrations.into_iter().filter_map(|wait| wait.upgrade()) {
@@ -79,37 +63,10 @@ impl State {
     }
 
     fn tasks(&self) -> Vec<Arc<IoTask>> {
-        self.members
-            .values()
-            .filter_map(|m| m.task.upgrade())
-            .filter(|t| t.live())
-            .collect()
+        self.group.live_members().map(|(_, t)| t).collect()
     }
     fn acknowledge(&mut self) -> Option<Publication> {
-        let (signal, announced) = self.stop?;
-        if announced || self.killed {
-            return None;
-        }
-        let mut live = false;
-        for member in self.members.values() {
-            if member.task.upgrade().is_some_and(|t| t.live()) {
-                live = true;
-                if member
-                    .task
-                    .upgrade()
-                    .is_some_and(|t| t.pending_bits() & (1 << 8) != 0)
-                {
-                    return None;
-                }
-                if member.running || member.held {
-                    return None;
-                }
-            }
-        }
-        if !live {
-            return None;
-        }
-        self.stop = Some((signal, true));
+        let signal = self.group.acknowledge()?;
         Some(Publication {
             event: self.child.upgrade().map(|c| c.stopped_quiet(signal)),
             info: Info {
@@ -154,18 +111,7 @@ impl Group {
 }
 impl Group {
     pub fn survivor(&self) -> Option<(u32, Arc<IoTask>)> {
-        self.state
-            .lock()
-            .unwrap()
-            .members
-            .iter()
-            .find_map(|(&pid, member)| {
-                member
-                    .task
-                    .upgrade()
-                    .filter(|task| task.live())
-                    .map(|task| (pid, task))
-            })
+        self.state.lock().unwrap().group.live_members().next()
     }
     /// Stop accepting signals/execution, but retain membership until the
     /// original resources and executor View have actually returned. Final
@@ -180,22 +126,8 @@ impl Group {
     ) -> Option<bool> {
         let (notice, last) = {
             let mut state = self.state.lock().unwrap();
-            let original = Arc::downgrade(task);
-            if !state
-                .members
-                .get(&pid)
-                .is_some_and(|m| m.task.ptr_eq(&original) && !m.retiring)
-                || nonlast && state.live <= 1
-            {
-                return None;
-            }
-            mark();
-            state.members.get_mut(&pid).unwrap().retiring = true;
-            state.live -= 1;
-            if state.live == 0 {
-                state.exit_status.get_or_insert(status);
-            }
-            (state.acknowledge(), state.live == 0)
+            let last = state.group.begin_exit(pid, task, status, nonlast, mark)?;
+            (state.acknowledge(), last)
         };
         if let Some(notice) = notice {
             notice.publish();
@@ -205,24 +137,20 @@ impl Group {
     /// Explicit group termination fixes the status before member cleanup;
     /// ordinary individual exits fix it when the last member begins exiting.
     pub fn begin_group_exit(&self, status: i32) {
-        self.state.lock().unwrap().exit_status.get_or_insert(status);
+        self.state.lock().unwrap().group.begin_group_exit(status);
     }
     /// Original members observe one terminal request at their next boundary.
     /// Kicks and readiness target existing executors; no owner RPC is needed.
     pub fn request_exit(&self, status: i32) -> i32 {
         let (status, tasks) = {
             let mut state = self.state.lock().unwrap();
-            let status = *state.exit_status.get_or_insert(status);
+            let status = state.group.begin_group_exit(status);
             if self.termination.load(Ordering::Relaxed) != 0 {
                 return status;
             }
             self.termination.store(status as u32 + 1, Ordering::Relaxed);
-            state.killed = true;
-            for member in state.members.values() {
-                if let Some(interrupt) = &member.interrupt {
-                    interrupt.request_exit();
-                }
-            }
+            state.group.kill();
+            state.group.interrupt_all();
             (status, state.tasks())
         };
         for task in tasks {
@@ -261,43 +189,17 @@ impl Group {
     /// Task birth checks the original fatal-group state at publication. A kill
     /// accepted after this check is ordered after that birth decision.
     pub fn permits_birth(&self) -> bool {
-        !self.state.lock().unwrap().killed
+        !self.state.lock().unwrap().group.killed()
     }
     pub fn members(&self) -> Vec<(u32, Arc<IoTask>)> {
-        self.state
-            .lock()
-            .unwrap()
-            .members
-            .iter()
-            .filter_map(|(&pid, member)| {
-                member
-                    .task
-                    .upgrade()
-                    .filter(|task| task.live())
-                    .map(|task| (pid, task))
-            })
-            .collect()
+        self.state.lock().unwrap().group.live_members().collect()
     }
     pub(crate) fn finish_exit(&self, pid: u32, task: &Arc<IoTask>) -> Option<i32> {
         let (notice, status, migrations) = {
             let mut state = self.state.lock().unwrap();
-            let original = Arc::downgrade(task);
-            if !state
-                .members
-                .get(&pid)
-                .is_some_and(|member| member.retiring && member.task.ptr_eq(&original))
-            {
-                return None;
-            }
+            let cleanup = state.group.finish_exit(pid, task)?;
             state.retire_usage(task);
-            let migrations = state.members.remove(&pid).unwrap().migrations;
-            let status = if state.members.is_empty() && !state.completed {
-                state.completed = true;
-                state.exit_status
-            } else {
-                None
-            };
-            (state.acknowledge(), status, migrations)
+            (state.acknowledge(), cleanup.status, cleanup.migrations)
         };
         complete_migrations(migrations);
         if let Some(notice) = notice {
@@ -313,13 +215,13 @@ impl Group {
     }
     pub fn exit_status(&self) -> Option<i32> {
         let state = self.state.lock().unwrap();
-        state.completed.then_some(state.exit_status).flatten()
+        state.group.exit_status()
     }
     pub(crate) fn wait_child(&self) -> Option<Arc<Child>> {
         self.state.lock().unwrap().child.upgrade()
     }
     pub fn has_live_members(&self) -> bool {
-        self.state.lock().unwrap().live != 0
+        self.state.lock().unwrap().group.has_live_members()
     }
     /// Mask publication and execution entry share the original task-control
     /// lock. An accepted migration waits only for this original running lease.
@@ -332,43 +234,23 @@ impl Group {
         if !task.scheduling.replace_affinity(mask) {
             return None;
         }
-        let member = state
-            .members
-            .values_mut()
-            .find(|m| m.task.ptr_eq(&Arc::downgrade(task)));
-        let wait = member.filter(|m| m.running).map(|m| {
-            let wait = Arc::new(crate::completion::Completion::default());
-            m.migrations.retain(|w| w.strong_count() != 0);
-            m.migrations.push(Arc::downgrade(&wait));
-            if let Some(interrupt) = &m.interrupt {
-                interrupt.request_exit();
-            }
-            wait
-        });
+        let wait = state.group.migrate(task, Arc::default);
         drop(state);
         task.wake_control();
         wait
     }
     pub fn interrupt_member(&self, pid: u32) {
-        let state = self.state.lock().unwrap();
-        if let Some(interrupt) = state.members.get(&pid).and_then(|m| m.interrupt.as_ref()) {
-            interrupt.request_exit();
-        }
+        self.state.lock().unwrap().group.interrupt_member(pid);
     }
     pub fn quiescent(&self, pid: u32) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .members
-            .get(&pid)
-            .is_none_or(|m| !m.running && !m.held)
+        self.state.lock().unwrap().group.quiescent(pid)
     }
     /// Counts actual guest group-stop transitions, never host execution yields.
     pub fn stop_generation(&self) -> u64 {
         self.stop_generation.load(Ordering::Relaxed)
     }
     pub(crate) fn stop_signal(&self) -> Option<u32> {
-        self.state.lock().unwrap().stop.map(|(sig, _)| sig)
+        self.state.lock().unwrap().group.stop().map(|(sig, _)| sig)
     }
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
@@ -376,7 +258,7 @@ impl Group {
     /// Orphan notifications require a completed job stop, after all active
     /// members have acknowledged it. A running member can still be quiescing.
     pub(crate) fn job_stop_complete(&self) -> bool {
-        self.stopped() && matches!(self.state.lock().unwrap().stop, Some((_, true)))
+        self.stopped() && matches!(self.state.lock().unwrap().group.stop(), Some((_, true)))
     }
     pub fn bind(&self, child: &Arc<Child>, parent: Option<&Arc<Group>>, tgid: u32, uid: u32) {
         child.bind_credentials(Arc::new(trames_vfs::CredentialState::new(
@@ -392,64 +274,16 @@ impl Group {
     }
     pub fn register(&self, task: &Arc<IoTask>, pid: u32) {
         let mut state = self.state.lock().unwrap();
-        // Owner stop/hold projections may arrive after original retirement.
-        // They cannot create a new logical task reference for a dead task.
-        if !task.live() {
-            return;
-        }
-        let identity = Arc::downgrade(task);
-        if state
-            .members
-            .get(&pid)
-            .is_some_and(|m| m.task.ptr_eq(&identity))
-        {
-            return;
-        }
-        let old = state
-            .members
-            .iter()
-            .find_map(|(&id, m)| m.task.ptr_eq(&identity).then_some(id));
-        let member = old
-            .and_then(|id| state.members.remove(&id))
-            .unwrap_or_else(|| {
-                state.live += 1;
-                Member {
-                    task: identity,
-                    running: false,
-                    held: false,
-                    interrupt: None,
-                    retiring: false,
-                    migrations: Vec::new(),
-                }
-            });
-        // A non-leader exec replaces the old leader's PID with this original task.
-        let replaced = state.members.insert(pid, member);
-        if let Some(task) = replaced.as_ref().and_then(|m| m.task.upgrade()) {
-            state.retire_usage(&task);
-        }
-        if replaced.as_ref().is_some_and(|m| !m.retiring) {
-            state.live -= 1;
-        }
-        drop(state);
-        if let Some(member) = replaced {
-            complete_migrations(member.migrations);
+        if let Some(displaced) = state.group.register(task, pid) {
+            if let Some(task) = displaced.task {
+                state.retire_usage(&task);
+            }
+            drop(state);
+            complete_migrations(displaced.migrations);
         }
     }
     pub fn enter(self: &Arc<Self>, task: &Arc<IoTask>, pid: u32) -> Lease {
-        let mut state = self.state.lock().unwrap();
-        if !state.members.contains_key(&pid) {
-            state.live += 1;
-        }
-        let member = state.members.entry(pid).or_insert_with(|| Member {
-            task: Arc::downgrade(task),
-            running: false,
-            held: false,
-            interrupt: None,
-            retiring: false,
-            migrations: Vec::new(),
-        });
-        assert!(!member.running, "one executor per task");
-        member.running = true;
+        self.state.lock().unwrap().group.enter(task, pid);
         Lease {
             group: self.clone(),
             pid,
@@ -460,9 +294,7 @@ impl Group {
     pub fn hold(&self, pid: u32, held: bool) {
         let notice = {
             let mut s = self.state.lock().unwrap();
-            if let Some(m) = s.members.get_mut(&pid) {
-                m.held = held;
-            }
+            s.group.hold(pid, held);
             s.acknowledge()
         };
         if let Some(notice) = notice {
@@ -473,12 +305,9 @@ impl Group {
         let (notice, migrations) = {
             let mut s = self.state.lock().unwrap();
             mark();
-            let removed = s.members.remove(&pid);
-            if let Some(task) = removed.as_ref().and_then(|m| m.task.upgrade()) {
-                s.retire_usage(&task);
-            }
-            if removed.as_ref().is_some_and(|m| !m.retiring) {
-                s.live -= 1;
+            let removed = s.group.retire(pid);
+            if let Some(task) = removed.as_ref().and_then(|m| m.task.as_ref()) {
+                s.retire_usage(task);
             }
             (
                 s.acknowledge(),
@@ -493,19 +322,14 @@ impl Group {
     pub fn consume_stop(&self, signal: u32, take: impl FnOnce() -> bool) -> bool {
         let (tasks, notice) = {
             let mut state = self.state.lock().unwrap();
-            if state.killed || !take() {
+            let Some(first) = state.group.begin_stop(signal, take) else {
                 return false;
-            }
-            if state.stop.is_none() {
-                state.stop = Some((signal, false));
+            };
+            if first {
                 self.stop_generation.fetch_add(1, Ordering::Relaxed);
                 self.stopped.store(true, Ordering::Relaxed);
             }
-            for member in state.members.values() {
-                if let Some(interrupt) = &member.interrupt {
-                    interrupt.request_exit();
-                }
-            }
+            state.group.interrupt_all();
             let tasks = state.tasks();
             let notice = state.acknowledge();
             (tasks, notice)
@@ -538,11 +362,11 @@ impl Group {
             }
             let notice = if signal == 18 {
                 self.stopped.store(false, Ordering::Relaxed);
-                state.stop.take().map(|(sig, announced)| {
+                state.group.resume().map(|resume| {
                     // An interrupted group stop reports STOPPED SIGCHLD, while
                     // its wait status records the subsequent continuation.
                     let event = state.child.upgrade().map(|child| {
-                        if !announced {
+                        if let Some(sig) = resume.interrupted {
                             let _ = child.stopped_quiet(sig);
                         }
                         child.continued_quiet()
@@ -552,8 +376,8 @@ impl Group {
                         info: Info {
                             sender: state.tgid,
                             uid: state.child.upgrade().map_or(0, |child| child.uid()),
-                            status: if announced { 18 } else { sig } as i32,
-                            code: if announced { 6 } else { 5 },
+                            status: resume.status,
+                            code: resume.code,
                             ..Default::default()
                         },
                     }
@@ -562,8 +386,12 @@ impl Group {
                 None
             };
             let value = enqueue();
-            if signal == 9 {
-                state.killed |= tasks.iter().any(|t| t.pending_bits() & (1 << 8) != 0);
+            if signal == 9
+                && tasks
+                    .iter()
+                    .any(|t| crate::lifecycle::Task::kill_pending(&**t))
+            {
+                state.group.kill();
             }
             (value, tasks, notice)
         };
@@ -614,9 +442,8 @@ impl Group {
     pub fn cpu_time(&self) -> std::time::Duration {
         let state = self.state.lock().unwrap();
         state
-            .members
-            .values()
-            .filter_map(|m| m.task.upgrade())
+            .group
+            .originals()
             .fold(state.retired_cpu, |total, task| {
                 total.saturating_add(task.proc_view.elapsed())
             })
@@ -624,11 +451,7 @@ impl Group {
     pub(crate) fn io_usage(&self) -> crate::usage::IoUsage {
         let state = self.state.lock().unwrap();
         let mut total = state.retired_io;
-        for task in state
-            .members
-            .values()
-            .filter_map(|member| member.task.upgrade())
-        {
+        for task in state.group.originals() {
             total.include(task.io.snapshot());
         }
         total
@@ -661,19 +484,7 @@ impl Group {
     fn finish(&self, pid: u32, task: &Weak<IoTask>, held: Option<bool>) {
         let (notice, migrations) = {
             let mut s = self.state.lock().unwrap();
-            let member = match s.members.get_mut(&pid) {
-                Some(member) => Some(member),
-                None => s.members.values_mut().find(|m| m.task.ptr_eq(task)),
-            };
-            let mut migrations = Vec::new();
-            if let Some(m) = member {
-                migrations = std::mem::take(&mut m.migrations);
-                m.running = false;
-                m.interrupt = None;
-                if let Some(held) = held {
-                    m.held = held;
-                }
-            }
+            let migrations = s.group.finish(pid, task, held);
             (s.acknowledge(), migrations)
         };
         complete_migrations(migrations);
@@ -685,7 +496,9 @@ impl Group {
 impl Lease {
     pub fn bind_interrupt(&self, interrupt: Arc<dyn trames_execution::ExecutionInterrupt>) -> bool {
         let mut state = self.group.state.lock().unwrap();
-        state.members.get_mut(&self.pid).unwrap().interrupt = Some(interrupt);
+        if !state.group.bind_interrupt(self.pid, &self.task, interrupt) {
+            return false;
+        }
         !self.group.stopped() || self.task.upgrade().is_some_and(|t| !t.job_stopped())
     }
     pub fn finish(mut self, held: Option<bool>) {
@@ -702,6 +515,37 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     use crate::signal::Signals;
+
+    #[test]
+    fn displaced_leader_lease_cannot_finish_the_exec_survivor() {
+        let (leader, survivor, _) = family();
+        let group = leader.lifecycle();
+        let stale = group.enter(&leader, 42);
+        let running = group.enter(&survivor, 43);
+        let wait = group.affinity(&survivor, 2).unwrap();
+        group.register(&survivor, 42);
+        #[derive(Default)]
+        struct Kick(AtomicBool);
+        impl trames_execution::ExecutionInterrupt for Kick {
+            fn request_exit(&self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let kick = Arc::new(Kick::default());
+        assert!(running.bind_interrupt(kick.clone()));
+        assert!(!stale.bind_interrupt(Arc::new(Kick::default())));
+        drop(stale);
+        group.interrupt_member(42);
+        assert!(kick.0.load(Ordering::Relaxed));
+        assert!(
+            !wait.finished(),
+            "old lease consumed the survivor's migration"
+        );
+        assert!(!group.quiescent(42));
+        drop(running);
+        assert!(wait.finished());
+        assert!(group.quiescent(42));
+    }
 
     #[test]
     fn affinity_completion_follows_original_running_lease_across_rekey_and_exit() {
@@ -851,7 +695,16 @@ mod tests {
         let (a, b, child) = family();
         let lease = b.lifecycle().enter(&b, 43);
         a.lifecycle().register(&b, 42);
-        assert_eq!(a.lifecycle().state.lock().unwrap().members.len(), 1);
+        assert_eq!(
+            a.lifecycle()
+                .state
+                .lock()
+                .unwrap()
+                .group
+                .originals()
+                .count(),
+            1
+        );
         b.lifecycle().consume_stop(19, || true);
         assert_eq!(child.pending(), None);
         drop(lease);

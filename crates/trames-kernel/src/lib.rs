@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod clock;
 pub mod futex;
 pub mod identity;
+pub mod lifecycle;
 pub mod placement;
 pub mod preemption;
 pub mod scheduling;

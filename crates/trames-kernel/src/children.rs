@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original parent/child wait relationships, independent of CPU custody.
 //! Waiters serialize only against siblings and event consumers of this parent.
+use crate::lifecycle::wait::Record;
+pub use crate::lifecycle::wait::{ExitSignal, Wait};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -72,51 +74,13 @@ impl Notice {
         }
     }
 }
-/// The wait class follows the requested signal, even if the parent's later
-/// exec makes Linux substitute SIGCHLD for the delivered notification.
-#[derive(Clone, Copy)]
-pub struct ExitSignal {
-    signo: u32,
-    parent_image: u64,
-}
-impl ExitSignal {
-    pub fn new(signo: u32, parent_image: u64) -> Self {
-        Self {
-            signo,
-            parent_image,
-        }
-    }
-    fn delivered(self, parent_image: u64) -> u32 {
-        if self.signo != 17 && self.parent_image != parent_image {
-            17
-        } else {
-            self.signo
-        }
-    }
-}
-impl Default for ExitSignal {
-    fn default() -> Self {
-        Self::new(17, 0)
-    }
-}
 #[derive(Default)]
 struct State {
-    owner: Option<Arc<crate::task_parent::Parentage>>,
-    exit_signal: ExitSignal,
-    id: u32,
-    group: u32,
+    record: Record,
     credentials: Arc<trames_vfs::CredentialState>,
     parent: Weak<Children>,
     parent_group: Weak<crate::task_control::Group>,
-    event: Option<i32>,
-    trap: Option<i32>,
-    traced_by_parent: bool,
     observer: Option<Box<Observer>>,
-    observer_only: bool,
-    thread_source: bool,
-    stopped: bool,
-    exited: bool,
-    reaped: bool,
     on_reap: Option<OnReap>,
     pidfd: Option<Arc<trames_vfs::PidFd>>,
     presence: crate::task::Visibility,
@@ -134,12 +98,12 @@ impl Child {
     /// Allocated only when an application requests a process descriptor.
     pub fn pidfd(&self, id: u32) -> Arc<trames_vfs::PidFd> {
         let mut state = self.0.lock().unwrap();
-        let exited = state.exited
+        let exited = state.record.exited
             || state
                 .observer
                 .as_ref()
                 .is_some_and(|o| o.deferred.is_some());
-        let reaped = state.reaped;
+        let reaped = state.record.reaped;
         state
             .pidfd
             .get_or_insert_with(|| Arc::new(trames_vfs::PidFd::new(id, exited, reaped)))
@@ -150,7 +114,7 @@ impl Child {
     /// outside family/child locks, exactly once in either ordering.
     pub fn on_reap(&self, retire: Box<dyn FnOnce() + Send>) {
         let mut state = self.0.lock().unwrap();
-        if state.reaped {
+        if state.record.reaped {
             drop(state);
             retire();
         } else {
@@ -173,16 +137,15 @@ impl Child {
     ) {
         let mut state = self.0.lock().unwrap();
         state.presence = presence.visibility();
-        state.owner = Some(owner.clone());
-        state.exit_signal = signal;
+        state.record.owner = Some(owner.clone());
+        state.record.exit_signal = signal;
     }
     pub fn exit_signal(&self) -> ExitSignal {
-        self.0.lock().unwrap().exit_signal
+        self.0.lock().unwrap().record.exit_signal
     }
     pub fn exec(&self) {
         let mut state = self.0.lock().unwrap();
-        if state.exit_signal.signo != 17 {
-            state.exit_signal = ExitSignal::default();
+        if state.record.exec() {
             let parent = state.parent.upgrade();
             drop(state);
             if let Some(parent) = parent {
@@ -247,15 +210,15 @@ impl Child {
         let (previous, previous_id) = {
             let mut state = self.0.lock().unwrap();
             if let Some(tid) = adopter {
-                if let Some(owner) = &state.owner {
+                if let Some(owner) = &state.record.owner {
                     owner.set_parent_thread(tid);
                 }
-                state.exit_signal = Default::default();
+                state.record.exit_signal = Default::default();
             }
-            let previous_id = state.id;
-            let group_changed = state.group != group;
-            state.id = id;
-            state.group = group;
+            let previous_id = state.record.id;
+            let group_changed = state.record.group != group;
+            state.record.id = id;
+            state.record.group = group;
             state.credentials = credentials.clone();
             state.parent_group = signal_parent.map_or_else(Weak::new, Arc::downgrade);
             let next = parent.map_or_else(Weak::new, Arc::downgrade);
@@ -268,8 +231,8 @@ impl Child {
                 }
                 return notices;
             }
-            state.traced_by_parent = false;
-            state.trap = None;
+            state.record.traced_by_parent = false;
+            state.record.trap = None;
             (std::mem::replace(&mut state.parent, next), previous_id)
         };
         if let Some(old) = previous.upgrade() {
@@ -292,21 +255,9 @@ impl Child {
     fn publish_quiet(&self, status: Option<i32>, exited: bool) -> Notice {
         let parent = {
             let mut state = self.0.lock().unwrap();
-            // A consumed exit belongs to this original child, never a later
-            // projection refresh or a process that happens to reuse its PID.
-            if state.reaped || state.exited {
+            if !state.record.publish(status, exited) {
                 return Notice(None, Weak::new(), Vec::new());
             }
-            let stopped = !exited && status.is_some_and(|s| s != 0xffff);
-            if status.is_some() && !exited && state.stopped == stopped {
-                return Notice(None, Weak::new(), Vec::new());
-            }
-            if exited {
-                state.trap = None;
-            }
-            state.stopped = stopped;
-            state.event = status;
-            state.exited = exited;
             (
                 state.parent.upgrade(),
                 state.parent_group.clone(),
@@ -324,11 +275,14 @@ impl Child {
     }
     pub(crate) fn thread_source(task: &crate::signal::IoTask) -> Arc<Child> {
         Arc::new(Child(Mutex::new(State {
-            id: task.tid(),
-            group: task.group(),
+            record: Record {
+                id: task.tid(),
+                group: task.group(),
+                thread_source: true,
+                ..Default::default()
+            },
             credentials: task.credentials().clone(),
             group_usage: Arc::downgrade(task.lifecycle()),
-            thread_source: true,
             ..Default::default()
         })))
     }
@@ -339,11 +293,11 @@ impl Child {
     ) -> Result<Arc<Self>, Errno> {
         let mut entries = family.entries.lock().unwrap();
         let mut real = self.0.lock().unwrap();
-        if real.exited
-            || real.reaped
+        if real.record.exited
+            || real.record.reaped
             || real.observer.is_some()
             || entries
-                .get(&(real.id, true))
+                .get(&(real.record.id, true))
                 .and_then(WaitLink::upgrade)
                 .is_some()
         {
@@ -351,27 +305,34 @@ impl Child {
         }
         // Keep one PID identity available through an observed thread's exit,
         // including descriptors first opened after the observer was installed.
-        if real.thread_source && real.pidfd.is_none() {
-            real.pidfd = Some(Arc::new(trames_vfs::PidFd::new(real.id, false, false)));
+        if real.record.thread_source && real.pidfd.is_none() {
+            real.pidfd = Some(Arc::new(trames_vfs::PidFd::new(
+                real.record.id,
+                false,
+                false,
+            )));
         }
         let owner = Arc::new(crate::task_parent::Parentage::default());
         owner.set_parent_thread(tracer.tid());
         let source = Arc::downgrade(self);
         let queue = Arc::downgrade(family);
-        let key = (real.id, true);
+        let key = (real.record.id, true);
         let wait = Arc::new_cyclic(|observer: &Weak<Child>| {
             let identity = observer.clone();
             Self(Mutex::new(State {
-                id: real.id,
-                group: real.group,
+                record: Record {
+                    id: real.record.id,
+                    group: real.record.group,
+                    owner: Some(owner),
+                    traced_by_parent: true,
+                    observer_only: true,
+                    ..Default::default()
+                },
                 credentials: real.credentials.clone(),
                 group_usage: real.group_usage.clone(),
                 children_usage: real.children_usage.clone(),
                 parent: Arc::downgrade(family),
                 parent_group: Arc::downgrade(tracer.lifecycle()),
-                owner: Some(owner),
-                traced_by_parent: true,
-                observer_only: true,
                 on_reap: Some(Box::new(move || {
                     if let Some(queue) = queue.upgrade() {
                         let mut entries = queue.entries.lock().unwrap();
@@ -390,7 +351,7 @@ impl Child {
                 ..Default::default()
             }))
         });
-        entries.insert((real.id, true), WaitLink::Observed(wait.clone()));
+        entries.insert((real.record.id, true), WaitLink::Observed(wait.clone()));
         real.observer = Some(Box::new(Observer {
             wait: wait.clone(),
             deferred: None,
@@ -409,30 +370,33 @@ impl Child {
         let Some((status, policy)) = real.observer.take().unwrap().deferred else {
             return;
         };
-        let info = crate::family::exit_info(real.id, real.credentials.read().uid, status);
+        let info = crate::family::exit_info(real.record.id, real.credentials.read().uid, status);
         let (notice, signo, _) = Self::finish_status(&mut real, status, policy);
         drop(real);
         notice.signal(signo, info);
     }
     pub(crate) fn trace_by_parent(&self, parent: &Arc<Children>) -> Result<Notice, Errno> {
         let mut state = self.0.lock().unwrap();
-        if state.reaped || state.exited || state.parent.as_ptr() != Arc::as_ptr(parent) {
+        if state.record.reaped
+            || state.record.exited
+            || state.parent.as_ptr() != Arc::as_ptr(parent)
+        {
             return Err(Errno(3));
         }
-        state.traced_by_parent = true;
+        state.record.traced_by_parent = true;
         Ok(Notice(Some(parent.clone()), Weak::new(), Vec::new()))
     }
     pub(crate) fn detach_trace(&self) -> Notice {
         let mut state = self.0.lock().unwrap();
-        state.trap = None;
-        state.traced_by_parent = false;
-        let mut cleanup: Vec<OnReap> = if state.observer_only {
-            state.reaped = true;
+        state.record.trap = None;
+        state.record.traced_by_parent = false;
+        let mut cleanup: Vec<OnReap> = if state.record.observer_only {
+            state.record.reaped = true;
             state.on_reap.take().into_iter().collect()
         } else {
             Vec::new()
         };
-        if state.observer_only && state.exited {
+        if state.record.observer_only && state.record.exited {
             if let Some(pid) = state.pidfd.clone() {
                 cleanup.push(Box::new(move || pid.publish(true)));
             }
@@ -441,10 +405,9 @@ impl Child {
     }
     pub(crate) fn trace_event(&self, signal: Option<i32>) -> Notice {
         let mut state = self.0.lock().unwrap();
-        if !state.traced_by_parent || state.exited || state.reaped {
+        if !state.record.trace_event(signal) {
             return Notice(None, Weak::new(), Vec::new());
         }
-        state.trap = signal.map(|s| (s << 8) | 0x7f);
         Notice(
             state.parent.upgrade(),
             state.parent_group.clone(),
@@ -475,7 +438,11 @@ impl Child {
         usage: Option<crate::usage::Usage>,
     ) -> Option<(Notice, u32, i32)> {
         let mut state = self.0.lock().unwrap();
-        let thread_pidfd = state.thread_source.then(|| state.pidfd.clone()).flatten();
+        let thread_pidfd = state
+            .record
+            .thread_source
+            .then(|| state.pidfd.clone())
+            .flatten();
         if let Some(observer) = state.observer.as_mut() {
             if status.is_none() {
                 if let Some((_, policy)) = &mut observer.deferred {
@@ -494,8 +461,8 @@ impl Child {
             if let Some(pidfd) = thread_pidfd {
                 wait.0.lock().unwrap().pidfd = Some(pidfd);
             }
-            state.event = None;
-            state.stopped = false;
+            state.record.event = None;
+            state.record.stopped = false;
             if let Some(usage) = usage {
                 state.exit_usage = usage;
             }
@@ -505,13 +472,13 @@ impl Child {
             }
             return exit;
         }
-        if state.reaped || status.is_some() == state.exited {
+        if state.record.reaped || status.is_some() == state.record.exited {
             return None;
         }
         if let Some(usage) = usage {
             state.exit_usage = usage;
         }
-        let status = status.or(state.event)?;
+        let status = status.or(state.record.event)?;
         Some(Self::finish_status(&mut state, status, parent))
     }
     fn finish_status(
@@ -519,19 +486,10 @@ impl Child {
         status: i32,
         parent: Option<(bool, u64)>,
     ) -> (Notice, u32, i32) {
-        state.exited = true;
-        state.stopped = false;
-        state.event = Some(status);
-        state.trap = None;
-        let signo = parent.map_or(state.exit_signal.signo, |(_, image)| {
-            state.exit_signal.delivered(image)
-        });
-        let auto_reap = state.thread_source
-            || !state.traced_by_parent && signo == 17 && parent.is_some_and(|(auto, _)| auto);
+        let signo = state.record.finish(status, parent);
+        let auto_reap = state.record.reaped;
         let parent = state.parent.upgrade();
         if auto_reap {
-            state.reaped = true;
-            state.event = None;
             state.presence.reap();
             if let Some(parent) = &parent {
                 parent.reaped.store(true, Ordering::Relaxed);
@@ -555,60 +513,16 @@ impl Child {
         self.publish(None, false);
     }
     pub fn pending(&self) -> Option<i32> {
-        self.0.lock().unwrap().event
+        self.0.lock().unwrap().record.event
     }
     pub fn reaped(&self) -> bool {
-        self.0.lock().unwrap().reaped
+        self.0.lock().unwrap().record.reaped
     }
 }
 
-const WNOTHREAD: u64 = 0x2000_0000;
-const WALL: u64 = 0x4000_0000;
-const WCLONE: u64 = 0x8000_0000;
-
-/// Accepted ABI, retained with the sleeping task rather than replayed by an owner.
-#[derive(Clone, Copy, Debug)]
-pub struct Wait {
-    caller: u32,
-    pidfd_target: u32,
-    nonblocking_pidfd: bool,
-    pub number: u32,
-    pub args: [u64; 6],
-}
 impl Wait {
     pub fn prepare(caller: u32, number: u32, args: [u64; 6]) -> Result<Self, Errno> {
-        Self::parse(caller, number, args, false)
-    }
-    fn parse(caller: u32, number: u32, args: [u64; 6], allow_pidfd: bool) -> Result<Self, Errno> {
-        match number {
-            260 => {
-                if args[2] as u32 & !(11 | (WNOTHREAD | WALL | WCLONE) as u32) != 0 {
-                    return Err(Errno(22));
-                }
-            }
-            95 => {
-                let which = args[0] as u32;
-                let id = args[1] as i32;
-                let options = args[3] as u32;
-                if options & !(15 | 0x01000000 | (WNOTHREAD | WALL | WCLONE) as u32) != 0
-                    || options & 14 == 0
-                    || which > 3
-                    || (which == 3 && !allow_pidfd)
-                    || which != 0 && id < 0
-                    || which == 1 && id == 0
-                {
-                    return Err(Errno(22));
-                }
-            }
-            _ => return Err(Errno(38)),
-        };
-        Ok(Self {
-            caller,
-            pidfd_target: 0,
-            nonblocking_pidfd: false,
-            number,
-            args,
-        })
+        Self::parse(caller, number, args, |_| Err(22)).map_err(Errno)
     }
     pub fn prepare_with_files(
         caller: u32,
@@ -617,72 +531,14 @@ impl Wait {
         files: &trames_vfs::FdFlags,
         namespace: &PidNamespace,
     ) -> Result<Self, Errno> {
-        if number != 95 || args[0] as u32 != 3 {
-            return Self::prepare(caller, number, args);
-        }
-        let mut request = Self::parse(caller, number, args, true)?;
-        let (target, nonblocking) = files.pidfd(args[1] as u32)?;
-        if namespace.local(target.pid()) == 0 {
-            return Err(Errno(10));
-        }
-        // Retain the session-global, never-reused child ID across a parked wait.
-        request.pidfd_target = target.pid();
-        request.nonblocking_pidfd = nonblocking;
-        Ok(request)
-    }
-    fn options(&self) -> u64 {
-        if self.number == 260 {
-            self.args[2] as u32 as u64 | 4
-        } else {
-            self.args[3] as u32 as u64
-        }
-    }
-    fn event_code(&self, state: &State) -> Option<i32> {
-        if state.trap.is_some() && (self.number == 260 || self.options() & 2 != 0) {
-            return Some(4); // CLD_TRAPPED
-        }
-        let status = state.event?;
-        let options = self.options();
-        if state.exited && options & 4 != 0 {
-            Some(if status & 127 == 0 { 1 } else { 2 })
-        } else if !state.exited && status == 0xffff && options & 8 != 0 {
-            Some(6)
-        } else if !state.exited && status != 0xffff && options & 2 != 0 {
-            Some(5)
-        } else {
-            None
-        }
-    }
-    fn matches(&self, child: &State, namespace: &PidNamespace, group: u32) -> bool {
-        // An exited group can no longer generate stop or continue events.
-        let options = self.options();
-        if child.exited && options & 4 == 0
-            || options & WNOTHREAD != 0
-                && !child
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.parent_thread() == self.caller)
-            || !child.traced_by_parent
-                && options & WALL == 0
-                && (options & WCLONE != 0) != (child.exit_signal.signo != 17)
-        {
-            return false;
-        }
-        if self.number == 260 {
-            let target = self.args[0] as i32;
-            target == -1
-                || target == 0 && child.group == group
-                || target < -1 && namespace.local(child.group) == target.unsigned_abs()
-                || target > 0 && namespace.local(child.id) == target as u32
-        } else {
-            match self.args[0] as u32 {
-                0 => true,
-                1 => namespace.local(child.id) == self.args[1] as u32,
-                3 => child.id == self.pidfd_target,
-                _ if self.args[1] == 0 => child.group == group,
-                _ => namespace.local(child.group) == self.args[1] as u32,
+        Self::parse(caller, number, args, |fd| {
+            let (target, nonblocking) = files.pidfd(fd).map_err(|e| e.0)?;
+            if namespace.local(target.pid()) == 0 {
+                return Err(10);
             }
-        }
+            Ok((target.pid(), nonblocking))
+        })
+        .map_err(Errno)
     }
 }
 impl Children {
@@ -695,15 +551,16 @@ impl Children {
         let mut ids = Vec::new();
         for child in entries.values().filter_map(WaitLink::upgrade) {
             let state = child.0.lock().unwrap();
-            if !state.observer_only
-                && !state.reaped
+            if !state.record.observer_only
+                && !state.record.reaped
                 && state.parent.as_ptr() == Arc::as_ptr(self)
                 && state
+                    .record
                     .owner
                     .as_ref()
                     .is_some_and(|o| o.parent_thread() == tid)
             {
-                let local = namespace.local(state.id);
+                let local = namespace.local(state.record.id);
                 if local != 0 {
                     ids.push(local);
                 }
@@ -719,13 +576,7 @@ impl Children {
         let mut moved = false;
         for child in entries.values().filter_map(WaitLink::upgrade) {
             let state = child.0.lock().unwrap();
-            let Some(owner) = &state.owner else { continue };
-            if !state.observer_only
-                && owner.parent_thread() == old
-                && !state.reaped
-                && state.parent.as_ptr() == Arc::as_ptr(self)
-            {
-                owner.set_parent_thread(new);
+            if state.parent.as_ptr() == Arc::as_ptr(self) && state.record.transfer_owner(old, new) {
                 moved = true;
             }
         }
@@ -745,12 +596,11 @@ impl Children {
         let mut found = false;
         for child in entries.values().filter_map(WaitLink::upgrade) {
             let state = child.0.lock().unwrap();
-            if !state.reaped
-                && state.parent.as_ptr() == Arc::as_ptr(self)
-                && request.matches(&state, namespace, group)
+            if state.parent.as_ptr() == Arc::as_ptr(self)
+                && request.matches(&state.record, |id| namespace.local(id), group)
             {
                 found = true;
-                if request.event_code(&state).is_some() {
+                if request.event_code(&state.record).is_some() {
                     return true;
                 }
             }
@@ -766,13 +616,13 @@ impl Children {
         let mut cleanup = Vec::new();
         for child in entries.values().filter_map(WaitLink::upgrade) {
             let mut state = child.0.lock().unwrap();
-            if !state.observer_only
-                && !state.reaped
-                && state.exited
+            if !state.record.observer_only
+                && !state.record.reaped
+                && state.record.exited
                 && state.parent.as_ptr() == Arc::as_ptr(self)
             {
-                state.reaped = true;
-                state.event = None;
+                state.record.reaped = true;
+                state.record.event = None;
                 self.collected.lock().unwrap().include(state.exit_usage);
                 state.presence.reap();
                 cleanup.extend(state.on_reap.take());
@@ -799,22 +649,19 @@ impl Children {
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|_, child| child.live());
         let mut found = false;
-        let options = request.options();
         for child in entries.values().filter_map(WaitLink::upgrade) {
             let mut state = child.0.lock().unwrap();
-            if state.reaped
-                || state.parent.as_ptr() != Arc::as_ptr(self)
-                || !request.matches(&state, namespace, group)
+            if state.parent.as_ptr() != Arc::as_ptr(self)
+                || !request.matches(&state.record, |id| namespace.local(id), group)
             {
                 continue;
             }
             found = true;
-            let Some(code) = request.event_code(&state) else {
+            let Some(event) = request.select(&mut state.record) else {
                 continue;
             };
-            let status =
-                if code == 4 { state.trap } else { state.event }.expect("selected wait event");
-            let local = namespace.local(state.id);
+            let status = event.status;
+            let local = namespace.local(state.record.id);
             // Only waitid with a siginfo destination observes the UID.
             let siginfo = (request.number == 95 && request.args[2] != 0)
                 .then(|| (request.args[2], state.credentials.read().uid));
@@ -824,28 +671,20 @@ impl Children {
             } else {
                 request.args[4]
             };
-            let live_usage = (!state.exited && usage_pointer != 0)
+            let live_usage = (!state.record.exited && usage_pointer != 0)
                 .then(|| (state.group_usage.upgrade(), state.children_usage.upgrade()));
             let mut cleanup = None;
-            if options & 0x01000000 == 0 {
-                state.reaped = state.exited;
-                if code == 4 {
-                    state.trap = None;
-                } else {
-                    state.event = None;
+            if state.record.reaped {
+                if !state.record.observer_only {
+                    self.collected.lock().unwrap().include(usage);
+                    self.reaped.store(true, Ordering::Relaxed);
+                    state.presence.reap();
                 }
-                if state.reaped {
-                    if !state.observer_only {
-                        self.collected.lock().unwrap().include(usage);
-                        self.reaped.store(true, Ordering::Relaxed);
-                        state.presence.reap();
-                    }
-                    cleanup = state.on_reap.take();
-                }
+                cleanup = state.on_reap.take();
             }
             // A second waiting thread must see the consumed event/ECHILD.
             // Callbacks can enter these objects, so release both locks first.
-            let pidfd = state.reaped.then(|| state.pidfd.clone()).flatten();
+            let pidfd = state.record.reaped.then(|| state.pidfd.clone()).flatten();
             drop(state);
             drop(entries);
             if let Some(pid) = pidfd {
@@ -854,7 +693,7 @@ impl Children {
             if let Some(retire) = cleanup {
                 retire();
             }
-            if options & 0x01000000 == 0 {
+            if event.consumed {
                 self.changed.notify_locked();
             }
             if let Some((Some(group), children)) = live_usage {
@@ -885,16 +724,7 @@ impl Children {
                     usage.write(memory, a[4])?;
                 }
                 if let Some((destination, uid)) = siginfo {
-                    let value = match code {
-                        1 | 4 | 5 => status >> 8,
-                        6 => 18,
-                        _ => status & 127,
-                    };
-                    call::write_info(
-                        memory,
-                        destination,
-                        [17, 0, code as u32, local, uid, value as u32],
-                    )?;
+                    call::write_info(memory, destination, event.siginfo(local, uid))?;
                 }
             }
             return Ok(Some(if request.number == 260 {
@@ -904,26 +734,11 @@ impl Children {
             }));
         }
         drop(entries);
-        if !found {
-            if request.number == 95 {
-                call::write_info(memory, request.args[2], [0; 6])?;
-            }
-            return Err(Errno(10));
+        let result = request.unavailable(found);
+        if request.number == 95 && result != Ok(None) {
+            call::write_info(memory, request.args[2], [0; 6])?;
         }
-        if request.nonblocking_pidfd && options & 1 == 0 {
-            if request.number == 95 {
-                call::write_info(memory, request.args[2], [0; 6])?;
-            }
-            return Err(Errno(11));
-        }
-        if options & 1 != 0 {
-            if request.number == 95 {
-                call::write_info(memory, request.args[2], [0; 6])?;
-            }
-            Ok(Some(0))
-        } else {
-            Ok(None)
-        }
+        result.map_err(Errno)
     }
 }
 
@@ -1360,6 +1175,7 @@ mod tests {
         let mut memory = memory();
         for (number, args) in [
             (260, [42, 1, (1u64 << 32) | 1, 1, 0, 0]),
+            (95, [2, 1u64 << 32, 0x1000, 5, 0, 0]),
             (
                 95,
                 [
