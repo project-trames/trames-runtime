@@ -2,6 +2,16 @@
 //! Timer policy over elapsed time supplied by the clock owner. CPU and wall
 //! clocks must not drift when several periods expire before delivery.
 use core::time::Duration;
+pub mod sleep;
+
+pub fn timespec_duration(bytes: [u8; 16]) -> Result<Duration, u32> {
+    let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+        return Err(22);
+    }
+    Ok(Duration::new(sec, ns as u32))
+}
 
 #[cfg(feature = "guest-amd64")]
 pub fn alarm_remaining(left: Duration) -> u64 {

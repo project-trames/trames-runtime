@@ -1515,8 +1515,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
     let process = Box::new(Process {
         trace: Default::default(),
         pending_cpu: None,
-        futex_entry: None,
-        context_calls: Default::default(),
+        pending_entry: None,
         cpu: Cpu::new(0x4000, 0x9000),
         last_cpu: 0,
         memory,

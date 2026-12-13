@@ -61,14 +61,7 @@ impl WaitWord {
     }
 }
 
-pub fn timespec_duration(bytes: [u8; 16]) -> Result<Duration, u32> {
-    let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-    if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
-        return Err(22);
-    }
-    Ok(Duration::new(sec, ns as u32))
-}
+pub use crate::clock::timespec_duration;
 
 /// The shared WAIT/WAIT_BITSET policy after address and key validation.
 /// Only the clock owner knows the task's monotonic epoch. Fetch a timespec

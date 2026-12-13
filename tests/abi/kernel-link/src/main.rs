@@ -170,6 +170,7 @@ fn transaction() -> Result<(), u32> {
     pipe.close(true, false);
     process_transfer()?;
     futex_delivery()?;
+    sleep_entry()?;
     periodic_event()?;
     signals()?;
     signal_frame()?;
@@ -891,6 +892,45 @@ fn process_transfer() -> Result<(), u32> {
     let part = t.span(4096, true).map_err(|e| e.0)?.ok_or(107u32)?;
     if part.len != 4 || t.accept(part, 4) != Ok(None) || t.failure(Errno(3)) != Ok(4) {
         return Err(108);
+    }
+    Ok(())
+}
+
+fn sleep_entry() -> Result<(), u32> {
+    use trames_kernel::{
+        clock::sleep::{Clock, Sleep},
+        user_access::Failure,
+    };
+    let before = arena::remaining();
+    let mut sleep = Sleep::new(black_box(115), [1, 1, 0x2ff8, u64::MAX, 0, 0])?;
+    if !matches!(
+        sleep.progress(|at, out| {
+            if at == 0x3000 {
+                return Err(Failure::Page(at));
+            }
+            out.copy_from_slice(&7u64.to_le_bytes());
+            Ok(())
+        }),
+        Err(Failure::Page(0x3000))
+    ) {
+        return Err(109);
+    }
+    let request = sleep
+        .progress::<()>(|at, out| {
+            if at != 0x3000 {
+                return Err(Failure::Error(14));
+            }
+            out.fill(0);
+            Ok(())
+        })
+        .map_err(|_| 110u32)?;
+    if request.clock != Clock::Monotonic
+        || request.remaining != 0
+        || request.delay(|| core::time::Duration::from_secs(6))
+            != core::time::Duration::from_secs(1)
+        || arena::remaining() != before
+    {
+        return Err(111);
     }
     Ok(())
 }

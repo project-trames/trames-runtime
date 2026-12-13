@@ -52,12 +52,13 @@ pub(crate) fn prepare_record_lock(
 ) -> Result<trames_vfs::RecordLockRequest, trames_vfs::Errno> {
     user(memory, |memory| linux.prepare_record_lock(memory, args))
 }
-#[cfg(not(feature = "guest-amd64"))]
-pub(crate) type ContextCalls = ();
-#[cfg(feature = "guest-amd64")]
-#[derive(Default)]
-pub(crate) struct ContextCalls {
-    pub arch_prctl: Option<Box<trames_kernel::x86_64::ArchPrctl>>,
+/// A task can be suspended inside at most one accepted syscall. The
+/// ordinary resident path does not allocate a continuation.
+pub(crate) enum PendingEntry {
+    Futex(crate::futex_entry::Call),
+    Sleep(trames_kernel::clock::sleep::Sleep),
+    #[cfg(feature = "guest-amd64")]
+    ArchPrctl(trames_kernel::x86_64::ArchPrctl),
 }
 #[cfg(not(feature = "guest-amd64"))]
 pub(crate) const SYSCALL_BYTES: u64 = 4;

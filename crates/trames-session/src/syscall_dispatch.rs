@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One accepted syscall dispatcher over the caller's actual CPU and memory.
 //! Both warm View execution and cold original-mm custody use this same body.
-use crate::profile::{Cpu, SliceOutcome};
+use crate::profile::{Cpu, PendingEntry, SliceOutcome};
 use crate::run_queue::{Epoch, Job, WaitState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -179,16 +179,84 @@ fn execute_user<C: Cpu>(
             parked = Some(wait);
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
-        #[cfg(feature = "guest-amd64")]
-        if job.context_calls.arch_prctl.is_some()
-            || crate::profile::number(&work.cpu) == trames_linux::SessionCall::ARCH_PRCTL
+        if matches!(job.pending_entry.as_deref(), Some(PendingEntry::Sleep(_)))
+            || matches!(crate::profile::number(&work.cpu), 101 | 115)
         {
-            let mut call = job.context_calls.arch_prctl.take().map_or_else(
+            if let (Some(snapshot), Some(_)) = (work.syscalls.as_ref(), epoch) {
+                use trames_kernel::{clock::sleep::Sleep, user_access::Failure};
+                let began = snapshot.profile.then(Instant::now);
+                let call = match job.pending_entry.take().map(|entry| *entry) {
+                    Some(PendingEntry::Sleep(call)) => Ok(call),
+                    None => Sleep::new(
+                        crate::profile::number(&work.cpu),
+                        crate::profile::arguments(&work.cpu),
+                    ),
+                    _ => unreachable!("one retained call per entry"),
+                };
+                let waiting = match call {
+                    Err(errno) => Err(trames_vfs::Errno(errno)),
+                    Ok(mut call) => match call.progress(|at, out| {
+                        memory.read(at, out).map_err(|e| match e {
+                            trames_memory::MemoryError::Pending(fault) => Failure::Page(fault),
+                            _ => Failure::Error(14),
+                        })
+                    }) {
+                        Ok(request) => crate::worker_syscalls::sleep_start(
+                            request,
+                            snapshot.started,
+                            snapshot.direct.monotonic(),
+                            snapshot.direct.boot_clock(),
+                            &snapshot.io_signals,
+                            snapshot.io_wake.as_ref(),
+                        ),
+                        Err(Failure::Error(errno)) => Err(trames_vfs::Errno(errno)),
+                        Err(Failure::Page(fault)) => {
+                            if let Some(began) = began {
+                                syscall_time += began.elapsed();
+                            }
+                            job.pending_entry = Some(Box::new(PendingEntry::Sleep(call)));
+                            job.pending_cpu = Some(result);
+                            job.pending_accounted = true;
+                            parked =
+                                Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        }
+                    },
+                };
+                if let Some(began) = began {
+                    syscall_time += began.elapsed();
+                }
+                syscalls += 1;
+                match waiting {
+                    Ok(wait) => {
+                        job.sleep_stop_generation =
+                            snapshot.io_signals.lifecycle().stop_generation();
+                        parked = Some(wait);
+                        break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                    }
+                    Err(error) => {
+                        work.trace
+                            .finish(&mut work.cpu, 0u64.wrapping_sub(error.0 as u64));
+                        break 'entry None;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "guest-amd64")]
+        if matches!(
+            job.pending_entry.as_deref(),
+            Some(PendingEntry::ArchPrctl(_))
+        ) || crate::profile::number(&work.cpu) == trames_linux::SessionCall::ARCH_PRCTL
+        {
+            let mut call = job.pending_entry.take().map_or_else(
                 || {
                     trames_kernel::x86_64::ArchPrctl::new(work.cpu.captured_syscall(0))
                         .expect("native context entry")
                 },
-                |call| *call,
+                |call| match *call {
+                    PendingEntry::ArchPrctl(call) => call,
+                    _ => unreachable!("original entry"),
+                },
             );
             let mut state = execution_state(&mut work.cpu, &mut engine);
             let completion = call.check(&mut state, memory);
@@ -202,13 +270,13 @@ fn execute_user<C: Cpu>(
                 break 'entry None;
             }
             let fault = call.fault().expect("original arch_prctl page wait");
-            job.context_calls.arch_prctl = Some(Box::new(call));
+            job.pending_entry = Some(Box::new(PendingEntry::ArchPrctl(call)));
             job.pending_cpu = Some(result);
             job.pending_accounted = true;
             parked = Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
-        if job.futex_entry.is_some()
+        if matches!(job.pending_entry.as_deref(), Some(PendingEntry::Futex(_)))
             || match crate::profile::number(&work.cpu) {
                 449 | 454..=456 => true,
                 98 => trames_kernel::futex::entry::legacy::accepts(
@@ -221,14 +289,17 @@ fn execute_user<C: Cpu>(
             if let (Some(snapshot), Some(epoch)) = (work.syscalls.as_ref(), epoch) {
                 // The normal resident entry stays on the stack. Only a real
                 // backing fault allocates a retained call, never a coordinator.
-                let mut call = job.futex_entry.take().map_or_else(
+                let mut call = job.pending_entry.take().map_or_else(
                     || {
                         crate::futex_entry::Call::new(
                             crate::profile::number(&work.cpu),
                             std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         )
                     },
-                    |call| *call,
+                    |call| match *call {
+                        PendingEntry::Futex(call) => call,
+                        _ => unreachable!("original entry"),
+                    },
                 );
                 match call.run(
                     &snapshot.futex.table,
@@ -256,7 +327,7 @@ fn execute_user<C: Cpu>(
                         break 'entry None;
                     }
                     Err(crate::futex_entry::Error::Page(fault)) => {
-                        job.futex_entry = Some(Box::new(call));
+                        job.pending_entry = Some(Box::new(PendingEntry::Futex(call)));
                         job.pending_cpu = Some(result);
                         job.pending_accounted = true;
                         parked = Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
@@ -831,37 +902,10 @@ fn execute_user<C: Cpu>(
                 }
 
                 if matches!(number, 101 | 115) {
-                    if epoch.is_none() {
-                        job.seccomp_entry = Some(entry);
-                        break 'entry Some(result);
-                    }
-                    let waiting = crate::worker_syscalls::sleep_wait(
-                        &*memory,
-                        number,
-                        args,
-                        snapshot.started,
-                        snapshot.direct.monotonic(),
-                        snapshot.direct.boot_clock(),
-                        &snapshot.io_signals,
-                        snapshot.io_wake.as_ref(),
-                    );
-                    if let Some(began) = began {
-                        syscall_time += began.elapsed();
-                    }
-                    syscalls += 1;
-                    match waiting {
-                        Ok(wait) => {
-                            job.sleep_stop_generation =
-                                snapshot.io_signals.lifecycle().stop_generation();
-                            parked = Some(wait);
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        Err(error) => {
-                            work.trace
-                                .finish(&mut work.cpu, 0u64.wrapping_sub(error.0 as u64));
-                            break 'entry None;
-                        }
-                    }
+                    // Standalone execution has no slot to park on.
+                    debug_assert!(epoch.is_none());
+                    job.seccomp_entry = Some(entry);
+                    break 'entry Some(result);
                 }
                 if let Some(value) = snapshot.direct.invoke_membership(number, args) {
                     if let Some(began) = began {

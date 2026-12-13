@@ -6,7 +6,7 @@
 use crate::profile::Cpu;
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
@@ -274,53 +274,100 @@ pub(super) fn clock(
 ) -> Result<u64, Errno> {
     trames_linux::clock_read(memory, number, id, address, started, None, None)
 }
-/// Shared owner/worker sleep ABI. Deadline ownership survives checkpoints;
-/// normal expiry never writes rem, while the owner retains signal/EINTR effects.
-pub(super) fn sleep_parameters(
+/// Start the platform clock only after all input pages have arrived.
+pub(super) fn sleep_start(
+    request: trames_kernel::clock::sleep::Request,
+    started: Instant,
+    monotonic: &trames_shared::monotonic::Monotonic,
+    boot: Option<trames_linux::Boottime>,
+    task: &trames_kernel::signal::IoTask,
+    signal: Option<&Arc<trames_vfs::IoSignal>>,
+) -> Result<crate::run_queue::WaitState, Errno> {
+    use crate::{clock_sleep::ClockSleep, run_queue::WaitState};
+    use trames_kernel::clock::sleep::Clock;
+    let wait = match request.clock {
+        Clock::Monotonic if monotonic.enabled() => {
+            let origin = if request.absolute {
+                monotonic.epoch(started)
+            } else {
+                monotonic.now()
+            };
+            ClockSleep::monotonic(
+                monotonic,
+                origin.checked_add(request.value).ok_or(Errno(22))?,
+                request.remaining,
+            )
+        }
+        Clock::Process | Clock::Boot => ClockSleep::new(
+            request,
+            boot.unwrap_or_else(|| trames_linux::Boottime::from_start(started)),
+            task,
+        )?,
+        _ => {
+            let (deadline, remaining) = host_sleep(request, started)?;
+            return Ok(WaitState::Sleep {
+                deadline,
+                remaining,
+            });
+        }
+    };
+    if let Some(signal) = signal {
+        wait.bind(signal).map_err(|_| Errno(5))?;
+    }
+    Ok(WaitState::ClockSleep(wait))
+}
+
+fn host_sleep(
+    request: trames_kernel::clock::sleep::Request,
+    started: Instant,
+) -> Result<(Instant, u64), Errno> {
+    use trames_kernel::clock::sleep::Clock;
+    let delay = match request.clock {
+        Clock::Realtime => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Errno(5))?;
+            request.delay(|| now)
+        }
+        Clock::Monotonic => request.delay(|| started.elapsed()),
+        _ => return Err(Errno(22)),
+    };
+    Ok((
+        Instant::now().checked_add(delay).ok_or(Errno(22))?,
+        request.remaining,
+    ))
+}
+
+#[cfg(all(test, trames_interpreter_conformance))]
+fn resident_sleep(
+    memory: &impl CpuMemory,
+    number: u32,
+    a: [u64; 6],
+) -> Result<trames_kernel::clock::sleep::Request, Errno> {
+    trames_kernel::clock::sleep::Sleep::new(number, a)
+        .map_err(Errno)?
+        .progress::<()>(|at, out| {
+            memory
+                .read(at, out)
+                .map_err(|_| trames_kernel::user_access::Failure::Error(14))
+        })
+        .map_err(|e| match e {
+            trames_kernel::user_access::Failure::Error(n) => Errno(n),
+            trames_kernel::user_access::Failure::Page(()) => unreachable!(),
+        })
+}
+
+#[cfg(all(test, trames_interpreter_conformance))]
+fn sleep_parameters(
     memory: &impl CpuMemory,
     number: u32,
     a: [u64; 6],
     started: Instant,
 ) -> Result<(Instant, u64), Errno> {
-    if number == 115 && !matches!(a[0] as u32, 0 | 1) {
-        return Err(Errno(22));
-    }
-    let (mut duration, remaining) = sleep_request(memory, number, a)?;
-    if number == 115 && a[1] & 1 != 0 {
-        let now = if a[0] as u32 == 0 {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| Errno(5))?
-        } else {
-            started.elapsed()
-        };
-        duration = duration.saturating_sub(now);
-    }
-    Ok((
-        Instant::now().checked_add(duration).ok_or(Errno(22))?,
-        remaining,
-    ))
+    host_sleep(resident_sleep(memory, number, a)?, started)
 }
 
-fn sleep_request(
-    memory: &impl CpuMemory,
-    number: u32,
-    a: [u64; 6],
-) -> Result<(Duration, u64), Errno> {
-    let (request, remaining) = if number == 101 {
-        (a[0], a[1])
-    } else {
-        (a[2], if a[1] & 1 == 0 { a[3] } else { 0 })
-    };
-    let value = memory.read_array::<16>(request).map_err(|_| Errno(14))?;
-    let sec = u64::from_le_bytes(value[..8].try_into().unwrap());
-    let ns = u64::from_le_bytes(value[8..].try_into().unwrap());
-    if ns >= 1_000_000_000 || sec > i64::MAX as u64 {
-        return Err(Errno(22));
-    }
-    Ok((Duration::new(sec, ns as u32), remaining))
-}
-
+#[cfg(all(test, trames_interpreter_conformance))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sleep_wait(
     memory: &impl CpuMemory,
@@ -332,48 +379,14 @@ pub(super) fn sleep_wait(
     task: &trames_kernel::signal::IoTask,
     signal: Option<&Arc<trames_vfs::IoSignal>>,
 ) -> Result<crate::run_queue::WaitState, Errno> {
-    use crate::run_queue::WaitState;
-    let clock = a[0] as u32;
-    // Linux backs relative CLOCK_REALTIME sleeps (including glibc nanosleep)
-    // with CLOCK_MONOTONIC. Absolute realtime still uses the wall clock.
-    let absolute = number == 115 && a[1] & 1 != 0;
-    if monotonic.enabled() && (number == 101 || clock == 1 || clock == 0 && !absolute) {
-        let (value, rem) = sleep_request(memory, number, a)?;
-        let origin = if absolute {
-            monotonic.epoch(started)
-        } else {
-            monotonic.now()
-        };
-        let wait = crate::clock_sleep::ClockSleep::monotonic(
-            monotonic,
-            origin.checked_add(value).ok_or(Errno(22))?,
-            rem,
-        );
-        if let Some(signal) = signal {
-            wait.bind(signal).map_err(|_| Errno(5))?;
-        }
-        return Ok(WaitState::ClockSleep(wait));
-    }
-    if number == 115 && matches!(clock, 2 | 7) {
-        let (value, rem) = sleep_request(memory, number, a)?;
-        let wait = crate::clock_sleep::ClockSleep::new(
-            clock,
-            value,
-            a[1] & 1 != 0,
-            rem,
-            boot.unwrap_or_else(|| trames_linux::Boottime::from_start(started)),
-            task,
-        )?;
-        if let Some(signal) = signal {
-            wait.bind(signal).map_err(|_| Errno(5))?;
-        }
-        return Ok(WaitState::ClockSleep(wait));
-    }
-    let (deadline, remaining) = sleep_parameters(memory, number, a, started)?;
-    Ok(WaitState::Sleep {
-        deadline,
-        remaining,
-    })
+    sleep_start(
+        resident_sleep(memory, number, a)?,
+        started,
+        monotonic,
+        boot,
+        task,
+        signal,
+    )
 }
 
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -950,18 +963,6 @@ impl Snapshot {
         pid: u32,
         epoch: &crate::run_queue::Epoch<C>,
     ) -> Option<Result<crate::run_queue::WaitState, Errno>> {
-        if matches!(crate::profile::number(cpu), 101 | 115) {
-            return Some(sleep_wait(
-                memory,
-                crate::profile::number(cpu),
-                std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-                self.started,
-                self.direct.monotonic(),
-                self.direct.boot_clock(),
-                &self.io_signals,
-                self.io_wake.as_ref(),
-            ));
-        }
         if !self.futex_wait(cpu) {
             return None;
         }

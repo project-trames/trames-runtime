@@ -1647,15 +1647,21 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
 
 #[test]
 fn futex2_page_wait_releases_the_only_slot_and_retains_input_through_source_return() {
-    faulting_futex_wait(449);
+    faulting_wait(449);
 }
 
 #[test]
 fn legacy_futex_page_wait_releases_the_only_slot_before_registration() {
-    faulting_futex_wait(98);
+    faulting_wait(98);
 }
 
-fn faulting_futex_wait(number: u64) {
+#[test]
+fn sleep_page_wait_keeps_the_original_seconds_across_source_return() {
+    faulting_wait(101);
+    faulting_wait(115);
+}
+
+fn faulting_wait(number: u64) {
     struct Backing {
         wait: Arc<trames_memory::PageWait>,
         page: Arc<trames_memory::SharedPage>,
@@ -1741,12 +1747,22 @@ fn faulting_futex_wait(number: u64) {
     let epoch = crate::run_queue::Epoch::new(control.clone());
     let mut cpu = Cpu::new(0x1000, 0);
     cpu.set_x(8, number);
-    if number == 449 {
-        cpu.set_x(0, 0x2000);
-        cpu.set_x(1, 1);
-    } else {
-        cpu.set_x(0, 0x3000);
-        cpu.set_x(1, 128);
+    match number {
+        449 => {
+            cpu.set_x(0, 0x2000);
+            cpu.set_x(1, 1);
+        }
+        98 => {
+            cpu.set_x(0, 0x3000);
+            cpu.set_x(1, 128);
+        }
+        101 => cpu.set_x(0, 0x2ff8),
+        115 => {
+            cpu.set_x(0, 1);
+            cpu.set_x(1, 1);
+            cpu.set_x(2, 0x2ff8);
+        }
+        _ => unreachable!(),
     }
     let source = Work {
         task: None,
@@ -1783,13 +1799,14 @@ fn faulting_futex_wait(number: u64) {
         results[0].instructions, 1,
         "peer must use the sole slot during the page wait"
     );
-    assert!(source.futex_entry.is_some());
+    assert!(source.pending_entry.is_some());
     assert_eq!(source.syscalls, 0);
     assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
     memory.commit_parallel().unwrap();
-    // The original vector was accepted before page-in; replacing it must
-    // not redirect the resumed call to another (resident) word.
+    // Re-reading the accepted prefix would redirect the vector or
+    // turn the zero-duration sleep into an invalid negative timespec.
     memory.write_array(0x2008, 0x2000u64.to_le_bytes()).unwrap();
+    memory.write_array(0x2ff8, u64::MAX.to_le_bytes()).unwrap();
     page.wait.finish();
     let control = Arc::new(Control::new(1000));
     let epoch = crate::run_queue::Epoch::new(control.clone());
@@ -1811,29 +1828,31 @@ fn faulting_futex_wait(number: u64) {
     };
     let mut job = crate::run_queue::Job::new(source_work, 1, 0, None);
     job.pending_cpu = source.outcome;
-    job.futex_entry = source.futex_entry;
+    job.pending_entry = source.pending_entry;
     epoch.add(job);
-    let mov = |r: u32, v: u32| 0xd2800000 | (v << 5) | r;
-    let mut peer = work(
-        2,
-        &[
-            mov(0, 0x3000),
-            mov(1, 1),
-            mov(2, 1),
-            mov(3, 130),
-            mov(8, 454),
-            0xd4000001,
-            mov(8, 93),
-            0xd4000001,
-        ],
-        0,
-        control,
-    );
-    let mut snapshot = syscall_snapshot();
-    snapshot.futex.vm = 7;
-    snapshot.futex.table = table;
-    peer.syscalls = Some(snapshot);
-    epoch.add(crate::run_queue::Job::new(peer, 1, 0, None));
+    if matches!(number, 449 | 98) {
+        let mov = |r: u32, v: u32| 0xd2800000 | (v << 5) | r;
+        let mut peer = work(
+            2,
+            &[
+                mov(0, 0x3000),
+                mov(1, 1),
+                mov(2, 1),
+                mov(3, 130),
+                mov(8, 454),
+                0xd4000001,
+                mov(8, 93),
+                0xd4000001,
+            ],
+            0,
+            control,
+        );
+        let mut snapshot = syscall_snapshot();
+        snapshot.futex.vm = 7;
+        snapshot.futex.table = table;
+        peer.syscalls = Some(snapshot);
+        epoch.add(crate::run_queue::Job::new(peer, 1, 0, None));
+    }
     pool.launch(0, epoch.clone()).unwrap();
     assert!(matches!(
         pool.event_timeout(Duration::from_secs(5)).unwrap(),
@@ -1843,7 +1862,7 @@ fn faulting_futex_wait(number: u64) {
     let source = results.iter().find(|d| d.pid == 1).unwrap();
     assert_eq!(source.cpu.x(19), 0);
     assert_eq!(source.syscalls, 1);
-    assert!(source.futex_entry.is_none());
+    assert!(source.pending_entry.is_none());
     memory.commit_parallel().unwrap();
 }
 

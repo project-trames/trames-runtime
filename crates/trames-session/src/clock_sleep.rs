@@ -38,21 +38,15 @@ impl ClockSleep {
         })
     }
     pub fn new(
-        clock: u32,
-        value: Duration,
-        absolute: bool,
-        remainder: u64,
+        request: trames_kernel::clock::sleep::Request,
         boot: trames_linux::Boottime,
         task: &IoTask,
     ) -> Result<Arc<Self>, Errno> {
-        let source = if clock == 2 {
-            Source::Process(CpuSleep::new(task, value, absolute)?)
+        let remainder = request.remaining;
+        let source = if request.clock == trames_kernel::clock::sleep::Clock::Process {
+            Source::Process(CpuSleep::new(task, request.value, request.absolute)?)
         } else {
-            let delay = if absolute {
-                value.saturating_sub(boot.elapsed())
-            } else {
-                value
-            };
+            let delay = request.delay(|| boot.elapsed());
             let fallback = Instant::now().checked_add(delay).ok_or(Errno(22))?;
             Source::Boot {
                 timer: BootTimer::new(fallback)?,
