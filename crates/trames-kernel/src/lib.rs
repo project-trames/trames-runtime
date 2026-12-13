@@ -25,6 +25,7 @@ pub mod process_vm;
 pub mod query;
 pub mod rseq;
 pub mod scheduling;
+pub mod seccomp;
 pub mod signal;
 pub mod sync;
 pub mod task;

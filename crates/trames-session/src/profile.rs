@@ -79,18 +79,6 @@ pub(crate) fn validate_options(options: crate::RuntimeOptions) -> Result<(), cra
     let _ = options;
     Ok(())
 }
-#[inline(always)]
-pub(crate) fn strict_allows(number: u32) -> bool {
-    #[cfg(not(feature = "guest-amd64"))]
-    {
-        matches!(number, 63 | 64 | 93 | 139)
-    }
-    #[cfg(feature = "guest-amd64")]
-    {
-        matches!(number, 0 | 1 | 60 | 15)
-    }
-}
-
 /// A native wire operation still needs its ABI frontend, including ENOSYS and
 /// diagnostics for an unknown raw number. Internal handler IDs cannot decide it.
 #[inline(always)]

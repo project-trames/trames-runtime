@@ -100,6 +100,7 @@ pub extern "C" fn kernel_probe() -> u32 {
 }
 
 fn transaction() -> Result<(), u32> {
+    syscall_policy()?;
     let tid = Ids::default().allocate().ok_or(10u32)?;
     let mut files = Table::default();
     let reservation = files.reserve::<2>(black_box(64))?;
@@ -707,6 +708,42 @@ impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
     type TicketLock<T> = <Local as trames_kernel::sync::ShortLocks>::Gate<T>;
     type Mutex<T> = Gate<T>;
+}
+
+fn syscall_policy() -> Result<(), u32> {
+    use trames_kernel::seccomp::{evaluate, Filter, Instruction, ARCH, KILL_PROCESS};
+    let op = |code, value| Instruction {
+        code,
+        value,
+        yes: 0,
+        no: 0,
+    };
+    let mut program = alloc::vec![op(0, 0); 256];
+    program[252] = op(0x20, 4);
+    program[253] = Instruction {
+        yes: 1,
+        ..op(0x15, black_box(ARCH))
+    };
+    program[254] = op(6, KILL_PROCESS);
+    program[255] = op(6, 0x5000d);
+    let before = arena::remaining();
+    let filter = Filter::validate(program).map_err(|e| e.0)?;
+    // Only the initialization mask array and its alignment can consume space.
+    if before - arena::remaining() > 256 * core::mem::size_of::<Option<u16>>() + 1 {
+        return Err(189);
+    }
+    let before = arena::remaining();
+    let verdict = evaluate(
+        false,
+        black_box(99),
+        0x4004,
+        [0; 6],
+        core::iter::once(&filter),
+    );
+    if verdict.completed() != Some(0u64.wrapping_sub(13)) || arena::remaining() != before {
+        return Err(190);
+    }
+    Ok(())
 }
 
 fn futex_delivery() -> Result<(), u32> {

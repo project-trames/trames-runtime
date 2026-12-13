@@ -4,22 +4,11 @@
 use super::*;
 use std::sync::Arc;
 
-const ALLOW: u32 = 0x7fff_0000;
-// LOG executes the syscall; this runtime has no Linux audit subsystem.
-const LOG: u32 = 0x7ffc_0000;
-const KILL_PROCESS: u32 = 0x8000_0000;
-const ARCH: u32 = <crate::profile::GuestAbi as trames_execution::SyscallAbi>::AUDIT_ARCH;
-const MAX_INSNS: usize = 4096;
+use trames_kernel::seccomp::{Filter, Verdict};
+#[cfg(all(test, trames_interpreter_conformance))]
+use trames_kernel::seccomp::{Instruction, ALLOW, ARCH, KILL_PROCESS, LOG};
 const MAX_PATH: usize = 32768;
 
-#[derive(Clone, Copy)]
-struct Instruction {
-    code: u16,
-    yes: u8,
-    no: u8,
-    value: u32,
-}
-struct Filter(Vec<Instruction>);
 /// Original per-task policy. Readers retain this allocation and dereference an
 /// immutable published version; installing a filter never locks syscall entry.
 #[derive(Clone)]
@@ -27,7 +16,7 @@ pub(crate) struct Seccomp {
     original: Arc<Policy>,
     group: trames_shared::Custody<Vec<std::sync::Weak<Policy>>>,
     captured: Option<(usize, Version)>,
-    entry_value: Option<u32>,
+    entry_value: Option<Verdict>,
     #[cfg(all(test, trames_interpreter_conformance))]
     evaluations: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -145,7 +134,7 @@ impl Seccomp {
             )
         );
         self.capture_entry();
-        self.entry_value = Some(entry.value);
+        self.entry_value = Some(entry.verdict);
     }
     pub(super) fn bind(&self, task: &Arc<trames_kernel::signal::IoTask>, pid: u32) {
         let binding = self.original.binding.get_or_init(|| Binding {
@@ -227,7 +216,7 @@ impl Seccomp {
         args: [u64; 6],
     ) -> Option<EntryDecision> {
         self.entry_value
-            .filter(|value| !matches!(value & 0xffff_0000, ALLOW | LOG))
+            .filter(|value| !value.allowed())
             .map(|_| self.entry_decision(number, pc, args))
     }
     fn version(&self) -> &Version {
@@ -289,41 +278,22 @@ pub(crate) struct EntryDecision {
     number: u32,
     pc: u64,
     args: [u64; 6],
-    value: u32,
-    strict: bool,
+    verdict: Verdict,
+}
+impl core::ops::Deref for EntryDecision {
+    type Target = Verdict;
+    fn deref(&self) -> &Verdict {
+        &self.verdict
+    }
 }
 impl EntryDecision {
-    pub(crate) fn fatal_signal(&self) -> i32 {
-        if self.strict {
-            9
-        } else {
-            31
-        }
-    }
-    pub(crate) fn action(&self) -> u32 {
-        self.value & 0xffff_0000
-    }
-    pub(crate) fn data(&self) -> u32 {
-        self.value & 0xffff
-    }
-    pub(crate) fn allowed(&self) -> bool {
-        matches!(self.value & 0xffff_0000, ALLOW | LOG)
-    }
-    /// These decisions have no task lifecycle or signal-delivery effects.
-    pub(crate) fn completed(&self) -> Option<u64> {
-        match self.value & 0xffff_0000 {
-            0x0005_0000 => Some(0u64.wrapping_sub((self.value & 0xffff).min(4095) as u64)),
-            0x7ff0_0000 | 0x7fc0_0000 => Some(0u64.wrapping_sub(38)),
-            _ => None,
-        }
-    }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn value_for(&self, policy: &Seccomp, number: u32, pc: u64, args: [u64; 6]) -> Option<u32> {
         (self.number == number
             && self.pc == pc
             && self.args == args
             && Arc::ptr_eq(&self.policy, &policy.original))
-        .then_some(self.value)
+        .then_some(self.verdict.raw())
     }
 }
 impl Seccomp {
@@ -334,14 +304,16 @@ impl Seccomp {
             strict: old.strict,
             filters: Some(Arc::new(Chain {
                 count: old.filters.as_ref().map_or(0, |chain| chain.count) + 1,
-                path: old.filters.as_ref().map_or(0, |chain| chain.path) + filter.0.len() + 4,
+                path: old.filters.as_ref().map_or(0, |chain| chain.path)
+                    + filter.instructions()
+                    + 4,
                 parent: old.filters.clone(),
                 filter,
             })),
         });
     }
     pub fn allows(&self, number: u32, pc: u64, args: [u64; 6]) -> bool {
-        matches!(self.decision(number, pc, args) & 0xffff_0000, ALLOW | LOG)
+        self.verdict(number, pc, args).allowed()
     }
     pub fn mode(&self) -> u32 {
         let version = self.version();
@@ -381,53 +353,36 @@ impl Seccomp {
             number,
             pc,
             args,
-            value: self.decision(number, pc, args),
-            strict: self.version().strict,
+            verdict: self.verdict(number, pc, args),
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn evaluations(&self) -> u64 {
         self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     fn decision(&self, number: u32, pc: u64, args: [u64; 6]) -> u32 {
+        self.verdict(number, pc, args).raw()
+    }
+    fn verdict(&self, number: u32, pc: u64, args: [u64; 6]) -> Verdict {
         // capture_entry owns the architectural entry. Internal helpers reuse
         // its decision; a parked operation carries its accepted token separately.
         self.entry_value
             .unwrap_or_else(|| self.decide(self.version(), number, pc, args))
     }
-    fn decide(&self, version: &Version, number: u32, pc: u64, args: [u64; 6]) -> u32 {
+    fn decide(&self, version: &Version, number: u32, pc: u64, args: [u64; 6]) -> Verdict {
         #[cfg(all(test, trames_interpreter_conformance))]
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if version.strict {
-            return if crate::profile::strict_allows(number) {
-                ALLOW
-            } else {
-                0
-            };
-        }
-        if version.filters.is_none() {
-            return ALLOW;
-        }
-        let mut input = [0u32; 16];
-        input[0] = number;
-        input[1] = ARCH;
-        input[2] = pc as u32;
-        input[3] = (pc >> 32) as u32;
-        for (i, a) in args.into_iter().enumerate() {
-            input[4 + i * 2] = a as u32;
-            input[5 + i * 2] = (a >> 32) as u32;
-        }
-        let mut decision = ALLOW;
-        let mut chain = version.filters.as_ref();
-        while let Some(node) = chain {
-            let new = node.filter.run(&input);
-            if ((new & 0xffff_0000) as i32) < ((decision & 0xffff_0000) as i32) {
-                decision = new;
-            }
-            chain = node.parent.as_ref();
-        }
-        decision
+        let chain =
+            std::iter::successors(version.filters.as_deref(), |node| node.parent.as_deref());
+        trames_kernel::seccomp::evaluate(
+            version.strict,
+            number,
+            pc,
+            args,
+            chain.map(|node| node.filter.as_ref()),
+        )
     }
 }
 /// All supported policy controls run on the calling executor.
@@ -499,7 +454,7 @@ impl Install {
                 if self.policy.version().strict {
                     return Err(Errno(22));
                 }
-                if self.policy.path() + filter.0.len() > MAX_PATH {
+                if self.policy.path() + filter.instructions() > MAX_PATH {
                     return Err(Errno(12));
                 }
                 let mut peers = Vec::new();
@@ -589,7 +544,10 @@ impl Seccomp {
                     return Err(Errno(13));
                 }
                 Change::Filter {
-                    filter: Arc::new(Filter::load(memory, a[2])?),
+                    filter: Arc::new(Filter::load(a[2], |address, bytes| {
+                        Linux::check(memory, address, bytes.len(), Access::Read)?;
+                        memory.read(address, bytes).map_err(|_| Errno(14))
+                    })?),
                     sync: a[1] & 1 != 0,
                     no_new_privs,
                 }
@@ -600,10 +558,7 @@ impl Seccomp {
                 }
                 Linux::check(memory, a[2], 4, Access::Read)?;
                 let action = u32::from_le_bytes(memory.read_array(a[2]).map_err(|_| Errno(14))?);
-                return if matches!(
-                    action,
-                    0 | KILL_PROCESS | 0x0003_0000 | 0x0005_0000 | 0x7ff0_0000 | LOG | ALLOW
-                ) {
+                return if trames_kernel::seccomp::supports(action) {
                     Ok(Ok(0))
                 } else {
                     Err(Errno(95))
@@ -657,146 +612,6 @@ impl Seccomp {
     }
     pub(crate) fn publish_status(&self, view: &trames_vfs::ProcessView) {
         view.bind_seccomp(self.original.clone());
-    }
-}
-impl Filter {
-    fn load(memory: &impl trames_memory::CpuMemory, address: u64) -> Result<Self, Errno> {
-        Linux::check(memory, address, 16, Access::Read)?;
-        let mut header = [0; 16];
-        memory.read(address, &mut header).map_err(|_| Errno(14))?;
-        let n = u16::from_le_bytes(header[..2].try_into().unwrap()) as usize;
-        if n == 0 || n > MAX_INSNS {
-            return Err(Errno(22));
-        }
-        let pointer = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        Linux::check(memory, pointer, n * 8, Access::Read)?;
-        let mut bytes = vec![0; n * 8];
-        memory.read(pointer, &mut bytes).map_err(|_| Errno(14))?;
-        let code: Vec<_> = bytes
-            .chunks_exact(8)
-            .map(|i| Instruction {
-                code: u16::from_le_bytes(i[..2].try_into().unwrap()),
-                yes: i[2],
-                no: i[3],
-                value: u32::from_le_bytes(i[4..8].try_into().unwrap()),
-            })
-            .collect();
-        Self::validate(code)
-    }
-    fn validate(code: Vec<Instruction>) -> Result<Self, Errno> {
-        if code.is_empty()
-            || code.len() > MAX_INSNS
-            || !matches!(code.last().unwrap().code, 0x06 | 0x16)
-        {
-            return Err(Errno(22));
-        }
-        let mut initialized = vec![None; code.len()];
-        initialized[0] = Some(0u16);
-        for (pc, i) in code.iter().enumerate() {
-            let mut mask = initialized[pc];
-            let mut targets = vec![pc + 1];
-            match i.code {
-                0x00 | 0x01 | 0x80 | 0x81 | 0x07 | 0x87 => {}
-                0x20 if i.value < 64 && i.value.is_multiple_of(4) => {}
-                0x60 | 0x61 if i.value < 16 => {
-                    if mask.is_some_and(|m| m & (1 << i.value) == 0) {
-                        return Err(Errno(22));
-                    }
-                }
-                0x02 | 0x03 if i.value < 16 => {
-                    mask = mask.map(|m| m | (1 << i.value));
-                }
-                0x04 | 0x0c | 0x14 | 0x1c | 0x24 | 0x2c | 0x4c | 0x44 | 0x54 | 0x5c | 0x6c
-                | 0x7c | 0x84 | 0xac | 0xa4 | 0x3c | 0x9c => {}
-                0x34 | 0x94 if i.value != 0 => {}
-                0x64 | 0x74 if i.value < 32 => {}
-                0x05 => {
-                    targets = vec![pc
-                        .checked_add(i.value as usize)
-                        .and_then(|n| n.checked_add(1))
-                        .ok_or(Errno(22))?];
-                }
-                0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0x45 | 0x4d => {
-                    targets = vec![pc + 1 + i.yes as usize, pc + 1 + i.no as usize];
-                }
-                0x06 | 0x16 => targets.clear(),
-                _ => return Err(Errno(22)),
-            }
-            for target in targets {
-                if target >= code.len() {
-                    return Err(Errno(22));
-                }
-                if let Some(mask) = mask {
-                    initialized[target] = Some(initialized[target].map_or(mask, |old| old & mask));
-                }
-            }
-        }
-        Ok(Self(code))
-    }
-    fn run(&self, input: &[u32; 16]) -> u32 {
-        let (mut a, mut x, mut pc) = (0u32, 0u32, 0usize);
-        let mut scratch = [0u32; 16];
-        while let Some(i) = self.0.get(pc) {
-            pc += 1;
-            match i.code {
-                0x00 => a = i.value,
-                0x01 => x = i.value,
-                0x20 => a = input[(i.value / 4) as usize],
-                0x80 => a = 64,
-                0x81 => x = 64,
-                0x60 => a = scratch[i.value as usize],
-                0x61 => x = scratch[i.value as usize],
-                0x02 => scratch[i.value as usize] = a,
-                0x03 => scratch[i.value as usize] = x,
-                0x07 => x = a,
-                0x87 => a = x,
-                0x06 => return i.value,
-                0x16 => return a,
-                0x05 => pc += i.value as usize,
-                c if c & 7 == 4 => {
-                    let v = if c & 8 != 0 { x } else { i.value };
-                    a = match c & 0xf0 {
-                        0x00 => a.wrapping_add(v),
-                        0x10 => a.wrapping_sub(v),
-                        0x20 => a.wrapping_mul(v),
-                        0x30 => {
-                            if v == 0 {
-                                return 0;
-                            } else {
-                                a / v
-                            }
-                        }
-                        0x40 => a | v,
-                        0x50 => a & v,
-                        0x60 => a.checked_shl(v).unwrap_or(0),
-                        0x70 => a.checked_shr(v).unwrap_or(0),
-                        0x80 => a.wrapping_neg(),
-                        0x90 => {
-                            if v == 0 {
-                                return 0;
-                            } else {
-                                a % v
-                            }
-                        }
-                        0xa0 => a ^ v,
-                        _ => return KILL_PROCESS,
-                    };
-                }
-                c if c & 7 == 5 => {
-                    let v = if c & 8 != 0 { x } else { i.value };
-                    let yes = match c & 0xf0 {
-                        0x10 => a == v,
-                        0x20 => a > v,
-                        0x30 => a >= v,
-                        0x40 => a & v != 0,
-                        _ => false,
-                    };
-                    pc += if yes { i.yes } else { i.no } as usize;
-                }
-                _ => return KILL_PROCESS,
-            }
-        }
-        KILL_PROCESS
     }
 }
 impl<C: Cpu> Kernel<C> {
