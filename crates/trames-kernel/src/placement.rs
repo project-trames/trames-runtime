@@ -1,58 +1,81 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ready queue policy shared by hosted workers and the freestanding kernel.
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 /// Existing fair ready-queue handoff interval. This is a cooperative quantum,
 /// not a host real-time deadline; the syscall and executor share its value.
 pub const FAIR_QUANTUM_NS: u64 = 250_000;
 
-/// Preserve round-robin queue priority while relocating an earlier flexible
-/// task when a later pinned task needs its slot. Mask width is at most 32 CPUs.
+/// Allocate the result for callers without their own placement buffer.
 pub fn assign_cpus(ready: impl IntoIterator<Item = (u32, u64)>, count: usize) -> Vec<(u32, usize)> {
-    fn place(pid: u32, mask: u64, slots: &mut [Option<(u32, u64)>], visited: &mut u64) -> bool {
-        let eligible = mask & !*visited;
-        // Equal/full masks take the same lowest-free-slot fast path as before.
-        if let Some(slot) = slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, p)| (eligible & (1 << i) != 0 && p.is_none()).then_some(i))
-        {
-            slots[slot] = Some((pid, mask));
-            return true;
-        }
-        for slot in 0..slots.len() {
-            if eligible & (1 << slot) == 0 {
-                continue;
-            }
-            *visited |= 1 << slot;
-            let (previous, previous_mask) = slots[slot].expect("occupied eligible slot");
-            if place(previous, previous_mask, slots, visited) {
-                slots[slot] = Some((pid, mask));
-                return true;
-            }
-        }
-        false
+    assign_into(ready, count, &mut [(0, 0); 64]).to_vec()
+}
+
+/// Assign in queue order, preferring the lowest free eligible slot. Each job
+/// occurs once. The caller provides space for `count` CPUs (at most 64).
+pub fn assign_into<const N: usize>(
+    ready: impl IntoIterator<Item = (u32, u64)>,
+    count: usize,
+    output: &mut [(u32, usize); N],
+) -> &[(u32, usize)] {
+    assert!(count <= N && N <= 64);
+    if count == 0 {
+        return &[];
     }
-    let mut slots = vec![None; count];
-    let mut selected = Vec::new();
+    const ROOT: u8 = u8::MAX;
+    let active = u64::MAX >> (64 - count);
+    let mut free = active;
+    let mut selected = 0;
+    let mut masks = [0u64; N]; // indexed by queue rank in output
+    let mut owner = [0u8; N]; // slot -> rank
+    let mut parent = [ROOT; N]; // slot -> preceding slot on the search path
     for (pid, mask) in ready {
-        if place(pid, mask, &mut slots, &mut 0) {
-            selected.push(pid);
-            if selected.len() == count {
+        let root = mask & active;
+        let mut from = ROOT;
+        let mut visited = 0u64;
+        loop {
+            let eligible = if from == ROOT {
+                root
+            } else {
+                masks[owner[from as usize] as usize]
+            } & !visited;
+            let available = eligible & free;
+            if available != 0 {
+                // Only change ownership once the entire displacement path fits.
+                let mut slot = available.trailing_zeros() as usize;
+                free &= !(1 << slot);
+                while from != ROOT {
+                    let prev = from as usize;
+                    let rank = owner[prev];
+                    owner[slot] = rank;
+                    output[rank as usize].1 = slot;
+                    slot = prev;
+                    from = parent[prev];
+                }
+                owner[slot] = selected as u8;
+                masks[selected] = root;
+                output[selected] = (pid, slot);
+                selected += 1;
+                break;
+            }
+            if eligible != 0 {
+                // Follow the lowest untried occupied slot. A failed subtree
+                // stays visited when backing up to the next alternative.
+                let next = eligible.trailing_zeros() as usize;
+                visited |= 1 << next;
+                parent[next] = from;
+                from = next as u8;
+            } else if from != ROOT {
+                from = parent[from as usize];
+            } else {
                 break;
             }
         }
+        if free == 0 {
+            break;
+        }
     }
-    selected
-        .into_iter()
-        .map(|pid| {
-            let slot = slots
-                .iter()
-                .position(|p| p.is_some_and(|p| p.0 == pid))
-                .expect("assigned task");
-            (pid, slot)
-        })
-        .collect()
+    &output[..selected]
 }
 
 /// Greedy coverage for wake selection and cooperative preemption hints.
@@ -136,6 +159,34 @@ pub fn select<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn failed_branches_preserve_owners_and_try_the_next_slot() {
+        let mut out = [(0, 0); 4];
+        // 3 must bypass pinned 1 and move 2. Then 4 cannot fit anywhere.
+        let jobs = [(1, 1), (2, 6), (3, 3), (4, 3), (5, 8), (6, 15)];
+        let chosen = assign_into(
+            jobs.into_iter().inspect(|&(pid, _)| assert!(pid < 6)),
+            4,
+            &mut out,
+        );
+        assert_eq!(chosen, [(1, 0), (2, 2), (3, 1), (5, 3)]);
+        assert_eq!(assign_into([(7, 8), (8, u64::MAX)], 1, &mut out), [(8, 0)]);
+        assert_eq!(assign_cpus([(9, 1 << 63)], 64), [(9, 63)]);
+    }
+
+    #[test]
+    fn full_displacement_chain_reaches_last_slot_in_queue_order() {
+        let jobs = (0..31).map(|i| (i + 1, 3u64 << i)).chain([(32, 1)]);
+        let mut out = [(0, 0); 32];
+        let chosen = assign_into(jobs, 32, &mut out);
+        assert_eq!(chosen.len(), 32);
+        for (i, &pair) in chosen.iter().enumerate() {
+            assert_eq!(pair, (i as u32 + 1, (i + 1) % 32));
+        }
+    }
+
     #[test]
     fn keep_priority_when_a_pinned_task_displaces_a_flexible_one() {
         assert_eq!(assign_cpus([(1, 3), (2, 1), (3, 2)], 2), [(1, 1), (2, 0)]);

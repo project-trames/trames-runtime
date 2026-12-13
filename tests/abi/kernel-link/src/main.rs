@@ -170,6 +170,7 @@ fn transaction() -> Result<(), u32> {
     pipe.close(true, false);
     process_transfer()?;
     copy_resume()?;
+    place_chain()?;
     futex_delivery()?;
     sleep_entry()?;
     accepted_wait()?;
@@ -906,6 +907,25 @@ fn futex_delivery() -> Result<(), u32> {
     };
     if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
         return Err(108);
+    }
+    Ok(())
+}
+
+fn place_chain() -> Result<(), u32> {
+    let before = arena::remaining();
+    let mut out = [(0, 0); 32];
+    let jobs = (0..31)
+        .map(|i| (i + 1, black_box(3u64 << i)))
+        .chain([(32, 1)]);
+    let chosen = trames_kernel::placement::assign_into(jobs, 32, &mut out);
+    if chosen.len() != 32
+        || chosen
+            .iter()
+            .enumerate()
+            .any(|(i, &pair)| pair != (i as u32 + 1, (i + 1) % 32))
+        || arena::remaining() != before
+    {
+        return Err(201);
     }
     Ok(())
 }

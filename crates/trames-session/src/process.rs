@@ -66,6 +66,8 @@ use trames_vfs::{MAX_FDS, O_NONBLOCK};
 
 #[cfg(all(test, trames_interpreter_conformance))]
 const TOTAL_MAPPED_LIMIT: usize = 1024 * 1024 * 1024;
+use trames_kernel::placement::assign_into;
+#[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::scheduling::assign_cpus;
 #[cfg(all(test, trames_interpreter_conformance))]
 pub(crate) use trames_kernel::signal::UNBLOCKABLE;
@@ -4310,7 +4312,8 @@ impl<C: Cpu> Kernel<C> {
         {
             return Ok(false);
         }
-        let mut chosen = assign_cpus(
+        let mut assignments = [(0, 0); 32];
+        let mut chosen = assign_into(
             members
                 .iter()
                 .filter(|(id, _)| {
@@ -4328,9 +4331,10 @@ impl<C: Cpu> Kernel<C> {
                     )
                 }),
             self.cpu_count,
+            &mut assignments,
         );
         if terminal && chosen.is_empty() && !members.is_empty() {
-            chosen = assign_cpus(
+            chosen = assign_into(
                 members.iter().take(1).map(|(id, _)| {
                     (
                         *id,
@@ -4338,6 +4342,7 @@ impl<C: Cpu> Kernel<C> {
                     )
                 }),
                 self.cpu_count,
+                &mut assignments,
             );
         }
         if chosen.is_empty() {
@@ -4415,7 +4420,7 @@ impl<C: Cpu> Kernel<C> {
         };
         self.admit_private_views(&mut views);
         self.parallel_memory_time += began.elapsed();
-        for &(_, slot) in &chosen {
+        for &(_, slot) in chosen {
             self.workers
                 .ensure(slot)
                 .map_err(|_| RuntimeError::Arguments("cannot start CPU worker"))?;
@@ -4473,8 +4478,8 @@ impl<C: Cpu> Kernel<C> {
         #[cfg(all(test, trames_interpreter_conformance))]
         let owned_waiters: std::collections::BTreeSet<_> =
             members.iter().map(|(id, _)| *id).collect();
-        epoch.assign(&chosen);
-        for &(_, slot) in &chosen {
+        epoch.assign(chosen);
+        for &(_, slot) in chosen {
             self.workers
                 .launch(slot, epoch.clone())
                 .map_err(|_| RuntimeError::Arguments("CPU worker disconnected"))?;
