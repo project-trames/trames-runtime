@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original parent/child wait relationships, independent of CPU custody.
 //! Waiters serialize only against siblings and event consumers of this parent.
-use crate::lifecycle::wait::Record;
 pub use crate::lifecycle::wait::{ExitSignal, Wait};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
-    },
+use crate::lifecycle::{members::Members, wait::Record};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, Weak,
 };
 use trames_memory::CpuMemory;
 use trames_shared::Readiness;
@@ -16,29 +13,9 @@ use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 mod call;
 pub use call::WaitCall;
 
-// An observed thread can disappear before its tracer waits. Its wait queue
-// retains the exit record until acknowledgement or debugger retirement.
-enum WaitLink {
-    Natural(Weak<Child>),
-    Observed(Arc<Child>),
-}
-impl WaitLink {
-    fn upgrade(&self) -> Option<Arc<Child>> {
-        match self {
-            Self::Natural(weak) => weak.upgrade(),
-            Self::Observed(wait) => Some(wait.clone()),
-        }
-    }
-    fn live(&self) -> bool {
-        match self {
-            Self::Natural(w) => w.strong_count() != 0,
-            Self::Observed(_) => true,
-        }
-    }
-}
 #[derive(Default)]
 pub struct Children {
-    entries: Mutex<BTreeMap<(u32, bool), WaitLink>>,
+    entries: Mutex<Members<Child>>,
     changed: Arc<Readiness>,
     reaped: AtomicBool,
     collected: Mutex<crate::usage::Usage>,
@@ -224,8 +201,12 @@ impl Child {
             let next = parent.map_or_else(Weak::new, Arc::downgrade);
             if Weak::ptr_eq(&state.parent, &next) {
                 drop(state);
-                if group_changed {
+                if group_changed || previous_id != id {
                     if let Some(parent) = parent {
+                        if previous_id != id {
+                            let mut members = parent.entries.lock().unwrap();
+                            members.rekey(previous_id, id, self);
+                        }
                         notices.push(Notice(Some(parent.clone()), Weak::new(), Vec::new()));
                     }
                 }
@@ -236,18 +217,14 @@ impl Child {
             (std::mem::replace(&mut state.parent, next), previous_id)
         };
         if let Some(old) = previous.upgrade() {
-            old.entries.lock().unwrap().remove(&(previous_id, false));
+            old.entries.lock().unwrap().detach(previous_id, self);
             notices.push(Notice(Some(old), Weak::new(), Vec::new()));
         }
         if let Some(parent) = parent {
             if let Some(group) = signal_parent {
                 group.bind_wait_children(parent);
             }
-            parent
-                .entries
-                .lock()
-                .unwrap()
-                .insert((id, false), WaitLink::Natural(Arc::downgrade(self)));
+            parent.entries.lock().unwrap().attach(id, self);
             notices.push(Notice(Some(parent.clone()), Weak::new(), Vec::new()));
         }
         notices
@@ -296,10 +273,7 @@ impl Child {
         if real.record.exited
             || real.record.reaped
             || real.observer.is_some()
-            || entries
-                .get(&(real.record.id, true))
-                .and_then(WaitLink::upgrade)
-                .is_some()
+            || entries.observed(real.record.id)
         {
             return Err(Errno(3));
         }
@@ -316,7 +290,7 @@ impl Child {
         owner.set_parent_thread(tracer.tid());
         let source = Arc::downgrade(self);
         let queue = Arc::downgrade(family);
-        let key = (real.record.id, true);
+        let id = real.record.id;
         let wait = Arc::new_cyclic(|observer: &Weak<Child>| {
             let identity = observer.clone();
             Self(Mutex::new(State {
@@ -335,14 +309,8 @@ impl Child {
                 parent_group: Arc::downgrade(tracer.lifecycle()),
                 on_reap: Some(Box::new(move || {
                     if let Some(queue) = queue.upgrade() {
-                        let mut entries = queue.entries.lock().unwrap();
-                        if entries
-                            .get(&key)
-                            .and_then(WaitLink::upgrade)
-                            .is_some_and(|w| std::ptr::eq(Arc::as_ptr(&w), identity.as_ptr()))
-                        {
-                            entries.remove(&key);
-                        }
+                        let detached = queue.entries.lock().unwrap().unobserve(id, &identity);
+                        drop(detached);
                     }
                     if let (Some(real), Some(wait)) = (source.upgrade(), identity.upgrade()) {
                         real.finish_observation(&wait);
@@ -351,7 +319,7 @@ impl Child {
                 ..Default::default()
             }))
         });
-        entries.insert((real.record.id, true), WaitLink::Observed(wait.clone()));
+        entries.observe(id, wait.clone());
         real.observer = Some(Box::new(Observer {
             wait: wait.clone(),
             deferred: None,
@@ -549,7 +517,7 @@ impl Children {
     ) -> Vec<u32> {
         let entries = self.entries.lock().unwrap();
         let mut ids = Vec::new();
-        for child in entries.values().filter_map(WaitLink::upgrade) {
+        for child in entries.iter() {
             let state = child.0.lock().unwrap();
             if !state.record.observer_only
                 && !state.record.reaped
@@ -574,7 +542,7 @@ impl Children {
     pub(crate) fn transfer_owner(self: &Arc<Self>, old: u32, new: u32) -> Option<Notice> {
         let entries = self.entries.lock().unwrap();
         let mut moved = false;
-        for child in entries.values().filter_map(WaitLink::upgrade) {
+        for child in entries.iter() {
             let state = child.0.lock().unwrap();
             if state.parent.as_ptr() == Arc::as_ptr(self) && state.record.transfer_owner(old, new) {
                 moved = true;
@@ -594,7 +562,7 @@ impl Children {
     pub fn ready(self: &Arc<Self>, request: Wait, namespace: &PidNamespace, group: u32) -> bool {
         let entries = self.entries.lock().unwrap();
         let mut found = false;
-        for child in entries.values().filter_map(WaitLink::upgrade) {
+        for child in entries.iter() {
             let state = child.0.lock().unwrap();
             if state.parent.as_ptr() == Arc::as_ptr(self)
                 && request.matches(&state.record, |id| namespace.local(id), group)
@@ -614,7 +582,7 @@ impl Children {
         let entries = self.entries.lock().unwrap();
         let mut changed = false;
         let mut cleanup = Vec::new();
-        for child in entries.values().filter_map(WaitLink::upgrade) {
+        for child in entries.iter() {
             let mut state = child.0.lock().unwrap();
             if !state.record.observer_only
                 && !state.record.reaped
@@ -647,9 +615,9 @@ impl Children {
         memory: &mut impl CpuMemory,
     ) -> Result<Option<u64>, Errno> {
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, child| child.live());
+        entries.prune();
         let mut found = false;
-        for child in entries.values().filter_map(WaitLink::upgrade) {
+        for child in entries.iter() {
             let mut state = child.0.lock().unwrap();
             if state.parent.as_ptr() != Arc::as_ptr(self)
                 || !request.matches(&state.record, |id| namespace.local(id), group)
@@ -1218,6 +1186,33 @@ mod tests {
         });
         assert_eq!(results.iter().filter(|r| **r == Ok(Some(42))).count(), 1);
         assert_eq!(results.iter().filter(|r| **r == Err(Errno(10))).count(), 15);
+    }
+    #[test]
+    fn late_detach_preserves_the_replacement_with_the_same_pid() {
+        let family = Arc::new(Children::default());
+        let old = child(&family, 42, 7);
+        old.exited(0);
+        let mut memory = memory();
+        let ns = PidNamespace::default();
+        assert_eq!(family.wait(wait4(0), &ns, 1, &mut memory), Ok(Some(42)));
+        let replacement = child(&family, 42, 7);
+        old.attach(None, 42, 7, 1234);
+        replacement.exited(0);
+        assert_eq!(family.wait(wait4(0), &ns, 1, &mut memory), Ok(Some(42)));
+    }
+
+    #[test]
+    fn same_family_rekey_frees_the_previous_pid_for_another_child() {
+        let family = Arc::new(Children::default());
+        let original = child(&family, 42, 7);
+        original.attach(Some(&family), 43, 7, 1234);
+        let replacement = child(&family, 42, 7);
+        original.exited(0);
+        let mut memory = memory();
+        let ns = PidNamespace::default();
+        assert_eq!(family.wait(wait4(1), &ns, 1, &mut memory), Ok(Some(43)));
+        replacement.exited(0);
+        assert_eq!(family.wait(wait4(1), &ns, 1, &mut memory), Ok(Some(42)));
     }
     #[test]
     fn reparenting_notifies_both_families_and_moves_wait_authority() {

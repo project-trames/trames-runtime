@@ -3,6 +3,7 @@
 //! Callers serialize structural changes on the corresponding graph, group
 //! or child. Deliver returned notices only after leaving that transaction.
 pub mod group;
+pub mod members;
 pub mod parents;
 pub mod wait;
 
