@@ -172,6 +172,7 @@ fn transaction() -> Result<(), u32> {
     futex_delivery()?;
     sleep_entry()?;
     accepted_wait()?;
+    restart_wait()?;
     periodic_event()?;
     signals()?;
     signal_frame()?;
@@ -993,6 +994,31 @@ fn accepted_wait() -> Result<(), u32> {
     });
     if revoked != Err(Retired) || !slot.guard().terminal() || arena::remaining() != before {
         return Err(116);
+    }
+    Ok(())
+}
+
+fn restart_wait() -> Result<(), u32> {
+    use trames_kernel::signal::{Action, Interrupted};
+    let before = arena::remaining();
+    for (op, number) in [(128, 98), (137, 98), (0, 449), (0, 455)] {
+        for timed in [false, true] {
+            for restart in [false, true] {
+                let action = Action {
+                    flags: if restart { 0x1000_0000 } else { 0 },
+                    ..Default::default()
+                };
+                let args = [black_box(0x1000), op, 1, 2, 3, 4];
+                let retry = Interrupted::futex(action, black_box(timed))
+                    .restart_args(|| (black_box(number), args));
+                if retry != (restart && (number != 98 || !timed)).then_some(args) {
+                    return Err(117);
+                }
+            }
+        }
+    }
+    if arena::remaining() != before {
+        return Err(118);
     }
     Ok(())
 }

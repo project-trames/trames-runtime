@@ -7,6 +7,8 @@ mod alt_stack;
 mod context;
 pub use context::IoContext;
 mod info;
+mod interrupted;
+pub use interrupted::{Interrupted, IoWait};
 mod mailbox;
 pub use mailbox::Mailbox;
 mod pending;

@@ -165,7 +165,12 @@ fn interrupted_sleep_retains_its_signal_and_original_remaining_time_through_a_co
         .expect("the original copy must finish");
     assert_eq!(delivered.info.status, 17);
     assert!(
-        !delivered.completion.as_ref().unwrap().restart,
+        delivered
+            .completion
+            .as_ref()
+            .unwrap()
+            .restart_args(|| unreachable!())
+            .is_none(),
         "nanosleep is not restarted by SA_RESTART"
     );
     assert_eq!(memory.read_u64(0x1ff8).unwrap(), 99);
@@ -220,7 +225,12 @@ fn interrupted_sleep_reports_only_actual_remainder_copy_errors_and_never_restart
             delivered.completion.as_ref().unwrap().result,
             Err(trames_vfs::Errno(errno))
         );
-        assert!(!delivered.completion.as_ref().unwrap().restart);
+        assert!(delivered
+            .completion
+            .as_ref()
+            .unwrap()
+            .restart_args(|| unreachable!())
+            .is_none());
         let mut cpu = Cpu::new(0x30004, 0x40000);
         let mut trace = crate::syscall_trace::Trace::default();
         assert!(snapshot
@@ -268,7 +278,10 @@ fn interrupted_waitid_keeps_restart_arguments_and_ein_fault_precedence_until_cop
             completion.result,
             Err(trames_vfs::Errno(if fail { 14 } else { 4 }))
         );
-        assert_eq!(completion.restart, !fail);
+        assert_eq!(
+            completion.restart_args(|| unreachable!()),
+            (!fail).then_some(args)
+        );
         assert_eq!(completion.args, args);
         assert_eq!(memory.read_array::<4>(0x1ff0).unwrap(), 77u32.to_le_bytes());
         let mut cpu = Cpu::new(0x30004, 0x40000);
@@ -1987,5 +2000,67 @@ fn signal_copy_callback_can_retire_the_accepted_control() {
         page.wait.finish();
         assert!(!signal.ready());
         assert!(!wait.external());
+    }
+}
+
+#[test]
+fn interrupted_futex_signal_frame_matches_native_restart_matrix() {
+    for (number, op) in [(98, 128), (98, 137), (449, 0), (455, 0)] {
+        for timed in [false, true] {
+            for restart in [false, true] {
+                let snapshot = syscall_snapshot();
+                let mut memory = memory();
+                let table = crate::futex::Futexes::default();
+                let key = (0, 1, 0x1000);
+                let wait = table.wait(key, 1, 1, || Ok::<_, ()>(())).unwrap();
+                let deadline = timed.then(|| (Instant::now() + Duration::from_secs(3)).into());
+                let delivery = Delivery::new(
+                    35,
+                    selected(&snapshot, 17),
+                    Action {
+                        handler: 0x20000,
+                        flags: if restart { 0x1000_0000 } else { 0 },
+                        ..Default::default()
+                    },
+                    Some(WaitState::Futex { wait, deadline }),
+                    None,
+                );
+                let delivered = delivery.progress(&mut memory).unwrap();
+                assert_eq!(table.wake(key, 1, 1), 0);
+                let timeout = if timed { 0x4000 } else { 0 };
+                let args = match number {
+                    449 => [0x1000, 1, 0, timeout, 1, 0],
+                    455 => [0x1000, 0, 1, 130, timeout, 1],
+                    _ => [0x1000, op, 0, timeout, 0, 1],
+                };
+                let mut cpu = Cpu::new(0x30004, 0x40000);
+                cpu.set_x(8, number);
+                for (i, value) in args.into_iter().enumerate() {
+                    cpu.set_x(i, value);
+                }
+                let mut trace = crate::syscall_trace::Trace::default();
+                assert!(snapshot
+                    .finish_delivery(&mut cpu, &mut memory, &mut trace, delivered)
+                    .unwrap()
+                    .is_none());
+                let retry = restart && (number != 98 || !timed);
+                assert_eq!(
+                    memory.read_u64(cpu.sp() + 568).unwrap(),
+                    if retry { 0x30000 } else { 0x30004 },
+                    "nr={number} op={op} timed={timed} restart={restart}"
+                );
+                for (index, value) in args.into_iter().enumerate() {
+                    let expected = if !retry && index == 0 {
+                        (-4i64) as u64
+                    } else {
+                        value
+                    };
+                    assert_eq!(
+                        memory.read_u64(cpu.sp() + 312 + 8 * index as u64).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
     }
 }

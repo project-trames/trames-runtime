@@ -739,41 +739,7 @@ impl Snapshot {
         trace: &mut crate::syscall_trace::Trace,
         delivered: crate::run_queue::Delivered,
     ) -> Result<Option<trames_memory::PageFault>, Errno> {
-        if let Some(completion) = delivered.completion {
-            // Futex2 returns ERESTARTSYS even with an absolute timeout. The
-            // queued wait has left x0..x5 intact; a handler restart is a fresh
-            // SVC entry and therefore imports the vector again, like Linux.
-            let futex2_restart = completion.number.is_none()
-                && completion.result == Err(Errno(4))
-                && delivered.action.flags & 0x1000_0000 != 0
-                && matches!(crate::profile::number(cpu), 449 | 455);
-            if completion.restart || futex2_restart {
-                trace.restart();
-                let args = if futex2_restart {
-                    std::array::from_fn(|i| crate::profile::argument(cpu, i))
-                } else {
-                    completion.args
-                };
-                for (index, value) in args.into_iter().enumerate() {
-                    crate::profile::restore_argument(cpu, index, value);
-                }
-                crate::profile::restart(cpu);
-            } else {
-                if completion.account_io {
-                    self.io_signals.io.complete(
-                        completion.number.expect("original I/O entry"),
-                        completion.args[3],
-                        completion.result,
-                    );
-                }
-                trace.finish(
-                    cpu,
-                    completion
-                        .result
-                        .unwrap_or_else(|error| 0u64.wrapping_sub(error.0 as u64)),
-                );
-            }
-        }
+        delivered.finish_call(&self.io_signals, cpu, trace);
         self.enter_io_signal(
             cpu,
             memory,

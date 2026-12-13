@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use trames_kernel::signal::{Action, RetainedInfo};
+use trames_kernel::signal::{Action, Interrupted, IoWait, RetainedInfo};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_vfs::{Errno, IoSignal, IoSubscription};
@@ -40,21 +40,15 @@ enum Finish {
     Io(Box<IoCall>),
     Child(Box<trames_kernel::children::WaitCall>),
     Remainder(Remainder),
+    Futex { timed: bool },
     Interrupted,
     Continue,
-}
-pub(crate) struct Completion {
-    pub number: Option<u32>,
-    pub args: [u64; 6],
-    pub result: Result<u64, Errno>,
-    pub restart: bool,
-    pub account_io: bool,
 }
 pub(crate) struct Delivered {
     pub sig: u32,
     pub info: RetainedInfo,
     pub action: Action,
-    pub completion: Option<Completion>,
+    pub completion: Option<Interrupted>,
 }
 impl State {
     fn cancel(self) {
@@ -118,9 +112,11 @@ impl Delivery {
                     let (address, left) = wait.interruption();
                     remainder(address, left)
                 }
-                Some(WaitState::Futex { wait, .. }) => {
+                Some(WaitState::Futex { wait, deadline }) => {
                     wait.cancel();
-                    Finish::Interrupted
+                    Finish::Futex {
+                        timed: deadline.is_some(),
+                    }
                 }
                 Some(WaitState::Cgroup(_)) | None => Finish::Continue,
                 Some(_) => Finish::Interrupted,
@@ -211,14 +207,8 @@ impl Delivery {
                 if let Some(binder) = &io.binder {
                     let result = binder.interrupted(memory);
                     fault = binder.copy_fault();
-                    // Binder's native wait returns EINTR rather than a
-                    // restart errno, including with SA_RESTART installed.
-                    result.map(|result| Completion {
-                        number: Some(io.number),
-                        args: io.args,
-                        result,
-                        restart: false,
-                        account_io: true,
+                    result.map(|result| {
+                        Interrupted::io(state.action, io.number, io.args, result, IoWait::Binder)
                     })
                 } else {
                     let result = if let Some(wait) = &io.retained_poll {
@@ -238,28 +228,24 @@ impl Delivery {
                         io.retained_socket.as_ref(),
                         io.retained_poll.as_ref(),
                     );
-                    Some(Completion {
-                        number: Some(io.number),
-                        args: io.args,
+                    let wait = if io.deadline.is_some() {
+                        IoWait::Timed
+                    } else {
+                        IoWait::Untimed
+                    };
+                    Some(Interrupted::io(
+                        state.action,
+                        io.number,
+                        io.args,
                         result,
-                        restart: result == Err(Errno(4))
-                            && io.deadline.is_none()
-                            && restartable(io.number)
-                            && state.action.flags & 0x1000_0000 != 0,
-                        account_io: true,
-                    })
+                        wait,
+                    ))
                 }
             }
             Finish::Child(wait) => {
                 let result = wait.interrupt(memory);
                 fault = wait.fault();
-                result.map(|result| Completion {
-                    number: Some(wait.number),
-                    args: wait.args,
-                    result,
-                    restart: result == Err(Errno(4)) && state.action.flags & 0x1000_0000 != 0,
-                    account_io: false,
-                })
+                result.map(|result| Interrupted::child(state.action, wait.args, result))
             }
             Finish::Remainder(left) => {
                 let result = left.progress(|at, part| {
@@ -269,26 +255,15 @@ impl Delivery {
                     })
                 });
                 match result {
-                    Ok(errno) => Some(Completion {
-                        number: None,
-                        args: [0; 6],
-                        result: Err(Errno(errno)),
-                        restart: false,
-                        account_io: false,
-                    }),
+                    Ok(errno) => Some(Interrupted::error(errno)),
                     Err(page) => {
                         fault = Some(page);
                         None
                     }
                 }
             }
-            Finish::Interrupted => Some(Completion {
-                number: None,
-                args: [0; 6],
-                result: Err(Errno(4)),
-                restart: false,
-                account_io: false,
-            }),
+            Finish::Futex { timed } => Some(Interrupted::futex(state.action, *timed)),
+            Finish::Interrupted => Some(Interrupted::error(4)),
             Finish::Continue => None,
         };
         let mut slot = self.state.lock().unwrap();
@@ -328,6 +303,36 @@ impl Delivery {
 fn remainder(address: u64, left: Duration) -> Finish {
     Remainder::new(address, left).map_or(Finish::Interrupted, Finish::Remainder)
 }
-fn restartable(number: u32) -> bool {
-    matches!(number, 25 | 29 | 32 | 56 | 63..=66 | 71 | 76..=77 | 95 | 260 | 202 | 242 | 206 | 207 | 211 | 212 | 243 | 269)
+
+impl Delivered {
+    pub fn finish_call<C: crate::profile::Cpu>(
+        &self,
+        task: &trames_kernel::signal::IoTask,
+        cpu: &mut C,
+        trace: &mut crate::syscall_trace::Trace,
+    ) {
+        let Some(completion) = &self.completion else {
+            return;
+        };
+        if let Some(args) = completion
+            .restart_args(|| (crate::profile::number(cpu), crate::profile::arguments(cpu)))
+        {
+            trace.restart();
+            for (index, value) in args.into_iter().enumerate() {
+                crate::profile::restore_argument(cpu, index, value);
+            }
+            crate::profile::restart(cpu);
+        } else {
+            if let Some(number) = completion.io {
+                task.io
+                    .complete(number, completion.args[3], completion.result);
+            }
+            trace.finish(
+                cpu,
+                completion
+                    .result
+                    .unwrap_or_else(|error| 0u64.wrapping_sub(error.0 as u64)),
+            );
+        }
+    }
 }

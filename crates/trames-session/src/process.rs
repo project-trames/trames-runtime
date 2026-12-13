@@ -2206,24 +2206,7 @@ impl<C: Cpu> Kernel<C> {
         delivered: crate::run_queue::Delivered,
     ) -> Result<bool, Errno> {
         p.signals.finish_io();
-        if let Some(completion) = delivered.completion {
-            if completion.restart {
-                p.trace.restart();
-                put_args(&mut p.cpu, completion.args);
-                p.cpu.set_pc(p.cpu.program_counter().wrapping_sub(4));
-            } else {
-                if completion.account_io {
-                    p.signals.io.io.complete(
-                        completion.number.expect("original I/O entry"),
-                        completion.args[3],
-                        completion.result,
-                    );
-                }
-                p.cpu
-                    .set_syscall_result(completion.result.unwrap_or_else(error));
-                p.trace.record(p.cpu.syscall_result());
-            }
-        }
+        delivered.finish_call(&p.signals.io, &mut p.cpu, &mut p.trace);
         let (sig, info, action) = (delivered.sig, delivered.info, delivered.action);
         let state = p.cpu.architectural_state();
         let sme = p.cpu.sme_config().map(|config| {

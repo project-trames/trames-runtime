@@ -805,7 +805,7 @@ impl<C: Cpu> Starter<C> {
                                                 parked = Some(crate::run_queue::WaitState::Delivery(delivery));
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             };
-                                            if delivered.completion.as_ref().is_some_and(|completion|completion.account_io) { syscalls += 1; }
+                                            if delivered.completion.as_ref().is_some_and(|completion|completion.io.is_some()) { syscalls += 1; }
                                             match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
                                                 Ok(Some(fault)) => {
                                                     parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
@@ -830,7 +830,7 @@ impl<C: Cpu> Starter<C> {
                                             break SliceOutcome::Fault(error);
                                         }
                                         job.waiting = None;
-                                        if delivered.completion.as_ref().is_some_and(|completion|completion.account_io) { syscalls += 1; }
+                                        if delivered.completion.as_ref().is_some_and(|completion|completion.io.is_some()) { syscalls += 1; }
                                         match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
                                             Ok(Some(fault)) => {
                                                 parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
