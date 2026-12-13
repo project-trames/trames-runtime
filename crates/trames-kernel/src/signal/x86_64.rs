@@ -3,11 +3,19 @@
 //! importing sigcontext. The selected IoTask continuation retains page waits and
 //! forces SIGSEGV on permanent failure; queue/disposition ownership stays shared.
 use super::*;
-use crate::user_copy::Copies;
-use trames_execution::{
-    GuestAbi, SyscallEntry, X86_64Abi, X86_64AvxState, X86_64FpState, X86_64UserState,
-};
-use trames_memory::{MemoryError, PAGE_SIZE};
+use crate::files::Errno;
+use crate::sync::Lock;
+use crate::user_access::{InputError, Inputs, Source, PAGE_SIZE};
+use alloc::{vec, vec::Vec};
+#[cfg(feature = "hosted")]
+use trames_execution::SyscallEntry;
+use trames_execution::{GuestAbi, X86_64Abi, X86_64AvxState, X86_64FpState, X86_64UserState};
+#[cfg(feature = "hosted")]
+use trames_memory::MemoryError;
+#[cfg(feature = "hosted")]
+pub type PreparedFrame = Encoded<std::sync::Mutex<ActionTable>>;
+#[cfg(feature = "hosted")]
+pub type Return = Restore<MemoryError>;
 
 pub const FRAME_SIZE: usize = 440;
 pub const UCONTEXT: usize = 8;
@@ -26,7 +34,7 @@ const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 pub enum Exception {
     PageFault {
         address: u64,
-        access: trames_memory::Access,
+        access: trames_execution::memory::Access,
     },
     Signal(Fault),
 }
@@ -42,7 +50,7 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
         12 => (7, 2, 0),    // #SS: SIGBUS/BUS_ADRERR on an invalid user stack
         13 => (11, 128, 0), // #GP: Linux force_sig, SI_KERNEL
         14 if state.error_code & !0x17 == 0 && state.error_code & 4 != 0 => {
-            use trames_memory::Access;
+            use trames_execution::memory::Access;
             return Some(Exception::PageFault {
                 address: state.fault_address,
                 access: if state.error_code & 16 != 0 {
@@ -99,6 +107,7 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
 
 /// These LP64 control layouts are shared; syscall numbers and minimum stack
 /// size are selected before entering the common retained-copy implementation.
+#[cfg(feature = "hosted")]
 pub fn control_call(
     entry: SyscallEntry<X86_64Abi>,
     sp: u64,
@@ -116,14 +125,8 @@ pub fn control_call(
         number, entry.args, sp, actions, directory,
     ))
 }
-fn range(address: u64, size: usize) -> Result<(), MemoryError> {
-    if address
-        .checked_add(size as u64)
-        .is_none_or(|end| end > X86_64Abi::ADDRESS_LIMIT)
-    {
-        return Err(MemoryError::InvalidRange);
-    }
-    Ok(())
+fn range(address: u64, size: usize) -> Option<()> {
+    (address.checked_add(size as u64)? <= X86_64Abi::ADDRESS_LIMIT).then_some(())
 }
 fn put(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
@@ -139,20 +142,47 @@ fn gprs(s: &X86_64UserState) -> [u64; 18] {
     ]
 }
 
-pub struct PreparedFrame {
-    frame: FrameState,
+pub struct Encoded<L> {
+    frame: SignalFrame<L>,
     state: X86_64UserState,
     address: u64,
     bytes: Vec<u8>,
     copied: usize,
 }
-impl PreparedFrame {
-    #[cfg(feature = "guest-amd64")]
-    pub(super) fn interrupted_pc(&mut self, pc: u64) {
+impl<L> Encoded<L> {
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+    /// Rseq may redirect the interrupted PC before the first copy.
+    pub fn interrupted_pc(&mut self, pc: u64) {
         debug_assert_eq!(self.copied, 0);
         self.bytes[MCONTEXT + 128..MCONTEXT + 136].copy_from_slice(&pc.to_le_bytes());
     }
-    #[cfg(feature = "guest-amd64")]
+    pub fn copy_out<E>(
+        &mut self,
+        mut store: impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while self.copied < self.bytes.len() {
+            let at = self.address + self.copied as u64;
+            let count = (self.bytes.len() - self.copied).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+            store(at, &self.bytes[self.copied..self.copied + count])?;
+            self.copied += count;
+        }
+        Ok(())
+    }
+    pub fn commit(self, frame: &mut SignalFrame<L>, state: &mut X86_64UserState) {
+        assert_eq!(
+            self.copied,
+            self.bytes.len(),
+            "complete original signal frame"
+        );
+        *frame = self.frame;
+        *state = self.state;
+    }
+}
+#[cfg(feature = "hosted")]
+impl PreparedFrame {
+    #[cfg(all(feature = "hosted", feature = "guest-amd64"))]
     pub(super) fn finish(self) -> super::FrameCommit {
         assert_eq!(
             self.copied,
@@ -165,25 +195,12 @@ impl PreparedFrame {
             returned: false,
         }
     }
+
     pub fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<(), MemoryError> {
-        while self.copied < self.bytes.len() {
-            let at = self.address + self.copied as u64;
-            let count = (self.bytes.len() - self.copied).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-            memory.write(at, &self.bytes[self.copied..self.copied + count])?;
-            self.copied += count;
-        }
-        Ok(())
-    }
-    pub fn commit(self, frame: &mut FrameState, state: &mut X86_64UserState) {
-        assert_eq!(
-            self.copied,
-            self.bytes.len(),
-            "complete original signal frame"
-        );
-        *frame = self.frame;
-        *state = self.state;
+        self.copy_out(|at, bytes| memory.write(at, bytes))
     }
 }
+#[cfg(feature = "hosted")]
 impl Signals {
     /// Accept once, retain the returned operation across page waits, then commit
     /// its FrameState through commit_pending_frame. Do not re-select a signal.
@@ -207,14 +224,14 @@ impl Signals {
 }
 /// The caller has already accepted the action/queue entry. This function only
 /// constructs its immutable frame and prospective user state.
-pub fn prepare(
-    frame: &FrameState,
+pub fn prepare<L: Lock<ActionTable>>(
+    frame: &SignalFrame<L>,
     state: &X86_64UserState,
     sig: u32,
     info: Info,
     action: Action,
     restore_mask: Option<u64>,
-) -> Result<PreparedFrame, Errno> {
+) -> Result<Encoded<L>, Errno> {
     if !(1..=64).contains(&sig) || action.flags & RESTORER == 0 {
         return Err(Errno(14));
     }
@@ -235,7 +252,7 @@ pub fn prepare(
         return Err(Errno(14));
     }
     let len = (fp + fp_size as u64 - sp) as usize;
-    range(sp, len).map_err(|_| Errno(14))?;
+    range(sp, len).ok_or(Errno(14))?;
     let mut bytes = vec![0; len];
     put(&mut bytes, 0, action.restorer);
     // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS, plus UC_FP_XSTATE if present.
@@ -272,7 +289,7 @@ pub fn prepare(
         saved_fp.sanitize();
         bytes[fp_at..].copy_from_slice(&saved_fp.0);
     }
-    let next = FrameState {
+    let next = SignalFrame {
         actions: frame.actions.shared(),
         mask: action.handler_mask(sig, frame.mask),
         frames: frame.frames.saturating_add(1),
@@ -292,7 +309,7 @@ pub fn prepare(
     if let Some(avx) = &mut state.avx {
         avx.0.fill(0);
     }
-    Ok(PreparedFrame {
+    Ok(Encoded {
         frame: next,
         state,
         address: sp,
@@ -305,21 +322,19 @@ pub fn prepare(
 /// and copied input survives page waits. Callers publish the partial FrameState
 /// even on failure. Extended user state is decoded completely before replacing
 /// the FP bank; the original copy continuation retains late backing-page waits.
-pub struct Return {
+pub struct Restore<E> {
     address: u64,
     flags: u64,
     fp: u64,
     stage: u8,
-    copies: Copies,
+    copies: Inputs<E>,
     result: Option<u64>,
 }
-impl Return {
+impl<E: InputError> Restore<E> {
     /// RSP at the restorer syscall is frame + 8, after the handler's RET.
-    pub fn new(restorer_sp: u64) -> Result<Self, MemoryError> {
-        let address = restorer_sp
-            .checked_sub(8)
-            .ok_or(MemoryError::InvalidRange)?;
-        range(address, FRAME_SIZE)?;
+    pub fn new(restorer_sp: u64) -> Result<Self, E> {
+        let address = restorer_sp.checked_sub(8).ok_or(E::invalid())?;
+        range(address, FRAME_SIZE).ok_or_else(E::invalid)?;
         Ok(Self {
             address,
             flags: 0,
@@ -329,21 +344,25 @@ impl Return {
             result: None,
         })
     }
-    pub fn progress(
+    /// Publish the accepted mask before further imports, even on a late fault.
+    pub fn resume<L>(
         &mut self,
-        frame: &mut FrameState,
+        frame: &mut SignalFrame<L>,
         state: &mut X86_64UserState,
-        memory: &impl CpuMemory,
-    ) -> Result<u64, MemoryError> {
-        self.progress_with_mask(frame, state, memory, |_| {})
-    }
-    pub(super) fn progress_with_mask(
-        &mut self,
-        frame: &mut FrameState,
-        state: &mut X86_64UserState,
-        memory: &impl CpuMemory,
+        read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
         publish_mask: impl FnOnce(u64),
-    ) -> Result<u64, MemoryError> {
+    ) -> Result<u64, E> {
+        self.resume_with(frame, state, true, read, publish_mask)
+    }
+    fn resume_with<L>(
+        &mut self,
+        frame: &mut SignalFrame<L>,
+        state: &mut X86_64UserState,
+        retain: bool,
+        read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+        publish_mask: impl FnOnce(u64),
+    ) -> Result<u64, E> {
+        let memory = &mut Source { retain, read };
         if let Some(result) = self.result {
             return Ok(result);
         }
@@ -361,15 +380,11 @@ impl Return {
         }
         if self.stage == 1 {
             let bytes = self.copies.read_array::<24>(memory, self.address + 24)?;
-            let next = AltStack {
-                sp: get(&bytes, 0),
-                flags: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-                size: get(&bytes, 16),
-            };
+            let next = AltStack::decode(bytes);
             // Linux ignores invalid altstack settings here; only copy faults fail.
             let _ = frame
                 .alt_stack
-                .exchange_for::<X86_64Abi>(state.regs.rsp, Some(next));
+                .update::<X86_64Abi>(state.regs.rsp, Some(next));
             self.stage = 2;
         }
         if self.stage == 2 {
@@ -400,7 +415,7 @@ impl Return {
         if self.stage == 3 {
             // This profile has no compat-mode/GDT emulation.
             if state.cs != 0x33 || state.ss != 0x2b {
-                return Err(MemoryError::InvalidRange);
+                return Err(E::invalid());
             }
             let restored = restore_fp(&self.copies, self.fp, state.avx.is_some(), memory);
             match restored {
@@ -411,7 +426,7 @@ impl Return {
                 Err(error) => {
                     // Linux clears user FPU state after a permanent restore
                     // failure. A backing-page wait has not failed the syscall.
-                    if !matches!(error, MemoryError::Pending(_)) {
+                    if !error.pending() {
                         state.fp = Default::default();
                         if let Some(avx) = &mut state.avx {
                             avx.0.fill(0);
@@ -428,32 +443,32 @@ impl Return {
     }
 }
 
-fn restore_fp(
-    copies: &Copies,
+fn restore_fp<E: InputError>(
+    copies: &Inputs<E>,
     address: u64,
     avx_profile: bool,
-    memory: &impl CpuMemory,
-) -> Result<(X86_64FpState, Option<X86_64AvxState>), MemoryError> {
+    memory: &mut Source<impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
+) -> Result<(X86_64FpState, Option<X86_64AvxState>), E> {
     let initial_avx = avx_profile.then(X86_64AvxState::default);
     if address == 0 {
         return Ok((X86_64FpState::default(), initial_avx));
     }
-    range(address, 512)?;
+    range(address, 512).ok_or_else(E::invalid)?;
     if address & 15 != 0 {
-        return Err(MemoryError::InvalidRange);
+        return Err(E::invalid());
     }
     let mut fp = X86_64FpState(copies.read_array(memory, address)?);
     let magic = u32::from_le_bytes(fp.0[464..468].try_into().unwrap());
     if magic == FP_XSTATE_MAGIC1 {
         if !avx_profile {
-            return Err(MemoryError::InvalidRange);
+            return Err(E::invalid());
         }
         let size = u32::from_le_bytes(fp.0[480..484].try_into().unwrap()) as usize;
         let extended = u32::from_le_bytes(fp.0[468..472].try_into().unwrap()) as usize;
         // Linux accepts an old FX-only copy if the software descriptor or
         // trailing marker is invalid. Actual copy faults remain bad frames.
         if (576..=X86_64AvxState::XSAVE_SIZE).contains(&size) && extended >= size + 4 {
-            range(address, size + 4)?;
+            range(address, size + 4).ok_or_else(E::invalid)?;
             let tail = u32::from_le_bytes(copies.read_array(memory, address + size as u64)?);
             if tail == FP_XSTATE_MAGIC2 {
                 let requested = get(&fp.0, 472) & X86_64AvxState::XFEATURES;
@@ -463,7 +478,7 @@ fn restore_fp(
                     576
                 };
                 if address & 63 != 0 || size < required {
-                    return Err(MemoryError::InvalidRange);
+                    return Err(E::invalid());
                 }
                 let mut bytes = [0; X86_64AvxState::XSAVE_SIZE];
                 bytes[..512].copy_from_slice(&fp.0);
@@ -473,15 +488,42 @@ fn restore_fp(
                 }
                 return X86_64AvxState::from_xsave(&bytes, requested)
                     .map(|(fp, avx)| (fp, Some(avx)))
-                    .ok_or(MemoryError::InvalidRange);
+                    .ok_or(E::invalid());
             }
         }
     }
     if !fp.valid() {
-        return Err(MemoryError::InvalidRange);
+        return Err(E::invalid());
     }
     fp.sanitize();
     Ok((fp, initial_avx))
 }
-#[cfg(test)]
+#[cfg(feature = "hosted")]
+impl Return {
+    pub fn progress(
+        &mut self,
+        frame: &mut FrameState,
+        state: &mut X86_64UserState,
+        memory: &impl CpuMemory,
+    ) -> Result<u64, MemoryError> {
+        self.progress_with_mask(frame, state, memory, |_| {})
+    }
+    pub(super) fn progress_with_mask(
+        &mut self,
+        frame: &mut FrameState,
+        state: &mut X86_64UserState,
+        memory: &impl CpuMemory,
+        publish_mask: impl FnOnce(u64),
+    ) -> Result<u64, MemoryError> {
+        self.resume_with(
+            frame,
+            state,
+            memory.async_faults_possible(),
+            |at, bytes| memory.read(at, bytes),
+            publish_mask,
+        )
+    }
+}
+
+#[cfg(all(test, feature = "hosted"))]
 mod tests;

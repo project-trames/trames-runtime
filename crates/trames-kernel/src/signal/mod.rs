@@ -39,9 +39,8 @@ mod fault;
 mod frame;
 #[cfg(all(feature = "hosted", test, not(feature = "guest-amd64")))]
 mod frame_failure_tests;
-#[cfg(feature = "hosted")]
 mod frame_state;
-#[cfg(feature = "hosted")]
+pub use frame_state::SignalFrame;
 pub mod x86_64;
 #[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
 pub use frame::PreparedFrame;

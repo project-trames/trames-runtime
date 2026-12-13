@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed-size user transfers. A completed page fragment is never repeated.
 //! Only the byte cursor and owned data survive suspension.
-const PAGE_SIZE: u64 = 4096;
+mod inputs;
+pub use inputs::InputError;
+pub(crate) use inputs::{Inputs, Source};
+pub(crate) const PAGE_SIZE: u64 = 4096;
 
 /// A failed fragment can suspend with an owned page dependency, or fail
 /// permanently. The deployment applies its original ABI and access rules.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure<F> {
     Page(F),
     Error(u32),

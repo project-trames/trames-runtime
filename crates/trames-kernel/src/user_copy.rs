@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold task-boundary copies. Successful fragments belong to one accepted
 //! operation; providers are not invoked again after a backing-page wait.
-use std::{cell::RefCell, collections::BTreeMap};
+use crate::user_access::{Inputs, Source};
+use std::cell::RefCell;
 use trames_memory::{Access, CpuMemory, MemoryError, PageFault, PAGE_SIZE};
 use trames_vfs::Errno;
 
@@ -28,8 +29,7 @@ pub(crate) fn write_bytes(
 }
 #[derive(Default)]
 pub(crate) struct Copies {
-    reads: RefCell<BTreeMap<(u64, usize), Vec<u8>>>,
-    failed_reads: RefCell<BTreeMap<(u64, usize), MemoryError>>,
+    inputs: Inputs<MemoryError>,
     writes: Vec<Write>,
     fault: RefCell<Option<PageFault>>,
 }
@@ -122,6 +122,7 @@ pub(crate) struct View<'a, M> {
     index: usize,
 }
 impl Copies {
+    #[cfg(not(feature = "guest-amd64"))]
     pub fn read_array<const N: usize>(
         &self,
         memory: &impl CpuMemory,
@@ -137,36 +138,14 @@ impl Copies {
         address: u64,
         output: &mut [u8],
     ) -> Result<(), MemoryError> {
-        if !memory.async_faults_possible() {
-            return memory.read(address, output);
-        }
-        let mut copied = 0;
-        while copied < output.len() {
-            let at = address
-                .checked_add(copied as u64)
-                .ok_or(MemoryError::InvalidRange)?;
-            let count = (output.len() - copied).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-            let key = (at, count);
-            if let Some(error) = self.failed_reads.borrow().get(&key).cloned() {
-                return Err(error);
-            }
-            let cached = self.reads.borrow().get(&key).cloned();
-            if let Some(bytes) = cached {
-                output[copied..copied + count].copy_from_slice(&bytes);
-            } else {
-                if let Err(error) = memory.read(at, &mut output[copied..copied + count]) {
-                    if !matches!(error, MemoryError::Pending(_)) {
-                        self.failed_reads.borrow_mut().insert(key, error.clone());
-                    }
-                    return Err(error);
-                }
-                self.reads
-                    .borrow_mut()
-                    .insert(key, output[copied..copied + count].to_vec());
-            }
-            copied += count;
-        }
-        Ok(())
+        self.inputs.read(
+            &mut Source {
+                retain: memory.async_faults_possible(),
+                read: |at, data: &mut [u8]| memory.read(at, data),
+            },
+            address,
+            output,
+        )
     }
     pub fn run<M: CpuMemory, T>(
         &mut self,

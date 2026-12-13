@@ -170,6 +170,7 @@ fn transaction() -> Result<(), u32> {
     pipe.close(true, false);
     periodic_event()?;
     signals()?;
+    signal_frame()?;
     let mut tty = Terminal::default();
     let (n, signals, status) = tty.master_input(black_box(b"ab\x7fc\r")).map_err(|e| e.0)?;
     if n != 5
@@ -182,6 +183,116 @@ fn transaction() -> Result<(), u32> {
     }
     #[cfg(target_arch = "x86_64")]
     tls()?;
+    Ok(())
+}
+
+fn signal_frame() -> Result<(), u32> {
+    use trames_execution::{X86_64AvxState, X86_64UserState};
+    use trames_kernel::{
+        signal::{
+            x86_64::{prepare, Restore},
+            Action, ActionTable, AltStack, Info, Sighand, SignalFrame,
+        },
+        user_access::Failure,
+    };
+    let mut frame = SignalFrame {
+        actions: Sighand::<Gate<ActionTable>>::default(),
+        mask: 4,
+        frames: 0,
+        alt_stack: AltStack::default(),
+    };
+    let mut state = X86_64UserState::default();
+    state.regs.rsp = black_box(0x2200);
+    state.regs.rip = 0x4012;
+    state.regs.rax = 77;
+    state.fp.0[160] = 0x44;
+    state.avx = Some(X86_64AvxState([0x77; 256]));
+    let mut mem = alloc::vec![0u8;0x3000];
+    let mut entry = prepare(
+        &frame,
+        &state,
+        10,
+        Info::default(),
+        Action {
+            handler: 0x5000,
+            flags: 0x0400_0004,
+            restorer: 0x5010,
+            mask: 16,
+        },
+        Some(32),
+    )
+    .map_err(|e| e.0)?;
+    let sp = entry.address() as usize;
+    let fp = 0x1e00;
+    let first = entry.copy_out(|at, data| {
+        if at == 0x2000 {
+            return Err(1u32);
+        }
+        mem[at as usize..][..data.len()].copy_from_slice(data);
+        Ok(())
+    });
+    if first != Err(1) || frame.frames != 0 || state.regs.rax != 77 {
+        return Err(29);
+    }
+    mem[sp] = 0x99;
+    entry.copy_out(|at, data| {
+        mem[at as usize..][..data.len()].copy_from_slice(data);
+        Ok::<_, u32>(())
+    })?;
+    entry.commit(&mut frame, &mut state);
+    if mem[sp] != 0x99
+        || frame.frames != 1
+        || state.regs.rsp != sp as u64
+        || state.regs.rip != 0x5000
+    {
+        return Err(30);
+    }
+    state.regs.rsp += 8;
+    state.fp.0[160] = 0x55;
+    let mut ret = Restore::<Failure<u32>>::new(state.regs.rsp).map_err(|_| 31u32)?;
+    let mut published = 0;
+    let first = ret.resume(
+        &mut frame,
+        &mut state,
+        |at, data| {
+            if at as usize == fp + 576 {
+                return Err(Failure::Page(2));
+            }
+            data.copy_from_slice(&mem[at as usize..][..data.len()]);
+            Ok(())
+        },
+        |mask| published = mask,
+    );
+    if first != Err(Failure::Page(2))
+        || published != 32
+        || state.regs.rax != 77
+        || state.fp.0[160] != 0x55
+        || frame.frames != 1
+    {
+        return Err(32);
+    }
+    mem[fp + 160] = 0xaa;
+    let result = ret.resume(
+        &mut frame,
+        &mut state,
+        |at, data| {
+            if at as usize != fp + 576 {
+                return Err(Failure::Error(14));
+            }
+            data.copy_from_slice(&mem[at as usize..][..data.len()]);
+            Ok(())
+        },
+        |_| published = 0,
+    );
+    if result != Ok(77)
+        || published != 32
+        || state.regs.rip != 0x4012
+        || state.fp.0[160] != 0x44
+        || state.avx != Some(X86_64AvxState([0x77; 256]))
+        || frame.frames != 0
+    {
+        return Err(33);
+    }
     Ok(())
 }
 
