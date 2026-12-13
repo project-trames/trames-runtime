@@ -2602,16 +2602,15 @@ impl<C: Cpu> Kernel<C> {
                         direct.start_mm_control(number, a, pid, &Arc::downgrade(&self.byte_target), || {
                             routes.process_mrelease(&p.linux.vfs.fd_flags_snapshot(), a)
                         })
-                    } else { direct.start_process_vm(number, a, &mut p.memory, pid, &Arc::downgrade(&self.byte_target), || {
-                        if number == 117 {
-                            let routes = trames_kernel::signal::IoRoutes {
-                                directory: p.signals.io_directory.clone(), namespace: p.linux.vfs.pid_namespace().clone(),
-                                uid: p.linux.vfs.credentials.uid, euid: p.linux.vfs.credentials.euid,
-                            };
-                            return routes.trace_read_target(&p.signals.io,a[1] as u32);
-                        }
-                        p.signals.io_directory.process_memory_target(p.linux.vfs.pid_namespace(), &p.signals.io, a[0] as u32)
-                    }) }
+                    } else {
+                        let routes = trames_kernel::signal::IoRoutes {
+                            directory: p.signals.io_directory.clone(), namespace: p.linux.vfs.pid_namespace().clone(),
+                            uid: p.linux.vfs.credentials.uid, euid: p.linux.vfs.credentials.euid,
+                        };
+                        let caller = p.signals.io.clone();
+                        direct.start_process_vm(number, a, &mut p.memory, pid, &Arc::downgrade(&self.byte_target),
+                            move || routes.transfer_target(&caller, number, a))
+                    }
                 };
                 match attempt {
                     trames_linux::IoAttempt::Complete(result) => result.map(Some),

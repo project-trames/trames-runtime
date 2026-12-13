@@ -731,7 +731,7 @@ fn process_transfer() -> Result<(), u32> {
     let mut t = Transfer::import(
         black_box(117),
         [5, 2, 0x1000, u64::MAX, 0, 0],
-        |_| unreachable!(),
+        |_, _| unreachable!(),
     )
     .map_err(|e| e.0)?
     .ok_or(103u32)?;
@@ -745,11 +745,10 @@ fn process_transfer() -> Result<(), u32> {
     {
         return Err(105);
     }
-    let mut t = Transfer::import(black_box(270), [2, 0, 1, 16, 1, 0], |at| {
-        let mut pair = [0; 16];
+    let mut t = Transfer::import(black_box(270), [2, 0, 1, 16, 1, 0], |at, pair| {
         pair[..8].copy_from_slice(&(0x1ffcu64 + at).to_le_bytes());
         pair[8..].copy_from_slice(&16u64.to_le_bytes());
-        Ok(pair)
+        Ok(())
     })
     .map_err(|e| e.0)?
     .ok_or(106u32)?;

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! LP64 process_vm and ptrace word transfers. Both direct memory and remote
 //! transports advance the same pair of cursors. Only accepted bytes count.
-use crate::{files::Errno, user_access::PAGE_SIZE, GuestAbi};
+use crate::{
+    files::Errno,
+    user_access::{Failure, PAGE_SIZE},
+    GuestAbi,
+};
 use alloc::vec::Vec;
 use trames_execution::GuestAbi as _;
 
@@ -74,27 +78,6 @@ struct Cursor {
     offset: u64,
 }
 impl Cursor {
-    fn import(
-        address: u64,
-        count: u64,
-        read: &mut impl FnMut(u64) -> Result<[u8; 16], Errno>,
-    ) -> Result<Self, Errno> {
-        if count > 1024 {
-            return Err(Errno(22));
-        }
-        let mut vectors = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let bytes = read(address.checked_add(index * 16).ok_or(Errno(14))?)?;
-            let base = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let len = i64::from_le_bytes(bytes[8..].try_into().unwrap());
-            vectors.push((base, u64::try_from(len).map_err(|_| Errno(22))?));
-        }
-        Ok(Self {
-            vectors: vectors.into_iter(),
-            offset: 0,
-        })
-    }
-
     fn span(&mut self) -> Result<Option<(u64, u64)>, Errno> {
         while let Some(&(base, len)) = self.vectors.as_slice().first() {
             if self.offset < len {
@@ -122,16 +105,65 @@ pub struct Transfer {
     done: u64,
 }
 
-impl Transfer {
-    /// Import both sets before resolving a task. An empty local transfer
-    /// never touches the remote vectors or acquires an address space.
-    pub fn import(
-        number: u32,
-        args: [u64; 6],
-        mut read: impl FnMut(u64) -> Result<[u8; 16], Errno>,
-    ) -> Result<Option<Self>, Errno> {
-        if trace_word(number, args[0]) {
-            return Ok(Some(Self {
+/// Sequential import keeps the original vector prefix and at most one
+/// partially read descriptor. No borrowed memory crosses a page wait.
+pub struct Import {
+    number: u32,
+    args: [u64; 6],
+    local: Option<Cursor>,
+    vectors: Vec<(u64, u64)>,
+    bytes: [u8; 16],
+    cursor: crate::user_access::Cursor,
+}
+impl Import {
+    pub fn new(number: u32, args: [u64; 6]) -> Self {
+        Self {
+            number,
+            args,
+            local: None,
+            vectors: Vec::new(),
+            bytes: [0; 16],
+            cursor: Default::default(),
+        }
+    }
+
+    fn vectors<F>(
+        &mut self,
+        base: u64,
+        count: u64,
+        read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<Cursor, Failure<F>> {
+        if count > 1024 {
+            return Err(Failure::Error(22));
+        }
+        if self.vectors.capacity() == 0 {
+            self.vectors.reserve_exact(count as usize);
+        }
+        while self.vectors.len() < count as usize {
+            let at = base
+                .checked_add(self.vectors.len() as u64 * 16)
+                .ok_or(Failure::Error(14))?;
+            self.cursor.load_with(at, &mut self.bytes, &mut *read)?;
+            let address = u64::from_le_bytes(self.bytes[..8].try_into().unwrap());
+            let len = i64::from_le_bytes(self.bytes[8..].try_into().unwrap());
+            self.vectors
+                .push((address, u64::try_from(len).map_err(|_| Failure::Error(22))?));
+        }
+        Ok(Cursor {
+            vectors: core::mem::take(&mut self.vectors).into_iter(),
+            offset: 0,
+        })
+    }
+
+    /// Retry only after a page dependency. Neither an empty transfer nor
+    /// a vector import error authorizes resolving a target task.
+    pub fn progress<F>(
+        &mut self,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<Option<Transfer>, Failure<F>> {
+        let args = self.args;
+        if trace_word(self.number, args[0]) {
+            return Ok(Some(Transfer {
                 payload: Payload::Word {
                     argument: args[3],
                     address: args[2],
@@ -140,42 +172,65 @@ impl Transfer {
                 done: 0,
             }));
         }
-        if !matches!(number, 270 | 271) || args[5] != 0 {
-            return Err(Errno(22));
+        if !matches!(self.number, 270 | 271) || args[5] != 0 {
+            return Err(Failure::Error(22));
         }
-        let mut local = Cursor::import(args[1], args[2], &mut read)?;
-        let max = i32::MAX as u64 & !(PAGE_SIZE - 1);
-        let mut remaining = max;
-        for (base, length) in local.vectors.as_mut_slice() {
-            // A single ubuf is capped first. For an iovec array Linux
-            // checks each original local range before limiting the sum.
-            let checked = if args[2] == 1 {
-                (*length).min(remaining)
-            } else {
-                *length
-            };
-            let address = *base & GuestAbi::FAULT_ADDRESS_MASK;
-            if address
-                .checked_add(checked)
-                .is_none_or(|end| end > GuestAbi::ADDRESS_LIMIT)
-            {
-                return Err(Errno(14));
+        if self.local.is_none() {
+            let mut local = self.vectors(args[1], args[2], &mut read)?;
+            let max = i32::MAX as u64 & !(PAGE_SIZE - 1);
+            let mut remaining = max;
+            for (base, length) in local.vectors.as_mut_slice() {
+                // A single ubuf is capped first. For an iovec array Linux
+                // checks each original local range before limiting the sum.
+                let checked = if args[2] == 1 {
+                    (*length).min(remaining)
+                } else {
+                    *length
+                };
+                let address = *base & GuestAbi::FAULT_ADDRESS_MASK;
+                if address
+                    .checked_add(checked)
+                    .is_none_or(|end| end > GuestAbi::ADDRESS_LIMIT)
+                {
+                    return Err(Failure::Error(14));
+                }
+                *length = (*length).min(remaining);
+                remaining -= *length;
             }
-            *length = (*length).min(remaining);
-            remaining -= *length;
+            if remaining == max {
+                return Ok(None);
+            }
+            self.local = Some(local);
         }
-        if remaining == max {
-            return Ok(None);
-        }
-        let remote = Cursor::import(args[3], args[4], &mut read)?;
+        let remote = self.vectors(args[3], args[4], &mut read)?;
         if remote.vectors.as_slice().iter().all(|v| v.1 == 0) {
             return Ok(None);
         }
-        Ok(Some(Self {
-            payload: Payload::Vectors { local, remote },
-            write: number == 271,
+        Ok(Some(Transfer {
+            payload: Payload::Vectors {
+                local: self.local.take().unwrap(),
+                remote,
+            },
+            write: self.number == 271,
             done: 0,
         }))
+    }
+}
+
+impl Transfer {
+    pub fn import(
+        number: u32,
+        args: [u64; 6],
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Errno>,
+    ) -> Result<Option<Self>, Errno> {
+        Import::new(number, args)
+            .progress::<core::convert::Infallible>(|at, part| {
+                read(at, part).map_err(|e| Failure::Error(e.0))
+            })
+            .map_err(|e| match e {
+                Failure::Error(n) => Errno(n),
+                Failure::Page(never) => match never {},
+            })
     }
 
     pub fn write(&self) -> bool {
@@ -286,17 +341,16 @@ mod tests {
 
     #[test]
     fn split_pages_and_remote_windows_share_partial_progress() {
-        let mut t = Transfer::import(270, [0, 0, 2, 32, 1, 0], |at| {
+        let mut t = Transfer::import(270, [0, 0, 2, 32, 1, 0], |at, pair| {
             let (base, len) = match at {
                 0 => (0u64, 0u64),
                 16 => (0x1ffe, 12),
                 32 => (0x3ffc, 12),
                 _ => unreachable!(),
             };
-            let mut pair = [0; 16];
             pair[..8].copy_from_slice(&base.to_le_bytes());
             pair[8..].copy_from_slice(&len.to_le_bytes());
-            Ok(pair)
+            Ok(())
         })
         .unwrap()
         .unwrap();
@@ -331,7 +385,7 @@ mod tests {
             let mut t = Transfer::import(
                 117,
                 [request, 42, 0x1000, u64::MAX, 0, 0],
-                |_| unreachable!(),
+                |_, _| unreachable!(),
             )
             .unwrap()
             .unwrap();

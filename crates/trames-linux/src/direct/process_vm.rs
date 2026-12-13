@@ -1,24 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::process_memory::{copy_local, import};
+use crate::process_memory::Local;
 use trames_kernel::{
-    process_vm::{Buffer, Span, Transfer},
+    process_vm::{Buffer, Import, Span, Transfer},
     user_access::Failure,
 };
 use trames_memory::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
 
+type Admission = Box<dyn FnOnce() -> Result<Option<TransferTarget>, Errno> + Send + Sync>;
+
 pub(super) struct Copy {
-    target: TransferTarget,
-    transfer: Transfer,
-    stage: Stage,
+    operation: Operation,
     page: Option<Arc<trames_memory::PageWait>>,
 }
 
-enum Stage {
-    Ready,
-    Remote(Arc<TransferRequest>, Span),
-    Input(Buffer),
-    Output(Buffer),
+enum Operation {
+    Import(Import, Option<Admission>),
+    Local(Local),
+    Remote(Remote),
+}
+
+impl Operation {
+    fn admitted(transfer: Transfer, target: Option<TransferTarget>) -> Self {
+        match target {
+            Some(target) => Self::Remote(Remote {
+                target,
+                transfer,
+                stage: Stage::Ready,
+            }),
+            None => Self::Local(Local::new(transfer)),
+        }
+    }
+}
+
+fn import(
+    input: &mut Import,
+    memory: &impl CpuMemory,
+) -> Result<Option<Transfer>, Failure<Arc<trames_memory::PageWait>>> {
+    input.progress(|at, bytes| {
+        memory.read(at, bytes).map_err(|error| match error {
+            trames_memory::MemoryError::Pending(fault) => Failure::Page(fault.wait),
+            _ => Failure::Error(14),
+        })
+    })
 }
 
 impl Copy {
@@ -30,6 +54,55 @@ impl Copy {
         &mut self,
         memory: &mut impl CpuMemory,
         signal: &Arc<IoSignal>,
+    ) -> Result<Option<u64>, Errno> {
+        if let Operation::Import(input, admit) = &mut self.operation {
+            let transfer = match import(input, memory) {
+                Ok(Some(transfer)) => transfer,
+                Ok(None) => return Ok(Some(0)),
+                Err(Failure::Error(code)) => return Err(Errno(code)),
+                Err(Failure::Page(wait)) => {
+                    self.page = Some(wait);
+                    return Ok(None);
+                }
+            };
+            let target = admit.take().unwrap()()?;
+            self.operation = Operation::admitted(transfer, target);
+        }
+        match &mut self.operation {
+            Operation::Local(local) => match local.progress(memory) {
+                Ok(result) => result.map(Some),
+                Err(wait) => {
+                    self.page = Some(wait);
+                    Ok(None)
+                }
+            },
+            Operation::Remote(remote) => match remote.step(memory, signal, &mut self.page) {
+                Err(error) => remote.transfer.failure(error).map(Some),
+                result => result,
+            },
+            Operation::Import(..) => unreachable!(),
+        }
+    }
+}
+
+struct Remote {
+    target: TransferTarget,
+    transfer: Transfer,
+    stage: Stage,
+}
+enum Stage {
+    Ready,
+    Remote(Arc<TransferRequest>, Span),
+    Input(Buffer),
+    Output(Buffer),
+}
+
+impl Remote {
+    fn step(
+        &mut self,
+        memory: &mut impl CpuMemory,
+        signal: &Arc<IoSignal>,
+        page: &mut Option<Arc<trames_memory::PageWait>>,
     ) -> Result<Option<u64>, Errno> {
         let write = self.transfer.write();
         let word = self.transfer.word();
@@ -70,7 +143,7 @@ impl Copy {
                     let count = match result {
                         Ok(count) => count,
                         Err(wait) => {
-                            self.page = Some(wait);
+                            *page = Some(wait);
                             return Ok(None);
                         }
                     };
@@ -134,6 +207,20 @@ fn errno(error: TransferError) -> Errno {
     })
 }
 
+fn subscribe_page(pending: &mut PendingIo) -> bool {
+    let Some(wait) = pending
+        .process_vm
+        .as_ref()
+        .and_then(|copy| copy.page.as_ref())
+    else {
+        return false;
+    };
+    pending._subscriptions = wait.subscribe(&pending.signal);
+    if wait.ready() {
+        pending.signal.notify();
+    }
+    true
+}
 impl DirectSyscalls {
     pub fn start_process_vm(
         &self,
@@ -142,54 +229,64 @@ impl DirectSyscalls {
         memory: &mut impl CpuMemory,
         tid: u32,
         wake: &Weak<dyn IoWake>,
-        admit: impl FnOnce() -> Result<Option<TransferTarget>, Errno>,
+        admit: impl FnOnce() -> Result<Option<TransferTarget>, Errno> + Send + Sync + 'static,
     ) -> IoAttempt {
-        let transfer = match import(number, args, memory) {
-            Ok(Some(t)) => t,
+        // Only an actual wait needs a retained admission or I/O signal.
+        let mut input = Import::new(number, args);
+        let copy = match import(&mut input, memory) {
+            Ok(Some(transfer)) => {
+                let mut operation = match admit() {
+                    Ok(target) => Operation::admitted(transfer, target),
+                    Err(error) => return IoAttempt::Complete(Err(error)),
+                };
+                let page = if let Operation::Local(local) = &mut operation {
+                    match local.progress(memory) {
+                        Ok(result) => return IoAttempt::Complete(result),
+                        Err(wait) => Some(wait),
+                    }
+                } else {
+                    None
+                };
+                Copy { operation, page }
+            }
             Ok(None) => return IoAttempt::Complete(Ok(0)),
-            Err(error) => return IoAttempt::Complete(Err(error)),
-        };
-        let target = match admit() {
-            Ok(Some(target)) => target,
-            Ok(None) => return IoAttempt::Complete(copy_local(transfer, memory)),
-            Err(error) => return IoAttempt::Complete(Err(error)),
-        };
-        let copy = Copy {
-            target,
-            transfer,
-            stage: Stage::Ready,
-            page: None,
-        };
-        self.resume_process_vm(
-            PendingIo {
-                process_vm: Some(Box::new(copy)),
-                number,
-                args,
-                signal: IoSignal::new(tid, wake.clone()),
-                target: wake.clone(),
-                binder: None,
-                aio: None,
-                message: None,
-                deadline: None,
-                flock: None,
-                record: None,
-                retained_byte: None,
-                retained_socket: None,
-                native_tcp: None,
-                resource_deadline: None,
-                retained_poll: None,
-                epoll_revision: None,
-                terminal_job: false,
-                _subscriptions: Vec::new(),
-                host_subscription: None,
-                socket_subscriptions: Vec::new(),
-                uring: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
+            Err(Failure::Error(code)) => return IoAttempt::Complete(Err(Errno(code))),
+            Err(Failure::Page(wait)) => Copy {
+                operation: Operation::Import(input, Some(Box::new(admit))),
+                page: Some(wait),
             },
-            memory,
-        )
+        };
+        let mut pending = PendingIo {
+            process_vm: Some(Box::new(copy)),
+            number,
+            args,
+            signal: IoSignal::new(tid, wake.clone()),
+            target: wake.clone(),
+            binder: None,
+            aio: None,
+            message: None,
+            deadline: None,
+            flock: None,
+            record: None,
+            retained_byte: None,
+            retained_socket: None,
+            native_tcp: None,
+            resource_deadline: None,
+            retained_poll: None,
+            epoll_revision: None,
+            terminal_job: false,
+            _subscriptions: Vec::new(),
+            host_subscription: None,
+            socket_subscriptions: Vec::new(),
+            uring: None,
+            poll_uring: None,
+            file: None,
+            fifo_open: None,
+        };
+        if subscribe_page(&mut pending) {
+            return IoAttempt::Blocked(pending);
+        }
+        self.resume_process_vm(pending, memory)
     }
     pub(super) fn resume_process_vm(
         &self,
@@ -207,16 +304,11 @@ impl DirectSyscalls {
         }
         let result = match copy.step(memory, &pending.signal) {
             Ok(None) => {
-                if let Some(wait) = &copy.page {
-                    pending._subscriptions = wait.subscribe(&pending.signal);
-                    if wait.ready() {
-                        pending.signal.notify();
-                    }
-                }
+                subscribe_page(&mut pending);
                 return IoAttempt::Blocked(pending);
             }
             Ok(Some(n)) => Ok(n),
-            Err(error) => copy.transfer.failure(error),
+            Err(error) => Err(error),
         };
         IoAttempt::Complete(result)
     }
@@ -230,6 +322,108 @@ mod tests {
     struct Wake;
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+
+    #[test]
+    fn process_vm_finishes_vector_import_before_one_admission() {
+        use crate::direct::test_memory::Gate;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for remote in [false, true] {
+            let mut memory = Gate::new(true, false);
+            let (local_iov, remote_iov) = if remote {
+                (0x1000, 0x2ff8)
+            } else {
+                (0x2ff8, 0x1000)
+            };
+            for (at, base) in [(local_iov, 0x4100u64), (remote_iov, 0x4200)] {
+                memory.memory.write_array(at, base.to_le_bytes()).unwrap();
+                memory
+                    .memory
+                    .write_array(at + 8, 8u64.to_le_bytes())
+                    .unwrap();
+            }
+            memory.memory.write(0x4200, b"abcdefgh").unwrap();
+            let direct = DirectSyscalls::new(trames_vfs::Vfs::default().direct_descriptors());
+            let wake: Arc<dyn IoWake> = Arc::new(Wake);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let IoAttempt::Blocked(wait) = direct.start_process_vm(
+                270,
+                [2, local_iov, 1, remote_iov, 1, 0],
+                &mut memory,
+                1,
+                &Arc::downgrade(&wake),
+                move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                },
+            ) else {
+                panic!("expected vector import page wait")
+            };
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(!wait.signal.ready());
+            memory
+                .memory
+                .write_array(0x2ff8, 0u64.to_le_bytes())
+                .unwrap();
+            if remote {
+                memory
+                    .memory
+                    .write_array(local_iov, 0u64.to_le_bytes())
+                    .unwrap();
+            }
+            memory.read_wait.finish();
+            assert!(wait.signal.ready());
+            assert!(matches!(
+                direct.resume(wait, &mut memory),
+                IoAttempt::Complete(Ok(8))
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(memory.memory.read_array::<8>(0x4100).unwrap(), *b"abcdefgh");
+        }
+    }
+
+    #[test]
+    fn process_vm_local_alias_keeps_input_and_completed_output_across_page_waits() {
+        use crate::direct::test_memory::Gate;
+        for write in [false, true] {
+            let mut memory = Gate::new(false, true);
+            for (at, base) in [(0x1000, 0x2ffcu64), (0x1100, 0x4100)] {
+                memory.memory.write_array(at, base.to_le_bytes()).unwrap();
+                memory
+                    .memory
+                    .write_array(at + 8, 8u64.to_le_bytes())
+                    .unwrap();
+            }
+            memory.memory.write(0x4100, b"abcdefgh").unwrap();
+            let direct = DirectSyscalls::new(trames_vfs::Vfs::default().direct_descriptors());
+            let wake: Arc<dyn IoWake> = Arc::new(Wake);
+            let args = if write {
+                [2, 0x1100, 1, 0x1000, 1, 0]
+            } else {
+                [2, 0x1000, 1, 0x1100, 1, 0]
+            };
+            let IoAttempt::Blocked(wait) = direct.start_process_vm(
+                if write { 271 } else { 270 },
+                args,
+                &mut memory,
+                1,
+                &Arc::downgrade(&wake),
+                || Ok(None),
+            ) else {
+                panic!("expected local output page wait")
+            };
+            assert_eq!(memory.memory.read_array::<4>(0x2ffc).unwrap(), *b"abcd");
+            memory.memory.write(0x2ffc, b"WXYZ").unwrap();
+            memory.memory.write(0x4100, b"12345678").unwrap();
+            memory.write_wait.finish();
+            assert!(wait.signal.ready());
+            assert!(matches!(
+                direct.resume(wait, &mut memory),
+                IoAttempt::Complete(Ok(8))
+            ));
+            assert_eq!(memory.memory.read_array::<8>(0x2ffc).unwrap(), *b"WXYZefgh");
+        }
     }
 
     #[test]
@@ -260,7 +454,10 @@ mod tests {
                 &mut local,
                 1,
                 &Arc::downgrade(&wake),
-                || Ok(Some(remote.transfer_target())),
+                {
+                    let target = remote.transfer_target();
+                    move || Ok(Some(target))
+                },
             ) else {
                 panic!("expected pending transfer")
             };
@@ -327,7 +524,10 @@ mod tests {
             &mut local,
             1,
             &Arc::downgrade(&wake),
-            || Ok(Some(remote.transfer_target())),
+            {
+                let target = remote.transfer_target();
+                move || Ok(Some(target))
+            },
         ) else {
             panic!("expected pending word");
         };
@@ -368,7 +568,10 @@ mod tests {
                     &mut local,
                     1,
                     &Arc::downgrade(&wake),
-                    || Ok(Some(remote.transfer_target())),
+                    {
+                        let target = remote.transfer_target();
+                        move || Ok(Some(target))
+                    },
                 ) else {
                     panic!("expected target work")
                 };

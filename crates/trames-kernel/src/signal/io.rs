@@ -958,6 +958,21 @@ struct Owner {
 }
 struct ScopedOwners<'a>(&'a IoRoutes, &'a trames_vfs::landlock::Domain);
 impl IoRoutes {
+    /// Resolve the target once, after the caller's original vectors have
+    /// all been imported. A ptrace word uses the original tracer relationship.
+    pub fn transfer_target(
+        &self,
+        caller: &IoTask,
+        number: u32,
+        args: [u64; 6],
+    ) -> Result<Option<trames_memory::TransferTarget>, Errno> {
+        if crate::process_vm::trace_word(number, args[0]) {
+            return self.trace_read_target(caller, args[1] as u32);
+        }
+        self.directory
+            .process_memory_target(&self.namespace, caller, args[0] as u32)
+    }
+
     pub fn async_owners<'a>(
         &'a self,
         domain: &'a trames_vfs::landlock::Domain,

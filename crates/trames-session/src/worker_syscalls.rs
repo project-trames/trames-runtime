@@ -1220,23 +1220,18 @@ impl Snapshot {
             }));
         }
         let peek = trames_kernel::process_vm::trace_word(number, args[0]);
-        (peek || matches!(number, 270 | 271) && args[0] as u32 != self.io_signals.local_tid()).then(
-            || {
-                self.direct
-                    .start_process_vm(number, args, memory, tid, wake, || {
-                        if peek {
-                            return self
-                                .io_routes
-                                .trace_read_target(&self.io_signals, args[1] as u32);
-                        }
-                        self.io_routes.directory.process_memory_target(
-                            &self.io_routes.namespace,
-                            &self.io_signals,
-                            args[0] as u32,
-                        )
-                    })
-            },
-        )
+        (peek
+            || matches!(number, 270 | 271)
+                && (args[0] as u32 != self.io_signals.local_tid()
+                    || memory.async_faults_possible()))
+        .then(|| {
+            let routes = self.io_routes.clone();
+            let caller = self.io_signals.clone();
+            self.direct
+                .start_process_vm(number, args, memory, tid, wake, move || {
+                    routes.transfer_target(&caller, number, args)
+                })
+        })
     }
     pub fn admit<C: Cpu>(&self, cpu: &C) -> bool {
         if self.seccomp.mode() == 0 {

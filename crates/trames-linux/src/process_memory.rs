@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted memory adapter for process_vm and ptrace word access.
+use std::sync::Arc;
 use trames_kernel::process_vm::Transfer;
-use trames_memory::{CpuMemory, PAGE_SIZE};
+use trames_memory::{CpuMemory, MemoryError, PageWait, PAGE_SIZE};
 use trames_vfs::Errno;
 
 pub fn process_vm_local(
@@ -18,62 +19,86 @@ pub fn process_vm_transfer(
     memory: &mut impl CpuMemory,
     admit_local_mm: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
-    let Some(transfer) = import(number, args, memory)? else {
+    let Some(transfer) = Transfer::import(number, args, |at, bytes| {
+        memory.read(at, bytes).map_err(|_| Errno(14))
+    })?
+    else {
         return Ok(0);
     };
     admit_local_mm()?;
-    copy_local(transfer, memory)
+    let mut local = Local::new(transfer);
+    match local.progress(memory) {
+        Ok(result) => result,
+        Err(_) => local.transfer.failure(Errno(14)),
+    }
 }
 
-pub(crate) fn import(
-    number: u32,
-    args: [u64; 6],
-    memory: &impl CpuMemory,
-) -> Result<Option<Transfer>, Errno> {
-    Transfer::import(number, args, |address| {
-        memory.read_array(address).map_err(|_| Errno(14))
-    })
+pub(crate) struct Local {
+    transfer: Transfer,
+    // Preserve exactly the source bytes accepted before a destination wait.
+    saved: Option<Vec<u8>>,
 }
+impl Local {
+    pub(crate) fn new(transfer: Transfer) -> Self {
+        Self {
+            transfer,
+            saved: None,
+        }
+    }
 
-pub(crate) fn copy_local(
-    mut transfer: Transfer,
-    memory: &mut impl CpuMemory,
-) -> Result<u64, Errno> {
-    let mut buffer = [0; PAGE_SIZE as usize];
-    loop {
-        let part = match transfer.span(buffer.len(), true) {
-            Ok(Some(part)) => part,
-            Ok(None) => return Ok(transfer.copied()),
-            Err(error) => return transfer.failure(error),
-        };
-        if transfer.word() {
-            if transfer.write() {
-                memory
-                    .write_array(part.remote, part.local.to_le_bytes())
-                    .map_err(|_| Errno(5))?;
+    pub(crate) fn progress(
+        &mut self,
+        memory: &mut impl CpuMemory,
+    ) -> Result<Result<u64, Errno>, Arc<PageWait>> {
+        let mut buffer = [0; PAGE_SIZE as usize];
+        loop {
+            let part = match self.transfer.span(buffer.len(), true) {
+                Ok(Some(part)) => part,
+                Ok(None) => return Ok(Ok(self.transfer.copied())),
+                Err(error) => return Ok(self.transfer.failure(error)),
+            };
+            let write = self.transfer.write();
+            let word = self.transfer.word();
+            let (src, dst) = if write {
+                (part.local, part.remote)
             } else {
-                let word = memory.read_array::<8>(part.remote).map_err(|_| Errno(5))?;
-                memory
-                    .write_array(part.local, word)
-                    .map_err(|_| Errno(14))?;
+                (part.remote, part.local)
+            };
+            let bytes = if let Some(saved) = &self.saved {
+                saved.as_slice()
+            } else {
+                let bytes = &mut buffer[..part.len];
+                if word && write {
+                    bytes.copy_from_slice(&src.to_le_bytes());
+                } else if let Err(error) = memory.read(src, bytes) {
+                    if let MemoryError::Pending(fault) = error {
+                        return Err(fault.wait);
+                    }
+                    return Ok(self.transfer.failure(Errno(if word { 5 } else { 14 })));
+                }
+                bytes
+            };
+            if let Err(error) = memory.write(dst, bytes) {
+                if let MemoryError::Pending(fault) = error {
+                    if self.saved.is_none() {
+                        self.saved = Some(bytes.to_vec());
+                    }
+                    return Err(fault.wait);
+                }
+                return Ok(self
+                    .transfer
+                    .failure(Errno(if word && write { 5 } else { 14 })));
             }
-            return Ok(0);
-        }
-        let (src, dst) = if transfer.write() {
-            (part.local, part.remote)
-        } else {
-            (part.remote, part.local)
-        };
-        if memory.read(src, &mut buffer[..part.len]).is_err()
-            || memory.write(dst, &buffer[..part.len]).is_err()
-        {
-            return transfer.failure(Errno(14));
-        }
-        if let Some(n) = transfer.accept(part, part.len)? {
-            return Ok(n);
+            self.saved = None;
+            match self.transfer.accept(part, part.len) {
+                Ok(None) => {}
+                Ok(Some(n)) => return Ok(Ok(n)),
+                Err(error) => return Ok(Err(error)),
+            }
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
