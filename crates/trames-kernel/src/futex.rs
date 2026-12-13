@@ -3,6 +3,7 @@
 //! The kernel selects waiters. Executors deliver the selected tickets.
 pub mod entry;
 pub mod queue;
+pub mod ready;
 use crate::GuestAbi;
 use core::sync::atomic::{AtomicU32, Ordering};
 use trames_execution::GuestAbi as _;

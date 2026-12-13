@@ -763,6 +763,48 @@ fn futex_delivery() -> Result<(), u32> {
         return Err(98);
     }
     drop(waits);
+    // A rejected wake must survive driver turnover and a deferred task permit.
+    use trames_kernel::futex::ready::{Driver, Inbox};
+    struct Route(Arc<u32>);
+    impl Driver for Route {
+        type Signal = u32;
+        fn active(&self) -> Option<Arc<u32>> {
+            Some(self.0.clone())
+        }
+        fn owns(&self, signal: &Arc<u32>) -> bool {
+            Arc::ptr_eq(&self.0, signal)
+        }
+    }
+    let wait = table.wait_target(key, 17, 1, Some(Arc::downgrade(&target)), || {
+        Ok::<_, u32>(())
+    })?;
+    let (_, rejected) = table
+        .wake_regular(key, 1, 1)?
+        .dispatch(|_, _| false, |_, _| unreachable!());
+    let mut inbox = Inbox::default();
+    inbox.bind(Route(target.clone()));
+    inbox.publish(rejected);
+    let mut rejected = inbox.take(Some(&target)).ok_or(183u32)?.into_tickets();
+    let permit = Arc::new(black_box(17));
+    if inbox.defer(rejected.pop().ok_or(184u32)?, permit.clone(), (), |_| false)
+        || inbox.runnable()
+        || !inbox.pending()
+    {
+        return Err(185);
+    }
+    let next = Arc::new(*target);
+    inbox.bind(Route(next.clone()));
+    if inbox.detach(&target).is_some()
+        || inbox.take(Some(&target)).is_some()
+        || !inbox.release(&permit)
+        || inbox.release(&permit)
+    {
+        return Err(186);
+    }
+    let ready = inbox.take(Some(&next)).ok_or(187u32)?.into_tickets();
+    if ready.len() != 1 || !Arc::ptr_eq(&ready[0], &wait.ticket) || inbox.pending() {
+        return Err(188);
+    }
     use trames_kernel::{
         futex::entry::{Access, Call, Ready},
         user_access::Failure,
