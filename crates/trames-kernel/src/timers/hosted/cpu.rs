@@ -60,47 +60,34 @@ impl CpuClock {
         id: i32,
         timer: &Arc<Timer>,
         state: &mut State,
-        new: Option<(Duration, Duration, bool)>,
+        new: Option<(Times, bool)>,
         output: Option<u64>,
         memory: &mut impl CpuMemory,
     ) -> Result<u64, Errno> {
         let now = self.now();
-        let new = match new {
-            Some((interval, value, absolute)) => {
+        let new = new
+            .map(|(times, absolute)| {
                 let now = now.ok_or(Errno(3))?;
-                let deadline = if value.is_zero() {
-                    None
-                } else if absolute {
-                    Some(value)
-                } else {
-                    Some(now.checked_add(value).ok_or(Errno(22))?)
-                };
-                Some((interval, deadline, now))
-            }
-            None => None,
-        };
+                let arm = Arm::new(times, now, absolute.then_some(now)).map_err(Errno)?;
+                Ok::<_, Errno>((arm, now))
+            })
+            .transpose()?;
         if let Some(out) = output {
-            let (interval, left) = match (state.cpu_deadline, now) {
-                (Some(d), Some(now)) if now < d => (state.interval, d - now),
-                (Some(d), Some(now)) if self.schedule.is_none() => (
-                    state.interval,
-                    period_remaining(now - d, state.interval).unwrap_or_default(),
-                ),
-                (Some(_), Some(_)) => (state.interval, Duration::from_nanos(1)),
-                _ => (Duration::ZERO, Duration::ZERO),
+            let prior = match now {
+                Some(now) if state.deadline.is_some() => {
+                    state.read(now, self.schedule.is_none(), Duration::from_nanos(1))
+                }
+                _ => Times::default(),
             };
-            write_times(memory, out, interval, left, false)?;
+            write_times(memory, out, prior.interval, prior.value, false)?;
         }
-        if let Some((interval, deadline, now)) = new {
-            let old = state.cpu_deadline;
-            state.cpu_deadline = deadline;
-            state.interval = interval;
-            state.overrun = 0;
+        if let Some((arm, now)) = new {
+            let old = state.set(arm).map_err(Errno)?;
             if let Some(schedule) = &self.schedule {
-                if let Some(d) = deadline.filter(|d| *d <= now) {
+                if let Some(d) = state.deadline.filter(|d| *d <= now) {
                     schedule.expire_one(id, timer, state, old, d, now);
                 } else {
-                    schedule.update(id, old, deadline.map(|d| (d, Arc::downgrade(timer))));
+                    schedule.update(id, old, state.deadline.map(|d| (d, Arc::downgrade(timer))));
                 }
             }
         }
@@ -117,7 +104,6 @@ enum CpuEvent {
     Timer(Weak<Timer>),
     Sleep(Weak<CpuSleep>),
 }
-type Entries = BTreeMap<(Duration, CpuEventId), CpuEvent>;
 
 /// One sleeper on its own process clock. The clock's existing accounting
 /// schedule owns a weak entry, so cancellation needs no timer ID or signal.
@@ -146,19 +132,17 @@ impl CpuSleep {
             wake: Mutex::default(),
         });
         if deadline > now {
-            let mut entries = wait.schedule.entries.lock().unwrap();
-            entries.insert(wait.key(), CpuEvent::Sleep(Arc::downgrade(&wait)));
-            wait.schedule.publish(&entries);
-            drop(entries);
+            wait.schedule.events.update(
+                wait.key(),
+                None,
+                Some((deadline, CpuEvent::Sleep(Arc::downgrade(&wait)))),
+            );
             wait.schedule.charge(|| group.cpu_time());
         }
         Ok(wait)
     }
-    fn key(&self) -> (Duration, CpuEventId) {
-        (
-            self.deadline,
-            CpuEventId::Sleep(self as *const Self as usize),
-        )
+    fn key(&self) -> CpuEventId {
+        CpuEventId::Sleep(self as *const Self as usize)
     }
     pub fn ready(&self) -> bool {
         self.expired.load(Ordering::Relaxed)
@@ -174,72 +158,38 @@ impl CpuSleep {
 }
 impl Drop for CpuSleep {
     fn drop(&mut self) {
-        let mut entries = self.schedule.entries.lock().unwrap();
-        entries.remove(&self.key());
-        self.schedule.publish(&entries);
+        self.schedule
+            .events
+            .update(self.key(), Some(self.deadline), None);
     }
 }
 
 /// Indexed by the clock being charged, irrespective of the signal recipient.
 /// Queue entries never keep the original timer, process or thread alive.
+#[derive(Default)]
 pub(crate) struct CpuSchedule {
-    next_ns: AtomicU64,
-    entries: Mutex<Entries>,
-}
-impl Default for CpuSchedule {
-    fn default() -> Self {
-        Self {
-            next_ns: AtomicU64::new(u64::MAX),
-            entries: Default::default(),
-        }
-    }
+    events: Queue<CpuEventId, CpuEvent>,
 }
 impl CpuSchedule {
     pub(crate) fn armed(&self) -> bool {
-        self.next_ns.load(Ordering::Relaxed) != u64::MAX
+        self.events.next().is_some()
     }
-    fn publish(&self, entries: &Entries) {
-        self.next_ns.store(
-            entries.first_key_value().map_or(u64::MAX, |((d, _), _)| {
-                d.as_nanos().min((u64::MAX - 1) as u128) as u64
-            }),
-            Ordering::Relaxed,
+    fn update(&self, id: i32, old: Option<Duration>, new: Option<(Duration, Weak<Timer>)>) {
+        self.events.update(
+            CpuEventId::Timer(id),
+            old,
+            new.map(|(d, t)| (d, CpuEvent::Timer(t))),
         );
     }
-
-    fn update(&self, id: i32, old: Option<Duration>, new: Option<(Duration, Weak<Timer>)>) {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(d) = old {
-            entries.remove(&(d, CpuEventId::Timer(id)));
-        }
-        if let Some((d, timer)) = new {
-            entries.insert((d, CpuEventId::Timer(id)), CpuEvent::Timer(timer));
-        }
-        self.publish(&entries);
-    }
-
     pub(crate) fn charge(&self, now: impl FnOnce() -> Duration) {
-        let next = self.next_ns.load(Ordering::Relaxed);
-        if next == u64::MAX {
+        let Some(next) = self.events.next() else {
             return;
-        }
-        let now = now();
-        if now < Duration::from_nanos(next) {
-            return;
-        }
-        // Detach a finite batch before taking timer locks or delivering signals.
-        let due = {
-            let mut entries = self.entries.lock().unwrap();
-            let mut due = Vec::new();
-            while entries
-                .first_key_value()
-                .is_some_and(|((d, _), _)| *d <= now)
-            {
-                due.push(entries.pop_first().unwrap());
-            }
-            self.publish(&entries);
-            due
         };
+        let now = now();
+        if now < next {
+            return;
+        }
+        let due = self.events.take_due(now);
         for ((deadline, key), event) in due {
             let (id, timer) = match (key, event) {
                 (CpuEventId::Timer(id), CpuEvent::Timer(timer)) => (id, timer),
@@ -259,9 +209,7 @@ impl CpuSchedule {
                 continue;
             };
             let mut state = timer.state.lock().unwrap();
-            if !state.deleted && state.cpu_deadline == Some(deadline) {
-                self.expire_one(id, &timer, &mut state, Some(deadline), deadline, now);
-            }
+            self.expire_one(id, &timer, &mut state, Some(deadline), deadline, now);
         }
     }
 
@@ -274,15 +222,10 @@ impl CpuSchedule {
         deadline: Duration,
         now: Duration,
     ) {
-        let elapsed = now - deadline;
-        state.cpu_deadline =
-            period_remaining(elapsed, state.interval).and_then(|left| now.checked_add(left));
-        self.update(
-            id,
-            old,
-            state.cpu_deadline.map(|d| (d, Arc::downgrade(timer))),
-        );
-        timer.deliver(id, state, elapsed);
+        if state.expire(deadline, now) {
+            self.update(id, old, state.deadline.map(|d| (d, Arc::downgrade(timer))));
+            timer.deliver(id, state);
+        }
     }
 }
 
@@ -306,9 +249,9 @@ mod tests {
         let absolute = CpuSleep::new(&peer, ns(12), true).unwrap();
         let cancelled = CpuSleep::new(&leader, ns(12), true).unwrap();
         let schedule = &relative.schedule;
-        assert_eq!(schedule.entries.lock().unwrap().len(), 3);
+        assert_eq!(schedule.events.keys().len(), 3);
         drop(cancelled);
-        assert_eq!(schedule.entries.lock().unwrap().len(), 2);
+        assert_eq!(schedule.events.keys().len(), 2);
         for _ in 0..3 {
             leader.check_cpu_timers();
         }
@@ -317,8 +260,8 @@ mod tests {
         peer.proc_view.account(ns(5), 1);
         peer.check_cpu_timers();
         assert!(relative.ready() && absolute.ready());
-        assert!(schedule.entries.lock().unwrap().is_empty());
-        assert_eq!(schedule.next_ns.load(Ordering::Relaxed), u64::MAX);
+        assert!(schedule.events.keys().is_empty());
+        assert_eq!(schedule.events.next(), None);
         assert!(CpuSleep::new(&peer, ns(1), true).unwrap().ready());
     }
     #[test]

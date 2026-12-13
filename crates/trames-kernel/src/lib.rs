@@ -13,6 +13,7 @@ pub mod preemption;
 pub mod scheduling;
 pub mod signal;
 pub mod sync;
+pub mod timers;
 
 #[cfg(not(feature = "guest-amd64"))]
 pub type GuestAbi = trames_execution::Aarch64Abi;
@@ -44,8 +45,6 @@ pub mod task;
 pub mod task_control;
 #[cfg(feature = "hosted")]
 pub mod task_parent;
-#[cfg(feature = "hosted")]
-pub mod timers;
 #[cfg(feature = "hosted")]
 pub mod usage;
 #[cfg(feature = "hosted")]

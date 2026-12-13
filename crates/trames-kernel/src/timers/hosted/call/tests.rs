@@ -185,6 +185,21 @@ fn posix_input_is_complete_before_lookup_and_keeps_copied_fragments() {
     }
 }
 #[test]
+fn retired_process_cannot_publish_a_timer_after_copyout_resumes() {
+    for exec in [false, true] {
+        let (timers, directory, task, mut memory) = fixture();
+        let mut call = request(&timers, &directory, &task, 107, [1, 0, 0x1ffe, 0, 0, 0]);
+        assert_eq!(call.check(&mut memory), None);
+        timers.clear_process(task.tgid(), exec);
+        let next = create(&timers, &directory, &task, &mut memory.memory);
+        memory.wait.finish();
+        assert_eq!(call.check(&mut memory), Some(Err(Errno(22))));
+        assert!(timers.lookup(42, 1).is_err());
+        assert!(timers.lookup(42, next).is_ok());
+        assert!(timers.registry.read().unwrap().reserved.is_empty());
+    }
+}
+#[test]
 fn create_reserves_id_but_publishes_only_after_its_original_output_completes() {
     let (timers, directory, task, mut memory) = fixture();
     let mut call = request(&timers, &directory, &task, 107, [1, 0, 0x1ffe, 0, 0, 0]);

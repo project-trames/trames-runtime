@@ -6,68 +6,19 @@ use trames_memory::{MemoryError, PageFault};
 #[cfg(test)]
 mod tests;
 
-pub(super) enum Input {
-    #[cfg(feature = "guest-amd64")]
-    Alarm(u32),
-    Interval(Option<(Duration, Duration)>),
-    Create(Option<[u8; 64]>),
-    Posix(Option<(Duration, Duration)>),
-}
 impl Input {
     pub(super) fn import(
         number: u32,
         args: [u64; 6],
         memory: &impl CpuMemory,
     ) -> Result<Self, Errno> {
-        match number {
-            #[cfg(feature = "guest-amd64")]
-            ALARM => Ok(Self::Alarm(args[0] as u32)),
-            102 => Ok(Self::Interval(None)),
-            103 => Ok(Self::Interval(Some(if args[1] == 0 {
-                (Duration::ZERO, Duration::ZERO)
-            } else {
-                times(memory, args[1], true)?
-            }))),
-            107 => Ok(Self::Create(if args[1] == 0 {
-                None
-            } else {
-                Some(memory.read_array::<64>(args[1]).map_err(|_| Errno(14))?)
-            })),
-            110 => {
-                if args[2] == 0 {
-                    return Err(Errno(22));
-                }
-                Ok(Self::Posix(Some(times(memory, args[2], false)?)))
-            }
-            108 | 109 | 111 => Ok(Self::Posix(None)),
-            _ => Err(Errno(38)),
-        }
-    }
-}
-fn times(
-    memory: &impl CpuMemory,
-    address: u64,
-    micros: bool,
-) -> Result<(Duration, Duration), Errno> {
-    let bytes = memory.read_array::<32>(address).map_err(|_| Errno(14))?;
-    let decode = |offset: usize| {
-        let seconds = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
-        let sub = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
-        if seconds > i64::MAX as u64 || sub >= if micros { 1_000_000 } else { 1_000_000_000 } {
-            return Err(Errno(22));
-        }
-        Ok(Duration::new(
-            seconds,
-            sub as u32 * if micros { 1000 } else { 1 },
-        ))
-    };
-    Ok((decode(0)?, decode(16)?))
-}
-pub(super) fn ktime(value: Duration) -> Duration {
-    if value.as_secs() >= i64::MAX as u64 / 1_000_000_000 {
-        Duration::from_nanos(i64::MAX as u64)
-    } else {
-        value
+        Self::parse(
+            number,
+            args,
+            |p| memory.read_array(p).map_err(|_| 14u32),
+            |p| memory.read_array(p).map_err(|_| 14u32),
+        )
+        .map_err(Errno)
     }
 }
 pub(super) struct Prepared {
@@ -91,16 +42,7 @@ impl Create {
         clock: u32,
         tgid: u32,
     ) -> Result<Self, Errno> {
-        let id = {
-            let mut entries = registry.write().unwrap();
-            if entries.timers.keys().filter(|id| **id > 0).count() + entries.reserved.len() >= 32 {
-                return Err(Errno(11));
-            }
-            let id = entries.next_id;
-            entries.next_id = id.checked_add(1).ok_or(Errno(11))?;
-            entries.reserved.insert(id);
-            id
-        };
+        let id = registry.write().unwrap().reserve(tgid).map_err(Errno)?;
         Ok(Self {
             registry,
             reserved: true,
@@ -125,7 +67,6 @@ impl Create {
             None
         };
         let timer = Arc::new(Timer {
-            tgid: self.tgid,
             clock: self.clock,
             cpu,
             signal: self.signal,
@@ -133,18 +74,19 @@ impl Create {
             target: self.target.take(),
             state: Default::default(),
         });
-        let mut registry = self.registry.write().unwrap();
-        assert!(registry.reserved.remove(&self.id));
-        registry.timers.insert(self.id, timer);
+        self.registry
+            .write()
+            .unwrap()
+            .publish(self.id, self.tgid, timer)
+            .map_err(Errno)?;
         self.reserved = false;
-        drop(registry);
         Ok(())
     }
 }
 impl Drop for Create {
     fn drop(&mut self) {
         if self.reserved {
-            self.registry.write().unwrap().reserved.remove(&self.id);
+            self.registry.write().unwrap().cancel(self.id);
         }
     }
 }
