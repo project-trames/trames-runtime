@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A selected signal owns interrupted output through the original handler
 //! entry. It never returns to a competing reader while a user copy is parked.
-use super::{ChildWait, IoCall, WaitState};
+use super::{IoCall, WaitState};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -38,7 +38,7 @@ struct State {
 }
 enum Finish {
     Io(Box<IoCall>),
-    Child(Arc<ChildWait>),
+    Child(Box<trames_kernel::children::WaitCall>),
     Remainder(Remainder),
     Interrupted,
     Continue,
@@ -104,7 +104,9 @@ impl Delivery {
             Finish::Io(Box::new(io))
         } else {
             match waiting {
-                Some(WaitState::Child(wait)) => Finish::Child(wait),
+                Some(WaitState::Child(wait)) => wait
+                    .take_for_delivery()
+                    .map_or(Finish::Interrupted, |call| Finish::Child(Box::new(call))),
                 Some(WaitState::Sleep {
                     deadline,
                     remaining,
@@ -249,8 +251,8 @@ impl Delivery {
                 }
             }
             Finish::Child(wait) => {
-                let (result, pending) = wait.interrupt(memory);
-                fault = pending;
+                let result = wait.interrupt(memory);
+                fault = wait.fault();
                 result.map(|result| Completion {
                     number: Some(wait.number),
                     args: wait.args,

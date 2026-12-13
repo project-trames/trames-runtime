@@ -44,26 +44,28 @@ impl WaitCall {
     pub fn fault(&self) -> Option<PageFault> {
         self.fault.clone()
     }
-    pub fn subscribe(&self, family: &Children, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.binding.as_ref().map_or_else(
-            || family.subscribe(signal),
-            |(original, _, _)| original.subscribe(signal),
-        )
+    pub fn family(&self) -> Option<Arc<Children>> {
+        self.binding.as_ref().map(|(family, _, _)| family.clone())
     }
-    pub fn ready(&self, family: &Arc<Children>, namespace: &PidNamespace, group: u32) -> bool {
-        if let Some(fault) = &self.fault {
-            return fault.wait.ready();
-        }
+    pub fn readiness(
+        &self,
+        family: &Arc<Children>,
+        namespace: &PidNamespace,
+        group: u32,
+    ) -> impl FnOnce() -> bool + use<> {
+        let fault = self.fault();
+        let request = self.request.ok().filter(|_| self.output.is_none());
         let (family, namespace, group) = self
             .binding
-            .as_ref()
-            .map_or((family, namespace, group), |(family, namespace, group)| {
-                (family, namespace, *group)
-            });
-        self.output.is_some()
-            || self
-                .request
-                .map_or(true, |request| family.ready(request, namespace, group))
+            .clone()
+            .unwrap_or_else(|| (family.clone(), namespace.clone(), group));
+        move || match fault {
+            Some(fault) => fault.wait.ready(),
+            None => request.is_none_or(|request| family.ready(request, &namespace, group)),
+        }
+    }
+    pub fn ready(&self, family: &Arc<Children>, namespace: &PidNamespace, group: u32) -> bool {
+        self.readiness(family, namespace, group)()
     }
     pub fn check(
         &mut self,

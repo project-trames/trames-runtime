@@ -5,6 +5,7 @@ use core::ops::DerefMut;
 pub mod mutex;
 pub mod operation;
 pub(crate) mod queue;
+pub mod receipt;
 
 /// Static interface for an existing critical section. This does not promise
 /// that its body is safe to run with local preemption disabled.

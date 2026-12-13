@@ -49,14 +49,14 @@ impl WaitCall {
     pub fn fault(&self) -> Option<trames_memory::PageFault> {
         self.fault.clone()
     }
+    pub fn pending_request(&self) -> Option<SignalWait> {
+        self.request
+            .filter(|_| self.fault.is_none() && self.result.is_none() && self.output.is_none())
+    }
     pub fn ready(&self, task: &IoTask) -> bool {
-        if let Some(fault) = &self.fault {
-            return fault.wait.ready();
-        }
-        self.result.is_some()
-            || self
-                .request
-                .as_ref()
+        self.fault.as_ref().is_none_or(|fault| fault.wait.ready())
+            && self
+                .pending_request()
                 .is_none_or(|request| request.ready(task))
     }
     pub fn check(

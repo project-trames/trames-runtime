@@ -171,6 +171,7 @@ fn transaction() -> Result<(), u32> {
     process_transfer()?;
     futex_delivery()?;
     sleep_entry()?;
+    accepted_wait()?;
     periodic_event()?;
     signals()?;
     signal_frame()?;
@@ -955,6 +956,43 @@ fn sleep_entry() -> Result<(), u32> {
         || arena::remaining() != before
     {
         return Err(114);
+    }
+    Ok(())
+}
+
+fn accepted_wait() -> Result<(), u32> {
+    use trames_kernel::sync::receipt::{Receipt, Retired, Source};
+    #[derive(PartialEq)]
+    struct Page(u32);
+    impl Source for Page {
+        type Target = u32;
+        type Subscription = (u32, u32);
+        fn subscribe(&self, target: &u32) -> (Self::Subscription, bool) {
+            ((self.0, *target), false)
+        }
+        fn notify(_: &u32) {
+            unreachable!()
+        }
+    }
+    let before = arena::remaining();
+    type Slot = Receipt<u32, Page, u32>;
+    let slot = Gate::from(Slot::new(black_box(1)));
+    let source = |n: &u32| Page(*n);
+    Slot::bind(&slot, 2, source);
+    let parked = Slot::run(&slot, source, Some(2), |page| {
+        Slot::bind(&slot, black_box(3), source);
+        *page += 1;
+        None::<u32>
+    });
+    if parked != Ok(None) || slot.guard().subscription() != Some(&(2, 3)) {
+        return Err(115);
+    }
+    let revoked = Slot::run(&slot, source, None, |page| {
+        Slot::retire(&slot);
+        Some(*page)
+    });
+    if revoked != Err(Retired) || !slot.guard().terminal() || arena::remaining() != before {
+        return Err(116);
     }
     Ok(())
 }

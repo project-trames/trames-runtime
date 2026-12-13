@@ -8,6 +8,7 @@ use trames_memory::{
 };
 
 struct Deferred {
+    on_load: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     probe: std::sync::OnceLock<(std::sync::Weak<Delivery>, bool)>,
     wait: Arc<PageWait>,
     page: Arc<SharedPage>,
@@ -16,6 +17,7 @@ struct Deferred {
 impl Deferred {
     fn install(memory: &mut Memory, address: u64) -> Arc<Self> {
         let page = Arc::new(Self {
+            on_load: Default::default(),
             probe: Default::default(),
             wait: Arc::default(),
             page: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
@@ -35,6 +37,9 @@ impl Deferred {
 }
 impl PageSource for Deferred {
     fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
+        if let Some(callback) = self.on_load.get() {
+            callback();
+        }
         if let Some(delivery) = self.probe.get().and_then(|(owner, _)| owner.upgrade()) {
             assert!(
                 delivery.available(),
@@ -1892,4 +1897,95 @@ fn rseq_abort_pc_is_kept_when_later_signal_frame_publication_waits_and_fails() {
     assert_eq!(cpu.pc(), 0x4080);
     assert_eq!(cpu.sp(), 0x4000);
     assert_eq!(snapshot.io_signals.inbox.peek(11).unwrap().code, 128);
+}
+
+#[test]
+fn child_copy_callback_can_rebind_the_wait_while_output_is_owned() {
+    let snapshot = syscall_snapshot();
+    let mut memory = memory();
+    let page = Deferred::install(&mut memory, 0x2000);
+    let request = trames_kernel::children::Wait::prepare(1, 95, [0, 0, 0x1ff0, 4, 0, 0]).unwrap();
+    let wait = ChildWait::new(request);
+    let task = snapshot.io_signals.clone();
+    let family = snapshot.children.clone();
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+    let old = trames_shared::IoSignal::new(7, Arc::downgrade(&target));
+    let current = trames_shared::IoSignal::new(8, Arc::downgrade(&target));
+    wait.bind(&family, &task, &old);
+    assert!(page
+        .on_load
+        .set(Box::new({
+            let wait = Arc::downgrade(&wait);
+            let current = current.clone();
+            let family = family.clone();
+            let task = task.clone();
+            move || {
+                let wait = wait.upgrade().unwrap();
+                assert!(wait.available(), "child copy holds the call lock");
+                assert!(!wait.interruptible());
+                wait.bind(&family, &task, &current);
+            }
+        }))
+        .is_ok());
+    let check = |memory: &mut Memory| {
+        wait.check(
+            &family,
+            &task,
+            &snapshot.io_routes.namespace,
+            task.group(),
+            memory,
+            Some(&old),
+        )
+    };
+    assert_eq!(check(&mut memory), None);
+    assert!(wait.external());
+    memory.write(0x1ff0, b"KEEP").unwrap();
+    page.wait.finish();
+    assert!(current.ready());
+    assert!(!old.ready());
+    assert_eq!(check(&mut memory), Some(Err(trames_vfs::Errno(10))));
+    assert_eq!(memory.read_array::<4>(0x1ff0).unwrap(), *b"KEEP");
+}
+
+#[test]
+fn signal_copy_callback_can_retire_the_accepted_control() {
+    let snapshot = syscall_snapshot();
+    let mut memory = memory();
+    let page = Deferred::install(&mut memory, 0x2000);
+    let wait = crate::run_queue::SignalWait::control(trames_kernel::signal::ControlCall::new(
+        136,
+        [0x1ffc, 8, 0, 0, 0, 0],
+        0x40000,
+        snapshot.actions.shared(),
+        snapshot.io_routes.directory.clone(),
+    ));
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+    let signal = trames_shared::IoSignal::new(7, Arc::downgrade(&target));
+    wait.bind(&snapshot.io_signals, &signal);
+    assert!(page
+        .on_load
+        .set(Box::new({
+            let wait = Arc::downgrade(&wait);
+            move || {
+                let wait = wait.upgrade().unwrap();
+                assert!(wait.available(), "signal copy holds the call lock");
+                assert!(!wait.interruptible());
+                wait.cancel();
+            }
+        }))
+        .is_ok());
+    for _ in 0..2 {
+        assert_eq!(
+            wait.check(
+                &snapshot.io_signals,
+                &mut memory,
+                &snapshot.io_routes.namespace,
+                None
+            ),
+            Some(Err(trames_vfs::Errno(4)))
+        );
+        page.wait.finish();
+        assert!(!signal.ready());
+        assert!(!wait.external());
+    }
 }
