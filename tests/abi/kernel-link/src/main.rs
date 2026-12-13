@@ -172,6 +172,7 @@ fn transaction() -> Result<(), u32> {
     copy_resume()?;
     place_chain()?;
     resource_review()?;
+    idle_probe()?;
     futex_delivery()?;
     sleep_entry()?;
     accepted_wait()?;
@@ -908,6 +909,25 @@ fn futex_delivery() -> Result<(), u32> {
     };
     if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
         return Err(108);
+    }
+    Ok(())
+}
+
+fn idle_probe() -> Result<(), u32> {
+    use trames_kernel::wake::idle::{Decision, Idle, Service};
+    let before = arena::remaining();
+    let mut idle = Idle::default();
+    let old = idle.begin();
+    idle.invalidate();
+    let current = idle.begin();
+    let ready = || Service::next(|op| op == black_box(Service::Futex));
+    if idle.decide(black_box(old), false, || true) != Decision::Retry
+        || idle.decide(black_box(current), false, || ready().is_none()) != Decision::Retry
+        || idle.decide(black_box(current), true, || true) != Decision::Sleep
+        || idle.decide(black_box(current), false, || true) != Decision::Deadlocked
+        || before != arena::remaining()
+    {
+        return Err(204);
     }
     Ok(())
 }

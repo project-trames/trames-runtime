@@ -77,6 +77,11 @@ impl HostProtocols {
         self.dirty.store(true, Relaxed);
         true
     }
+    /// The final idle check must count both unserviced registrations and
+    /// armed producers, including a deadline that has not elapsed yet.
+    pub fn pending(&self) -> bool {
+        self.dirty.load(Relaxed) || self.external.load(Relaxed) || self.has_deadline.load(Relaxed)
+    }
     pub fn due(&self) -> bool {
         self.dirty.load(Relaxed)
             || self.has_deadline.load(Relaxed)
@@ -185,6 +190,7 @@ mod tests {
         input: Option<UnixStream>,
         bytes: AtomicUsize,
         turns: AtomicUsize,
+        deadline: Option<Instant>,
     }
     impl HostProtocol for Resource {
         fn identity(&self) -> usize {
@@ -221,7 +227,7 @@ mod tests {
                     })
                     .transpose()?
                     .unwrap_or_default(),
-                None,
+                self.deadline,
             ))
         }
     }
@@ -232,6 +238,7 @@ mod tests {
             input,
             bytes: AtomicUsize::new(0),
             turns: AtomicUsize::new(0),
+            deadline: None,
         })
     }
     fn register(wake: &Arc<Wake>, resource: &Arc<Resource>) {
@@ -244,13 +251,16 @@ mod tests {
         let wake = Arc::new(Wake::default());
         let r = resource(None);
         register(&wake, &r);
+        assert!(wake.registry.pending());
         register(&wake, &r);
+        assert!(wake.registry.pending());
         wake.registry
             .progress(&|| panic!("idle protocol allocated a host poller"))
             .unwrap();
         assert_eq!(r.turns.load(Relaxed), 1);
         assert!(!wake.registry.due());
         assert!(!wake.registry.external());
+        assert!(!wake.registry.pending());
         assert!(wake.registry.deadline().is_none());
         r.live.store(false, Relaxed);
         r.changed.notify_atomic();
@@ -263,15 +273,36 @@ mod tests {
         assert!(!wake.registry.due());
     }
     #[test]
+    fn future_protocol_deadline_keeps_the_original_producer_live() {
+        let wake = Arc::new(Wake::default());
+        let mut r = resource(None);
+        Arc::get_mut(&mut r).unwrap().deadline = Some(Instant::now() + Duration::from_secs(60));
+        register(&wake, &r);
+        wake.registry
+            .progress(&|| panic!("timer needs no socket"))
+            .unwrap();
+        assert!(!wake.registry.due());
+        assert!(!wake.registry.external());
+        assert!(wake.registry.pending());
+        r.live.store(false, Relaxed);
+        r.changed.notify_atomic();
+        wake.registry
+            .progress(&|| panic!("no native descriptor"))
+            .unwrap();
+        assert!(!wake.registry.pending());
+    }
+    #[test]
     fn original_fd_drives_sleeping_protocol_and_rearms_without_guest_wait() {
         let (input, mut output) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         let wake = Arc::new(Wake::default());
         let r = resource(Some(input));
         register(&wake, &r);
+        assert!(wake.registry.pending());
         let events = HostEvents::new().unwrap();
         wake.registry.progress(&|| Ok(events.clone())).unwrap();
         assert!(wake.registry.external());
+        assert!(wake.registry.pending());
         assert!(wake.registry.deadline().is_none());
         for expected in [3, 6] {
             output.write_all(b"abc").unwrap();
@@ -287,5 +318,6 @@ mod tests {
         r.changed.notify_atomic();
         wake.registry.progress(&|| Ok(events.clone())).unwrap();
         assert!(!wake.registry.external());
+        assert!(!wake.registry.pending());
     }
 }

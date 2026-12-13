@@ -17,6 +17,7 @@ use std::{
 use trames_engine::DecodeStats;
 use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
+use trames_kernel::wake::idle::{Decision, Idle, Service};
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
 mod control;
@@ -939,14 +940,21 @@ struct Queues<C: Cpu> {
     domains: domains::Domains<C>,
     custody_waits: Vec<CustodyWait<C>>,
     retired: Vec<(Box<Job<C>>, Option<SliceOutcome>)>,
-    idle_notified: bool,
-    /// Changes only for a terminal idle probe; ready publication already clears
-    /// idle_notified. Ordinary dispatch needs no new counter or atomic update.
-    idle_probe: u64,
+    idle: Idle,
     sleeping_slots: u64,
     sleep_deadlines: [Option<Instant>; 32],
 }
 impl<C: Cpu> Queues<C> {
+    fn service(&self, lifecycle: &crate::process::lifecycle::Lifecycle<C>) -> Option<Service> {
+        Service::next(|op| match op {
+            Service::Host => lifecycle.host_ready(),
+            Service::Layouts => lifecycle.layouts_ready(),
+            Service::Retirement => self.retirement_notified || lifecycle.retirement_ready(),
+            Service::Futex => lifecycle.futex_ready(),
+            Service::Proc => lifecycle.proc_ready(),
+            Service::Reclaim => lifecycle.memory_ready(),
+        })
+    }
     fn targets(&self) -> impl ExactSizeIterator<Item = (u64, usize)> + '_ {
         self.ready.iter().map(|job| {
             let mask = job.claim.target(job.affinity());
@@ -1101,7 +1109,7 @@ impl<C: Cpu> Epoch<C> {
         } else {
             // An Idle event observed during host suspension is deliberately
             // ignored. Resume must let the queue publish that state again.
-            q.idle_notified = false;
+            q.idle.invalidate();
         }
         self.refresh_ready(&q);
         self.notify(&mut q);
@@ -1272,14 +1280,7 @@ impl<C: Cpu> Epoch<C> {
                 || q.domains.has_retired()
                 || q.retirement_notified
                 || q.custody_waits.iter().any(CustodyWait::ready)
-                || self.lifecycle.get().is_some_and(|l| {
-                    l.host_ready()
-                        || l.layouts_ready()
-                        || l.retirement_ready()
-                        || l.futex_ready()
-                        || l.proc_ready()
-                        || l.memory_ready()
-                });
+                || self.lifecycle.get().is_some_and(|l| q.service(l).is_some());
             let deadline = self.preemption_hint();
             let due = self.deadline_due();
             let earlier_sleep = deadline.is_some_and(|at| {
@@ -1356,7 +1357,7 @@ impl<C: Cpu> Epoch<C> {
             // makes it runnable. Existing workers prepare only this mm under
             // its original custody; unrelated executing domains keep their Views.
             let id = job.domain.as_ref().expect("registered dormant mm").id;
-            q.idle_notified = false;
+            q.idle.invalidate();
             q.domains.pause_bytes(id, exits);
             q.domains.hold(job);
             self.capture_paused(q);
@@ -1368,7 +1369,7 @@ impl<C: Cpu> Epoch<C> {
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(false);
         }
-        q.idle_notified = false;
+        q.idle.invalidate();
         let slot = job.stats.worker;
         let affinity = job.affinity();
         if job.stats.assignments != 0
@@ -2073,6 +2074,8 @@ impl<C: Cpu> Epoch<C> {
             && q.custody_waits.is_empty()
             && !q.host_waiting
             && !q.retirement_notified
+            && !q.domains.has_retired()
+            && !self.protocols.pending()
             && q.parked.next_deadline().is_none()
             && self
                 .timers
@@ -2087,12 +2090,7 @@ impl<C: Cpu> Epoch<C> {
                     && !lifecycle.layouts_pending()
                     && !lifecycle.host_pending()
                     && !lifecycle.futex_pending()
-                    && !lifecycle.host_ready()
-                    && !lifecycle.layouts_ready()
-                    && !lifecycle.retirement_ready()
-                    && !lifecycle.futex_ready()
-                    && !lifecycle.proc_ready()
-                    && !lifecycle.memory_ready()
+                    && q.service(lifecycle).is_none()
             })
     }
     fn close_idle(
@@ -2104,11 +2102,10 @@ impl<C: Cpu> Epoch<C> {
     ) -> bool {
         // Ready publication invalidates this probe even if that task has
         // already parked again. A later observer cannot revive an old probe.
-        if !q.idle_notified || q.idle_probe != observed || !self.terminal_idle(q) {
-            return false;
-        }
-        if native {
-            return true; // Keep the lock until the atomic condition-variable wait.
+        match q.idle.decide(observed, native, || self.terminal_idle(q)) {
+            Decision::Retry => return false,
+            Decision::Sleep => return true, // keep the lock through the atomic sleep
+            Decision::Deadlocked => {}
         }
         // Publication and admission closure share the original queue mutex.
         // No wake/return can enter between the final check and this decision.
@@ -2291,53 +2288,22 @@ impl<C: Cpu> Epoch<C> {
                     q.completing -= 1;
                     continue;
                 }
-                if lifecycle.host_ready() {
+                if let Some(service) = q.service(lifecycle) {
                     q.completing += 1;
                     drop(q);
-                    if let Err(error) = lifecycle.pump_host(self, slot) {
-                        lifecycle.host_error(error);
-                        self.fail();
+                    match service {
+                        Service::Host => {
+                            if let Err(error) = lifecycle.pump_host(self, slot) {
+                                lifecycle.host_error(error);
+                                self.fail();
+                            }
+                        }
+                        Service::Layouts => lifecycle.pump_layouts(self),
+                        Service::Retirement => lifecycle.retire_ready(self),
+                        Service::Futex => lifecycle.activate_futexes(self),
+                        Service::Proc => lifecycle.activate_reads(self),
+                        Service::Reclaim => lifecycle.reclaim(self),
                     }
-                    q = self.queues.lock();
-                    q.completing -= 1;
-                    continue;
-                }
-                if lifecycle.layouts_ready() {
-                    q.completing += 1;
-                    drop(q);
-                    lifecycle.pump_layouts(self);
-                    q = self.queues.lock();
-                    q.completing -= 1;
-                    continue;
-                }
-                if lifecycle.retirement_ready() || q.retirement_notified {
-                    q.completing += 1;
-                    drop(q);
-                    lifecycle.retire_ready(self);
-                    q = self.queues.lock();
-                    q.completing -= 1;
-                    continue;
-                }
-                if lifecycle.futex_ready() {
-                    q.completing += 1;
-                    drop(q);
-                    lifecycle.activate_futexes(self);
-                    q = self.queues.lock();
-                    q.completing -= 1;
-                    continue;
-                }
-                if lifecycle.proc_ready() {
-                    q.completing += 1;
-                    drop(q);
-                    lifecycle.activate_reads(self);
-                    q = self.queues.lock();
-                    q.completing -= 1;
-                    continue;
-                }
-                if lifecycle.memory_ready() {
-                    q.completing += 1;
-                    drop(q);
-                    lifecycle.reclaim(self);
                     q = self.queues.lock();
                     q.completing -= 1;
                     continue;
@@ -2494,9 +2460,7 @@ impl<C: Cpu> Epoch<C> {
             {
                 if self.source_session() {
                     if self.terminal_idle(&q) {
-                        q.idle_probe = q.idle_probe.wrapping_add(1);
-                        let observed = q.idle_probe;
-                        q.idle_notified = true;
+                        let observed = q.idle.begin();
                         drop(q);
                         let native = self
                             .lifecycle
@@ -2518,8 +2482,8 @@ impl<C: Cpu> Epoch<C> {
                     }
                 } else if self.persistent {
                     #[cfg(all(test, trames_interpreter_conformance))]
-                    if !q.idle_notified {
-                        q.idle_notified = true;
+                    if !q.idle.announced() {
+                        q.idle.begin();
                         if let Some(events) = &q.domains.events {
                             let _ = events.send(crate::workers::Event::<C>::Idle);
                         }
@@ -2964,6 +2928,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         self.protocols.register(protocol, self.io_target.clone());
         self.next_deadline.store(0, Ordering::Relaxed);
         let mut q = self.queues.lock();
+        q.idle.invalidate();
         self.notify(&mut q);
         Ok(())
     }
@@ -3207,8 +3172,7 @@ mod tests {
             let epoch = Epoch::new(Arc::new(Control::new(1000)));
             let mut q = epoch.queues.lock();
             assert!(epoch.terminal_idle(&q));
-            q.idle_probe = 1;
-            q.idle_notified = true;
+            assert_eq!(q.idle.begin(), 1);
             drop(q); // native-service inspection releases this same mutex
             let mut q = epoch.queues.lock();
             match transition {
@@ -3248,8 +3212,7 @@ mod tests {
         let epoch = Epoch::new(Arc::new(Control::new(1000)));
         {
             let mut q = epoch.queues.lock();
-            q.idle_probe = 1;
-            q.idle_notified = true;
+            assert_eq!(q.idle.begin(), 1);
         }
         let producer = epoch.clone();
         std::thread::spawn(move || {
@@ -3264,8 +3227,7 @@ mod tests {
         // invalidated the service observation made before that task ran.
         assert!(epoch.terminal_idle(&q));
         assert!(!close_idle(&epoch, &mut q, 1, false));
-        q.idle_probe = 2;
-        q.idle_notified = true;
+        assert_eq!(q.idle.begin(), 2);
         assert!(!close_idle(&epoch, &mut q, 1, false));
         assert!(close_idle(&epoch, &mut q, 2, true));
         assert!(

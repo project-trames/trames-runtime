@@ -2,6 +2,7 @@
 //! Idle-slot wake selection. The caller publishes sleep, plans a wake, and
 //! withdraws those sleep registrations under the same scheduler guard.
 mod binding;
+pub mod idle;
 use crate::placement::cover;
 pub use binding::Binding;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};

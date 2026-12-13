@@ -21,9 +21,7 @@ impl Publication {
         // This callback is the real interval after consuming the event source
         // and before publishing its result. A peer may acquire the queue here.
         let mut q = epoch.queues.lock();
-        q.idle_probe = q.idle_probe.wrapping_add(1);
-        q.idle_notified = true;
-        let observed = q.idle_probe;
+        let observed = q.idle.begin();
         assert!(!super::tests::close_idle(&epoch, &mut q, observed, false));
         drop(q);
         self.observed.store(true, Ordering::Relaxed);
@@ -128,4 +126,43 @@ fn original_protocol_progress_remains_live_until_its_callback_returns() {
         epoch.control.end(),
         Some(crate::execution_control::End::Exited)
     );
+}
+
+#[test]
+fn late_protocol_registration_invalidates_terminal_idle_probe() {
+    let epoch = Epoch::<Cpu>::new(Arc::new(Control::new(1000)));
+    {
+        let mut q = epoch.queues.lock();
+        assert!(epoch.terminal_idle(&q));
+        assert_eq!(q.idle.begin(), 1);
+    }
+    let protocol = Arc::new(Publication {
+        epoch: Arc::downgrade(&epoch),
+        timers: None,
+        observed: AtomicBool::new(false),
+        changed: Arc::default(),
+    });
+    trames_vfs::IoWake::register_protocol(epoch.as_ref(), protocol.clone()).unwrap();
+    let mut q = epoch.queues.lock();
+    assert!(epoch.protocols.due());
+    assert!(!super::tests::close_idle(&epoch, &mut q, 1, false));
+    assert!(!epoch.terminal_idle(&q));
+    drop(q);
+    assert!(epoch.take(0).is_none());
+    assert!(protocol.observed.load(Ordering::Relaxed));
+}
+
+#[test]
+fn late_domain_retirement_invalidates_terminal_idle_probe() {
+    let epoch = Epoch::<Cpu>::new(Arc::new(Control::new(1000)));
+    let mut q = epoch.queues.lock();
+    q.domains.source_lifecycle = true;
+    let mut job = super::tests::job(7, &epoch);
+    q.domains.register_waiting(&mut job, 17);
+    assert!(epoch.terminal_idle(&q));
+    assert_eq!(q.idle.begin(), 1);
+    q.domains.retire(7);
+    assert!(!super::tests::close_idle(&epoch, &mut q, 1, false));
+    assert_eq!(q.domains.take_retired(), [17]);
+    assert!(epoch.terminal_idle(&q));
 }
