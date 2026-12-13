@@ -424,3 +424,47 @@ fn last_preemption_handle_is_released_after_the_slot_guard() {
     epoch.unbind_execution(0);
     assert!(retired.upgrade().is_none());
 }
+
+#[test]
+fn page_subscription_returning_late_cannot_displace_the_current_executor() {
+    use trames_shared::{IoSignal, IoSubscription, IoWake, ResourceWait};
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    struct Provider {
+        owner: OnceLock<Weak<PageWait>>,
+        latest: Arc<IoSignal>,
+        reentered: AtomicBool,
+    }
+    impl ResourceWait for Provider {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn subscribe(&self, _: &Arc<IoSignal>) -> Vec<IoSubscription> {
+            if !self.reentered.swap(true, Ordering::Relaxed) {
+                let owner = self.owner.get().unwrap().upgrade().unwrap();
+                assert!(owner.subscription.try_lock().is_ok());
+                owner.bind(&self.latest);
+            }
+            Vec::new()
+        }
+    }
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let old = IoSignal::new(1, Arc::downgrade(&wake));
+    let provider = Arc::new(Provider {
+        owner: Default::default(),
+        latest: IoSignal::new(2, Arc::downgrade(&wake)),
+        reentered: AtomicBool::new(false),
+    });
+    let page = trames_memory::PageWait::resource(provider.clone());
+    let wait = PageWait::new(page.clone());
+    assert!(provider.owner.set(Arc::downgrade(&wait)).is_ok());
+    wait.bind(&old);
+    page.finish();
+    assert!(
+        provider.latest.ready(),
+        "current executor lost the page wake"
+    );
+    assert!(!old.ready());
+}

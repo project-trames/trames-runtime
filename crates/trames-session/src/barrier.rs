@@ -2,6 +2,7 @@
 //! Guest memory barriers over original execution leases, never guest bytes.
 use std::sync::{atomic::AtomicU32, Arc, Mutex};
 pub(crate) use trames_kernel::barrier::{Action, Scope};
+use trames_kernel::sync::binding::Binding;
 use trames_vfs::{Errno, IoSignal, IoSubscription, Readiness};
 pub(crate) type Request = trames_kernel::barrier::Request<Arc<Readiness>>;
 pub(crate) type Dispatch = trames_kernel::barrier::Dispatch<Arc<Readiness>>;
@@ -11,7 +12,7 @@ pub(crate) fn prepare(registered: &AtomicU32, command: u64, flags: u64) -> Resul
 }
 pub(crate) struct Wait {
     pub request: Arc<Request>,
-    subscription: Mutex<Option<IoSubscription>>,
+    subscription: Mutex<Binding<IoSubscription>>,
 }
 impl Wait {
     pub fn new(request: Arc<Request>) -> Arc<Self> {
@@ -21,7 +22,7 @@ impl Wait {
         })
     }
     pub fn bind(&self, signal: &Arc<IoSignal>) {
-        *self.subscription.lock().unwrap() = self.request.listen(signal);
+        Binding::bind(&self.subscription, || self.request.listen(signal));
     }
     pub fn ready(&self) -> bool {
         self.request.ready()

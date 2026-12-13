@@ -2,7 +2,7 @@
 //! Accepted calls that need a fresh executor context on every attempt.
 //! Only owned state crosses a suspension. Neither execution, registration,
 //! notification nor destruction of the previous binding holds the gate.
-use super::Lock;
+use super::{binding::Binding, Lock};
 use core::convert::Infallible;
 
 enum Attempt<C, V, O> {
@@ -31,8 +31,7 @@ enum Phase<C, O> {
 pub struct Receipt<C, S: Source, O> {
     phase: Phase<C, O>,
     target: Option<S::Target>,
-    revision: u64,
-    subscription: Option<S::Subscription>,
+    binding: Binding<S::Subscription>,
 }
 
 impl<C, S: Source, O: Copy> Receipt<C, S, O> {
@@ -40,8 +39,7 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         Self {
             phase: Phase::Pending(call),
             target: None,
-            revision: 0,
-            subscription: None,
+            binding: Binding::default(),
         }
     }
     pub fn pending(&self) -> Option<&C> {
@@ -54,14 +52,10 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         matches!(self.phase, Phase::Finished(_) | Phase::Retired)
     }
     pub fn subscription(&self) -> Option<&S::Subscription> {
-        self.subscription.as_ref()
-    }
-    fn advance(&mut self) -> u64 {
-        self.revision = self.revision.wrapping_add(1);
-        self.revision
+        self.binding.current()
     }
     fn detach(&mut self) -> (Option<S::Target>, Option<S::Subscription>) {
-        (self.target.take(), self.subscription.take())
+        (self.target.take(), self.binding.detach())
     }
     pub fn retire(lock: &impl Lock<Self>) -> Option<C> {
         let mut slot = lock.guard();
@@ -76,14 +70,10 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
     }
     fn publish(lock: &impl Lock<Self>, revision: u64, target: S::Target, source: S, wake: bool) {
         let (subscription, ready) = source.subscribe(&target);
-        let mut slot = lock.guard();
-        if slot.terminal() || slot.revision != revision {
-            return;
-        }
-        let old = slot.subscription.replace(subscription);
-        drop(slot);
-        drop(old);
-        if wake && ready {
+        let mut candidate = Some(subscription);
+        let installed = lock.guard().binding.install(revision, &mut candidate);
+        drop(candidate);
+        if installed && wake && ready {
             S::notify(&target);
         }
     }
@@ -112,7 +102,7 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
             return Err(target);
         }
         let old = slot.target.replace(target.clone());
-        let revision = slot.advance();
+        let revision = slot.binding.begin();
         let source = slot.pending().map(snapshot);
         drop(slot);
         drop(old);
@@ -159,7 +149,7 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
             let Phase::Pending(call) = core::mem::replace(&mut slot.phase, Phase::Running) else {
                 unreachable!()
             };
-            (call, slot.revision)
+            (call, slot.binding.revision())
         };
         let previous = snapshot(&call);
         let result = attempt(&mut call);
@@ -175,7 +165,7 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
             }
             return Err(Retired);
         }
-        let rebound = started != slot.revision;
+        let rebound = started != slot.binding.revision();
         if let Some(value) = result {
             // Other holders may observe this result after its original
             // descriptor was closed. Never replay the accepted operation.
@@ -198,7 +188,7 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
             None
         };
         let target = slot.target.clone();
-        let revision = slot.advance();
+        let revision = slot.binding.begin();
         drop(slot);
         drop(old);
         if let (Some(target), Some(source)) = (target, source) {

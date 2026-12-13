@@ -2,6 +2,7 @@
 //! Retained sleeps whose clocks can advance independently of host Instant.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use trames_kernel::sync::binding::Binding;
 use trames_kernel::{signal::IoTask, timers::CpuSleep};
 use trames_vfs::{BootTimer, Errno, IoSignal};
 
@@ -9,13 +10,13 @@ enum Source {
     Monotonic {
         clock: trames_shared::monotonic::Monotonic,
         deadline: Instant,
-        subscription: Mutex<Option<trames_vfs::IoSubscription>>,
+        subscription: Mutex<Binding<trames_vfs::IoSubscription>>,
     },
     Process(Arc<CpuSleep>),
     Boot {
         timer: BootTimer,
         fallback: Instant,
-        subscription: Mutex<Option<trames_shared::HostSubscription>>,
+        subscription: Mutex<Binding<trames_shared::HostSubscription>>,
     },
 }
 pub(super) struct ClockSleep {
@@ -89,7 +90,7 @@ impl ClockSleep {
                 subscription,
                 ..
             } => {
-                *subscription.lock().unwrap() = clock.subscribe(signal);
+                Binding::bind(subscription, || clock.subscribe(signal));
             }
             Source::Process(wait) => wait.bind(signal),
             Source::Boot {
@@ -97,14 +98,16 @@ impl ClockSleep {
                 subscription,
                 ..
             } => {
-                *subscription.lock().unwrap() = signal.subscribe_host(
-                    || {
-                        timer
-                            .fd()
-                            .ok_or_else(|| std::io::Error::other("cannot duplicate boottime timer"))
-                    },
-                    false,
-                )?;
+                Binding::try_bind(subscription, || {
+                    signal.subscribe_host(
+                        || {
+                            timer.fd().ok_or_else(|| {
+                                std::io::Error::other("cannot duplicate boottime timer")
+                            })
+                        },
+                        false,
+                    )
+                })?;
             }
         }
         Ok(())

@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use trames_engine::DecodeStats;
+use trames_kernel::sync::binding::Binding;
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
 mod delivery;
@@ -73,7 +74,7 @@ pub(super) enum WaitState {
 }
 pub(super) struct PageWait {
     pending: Arc<trames_memory::PageWait>,
-    subscription: Mutex<Option<(Arc<trames_vfs::IoSignal>, Vec<trames_vfs::IoSubscription>)>>,
+    subscription: Mutex<Binding<(Arc<trames_vfs::IoSignal>, Vec<trames_vfs::IoSubscription>)>>,
 }
 impl PageWait {
     pub fn new(pending: Arc<trames_memory::PageWait>) -> Arc<Self> {
@@ -89,9 +90,10 @@ impl PageWait {
         self.pending.deadline()
     }
     pub fn bind(&self, signal: &Arc<trames_vfs::IoSignal>) {
-        let subscription = self.pending.subscribe(signal);
-        *self.subscription.lock().unwrap() = Some((signal.clone(), subscription));
-        if self.pending.ready() {
+        let installed = Binding::bind(&self.subscription, || {
+            Some((signal.clone(), self.pending.subscribe(signal)))
+        });
+        if installed && self.pending.ready() {
             signal.notify();
         }
     }
@@ -135,7 +137,7 @@ impl trames_kernel::sync::operation::Work for Namespace {
 }
 pub(super) struct CompletionWait {
     pub release: Arc<trames_kernel::completion::Completion>,
-    subscriptions: Mutex<Vec<trames_vfs::IoSubscription>>,
+    subscriptions: Mutex<Binding<Vec<trames_vfs::IoSubscription>>>,
 }
 impl CompletionWait {
     pub fn new(release: Arc<trames_kernel::completion::Completion>) -> Arc<Self> {
@@ -145,12 +147,12 @@ impl CompletionWait {
         })
     }
     pub fn bind(&self, task: &trames_kernel::signal::IoTask, signal: &Arc<trames_vfs::IoSignal>) {
-        let mut subscriptions = task.subscribe(signal);
-        let pending = self.release.listen(signal);
-        let ready = pending.is_none();
-        subscriptions.extend(pending);
-        *self.subscriptions.lock().unwrap() = subscriptions;
-        if ready {
+        let installed = Binding::bind(&self.subscriptions, || {
+            let mut subscriptions = task.subscribe(signal);
+            subscriptions.extend(self.release.listen(signal));
+            Some(subscriptions)
+        });
+        if installed && self.release.finished() {
             signal.notify();
         }
     }

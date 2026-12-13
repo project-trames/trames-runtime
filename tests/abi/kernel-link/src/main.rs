@@ -172,6 +172,7 @@ fn transaction() -> Result<(), u32> {
     futex_delivery()?;
     sleep_entry()?;
     accepted_wait()?;
+    late_registration()?;
     restart_wait()?;
     perf_import()?;
     periodic_event()?;
@@ -1123,6 +1124,32 @@ fn perf_import() -> Result<(), u32> {
         || arena::remaining() != before
     {
         return Err(123);
+    }
+    Ok(())
+}
+
+fn late_registration() -> Result<(), u32> {
+    use core::cell::Cell;
+    use trames_kernel::sync::binding::Binding;
+    struct Watch<'a>(&'a Cell<u32>, u32);
+    impl Drop for Watch<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() | self.1);
+        }
+    }
+    let before = arena::remaining();
+    let retired = Cell::new(0);
+    let gate = Gate::from(Binding::default());
+    let late = Binding::bind(&gate, || {
+        Binding::bind(&gate, || Some(Watch(&retired, black_box(2))));
+        Some(Watch(&retired, black_box(1)))
+    });
+    if late || retired.get() != 1 {
+        return Err(126);
+    }
+    drop(gate);
+    if retired.get() != 3 || arena::remaining() != before {
+        return Err(127);
     }
     Ok(())
 }
