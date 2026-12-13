@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A single joined-edit trace for software execution, native functions and
+//! Shared mapping traces for software execution, native functions and
 //! real vCPUs. Keep engines alive across edits and switch away before revoking.
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Barrier,
 };
 use trames_engine::{Cpu, CpuFault, SliceOutcome};
 use trames_execution::{ExecutionArchitecture, X86_64Abi, X86_64RegisterFile};
-use trames_memory::{parallel::Registry, Access, Memory, MemoryError, Permissions, PAGE_SIZE};
+use trames_memory::{
+    parallel::{Registry, View},
+    Access, Memory, MemoryError, Permissions, PAGE_SIZE,
+};
 use trames_memory::{CgroupMemoryTarget, MemoryCgroup, PageBacking, SharedPage};
 
 const CODE: u64 = 0x10000;
@@ -255,23 +258,68 @@ fn shared_trace(
     assert_eq!(run(&mut b, ALIAS, false), Ok(STORED));
 }
 
+// All workers fault on the same child page. Use disjoint words so no
+// particular ordering of real guest stores is required. Only the page lease
+// is shared: one quota slot must suffice even when all four arrive together.
+fn concurrent_cow<E: Default>(
+    code: &[u8],
+    prepare: impl FnOnce(&mut Memory, &mut Registry) -> View,
+    store: impl Fn(&mut E, &mut View, u64) -> Result<u64, MemoryError> + Sync,
+) {
+    const WORKERS: usize = 4;
+    let parent = setup(code, 41);
+    let mut child = parent.try_fork().unwrap();
+    let group = MemoryCgroup::new(None);
+    group.set_limit(PAGE_SIZE as usize);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    target.set(Some(group.clone()));
+    let mut registry = Registry::default();
+    let view = prepare(&mut child, &mut registry);
+    let start = Barrier::new(WORKERS);
+    let words = std::array::from_fn::<_, WORKERS, _>(|i| WORD - 8 * i as u64);
+    std::thread::scope(|scope| {
+        for address in words {
+            let mut worker = view.clone();
+            let (target, start, store) = (&target, &start, &store);
+            scope.spawn(move || {
+                let _scope = target.scope();
+                let mut engine = E::default();
+                start.wait();
+                assert_eq!(store(&mut engine, &mut worker, address), Ok(STORED));
+            });
+        }
+    });
+    drop(view);
+    child.commit_parallel().unwrap();
+    assert_eq!(group.current(), PAGE_SIZE as usize);
+    for address in words {
+        assert_eq!(child.read_u64(address), Ok(STORED));
+        assert_eq!(
+            parent.read_u64(address),
+            Ok(if address == WORD { 41 } else { 0 })
+        );
+    }
+}
+
 fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
     engine: &mut C::Engine,
     code: &[u8],
-    configure: impl Fn(&mut C, u64),
-    value: impl Fn(&C) -> u64,
+    configure: impl Fn(&mut C, u64) + Sync,
+    value: impl Fn(&C) -> u64 + Sync,
 ) {
-    let mut registry = Registry::default();
-    trace(code, |memory, address, store| {
-        C::prepare_hardware_memory(memory, &mut registry).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
+    let prepare = |memory: &mut Memory, registry: &mut Registry| {
+        C::prepare_hardware_memory(memory, registry).unwrap();
+        let mut view = memory.parallel_view(registry).unwrap();
         C::prepare_hardware_view(&mut view);
+        view
+    };
+    let run = |engine: &mut C::Engine, view: &mut View, address, store| {
         let pc = CODE + if store { 8 } else { 0 };
         let mut cpu = C::new(pc, 0x80000);
         configure(&mut cpu, address);
         let mut yields = 0;
-        let result = loop {
-            match cpu.run_scheduled(engine, &mut view, u64::MAX, false) {
+        loop {
+            match cpu.run_scheduled(engine, view, u64::MAX, false) {
                 SliceOutcome::Yield { .. } if yields < 64 => yields += 1,
                 SliceOutcome::Syscall { .. } => break Ok(value(&cpu)),
                 SliceOutcome::Fault(CpuFault::Memory {
@@ -283,10 +331,18 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
                 }
                 other => panic!("unexpected execution result {other:?}"),
             }
-        };
+        }
+    };
+    let mut registry = Registry::default();
+    trace(code, |memory, address, store| {
+        let mut view = prepare(memory, &mut registry);
+        let result = run(engine, &mut view, address, store);
         drop(view);
         memory.commit_parallel().unwrap();
         result
+    });
+    concurrent_cow(code, prepare, |engine, view, address| {
+        run(engine, view, address, true)
     });
 }
 
@@ -332,7 +388,7 @@ pub fn amd64<C: Cpu<X86_64Abi> + X86_64RegisterFile>(engine: &mut C::Engine) {
 #[allow(dead_code)]
 pub fn native() {
     use trames_memory::{NativeAccessError, NativeMemory};
-    trace(&[0], |memory, address, store| {
+    fn run(memory: &mut impl NativeMemory, address: u64, store: bool) -> Result<u64, MemoryError> {
         let result = if store {
             NativeMemory::fill_with(memory, address, 8, |buf| {
                 buf.copy_from_slice(&STORED.to_le_bytes())
@@ -345,5 +401,11 @@ pub fn native() {
             NativeAccessError::Memory(error) => error,
             other => panic!("unexpected native result {other:?}"),
         })
-    });
+    }
+    trace(&[0], run);
+    concurrent_cow::<()>(
+        &[0],
+        |m, r| m.parallel_view(r).unwrap(),
+        |_, view, address| run(view, address, true),
+    );
 }

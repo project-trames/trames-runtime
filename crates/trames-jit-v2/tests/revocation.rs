@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 #![cfg(all(
     feature = "native-aarch64",
     target_arch = "aarch64",
