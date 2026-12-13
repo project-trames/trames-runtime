@@ -68,46 +68,10 @@ pub struct SocketInfo {
     pub tx_queue: Option<usize>,
     pub rx_queue: Option<usize>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PacketInfo {
-    pub address: std::net::IpAddr,
-    pub interface: u32,
-}
-/// Optional fields of one IP header.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IpFields {
-    pub hop_limit: Option<u8>,
-    pub traffic_class: Option<u8>,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DatagramControl {
-    pub packet_info: Option<PacketInfo>,
-    /// IPv4 and IPv6 overrides, selected after resolving the wire destination.
-    pub fields: [IpFields; 2],
-}
-pub const MSG_ERRQUEUE: u32 = 0x2000;
-#[derive(Clone, Debug)]
-pub struct ExtendedError {
-    pub errno: u32,
-    pub origin: u8,
-    pub kind: u8,
-    pub code: u8,
-    pub info: u32,
-    pub reporter: Option<std::net::IpAddr>,
-}
-#[derive(Clone, Debug, Default)]
-pub struct ReceivedIp {
-    pub error: Option<Box<ExtendedError>>,
-    pub tcp_inq: Option<i32>,
-    /// Linux SCM type and wall-clock packet arrival time in nanoseconds.
-    pub timestamp: Option<(u32, u64)>,
-    pub fields: IpFields,
-    pub ipv6: bool,
-    /// Also deliver IPv6 packet info for an IPv4 datagram on a dual-stack socket.
-    pub mapped_info: bool,
-    pub original_destination: Option<SocketAddr>,
-    pub spec_destination: Option<std::net::Ipv4Addr>,
-}
+pub use trames_kernel_net::{
+    address_bytes, parse_timeout, socket_timestamp, timeout_bytes, DatagramControl, ExtendedError,
+    IpFields, PacketInfo, ReceiveControl, ReceivedIp, MAX_IP_CONTROL, MSG_ERRQUEUE,
+};
 
 // Linux treats the requested int as unsigned, clamps it, then doubles it.
 fn socket_buffer_size(option: u32, value: i32) -> usize {
@@ -1392,15 +1356,26 @@ impl Socket {
         }
     }
     pub fn received_address(&self, received: &Received) -> Vec<u8> {
-        if let Some(address) = received.packet_address {
-            return address.to_vec();
+        self.received_address_bytes(received, &mut [0; 28]).to_vec()
+    }
+
+    pub fn received_address_bytes<'a>(
+        &self,
+        received: &'a Received,
+        storage: &'a mut [u8; 28],
+    ) -> &'a [u8] {
+        if let Some(address) = &received.packet_address {
+            return address;
         }
         if matches!(self.backend, SocketBackend::Netlink(_)) {
-            received
+            return received
                 .netlink_address
-                .map_or_else(|| netlink::address(0), Vec::from)
-        } else {
-            received.address.map_or_else(Vec::new, encode_address)
+                .as_ref()
+                .unwrap_or(&netlink::KERNEL_ADDRESS);
+        }
+        match received.address {
+            Some(addr) => address_bytes(addr, storage),
+            None => &[],
         }
     }
     pub fn send_bytes(

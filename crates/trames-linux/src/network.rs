@@ -6,7 +6,11 @@ use std::net::SocketAddr;
 #[cfg(test)]
 use trames_memory::Memory;
 use trames_memory::{Access, CpuMemory};
-use trames_net::{encode_address, NetError, MSG_TRUNC};
+#[cfg(test)]
+use trames_net::encode_address;
+use trames_net::{
+    address_bytes, parse_timeout, socket_timestamp, timeout_bytes, NetError, MSG_TRUNC,
+};
 use trames_vfs::Errno;
 type Result<T> = std::result::Result<T, Errno>;
 pub(crate) mod data;
@@ -258,13 +262,7 @@ pub(super) fn control(
             }
             if a[1] == 1 && matches!(a[2], 20 | 21 | 66 | 67) {
                 return read_option(memory, a, || {
-                    let timeout = socket
-                        .io_timeout(matches!(a[2], 20 | 66))
-                        .unwrap_or_default();
-                    let mut value = [0; 16];
-                    value[..8].copy_from_slice(&timeout.as_secs().to_le_bytes());
-                    value[8..].copy_from_slice(&(timeout.subsec_micros() as u64).to_le_bytes());
-                    Ok(value)
+                    Ok(timeout_bytes(socket.io_timeout(matches!(a[2], 20 | 66))))
                 });
             }
             read_option(memory, a, || {
@@ -287,28 +285,7 @@ fn timeout_option(memory: &impl CpuMemory, a: [u64; 6]) -> Result<Option<std::ti
         return Err(Errno(22));
     }
     let bytes = memory.read_array::<16>(a[3]).map_err(|_| Errno(14))?;
-    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let micros = i64::from_le_bytes(bytes[8..].try_into().unwrap());
-    if !(0..1_000_000).contains(&micros) {
-        return Err(Errno(33));
-    }
-    Ok(if seconds < 0 {
-        Some(std::time::Duration::ZERO)
-    } else if seconds == 0 && micros == 0 {
-        None
-    } else {
-        Some(std::time::Duration::new(
-            seconds as u64,
-            micros as u32 * 1000,
-        ))
-    })
-}
-fn timeout_bytes(timeout: Option<std::time::Duration>) -> [u8; 16] {
-    let duration = timeout.unwrap_or_default();
-    let mut bytes = [0; 16];
-    bytes[..8].copy_from_slice(&duration.as_secs().to_le_bytes());
-    bytes[8..].copy_from_slice(&(duration.subsec_micros() as u64).to_le_bytes());
-    bytes
+    parse_timeout(bytes).map_err(net)
 }
 
 fn net(error: NetError) -> Errno {
@@ -453,8 +430,12 @@ impl AddressOutput {
         }))
     }
     fn write(self, memory: &mut impl CpuMemory, address: Option<SocketAddr>) -> Result<()> {
-        let bytes = address.map_or_else(Vec::new, encode_address);
-        self.write_bytes(memory, &bytes)
+        let mut storage = [0; 28];
+        let bytes = match address {
+            Some(addr) => address_bytes(addr, &mut storage),
+            None => &[],
+        };
+        self.write_bytes(memory, bytes)
     }
     pub(crate) fn write_bytes(self, memory: &mut impl CpuMemory, bytes: &[u8]) -> Result<()> {
         memory
@@ -574,12 +555,13 @@ pub(crate) fn direct_control(
     memory: &mut impl CpuMemory,
 ) -> Result<u64> {
     match number {
-        204 | 205 => query_address(memory, a, control.address_size(), || {
-            control
-                .address(number == 205)
-                .map(encode_address)
-                .map_err(net)
-        }),
+        204 | 205 => {
+            let output = AddressOutput::prepare(memory, a[1], a[2], control.address_size())?
+                .ok_or(Errno(14))?;
+            let addr = control.address(number == 205).map_err(net)?;
+            output.write(memory, Some(addr))?;
+            Ok(0)
+        }
         208 => write_option(memory, a, |value| {
             control
                 .set_option_bytes(a[1] as u32, a[2] as u32, value)
@@ -705,13 +687,6 @@ impl Vectors {
         Ok(())
     }
 }
-fn socket_timestamp(ns: u64, nanos: bool) -> [u8; 16] {
-    let mut out = [0; 16];
-    out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    let fraction = ns % 1_000_000_000;
-    out[8..].copy_from_slice(&(if nanos { fraction } else { fraction / 1000 }).to_le_bytes());
-    out
-}
 impl Linux {
     pub(crate) fn network_ioctl(
         vfs: &mut trames_vfs::Vfs,
@@ -765,7 +740,10 @@ impl Linux {
                     for (i, (name, ip)) in interfaces.into_iter().take(size / 40).enumerate() {
                         let e = &mut entries[i * 40..(i + 1) * 40];
                         e[..name.len()].copy_from_slice(name);
-                        e[16..32].copy_from_slice(&encode_address(SocketAddr::new(ip.into(), 0)));
+                        e[16..32].copy_from_slice(address_bytes(
+                            SocketAddr::new(ip.into(), 0),
+                            &mut [0; 28],
+                        ));
                     }
                     crate::time_read::copy_bytes(memory, pointer, &entries)?;
                 }
@@ -905,7 +883,8 @@ impl Linux {
                     } else {
                         address.ip
                     };
-                    entry[16..32].copy_from_slice(&encode_address(SocketAddr::new(ip, 0)));
+                    entry[16..32]
+                        .copy_from_slice(address_bytes(SocketAddr::new(ip, 0), &mut [0; 28]));
                 }
                 0x8922 => {
                     let mtu = u32::from_le_bytes(entry[16..20].try_into().unwrap());

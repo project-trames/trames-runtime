@@ -71,3 +71,39 @@ fn reservation_charges_only_its_original_namespace_until_drop() {
     assert_eq!(right.live(), 0);
     assert!(Arc::new(Quota::<0>::default()).reserve().is_err());
 }
+
+#[test]
+fn socket_timeout_keeps_disabled_immediate_and_invalid_values_distinct() {
+    let timeval = |sec: i64, micros: i64| {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&sec.to_le_bytes());
+        bytes[8..].copy_from_slice(&micros.to_le_bytes());
+        bytes
+    };
+    for (seconds, micros) in [(0, 1), (1, 0), (i64::MAX, 999_999)] {
+        let bytes = timeval(seconds, micros);
+        let value = parse_timeout(bytes).unwrap();
+        assert_eq!(timeout_bytes(value), bytes);
+    }
+    assert_eq!(parse_timeout([0; 16]), Ok(None));
+    assert_eq!(parse_timeout(timeval(-1, 1)), Ok(Some(Duration::ZERO)));
+    for micros in [-1, 1_000_000] {
+        assert_eq!(parse_timeout(timeval(-1, micros)), Err(NetError(33)));
+    }
+    assert_eq!(
+        socket_timestamp(1_234_567_890, true),
+        timeval(1, 234_567_890)
+    );
+    assert_eq!(socket_timestamp(1_234_567_890, false), timeval(1, 234_567));
+}
+
+#[test]
+fn short_address_clears_padding_when_reusing_storage() {
+    let mut storage = [0xff; 28];
+    let addr = SocketAddr::from(([192, 0, 2, 21], 17));
+    assert_eq!(
+        address_bytes(addr, &mut storage),
+        &[2, 0, 0, 17, 192, 0, 2, 21, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(&storage[16..], &[0xff; 12]);
+}

@@ -258,9 +258,9 @@ fn enqueue(
         listener.read_epoch.update(|n| n.wrapping_add(1));
     }
 }
+pub(super) const KERNEL_ADDRESS: [u8; 12] = [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub(super) fn address(port: u32) -> Vec<u8> {
-    let mut bytes = vec![0; 12];
-    bytes[..2].copy_from_slice(&16u16.to_le_bytes());
+    let mut bytes = KERNEL_ADDRESS.to_vec();
     bytes[4..8].copy_from_slice(&port.to_le_bytes());
     bytes
 }

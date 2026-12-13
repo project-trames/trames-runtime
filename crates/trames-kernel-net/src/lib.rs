@@ -3,12 +3,15 @@
 //! The caller supplies the backend limit and owns every platform handle.
 #![no_std]
 extern crate alloc;
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
+
+mod control;
+pub use control::*;
 
 type Result<T> = core::result::Result<T, NetError>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,16 +45,21 @@ pub fn decode_address(bytes: &[u8]) -> Result<SocketAddr> {
     }
 }
 pub fn encode_address(address: SocketAddr) -> Vec<u8> {
+    address_bytes(address, &mut [0; 28]).to_vec()
+}
+
+pub fn address_bytes(address: SocketAddr, storage: &mut [u8; 28]) -> &[u8] {
     match address {
         SocketAddr::V4(v) => {
-            let mut bytes = vec![0; 16];
+            let bytes = &mut storage[..16];
+            bytes[8..].fill(0);
             bytes[..2].copy_from_slice(&2u16.to_le_bytes());
             bytes[2..4].copy_from_slice(&v.port().to_be_bytes());
             bytes[4..8].copy_from_slice(&v.ip().octets());
             bytes
         }
         SocketAddr::V6(v) => {
-            let mut bytes = vec![0; 28];
+            let bytes = storage;
             bytes[..2].copy_from_slice(&10u16.to_le_bytes());
             bytes[2..4].copy_from_slice(&v.port().to_be_bytes());
             bytes[4..8].copy_from_slice(&v.flowinfo().to_be_bytes());
@@ -60,6 +68,36 @@ pub fn encode_address(address: SocketAddr) -> Vec<u8> {
             bytes
         }
     }
+}
+
+pub fn parse_timeout(bytes: [u8; 16]) -> Result<Option<Duration>> {
+    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let micros = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if !(0..1_000_000).contains(&micros) {
+        return Err(NetError(33));
+    }
+    Ok(if seconds < 0 {
+        Some(Duration::ZERO)
+    } else if seconds == 0 && micros == 0 {
+        None
+    } else {
+        Some(Duration::new(seconds as u64, micros as u32 * 1000))
+    })
+}
+pub fn timeout_bytes(timeout: Option<Duration>) -> [u8; 16] {
+    let duration = timeout.unwrap_or_default();
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&duration.as_secs().to_le_bytes());
+    bytes[8..].copy_from_slice(&(duration.subsec_micros() as u64).to_le_bytes());
+    bytes
+}
+
+pub fn socket_timestamp(ns: u64, nanos: bool) -> [u8; 16] {
+    let mut out = [0; 16];
+    out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    let fraction = ns % 1_000_000_000;
+    out[8..].copy_from_slice(&(if nanos { fraction } else { fraction / 1000 }).to_le_bytes());
+    out
 }
 
 pub fn parse_linger(value: &[u8]) -> Result<Option<Duration>> {
