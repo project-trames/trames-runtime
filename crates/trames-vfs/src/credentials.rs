@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest identities only. They never change the containing app's host identity.
 use super::*;
+use task_credentials::inspection::{Inspection, Mode};
 
 /// One original task's objective credentials. Observers take one coherent
 /// record; ordinary caller-side file/network checks use their retained value.
 #[derive(Default)]
 pub struct CredentialState {
-    current: std::sync::RwLock<Credentials>,
-    pidfd: std::sync::Mutex<Option<PidfdResources>>,
+    current: std::sync::RwLock<Published>,
+}
+#[derive(Default)]
+struct Published {
+    credentials: Credentials,
+    pidfd: Option<PidfdResources>,
+}
+pub struct CredentialRead<'a>(std::sync::RwLockReadGuard<'a, Published>);
+impl core::ops::Deref for CredentialRead<'_> {
+    type Target = Credentials;
+    fn deref(&self) -> &Credentials {
+        &self.0.credentials
+    }
 }
 struct PidfdResources {
     memory: Option<trames_memory::TransferTarget>,
@@ -15,18 +27,34 @@ struct PidfdResources {
     table: std::sync::Weak<fd_table::Membership>,
     dumpable: Dumpable,
 }
+impl PidfdResources {
+    fn image(
+        &self,
+        observed: &trames_memory::MemoryReport,
+    ) -> Result<trames_memory::TransferTarget> {
+        self.memory
+            .as_ref()
+            .filter(|mm| mm.matches(observed))
+            .cloned()
+            .ok_or(Errno(3))
+    }
+}
 impl CredentialState {
     pub fn new(credentials: Credentials) -> Self {
         Self {
-            current: std::sync::RwLock::new(credentials),
-            pidfd: Default::default(),
+            current: std::sync::RwLock::new(Published {
+                credentials,
+                pidfd: None,
+            }),
         }
     }
-    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Credentials> {
-        self.current.read().unwrap()
+    pub fn read(&self) -> CredentialRead<'_> {
+        CredentialRead(self.current.read().unwrap())
     }
     pub fn publish(&self, credentials: &Credentials) {
-        self.current.write().unwrap().clone_from(credentials);
+        let next = credentials.clone();
+        let old = core::mem::replace(&mut self.current.write().unwrap().credentials, next);
+        drop(old);
     }
     /// Publish Files, namespace membership and mm at the same credential boundary as
     /// exec/unshare. A pidfd does not own the target table or keep it alive.
@@ -57,23 +85,32 @@ impl CredentialState {
         namespaces: SharedNamespaceSnapshot,
         memory: Option<trames_memory::TransferTarget>,
     ) {
-        let mut target = self.current.write().unwrap();
-        target.clone_from(credentials);
-        let mut binding = self.pidfd.lock().unwrap();
-        // A namespace/Files-only update retains the original mm. An image
-        // replacement publishes its memory and objective credentials together.
-        let memory = memory.or_else(|| {
-            binding
-                .as_mut()
-                .filter(|old| Arc::ptr_eq(&old.dumpable.0, &dumpable.0))
-                .and_then(|old| old.memory.take())
-        });
-        *binding = Some(PidfdResources {
+        let mut next = PidfdResources {
             memory,
             namespaces,
             table: Arc::downgrade(&files.0),
             dumpable,
-        });
+        };
+        let credentials = credentials.clone();
+        let mut current = self.current.write().unwrap();
+        // Namespace/Files-only updates retain the image only if the mm is
+        // unchanged. Publish the new tuple under a single object guard.
+        if next.memory.is_none() {
+            next.memory = current
+                .pidfd
+                .as_mut()
+                .filter(|old| Arc::ptr_eq(&old.dumpable.0, &next.dumpable.0))
+                .and_then(|old| old.memory.take());
+        }
+        let old = core::mem::replace(
+            &mut *current,
+            Published {
+                credentials,
+                pidfd: Some(next),
+            },
+        );
+        drop(current);
+        drop(old);
     }
     pub fn admit_process_memory(
         &self,
@@ -81,13 +118,8 @@ impl CredentialState {
         observed: &trames_memory::MemoryReport,
         require_cap: bool,
     ) -> Result<trames_memory::TransferTarget> {
-        self.with_pidfd_resources(caller, false, require_cap, |resources| {
-            resources
-                .memory
-                .as_ref()
-                .filter(|mm| mm.matches(observed))
-                .cloned()
-                .ok_or(Errno(3))
+        self.with_resources(caller, false, require_cap, Mode::Real, |resources| {
+            resources.image(observed)
         })
     }
     pub fn check_proc_memory(
@@ -107,25 +139,13 @@ impl CredentialState {
         mm: &trames_memory::MemoryReport,
         require_cap: bool,
     ) -> Result<trames_memory::TransferTarget> {
-        let target = self.current.read().unwrap();
-        let binding = self.pidfd.lock().unwrap();
-        let resources = binding.as_ref().ok_or(Errno(3))?;
-        if require_cap && !caller.has_ns_cap(&target.user_namespace, capabilities::SYS_PTRACE)
-            || !same_group
-                && (!caller.landlock.contains(&target.landlock)
-                    || !resources.dumpable.may_inspect(caller))
-            || !caller.can_inspect_credentials(same_group, &target, resources.dumpable.get())
-        {
-            return Err(Errno(13));
-        }
-        if !resources
-            .memory
-            .as_ref()
-            .is_some_and(|image| image.matches(mm))
-        {
-            return Err(Errno(3));
-        }
-        Ok(resources.memory.as_ref().expect("matched image").clone())
+        self.with_resources(
+            caller,
+            same_group,
+            require_cap,
+            Mode::Filesystem,
+            |resources| resources.image(mm),
+        )
     }
     pub fn receive_pidfd_file(
         &self,
@@ -135,7 +155,7 @@ impl CredentialState {
         into: &SharedFiles,
         require_cap: bool,
     ) -> Result<u32> {
-        self.with_pidfd_resources(caller, same_group, require_cap, |resources| {
+        self.with_resources(caller, same_group, require_cap, Mode::Real, |resources| {
             let files = resources.table.upgrade().ok_or(Errno(3))?;
             into.receive_pidfd_slot(&files, fd)
         })
@@ -146,14 +166,14 @@ impl CredentialState {
         same_group: bool,
         flags: u64,
     ) -> Result<PidfdNamespaces> {
-        self.with_pidfd_resources(caller, same_group, false, |resources| {
+        self.with_resources(caller, same_group, false, Mode::Real, |resources| {
             resources.namespaces.select(flags)
         })
     }
     /// PTRACE_ATTACH uses the same objective credentials and dumpability
     /// transaction as pidfd_getfd. The caller has already excluded its own group.
     pub fn check_trace_attach(&self, caller: &Credentials, require_cap: bool) -> Result<()> {
-        self.with_pidfd_resources(caller, false, require_cap, |_| Ok(()))
+        self.with_resources(caller, false, require_cap, Mode::Real, |_| Ok(()))
     }
     /// perf task monitoring uses real credentials without Yama ATTACH policy.
     /// CAP_PERFMON/SYS_ADMIN apply in the initial user namespace.
@@ -161,49 +181,45 @@ impl CredentialState {
         if caller.has_cap(capabilities::PERFMON) || caller.has_cap(capabilities::SYS_ADMIN) {
             return Ok(());
         }
-        self.with_pidfd_resources(caller, same_group, false, |_| Ok(()))
+        self.with_resources(caller, same_group, false, Mode::Real, |_| Ok(()))
             .map_err(|error| if error == Errno(1) { Errno(13) } else { error })
     }
-    fn with_pidfd_resources<T>(
+    fn with_resources<T>(
         &self,
         caller: &Credentials,
         same_group: bool,
         require_cap: bool,
+        mode: Mode,
         accept: impl FnOnce(&PidfdResources) -> Result<T>,
     ) -> Result<T> {
-        let target = self.current.read().unwrap();
-        let binding = self.pidfd.lock().unwrap();
-        let resources = binding.as_ref().ok_or(Errno(3))?;
-        if require_cap && !caller.has_ns_cap(&target.user_namespace, capabilities::SYS_PTRACE)
-            || !same_group && !resources.dumpable.may_inspect(caller)
-        {
-            return Err(Errno(1));
-        }
-        // Both READ_REALCREDS (setns) and ATTACH_REALCREDS (getfd) compare real IDs and permitted capabilities.
-        if !same_group
-            && !caller.has_ns_cap(&target.user_namespace, capabilities::SYS_PTRACE)
-            && (!resources.dumpable.get()
-                || caller.user_namespace != target.user_namespace
-                || [target.uid, target.euid, target.suid]
-                    .iter()
-                    .any(|id| *id != caller.uid)
-                || [target.gid, target.egid, target.sgid]
-                    .iter()
-                    .any(|id| *id != caller.gid)
-                || target.caps.permitted & !caller.caps.permitted != 0)
-        {
-            return Err(Errno(1));
+        let current = self.current.read().unwrap();
+        let target = &current.credentials;
+        let resources = current.pidfd.as_ref().ok_or(Errno(3))?;
+        let access = Inspection {
+            mode,
+            same_group,
+            require_cap,
+            dumpable: resources.dumpable.get(),
+            mm_namespace: Some(&resources.dumpable.0.namespace),
+        };
+        if !caller.may_inspect(target, access, || {
+            caller.landlock.contains(&target.landlock)
+        }) {
+            return Err(match mode {
+                Mode::Filesystem => Errno(13),
+                Mode::Real => Errno(1),
+            });
         }
         accept(resources)
     }
     /// Directory/bootstrap compatibility; both signal target IDs change together.
     pub fn publish_signal_ids(&self, uid: u32, suid: u32) {
-        let mut credentials = self.current.write().unwrap();
+        let credentials = &mut self.current.write().unwrap().credentials;
         credentials.uid = uid;
         credentials.suid = suid;
     }
     pub fn publish_kill_permission(&self, allowed: bool) {
-        let mut credentials = self.current.write().unwrap();
+        let credentials = &mut self.current.write().unwrap().credentials;
         let bit = 1 << capabilities::KILL;
         if allowed {
             credentials.caps.effective |= bit;
@@ -252,9 +268,6 @@ impl Dumpable {
             enabled: self.get().into(),
             filter: self.filter().into(),
         }))
-    }
-    fn may_inspect(&self, caller: &Credentials) -> bool {
-        self.get() || caller.has_ns_cap(&self.0.namespace, capabilities::SYS_PTRACE)
     }
 }
 
@@ -446,17 +459,16 @@ impl Credentials {
         .map_err(acl::errno)
     }
     pub fn can_read_proc_task(&self, same_group: bool, target: &ProcessInfo) -> bool {
-        self.can_inspect_credentials(same_group, &target.credentials, !target.nondumpable)
-    }
-    fn can_inspect_credentials(&self, same_group: bool, t: &Credentials, dumpable: bool) -> bool {
-        same_group
-            || self.landlock.contains(&t.landlock)
-                && (self.has_ns_cap(&t.user_namespace, capabilities::SYS_PTRACE)
-                    || dumpable
-                        && [t.uid, t.euid, t.suid].iter().all(|id| *id == self.fsuid)
-                        && [t.gid, t.egid, t.sgid].iter().all(|id| *id == self.fsgid)
-                        && self.user_namespace == t.user_namespace
-                        && t.caps.permitted & !self.caps.effective == 0)
+        let access = Inspection {
+            mode: Mode::Filesystem,
+            same_group,
+            require_cap: false,
+            dumpable: !target.nondumpable,
+            mm_namespace: None,
+        };
+        self.may_inspect(&target.credentials, access, || {
+            self.landlock.contains(&target.credentials.landlock)
+        })
     }
     pub fn user(uid: u32, gid: u32) -> Self {
         let mut credentials = Self {
@@ -1155,15 +1167,69 @@ mod process_transfer_tests {
         assert!(owner == initial.user_namespace);
         let mm = Dumpable::default().in_namespace(owner);
         mm.set(false);
+        let state = CredentialState::new(nested.clone());
+        let check = |caller: &Credentials, policy| {
+            state.publish_pidfd_resources(
+                nested,
+                &vfs.shared_files(),
+                policy,
+                vfs.pidfd_namespace_source(),
+            );
+            state.check_trace_attach(caller, false)
+        };
         for policy in [mm.clone(), mm.fork()] {
-            assert!(!policy.may_inspect(nested));
-            assert!(policy.may_inspect(&initial));
+            assert_eq!(check(nested, policy.clone()), Err(Errno(1)));
+            assert_eq!(check(&initial, policy), Ok(()));
         }
-        assert!(mm
-            .in_namespace(nested.user_namespace.clone())
-            .may_inspect(nested));
+        assert_eq!(
+            check(nested, mm.in_namespace(nested.user_namespace.clone())),
+            Ok(())
+        );
     }
 
+    #[test]
+    fn concurrent_task_inspection_never_pairs_an_old_uid_with_the_new_image() {
+        let vfs = Vfs::default();
+        let a = Credentials::user(1200, 1200);
+        let b = Credentials::user(1300, 1300);
+        let state = CredentialState::default();
+        let old = trames_memory::Memory::default();
+        let new = trames_memory::Memory::default();
+        let new_report = new.memory_report();
+        let publish = |credentials: &Credentials, mm: &trames_memory::Memory| {
+            state.publish_image_resources(
+                credentials,
+                &vfs.shared_files(),
+                Dumpable::default(),
+                vfs.pidfd_namespace_source(),
+                mm.transfer_target(),
+            );
+        };
+        publish(&a, &old);
+        let gate = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    gate.wait();
+                    for _ in 0..2048 {
+                        assert!(matches!(
+                            state.check_proc_memory(&a, false, &new_report, false),
+                            Err(Errno(3 | 13))
+                        ));
+                        assert!(matches!(
+                            state.admit_process_memory(&a, &new_report, false),
+                            Err(Errno(3 | 1))
+                        ));
+                    }
+                });
+            }
+            gate.wait();
+            for _ in 0..256 {
+                publish(&b, &new);
+                publish(&a, &old);
+            }
+        });
+    }
     #[test]
     fn accepted_target_matches_the_image_checked_with_real_credentials() {
         let vfs = Vfs::default();

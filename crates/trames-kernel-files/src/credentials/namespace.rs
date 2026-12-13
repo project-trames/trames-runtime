@@ -3,6 +3,7 @@
 //! A deployment supplies the owning handle. Map publication, authority
 //! checks and local/global translation need no host lock or executor.
 mod map;
+pub mod quota;
 mod slot;
 use super::{capabilities as caps, Identity, Namespace, Result};
 use alloc::{string::String, vec::Vec};

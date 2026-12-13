@@ -4,7 +4,7 @@
 use super::*;
 pub(super) use mapping::{IdMapping, MapKind};
 use std::sync::{Mutex, OnceLock};
-use task_credentials::namespace as mapping;
+use task_credentials::namespace::{self as mapping, quota};
 pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 const INITIAL: u64 = 0xefff_fffd;
 static NEXT: AtomicU64 = AtomicU64::new(0xb000_0000);
@@ -53,57 +53,15 @@ pub(super) struct UserSpace {
     id: u64,
     layer: mapping::Layer<UserNamespace>,
     limits: Arc<UserNamespaceLimits>,
-    // From the immediate parent to the initial namespace, under each creator's UID.
-    charges: Vec<NamespaceCharge>,
+    charges: quota::Charges<CreatorAccounts>,
 }
-pub(super) struct UserNamespaceLimits {
-    usage: Mutex<NamespaceUsage>,
-}
-struct NamespaceUsage {
-    max: u32,
-    by_uid: BTreeMap<u32, u32>,
-}
-impl UserNamespaceLimits {
-    fn new(max: u32) -> Self {
-        Self {
-            usage: Mutex::new(NamespaceUsage {
-                max,
-                by_uid: BTreeMap::new(),
-            }),
-        }
-    }
-    pub(super) fn max(&self) -> u32 {
-        self.usage.lock().unwrap().max
-    }
-    pub(super) fn set(&self, max: u32) {
-        self.usage.lock().unwrap().max = max;
-    }
-    fn charge(self: &Arc<Self>, uid: u32) -> Result<NamespaceCharge> {
-        let mut usage = self.usage.lock().unwrap();
-        let used = usage.by_uid.get(&uid).copied().unwrap_or(0);
-        if used >= usage.max {
-            return Err(Errno(28));
-        }
-        usage.by_uid.insert(uid, used + 1);
-        Ok(NamespaceCharge {
-            limits: self.clone(),
-            uid,
-        })
-    }
-}
-struct NamespaceCharge {
-    limits: Arc<UserNamespaceLimits>,
-    uid: u32,
-}
-impl Drop for NamespaceCharge {
-    fn drop(&mut self) {
-        let mut usage = self.limits.usage.lock().unwrap();
-        let users = &mut usage.by_uid;
-        let count = users.get_mut(&self.uid).expect("live namespace charge");
-        *count -= 1;
-        if *count == 0 {
-            users.remove(&self.uid);
-        }
+pub(super) type UserNamespaceLimits = quota::Limits<CreatorAccounts>;
+
+#[derive(Default)]
+pub(super) struct CreatorAccounts(Mutex<quota::Accounts>);
+impl quota::Registry for CreatorAccounts {
+    fn with<T>(&self, f: impl FnOnce(&mut quota::Accounts) -> T) -> T {
+        f(&mut self.0.lock().unwrap())
     }
 }
 impl mapping::Hierarchy for UserNamespace {
@@ -167,13 +125,9 @@ impl UserNamespace {
     fn create(credentials: &Credentials, limits: &Arc<UserNamespaceLimits>) -> Result<Self> {
         let layer = mapping::Layer::<Self>::child(credentials).map_err(Errno)?;
         let parent = layer.parent();
-        let mut charges = Vec::with_capacity(layer.depth() as usize);
-        charges.push(limits.charge(credentials.euid)?);
-        if let Some(parent) = parent.child() {
-            for ancestor in &parent.charges {
-                charges.push(ancestor.limits.charge(ancestor.uid)?);
-            }
-        }
+        let charges = limits
+            .charge(layer.owner(), parent.child().map(|n| &n.charges))
+            .map_err(Errno)?;
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Errno(28))?;
@@ -439,6 +393,37 @@ mod tests {
     }
 
     #[test]
+    fn user_namespace_quota_rolls_back_when_an_ancestor_is_full() {
+        let limits = Arc::new(UserNamespaceLimits::new(2));
+        let creator = Credentials::user(1000, 1001);
+        let mut first = creator.clone();
+        first.enter_user_namespace(UserNamespace::create(&creator, &limits).unwrap());
+        own_maps(&first, 1000, 1001);
+        let local = first.user_namespace.child().unwrap().limits.clone();
+        local.set(1);
+        let sibling = UserNamespace::create(&creator, &limits).unwrap();
+        assert_eq!(
+            UserNamespace::create(&first, &local).unwrap_err(),
+            Errno(28)
+        );
+        drop(sibling);
+        let second = UserNamespace::create(&first, &local).unwrap();
+        let retained = second.clone();
+        drop(second);
+        limits.set(1);
+        assert_eq!(
+            UserNamespace::create(&creator, &limits).unwrap_err(),
+            Errno(28)
+        );
+        drop(retained);
+        assert_eq!(
+            UserNamespace::create(&creator, &limits).unwrap_err(),
+            Errno(28)
+        );
+        limits.set(2);
+        assert!(UserNamespace::create(&first, &local).is_ok());
+    }
+    #[test]
     fn concurrent_namespace_creators_share_one_budget() {
         let limits = Arc::new(UserNamespaceLimits::new(3));
         let gate = std::sync::Barrier::new(9);
@@ -463,7 +448,13 @@ mod tests {
             .filter_map(|r| r.as_ref().err())
             .all(|e| *e == Errno(28)));
         drop(admitted);
-        assert!(limits.usage.lock().unwrap().by_uid.is_empty());
+        let _reused: Vec<_> = (0..3)
+            .map(|_| UserNamespace::create(&Credentials::user(42, 42), &limits).unwrap())
+            .collect();
+        assert_eq!(
+            UserNamespace::create(&Credentials::user(42, 42), &limits).unwrap_err(),
+            Errno(28)
+        );
     }
 
     #[test]

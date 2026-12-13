@@ -68,9 +68,12 @@ impl IoRoutes {
             )
         };
         let target = retained.as_deref().unwrap_or(caller);
+        // Self-monitoring must not recursively take the same credential
+        // read lock when a publisher is queued.
+        let credentials = caller.credentials().read().clone();
         target
             .credentials()
-            .check_perf(&caller.credentials().read(), target.tgid() == caller.tgid())?;
+            .check_perf(&credentials, target.tgid() == caller.tgid())?;
         let leader = if a[4] & 1 == 0 { named.as_ref() } else { None };
         let output = if a[4] & 2 != 0 { named.as_ref() } else { None };
         let clock = if pid == -1 || scope.is_some() {

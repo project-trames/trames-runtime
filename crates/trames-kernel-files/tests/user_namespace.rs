@@ -223,3 +223,68 @@ fn depth_limit_and_ancestor_scope_survive_frozen_mounts() {
     }
     assert_eq!(Layer::child(&parent).err(), Some(28));
 }
+
+#[test]
+fn inspection_modes_distinguish_filesystem_and_real_ids_and_masks() {
+    use trames_kernel_files::credentials::inspection::{Inspection, Mode};
+    let mut target = Task::user(Handle::default(), 1000, 1001);
+    target.caps.permitted = 1;
+    let mut caller = target.clone();
+    let allowed = |c: &Task, t: &Task, mode| {
+        c.may_inspect(
+            t,
+            Inspection {
+                mode,
+                same_group: false,
+                require_cap: false,
+                dumpable: true,
+                mm_namespace: None,
+            },
+            || true,
+        )
+    };
+    assert!(allowed(&caller, &target, Mode::Real));
+    assert!(!allowed(&caller, &target, Mode::Filesystem));
+    caller.caps.effective = 1;
+    caller.uid = 2000;
+    assert!(!allowed(&caller, &target, Mode::Real));
+    assert!(allowed(&caller, &target, Mode::Filesystem));
+    caller.uid = 1000;
+    caller.fsgid = 2001;
+    assert!(allowed(&caller, &target, Mode::Real));
+    assert!(!allowed(&caller, &target, Mode::Filesystem));
+    target.suid = 0;
+    assert!(!allowed(&caller, &target, Mode::Real));
+    assert!(caller.may_trace_me(&target, 1, || true));
+    assert!(!caller.may_trace_me(&target, 2, || true));
+}
+
+#[test]
+fn inspection_privilege_is_scoped_to_the_task_and_its_original_image() {
+    use trames_kernel_files::credentials::inspection::{Inspection, Mode};
+    let root = Task::default();
+    let nested = child(&root);
+    let access = |owner| Inspection {
+        mode: Mode::Real,
+        same_group: false,
+        require_cap: true,
+        dumpable: false,
+        mm_namespace: Some(owner),
+    };
+    assert!(!nested.may_inspect(&nested, access(&root.user_namespace), || true));
+    assert!(nested.may_inspect(&nested, access(&nested.user_namespace), || true));
+    assert!(root.may_inspect(&nested, access(&root.user_namespace), || true));
+    assert!(!root.may_inspect(&nested, access(&root.user_namespace), || false));
+    assert!(!root.may_trace_me(&nested, 3, || true));
+    assert!(!root.may_trace_me(&nested, 2, || false));
+    assert!(root.may_trace_me(&nested, 2, || true));
+    assert!(nested.may_inspect(
+        &nested,
+        Inspection {
+            same_group: true,
+            require_cap: false,
+            ..access(&root.user_namespace)
+        },
+        || panic!()
+    ));
+}

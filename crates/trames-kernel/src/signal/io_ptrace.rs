@@ -1016,20 +1016,9 @@ impl IoRoutes {
             .ok_or(Errno(3))?;
         let creds = tracer.credentials().read().clone();
         let own = task.credentials().read();
-        let scope = self.namespace.ptrace_scope();
-        if scope == 3
-            || scope == 2
-                && !creds.has_ns_cap(&own.user_namespace, trames_vfs::capabilities::SYS_PTRACE)
-        {
-            return Err(Errno(1));
-        }
-        if !(creds.user_namespace == own.user_namespace
-            && own.caps.permitted & !creds.caps.permitted == 0)
-            && !creds.has_ns_cap(&own.user_namespace, trames_vfs::capabilities::SYS_PTRACE)
-        {
-            return Err(Errno(1));
-        }
-        if !creds.landlock.contains(&own.landlock) {
+        if !creds.may_trace_me(&own, self.namespace.ptrace_scope(), || {
+            creds.landlock.contains(&own.landlock)
+        }) {
             return Err(Errno(1));
         }
         drop(own);

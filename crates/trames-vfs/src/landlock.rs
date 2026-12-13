@@ -650,6 +650,74 @@ mod tests {
     }
 
     #[test]
+    fn task_inspection_respects_original_landlock_domains_on_proc_and_pidfd() {
+        let restrict = |c: &mut Credentials| {
+            c.landlock = c
+                .landlock
+                .restrict(&Ruleset {
+                    fs: TRUNCATE,
+                    net: 0,
+                    scopes: 0,
+                    rules: Mutex::default(),
+                })
+                .unwrap();
+        };
+        let mut sender = Vfs::default();
+        let fd = sender.open_at(AT_FDCWD, b"/dev/null", 0, 0).unwrap();
+        let receiver = Vfs::default();
+        let mm = Memory::default();
+        for bits in 0..8 {
+            let mut caller = Credentials::user(1000, 1000);
+            if bits & 4 != 0 {
+                restrict(&mut caller);
+            }
+            let mut target = caller.clone();
+            if bits & 2 != 0 {
+                restrict(&mut caller);
+            }
+            if bits & 1 != 0 {
+                restrict(&mut target);
+            }
+            let state = CredentialState::default();
+            state.publish_image_resources(
+                &target,
+                &sender.shared_files(),
+                sender.dumpable_state(),
+                sender.pidfd_namespace_source(),
+                mm.transfer_target(),
+            );
+            let meta = ProcessInfo {
+                credentials: target,
+                ..Default::default()
+            };
+            let allowed = bits & 2 == 0;
+            assert_eq!(caller.can_read_proc_task(false, &meta), allowed);
+            assert_eq!(
+                state.check_proc_memory(&caller, false, &mm.memory_report(), false),
+                if allowed { Ok(()) } else { Err(Errno(13)) }
+            );
+            for result in [
+                state.check_trace_attach(&caller, false),
+                state
+                    .receive_pidfd_file(&caller, false, fd, &receiver.shared_files(), false)
+                    .map(drop),
+                state
+                    .admit_process_memory(&caller, &mm.memory_report(), false)
+                    .map(drop),
+            ] {
+                assert_eq!(
+                    result,
+                    if allowed { Ok(()) } else { Err(Errno(1)) },
+                    "bits={bits}"
+                );
+            }
+            assert!(caller.can_read_proc_task(true, &meta));
+            assert!(state
+                .check_proc_memory(&caller, true, &mm.memory_report(), false)
+                .is_ok());
+        }
+    }
+    #[test]
     fn enforcing_a_ruleset_snapshots_rules_and_open_file_authority() {
         let mut vfs = Vfs::default();
         let old = vfs.open_at(AT_FDCWD, b"/file", O_CREAT | 2, 0o600).unwrap();
