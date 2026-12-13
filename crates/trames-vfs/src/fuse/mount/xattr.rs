@@ -183,8 +183,7 @@ impl Xattr {
             return Err(Errno(5));
         }
         if self.flavor == Flavor::Capabilities && !bytes.is_empty() {
-            bytes =
-                file_caps::FileCaps::decode(&bytes, &self.fs.namespace)?.encode(&self.reader)?;
+            bytes = file_caps::FileCaps::parse(&bytes, &self.fs.namespace)?.encode(&self.reader)?;
         }
         if self.opcode == 23 {
             let mut rest = bytes.as_slice();

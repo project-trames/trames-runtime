@@ -10,7 +10,8 @@ mod console;
 #[cfg(unix)]
 pub use console::NativeConsole;
 pub use console::{CapturedBytes, CapturedConsole, ConsoleCallbacks, ConsoleIo, ConsoleStream};
-pub mod capabilities;
+pub use task_credentials::capabilities;
+pub use trames_kernel_files::credentials as task_credentials;
 mod cgroup;
 pub use cgroup::{
     CgroupBirth, CgroupDestination, CgroupResourceContext, CgroupResourceScope, CgroupTask,

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux task capabilities in the guest's initial user namespace.
 //! These masks never confer authority over host objects or credentials.
-use crate::{Errno, Result};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use super::{FileCaps, Result};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Monotonic task flag shared by retained views of the same original task.
 /// Task birth explicitly forks it; ordinary credential snapshots keep its identity.
@@ -24,12 +22,12 @@ impl NoNewPrivs {
 }
 impl PartialEq for NoNewPrivs {
     fn eq(&self, other: &Self) -> bool {
-        self.get() == other.get()
+        Arc::ptr_eq(&self.0, &other.0) || self.get() == other.get()
     }
 }
 impl Eq for NoNewPrivs {}
 
-pub use trames_kernel_files::permission::{CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID};
+pub use crate::permission::{CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID};
 pub const KILL: u32 = 5;
 pub const SETGID: u32 = 6;
 pub const SETUID: u32 = 7;
@@ -81,6 +79,14 @@ impl Default for Capabilities {
     }
 }
 impl Capabilities {
+    pub(super) fn reset_for_namespace(&mut self) {
+        self.effective = ALL;
+        self.permitted = ALL;
+        self.inheritable = 0;
+        self.bounding = ALL;
+        self.ambient = 0;
+        self.securebits = 0;
+    }
     pub fn for_uid(uid: u32) -> Self {
         Self {
             effective: if uid == 0 { ALL } else { 0 },
@@ -103,7 +109,7 @@ impl Capabilities {
             || inheritable & !(self.inheritable | self.bounding) != 0
             || (!self.has(SETPCAP) && inheritable & !(self.inheritable | self.permitted) != 0)
         {
-            return Err(Errno(1));
+            return Err(1);
         }
         self.effective = effective;
         self.permitted = permitted;
@@ -150,7 +156,7 @@ impl Capabilities {
         euid: u32,
         privileged: bool,
         no_new_privs: bool,
-        file: Option<crate::file_caps::FileCaps>,
+        file: Option<FileCaps>,
     ) {
         if privileged || file.is_some() {
             self.ambient = 0;
@@ -176,21 +182,21 @@ impl Capabilities {
         self.securebits &= !KEEP_CAPS;
     }
     pub fn prctl(&mut self, a: [u64; 6]) -> Result<u64> {
-        let cap_bit = |cap: u64| {
+        let cap_bit = |cap: u64| -> Result<u64> {
             if cap <= LAST as u64 {
                 Ok(1u64 << cap)
             } else {
-                Err(Errno(22))
+                Err(22)
             }
         };
         match a[0] {
             7 => Ok(u64::from(self.securebits & KEEP_CAPS != 0)),
             8 => {
                 if a[1] > 1 {
-                    return Err(Errno(22));
+                    return Err(22);
                 }
                 if self.securebits & (KEEP_CAPS << 1) != 0 {
-                    return Err(Errno(1));
+                    return Err(1);
                 }
                 self.securebits = (self.securebits & !KEEP_CAPS) | (a[1] as u32 * KEEP_CAPS);
                 Ok(0)
@@ -198,7 +204,7 @@ impl Capabilities {
             23 => Ok(u64::from(self.bounding & cap_bit(a[1])? != 0)),
             24 => {
                 if !self.has(SETPCAP) {
-                    return Err(Errno(1));
+                    return Err(1);
                 }
                 self.bounding &= !cap_bit(a[1])?;
                 Ok(0)
@@ -212,14 +218,14 @@ impl Capabilities {
                     || value & locks != locks
                     || (value ^ self.securebits) & (locks >> 1) != 0
                 {
-                    return Err(Errno(1));
+                    return Err(1);
                 }
                 self.securebits = value;
                 Ok(0)
             }
             38 | 39 => {
                 if a[2..5] != [0; 3] || a[1] != u64::from(a[0] == 38) {
-                    return Err(Errno(22));
+                    return Err(22);
                 }
                 if a[0] == 38 {
                     self.no_new_privs.set();
@@ -230,11 +236,11 @@ impl Capabilities {
             }
             47 => {
                 if a[3] != 0 || a[4] != 0 {
-                    return Err(Errno(22));
+                    return Err(22);
                 }
                 if a[1] == 4 {
                     if a[2] != 0 {
-                        return Err(Errno(22));
+                        return Err(22);
                     }
                     self.ambient = 0;
                     return Ok(0);
@@ -246,16 +252,16 @@ impl Capabilities {
                         if self.permitted & self.inheritable & bit == 0
                             || self.securebits & NO_AMBIENT_RAISE != 0
                         {
-                            return Err(Errno(1));
+                            return Err(1);
                         }
                         self.ambient |= bit;
                     }
                     3 => self.ambient &= !bit,
-                    _ => return Err(Errno(22)),
+                    _ => return Err(22),
                 }
                 Ok(0)
             }
-            _ => Err(Errno(22)),
+            _ => Err(22),
         }
     }
 }

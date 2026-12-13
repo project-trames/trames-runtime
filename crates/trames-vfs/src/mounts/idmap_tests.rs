@@ -236,6 +236,7 @@ fn idmapped_file_caps_use_projected_root_and_setter_ownership() {
         .borrow()
         .file_caps()
         .unwrap()
+        .0
         .applies(&v.credentials.user_namespace));
     caps[20..].copy_from_slice(&5000u32.to_le_bytes());
     assert_eq!(

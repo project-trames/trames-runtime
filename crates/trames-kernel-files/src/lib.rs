@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod acl;
+pub mod credentials;
 pub mod io;
 pub mod locks;
 mod numbers;

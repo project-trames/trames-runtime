@@ -6,6 +6,7 @@
 extern crate alloc;
 pub mod clock;
 pub use trames_kernel_files as files;
+pub use trames_kernel_files::credentials;
 pub mod futex;
 pub mod identity;
 pub mod lifecycle;

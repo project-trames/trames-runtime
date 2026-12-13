@@ -262,11 +262,7 @@ impl Dumpable {
 /// change only the task's monotonic NNP flag, without re-looking-up the file.
 pub struct ExecCredentials {
     original: Credentials,
-    uid: u32,
-    gid: u32,
-    mode: u32,
-    file_caps: Option<file_caps::FileCaps>,
-    nosuid: bool,
+    executable: task_credentials::Executable,
     readable: bool,
     mm_namespace: UserNamespace,
 }
@@ -308,70 +304,72 @@ impl ExecCredentials {
         externally_shared_fs: bool,
         traced: bool,
     ) -> bool {
-        let no_new_privs = self.no_new_privs() || traced;
-        let old_permitted = self.original.caps.permitted;
         let mut c = self.original.clone();
-        if !self.nosuid && !no_new_privs {
-            if self.mode & 0o4000 != 0 && c.user_namespace.from_global(false, self.uid).is_some() {
-                c.euid = self.uid;
-            }
-            if self.mode & 0o2010 == 0o2010
-                && c.user_namespace.from_global(true, self.gid).is_some()
-            {
-                c.egid = self.gid;
-            }
-        }
-        c.caps.exec_with_nnp(
-            c.privilege_uid(c.uid),
-            c.privilege_uid(c.euid),
-            c.uid != c.euid || c.gid != c.egid,
-            no_new_privs || externally_shared_fs,
-            self.file_caps,
-        );
-        // Preserve the established pre-existing effective-ID downgrade rule.
-        if (no_new_privs
-            || externally_shared_fs && !self.original.has_local_cap(capabilities::SETUID))
-            && (c.uid != c.euid || c.gid != c.egid)
-        {
-            c.euid = c.uid;
-            c.egid = c.gid;
-        }
-        c.file_secure_exec = c.privilege_uid(c.euid) != 0
-            && self.file_caps.is_some()
-            && (self.file_caps.is_some_and(|f| f.effective)
-                || c.caps.permitted & !c.caps.ambient != 0);
+        let outcome =
+            self.executable
+                .apply(&mut c.identity, self.readable, externally_shared_fs, traced);
         view.dumpable = view.dumpable.in_namespace(self.mm_namespace.clone());
-        view.dumpable.set(
-            self.readable
-                && c.uid == c.euid
-                && c.gid == c.egid
-                && c.caps.permitted & !old_permitted == 0,
-        );
-        c.fsuid = c.euid;
-        c.fsgid = c.egid;
-        c.suid = c.euid;
-        c.sgid = c.egid;
+        view.dumpable.set(outcome.dumpable);
         c.renew_open_identity();
         view.credentials = c;
-        no_new_privs
+        outcome.restricted
     }
 }
+
+impl task_credentials::Namespace for UserNamespace {
+    fn is_initial(&self) -> bool {
+        self.is_initial()
+    }
+    fn global(&self, group: bool, id: u32) -> Option<u32> {
+        self.to_global(group, id)
+    }
+    fn local(&self, group: bool, id: u32) -> Option<u32> {
+        self.from_global(group, id)
+    }
+    fn visible(&self, group: bool, id: u32) -> u32 {
+        self.visible(group, id)
+    }
+    fn may_setgroups(&self) -> bool {
+        self.may_setgroups()
+    }
+    fn root_applies(&self, root: u32) -> bool {
+        let mut current = Some(self.clone());
+        while let Some(level) = current {
+            if level.to_global(false, 0) == Some(root) {
+                return true;
+            }
+            current = level.parent();
+        }
+        false
+    }
+}
+
+impl task_credentials::Dumpable for Dumpable {
+    fn get(&self) -> bool {
+        self.get()
+    }
+    fn set(&self, value: bool) {
+        self.set(value)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
-    file_secure_exec: bool,
+    identity: task_credentials::Identity<UserNamespace>,
     open_identity: u64,
     pub landlock: landlock::Domain,
-    pub user_namespace: UserNamespace,
-    pub uid: u32,
-    pub euid: u32,
-    pub suid: u32,
-    pub gid: u32,
-    pub egid: u32,
-    pub sgid: u32,
-    pub fsuid: u32,
-    pub fsgid: u32,
-    pub groups: Vec<u32>,
-    pub caps: capabilities::Capabilities,
+}
+
+impl core::ops::Deref for Credentials {
+    type Target = task_credentials::Identity<UserNamespace>;
+    fn deref(&self) -> &Self::Target {
+        &self.identity
+    }
+}
+impl core::ops::DerefMut for Credentials {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.identity
+    }
 }
 impl Errno {
     pub(super) fn chown(error: dac::ChownError) -> Self {
@@ -387,10 +385,10 @@ impl dac::Subject for Credentials {
         self.fsuid
     }
     fn in_group(&self, gid: u32) -> bool {
-        self.in_group(gid)
+        self.identity.in_group(gid)
     }
     fn inode_cap(&self, cap: u32, uid: u32, gid: u32) -> bool {
-        self.inode_cap(cap, uid, gid)
+        self.identity.inode_cap(cap, uid, gid)
     }
 }
 impl Credentials {
@@ -400,12 +398,6 @@ impl Credentials {
     }
     pub(super) fn open_identity(&self) -> (u64, UserNamespace) {
         (self.open_identity, self.user_namespace.clone())
-    }
-    pub fn secure_exec(&self) -> bool {
-        self.file_secure_exec || self.uid != self.euid || self.gid != self.egid
-    }
-    pub fn fs_identity(&self) -> [u32; 4] {
-        [self.euid, self.egid, self.fsuid, self.fsgid]
     }
     pub(super) fn allows_mode(
         &self,
@@ -475,189 +467,33 @@ impl Credentials {
     }
     pub fn user(uid: u32, gid: u32) -> Self {
         let mut credentials = Self {
-            file_secure_exec: false,
             open_identity: 0,
             landlock: Default::default(),
-            user_namespace: UserNamespace::default(),
-            uid,
-            euid: uid,
-            suid: uid,
-            gid,
-            egid: gid,
-            sgid: gid,
-            fsuid: uid,
-            fsgid: gid,
-            groups: Vec::new(),
-            caps: capabilities::Capabilities::for_uid(uid),
+            identity: task_credentials::Identity::user(UserNamespace::default(), uid, gid),
         };
         credentials.renew_open_identity();
         credentials
     }
-    pub fn has_cap(&self, cap: u32) -> bool {
-        self.user_namespace.is_initial() && self.caps.has(cap)
-    }
-    pub fn has_local_cap(&self, cap: u32) -> bool {
-        self.caps.has(cap)
-    }
     pub fn has_ns_cap(&self, namespace: &UserNamespace, cap: u32) -> bool {
         namespace.capable(self, cap)
     }
-    // Capability rules compare mapped IDs. The configurable display value for
-    // an unmapped UID can itself be zero.
-    fn privilege_uid(&self, id: u32) -> u32 {
-        self.user_namespace
-            .from_global(false, id)
-            .unwrap_or(u32::MAX)
-    }
-    pub fn local_id(&self, group: bool, id: u32) -> u32 {
-        self.user_namespace.visible(group, id)
-    }
     pub fn mapped_id(&self, group: bool, id: u32) -> Result<u32> {
-        self.user_namespace.to_global(group, id).ok_or(Errno(22))
+        self.identity.mapped_id(group, id).map_err(Errno)
     }
     pub fn enter_user_namespace(&mut self, namespace: UserNamespace) {
-        let nnp = self.caps.no_new_privs.clone();
-        self.user_namespace = namespace;
-        self.caps = capabilities::Capabilities::default();
-        self.caps.no_new_privs = nnp;
+        self.identity.enter_namespace(namespace);
         self.renew_open_identity();
     }
-    pub fn inode_cap(&self, cap: u32, uid: u32, gid: u32) -> bool {
-        uid != u32::MAX
-            && (cap == capabilities::FOWNER || gid != u32::MAX)
-            && self.has_local_cap(cap)
-            && (self.user_namespace.is_initial()
-                || self.user_namespace.from_global(false, uid).is_some()
-                    && (cap == capabilities::FOWNER
-                        || self.user_namespace.from_global(true, gid).is_some()))
-    }
-    pub fn in_group(&self, gid: u32) -> bool {
-        self.fsgid == gid || self.groups.contains(&gid)
-    }
     pub fn set_res_ids(&mut self, group: bool, values: [u32; 3]) -> Result<()> {
-        let current = if group {
-            [self.gid, self.egid, self.sgid]
-        } else {
-            [self.uid, self.euid, self.suid]
-        };
-        let fs = if group { self.fsgid } else { self.fsuid };
-        if values
-            .iter()
-            .zip(current)
-            .enumerate()
-            .all(|(i, (new, old))| *new == u32::MAX || *new == old && (i != 1 || *new == fs))
-        {
-            return Ok(());
-        }
-        if !self.has_local_cap(if group {
-            capabilities::SETGID
-        } else {
-            capabilities::SETUID
-        }) && values
-            .iter()
-            .any(|v| *v != u32::MAX && !current.contains(v))
-        {
-            return Err(Errno(1));
-        }
-        let mut next = current;
-        for i in 0..3 {
-            if values[i] != u32::MAX {
-                next[i] = values[i];
-            }
-        }
-        if group {
-            [self.gid, self.egid, self.sgid] = next;
-            self.fsgid = self.egid;
-        } else {
-            self.caps.uids_changed(
-                current.map(|id| self.privilege_uid(id)),
-                next.map(|id| self.privilege_uid(id)),
-            );
-            [self.uid, self.euid, self.suid] = next;
-            self.fsuid = self.euid;
-        }
-        Ok(())
+        self.identity.set_res_ids(group, values).map_err(Errno)
     }
     pub fn set_id(&mut self, group: bool, value: u32) -> Result<()> {
-        if value == u32::MAX {
-            return Err(Errno(22));
-        }
-        if self.has_local_cap(if group {
-            capabilities::SETGID
-        } else {
-            capabilities::SETUID
-        }) {
-            self.set_res_ids(group, [value; 3])
-        } else {
-            let allowed = if group {
-                [self.gid, self.sgid]
-            } else {
-                [self.uid, self.suid]
-            };
-            if !allowed.contains(&value) {
-                return Err(Errno(1));
-            }
-            self.set_res_ids(group, [u32::MAX, value, u32::MAX])
-        }
+        self.identity.set_id(group, value).map_err(Errno)
     }
     pub fn set_re_ids(&mut self, group: bool, real: u32, effective: u32) -> Result<()> {
-        let ids = if group {
-            [self.gid, self.egid, self.sgid]
-        } else {
-            [self.uid, self.euid, self.suid]
-        };
-        if !self.has_local_cap(if group {
-            capabilities::SETGID
-        } else {
-            capabilities::SETUID
-        }) && (real != u32::MAX && !ids[..2].contains(&real)
-            || effective != u32::MAX && !ids.contains(&effective))
-        {
-            return Err(Errno(1));
-        }
-        let next = if effective == u32::MAX {
-            ids[1]
-        } else {
-            effective
-        };
-        let saved = if real != u32::MAX || effective != u32::MAX && effective != ids[0] {
-            next
-        } else {
-            u32::MAX
-        };
-        self.set_res_ids(group, [real, effective, saved])?;
-        // Unlike the setres* no-op rule, setre* always resets the filesystem ID.
-        if group {
-            self.fsgid = self.egid;
-        } else {
-            self.fsuid = self.euid;
-        }
-        Ok(())
-    }
-    pub fn set_fs_id(&mut self, group: bool, value: u32) -> u32 {
-        let old = if group { self.fsgid } else { self.fsuid };
-        let ids = if group {
-            [self.gid, self.egid, self.sgid, old]
-        } else {
-            [self.uid, self.euid, self.suid, old]
-        };
-        if value != u32::MAX
-            && (ids.contains(&value)
-                || self.has_local_cap(if group {
-                    capabilities::SETGID
-                } else {
-                    capabilities::SETUID
-                }))
-        {
-            if group {
-                self.fsgid = value;
-            } else {
-                self.caps
-                    .fsuid_changed(self.privilege_uid(old), self.privilege_uid(value));
-                self.fsuid = value;
-            }
-        }
-        old
+        self.identity
+            .set_re_ids(group, real, effective)
+            .map_err(Errno)
     }
 }
 impl Vfs {
@@ -733,8 +569,7 @@ impl Vfs {
         self.dumpable = self.dumpable.fork();
     }
     pub fn fs_identity(&self) -> [u32; 4] {
-        let c = &self.credentials;
-        [c.euid, c.egid, c.fsuid, c.fsgid]
+        self.credentials.fs_identity()
     }
     pub fn reset_dumpable_after_ids(&self, old: [u32; 4]) {
         if self.fs_identity() != old {
@@ -818,19 +653,17 @@ impl Vfs {
         } else {
             node.file_caps()
                 .and_then(|caps| caps.mapped(ids))
-                .filter(|caps| caps.applies(&self.credentials.user_namespace))
+                .map(|caps| caps.0)
         };
-        if let Some(file) = file_caps {
-            let caps = &self.credentials.caps;
-            if file.effective
-                && file.permitted
-                    & capabilities::ALL
-                    & !(caps.bounding | (caps.inheritable & file.inheritable))
-                    != 0
-            {
-                return Err(Errno(1));
-            }
-        }
+        let executable = task_credentials::Executable::accept(
+            &self.credentials,
+            uid,
+            gid,
+            node.file_metadata().mode,
+            nosuid,
+            file_caps,
+        )
+        .map_err(Errno)?;
         let readable = self.credentials.allows_mapped(&node, 4, ids);
         let mut mm_namespace = self.credentials.user_namespace.clone();
         if !readable {
@@ -840,11 +673,7 @@ impl Vfs {
             original: self.credentials.clone(),
             readable,
             mm_namespace,
-            uid,
-            gid,
-            mode: node.file_metadata().mode,
-            file_caps,
-            nosuid,
+            executable,
         })
     }
     pub fn apply_exec_file_credentials(&mut self, file: &ExecutableFile) -> Result<()> {
@@ -879,16 +708,7 @@ impl Vfs {
         // systemd console) do not lose their source while checking existence.
         view.terminal_task = self.terminal_task.clone();
         if !effective {
-            view.credentials.fsuid = self.credentials.uid;
-            view.credentials.fsgid = self.credentials.gid;
-            if self.credentials.caps.securebits & capabilities::NO_SETUID_FIXUP == 0 {
-                view.credentials.caps.effective =
-                    if self.credentials.privilege_uid(self.credentials.uid) == 0 {
-                        self.credentials.caps.permitted
-                    } else {
-                        0
-                    };
-            }
+            view.credentials.use_real_ids();
         }
         if empty && path.is_empty() {
             if dirfd == AT_FDCWD {
