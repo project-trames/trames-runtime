@@ -3,6 +3,7 @@
 //! and memory access. Only the selected guest ABI supplies the audit identity.
 use crate::files::Errno;
 use alloc::{vec, vec::Vec};
+pub mod control;
 mod policy;
 pub use policy::{Published, Version};
 

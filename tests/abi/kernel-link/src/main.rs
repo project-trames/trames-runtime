@@ -753,6 +753,68 @@ fn syscall_policy() -> Result<(), u32> {
     if child.current().evaluate(99, 0x4004, [0; 6]) != verdict {
         return Err(193);
     }
+    use trames_kernel::seccomp::control::{prepare, Member, Request};
+    struct Task(Published, Arc<AtomicUsize>);
+    impl Member for Task {
+        type Task = Arc<AtomicUsize>;
+        fn policy(&self) -> &Published {
+            &self.0
+        }
+        fn live_task(&self) -> Option<Self::Task> {
+            Some(self.1.clone())
+        }
+        fn set_no_new_privs(task: &Self::Task) {
+            task.store(1, Relaxed);
+        }
+        fn refresh(self: &Arc<Self>, task: &Self::Task) {
+            assert_eq!(task.load(Relaxed), 1);
+            assert_eq!(self.0.current().count(), 2);
+            task.store(2, Relaxed);
+        }
+    }
+    let peer = Arc::new(Task(
+        Published::new(child.current().clone()),
+        Arc::default(),
+    ));
+    let owner = Arc::new(Task(child, Arc::default()));
+    let mut members = alloc::vec![Arc::downgrade(&owner), Arc::downgrade(&peer)];
+    let mut reads = 0;
+    let request = prepare(
+        277,
+        [1, 1, 0x1000, 0, 0, 0],
+        &owner.0,
+        || true,
+        || unreachable!(),
+        |address, bytes| {
+            reads += 1;
+            match address {
+                0x1000 => {
+                    bytes[0] = 1;
+                    bytes[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+                }
+                0x2000 => {
+                    bytes[0] = 6;
+                    bytes[4..].copy_from_slice(&black_box(0x50007u32).to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| e.0)?;
+    let Request::Install(change) = request else {
+        return Err(194);
+    };
+    if change
+        .commit(&owner, &mut members, |_| unreachable!())
+        .map_err(|e| e.0)?
+        .is_some()
+        || reads != 2
+        || peer.1.load(Relaxed) != 2
+        || peer.0.current().evaluate(99, 0x4004, [0; 6]).data() != 7
+    {
+        return Err(195);
+    }
     Ok(())
 }
 

@@ -4,9 +4,9 @@
 use super::*;
 use std::sync::Arc;
 
-use trames_kernel::seccomp::{Filter, Published, Verdict, Version};
 #[cfg(all(test, trames_interpreter_conformance))]
-use trames_kernel::seccomp::{Instruction, ALLOW, ARCH, KILL_PROCESS, LOG};
+use trames_kernel::seccomp::{Filter, Instruction, ALLOW, ARCH, KILL_PROCESS, LOG};
+use trames_kernel::seccomp::{Published, Verdict, Version};
 
 /// Original per-task policy. Readers retain this allocation and dereference an
 /// immutable published version; installing a filter never locks syscall entry.
@@ -234,6 +234,7 @@ impl Seccomp {
     pub fn count(&self) -> usize {
         self.version().count()
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     fn ancestor_of(&self, other: &Self) -> bool {
         self.version().ancestor_of(other.version())
     }
@@ -267,21 +268,30 @@ impl Seccomp {
         version.evaluate(number, pc, args)
     }
 }
-/// All supported policy controls run on the calling executor.
-pub(crate) fn local_entry(number: u32, a: [u64; 6]) -> bool {
-    number == 277 || number == 167 && matches!(a[0] as u32, 21 | 22)
-}
+pub(crate) use trames_kernel::seccomp::control::local_entry;
+use trames_kernel::seccomp::control::{self, Change, Member, Request};
 pub(crate) enum Attempt {
     Complete(Result<u64, Errno>),
     Waiting(Box<Install>),
 }
-enum Change {
-    Strict,
-    Filter {
-        filter: Arc<Filter>,
-        sync: bool,
-        no_new_privs: bool,
-    },
+impl Member for Policy {
+    type Task = Arc<trames_kernel::signal::IoTask>;
+    fn policy(&self) -> &Published {
+        &self.published
+    }
+    fn live_task(&self) -> Option<Self::Task> {
+        self.binding
+            .get()?
+            .task
+            .upgrade()
+            .filter(|task| task.live())
+    }
+    fn set_no_new_privs(task: &Self::Task) {
+        task.credentials().read().caps.no_new_privs.set();
+    }
+    fn refresh(self: &Arc<Self>, task: &Self::Task) {
+        task.proc_view.bind_seccomp(self.clone());
+    }
 }
 /// Guest bytes and caller authority are accepted once before waiting. A retry
 /// never reads an overwritten fprog, re-evaluates BPF or resolves a reused PID.
@@ -321,49 +331,15 @@ impl trames_kernel::sync::operation::Work for Install {
 }
 impl Install {
     fn commit(&mut self, members: &mut Vec<std::sync::Weak<Policy>>) -> Result<u64, Errno> {
-        match &self.change {
-            Change::Strict => self.policy.original.published.set_strict()?,
-            Change::Filter {
-                filter,
-                sync,
-                no_new_privs,
-            } => {
-                self.policy.version().check_append(filter)?;
-                let mut peers = Vec::new();
-                if *sync {
-                    members.retain(|p| p.strong_count() != 0);
-                    for original in members.iter().filter_map(std::sync::Weak::upgrade) {
-                        if Arc::ptr_eq(&original, &self.policy.original) {
-                            continue;
-                        }
-                        let Some(binding) = original.binding.get() else {
-                            continue;
-                        };
-                        let Some(task) = binding.task.upgrade().filter(|t| t.live()) else {
-                            continue;
-                        };
-                        let mut peer = self.policy.uncaptured();
-                        peer.original = original.clone();
-                        if !peer.ancestor_of(&self.policy) {
-                            return Ok(self
-                                .namespace
-                                .local(binding.pid.load(std::sync::atomic::Ordering::Relaxed))
-                                as u64);
-                        }
-                        peers.push((peer, task));
-                    }
-                }
-                self.policy.original.published.install(filter)?;
-                for (peer, task) in peers {
-                    // Publish the monotonic flag before the filter release so
-                    // a task observing the new policy also observes its NNP.
-                    if *no_new_privs {
-                        task.credentials().read().caps.no_new_privs.set();
-                    }
-                    peer.replace(&self.policy);
-                    peer.publish_status(&task.proc_view);
-                }
-            }
+        let result = self
+            .change
+            .commit(&self.policy.original, members, |member| {
+                let binding = member.binding.get().expect("live seccomp member");
+                self.namespace
+                    .local(binding.pid.load(std::sync::atomic::Ordering::Relaxed))
+            })?;
+        if let Some(pid) = result {
+            return Ok(pid as u64);
         }
         if let Some(task) = self
             .policy
@@ -387,62 +363,24 @@ impl Seccomp {
         namespace: trames_vfs::PidNamespace,
     ) -> Result<Result<u64, Install>, Errno> {
         let policy = self.uncaptured();
-        let a = if number == 167 {
-            match a[0] {
-                21 => return Ok(Ok(policy.mode() as u64)),
-                22 => match a[1] {
-                    1 => [0; 6],
-                    2 => [1, 0, a[2], 0, 0, 0],
-                    _ => return Err(Errno(22)),
-                },
-                _ => return Err(Errno(22)),
-            }
-        } else {
-            a
-        };
-        let change = match a[0] {
-            0 => {
-                if a[1] != 0 || a[2] != 0 {
-                    return Err(Errno(22));
-                }
-                Change::Strict
-            }
-            1 => {
-                if a[1] & !1 != 0 || policy.mode() == 1 {
-                    return Err(Errno(22));
-                }
-                let no_new_privs = credentials.caps.no_new_privs.get();
-                if !no_new_privs && !credentials.has_local_cap(capabilities::SYS_ADMIN) {
-                    return Err(Errno(13));
-                }
-                Change::Filter {
-                    filter: Arc::new(Filter::load(a[2], |address, bytes| {
-                        Linux::check(memory, address, bytes.len(), Access::Read)?;
-                        memory.read(address, bytes).map_err(|_| Errno(14))
-                    })?),
-                    sync: a[1] & 1 != 0,
-                    no_new_privs,
-                }
-            }
-            2 => {
-                if a[1] != 0 {
-                    return Err(Errno(22));
-                }
-                Linux::check(memory, a[2], 4, Access::Read)?;
-                let action = u32::from_le_bytes(memory.read_array(a[2]).map_err(|_| Errno(14))?);
-                return if trames_kernel::seccomp::supports(action) {
-                    Ok(Ok(0))
-                } else {
-                    Err(Errno(95))
-                };
-            }
-            _ => return Err(Errno(22)),
-        };
-        Ok(Err(Install {
-            policy,
-            change,
-            namespace,
-        }))
+        match control::prepare(
+            number,
+            a,
+            &policy.original.published,
+            || credentials.caps.no_new_privs.get(),
+            || credentials.has_local_cap(capabilities::SYS_ADMIN),
+            |address, bytes| {
+                Linux::check(memory, address, bytes.len(), Access::Read)?;
+                memory.read(address, bytes).map_err(|_| Errno(14))
+            },
+        )? {
+            Request::Complete(value) => Ok(Ok(value)),
+            Request::Install(change) => Ok(Err(Install {
+                policy,
+                change,
+                namespace,
+            })),
+        }
     }
     pub(crate) fn start(
         &self,
