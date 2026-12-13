@@ -159,8 +159,14 @@ fn script_and_dynamic_loader_waits_keep_original_files_arguments_and_io_owner() 
     pending.resume(&held);
     let (accepted, result) = receive.try_recv().unwrap();
     assert!(Arc::ptr_eq(&result, &pending));
+    drop(subscriptions);
+    signal.reset();
+    let retry = pending.subscribe(&signal);
+    assert!(!signal.ready());
     result.complete(accepted.load());
+    assert!(signal.ready(), "new loader dependency must wake the waiter");
     assert!(!pending.ready());
+    drop(retry);
     assert_eq!(stats(&mut p.linux.vfs, "rios="), 2);
     assert_eq!(
         stats(&mut p.linux.vfs, "rbytes="),
@@ -181,8 +187,15 @@ fn script_and_dynamic_loader_waits_keep_original_files_arguments_and_io_owner() 
     );
     pending.resume(&held);
     let (accepted, result) = receive.try_recv().unwrap();
+    signal.reset();
+    let final_wait = pending.subscribe(&signal);
     result.complete(accepted.load());
+    assert!(signal.ready());
     assert!(pending.ready());
+    drop(final_wait);
+    signal.reset();
+    assert!(pending.subscribe(&signal).is_empty());
+    assert!(!signal.ready());
     let image = pending.take().unwrap().unwrap();
     assert_eq!(
         image.linux.arguments,

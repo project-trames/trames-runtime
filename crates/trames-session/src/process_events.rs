@@ -469,7 +469,7 @@ impl<C: Cpu> Kernel<C> {
         }
 
         if let State::Completion(release) = &p.state {
-            if release.finished() && !p.signals.io.trace_stopped() {
+            if release.resumable(|| p.signals.io.trace_stopped()) {
                 if p.signals
                     .io
                     .trace_vfork_done(release, || p.cpu.architectural_state())

@@ -1887,7 +1887,7 @@ impl<C: Cpu> Preparation<C> {
         signal: &Arc<trames_shared::IoSignal>,
     ) -> Vec<trames_shared::IoSubscription> {
         match self {
-            Self::PeerExit(_, hold) => vec![hold.acknowledgement.subscribe(signal)],
+            Self::PeerExit(_, hold) => hold.acknowledgement.listen(signal).into_iter().collect(),
             Self::Disk(pending) => pending.subscribe(signal),
             Self::Error(_) => unreachable!("inline errors never wait"),
         }
@@ -1896,29 +1896,27 @@ impl<C: Cpu> Preparation<C> {
 pub(crate) struct Pending<C: Cpu> {
     result: std::sync::Mutex<Option<Result<Image<C>, ImageError>>>,
     waiting: std::sync::Mutex<Option<Box<Retry>>>,
-    ready: std::sync::atomic::AtomicBool,
-    readiness: Arc<trames_shared::Readiness>,
+    completion: trames_kernel::completion::Completion,
 }
 impl<C: Cpu> Pending<C> {
     pub(super) fn new() -> Self {
         Self {
             result: Default::default(),
             waiting: Default::default(),
-            ready: Default::default(),
-            readiness: Arc::default(),
+            completion: Default::default(),
         }
     }
     pub(crate) fn complete(&self, result: Result<Image<C>, ImageError>) {
         match result {
-            Err(ImageError::Pending(retry)) => *self.waiting.lock().unwrap() = Some(retry),
+            Err(ImageError::Pending(retry)) => {
+                *self.waiting.lock().unwrap() = Some(retry);
+                self.completion.retry_available();
+            }
             result => {
                 *self.result.lock().unwrap() = Some(result);
-                self.ready.store(true, std::sync::atomic::Ordering::Release);
+                self.completion.finish();
             }
         }
-        // Readiness is checked through the atomic flag, after registering the
-        // subscription. Pair its arm RMW even when completion wins that race.
-        self.readiness.notify_atomic();
     }
     fn resume(self: &Arc<Self>, executor: &dyn Executor<C>) {
         let retry = {
@@ -1936,7 +1934,7 @@ impl<C: Cpu> Pending<C> {
         }
     }
     pub(super) fn ready(&self) -> bool {
-        self.ready.load(std::sync::atomic::Ordering::Acquire)
+        self.completion.finished()
     }
     fn take(&self) -> Option<Result<Image<C>, ImageError>> {
         self.result.lock().unwrap().take()
@@ -1945,7 +1943,10 @@ impl<C: Cpu> Pending<C> {
         &self,
         signal: &Arc<trames_shared::IoSignal>,
     ) -> Vec<trames_shared::IoSubscription> {
-        let mut subscriptions = vec![self.readiness.subscribe(signal)];
+        let Some(done) = self.completion.listen(signal) else {
+            return Vec::new();
+        };
+        let mut subscriptions = vec![done];
         let wait = self
             .waiting
             .lock()

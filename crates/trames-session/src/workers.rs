@@ -711,7 +711,7 @@ impl<C: Cpu> Starter<C> {
                                     continue;
                                 }
                                 if let Some(crate::run_queue::WaitState::Completion(wait)) = &job.waiting {
-                                    if wait.release.finished() && !snapshot.io_signals.trace_stopped() {
+                                    if wait.release.resumable(|| snapshot.io_signals.trace_stopped()) {
                                         let stopped = snapshot.io_signals.trace_vfork_done(&wait.release, || execution_state(&mut work.cpu, &mut engine));
                                         // The tracer can switch to SYSCALL at VFORK_DONE even
                                         // when it ran through the clone entry with CONT.

@@ -2,8 +2,11 @@
 //! Sleepable mutex admission, independent of storage and executor. A queued
 //! operation owns a registration. It never owns a guard or a stack borrow.
 //! Lock order: one mutex queue, then at most one ticket link at a time.
-use super::{Lock, ShortLocks};
-use alloc::sync::{Arc, Weak};
+use super::{
+    queue::{List, Ticket},
+    Lock, ShortLocks,
+};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Target a single original operation (including its generation). The
@@ -25,18 +28,8 @@ pub struct Mutex<P: ShortLocks, W: Wake> {
     queue: P::Gate<Queue<P, W>>,
 }
 struct Queue<P: ShortLocks, W: Wake> {
-    front: Option<Arc<Ticket<P, W>>>,
-    back: Weak<Ticket<P, W>>,
+    waiting: List<P, W>,
     offered: Option<Arc<Ticket<P, W>>>,
-}
-struct Ticket<P: ShortLocks, W: Wake> {
-    target: W,
-    links: P::Gate<Links<P, W>>,
-}
-struct Links<P: ShortLocks, W: Wake> {
-    prev: Weak<Ticket<P, W>>,
-    next: Option<Arc<Ticket<P, W>>>,
-    parked: bool,
 }
 
 /// Unique owner of a queued or offered acquisition. Drop cancels, including
@@ -53,56 +46,23 @@ impl<P: ShortLocks, W: Wake> Default for Mutex<P, W> {
         Self {
             state: AtomicU8::new(FREE),
             queue: P::Gate::from(Queue {
-                front: None,
-                back: Weak::new(),
+                waiting: List::default(),
                 offered: None,
             }),
         }
     }
 }
 impl<P: ShortLocks, W: Wake> Queue<P, W> {
-    fn push(&mut self, ticket: &Arc<Ticket<P, W>>) {
-        if let Some(last) = self.back.upgrade() {
-            ticket.links.guard().prev = self.back.clone();
-            last.links.guard().next = Some(ticket.clone());
-        } else {
-            self.front = Some(ticket.clone());
-        }
-        self.back = Arc::downgrade(ticket);
-    }
-    // The caller retains the removed node until after the queue gate drops.
-    fn unlink(&mut self, ticket: &Arc<Ticket<P, W>>) -> bool {
-        let (prev, next, parked) = {
-            let mut links = ticket.links.guard();
-            (
-                core::mem::take(&mut links.prev),
-                links.next.take(),
-                links.parked,
-            )
-        };
-        if let Some(next) = &next {
-            next.links.guard().prev = prev.clone();
-        } else {
-            self.back = prev.clone();
-        }
-        if let Some(prev) = prev.upgrade() {
-            prev.links.guard().next = next;
-        } else {
-            self.front = next;
-        }
-        parked
-    }
     fn selected(&self, ticket: &Arc<Ticket<P, W>>) -> bool {
         self.offered
             .as_ref()
             .is_some_and(|w| Arc::ptr_eq(w, ticket))
     }
     fn offer(&mut self, state: &AtomicU8) -> Option<Arc<Ticket<P, W>>> {
-        let Some(ticket) = self.front.clone() else {
+        let Some((ticket, parked)) = self.waiting.pop() else {
             state.store(FREE, Ordering::Release);
             return None;
         };
-        let parked = self.unlink(&ticket);
         self.offered = Some(ticket.clone());
         parked.then_some(ticket)
     }
@@ -140,19 +100,12 @@ impl<P: ShortLocks, W: Wake> Mutex<P, W> {
             .compare_exchange(FREE, HELD, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            let ticket = Arc::new(Ticket {
-                target: target(),
-                links: P::Gate::from(Links {
-                    prev: Weak::new(),
-                    next: None,
-                    parked: false,
-                }),
-            });
+            let ticket = Ticket::new(target());
             let mut queue = self.queue.guard();
             // Serialize publication with release. Seeing FREE acquires the
             // previous owner's writes, otherwise release must visit the queue.
             if self.state.swap(CONTENDED, Ordering::Acquire) != FREE {
-                queue.push(&ticket);
+                queue.waiting.push(&ticket);
                 return Err(Waiting {
                     mutex: self.clone(),
                     ticket,
@@ -185,11 +138,7 @@ impl<P: ShortLocks, W: Wake> Waiting<P, W> {
     /// under scheduler protection against an immediate wake.
     pub fn commit_park(&self) -> Park {
         let queue = self.mutex.queue.guard();
-        if queue.selected(&self.ticket) {
-            return Park::Ready;
-        }
-        self.ticket.links.guard().parked = true;
-        Park::Sleep
+        queue.waiting.commit_park(&self.ticket)
     }
     /// Spurious wakes retain the exact same registration and queue position.
     /// An accepted handoff synchronizes through the queue gate, not a host
@@ -202,7 +151,7 @@ impl<P: ShortLocks, W: Wake> Waiting<P, W> {
                 return Err(self);
             }
             queue.offered = None;
-            if queue.front.is_none() {
+            if queue.waiting.is_empty() {
                 self.mutex.state.store(HELD, Ordering::Relaxed);
             }
             self.accepted = true;
@@ -222,7 +171,7 @@ impl<P: ShortLocks, W: Wake> Drop for Waiting<P, W> {
                 queue.offered = None;
                 queue.offer(&self.mutex.state)
             } else {
-                queue.unlink(&self.ticket);
+                queue.waiting.unlink(&self.ticket);
                 None
             }
         };

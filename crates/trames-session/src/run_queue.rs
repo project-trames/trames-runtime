@@ -191,8 +191,13 @@ impl CompletionWait {
     }
     pub fn bind(&self, task: &trames_kernel::signal::IoTask, signal: &Arc<trames_vfs::IoSignal>) {
         let mut subscriptions = task.subscribe(signal);
-        subscriptions.push(self.release.subscribe(signal));
+        let pending = self.release.listen(signal);
+        let ready = pending.is_none();
+        subscriptions.extend(pending);
         *self.subscriptions.lock().unwrap() = subscriptions;
+        if ready {
+            signal.notify();
+        }
     }
 }
 pub(super) struct ChildWait {
@@ -453,13 +458,17 @@ impl SignalWait {
         if let Some(fault) = &fault {
             subscriptions.extend(fault.wait.subscribe(signal));
         }
-        if let Some(completion) = &completion {
-            subscriptions.push(completion.subscribe(signal));
-        }
+        let completed = completion.is_some_and(|completion| {
+            if let Some(wait) = completion.listen(signal) {
+                subscriptions.push(wait);
+                false
+            } else {
+                true
+            }
+        });
         *self.subscriptions.lock().unwrap() = subscriptions;
         *self.wake.lock().unwrap() = Some(signal.clone());
-        let ready = fault.is_some_and(|fault| fault.wait.ready())
-            || completion.is_some_and(|completion| completion.finished());
+        let ready = completed || fault.is_some_and(|fault| fault.wait.ready());
         drop(slot);
         if ready {
             signal.notify();
@@ -1123,7 +1132,7 @@ impl<C: Cpu> Job<C> {
                     matches!(&self.waiting, Some(WaitState::Signal(wait)) if !wait.interruptible() && wait.ready(&snapshot.io_signals))
                         || matches!(&self.waiting, Some(WaitState::Child(wait)) if !wait.interruptible() && wait.ready(&snapshot.children, &snapshot.io_routes.namespace, snapshot.io_signals.group()))
                 })
-                || matches!(&self.waiting, Some(WaitState::Completion(wait)) if wait.release.finished() && !self.work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_stopped()))
+                || matches!(&self.waiting, Some(WaitState::Completion(wait)) if wait.release.resumable(||self.work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_stopped())))
                 || self.io.as_ref().is_some_and(|io| {
                     (io.number == 2 || io.interruptible_file_wait() == Some(false))
                         && io.signal.ready()

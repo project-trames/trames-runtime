@@ -1,31 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Completion of original task resource work, independent of PID/CPU custody.
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use trames_vfs::{IoSignal, IoSubscription};
+//! One-shot publication of task progress, independent of PID/CPU custody.
+//! A waiter owns its registration. No executor, stack borrow or lock guard
+//! is carried across suspension.
+use crate::sync::try_or_wait;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-pub struct Completion {
-    finished: AtomicBool,
-    ready: Arc<trames_shared::Readiness>,
-    vfork: Option<(u32, Option<trames_vfs::PidReference>)>,
+mod local;
+pub use local::{Local, Registration};
+#[cfg(feature = "hosted")]
+mod hosted;
+#[cfg(feature = "hosted")]
+pub use hosted::Completion;
+
+/// Registration must serialize with broadcast. Either the publisher sees
+/// the registration, or the retry observes publication (including on ARM).
+pub trait Events: Default {
+    type Target;
+    type Subscription;
+    fn register(&self, target: &Self::Target) -> Self::Subscription;
+    fn broadcast(&self);
 }
-impl Default for Completion {
+
+/// R keeps the original PID translation alive until the vfork waiter has
+/// consumed the release, even when SIGCHLD disposition causes auto-reap.
+pub struct CompletionFor<E: Events, R> {
+    finished: AtomicBool,
+    events: E,
+    vfork: Option<(u32, Option<R>)>,
+}
+impl<E: Events, R> Default for CompletionFor<E, R> {
     fn default() -> Self {
         Self {
             finished: AtomicBool::new(false),
-            ready: Default::default(),
+            events: E::default(),
             vfork: None,
         }
     }
 }
-impl Completion {
-    /// Keep the child's PID translation alive until the original waiter consumes
-    /// the mm release, including when an ignored SIGCHLD auto-reaps the child.
-    pub fn for_vfork(child: u32, namespace: &trames_vfs::PidNamespace) -> Self {
+impl<E: Events, R> CompletionFor<E, R> {
+    pub fn with_child(id: u32, reference: Option<R>) -> Self {
         Self {
-            vfork: Some((child, namespace.retain(child))),
+            vfork: Some((id, reference)),
             ..Self::default()
         }
     }
@@ -36,13 +51,27 @@ impl Completion {
         self.finished.load(Ordering::Acquire)
     }
     pub fn finish(&self) {
-        // Actual task synchronization: consumers observe the completed mm
-        // release or execution departure before continuing on their executor.
+        // Exactly one broadcast. Resumption acquires the completed mm
+        // release, image result, or execution departure through finished().
         if !self.finished.swap(true, Ordering::Release) {
-            self.ready.notify_atomic();
+            self.events.broadcast();
         }
     }
-    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.ready.subscribe(signal)
+    /// None means the operation has already completed. Do not park on it.
+    /// A pending registration must latch a wake until park is committed.
+    #[must_use]
+    pub fn listen(&self, target: &E::Target) -> Option<E::Subscription> {
+        try_or_wait(
+            || self.finished().then_some(()),
+            || self.events.register(target),
+        )
+        .err()
+    }
+    /// A trace stop defers consumption, never the original publication.
+    pub fn resumable(&self, trace_stopped: impl FnOnce() -> bool) -> bool {
+        self.finished() && !trace_stopped()
     }
 }
+
+#[cfg(test)]
+mod tests;

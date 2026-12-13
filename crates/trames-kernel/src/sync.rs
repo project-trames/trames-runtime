@@ -3,6 +3,7 @@
 //! No worker, host event, clock or hardware exit is required by this module.
 use core::ops::DerefMut;
 pub mod mutex;
+pub(crate) mod queue;
 
 /// Static interface for an existing critical section. This does not promise
 /// that its body is safe to run with local preemption disabled.

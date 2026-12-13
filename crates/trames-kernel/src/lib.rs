@@ -6,6 +6,7 @@
 extern crate alloc;
 pub mod clock;
 pub mod clone;
+pub mod completion;
 pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;
 pub mod futex;
@@ -27,8 +28,6 @@ pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::Sta
 // Still transitively dependent on VFS, Memory or host synchronization.
 #[cfg(feature = "hosted")]
 pub mod children;
-#[cfg(feature = "hosted")]
-pub mod completion;
 #[cfg(feature = "hosted")]
 pub mod family;
 #[cfg(feature = "hosted")]

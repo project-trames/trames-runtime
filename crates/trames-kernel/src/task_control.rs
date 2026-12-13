@@ -595,9 +595,13 @@ mod tests {
         });
         let erased: Arc<dyn trames_vfs::IoWake> = wake.clone();
         let signal = trames_vfs::IoSignal::new(7, Arc::downgrade(&erased));
-        let _subscription = wait.subscribe(&signal);
+        let _subscription = wait.listen(&signal).unwrap();
         drop(lease);
         assert!(wait.finished());
+        signal.reset();
+        assert!(wait.listen(&signal).is_none());
+        wait.finish();
+        assert!(!signal.ready());
         assert_eq!(wake.seen.load(Ordering::Relaxed), 1);
     }
 

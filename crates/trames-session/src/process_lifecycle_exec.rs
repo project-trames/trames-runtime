@@ -193,8 +193,8 @@ impl<C: Cpu> Lifecycle<C> {
                             )
                     }) {
                         let signal = trames_shared::IoSignal::new(pid, epoch.io_target.clone());
-                        let subscription = hold.acknowledgement.subscribe(&signal);
-                        if hold.acknowledgement.finished() {
+                        let subscription = hold.acknowledgement.listen(&signal);
+                        if subscription.is_none() {
                             signal.notify();
                         }
                         p.exec_pending = Some(exec::Preparation::PeerExit(Box::new(image), hold));
@@ -205,7 +205,7 @@ impl<C: Cpu> Lifecycle<C> {
                         job.waiting = Some(crate::run_queue::WaitState::Custody(Arc::new(
                             tasks::AdmissionWait {
                                 signal,
-                                subscriptions: vec![subscription],
+                                subscriptions: subscription.into_iter().collect(),
                             },
                         )));
                         control.finish(job.stop_hold());
