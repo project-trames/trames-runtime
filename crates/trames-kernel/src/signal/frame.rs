@@ -229,16 +229,10 @@ impl FrameState {
             return Err(Errno(14));
         }
         let old_alt = self.alt_stack;
-        let use_alt = action.flags & 0x08000000 != 0
-            && old_alt.flags & SS_DISABLE == 0
-            && !old_alt.on_stack(state.sp);
-        let top = if use_alt {
-            old_alt.sp.checked_add(old_alt.size).ok_or(Errno(14))?
-        } else {
-            state.sp
-        };
+        let stack = old_alt.frame(state.sp, action, 0).ok_or(Errno(14))?;
+        let top = stack.top;
         let sp = top.checked_sub(size as u64).ok_or(Errno(14))? & !15;
-        if (use_alt || old_alt.contains(state.sp)) && sp < old_alt.sp {
+        if sp < stack.floor {
             return Err(Errno(14));
         }
         let mut frame = vec![0; size];
@@ -272,14 +266,8 @@ impl FrameState {
         if sme.is_some() {
             state.tpidr2_el0 = 0;
         }
-        if old_alt.flags & SS_AUTODISARM != 0 {
-            next.alt_stack = AltStack::default();
-        }
-        next.mask |= action.mask;
-        if action.flags & 0x40000000 == 0 {
-            next.mask |= 1u64 << (sig - 1);
-        }
-        next.mask &= !UNBLOCKABLE;
+        next.alt_stack = stack.entered;
+        next.mask = action.handler_mask(sig, next.mask);
         state.set_x(0, sig as u64);
         state.set_x(1, sp);
         state.set_x(2, sp + 128);

@@ -54,40 +54,14 @@ impl Inbox {
             readiness: Default::default(),
         }
     }
-    fn retain_sender(&self, info: Info) -> Option<trames_vfs::PidReference> {
-        if info.user.is_some()
-            || info.sender == 0
-            || info.timer.is_some()
-            || info.fault.is_some()
-            || info.poll.is_some()
-        {
-            return None;
-        }
-        self.namespace.get()?.retain(info.sender)
+    fn retain_sender(&self, pid: u32) -> Option<trames_vfs::PidReference> {
+        self.namespace.get()?.retain(pid)
     }
     fn timer_quiet(&self, sig: u32, info: Info) -> (i32, bool) {
         let mut pending = self.pending.lock().unwrap();
-        let mut queued = false;
-        let overrun = if let Some((id, extra, _)) = info.timer {
-            if let Some(previous) = pending.timer_mut(sig, id) {
-                let (_, overrun, _) = previous.timer.as_mut().unwrap();
-                *overrun = overrun.saturating_add(extra).saturating_add(1);
-                *overrun
-            } else {
-                queued = pending.enqueue_timer(sig, info).is_ok();
-                extra
-            }
-        } else {
-            let fresh = sig >= 32 || !pending.contains_key(&sig);
-            queued = pending
-                .enqueue_retained(sig, info, self.retain_sender(info))
-                .is_ok()
-                && fresh;
-            0
-        };
+        let result = pending.timer(sig, info, |pid| self.retain_sender(pid));
         self.bits.store(pending.bits(), Ordering::Relaxed);
-        drop(pending);
-        (overrun, queued)
+        result
     }
     fn timer(&self, sig: u32, info: Info) -> i32 {
         let (overrun, queued) = self.timer_quiet(sig, info);
@@ -107,13 +81,18 @@ impl Inbox {
     }
     pub(super) fn enqueue_quiet(&self, sig: u32, info: Info) -> Result<bool, Errno> {
         let mut pending = self.pending.lock().unwrap();
-        if sig < 32 && pending.contains_key(&sig) {
-            return Ok(false);
+        let changed = pending
+            .push_with(sig, info, |pid| self.retain_sender(pid))
+            .map_err(Errno)?;
+        if changed {
+            self.bits.store(pending.bits(), Ordering::Relaxed);
         }
-        pending.enqueue_retained(sig, info, self.retain_sender(info))?;
+        Ok(changed)
+    }
+    pub(super) fn replace_fault_quiet(&self, sig: u32, info: Info) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.replace_fault(sig, info);
         self.bits.store(pending.bits(), Ordering::Relaxed);
-        drop(pending);
-        Ok(true)
     }
     pub fn next(&self, mask: u64) -> Option<u32> {
         if self.bits() & mask == 0 {
@@ -178,18 +157,10 @@ impl Inbox {
         self.bits() == 0
     }
     pub fn peek(&self, sig: u32) -> Option<Info> {
-        self.pending
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|(&s, info)| (s == sig).then_some(*info))
+        self.pending.lock().unwrap().peek(sig)
     }
     pub fn first_fault(&self) -> Option<u32> {
-        self.pending
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|(&sig, info)| info.fault.is_some().then_some(sig))
+        self.pending.lock().unwrap().first_fault()
     }
     pub fn clear(&self) {
         let mut p = self.pending.lock().unwrap();
@@ -206,21 +177,12 @@ impl Inbox {
             return None;
         }
         let mut p = self.pending.lock().unwrap();
-        let sig = p.next(mask)?;
-        let info = p.remove(&sig).unwrap();
+        let (sig, info) = p.dequeue(mask)?;
         self.bits.store(p.bits(), Ordering::Relaxed);
         drop(p);
         self.epoch.fetch_add(1, Ordering::Relaxed);
         Some((sig, info))
     }
-}
-#[derive(Clone, Copy, Default)]
-pub struct IoContext {
-    pub mask: u64,
-    pub wait_mask: Option<u64>,
-    pub wait_generation: u64,
-    pub frames: u32,
-    pub alt_stack: AltStack,
 }
 pub struct IoTask {
     pub(crate) posix_timers: std::sync::OnceLock<Arc<crate::timers::CpuSchedule>>,
@@ -433,13 +395,7 @@ impl IoTask {
         self.live.load(Ordering::Relaxed) && self.presence.get().is_none_or(|p| p.present())
     }
     pub fn eligible_mask(&self, mask: u64) -> u64 {
-        if self.trace_stopped() {
-            mask & (1 << 8)
-        } else if self.job_stopped() {
-            mask & ((1 << 8) | (1 << 17))
-        } else {
-            mask
-        }
+        self.allowed(mask)
     }
     pub fn ready(&self) -> bool {
         (self.inbox.bits() | self.process().bits())
@@ -478,9 +434,8 @@ impl IoTask {
             policy.actions.with_action(sig, |action| {
                 let masked = mask & (1u64 << (sig - 1)) != 0;
                 let init = policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
-                if init && action.handler <= 1 && !masked && !(matches!(sig, 9 | 19) && forced)
-                    || action.handler == 1 && !masked && !traced
-                {
+                let protected = init && !(matches!(sig, 9 | 19) && forced);
+                if !action.admits(masked, traced, protected) {
                     ignored()
                 } else {
                     enqueue()
@@ -562,11 +517,11 @@ impl IoTask {
             .is_some_and(|p| p.namespace.local(sender) == 0)
     }
     pub(crate) fn auto_reap_children(&self) -> bool {
-        self.policy.read().unwrap().as_ref().is_some_and(|policy| {
-            policy
-                .actions
-                .with_action(17, |action| action.handler == 1 || action.flags & 2 != 0)
-        })
+        self.policy
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|policy| policy.actions.with_action(17, Action::auto_reap))
     }
     pub(crate) fn child_signal(&self, info: Info) -> bool {
         let queued = {
@@ -575,7 +530,7 @@ impl IoTask {
                 return false;
             };
             policy.actions.with_action(17, |action| {
-                if action.handler == 1 || matches!(info.code, 5 | 6) && action.flags & 1 != 0 {
+                if !action.child_notice(info.code) {
                     false
                 } else {
                     self.process().enqueue_quiet(17, info).unwrap_or(false)
@@ -676,51 +631,13 @@ impl IoTask {
         self.mask.load(Ordering::Relaxed)
     }
     pub fn next(&self, mask: u64) -> Option<(u32, bool)> {
-        let mask = self.eligible_mask(mask);
-        self.inbox
-            .next(mask)
-            .map(|s| (s, false))
-            .or_else(|| self.process().next(mask).map(|s| (s, true)))
+        self.select_pending(mask)
     }
-    /// A frozen task can exit on an unblocked default-fatal signal. Signals
-    /// whose default action dumps core need the task to thaw first.
     pub fn next_frozen_signal(&self, actions: &Actions) -> Option<(u32, bool, Action)> {
-        let pending = self.inbox.bits() | self.process().bits();
-        if pending & (1 << 8) != 0 {
-            return self
-                .next(1 << 8)
-                .map(|(sig, shared)| (sig, shared, Action::default()));
-        }
-        let mut eligible = pending & !self.mask();
-        while let Some((sig, shared)) = self.next(eligible) {
-            eligible &= !(1u64 << (sig - 1));
-            if matches!(sig, 3..=8 | 11 | 24 | 25 | 31) {
-                continue;
-            }
-            let action = actions.get(sig as usize);
-            if disposition(sig, action) == Disposition::Terminate {
-                return Some((sig, shared, action));
-            }
-        }
-        None
+        self.frozen(self.mask(), |sig| actions.get(sig as usize))
     }
-    /// Delivery gives KILL, then a precise thread fault, priority over ordinary
-    /// pending signals. The idle path reads only the same two pending bitsets.
     pub fn next_delivery(&self, mask: u64) -> Option<(u32, bool)> {
-        let thread = self.inbox.bits();
-        let process = self.process().bits();
-        if thread | process == 0 {
-            return None;
-        }
-        if (thread | process) & (1 << 8) != 0 {
-            return self.next(1 << 8);
-        }
-        if thread != 0 && !self.lifecycle().stopped() {
-            if let Some(signal) = self.inbox.first_fault() {
-                return Some((signal, false));
-            }
-        }
-        self.next(mask)
+        self.delivery(|| mask, || !self.lifecycle().stopped())
     }
     pub fn take(&self, sig: u32, shared: bool) -> Option<RetainedInfo> {
         if shared {
@@ -737,6 +654,30 @@ impl IoTask {
         }
     }
 }
+impl DeliverySource for IoTask {
+    fn thread_bits(&self) -> u64 {
+        self.inbox.bits()
+    }
+    fn process_bits(&self) -> u64 {
+        self.process().bits()
+    }
+    fn next_thread(&self, mask: u64) -> Option<u32> {
+        self.inbox.next(mask)
+    }
+    fn next_process(&self, mask: u64) -> Option<u32> {
+        self.process().next(mask)
+    }
+    fn fault(&self) -> Option<u32> {
+        self.inbox.first_fault()
+    }
+    fn tracing_stop(&self) -> bool {
+        self.trace_stopped()
+    }
+    fn job_stop(&self) -> bool {
+        self.job_stopped()
+    }
+}
+
 struct Policy {
     actions: Actions,
     namespace: PidNamespace,
@@ -758,12 +699,7 @@ impl trames_vfs::TemporaryMask for TemporaryMask {
             return;
         }
         let mut context = self.task.context.lock().unwrap();
-        if context.wait_generation != self.generation {
-            return;
-        }
-        if let Some(mask) = context.wait_mask.take() {
-            context.wait_generation = context.wait_generation.wrapping_add(1);
-            context.mask = mask;
+        if let Some(mask) = context.finish_temporary(self.generation) {
             self.task.publish_mask(mask);
         }
     }
@@ -777,12 +713,9 @@ impl trames_vfs::TaskSignal for IoTask {
     fn temporary_mask(self: Arc<Self>, mask: u64) -> Option<Arc<dyn trames_vfs::TemporaryMask>> {
         let generation = {
             let mut context = self.context.lock().unwrap();
-            let original = context.wait_mask.unwrap_or(context.mask);
-            context.wait_generation = context.wait_generation.wrapping_add(1);
-            context.wait_mask = Some(original);
-            context.mask = mask & !UNBLOCKABLE;
+            let generation = context.temporary(mask);
             self.publish_mask(context.mask);
-            context.wait_generation
+            generation
         };
         Some(Arc::new(TemporaryMask {
             task: self,
@@ -1246,16 +1179,7 @@ impl AsyncOwner for Owner {
 impl Signals {
     pub fn begin_io(&self) {
         let mut context = self.io.context.lock().unwrap();
-        if context.wait_mask != self.wait_mask {
-            context.wait_generation = context.wait_generation.wrapping_add(1);
-        }
-        *context = IoContext {
-            mask: self.mask,
-            wait_mask: self.wait_mask,
-            wait_generation: context.wait_generation,
-            frames: self.frames,
-            alt_stack: self.alt_stack,
-        };
+        context.commit(self.mask, self.wait_mask, self.frames, self.alt_stack);
         self.io.publish_mask(self.mask);
     }
     pub fn finish_io(&mut self) {
@@ -1478,6 +1402,41 @@ mod tests {
         signals.io.exit();
         trames_vfs::TaskSignal::raise(&*signals.io, 25);
         assert!(signals.io.inbox.is_empty());
+    }
+
+    #[test]
+    fn precise_fault_does_not_discard_distinct_posix_timers() {
+        let inbox = Inbox::default();
+        let actions = Actions::default();
+        actions.set_handler(11, 0x2000);
+        inbox
+            .enqueue(
+                11,
+                Info {
+                    sender: 42,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for id in [7, 8] {
+            inbox.timer(
+                11,
+                Info {
+                    timer: Some((id, 0, 123)),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(Fault {
+            signal: 11,
+            code: 1,
+            address: 0x4321
+        }
+        .queue(&actions, 0, &inbox));
+        assert_eq!(inbox.take(11).unwrap().fault, Some(0x4321));
+        assert_eq!(inbox.take(11).and_then(|v| v.timer), Some((7, 0, 123)));
+        assert_eq!(inbox.take(11).and_then(|v| v.timer), Some((8, 0, 123)));
+        assert!(inbox.is_empty());
     }
 
     #[test]

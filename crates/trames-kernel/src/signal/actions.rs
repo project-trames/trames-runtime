@@ -1,39 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared Linux sighand table. Disposition updates serialize only with sends
 //! and queue-discard effects on this original task group's resources.
-use super::UNBLOCKABLE;
+use super::{Action, ActionTable};
 use std::sync::{Arc, Mutex};
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Action {
-    pub handler: u64,
-    pub flags: u64,
-    pub restorer: u64,
-    pub mask: u64,
-}
-
-impl Action {
-    pub(super) fn encode(self) -> [u8; 32] {
-        let mut bytes = [0; 32];
-        for (part, value) in
-            bytes
-                .chunks_exact_mut(8)
-                .zip([self.handler, self.flags, self.restorer, self.mask])
-        {
-            part.copy_from_slice(&value.to_le_bytes());
-        }
-        bytes
-    }
-}
-
-pub struct Actions(Arc<Mutex<[Action; 65]>>);
-impl Default for Actions {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new([Action::default(); 65])))
-    }
-}
+#[derive(Default)]
+pub struct Actions(Arc<Mutex<ActionTable>>);
 impl Clone for Actions {
     fn clone(&self) -> Self {
         Self(Arc::new(Mutex::new(*self.0.lock().unwrap())))
@@ -44,10 +18,10 @@ impl Actions {
         Self(self.0.clone())
     }
     pub fn get(&self, signal: usize) -> Action {
-        self.0.lock().unwrap()[signal]
+        self.0.lock().unwrap().get(signal)
     }
     pub fn set(&self, signal: usize, action: Action) {
-        self.0.lock().unwrap()[signal] = action;
+        self.0.lock().unwrap().set(signal, action);
     }
     /// Claim the actual handler and signal under their original sighand lock.
     /// A later installation survives this accepted handler's copy waits.
@@ -57,27 +31,14 @@ impl Actions {
         signal: u32,
         shared: bool,
     ) -> Option<(Action, super::RetainedInfo)> {
-        if !(1..=64).contains(&signal) {
-            return None;
-        }
-        let mut table = self.0.lock().unwrap();
-        let action = table[signal as usize];
-        if action.handler <= 1 {
-            return None;
-        }
-        let info = task.take(signal, shared)?;
-        if action.flags & 0x8000_0000 != 0 {
-            table[signal as usize].handler = 0;
-        }
-        Some((action, info))
+        self.0
+            .lock()
+            .unwrap()
+            .claim(signal, || task.take(signal, shared))
     }
     pub(super) fn accept_handler(&self, signal: u32, action: Action) {
-        if !(1..=64).contains(&signal) || action.flags & 0x8000_0000 == 0 {
-            return;
-        }
-        let mut table = self.0.lock().unwrap();
-        if table[signal as usize] == action {
-            table[signal as usize].handler = 0;
+        if action.resets() {
+            self.0.lock().unwrap().accept(signal, action);
         }
     }
     /// Native forced delivery over the original sighand and thread. Preserve
@@ -90,16 +51,9 @@ impl Actions {
     ) {
         debug_assert_eq!(fault.signal, 11);
         let mut table = self.0.lock().unwrap();
-        let action = &mut table[11];
-        let bit = 1u64 << 10;
         let mut context = task.context.lock().unwrap();
-        let mask = task.mask();
-        let blocked = mask & bit != 0;
-        if signal == Some(11) || blocked || action.handler == 1 {
-            action.handler = 0;
-        }
-        if blocked {
-            context.mask = mask & !bit;
+        if let Some(mask) = table.force_frame(signal, task.mask()) {
+            context.mask = mask;
             task.publish_mask(context.mask);
         }
         drop(context);
@@ -128,25 +82,11 @@ impl Actions {
         );
     }
     pub fn masks(&self) -> (u64, u64) {
-        self.0.lock().unwrap().iter().enumerate().skip(1).fold(
-            (0, 0),
-            |(ignored, caught), (signal, action)| {
-                let bit = 1u64 << (signal - 1);
-                (
-                    ignored | if action.handler == 1 { bit } else { 0 },
-                    caught | if action.handler > 1 { bit } else { 0 },
-                )
-            },
-        )
+        self.0.lock().unwrap().masks()
     }
     pub fn exec(&self) -> Self {
-        let mut table = *self.0.lock().unwrap();
-        for action in &mut table {
-            if action.handler != 1 {
-                *action = Action::default();
-            }
-        }
-        Self(Arc::new(Mutex::new(table)))
+        let original = *self.0.lock().unwrap();
+        Self(Arc::new(Mutex::new(original.exec())))
     }
     /// Import before taking sighand; export the captured predecessor after
     /// releasing it. A failed output does not undo an installed disposition.
@@ -177,21 +117,12 @@ impl Actions {
         }
         let new = if a[1] != 0 {
             let bytes = memory.read_array::<32>(a[1]).map_err(|_| Errno(14))?;
-            let word = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-            Some(Action {
-                handler: word(0),
-                flags: word(8) as u32 as u64 & 0xdc000007,
-                restorer: word(16),
-                mask: word(24) & !UNBLOCKABLE,
-            })
+            Some(Action::decode(bytes))
         } else {
             None
         };
-        let signal = a[0] as u32;
-        if signal == 0 || signal > 64 || new.is_some() && matches!(signal, 9 | 19) {
-            return Err(Errno(22));
-        }
-        Ok((signal as usize, new))
+        let signal = Action::validate(a[0] as u32, new.is_some()).map_err(Errno)?;
+        Ok((signal, new))
     }
     pub(super) fn exchange(
         &self,
@@ -199,13 +130,7 @@ impl Actions {
         new: Option<Action>,
         changed: impl FnOnce(Action),
     ) -> Action {
-        let mut table = self.0.lock().unwrap();
-        let old = table[signal];
-        if let Some(action) = new {
-            table[signal] = action;
-            changed(action);
-        }
-        old
+        self.0.lock().unwrap().exchange(signal, new, changed)
     }
     pub fn query(&self, a: [u64; 6], memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
         if a[1] != 0 {
@@ -215,16 +140,17 @@ impl Actions {
     }
     pub fn with_action<R>(&self, sig: u32, body: impl FnOnce(Action) -> R) -> R {
         let table = self.0.lock().unwrap();
-        body(table[sig as usize])
+        body(table.get(sig as usize))
     }
     pub fn set_handler(&self, signal: usize, handler: u64) {
-        self.0.lock().unwrap()[signal].handler = handler;
+        self.0.lock().unwrap().set_handler(signal, handler);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::UNBLOCKABLE;
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
     fn memory() -> Memory {
         let mut memory = Memory::default();

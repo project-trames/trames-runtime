@@ -219,15 +219,8 @@ pub fn prepare(
         return Err(Errno(14));
     }
     let old = frame.alt_stack;
-    let use_alt = action.flags & 0x0800_0000 != 0
-        && old.flags & SS_DISABLE == 0
-        && !old.on_stack(state.regs.rsp);
-    let top = if use_alt {
-        old.sp.checked_add(old.size)
-    } else {
-        state.regs.rsp.checked_sub(128)
-    }
-    .ok_or(Errno(14))?;
+    let stack = old.frame(state.regs.rsp, action, 128).ok_or(Errno(14))?;
+    let top = stack.top;
     // FPU area aligned to 64 bytes; handler entry has RSP % 16 == 8.
     let fp_size = if state.avx.is_some() {
         X86_64AvxState::XSAVE_SIZE + 4
@@ -238,7 +231,7 @@ pub fn prepare(
     let sp = (fp.checked_sub(FRAME_SIZE as u64).ok_or(Errno(14))? & !15)
         .checked_sub(8)
         .ok_or(Errno(14))?;
-    if (use_alt || old.contains(state.regs.rsp)) && sp < old.sp {
+    if sp < stack.floor {
         return Err(Errno(14));
     }
     let len = (fp + fp_size as u64 - sp) as usize;
@@ -279,19 +272,12 @@ pub fn prepare(
         saved_fp.sanitize();
         bytes[fp_at..].copy_from_slice(&saved_fp.0);
     }
-    let mut next = FrameState {
+    let next = FrameState {
         actions: frame.actions.shared(),
-        mask: frame.mask | action.mask,
+        mask: action.handler_mask(sig, frame.mask),
         frames: frame.frames.saturating_add(1),
-        alt_stack: old,
+        alt_stack: stack.entered,
     };
-    if action.flags & 0x4000_0000 == 0 {
-        next.mask |= 1u64 << (sig - 1);
-    }
-    next.mask &= !UNBLOCKABLE;
-    if old.flags & SS_AUTODISARM != 0 {
-        next.alt_stack = AltStack::default();
-    }
     let mut state = state.clone();
     state.regs.rax = 0;
     state.regs.rdi = sig as u64;

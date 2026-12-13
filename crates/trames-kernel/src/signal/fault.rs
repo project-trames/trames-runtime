@@ -2,12 +2,6 @@
 use super::*;
 use trames_memory::MemoryError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fault {
-    pub signal: u32,
-    pub code: i32,
-    pub address: u64,
-}
 impl Fault {
     /// The original thread inbox owns precise synchronous fault information.
     /// Keep the same forced-fault policy for solo and source executors.
@@ -21,24 +15,21 @@ impl Fault {
         mask: u64,
         inbox: &Inbox,
     ) -> bool {
-        let Self {
-            signal,
-            code,
-            address,
-        } = self;
-        if actions.get(signal as usize).handler <= 1 || mask & (1 << (signal - 1)) != 0 {
+        let signal = self.signal;
+        if !(1..32).contains(&signal) {
             return false;
         }
-        inbox.discard(signal);
-        let _ = inbox.enqueue(
-            signal,
-            Info {
-                code,
-                fault: Some(address & A::FAULT_ADDRESS_MASK),
-                ..Default::default()
-            },
-        );
-        true
+        let queued = actions.with_action(signal, |action| {
+            let Some(info) = self.precise::<A>(action, mask) else {
+                return false;
+            };
+            inbox.replace_fault_quiet(signal, info);
+            true
+        });
+        if queued {
+            inbox.changed();
+        }
+        queued
     }
     pub fn bad_frame(address: u64, memory: &impl CpuMemory) -> Self {
         // arm64_notify_segfault uses find_vma, so a hole below a later
@@ -82,20 +73,13 @@ impl Signals {
         fault.queue_for::<A>(&self.actions, self.mask, &self.io.inbox)
     }
     pub fn select(&self, stopped: bool, defer_handlers: bool) -> Option<(u32, bool)> {
-        if self.pending_bits() & (1 << 8) != 0 {
-            return self.next_signal(1 << 8);
-        }
-        if let Some(sig) = self.io.inbox.first_fault() {
-            return Some((sig, false));
-        }
-        let mut allowed = !self.mask | UNBLOCKABLE;
-        if stopped {
-            allowed &= 1 << 17;
-        }
-        if defer_handlers {
-            allowed &= !self.actions.masks().1;
-        }
-        self.next_signal(allowed)
+        self.io.select_return(self.mask, stopped, || {
+            if defer_handlers {
+                self.actions.masks().1
+            } else {
+                0
+            }
+        })
     }
 }
 

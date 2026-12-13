@@ -9,7 +9,7 @@ pub struct WaitCall {
     request: Option<SignalWait>,
     copies: Copies,
     fault: Option<trames_memory::PageFault>,
-    output: Option<(u32, u64, [u8; 128])>,
+    output: Option<WaitOutput>,
     result: Option<Result<u64, Errno>>,
     suspended: bool,
 }
@@ -115,40 +115,18 @@ impl WaitCall {
             }
             return Ok(None);
         }
-        let SignalWait::Timed {
-            mask,
-            info,
-            deadline,
-        } = request
-        else {
-            unreachable!()
-        };
         if self.output.is_none() {
-            if let Some((sig, mut value)) = task.dequeue(mask) {
-                if value.user.is_none()
-                    && value.timer.is_none()
-                    && value.fault.is_none()
-                    && value.poll.is_none()
-                {
-                    value.sender = namespace.local(value.sender);
-                }
-                let mut bytes = [0; 128];
-                write_siginfo(&mut bytes, sig, *value);
-                self.output = Some((sig, info, bytes));
-            } else {
-                return if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-                    Err(CopyError::Error(Errno(11)))
-                } else {
-                    Ok(None)
-                };
-            }
+            self.output = request.consume(task, namespace).map_err(CopyError::Error)?;
         }
-        let (sig, address, bytes) = self.output.as_ref().unwrap();
-        if *address != 0 {
+        let Some(output) = self.output.as_ref() else {
+            return Ok(None);
+        };
+        if output.address != 0 {
             self.copies.run(memory, |view| {
-                view.write_array(*address, *bytes).map_err(|_| Errno(14))
+                view.write_array(output.address, output.bytes)
+                    .map_err(|_| Errno(14))
             })?;
         }
-        Ok(Some(*sig as u64))
+        Ok(Some(output.signal as u64))
     }
 }

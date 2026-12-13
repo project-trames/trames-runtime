@@ -47,7 +47,7 @@ impl IoTask {
                     let masked = self.mask() & (1 << (signal - 1)) != 0;
                     let init =
                         policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
-                    if !masked && (action.handler == 1 && !traced || init && action.handler <= 1) {
+                    if !action.admits(masked, traced, init) {
                         Ok(false)
                     } else {
                         enqueue()
@@ -76,7 +76,7 @@ impl IoTask {
                     let masked = self.mask() & (1 << (signal - 1)) != 0;
                     let init =
                         policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
-                    if !masked && (action.handler == 1 && !traced || init && action.handler <= 1) {
+                    if !action.admits(masked, traced, init) {
                         return Ok(false);
                     }
                     enqueue()
@@ -558,12 +558,9 @@ impl IoRoutes {
                     let masked = live.iter().any(|t| t.mask() & (1u64 << (sig - 1)) != 0);
                     let init =
                         policy.namespace.is_nested() && policy.namespace.local(target.tgid()) == 1;
-                    if init
-                        && action.handler <= 1
-                        && !masked
-                        && !(sig == 9 && policy.namespace.local(source.tgid()) == 0)
-                        || action.handler == 1 && !masked && !traced
-                    {
+                    // Job signals, including any forced ancestor KILL, went
+                    // through job_signal before entering this branch.
+                    if !action.admits(masked, traced, init) {
                         return Ok(false);
                     }
                     queue.enqueue_quiet(

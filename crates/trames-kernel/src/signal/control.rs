@@ -68,14 +68,8 @@ impl IoTask {
     }
 }
 
-/// Parsed input contains no borrowed memory. Its actual owner chooses the
-/// current mask at the single state mutation, retaining the entry predecessor.
-pub(super) struct MaskInput {
-    how: u32,
-    bits: Option<u64>,
-}
 impl MaskInput {
-    pub fn import(a: [u64; 6], memory: &impl CpuMemory) -> Result<Self, Errno> {
+    pub(super) fn import(a: [u64; 6], memory: &impl CpuMemory) -> Result<Self, Errno> {
         if a[3] != 8 {
             return Err(Errno(22));
         }
@@ -86,21 +80,7 @@ impl MaskInput {
                 memory.read_array::<8>(a[1]).map_err(|_| Errno(14))?,
             ))
         };
-        let how = a[0] as u32;
-        if bits.is_some() && how > 2 {
-            return Err(Errno(22));
-        }
-        Ok(Self { how, bits })
-    }
-    pub fn apply(&self, current: u64) -> Option<u64> {
-        self.bits.map(|bits| {
-            (match self.how {
-                0 => current | bits,
-                1 => current & !bits,
-                2 => bits,
-                _ => unreachable!(),
-            }) & !UNBLOCKABLE
-        })
+        Self::parse(a[0] as u32, bits).map_err(Errno)
     }
 }
 pub(super) fn export_mask(

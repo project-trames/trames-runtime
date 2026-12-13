@@ -903,7 +903,7 @@ impl IoTask {
                 Some(info) => Some(info),
                 None => return false,
             },
-            None if matches!(origin, StopOrigin::Step) => Some(RetainedInfo::debugger(Info {
+            None if matches!(origin, StopOrigin::Step) => Some(RetainedInfo::unretained(Info {
                 code: 2,
                 fault: Some(ArchitecturalState::program_counter(&cpu)),
                 ..Default::default()
@@ -912,7 +912,7 @@ impl IoTask {
             // distinct from an architectural instruction's TRAP_TRACE.
             #[cfg(not(feature = "guest-amd64"))]
             None if matches!(origin, StopOrigin::SyscallStep) => {
-                Some(RetainedInfo::debugger(Info::default()))
+                Some(RetainedInfo::unretained(Info::default()))
             }
             None => None,
         };
@@ -1219,12 +1219,12 @@ impl IoRoutes {
                                 .signal_override
                                 .clone()
                                 .or_else(|| stop.signal.clone())
-                                .unwrap_or_else(|| RetainedInfo::debugger(Info::default()));
+                                .unwrap_or_else(|| RetainedInfo::unretained(Info::default()));
                             let info_signal = info.user.map_or(stop.status & 0xff, |b| {
                                 u32::from_le_bytes(b[..4].try_into().unwrap())
                             });
                             if options != u64::from(info_signal) {
-                                info = RetainedInfo::debugger(Info {
+                                info = RetainedInfo::unretained(Info {
                                     sender: caller.tgid(),
                                     uid: caller.credentials().read().uid,
                                     code: 0,
@@ -1382,11 +1382,7 @@ impl IoRoutes {
                                 },
                                 ..Default::default()
                             });
-                        if info.user.is_none()
-                            && info.fault.is_none()
-                            && info.poll.is_none()
-                            && info.timer.is_none()
-                        {
+                        if info.has_sender() {
                             info.sender = self.namespace.local(info.sender);
                             info.uid = caller
                                 .credentials()
@@ -1414,7 +1410,7 @@ impl IoRoutes {
                         }
                         let bytes = memory.read_array::<128>(options).map_err(|_| Errno(14))?;
                         let user: [u8; 48] = bytes[..48].try_into().unwrap();
-                        rel.signal_override = Some(RetainedInfo::debugger(Info {
+                        rel.signal_override = Some(RetainedInfo::unretained(Info {
                             code: i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
                             user: Some(user),
                             ..Default::default()
@@ -1446,12 +1442,10 @@ impl IoRoutes {
                         }
                         let mask = u64::from_le_bytes(
                             memory.read_array::<8>(options).map_err(|_| Errno(14))?,
-                        ) & !UNBLOCKABLE;
+                        );
                         let mut context = target.context.lock().unwrap();
-                        context.mask = mask;
-                        context.wait_mask = None;
-                        context.wait_generation = context.wait_generation.wrapping_add(1);
-                        target.publish_mask(mask);
+                        context.trace_mask(mask);
+                        target.publish_mask(context.mask);
                         return Ok(0);
                     }
                     PTRACE_GETSIGMASK => {

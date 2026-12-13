@@ -1,112 +1,176 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::Info;
-use std::collections::{BTreeMap, VecDeque};
-use trames_vfs::Errno;
+use alloc::collections::{BTreeMap, VecDeque};
+use core::ops::{Deref, DerefMut, Index};
 
-#[derive(Default)]
-pub struct Pending(BTreeMap<u32, VecDeque<RetainedInfo>>);
-/// Keep sender translations alive through dequeue and ABI conversion, not just
-/// while the signal is queued. No reference to the sender's task is retained.
+/// One original task or process inbox. S retains a sender translation until
+/// the consumer finishes its ABI conversion. Serialize at the inbox boundary.
+/// The bitset and count are updated in the same transaction as the records.
+pub struct PendingQueue<S> {
+    queues: BTreeMap<u32, VecDeque<Delivery<S>>>,
+    bits: u64,
+    count: usize,
+}
+impl<S> Default for PendingQueue<S> {
+    fn default() -> Self {
+        Self {
+            queues: BTreeMap::new(),
+            bits: 0,
+            count: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct RetainedInfo {
+pub struct Delivery<S> {
     observed: bool,
     info: Info,
-    _sender: Option<trames_vfs::PidReference>,
+    _sender: Option<S>,
 }
-impl RetainedInfo {
-    pub(super) fn debugger(info: Info) -> Self {
+impl<S> Delivery<S> {
+    pub fn unretained(info: Info) -> Self {
         Self {
-            info,
             observed: false,
+            info,
             _sender: None,
         }
     }
 }
-impl std::ops::Deref for RetainedInfo {
+impl<S> Deref for Delivery<S> {
     type Target = Info;
     fn deref(&self) -> &Info {
         &self.info
     }
 }
-impl std::ops::DerefMut for RetainedInfo {
+impl<S> DerefMut for Delivery<S> {
     fn deref_mut(&mut self) -> &mut Info {
         &mut self.info
     }
 }
-impl Pending {
-    pub fn enqueue(&mut self, sig: u32, info: Info) -> Result<(), Errno> {
-        self.enqueue_retained(sig, info, None)
+
+const LIMIT: usize = 4096;
+impl<S> PendingQueue<S> {
+    fn queue(&mut self, sig: u32) -> &mut VecDeque<Delivery<S>> {
+        self.bits |= 1u64 << (sig - 1);
+        self.count += 1;
+        self.queues.entry(sig).or_default()
     }
-    pub(super) fn enqueue_retained(
+    pub fn push(&mut self, sig: u32, info: Info) -> Result<bool, u32> {
+        self.push_with(sig, info, |_| None)
+    }
+    /// Resolve a sender only for a new, kernel-generated sender record.
+    pub fn push_with(
         &mut self,
         sig: u32,
         info: Info,
-        sender: Option<trames_vfs::PidReference>,
-    ) -> Result<(), Errno> {
-        if sig < 32 && self.0.contains_key(&sig) {
-            return Ok(()); // Standard signals coalesce, preserving the first info.
+        retain: impl FnOnce(u32) -> Option<S>,
+    ) -> Result<bool, u32> {
+        if !(1..=64).contains(&sig) {
+            return Err(22);
         }
-        if sig >= 32 && self.0.values().map(VecDeque::len).sum::<usize>() >= 4096 {
-            return Err(Errno(11));
+        if sig < 32 && self.contains_key(&sig) {
+            return Ok(false);
         }
-        self.0.entry(sig).or_default().push_back(RetainedInfo {
-            observed: false,
+        if sig >= 32 && self.count >= LIMIT {
+            return Err(11);
+        }
+        let sender = if info.has_sender() && info.sender != 0 {
+            retain(info.sender)
+        } else {
+            None
+        };
+        self.queue(sig).push_back(Delivery {
             info,
+            observed: false,
             _sender: sender,
         });
-        Ok(())
+        Ok(true)
     }
-    /// POSIX timers own one queued record per timer, including for standard
-    /// signals. A preceding kill or a different timer retains its FIFO position.
-    pub(super) fn enqueue_timer(&mut self, sig: u32, info: Info) -> Result<(), Errno> {
-        if self.0.values().map(VecDeque::len).sum::<usize>() >= 4096 {
-            return Err(Errno(11));
+    /// Every POSIX timer has its own record, including for standard signals.
+    /// An overrun updates that record without reordering or a second wake.
+    pub fn timer(
+        &mut self,
+        sig: u32,
+        info: Info,
+        retain: impl FnOnce(u32) -> Option<S>,
+    ) -> (i32, bool) {
+        let Some((id, extra, _)) = info.timer else {
+            return (0, self.push_with(sig, info, retain).unwrap_or(false));
+        };
+        if let Some(previous) = self.timer_mut(sig, id) {
+            let (_, overrun, _) = previous.timer.as_mut().unwrap();
+            *overrun = overrun.saturating_add(extra).saturating_add(1);
+            return (*overrun, false);
         }
-        self.0.entry(sig).or_default().push_back(RetainedInfo {
-            observed: false,
-            info,
-            _sender: None,
-        });
-        Ok(())
+        if self.count >= LIMIT || !(1..=64).contains(&sig) {
+            return (extra, false);
+        }
+        self.queue(sig).push_back(Delivery::unretained(info));
+        (extra, true)
     }
-    /// The tracee already selected this delivery. Put its exact sender and
-    /// payload ahead of signals arriving while the tracer held the stop.
-    pub(super) fn resume_observed(&mut self, sig: u32, mut info: RetainedInfo) {
+    /// A precise thread fault supersedes ordinary coalesced payloads, but
+    /// may not erase separate POSIX timer obligations of the same number.
+    pub fn replace_fault(&mut self, sig: u32, info: Info) {
+        assert!((1..32).contains(&sig) && info.fault.is_some());
+        if let Some(q) = self.queues.get_mut(&sig) {
+            let before = q.len();
+            q.retain(|record| record.timer.is_some());
+            self.count -= before - q.len();
+        }
+        self.queue(sig).push_front(Delivery::unretained(info));
+    }
+    pub fn resume_observed(&mut self, sig: u32, mut info: Delivery<S>) {
         info.observed = true;
         self.restore(sig, info);
     }
-    /// A selected delivery deferred on user-copy keeps its exact observation,
-    /// sender lease and queue position, without a second enqueue admission.
-    pub(super) fn restore(&mut self, sig: u32, info: RetainedInfo) {
-        self.0.entry(sig).or_default().push_front(info);
+    /// A deferred or traced selection keeps its sender and FIFO position.
+    /// Restoring an accepted record cannot fail a second admission check.
+    pub fn restore(&mut self, sig: u32, info: Delivery<S>) {
+        self.queue(sig).push_front(info);
     }
-
-    pub(super) fn remove_for_trace(&mut self, sig: u32) -> Option<RetainedInfo> {
-        if self.0.get(&sig)?.front()?.observed {
+    pub fn remove_for_trace(&mut self, sig: u32) -> Option<Delivery<S>> {
+        if self.queues.get(&sig)?.front()?.observed {
             return None;
         }
         self.remove(&sig)
     }
-
-    pub fn remove(&mut self, sig: &u32) -> Option<RetainedInfo> {
-        let q = self.0.get_mut(sig)?;
-        let info = q.pop_front();
+    pub fn remove(&mut self, sig: &u32) -> Option<Delivery<S>> {
+        let q = self.queues.get_mut(sig)?;
+        let info = q.pop_front()?;
+        self.count -= 1;
         if q.is_empty() {
-            self.0.remove(sig);
+            self.queues.remove(sig);
+            self.bits &= !(1u64 << (*sig - 1));
         }
-        info
+        Some(info)
     }
     pub fn discard(&mut self, sig: u32) {
-        self.0.remove(&sig);
+        if let Some(q) = self.queues.remove(&sig) {
+            self.count -= q.len();
+            self.bits &= !(1u64 << (sig - 1));
+        }
     }
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.queues.clear();
+        self.count = 0;
+        self.bits = 0;
     }
     pub fn bits(&self) -> u64 {
-        self.0.keys().fold(0, |b, s| b | (1 << (s - 1)))
+        self.bits
     }
     pub fn contains_key(&self, sig: &u32) -> bool {
-        self.0.contains_key(sig)
+        (1..=64).contains(sig) && self.bits & (1u64 << (*sig - 1)) != 0
+    }
+    pub fn peek(&self, sig: u32) -> Option<Info> {
+        self.queues.get(&sig)?.front().map(|v| v.info)
+    }
+    pub fn first_fault(&self) -> Option<u32> {
+        self.iter()
+            .find_map(|(&sig, info)| info.fault.is_some().then_some(sig))
+    }
+    pub fn dequeue(&mut self, mask: u64) -> Option<(u32, Delivery<S>)> {
+        let sig = self.next(mask)?;
+        Some((sig, self.remove(&sig)?))
     }
     pub fn next(&self, mask: u64) -> Option<u32> {
         let mut bits = self.bits() & mask;
@@ -119,28 +183,28 @@ impl Pending {
         (bits != 0).then(|| bits.trailing_zeros() + 1)
     }
     pub fn values(&self) -> impl Iterator<Item = &Info> {
-        self.0.values().flatten().map(|queued| &queued.info)
+        self.queues.values().flatten().map(|queued| &queued.info)
     }
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &Info)> {
-        self.0
+        self.queues
             .iter()
             .map(|(sig, q)| (sig, &q.front().expect("nonempty signal queue").info))
     }
     pub fn timer_mut(&mut self, sig: u32, id: i32) -> Option<&mut Info> {
-        self.0
+        self.queues
             .get_mut(&sig)?
             .iter_mut()
             .find(|i| i.timer.is_some_and(|t| t.0 == id))
             .map(|queued| &mut queued.info)
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.queues.is_empty()
     }
 }
-impl std::ops::Index<&u32> for Pending {
+impl<S> Index<&u32> for PendingQueue<S> {
     type Output = Info;
     fn index(&self, sig: &u32) -> &Info {
-        &self.0[sig].front().unwrap().info
+        &self.queues[sig].front().unwrap().info
     }
 }
 
@@ -149,8 +213,8 @@ mod tests {
     use super::*;
     #[test]
     fn deferred_delivery_restores_fifo_and_preserves_trace_observation() {
-        let mut q = Pending::default();
-        q.enqueue(
+        let mut q = PendingQueue::<()>::default();
+        q.push(
             34,
             Info {
                 sender: 11,
@@ -159,7 +223,7 @@ mod tests {
         )
         .unwrap();
         let first = q.remove(&34).unwrap();
-        q.enqueue(
+        q.push(
             34,
             Info {
                 sender: 22,
@@ -185,7 +249,7 @@ mod tests {
     }
     #[test]
     fn realtime_budget_preserves_fifo_and_cannot_drop_sigkill() {
-        let mut q = Pending::default();
+        let mut q = PendingQueue::<()>::default();
         let info = |sender| Info {
             user: None,
             sender,
@@ -197,11 +261,11 @@ mod tests {
             poll: None,
         };
         for i in 0..4096 {
-            q.enqueue(34, info(i)).unwrap();
+            q.push(34, info(i)).unwrap();
         }
-        assert_eq!(q.enqueue(34, info(9999)), Err(Errno(11)));
-        q.enqueue(9, info(1)).unwrap();
-        q.enqueue(9, info(2)).unwrap();
+        assert_eq!(q.push(34, info(9999)), Err(11));
+        q.push(9, info(1)).unwrap();
+        q.push(9, info(2)).unwrap();
         assert_eq!(q.remove(&9).unwrap().sender, 1);
         assert!(!q.contains_key(&9));
         for i in 0..4096 {

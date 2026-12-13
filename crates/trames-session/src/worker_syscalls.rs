@@ -676,17 +676,10 @@ impl Snapshot {
     /// task owns this Snapshot; its Cell avoids locks for unmasked completions.
     pub fn begin_wait_mask(&self, wait: &trames_linux::RetainedWait) {
         if let Some(mask) = wait.outer_mask() {
-            let mask = mask & !trames_kernel::signal::UNBLOCKABLE;
             if self.saved_wait_mask.get().is_none() {
                 let mut context = self.io_signals.context.lock().unwrap();
-                if context.wait_mask.is_none() {
-                    context.wait_generation = context.wait_generation.wrapping_add(1);
-                }
-                self.saved_wait_mask
-                    .set(Some(context.wait_mask.unwrap_or(context.mask)));
-                context.wait_mask = self.saved_wait_mask.get();
-                context.mask = mask;
-                self.io_signals.publish_mask(mask);
+                self.saved_wait_mask.set(Some(context.adopt_wait(mask)));
+                self.io_signals.publish_mask(context.mask);
             }
         }
     }
@@ -694,9 +687,7 @@ impl Snapshot {
         let mut restored = false;
         if self.saved_wait_mask.take().is_some() {
             let mut context = self.io_signals.context.lock().unwrap();
-            if let Some(mask) = context.wait_mask.take() {
-                context.mask = mask;
-                context.wait_generation = context.wait_generation.wrapping_add(1);
+            if let Some(mask) = context.restore_wait() {
                 self.io_signals.publish_mask(mask);
                 restored = true;
             }
@@ -799,16 +790,12 @@ impl Snapshot {
     fn commit_io_frame(&self, frame: trames_kernel::signal::FrameState) {
         self.io_signals.publish_mask(frame.mask);
         let mut context = self.io_signals.context.lock().unwrap();
-        if context.wait_mask != self.saved_wait_mask.get() {
-            context.wait_generation = context.wait_generation.wrapping_add(1);
-        }
-        *context = trames_kernel::signal::IoContext {
-            mask: frame.mask,
-            wait_mask: self.saved_wait_mask.get(),
-            wait_generation: context.wait_generation,
-            frames: frame.frames,
-            alt_stack: frame.alt_stack,
-        };
+        context.commit(
+            frame.mask,
+            self.saved_wait_mask.get(),
+            frame.frames,
+            frame.alt_stack,
+        );
     }
     pub fn enter_io_signal<C: Cpu>(
         &self,
@@ -818,9 +805,7 @@ impl Snapshot {
         mut info: trames_kernel::signal::Info,
         action: trames_kernel::signal::Action,
     ) -> Result<Option<trames_memory::PageFault>, Errno> {
-        if info.timer.is_none() && info.fault.is_none() && info.poll.is_none() {
-            info.sender = self.io_routes.namespace.local(info.sender);
-        }
+        info.translate_sender(|pid| self.io_routes.namespace.local(pid));
         let (frame, restore_mask) = self.io_frame_context();
         let state = cpu.architectural_state();
         #[cfg(not(feature = "guest-amd64"))]

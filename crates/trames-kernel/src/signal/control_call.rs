@@ -25,7 +25,7 @@ pub struct ControlCallFor<A: trames_memory::UserAbi> {
 }
 enum Input {
     Action(usize, Option<Action>),
-    Mask(control::MaskInput),
+    Mask(MaskInput),
     Stack(Option<AltStack>),
     Pending,
     Rseq,
@@ -115,7 +115,7 @@ impl<A: trames_memory::UserAbi> ControlCallFor<A> {
                 132 => AltStack::import(view, args[0]).map(Input::Stack),
                 134 => Actions::import(args, view)
                     .map(|(signal, action)| Input::Action(signal, action)),
-                135 => control::MaskInput::import(args, view).map(Input::Mask),
+                135 => MaskInput::import(args, view).map(Input::Mask),
                 136 if args[1] <= 8 => Ok(Input::Pending),
                 293 => Ok(Input::Rseq),
                 _ => Err(Errno(22)),

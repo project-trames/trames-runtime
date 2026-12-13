@@ -24,9 +24,7 @@ impl trames_vfs::SignalReader for TaskReader {
     }
     fn take(&self, mask: u64) -> Option<[u8; 128]> {
         let (sig, mut info) = self.task.dequeue(mask & !UNBLOCKABLE)?;
-        if info.user.is_none() && info.fault.is_none() && info.poll.is_none() {
-            info.sender = self.namespace.local(info.sender);
-        }
+        info.translate_sender(|pid| self.namespace.local(pid));
         Some(write_signalfd(sig, *info))
     }
     fn subscribe(&self, signal: &Arc<trames_vfs::IoSignal>) -> Vec<trames_vfs::IoSubscription> {

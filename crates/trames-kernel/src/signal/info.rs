@@ -13,6 +13,19 @@ pub struct Info {
     pub poll: Option<(u64, u32)>,
 }
 
+impl Info {
+    /// These ABI unions use the sender slot for different payloads. Only a
+    /// kernel-generated sender PID needs retention and namespace translation.
+    pub fn has_sender(&self) -> bool {
+        self.user.is_none() && self.timer.is_none() && self.fault.is_none() && self.poll.is_none()
+    }
+    pub fn translate_sender(&mut self, local: impl FnOnce(u32) -> u32) {
+        if self.has_sender() {
+            self.sender = local(self.sender);
+        }
+    }
+}
+
 pub fn write_siginfo(out: &mut [u8], sig: u32, info: Info) {
     if let Some(user) = info.user {
         // AArch64 kernel_siginfo is 48 bytes; the user expansion is zeroed.

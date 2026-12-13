@@ -350,15 +350,10 @@ impl Group {
             let mut state = self.state.lock().unwrap();
             let tasks = state.tasks();
             for task in &tasks {
-                if signal == 18 {
-                    for stop in 19..=22 {
-                        task.inbox.discard(stop);
-                        task.process().discard(stop);
-                    }
-                } else if matches!(signal, 19..=22) {
-                    task.inbox.discard(18);
-                    task.process().discard(18);
-                }
+                crate::signal::discard_opposing(signal, |other| {
+                    task.inbox.discard(other);
+                    task.process().discard(other);
+                });
             }
             let notice = if signal == 18 {
                 self.stopped.store(false, Ordering::Relaxed);
