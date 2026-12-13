@@ -329,13 +329,18 @@ impl PendingIo {
                 .iter()
                 .any(|s| s.notification_external())
     }
+    pub fn file_pending_ref(&self) -> Option<&FilePending> {
+        self.file.as_ref()
+    }
     pub fn file_pending(&self) -> Option<FilePending> {
         self.file.clone()
     }
     /// A FIFO rendezvous remains interruptible before descriptor publication,
     /// independently of submitted native file work and its copyout lifetime.
     pub fn interruptible_file_wait(&self) -> Option<bool> {
-        if self.process_page() {
+        // A remote request still owns the transfer while the peer runs.
+        // Dropping it to enter a handler could replay an accepted write.
+        if self.process_vm.is_some() {
             return Some(false);
         }
         if let Some(binder) = &self.binder {

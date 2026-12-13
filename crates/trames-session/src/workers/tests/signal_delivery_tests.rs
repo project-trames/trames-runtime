@@ -447,6 +447,64 @@ struct ControlWake;
 impl trames_shared::IoWake for ControlWake {
     fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
 }
+
+#[test]
+fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
+    for (number, args) in [
+        (270, [42, 0x1000, 1, 0x1100, 1, 0]),
+        (271, [42, 0x1000, 1, 0x1100, 1, 0]),
+        (117, [2, 42, 0x2000, 0x1200, 0, 0]),
+    ] {
+        let mut local = memory();
+        let mut remote = memory();
+        remote.memory_report().bind_read_waker(Arc::new(|_| {}));
+        for (at, base) in [(0x1000, 0x1200u64), (0x1100, 0x2000)] {
+            local.write(at, &base.to_le_bytes()).unwrap();
+            local.write(at + 8, &8u64.to_le_bytes()).unwrap();
+        }
+        let control = Arc::new(Control::new(100));
+        let epoch = crate::run_queue::Epoch::new(control.clone());
+        let wake: Arc<dyn trames_shared::IoWake> = epoch.clone();
+        let mut task = work(7, &[0xd4000001], 0, control);
+        let snapshot = syscall_snapshot();
+        snapshot.actions.set_handler(35, 0x20000);
+        let target = remote.transfer_target();
+        let trames_linux::IoAttempt::Blocked(wait) = snapshot.direct.start_process_vm(
+            number,
+            args,
+            &mut local,
+            7,
+            &Arc::downgrade(&wake),
+            move || Ok(Some(target)),
+        ) else {
+            panic!("expected remote request")
+        };
+        task.syscalls = Some(snapshot);
+        epoch.add(crate::run_queue::Job::new(task, 1, 0, None));
+        let job = epoch.take(0).unwrap();
+        let snapshot = job.work.syscalls.as_ref().unwrap();
+        snapshot
+            .io_signals
+            .inbox
+            .enqueue(35, Info::default())
+            .unwrap();
+        assert_eq!(snapshot.next_io_signal().unwrap().0, 35);
+        assert!(!wait.signal.ready());
+        epoch.park_io(job, wait);
+        epoch.await_io_park(7);
+        assert!(remote.activate_proc_reads());
+        epoch.await_ready_job(7);
+        let mut job = epoch.take(0).unwrap();
+        assert_eq!(job.stop_hold(), Some(true));
+        let snapshot = job.work.syscalls.as_ref().unwrap();
+        assert!(matches!(
+            snapshot.direct.resume(job.io.take().unwrap(), &mut local),
+            trames_linux::IoAttempt::Complete(Ok(_))
+        ));
+        assert_eq!(job.stop_hold(), Some(false));
+        assert_eq!(snapshot.next_io_signal().unwrap().0, 35);
+    }
+}
 #[test]
 fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_capabilities() {
     let mut vfs = trames_vfs::Vfs::default();

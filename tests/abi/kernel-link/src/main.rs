@@ -1067,8 +1067,22 @@ fn accepted_wait() -> Result<(), u32> {
 }
 
 fn restart_wait() -> Result<(), u32> {
-    use trames_kernel::signal::{Action, Interrupted};
+    use trames_kernel::signal::{Action, Boundary, Disposition, Interrupted};
     let before = arena::remaining();
+    for pending in [true, false] {
+        let state = Boundary {
+            committed: Boundary::io_committed(black_box(117), || black_box(pending)),
+            ..Default::default()
+        };
+        for disposition in [Disposition::Stop, Disposition::Handler] {
+            if Boundary::should_wake(black_box(disposition), || state, || false) == pending {
+                return Err(167);
+            }
+        }
+        if !Boundary::should_wake(Disposition::Handler, || state, || black_box(true)) {
+            return Err(168);
+        }
+    }
     for (op, number) in [(128, 98), (137, 98), (0, 449), (0, 455)] {
         for timed in [false, true] {
             for restart in [false, true] {

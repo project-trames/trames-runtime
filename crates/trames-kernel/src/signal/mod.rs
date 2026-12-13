@@ -4,6 +4,8 @@
 pub use trames_execution::signal_trampoline_address as trampoline_address;
 pub mod aarch64;
 mod alt_stack;
+mod boundary;
+pub use boundary::{Boundary, DeviceWait};
 mod context;
 mod control_operation;
 pub use context::IoContext;

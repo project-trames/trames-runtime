@@ -690,13 +690,10 @@ impl<C: Cpu> Starter<C> {
                                     thread_exit = crate::profile::user(work.memory.as_deref_mut().expect("exit View"), |memory| snapshot.exit_thread(work.pid, status, memory));
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
+                                let retained = crate::run_queue::Retained::new(job.io.as_ref(), job.retry.as_ref());
                                 let copying_control = snapshot.io_signals.has_pending_frame()
                                     || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)
-                                    || job.io.as_ref().is_some_and(|io|io.interruptible_file_wait() == Some(false))
-                                    || job.retry.as_ref().is_some_and(|call|call.file_checkpoint.is_some()
-                                        || call.file.as_ref().is_some_and(|file|!file.interruptible())
-                                        || call.binder.as_ref().is_some_and(|binder|!binder.interruptible())
-                                        || call.aio.as_ref().is_some_and(|aio|!aio.interruptible()));
+                                    || retained.copying();
                                 if !copying_control && snapshot.io_signals.trace_control_point(|| execution_state(&mut work.cpu, &mut engine)) {
                                     maintenance=true;break SliceOutcome::Yield { instructions: 0 };
                                 }
@@ -750,10 +747,12 @@ impl<C: Cpu> Starter<C> {
                                 if let Some((sig, shared, action)) = snapshot.next_io_signal() {
                                     let disposition = trames_kernel::signal::disposition(sig, action);
                                     let namespace_init = snapshot.io_routes.namespace.is_nested() && snapshot.task_ids.tgid == 1;
-                                    let stop_held=snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Namespace(_) | crate::run_queue::WaitState::Policy(_) | crate::run_queue::WaitState::Barrier(_) | crate::run_queue::WaitState::Page(_))) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Completion(wait)) if !wait.release.finished()) || job.pending_cpu.is_some() || job.hardware_wait.as_ref().is_some_and(|w|!w.ready())
-                                        || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
-                                        || job.io.as_ref().is_some_and(|io|matches!(io.number,2|270|271) || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_pending().is_some_and(|f|!f.interruptible()))
-                                        || job.retry.as_ref().is_some_and(|io|io.number==2 || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_checkpoint.is_some() || io.file.as_ref().is_some_and(|f|!f.interruptible()));
+                                    let boundary = retained.boundary(
+                                        job.waiting.as_ref(), snapshot.io_signals.has_pending_frame(),
+                                        job.pending_cpu.is_some() || job.checkpoint.is_some(),
+                                        job.hardware_wait.as_deref(), job.gpu_pending.as_ref(),
+                                    );
+                                    let stop_held = boundary.holds_stop();
                                     #[cfg(feature = "guest-amd64")]
                                     if sig != 9 && !stop_held && snapshot.io_signals.is_traced()
                                         && work.cpu.syscall_number() == 34
@@ -787,11 +786,9 @@ impl<C: Cpu> Starter<C> {
                                         continue;
                                     }
                                     if disposition == trames_kernel::signal::Disposition::Handler {
-                                        if let Some(p)=job.io.as_ref().and_then(|io|io.file_pending()).or_else(||job.retry.as_ref()?.file.clone()) {p.fuse_interrupt();}
+                                        if let Some(file) = retained.file() { file.fuse_interrupt(); }
                                     }
-                                    let uninterruptible = snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Namespace(_) | crate::run_queue::WaitState::Policy(_) | crate::run_queue::WaitState::Barrier(_) | crate::run_queue::WaitState::Page(_))) || matches!(&job.waiting,Some(crate::run_queue::WaitState::Completion(wait)) if !wait.release.finished()) || job.pending_cpu.is_some() || job.gpu_pending.is_some() || job.io.as_ref().is_some_and(|io| io.file_pending().is_some_and(|f|!f.interruptible()) || io.aio.as_ref().is_some_and(|call|!call.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || matches!(io.number, 2 | 270 | 271))
-                                        || job.retry.as_ref().is_some_and(|call| call.file.as_ref().is_some_and(|f|!f.interruptible()) || call.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || call.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || call.number == 2);
-                                    if disposition == trames_kernel::signal::Disposition::Handler && !uninterruptible {
+                                    if disposition == trames_kernel::signal::Disposition::Handler && boundary.allows_handler() {
                                         if let Err(error) = work.cpu.materialize_execution_state(&mut engine) {
                                             break SliceOutcome::Fault(error);
                                         }
@@ -905,8 +902,7 @@ impl<C: Cpu> Starter<C> {
                                 if job.hardware_wait.as_ref().is_some_and(|w|w.ready()) {job.hardware_wait=None;}
                                 let kernel_pending=job.pending_cpu.is_some()
                                     || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
-                                    || job.io.as_ref().is_some_and(|io|matches!(io.number,2|270|271) || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_pending().is_some_and(|f|!f.interruptible()))
-                                    || job.retry.as_ref().is_some_and(|io|io.number==2 || io.aio.as_ref().is_some_and(|aio|!aio.interruptible()) || io.binder.as_ref().is_some_and(|binder|!binder.interruptible()) || io.file_checkpoint.is_some() || io.file.as_ref().is_some_and(|f|!f.interruptible()));
+                                    || crate::run_queue::Retained::new(job.io.as_ref(), job.retry.as_ref()).committed();
                                 if !kernel_pending {maintenance=true;break SliceOutcome::Yield {instructions:0};}
                             }
                             if let Some(epoch) = &epoch {

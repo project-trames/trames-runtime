@@ -18,6 +18,8 @@ use trames_engine::DecodeStats;
 use trames_kernel::sync::binding::Binding;
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
+mod control;
+pub(super) use control::Retained;
 mod delivery;
 mod domains;
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -607,53 +609,23 @@ impl<C: Cpu> Job<C> {
     fn stopped(&self) -> bool {
         self.work.syscalls.as_ref().is_some_and(|s| s.quiesced())
     }
+    fn boundary(&self) -> trames_kernel::signal::Boundary {
+        Retained::new(self.io.as_ref(), self.retry.as_ref()).boundary(
+            self.waiting.as_ref(),
+            self.work
+                .syscalls
+                .as_ref()
+                .is_some_and(|s| s.io_signals.has_pending_frame()),
+            self.pending_cpu.is_some() || self.checkpoint.is_some(),
+            self.hardware_wait.as_deref(),
+            self.gpu_pending.as_ref(),
+        )
+    }
     pub fn stop_hold(&self) -> Option<bool> {
         if matches!(self.waiting, Some(WaitState::OwnerEvent)) {
             return None;
         }
-        Some(
-            matches!(
-                self.waiting,
-                Some(
-                    WaitState::Namespace(_)
-                        | WaitState::Policy(_)
-                        | WaitState::Barrier(_)
-                        | WaitState::Page(_)
-                )
-            ) || self.waiting.as_ref().is_some_and(WaitState::copy_pending)
-                || self
-                    .work
-                    .syscalls
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.io_signals.has_pending_frame())
-                || matches!(self.waiting, Some(WaitState::Completion(ref wait)) if !wait.release.finished())
-                || self.pending_cpu.is_some()
-                || self.checkpoint.is_some()
-                || self.hardware_wait.as_ref().is_some_and(|w| !w.ready())
-                || self
-                    .gpu_pending
-                    .as_ref()
-                    .is_some_and(|p| p.compile.is_some())
-                || self.io.as_ref().is_some_and(|io| {
-                    io.number == 2
-                        || io.aio.as_ref().is_some_and(|aio| !aio.interruptible())
-                        || io
-                            .binder
-                            .as_ref()
-                            .is_some_and(|binder| !binder.interruptible())
-                        || io.interruptible_file_wait() == Some(false)
-                })
-                || self.retry.as_ref().is_some_and(|io| {
-                    io.number == 2
-                        || io.aio.as_ref().is_some_and(|aio| !aio.interruptible())
-                        || io
-                            .binder
-                            .as_ref()
-                            .is_some_and(|binder| !binder.interruptible())
-                        || io.file_checkpoint.is_some()
-                        || io.file.as_ref().is_some_and(|f| !f.interruptible())
-                }),
-        )
+        Some(self.boundary().holds_stop())
     }
     fn wake_deadline(&self) -> Option<Instant> {
         let stopped = self.stopped();
@@ -673,9 +645,7 @@ impl<C: Cpu> Job<C> {
                 .and_then(WaitState::deadline),
             self.io
                 .as_ref()
-                .filter(|io| {
-                    !stopped || io.number == 2 || io.interruptible_file_wait() == Some(false)
-                })
+                .filter(|io| !stopped || Retained::io_committed(io))
                 .and_then(|io| io.wake_deadline()),
             self.gpu_pending
                 .as_ref()
@@ -744,7 +714,7 @@ impl<C: Cpu> Job<C> {
                 })
                 || matches!(&self.waiting, Some(WaitState::Completion(wait)) if wait.release.resumable(||self.work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_stopped())))
                 || self.io.as_ref().is_some_and(|io| {
-                    (io.number == 2 || io.interruptible_file_wait() == Some(false))
+                    Retained::io_committed(io)
                         && io.signal.ready()
                 });
         }
@@ -787,27 +757,15 @@ impl<C: Cpu> Job<C> {
         }
         self.work.syscalls.as_ref().is_some_and(|s| {
             s.next_io_signal().is_some_and(|(sig, _, action)| {
-                if action.handler > 1 &&
-                    self.io.as_ref().and_then(|io|io.file_pending()).or_else(||self.retry.as_ref()?.file.clone()).is_some_and(|p|p.fuse_interrupt_needed()) {return true;}
-                (action.handler <= 1
-                    && !(matches!(sig, 19..=22) && self.stop_hold() == Some(true)))
-                    || action.handler > 1
-                        && !(self.waiting.as_ref().is_some_and(WaitState::copy_pending)
-                            || s.io_signals.has_pending_frame()
-                            || matches!(&self.waiting, Some(WaitState::Namespace(_) | WaitState::Policy(_) | WaitState::Barrier(_) | WaitState::Page(_)))
-                            || matches!(&self.waiting, Some(WaitState::Completion(wait)) if !wait.release.finished())
-                            || self.gpu_pending.is_some()
-                            || self
-                                .retry
-                                .as_ref()
-                                .is_some_and(|call| call.file.is_some() || call.number == 2
-                                    || call.binder.as_ref().is_some_and(|binder|!binder.interruptible())
-                                    || call.aio.as_ref().is_some_and(|aio|!aio.interruptible()))
-                            || self
-                                .io
-                                .as_ref()
-                                .is_some_and(|io| io.file_pending().is_some() || io.number == 2
-                                    || io.interruptible_file_wait() == Some(false)))
+                trames_kernel::signal::Boundary::should_wake(
+                    trames_kernel::signal::disposition(sig, action),
+                    || self.boundary(),
+                    || {
+                        Retained::new(self.io.as_ref(), self.retry.as_ref())
+                            .file()
+                            .is_some_and(|file| file.fuse_interrupt_needed())
+                    },
+                )
             })
         }) || self.uring.as_ref().is_some_and(|ring| {
             ring.signal.ready() || ring.deadline().is_some_and(|d| d <= Instant::now())
