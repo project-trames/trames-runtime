@@ -1219,7 +1219,7 @@ impl Snapshot {
                 self.io_routes.process_mrelease(&self.fd_flags, args)
             }));
         }
-        let peek = number == 117 && matches!(args[0], 1 | 2 | 4 | 5);
+        let peek = trames_kernel::process_vm::trace_word(number, args[0]);
         (peek || matches!(number, 270 | 271) && args[0] as u32 != self.io_signals.local_tid()).then(
             || {
                 self.direct
@@ -1352,7 +1352,9 @@ impl Snapshot {
                     memory,
                 )
             }
-            117 if matches!(crate::profile::argument(cpu, 0), 1 | 2) => return None,
+            117 if trames_kernel::process_vm::trace_word(117, crate::profile::argument(cpu, 0)) => {
+                return None
+            }
             117 => self.io_routes.ptrace(
                 &self.io_signals,
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),

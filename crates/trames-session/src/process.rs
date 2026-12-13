@@ -2589,7 +2589,7 @@ impl<C: Cpu> Kernel<C> {
                     }
                 }
             },
-            number @ (270 | 271 | 117 | 448) if number != 117 || matches!(a[0],1|2|4|5) => {
+            number @ (270 | 271 | 117 | 448) if number != 117 || trames_kernel::process_vm::trace_word(number,a[0]) => {
                 let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors());
                 let attempt = if let Some(wait) = p.byte_wait.take() {
                     direct.resume(wait, &mut p.memory)

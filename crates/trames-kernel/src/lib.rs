@@ -20,6 +20,7 @@ pub mod parked;
 pub mod placement;
 pub mod power;
 pub mod preemption;
+pub mod process_vm;
 pub mod query;
 pub mod rseq;
 pub mod scheduling;

@@ -168,6 +168,7 @@ fn transaction() -> Result<(), u32> {
         return Err(19);
     }
     pipe.close(true, false);
+    process_transfer()?;
     futex_delivery()?;
     periodic_event()?;
     signals()?;
@@ -720,6 +721,41 @@ fn futex_delivery() -> Result<(), u32> {
     drop(wait);
     if !table.is_empty() {
         return Err(100);
+    }
+    Ok(())
+}
+
+fn process_transfer() -> Result<(), u32> {
+    use trames_kernel::{files::Errno, process_vm::Transfer};
+    let before = arena::remaining();
+    let mut t = Transfer::import(
+        black_box(117),
+        [5, 2, 0x1000, u64::MAX, 0, 0],
+        |_| unreachable!(),
+    )
+    .map_err(|e| e.0)?
+    .ok_or(103u32)?;
+    let part = t.span(4096, false).map_err(|e| e.0)?.ok_or(104u32)?;
+    if !t.word()
+        || !t.write()
+        || part.local != u64::MAX
+        || part.remote != 0x1000
+        || t.accept(part, black_box(8)) != Ok(Some(0))
+        || before != arena::remaining()
+    {
+        return Err(105);
+    }
+    let mut t = Transfer::import(black_box(270), [2, 0, 1, 16, 1, 0], |at| {
+        let mut pair = [0; 16];
+        pair[..8].copy_from_slice(&(0x1ffcu64 + at).to_le_bytes());
+        pair[8..].copy_from_slice(&16u64.to_le_bytes());
+        Ok(pair)
+    })
+    .map_err(|e| e.0)?
+    .ok_or(106u32)?;
+    let part = t.span(4096, true).map_err(|e| e.0)?.ok_or(107u32)?;
+    if part.len != 4 || t.accept(part, 4) != Ok(None) || t.failure(Errno(3)) != Ok(4) {
+        return Err(108);
     }
     Ok(())
 }

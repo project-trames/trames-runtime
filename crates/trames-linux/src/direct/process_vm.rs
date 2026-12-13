@@ -1,42 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::process_memory::{copy_local, import, Vectors};
+use crate::process_memory::{copy_local, import};
+use trames_kernel::process_vm::{Span, Transfer};
 use trames_memory::{TransferError, TransferRequest, TransferTarget, PAGE_SIZE, TRANSFER_WINDOW};
-
-struct Cursor {
-    vectors: std::vec::IntoIter<(u64, u64)>,
-    offset: u64,
-}
-impl Cursor {
-    fn new(vectors: Vectors) -> Self {
-        Self {
-            vectors: vectors.into_iter(),
-            offset: 0,
-        }
-    }
-    fn span(&mut self) -> Result<Option<(u64, u64)>, Errno> {
-        while let Some(&(base, len)) = self.vectors.as_slice().first() {
-            if self.offset < len {
-                return Ok(Some((
-                    base.checked_add(self.offset).ok_or(Errno(14))?,
-                    len - self.offset,
-                )));
-            }
-            self.vectors.next();
-            self.offset = 0;
-        }
-        Ok(None)
-    }
-}
 
 pub(super) struct Copy {
     target: TransferTarget,
-    local: Cursor,
-    remote: Cursor,
-    write: bool,
-    done: u64,
-    inflight: Option<(Arc<TransferRequest>, u64, usize)>,
-    word: Option<[u8; 8]>,
+    transfer: Transfer,
+    inflight: Option<(Arc<TransferRequest>, Span)>,
 }
 
 fn local_bytes(address: u64, data: &mut [u8], memory: &mut impl CpuMemory, write: bool) -> usize {
@@ -66,72 +37,58 @@ impl Copy {
         &mut self,
         memory: &mut impl CpuMemory,
         signal: &Arc<IoSignal>,
-        peek: bool,
     ) -> Result<Option<u64>, Errno> {
-        if let Some((request, local, requested)) = &self.inflight {
+        let write = self.transfer.write();
+        let word = self.transfer.word();
+        if let Some((request, part)) = &self.inflight {
             let Some(result) = request.take() else {
                 return Ok(None);
             };
-            if peek {
-                let bytes = result.map_err(|e| match e {
-                    TransferError::Fault => Errno(5),
-                    other => errno(other),
-                })?;
-                if bytes.len() != 8 {
-                    return Err(Errno(5));
+            let mut bytes = result.map_err(|e| match e {
+                TransferError::Fault if word => Errno(5),
+                other => errno(other),
+            })?;
+            if word {
+                let result = self.transfer.accept(*part, bytes.len())?;
+                if !write {
+                    memory.write(part.local, &bytes).map_err(|_| Errno(14))?;
                 }
-                if !self.write {
-                    memory.write(*local, &bytes).map_err(|_| Errno(14))?;
-                }
-                return Ok(Some(0));
+                return Ok(result);
             }
-            let mut bytes = result.map_err(errno)?;
-            let n = if self.write {
+            let count = if write {
                 bytes.len()
             } else {
-                local_bytes(*local, &mut bytes, memory, true)
+                local_bytes(part.local, &mut bytes, memory, true)
             };
-            self.done += n as u64;
-            if n < *requested {
-                return if self.done == 0 {
-                    Err(Errno(14))
-                } else {
-                    Ok(Some(self.done))
-                };
+            if let Some(result) = self.transfer.accept(*part, count)? {
+                return Ok(Some(result));
             }
-            self.local.offset += n as u64;
-            self.remote.offset += n as u64;
             self.inflight = None;
         }
-        let Some((local, n)) = self.local.span()? else {
-            return Ok(Some(self.done));
+        let Some(part) = self.transfer.span(TRANSFER_WINDOW, false)? else {
+            return Ok(Some(self.transfer.copied()));
         };
-        let Some((remote, m)) = self.remote.span()? else {
-            return Ok(Some(self.done));
-        };
-        let size = n.min(m).min(TRANSFER_WINDOW as u64) as usize;
-        let mut data = vec![0; size];
-        if let Some(word) = self.word {
-            data.copy_from_slice(&word);
-        } else if self.write {
-            let read = local_bytes(local, &mut data, memory, false);
-            if read == 0 {
-                return Err(Errno(14));
-            }
-            data.truncate(read);
-        }
-        let request = if peek {
-            self.target.submit_ptrace(
-                remote,
-                self.write,
-                data.as_slice().try_into().unwrap(),
-                signal.clone(),
-            )
+        let request = if word {
+            let data = if write {
+                part.local.to_le_bytes()
+            } else {
+                [0; 8]
+            };
+            self.target
+                .submit_ptrace(part.remote, write, data, signal.clone())
         } else {
-            self.target.submit(remote, self.write, data, signal.clone())
+            let mut data = vec![0; part.len];
+            if write {
+                let n = local_bytes(part.local, &mut data, memory, false);
+                if n == 0 {
+                    return Err(Errno(14));
+                }
+                data.truncate(n);
+            }
+            self.target.submit(part.remote, write, data, signal.clone())
         }
         .map_err(errno)?;
-        self.inflight = Some((request, local, size));
+        self.inflight = Some((request, part));
         Ok(None)
     }
 }
@@ -153,49 +110,19 @@ impl DirectSyscalls {
         wake: &Weak<dyn IoWake>,
         admit: impl FnOnce() -> Result<Option<TransferTarget>, Errno>,
     ) -> IoAttempt {
-        // Linux PEEK returns one word through the fourth syscall argument.
-        // Short remote reads must leave the output word untouched.
-        let vectors = if number == 117 {
-            if !matches!(args[0], 1 | 2 | 4 | 5) {
-                return IoAttempt::Complete(Err(Errno(22)));
-            }
-            Ok(Some((vec![(args[3], 8)], vec![(args[2], 8)])))
-        } else {
-            import(args, memory)
-        };
-        let (local, remote) = match vectors {
-            Ok(Some(vectors)) => vectors,
+        let transfer = match import(number, args, memory) {
+            Ok(Some(t)) => t,
             Ok(None) => return IoAttempt::Complete(Ok(0)),
             Err(error) => return IoAttempt::Complete(Err(error)),
         };
         let target = match admit() {
             Ok(Some(target)) => target,
-            Ok(None) if number == 117 => {
-                return IoAttempt::Complete(if matches!(args[0], 4 | 5) {
-                    memory
-                        .write_array(args[2], args[3].to_le_bytes())
-                        .map(|_| 0)
-                        .map_err(|_| Errno(5))
-                } else {
-                    memory
-                        .read_array::<8>(args[2])
-                        .map_err(|_| Errno(5))
-                        .and_then(|word| {
-                            memory.write_array(args[3], word).map_err(|_| Errno(14))?;
-                            Ok(0)
-                        })
-                });
-            }
-            Ok(None) => return IoAttempt::Complete(copy_local(number, local, remote, memory)),
+            Ok(None) => return IoAttempt::Complete(copy_local(transfer, memory)),
             Err(error) => return IoAttempt::Complete(Err(error)),
         };
         let copy = Copy {
             target,
-            local: Cursor::new(local),
-            remote: Cursor::new(remote),
-            write: number == 271 || number == 117 && matches!(args[0], 4 | 5),
-            word: (number == 117 && matches!(args[0], 4 | 5)).then(|| args[3].to_le_bytes()),
-            done: 0,
+            transfer,
             inflight: None,
         };
         self.resume_process_vm(
@@ -236,11 +163,10 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         pending.signal.reset();
         let copy = pending.process_vm.as_mut().unwrap();
-        let result = match copy.step(memory, &pending.signal, pending.number == 117) {
+        let result = match copy.step(memory, &pending.signal) {
             Ok(None) => return IoAttempt::Blocked(pending),
             Ok(Some(n)) => Ok(n),
-            Err(_) if copy.done != 0 => Ok(copy.done),
-            Err(error) => Err(error),
+            Err(error) => copy.transfer.failure(error),
         };
         IoAttempt::Complete(result)
     }
