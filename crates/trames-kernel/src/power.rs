@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest power controls validate Linux policy; they never call a host power API.
+#[cfg(feature = "hosted")]
 use trames_vfs::{capabilities, Credentials, Errno, PidNamespace};
 
+#[cfg(feature = "hosted")]
 pub fn prepare(
     credentials: &Credentials,
     namespace: &PidNamespace,
     args: [u64; 6],
 ) -> Result<(), Errno> {
-    if !credentials.has_ns_cap(namespace.user_namespace(), capabilities::SYS_BOOT) {
-        return Err(Errno(1));
+    validate(
+        credentials.has_ns_cap(namespace.user_namespace(), capabilities::SYS_BOOT),
+        namespace.is_nested(),
+        args,
+    )
+    .map_err(Errno)
+}
+
+/// Use authority in the PID namespace's owning user namespace. Only the
+/// caller can act on an accepted request, and only on the current instance.
+pub fn validate(can_boot: bool, nested: bool, args: [u64; 6]) -> Result<(), u32> {
+    if !can_boot {
+        return Err(1);
     }
     if args[0] as u32 != 0xfee1_dead
         || !matches!(
@@ -16,24 +29,32 @@ pub fn prepare(
             0x2812_1969 | 0x0512_1996 | 0x1604_1998 | 0x2011_2000
         )
     {
-        return Err(Errno(22));
+        return Err(22);
     }
     match args[2] as u32 {
         0xcdef_0123 | 0x4321_fedc => {}
-        0x0123_4567 | 0xa1b2_c3d4 | 0x4558_4543 | 0xd000_fce2 | 0x89ab_cdef | 0 => {
-            return Err(Errno(95))
-        }
-        _ => return Err(Errno(22)),
+        0x0123_4567 | 0xa1b2_c3d4 | 0x4558_4543 | 0xd000_fce2 | 0x89ab_cdef | 0 => return Err(95),
+        _ => return Err(22),
     }
     // Existing nested restart/status translation is unsupported. In particular,
     // its PID 1 may never shut down the containing userspace Linux instance.
-    if namespace.is_nested() {
-        return Err(Errno(95));
+    if nested {
+        return Err(95);
     }
     Ok(())
 }
 
 #[cfg(test)]
+#[test]
+fn nested_power_checks_do_not_precede_authority_or_magic() {
+    let valid = [0xfee1_dead, 0x2812_1969, 0xcdef_0123, 0, 0, 0];
+    assert_eq!(validate(false, true, [0; 6]), Err(1));
+    assert_eq!(validate(true, true, [0; 6]), Err(22));
+    assert_eq!(validate(true, true, valid), Err(95));
+    assert_eq!(validate(true, false, valid), Ok(()));
+}
+
+#[cfg(all(feature = "hosted", test))]
 mod tests {
     use super::*;
     #[test]

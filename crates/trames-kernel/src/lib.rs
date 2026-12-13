@@ -18,6 +18,7 @@ pub mod lifecycle;
 pub mod limits;
 pub mod parked;
 pub mod placement;
+pub mod power;
 pub mod preemption;
 pub mod query;
 pub mod rseq;
@@ -29,6 +30,7 @@ pub mod timers;
 pub mod usage;
 pub mod user_access;
 pub mod wake;
+pub mod x86_64;
 
 #[cfg(not(feature = "guest-amd64"))]
 pub type GuestAbi = trames_execution::Aarch64Abi;
@@ -43,8 +45,6 @@ pub mod family;
 #[cfg(feature = "hosted")]
 pub mod perf;
 #[cfg(feature = "hosted")]
-pub mod power;
-#[cfg(feature = "hosted")]
 pub mod task_control;
 #[cfg(feature = "hosted")]
 pub mod task_parent;
@@ -52,5 +52,3 @@ pub mod task_parent;
 mod user_copy;
 #[cfg(feature = "hosted")]
 pub mod vfork;
-#[cfg(feature = "hosted")]
-pub mod x86_64;
