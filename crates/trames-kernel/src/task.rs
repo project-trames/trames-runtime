@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! PID visibility is independent of the executor that later drops its projection.
+pub use crate::identity::Ids;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
-pub use crate::identity::Ids;
 /// Admission belongs to the original session resource, not its task table.
 /// Reserved construction, live tasks and unreaped zombies all consume a slot.
 pub struct Capacity {
