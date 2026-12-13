@@ -185,6 +185,7 @@ fn transaction() -> Result<(), u32> {
     cpu_sleep_wake()?;
     process_completion()?;
     reap_batch()?;
+    pidfd_wait()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1579,6 +1580,35 @@ fn reap_batch() -> Result<(), u32> {
     });
     if !ordered || next != 256 || pending.take().is_some() || arena::remaining() != before {
         return Err(155);
+    }
+    Ok(())
+}
+
+fn pidfd_wait() -> Result<(), u32> {
+    use trames_kernel::{
+        files::pid::descriptor::{Descriptor, WaitKey},
+        lifecycle::wait::{Record, Wait},
+    };
+    let before = arena::remaining();
+    let key = WaitKey::fresh();
+    let fd = Descriptor::new(42, key, false, false);
+    let request = Wait::parse(1, 95, [3, 9, 0, 4, 0, 0], |_| Ok((fd.key, false)))?;
+    let mut child = Record {
+        id: black_box(42),
+        pidfd_key: Some(key),
+        ..Record::default()
+    };
+    if !request.matches(&child, |n| n, 1) || !fd.publish(false) || fd.poll(1).0 != 1 {
+        return Err(156);
+    }
+    child.pidfd_key = Some(WaitKey::fresh());
+    if request.matches(&child, |n| n, 1)
+        || !fd.publish(true)
+        || fd.publish(false)
+        || fd.poll(1).0 != 0x11
+        || before != arena::remaining()
+    {
+        return Err(157);
     }
     Ok(())
 }

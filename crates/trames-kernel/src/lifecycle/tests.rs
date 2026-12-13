@@ -167,8 +167,10 @@ fn zombie_only_transfer_changes_wait_thread_but_retains_clone_class() {
 
 #[test]
 fn trap_and_group_events_are_distinct_and_pidfd_is_resolved_once() {
+    let key = crate::files::pid::descriptor::WaitKey::fresh();
     let mut record = Record {
         id: 13,
+        pidfd_key: Some(key),
         traced_by_parent: true,
         ..Default::default()
     };
@@ -177,7 +179,7 @@ fn trap_and_group_events_are_distinct_and_pidfd_is_resolved_once() {
     assert!(record.trace_event(Some(5)));
     let req = Wait::parse(1, 95, [3, 9, 0, 14, 0, 0], |fd| {
         assert_eq!(fd, 9);
-        Ok((13, true))
+        Ok((key, true))
     })
     .unwrap();
     assert!(req.matches(&record, |_| panic!(), 0));

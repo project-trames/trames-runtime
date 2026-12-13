@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original parent/child wait relationships, independent of CPU custody.
 //! Waiters serialize only against siblings and event consumers of this parent.
+use crate::files::pid::descriptor::WaitKey;
 pub use crate::lifecycle::wait::{ExitSignal, Wait};
 use crate::lifecycle::{
     members::Members,
@@ -80,9 +81,10 @@ impl Child {
         let mut state = self.0.lock().unwrap();
         let exited = state.record.exited || state.observer.as_ref().is_some_and(|o| o.exited());
         let reaped = state.record.reaped;
+        let key = *state.record.pidfd_key.get_or_insert_with(WaitKey::fresh);
         state
             .pidfd
-            .get_or_insert_with(|| Arc::new(trames_vfs::PidFd::new(id, exited, reaped)))
+            .get_or_insert_with(|| Arc::new(trames_vfs::PidFd::with_key(id, key, exited, reaped)))
             .clone()
     }
 
@@ -268,11 +270,15 @@ impl Child {
         {
             return Err(Errno(3));
         }
+        // The debugger has a distinct wait record, but targets the original
+        // process even if its first pidfd is opened after ptrace attachment.
+        let key = *real.record.pidfd_key.get_or_insert_with(WaitKey::fresh);
         // Keep one PID identity available through an observed thread's exit,
         // including descriptors first opened after the observer was installed.
         if real.record.thread_source && real.pidfd.is_none() {
-            real.pidfd = Some(Arc::new(trames_vfs::PidFd::new(
+            real.pidfd = Some(Arc::new(trames_vfs::PidFd::with_key(
                 real.record.id,
+                key,
                 false,
                 false,
             )));
@@ -287,6 +293,7 @@ impl Child {
             Self(Mutex::new(State {
                 record: Record {
                     id: real.record.id,
+                    pidfd_key: Some(key),
                     group: real.record.group,
                     owner: Some(owner),
                     traced_by_parent: true,
@@ -473,7 +480,7 @@ impl Wait {
             if namespace.local(target.pid()) == 0 {
                 return Err(10);
             }
-            Ok((target.pid(), nonblocking))
+            Ok((target.wait_key(), nonblocking))
         })
         .map_err(Errno)
     }
@@ -679,7 +686,7 @@ mod tests {
     fn wait4(options: u64) -> Wait {
         Wait {
             caller: 1,
-            pidfd_target: 0,
+            pidfd_target: None,
             nonblocking_pidfd: false,
             number: 260,
             args: [u32::MAX as u64, 0x1000, options, 0x1100, 0, 0],
@@ -688,7 +695,7 @@ mod tests {
     fn waitid(options: u64) -> Wait {
         Wait {
             caller: 1,
-            pidfd_target: 0,
+            pidfd_target: None,
             nonblocking_pidfd: false,
             number: 95,
             args: [0, 0, 0x1000, options, 0x1100, 0],
@@ -822,10 +829,14 @@ mod tests {
             assert!(!observed.reaped());
             let ns = PidNamespace::default();
             let mut mem = memory();
-            assert_eq!(tracer.wait(wait4(0), &ns, 1, &mut mem), Ok(Some(42)));
+            let by_fd = Wait::parse(1, 95, [3, 9, 0x1000, 4, 0, 0], |_| {
+                Ok((pid.wait_key(), false))
+            })
+            .unwrap();
+            assert_eq!(tracer.wait(by_fd, &ns, 1, &mut mem), Ok(Some(0)));
             assert_eq!(pid.poll(1).0, if thread { 0x11 } else { 1 });
             if !thread {
-                assert_eq!(parent.wait(wait4(0), &ns, 1, &mut mem), Ok(Some(42)));
+                assert_eq!(parent.wait(by_fd, &ns, 1, &mut mem), Ok(Some(0)));
             }
             assert_eq!(pid.poll(1).0, 0x11);
         }
@@ -918,6 +929,44 @@ mod tests {
         }
         assert_eq!(memory.read_array::<128>(0x1000).unwrap(), expected);
         assert_eq!(family.wait(wait4(0), &ns, 1, &mut memory), Ok(None));
+    }
+    #[test]
+    fn pidfd_wait_does_not_follow_a_recycled_pid() {
+        let vfs = trames_vfs::Vfs::default();
+        let family = Arc::new(Children::default());
+        let first = child(&family, 42, 1);
+        let fd = vfs
+            .descriptor_factory()
+            .reserve_pidfd(first.pidfd(42), 0)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let ns = PidNamespace::default();
+        let prepare = || {
+            Wait::prepare_with_files(
+                1,
+                95,
+                [3, u64::from(fd), 0x1000, 4, 0, 0],
+                &vfs.fd_flags_snapshot(),
+                &ns,
+            )
+            .unwrap()
+        };
+        let parked = prepare();
+        let mut mem = memory();
+        assert_eq!(family.wait(parked, &ns, 1, &mut mem), Ok(None));
+        first.exited(0);
+        assert_eq!(family.wait(wait4(0), &ns, 1, &mut mem), Ok(Some(42)));
+        let replacement = child(&family, 42, 1);
+        let fresh = replacement.pidfd(42);
+        assert!(family.ready(parked, &ns, 1));
+        replacement.exited(0);
+        for wait in [parked, prepare()] {
+            assert_eq!(family.wait(wait, &ns, 1, &mut mem), Err(Errno(10)));
+            assert!(!replacement.reaped());
+        }
+        assert!(fresh.exited());
+        assert_eq!(family.wait(wait4(0), &ns, 1, &mut mem), Ok(Some(42)));
     }
     #[test]
     fn parked_pidfd_wait_keeps_original_child_after_close_and_slot_reuse() {
@@ -1102,7 +1151,7 @@ mod tests {
             memory.write_array(0x1000, [0x55; 128]).unwrap();
             let request = Wait {
                 caller: 1,
-                pidfd_target: 0,
+                pidfd_target: None,
                 nonblocking_pidfd: false,
                 number,
                 args: if number == 260 {
@@ -1131,7 +1180,7 @@ mod tests {
         let mut memory = memory();
         let bad = Wait {
             caller: 1,
-            pidfd_target: 0,
+            pidfd_target: None,
             nonblocking_pidfd: false,
             number: 95,
             args: [0, 0, 1, 4 | 0x01000000, 0, 0],

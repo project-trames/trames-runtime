@@ -4,6 +4,7 @@
 pub mod exit;
 pub mod output;
 use super::parents::Parentage;
+use crate::files::pid::descriptor::WaitKey;
 use alloc::sync::Arc;
 
 /// The wait class follows the requested signal, even if the parent's later
@@ -39,6 +40,7 @@ pub struct Record {
     pub owner: Option<Arc<Parentage>>,
     pub exit_signal: ExitSignal,
     pub id: u32,
+    pub pidfd_key: Option<WaitKey>,
     pub group: u32,
     pub event: Option<i32>,
     pub trap: Option<i32>,
@@ -134,7 +136,7 @@ const WCLONE: u64 = 0x8000_0000;
 #[derive(Clone, Copy, Debug)]
 pub struct Wait {
     pub(crate) caller: u32,
-    pub(crate) pidfd_target: u32,
+    pub(crate) pidfd_target: Option<WaitKey>,
     pub(crate) nonblocking_pidfd: bool,
     pub number: u32,
     pub args: [u64; 6],
@@ -146,9 +148,9 @@ impl Wait {
         caller: u32,
         number: u32,
         args: [u64; 6],
-        resolve: impl FnOnce(u32) -> Result<(u32, bool), u32>,
+        resolve: impl FnOnce(u32) -> Result<(WaitKey, bool), u32>,
     ) -> Result<Self, u32> {
-        let mut pidfd = (0, false);
+        let mut pidfd = (None, false);
         match number {
             260 => {
                 if args[2] as u32 & !(11 | (WNOTHREAD | WALL | WCLONE) as u32) != 0 {
@@ -168,7 +170,8 @@ impl Wait {
                     return Err(22);
                 }
                 if which == 3 {
-                    pidfd = resolve(id as u32)?;
+                    let (key, nonblocking) = resolve(id as u32)?;
+                    pidfd = (Some(key), nonblocking);
                 }
             }
             _ => return Err(38),
@@ -230,7 +233,7 @@ impl Wait {
             match self.args[0] as u32 {
                 0 => true,
                 1 => local(child.id) == self.args[1] as u32,
-                3 => child.id == self.pidfd_target,
+                3 => self.pidfd_target.is_some() && child.pidfd_key == self.pidfd_target,
                 _ if self.args[1] as u32 == 0 => child.group == group,
                 _ => local(child.group) == self.args[1] as u32,
             }

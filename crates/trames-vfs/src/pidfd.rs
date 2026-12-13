@@ -1,51 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A pidfd retains only the identity and two terminal transitions of its target.
 use super::*;
-use std::sync::atomic::AtomicU8;
+use trames_kernel_files::pid::descriptor::{Descriptor as Target, WaitKey};
 
 pub const PIDFD_THREAD: u32 = 0x80; // O_EXCL
 
 pub struct PidFd {
-    pid: u32,
-    state: AtomicU8,
+    target: Target,
     changed: Arc<Readiness>,
     namespace: std::sync::OnceLock<(PidNamespace, Option<PidReference>)>,
 }
 
 impl PidFd {
     pub fn new(pid: u32, exited: bool, reaped: bool) -> Self {
+        Self::with_key(pid, WaitKey::fresh(), exited, reaped)
+    }
+    pub fn with_key(pid: u32, key: WaitKey, exited: bool, reaped: bool) -> Self {
         Self {
-            pid,
-            state: AtomicU8::new(if reaped { 2 } else { u8::from(exited) }),
+            target: Target::new(pid, key, exited, reaped),
             changed: Arc::default(),
             namespace: Default::default(),
         }
     }
 
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.target.pid
+    }
+
+    pub fn wait_key(&self) -> WaitKey {
+        self.target.key
     }
 
     pub fn exited(&self) -> bool {
-        self.state.load(Ordering::Relaxed) != 0
+        self.target.exited()
     }
 
     /// Retain only original PID translations, never the target's task or Files.
     /// CLONE_PIDFD binds after successful birth; pidfd_open binds the live target.
     pub fn bind_namespace(&self, namespace: &PidNamespace) {
         self.namespace
-            .get_or_init(|| (namespace.clone(), namespace.retain(self.pid)));
+            .get_or_init(|| (namespace.clone(), namespace.retain(self.target.pid)));
     }
 
     pub(super) fn proc_ids(&self, observer: &PidNamespace) -> Vec<i64> {
-        if self.state.load(Ordering::Relaxed) == 2 {
+        if self.target.reaped() {
             return vec![-1];
         }
         self.namespace.get().map_or_else(
-            || vec![i64::from(observer.local(self.pid))],
+            || vec![i64::from(observer.local(self.target.pid))],
             |(namespace, _)| {
                 namespace
-                    .relative_hierarchy(observer, self.pid)
+                    .relative_hierarchy(observer, self.target.pid)
                     .into_iter()
                     .map(i64::from)
                     .collect()
@@ -54,8 +59,7 @@ impl PidFd {
     }
 
     pub fn publish(&self, reaped: bool) {
-        let state = if reaped { 2 } else { 1 };
-        if self.state.fetch_max(state, Ordering::Relaxed) < state {
+        if self.target.publish(reaped) {
             self.changed.notify_atomic();
         }
     }
@@ -66,13 +70,7 @@ impl DirectPoll for PidFd {
         self as *const Self as usize
     }
     fn poll(&self, events: u16) -> (u16, [u64; 2]) {
-        let state = self.state.load(Ordering::Relaxed);
-        let mask = match state {
-            0 => 0,
-            1 => events & 0x41,
-            _ => events & 0x41 | 0x10,
-        };
-        (mask, [u64::from(state), 0])
+        self.target.poll(events)
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.changed.subscribe(signal)
