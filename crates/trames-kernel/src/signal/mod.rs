@@ -16,6 +16,7 @@ mod policy;
 #[cfg(test)]
 mod policy_tests;
 mod selection;
+pub mod send;
 mod sighand;
 pub use sighand::Sighand;
 mod wait;

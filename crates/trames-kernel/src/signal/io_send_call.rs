@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One accepted signal send; partial user input never repeats an enqueue.
 use super::*;
-use crate::user_copy::{Copies, CopyError};
+use crate::user_access::{Failure, View};
 use trames_memory::PageFault;
 #[cfg(test)]
 #[path = "io_send_copy_tests.rs"]
@@ -16,7 +16,7 @@ pub struct Call {
     number: u32,
     args: [u64; 6],
     pidfd: Option<PidSignal>,
-    input: Copies,
+    input: SendInput,
     fault: Option<PageFault>,
     result: Option<Result<u64, Errno>>,
 }
@@ -37,7 +37,7 @@ impl Call {
             number,
             args,
             pidfd: None,
-            input: Default::default(),
+            input: SendInput::new(number, args),
             fault: None,
             result: None,
         }
@@ -54,7 +54,6 @@ impl Call {
     fn complete(&mut self, result: Result<u64, Errno>) -> Option<Result<u64, Errno>> {
         self.pidfd = None;
         self.owner = None;
-        self.input = Default::default();
         self.fault = None;
         self.result = Some(result);
         Some(result)
@@ -66,34 +65,25 @@ impl Call {
         self.fault = None;
         match self.progress(memory) {
             Ok(value) => self.complete(Ok(value)),
-            Err(CopyError::Error(error)) => self.complete(Err(error)),
-            Err(CopyError::Page(fault)) => {
+            Err(Failure::Error(errno)) => self.complete(Err(Errno(errno))),
+            Err(Failure::Page(fault)) => {
                 self.fault = Some(fault);
                 None
             }
         }
     }
-    fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<u64, CopyError> {
+    fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<u64, Failure<PageFault>> {
         let owner = self.owner.as_ref().unwrap();
         if self.number == 424 && self.pidfd.is_none() {
             self.pidfd = Some(
                 owner
                     .routes
                     .accept_pid_signal(&owner.files, self.args)
-                    .map_err(CopyError::Error)?,
+                    .map_err(|error| Failure::Error(error.0))?,
             );
         }
         let (number, args) = (self.number, self.args);
-        let user = self.input.run(memory, |view| {
-            let address = args[if number == 240 { 3 } else { 2 }];
-            if number == 424 && address == 0 {
-                Ok(None)
-            } else {
-                let signo =
-                    (number != 424).then_some(args[if number == 240 { 2 } else { 1 }] as u32);
-                IoRoutes::copy_signal_info(view, address, signo).map(Some)
-            }
-        })?;
+        let user = self.input.progress(&mut View(memory))?;
         if number == 424 {
             owner
                 .routes
@@ -103,6 +93,6 @@ impl Call {
                 .routes
                 .queued_value(&owner.source, number, args, user.unwrap())
         }
-        .map_err(CopyError::Error)
+        .map_err(|error| Failure::Error(error.0))
     }
 }

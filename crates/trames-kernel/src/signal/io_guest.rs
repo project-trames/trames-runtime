@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest senders use the same resource queues as timers, signalfd and FASYNC.
 use super::*;
+use crate::signal::send::{self, PidScope, SendInput};
 #[path = "io_send_call.rs"]
 mod retained;
 pub use retained::Call as SendCall;
@@ -8,7 +9,7 @@ pub use retained::Call as SendCall;
 struct PidSignal {
     _file: trames_vfs::SharedFd,
     target: Arc<trames_vfs::PidFd>,
-    scope: u32,
+    scope: PidScope,
     thread: bool,
 }
 
@@ -159,9 +160,7 @@ impl IoRoutes {
         memory: &impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
         Some((|| {
-            let address = a[if number == 240 { 3 } else { 2 }];
-            let sig = a[if number == 240 { 2 } else { 1 }] as u32;
-            let user = Self::copy_signal_info(memory, address, Some(sig))?;
+            let user = Self::copy_signal_info(memory, number, a)?.ok_or(Errno(22))?;
             self.queued_value(source, number, a, user)
         })())
     }
@@ -258,11 +257,7 @@ impl IoRoutes {
         memory: &impl CpuMemory,
     ) -> Result<u64, Errno> {
         let accepted = self.accept_pid_signal(files, a)?;
-        let user = if a[2] == 0 {
-            None
-        } else {
-            Some(Self::copy_signal_info(memory, a[2], None)?)
-        };
+        let user = Self::copy_signal_info(memory, 424, a)?;
         self.pid_signal_value(source, a, accepted, user)
     }
     fn accept_pid_signal(
@@ -270,10 +265,7 @@ impl IoRoutes {
         files: &trames_vfs::FdFlags,
         args: [u64; 6],
     ) -> Result<PidSignal, Errno> {
-        let scope = args[3] as u32;
-        if !matches!(scope, 0 | 1 | 2 | 4) {
-            return Err(Errno(22));
-        }
+        let scope = PidScope::parse(args[3]).map_err(Errno)?;
         let (file, target, flags) = files.retained_pidfd(args[0] as u32)?;
         if self.namespace.local(target.pid()) == 0 {
             return Err(Errno(22));
@@ -282,7 +274,7 @@ impl IoRoutes {
             _file: file,
             target,
             scope,
-            thread: scope == 1 || scope == 0 && flags & trames_vfs::PIDFD_THREAD != 0,
+            thread: scope.thread(flags & trames_vfs::PIDFD_THREAD != 0),
         })
     }
     fn pid_signal_value(
@@ -295,15 +287,15 @@ impl IoRoutes {
         let global = accepted.target.pid();
         let sig = args[1] as u32;
         if let Some(user) = user {
-            if u32::from_le_bytes(user[..4].try_into().unwrap()) != sig {
-                return Err(Errno(22));
-            }
-            Self::signal_info_permission(user, accepted.scope != 4 && source.tid() == global)?;
+            accepted
+                .scope
+                .check(&user, sig, source.tid() == global)
+                .map_err(Errno)?;
         }
         // Match the retained pid object only after importing the user info.
         // A dead/reused target cannot replace an input-copy error or receive
         // a signal intended for the original pidfd identity.
-        let groups = if accepted.scope == 4 {
+        let groups = if accepted.scope == PidScope::Group {
             let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
             for task in self.directory.tasks(2, global) {
                 groups.entry(task.tgid()).or_default().push(task);
@@ -331,68 +323,28 @@ impl IoRoutes {
         args: [u64; 6],
         user: [u8; 48],
     ) -> Result<u64, Errno> {
-        if number == 240 && (args[0] as u32 as i32 <= 0 || args[1] as u32 as i32 <= 0) {
-            return Err(Errno(22));
-        }
-        let target = args[if number == 240 { 1 } else { 0 }] as u32;
-        Self::signal_info_permission(user, self.namespace.local(source.tid()) == target)?;
-        if number == 138 && args[0] as u32 as i32 <= 0 {
-            return Err(Errno(3));
-        }
-        let mut route = args;
-        route[0] = args[0] as u32 as u64;
-        if number == 240 {
-            route[1] = args[1] as u32 as u64;
-        }
-        self.send_info(
-            source,
-            if number == 138 { 129 } else { 131 },
-            route,
-            Some(user),
-        )
-        .expect("accepted queued signal route")
-    }
-    fn signal_info_permission(user: [u8; 48], to_self: bool) -> Result<(), Errno> {
-        let code = i32::from_le_bytes(user[8..12].try_into().unwrap());
-        if (code >= 0 || code == -6) && !to_self {
-            Err(Errno(1))
-        } else {
-            Ok(())
-        }
+        let (route, args) =
+            send::queued(number, args, &user, || self.namespace.local(source.tid()))
+                .map_err(Errno)?;
+        self.send_info(source, route, args, Some(user))
+            .expect("accepted queued signal route")
     }
     fn copy_signal_info(
         memory: &impl CpuMemory,
-        address: u64,
-        override_signo: Option<u32>,
-    ) -> Result<[u8; 48], Errno> {
-        let mut user = memory.read_array::<48>(address).map_err(|_| Errno(14))?;
-        // rt_[tg]sigqueueinfo replaces si_signo before checking its layout;
-        // pidfd_send_signal checks the supplied signo after the full copy.
-        if let Some(signo) = override_signo {
-            user[..4].copy_from_slice(&signo.to_le_bytes());
-        }
-        let sig = u32::from_le_bytes(user[..4].try_into().unwrap());
-        let code = i32::from_le_bytes(user[8..12].try_into().unwrap());
-        let limit = match sig {
-            4 => 11,
-            5 => 6,
-            7 => 5,
-            8 => 15,
-            11 => 10,
-            17 | 29 => 6,
-            31 => 2,
-            _ => 6,
-        };
-        let known =
-            (-7..=0).contains(&code) || code == -60 || code == 128 || code > 0 && code <= limit;
-        if !known {
-            let at = address.checked_add(48).ok_or(Errno(14))?;
-            let expansion = memory.read_array::<80>(at).map_err(|_| Errno(14))?;
-            if expansion.iter().any(|byte| *byte != 0) {
-                return Err(Errno(7));
-            }
-        }
-        Ok(user)
+        number: u32,
+        args: [u64; 6],
+    ) -> Result<Option<[u8; 48]>, Errno> {
+        use crate::user_access::Failure;
+        SendInput::new(number, args)
+            .load(|at, bytes| {
+                memory
+                    .read(at, bytes)
+                    .map_err(|_| Failure::<core::convert::Infallible>::Error(14))
+            })
+            .map_err(|error| match error {
+                Failure::Error(errno) => Errno(errno),
+                Failure::Page(never) => match never {},
+            })
     }
     fn send_info(
         &self,
