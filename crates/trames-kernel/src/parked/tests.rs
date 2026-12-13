@@ -161,3 +161,19 @@ fn bulk_transfer_preserves_original_interests_and_already_issued_expiries() {
     assert!(queue.is_empty() && !queue.external() && !queue.device_pending());
     assert_eq!(moved, 100);
 }
+
+#[test]
+fn resource_deadlines_preserve_ownership_until_the_operation_finishes() {
+    use super::Expiry;
+    let mut registration = Some(17);
+    assert_eq!(Expiry::Recheck.apply(&mut registration, |_| 1), None);
+    assert_eq!(registration, Some(17));
+    assert_eq!(
+        Expiry::Complete.apply(&mut registration, |v| v + 1),
+        Some(18)
+    );
+    assert_eq!(Expiry::Complete.apply(&mut registration, |_| 1), None);
+    let mut delay = Some(42);
+    assert_eq!(Expiry::Retry.apply(&mut delay, |_| 1), None);
+    assert!(delay.is_none());
+}

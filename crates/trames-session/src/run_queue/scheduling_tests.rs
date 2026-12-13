@@ -468,3 +468,53 @@ fn page_subscription_returning_late_cannot_displace_the_current_executor() {
     );
     assert!(!old.ready());
 }
+
+fn page_review(maintenance: bool) {
+    use trames_execution::SyscallRegisters;
+    struct Resource(Instant);
+    impl trames_shared::ResourceWait for Resource {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn subscribe(
+            &self,
+            _: &Arc<trames_shared::IoSignal>,
+        ) -> Vec<trames_shared::IoSubscription> {
+            Vec::new()
+        }
+        fn deadline(&self) -> Option<Instant> {
+            Some(self.0)
+        }
+    }
+    let e = epoch::<false>(1);
+    let mut m = memory();
+    e.add(job(1, &e, &mut m));
+    let mut task = e.take_with_engine(0, &mut ()).unwrap();
+    task.work.cpu.set_syscall_result(0x5a5a);
+    let resource = Arc::new(Resource(Instant::now()));
+    let pending = trames_memory::PageWait::resource(resource);
+    let wait = PageWait::new(pending.clone());
+    let state = Some(WaitState::Page(wait.clone()));
+    if maintenance {
+        task.waiting = state;
+        e.park_maintenance(task);
+    } else {
+        e.park(task, state);
+    }
+    let task = e.take_with_engine(0, &mut ()).unwrap();
+    assert_eq!(task.work.cpu.syscall_result(), 0x5a5a);
+    assert!(matches!(&task.waiting, Some(WaitState::Page(w)) if Arc::ptr_eq(w, &wait)));
+    assert!(!wait.ready());
+    pending.finish();
+    assert!(wait.ready());
+}
+
+#[test]
+fn page_review_after_parking_preserves_wait_and_registers() {
+    page_review(false);
+}
+
+#[test]
+fn page_review_after_maintenance_preserves_wait_and_registers() {
+    page_review(true);
+}

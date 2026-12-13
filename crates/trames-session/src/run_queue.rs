@@ -185,23 +185,26 @@ impl WaitState {
         }
     }
     fn deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Futex { deadline, .. } => {
-                deadline.as_ref().and_then(crate::futex::Deadline::host)
-            }
-            Self::Sleep { deadline, .. } | Self::Cgroup(deadline) => Some(*deadline),
-            Self::ClockSleep(wait) => wait.deadline(),
+        self.expiry().map(|(at, _)| at)
+    }
+    fn expiry(&self) -> Option<(Instant, trames_kernel::parked::Expiry)> {
+        use trames_kernel::parked::Expiry::{Complete, Recheck, Retry};
+        Some(match self {
+            Self::Futex { deadline, .. } => (deadline.as_ref()?.host()?, Complete),
+            Self::Sleep { deadline, .. } => (*deadline, Complete),
+            Self::ClockSleep(wait) => (wait.deadline()?, Complete),
+            Self::Cgroup(deadline) => (*deadline, Retry),
+            Self::Custody(wait) => (wait.deadline()?, Retry),
+            Self::Signal(wait) => (wait.deadline()?, Recheck),
+            Self::Page(wait) => (wait.deadline()?, Recheck),
+            Self::Child(wait) => (wait.deadline()?, Recheck),
+            Self::Delivery(wait) => (wait.deadline()?, Recheck),
             Self::OwnerEvent
             | Self::Completion(_)
             | Self::Namespace(_)
             | Self::Policy(_)
-            | Self::Barrier(_) => None,
-            Self::Custody(wait) => wait.deadline(),
-            Self::Signal(wait) => wait.deadline(),
-            Self::Page(wait) => wait.deadline(),
-            Self::Child(wait) => wait.deadline(),
-            Self::Delivery(wait) => wait.deadline(),
-        }
+            | Self::Barrier(_) => return None,
+        })
     }
     fn woken(&self) -> bool {
         matches!(self, Self::Futex { wait, .. } if wait.woken())
@@ -221,7 +224,7 @@ impl WaitState {
     fn matches_ticket(&self, ticket: &Arc<Ticket>) -> bool {
         matches!(self, Self::Futex { wait, .. } if Arc::ptr_eq(&wait.ticket, ticket))
     }
-    fn expire(&self) -> u64 {
+    fn expire(self) -> u64 {
         match self {
             Self::Futex { wait, .. } if wait.timeout() => 0u64.wrapping_sub(110),
             Self::Futex { wait, .. } => wait.value(),
@@ -560,6 +563,17 @@ impl<C: Cpu> Job<C> {
                 ..Default::default()
             },
         })
+    }
+    fn review_deadline(&mut self, now: Instant) {
+        let Some((at, action)) = self.waiting.as_ref().and_then(WaitState::expiry) else {
+            return;
+        };
+        if at > now || self.stopped() || self.restart_sleep_after_stop() {
+            return;
+        }
+        if let Some(value) = action.apply(&mut self.waiting, WaitState::expire) {
+            self.work.trace.finish(&mut self.work.cpu, value);
+        }
     }
     pub fn restart_sleep_after_stop(&mut self) -> bool {
         if !matches!(
@@ -2259,20 +2273,7 @@ impl<C: Cpu> Epoch<C> {
                 let Some(mut job) = q.parked.remove(&pid) else {
                     continue;
                 };
-                if job
-                    .waiting
-                    .as_ref()
-                    .and_then(WaitState::deadline)
-                    .is_some_and(|d| d <= now)
-                    && !matches!(job.waiting, Some(WaitState::Signal(_)))
-                    && !job.stopped()
-                    && !job.restart_sleep_after_stop()
-                {
-                    let waiting = job.waiting.take().unwrap();
-                    if !matches!(waiting, WaitState::Cgroup(_) | WaitState::Custody(_)) {
-                        job.work.trace.finish(&mut job.work.cpu, waiting.expire());
-                    }
-                }
+                job.review_deadline(now);
                 // I/O must perform a final resource check and scatter, even on
                 // timeout. Keep its pending call and do not execute SVC twice.
                 job.stats.resumes += 1;
@@ -2623,19 +2624,8 @@ impl<C: Cpu> Epoch<C> {
                 let value = job.waiting.as_ref().unwrap().value();
                 job.waiting = None;
                 job.work.trace.finish(&mut job.work.cpu, value);
-            } else if job
-                .waiting
-                .as_ref()
-                .and_then(WaitState::deadline)
-                .is_some_and(|d| d <= Instant::now())
-                && !matches!(job.waiting, Some(WaitState::Signal(_)))
-                && !job.stopped()
-                && !job.restart_sleep_after_stop()
-            {
-                let waiting = job.waiting.take().unwrap();
-                if !matches!(waiting, WaitState::Cgroup(_)) {
-                    job.work.trace.finish(&mut job.work.cpu, waiting.expire());
-                }
+            } else {
+                job.review_deadline(Instant::now());
             }
             if job.ring_ready() || !job.guest_waiting() {
                 self.ready(&mut q, job, &mut exits);

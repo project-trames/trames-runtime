@@ -14,6 +14,29 @@ pub struct Interest {
     pub compiling: bool,
 }
 
+/// An index deadline can end a syscall, release a scheduling delay, or
+/// request another check of an accepted resource. Only the first may publish
+/// a syscall result. Rechecks keep the exact operation and its subscriptions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expiry {
+    Complete,
+    Retry,
+    Recheck,
+}
+
+impl Expiry {
+    pub fn apply<W, R>(self, slot: &mut Option<W>, finish: impl FnOnce(W) -> R) -> Option<R> {
+        match self {
+            Self::Complete => slot.take().map(finish),
+            Self::Retry => {
+                *slot = None;
+                None
+            }
+            Self::Recheck => None,
+        }
+    }
+}
+
 pub trait Wait {
     type Time: Copy + Ord;
     fn deadline(&self) -> Option<Self::Time>;
