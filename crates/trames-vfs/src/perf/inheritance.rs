@@ -250,7 +250,7 @@ impl Clock {
                     continue;
                 }
                 if counter.attr.enable_on_exec {
-                    counter.attr.enable_on_exec = false;
+                    counter.attr.0.enable_on_exec = false;
                     if !counter.enabled {
                         counter.control(0x2400);
                     }

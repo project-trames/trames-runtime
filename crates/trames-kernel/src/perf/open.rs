@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An event is created only after the original attr and unknown tail finish.
 use super::*;
-use crate::user_copy::{Copies, CopyError};
+use crate::user_access::View;
 use std::sync::Arc;
-use trames_memory::{CopiedOutput, MemoryError, PageFault};
+use trames_memory::PageFault;
 #[cfg(test)]
 mod tests;
 struct Owner {
@@ -16,9 +16,7 @@ pub struct OpenCall {
     owner: Option<Owner>,
     args: [u64; 6],
     cpus: usize,
-    input: Copies,
-    output: CopiedOutput,
-    size_error: bool,
+    input: Input,
     fault: Option<PageFault>,
     result: Option<Result<u64, Errno>>,
 }
@@ -40,9 +38,7 @@ impl OpenCall {
             }),
             args,
             cpus,
-            input: Default::default(),
-            output: Default::default(),
-            size_error: false,
+            input: Input::new(args),
             fault: None,
             result: None,
         }
@@ -58,8 +54,6 @@ impl OpenCall {
     }
     fn complete(&mut self, result: Result<u64, Errno>) -> Option<Result<u64, Errno>> {
         self.owner = None;
-        self.input = Default::default();
-        self.output = Default::default();
         self.fault = None;
         self.result = Some(result);
         Some(result)
@@ -69,53 +63,23 @@ impl OpenCall {
             return Some(result);
         }
         self.fault = None;
-        match self.progress(memory) {
-            Ok(value) => self.complete(Ok(value)),
-            Err(CopyError::Error(error)) => self.complete(Err(error)),
-            Err(CopyError::Page(fault)) => {
+        let attr = match self.input.progress(&mut View(memory)) {
+            Ok(attr) => attr,
+            Err(Failure::Error(errno)) => return self.complete(Err(Errno(errno))),
+            Err(Failure::Page(fault)) => {
                 self.fault = Some(fault);
-                None
+                return None;
             }
-        }
-    }
-    fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<u64, CopyError> {
-        if !self.size_error {
-            if self.args[4] & !15 != 0 {
-                return Err(CopyError::Error(Errno(22)));
-            }
-            let attr = self
-                .input
-                .run(memory, |view| Attr::import(view, self.args[0]))?;
-            match attr {
-                trames_vfs::perf::AttrInput::Value(attr) => {
-                    let owner = self.owner.as_ref().unwrap();
-                    return owner
-                        .routes
-                        .perf_open_attr(
-                            &owner.caller,
-                            &owner.files,
-                            &owner.factory,
-                            self.args,
-                            self.cpus,
-                            attr,
-                        )
-                        .map_err(CopyError::Error);
-                }
-                trames_vfs::perf::AttrInput::SizeError => {
-                    let address = self.args[0]
-                        .checked_add(4)
-                        .ok_or(CopyError::Error(Errno(14)))?;
-                    self.output.push_scalar(address, &136u32.to_le_bytes());
-                    self.size_error = true;
-                    self.input = Default::default();
-                }
-            }
-        }
-        // perf_copy_attr returns E2BIG even when its best-effort size store
-        // fails. A genuine temporary page wait still resumes that one store.
-        if let Err(MemoryError::Pending(fault)) = self.output.progress(memory) {
-            return Err(CopyError::Page(fault));
-        }
-        Err(CopyError::Error(Errno(7)))
+        };
+        let owner = self.owner.as_ref().unwrap();
+        let result = owner.routes.perf_open_attr(
+            &owner.caller,
+            &owner.files,
+            &owner.factory,
+            self.args,
+            self.cpus,
+            attr.into(),
+        );
+        self.complete(result)
     }
 }

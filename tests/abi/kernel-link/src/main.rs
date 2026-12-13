@@ -173,6 +173,7 @@ fn transaction() -> Result<(), u32> {
     sleep_entry()?;
     accepted_wait()?;
     restart_wait()?;
+    perf_import()?;
     periodic_event()?;
     signals()?;
     signal_frame()?;
@@ -1051,6 +1052,54 @@ fn restart_wait() -> Result<(), u32> {
     }
     if arena::remaining() != before {
         return Err(118);
+    }
+    Ok(())
+}
+
+fn perf_import() -> Result<(), u32> {
+    use trames_kernel::{
+        perf::{Input, Scope, Target},
+        user_access::{Failure, UserMemory},
+    };
+    const START: u64 = 0x1f68;
+    struct Image(bool);
+    impl UserMemory for Image {
+        type Fault = ();
+        fn load(&mut self, at: u64, out: &mut [u8]) -> Result<(), Failure<()>> {
+            if !self.0 && at >= 0x2000 {
+                return Err(Failure::Page(()));
+            }
+            if self.0 && at < 0x2000 {
+                return Err(Failure::Error(14));
+            }
+            out.fill(0);
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = match at - START + i as u64 {
+                    0 => 1,
+                    5 => 16,
+                    8 => 6,
+                    _ => 0,
+                };
+            }
+            Ok(())
+        }
+        fn store(&mut self, _: u64, _: &[u8]) -> Result<(), Failure<()>> {
+            Err(Failure::Error(14))
+        }
+    }
+    let before = arena::remaining();
+    let args = black_box([START, 7, 1, u64::MAX, 4, 0]);
+    let mut input = Input::new(args);
+    if !matches!(input.progress(&mut Image(false)), Err(Failure::Page(()))) {
+        return Err(121);
+    }
+    let event = input.progress(&mut Image(true)).map_err(|_| 122u32)?;
+    let scope = Scope::parse(args, 2)?;
+    if event.into_fields().config != 6
+        || scope.target != Target::Cgroup(7)
+        || arena::remaining() != before
+    {
+        return Err(123);
     }
     Ok(())
 }

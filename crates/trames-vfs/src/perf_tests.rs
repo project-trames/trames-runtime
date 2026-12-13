@@ -10,7 +10,7 @@ fn memory() -> Memory {
     memory
 }
 fn attr(config: u64, format: u64, disabled: bool) -> Attr {
-    Attr {
+    Attr(Attributes {
         config,
         metadata: 0,
         format,
@@ -29,7 +29,7 @@ fn attr(config: u64, format: u64, disabled: bool) -> Attr {
         frequency: None,
         exclude_user: false,
         exclude_kernel: true,
-    }
+    })
 }
 fn words(bytes: Vec<u8>) -> Vec<u64> {
     bytes

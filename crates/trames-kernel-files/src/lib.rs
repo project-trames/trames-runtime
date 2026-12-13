@@ -16,6 +16,7 @@ pub mod limits;
 pub mod locks;
 mod numbers;
 pub mod open;
+pub mod perf;
 pub mod permission;
 pub mod pid;
 pub mod pipe;

@@ -201,26 +201,25 @@ impl Clock {
     }
 }
 
+use trames_kernel_files::perf::{Attributes, Import, Validated, SIZE};
 #[derive(Clone)]
-pub struct Attr {
-    config: u64,
-    metadata: u64,
-    format: u64,
-    disabled: bool,
-    pinned: bool,
-    exclusive: bool,
-    period: u64,
-    sample_type: u64,
-    wakeup: u32,
-    watermark: bool,
-    sample_id_all: bool,
-    inherit: bool,
-    inherit_thread: bool,
-    enable_on_exec: bool,
-    remove_on_exec: bool,
-    frequency: Option<u64>,
-    exclude_user: bool,
-    exclude_kernel: bool,
+pub struct Attr(Attributes);
+impl From<Validated> for Attr {
+    fn from(value: Validated) -> Self {
+        Self(value.into_fields())
+    }
+}
+impl core::ops::Deref for Attr {
+    type Target = Attributes;
+    fn deref(&self) -> &Attributes {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl core::ops::DerefMut for Attr {
+    fn deref_mut(&mut self) -> &mut Attributes {
+        &mut self.0
+    }
 }
 pub enum AttrInput {
     Value(Attr),
@@ -234,140 +233,22 @@ impl Attr {
             AttrInput::Value(attr) => Ok(attr),
             AttrInput::SizeError => {
                 let size = address.checked_add(4).ok_or(Errno(14))?;
-                let _ = memory.write_array(size, 136u32.to_le_bytes());
+                let _ = memory.write_array(size, (SIZE as u32).to_le_bytes());
                 Err(Errno(7))
             }
         }
     }
     pub fn import(memory: &impl trames_memory::CpuMemory, address: u64) -> Result<AttrInput> {
-        let size_at = address.checked_add(4).ok_or(Errno(14))?;
-        let supplied = u32::from_le_bytes(memory.read_array::<4>(size_at).map_err(|_| Errno(14))?);
-        let size = if supplied == 0 { 64 } else { supplied as usize };
-        let expected = 136usize;
-        if !(64..=4096).contains(&size) {
-            return Ok(AttrInput::SizeError);
-        }
-        let mut bytes = [0; 136];
-        memory
-            .read(address, &mut bytes[..size.min(expected)])
-            .map_err(|_| Errno(14))?;
-        let mut offset = expected;
-        let mut tail = [0; 64];
-        while offset < size {
-            let count = (size - offset).min(tail.len());
-            memory
-                .read(
-                    address.checked_add(offset as u64).ok_or(Errno(14))?,
-                    &mut tail[..count],
-                )
-                .map_err(|_| Errno(14))?;
-            if tail[..count].iter().any(|byte| *byte != 0) {
-                return Ok(AttrInput::SizeError);
-            }
-            offset += count;
-        }
-        let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        let kind = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        let config = word(8);
-        let flags = word(40);
-        let format = word(32);
-        if flags >> 38 != 0
-            || format & !31 != 0
-            || bytes[110..112]
-                .iter()
-                .chain(&bytes[116..120])
-                .any(|&b| b != 0)
-        {
-            return Err(Errno(22));
-        }
-        if flags & (1 << 35) != 0 && flags & 2 == 0
-            || flags & (1 << 36) != 0 && flags & (1 << 12) != 0
-        {
-            return Err(Errno(22));
-        }
-        if kind != 1 {
-            return Err(Errno(2));
-        }
-        if !matches!(config, 0..=6 | 9) {
-            return Err(Errno(2));
-        }
-        // Admit only sample fields with a real software producer. Inherited
-        // contexts and user/kernel separation still have their own producers.
-        const SUPPORTED_FLAGS: u64 = 1
-            | 2
-            | 4
-            | 8
-            | (1 << 4)
-            | (1 << 5)
-            | (1 << 6)
-            | (1 << 7)
-            | (1 << 10)
-            | (1 << 12)
-            | (1 << 14)
-            | (1 << 18)
-            | (1 << 20)
-            | (1 << 35)
-            | (1 << 36)
-            | (1 << 8)
-            | (1 << 9)
-            | (1 << 11)
-            | (1 << 13)
-            | (1 << 17)
-            | (1 << 23)
-            | (1 << 24)
-            | (1 << 25)
-            // These subscribe to guest dynamic kernel symbols/BPF programs.
-            // Neither resource can currently be created, so the streams are empty.
-            | (1 << 29)
-            | (1 << 30);
-        let period = word(16);
-        let sample_type = word(24);
-        if period >> 63 != 0 || sample_type >> 25 != 0 {
-            return Err(Errno(22));
-        }
-        if flags & !SUPPORTED_FLAGS != 0
-            || sample_type & !sample::SUPPORTED != 0
-            || bytes[52..92]
-                .iter()
-                .chain(&bytes[96..expected])
-                .any(|&b| b != 0)
-            || if flags & (1 << 25) != 0 {
-                i32::from_le_bytes(bytes[92..96].try_into().unwrap()) != 1
-            } else {
-                bytes[92..96] != [0; 4]
-            }
-        {
-            return Err(Errno(95));
-        }
-        let frequency = flags & (1 << 10) != 0;
-        let requested_frequency = frequency.then_some(period);
-        let period = if frequency && period != 0 && matches!(config, 0 | 1) {
-            (1_000_000_000 / period).max(1)
-        } else if frequency && period != 0 {
-            1
-        } else {
-            period
-        };
-        Ok(AttrInput::Value(Self {
-            config,
-            metadata: flags & ((1 << 8) | (1 << 9) | (1 << 13) | (1 << 17) | (1 << 23) | (1 << 24)),
-            format,
-            disabled: flags & 1 != 0,
-            pinned: flags & 4 != 0,
-            exclusive: flags & 8 != 0,
-            period,
-            sample_type,
-            wakeup: u32::from_le_bytes(bytes[48..52].try_into().unwrap()),
-            watermark: flags & (1 << 14) != 0,
-            sample_id_all: flags & (1 << 18) != 0,
-            inherit: flags & 2 != 0,
-            inherit_thread: flags & (1 << 35) != 0,
-            enable_on_exec: flags & (1 << 12) != 0,
-            remove_on_exec: flags & (1 << 36) != 0,
-            frequency: requested_frequency,
-            exclude_user: flags & (1 << 4) != 0,
-            exclude_kernel: flags & (1 << 5) != 0,
-        }))
+        Ok(
+            match Import::default().read(
+                address,
+                |at, bytes| memory.read(at, bytes).map_err(|_| Errno(14)),
+                |e| e,
+            )? {
+                Some(attr) => AttrInput::Value(attr.into()),
+                None => AttrInput::SizeError,
+            },
+        )
     }
 }
 
@@ -564,7 +445,7 @@ impl Event {
         // Linux software clocks convert frequency once in PMU init and clear
         // attr.freq. A later IOC_PERIOD therefore takes nanoseconds.
         if matches!(attr.config, 0 | 1) {
-            attr.frequency = None;
+            attr.0.frequency = None;
         }
         if output.is_some_and(|event| !clock.output_compatible(&event.clock)) {
             return Err(Errno(22));
@@ -757,10 +638,10 @@ impl Event {
                     if period > counter.settings.get(Setting::MaxSampleRate) as u64 {
                         return Err(Errno(22));
                     }
-                    counter.attr.frequency = Some(period);
-                    counter.attr.period = 1;
+                    counter.attr.0.frequency = Some(period);
+                    counter.attr.0.period = 1;
                 } else {
-                    counter.attr.period = period;
+                    counter.attr.0.period = period;
                 }
                 counter.remaining = counter.attr.period.max(if matches!(counter.config, 0 | 1) {
                     counter.settings.minimum_period()

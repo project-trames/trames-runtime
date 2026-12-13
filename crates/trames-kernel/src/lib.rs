@@ -17,6 +17,7 @@ pub mod identity;
 pub mod lifecycle;
 pub mod limits;
 pub mod parked;
+pub mod perf;
 pub mod placement;
 pub mod power;
 pub mod preemption;
@@ -43,8 +44,7 @@ pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::Sta
 pub mod children;
 #[cfg(feature = "hosted")]
 pub mod family;
-#[cfg(feature = "hosted")]
-pub mod perf;
+
 #[cfg(feature = "hosted")]
 pub mod task_control;
 #[cfg(feature = "hosted")]

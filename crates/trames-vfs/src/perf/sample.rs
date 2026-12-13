@@ -2,8 +2,6 @@
 //! Samples come from the original CPU actor at an actual execution boundary.
 use super::*;
 
-pub(super) const SUPPORTED: u64 =
-    1 | 2 | 4 | 8 | 16 | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 16);
 #[derive(Clone, Copy)]
 pub struct Sample {
     pub ip: u64,
@@ -208,7 +206,7 @@ impl Group {
                 let elapsed = source.cpu.saturating_sub(counter.sample_at);
                 let count = counter.value.saturating_sub(counter.sample_value);
                 if elapsed != 0 {
-                    counter.attr.period = ((count as u128 * 1_000_000_000)
+                    counter.attr.0.period = ((count as u128 * 1_000_000_000)
                         / (elapsed as u128 * frequency.max(1) as u128))
                         .clamp(1, i64::MAX as u128)
                         as u64;
