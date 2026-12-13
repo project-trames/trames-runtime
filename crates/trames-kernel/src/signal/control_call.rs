@@ -1,35 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! An accepted signal control owns its imported input, one state transition
-//! and the predecessor output until the original caller finishes its copy.
+//! Retain the original task and action table while a signal control waits.
 use super::*;
-use crate::user_copy::{Copies, CopyError};
+use crate::user_access::{Failure, View};
 use std::sync::Arc;
-use trames_memory::{CopiedOutput, MemoryError, PageFault};
+use trames_memory::PageFault;
 
 pub type ControlCall = ControlCallFor<trames_execution::Aarch64Abi>;
 pub struct ControlCallFor<A: trames_memory::UserAbi> {
     abi: std::marker::PhantomData<A>,
-    number: u32,
-    args: [u64; 6],
-    sp: u64,
+    operation: ControlOperation,
     actions: Actions,
     directory: Arc<IoDirectory>,
-    original: Option<Arc<IoTask>>,
-    entry_mask: Option<u64>,
-    input: Copies,
-    output: CopiedOutput,
-    rseq: Option<crate::rseq::Call>,
-    accepted: bool,
+    original: Option<(Arc<IoTask>, u64)>,
     fault: Option<PageFault>,
-    result: Option<Result<u64, Errno>>,
 }
-enum Input {
-    Action(usize, Option<Action>),
-    Mask(MaskInput),
-    Stack(Option<AltStack>),
-    Pending,
-    Rseq,
-}
+
 impl<A: trames_memory::UserAbi> ControlCallFor<A> {
     pub fn new(
         number: u32,
@@ -40,19 +25,11 @@ impl<A: trames_memory::UserAbi> ControlCallFor<A> {
     ) -> Self {
         Self {
             abi: std::marker::PhantomData,
-            number,
-            args,
-            sp,
+            operation: ControlOperation::new(number, args, sp),
             actions,
             directory,
             original: None,
-            entry_mask: None,
-            input: Default::default(),
-            output: Default::default(),
-            rseq: None,
-            accepted: false,
             fault: None,
-            result: None,
         }
     }
     pub fn fault(&self) -> Option<PageFault> {
@@ -63,121 +40,81 @@ impl<A: trames_memory::UserAbi> ControlCallFor<A> {
     }
     pub fn cancel(&mut self) {
         self.original = None;
-        self.input = Copies::default();
-        self.output = CopiedOutput::default();
-        self.rseq = None;
         self.fault = None;
-        self.result = Some(Err(Errno(4)));
+        self.operation.cancel();
     }
     pub fn check(
         &mut self,
         task: &Arc<IoTask>,
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        A::with_user(memory, |memory| self.check_user(task, memory))
-    }
-    fn check_user(
-        &mut self,
-        task: &Arc<IoTask>,
-        memory: &mut impl CpuMemory,
-    ) -> Option<Result<u64, Errno>> {
-        if let Some(result) = self.result {
-            return Some(result);
+        if let Some(result) = self.operation.result() {
+            return Some(result.map(|()| 0).map_err(Errno));
         }
-        if self.original.is_none() {
-            self.original = Some(task.clone());
-            // rt_sigprocmask captures its predecessor before importing nset.
-            self.entry_mask = Some(task.mask());
+        // rt_sigprocmask samples its predecessor before importing nset.
+        let (task, entry_mask) = self
+            .original
+            .get_or_insert_with(|| (task.clone(), task.mask()));
+        let owner = Owner::<A> {
+            task,
+            entry_mask: *entry_mask,
+            actions: &self.actions,
+            directory: &self.directory,
+            abi: self.abi,
+        };
+        let result = A::with_user(memory, |memory| {
+            self.operation.progress(&mut View(memory), &owner)
+        });
+        if let Err(Failure::Page(fault)) = result {
+            self.fault = Some(fault);
+            return None;
         }
-        self.fault = None;
-        let result = self.progress(memory);
-        match result {
-            Err(CopyError::Page(fault)) => {
-                self.fault = Some(fault);
-                None
-            }
-            Err(CopyError::Error(error)) => self.complete(Err(error)),
-            Ok(()) => self.complete(Ok(0)),
-        }
-    }
-    fn complete(&mut self, result: Result<u64, Errno>) -> Option<Result<u64, Errno>> {
         self.original = None;
-        self.input = Copies::default();
-        self.output = CopiedOutput::default();
-        self.rseq = None;
-        self.result = Some(result);
-        Some(result)
+        self.fault = None;
+        self.operation
+            .result()
+            .map(|result| result.map(|()| 0).map_err(Errno))
     }
-    fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<(), CopyError> {
-        if !self.accepted {
-            let (number, args) = (self.number, self.args);
-            let input = self.input.run(memory, |view| match number {
-                132 => AltStack::import(view, args[0]).map(Input::Stack),
-                134 => Actions::import(args, view)
-                    .map(|(signal, action)| Input::Action(signal, action)),
-                135 => MaskInput::import(args, view).map(Input::Mask),
-                136 if args[1] <= 8 => Ok(Input::Pending),
-                293 => Ok(Input::Rseq),
-                _ => Err(Errno(22)),
-            })?;
-            let task = self.original.as_ref().unwrap();
-            match input {
-                Input::Action(signal, next) => {
-                    let old = self.actions.exchange(signal, next, |action| {
-                        if ignored(signal as u32, action)
-                            && !self.directory.discard_process(task.tgid(), signal as u32)
-                        {
-                            task.inbox.discard(signal as u32);
-                            task.process().discard(signal as u32);
-                        }
-                    });
-                    if args[2] != 0 {
-                        self.output.push_slice(args[2], &old.encode());
-                    }
-                }
-                Input::Mask(input) => {
-                    if let Some(mask) = input.apply(task.mask()) {
-                        task.context.lock().unwrap().mask = mask;
-                        task.publish_mask(mask);
-                    }
-                    if args[2] != 0 {
-                        self.output
-                            .push_slice(args[2], &self.entry_mask.unwrap().to_le_bytes());
-                    }
-                }
-                Input::Stack(next) => {
-                    let old = task
-                        .context
-                        .lock()
-                        .unwrap()
-                        .alt_stack
-                        .exchange_for::<A>(self.sp, next)
-                        .map_err(CopyError::Error)?;
-                    if args[1] != 0 {
-                        self.output.push_slice(args[1], &old.encode(self.sp));
-                    }
-                }
-                Input::Pending => {
-                    if args[1] != 0 {
-                        self.output.push_slice(
-                            args[0],
-                            &(task.pending_bits() & task.mask()).to_le_bytes()[..args[1] as usize],
-                        );
-                    }
-                }
-                Input::Rseq => {
-                    self.rseq = Some(crate::rseq::Call::new(args));
-                }
+}
+struct Owner<'a, A> {
+    task: &'a IoTask,
+    entry_mask: u64,
+    actions: &'a Actions,
+    directory: &'a IoDirectory,
+    abi: std::marker::PhantomData<A>,
+}
+impl<A: trames_memory::UserAbi> Controls for Owner<'_, A> {
+    type Locks = crate::sync::Hosted;
+    fn action(&self, signal: usize, next: Option<Action>) -> Action {
+        let task = self.task;
+        self.actions.exchange(signal, next, |action| {
+            if ignored(signal as u32, action)
+                && !self.directory.discard_process(task.tgid(), signal as u32)
+            {
+                task.inbox.discard(signal as u32);
+                task.process().discard(signal as u32);
             }
-            self.accepted = true;
-            self.input = Copies::default();
-        }
-        if let Some(call) = &mut self.rseq {
-            call.progress(&self.original.as_ref().unwrap().rseq, memory)?;
-        }
-        self.output.progress(memory).map_err(|error| match error {
-            MemoryError::Pending(fault) => CopyError::Page(fault),
-            _ => CopyError::Error(Errno(14)),
         })
+    }
+    fn mask(&self, input: MaskInput) -> u64 {
+        if let Some(mask) = input.apply(self.task.mask()) {
+            self.task.context.lock().unwrap().mask = mask;
+            self.task.publish_mask(mask);
+        }
+        self.entry_mask
+    }
+    fn stack(&self, sp: u64, next: Option<AltStack>) -> Result<AltStack, u32> {
+        self.task
+            .context
+            .lock()
+            .unwrap()
+            .alt_stack
+            .update::<A>(sp, next)
+    }
+    fn pending(&self) -> u64 {
+        self.task.pending_bits() & self.task.mask()
+    }
+    fn rseq(&self) -> &crate::rseq::Rseq {
+        &self.task.rseq
     }
 }

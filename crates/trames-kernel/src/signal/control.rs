@@ -70,17 +70,7 @@ impl IoTask {
 
 impl MaskInput {
     pub(super) fn import(a: [u64; 6], memory: &impl CpuMemory) -> Result<Self, Errno> {
-        if a[3] != 8 {
-            return Err(Errno(22));
-        }
-        let bits = if a[1] == 0 {
-            None
-        } else {
-            Some(u64::from_le_bytes(
-                memory.read_array::<8>(a[1]).map_err(|_| Errno(14))?,
-            ))
-        };
-        Self::parse(a[0] as u32, bits).map_err(Errno)
+        MaskInput::import_with(a, |at| memory.read_array(at).map_err(|_| Errno(14)), Errno)
     }
 }
 pub(super) fn export_mask(

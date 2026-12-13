@@ -178,6 +178,7 @@ fn transaction() -> Result<(), u32> {
     periodic_event()?;
     signals()?;
     signal_wait_copy()?;
+    signal_controls()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1218,6 +1219,85 @@ fn signal_wait_copy() -> Result<(), u32> {
         || before != arena::remaining()
     {
         return Err(129);
+    }
+    Ok(())
+}
+
+fn signal_controls() -> Result<(), u32> {
+    use core::cell::Cell;
+    use trames_kernel::{
+        rseq::RseqFor,
+        signal::{
+            send::{queued, SendInput},
+            Action, AltStack, ControlOperation, Controls, MaskInput,
+        },
+        user_access::{Failure, UserMemory},
+    };
+    struct Owner(Cell<u64>);
+    impl Controls for Owner {
+        type Locks = Local;
+        fn mask(&self, change: MaskInput) -> u64 {
+            self.0.replace(change.apply(self.0.get()).unwrap())
+        }
+        fn pending(&self) -> u64 {
+            unreachable!()
+        }
+        fn action(&self, _: usize, _: Option<Action>) -> Action {
+            unreachable!()
+        }
+        fn stack(&self, _: u64, _: Option<AltStack>) -> Result<AltStack, u32> {
+            unreachable!()
+        }
+        fn rseq(&self) -> &RseqFor<Local> {
+            unreachable!()
+        }
+    }
+    struct Image(bool);
+    impl UserMemory for Image {
+        type Fault = ();
+        fn load(&mut self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<()>> {
+            if self.0 {
+                return Err(Failure::Error(14));
+            }
+            bytes.fill(0);
+            match at {
+                0x1000 => bytes[0] = 8,
+                0x1100 => bytes[8] = 10,
+                _ => return Err(Failure::Error(14)),
+            }
+            Ok(())
+        }
+        fn store(&mut self, at: u64, bytes: &[u8]) -> Result<(), Failure<()>> {
+            match (at, self.0) {
+                (0x1ffc, false) if bytes == 4u32.to_le_bytes() => Ok(()),
+                (0x2000, false) => Err(Failure::Page(())),
+                (0x2000, true) if bytes == [0; 4] => Ok(()),
+                _ => Err(Failure::Error(14)),
+            }
+        }
+    }
+    let before = arena::remaining();
+    let owner = Owner(Cell::new(4));
+    let mut op = ControlOperation::new(135, black_box([0, 0x1000, 0x1ffc, 8, 0, 0]), 0);
+    if op.progress(&mut Image(false), &owner) != Err(Failure::Page(())) || owner.0.replace(32) != 12
+    {
+        return Err(130);
+    }
+    if op.progress(&mut Image(true), &owner) != Ok(()) || owner.0.get() != 32 {
+        return Err(131);
+    }
+    let args = black_box([7, 8, 11, 0x1100, 0, 0]);
+    let Some(user) = SendInput::new(240, args)
+        .progress(&mut Image(false))
+        .map_err(|_| 132u32)?
+    else {
+        return Err(133);
+    };
+    if user[0] != 11
+        || queued(240, args, &user, || 8) != Ok((131, args))
+        || arena::remaining() != before
+    {
+        return Err(134);
     }
     Ok(())
 }

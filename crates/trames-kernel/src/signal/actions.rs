@@ -75,17 +75,7 @@ impl Actions {
         a: [u64; 6],
         memory: &impl CpuMemory,
     ) -> Result<(usize, Option<Action>), Errno> {
-        if a[3] != 8 {
-            return Err(Errno(22));
-        }
-        let new = if a[1] != 0 {
-            let bytes = memory.read_array::<32>(a[1]).map_err(|_| Errno(14))?;
-            Some(Action::decode(bytes))
-        } else {
-            None
-        };
-        let signal = Action::validate(a[0] as u32, new.is_some()).map_err(Errno)?;
-        Ok((signal, new))
+        Action::import_with(a, |at| memory.read_array(at).map_err(|_| Errno(14)), Errno)
     }
     pub fn query(&self, a: [u64; 6], memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
         if a[1] != 0 {
