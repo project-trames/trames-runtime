@@ -3,6 +3,8 @@
 //! atomic dequeue on the original inbox, and faultable ABI input/output.
 use super::{write_siginfo, Delivery, UNBLOCKABLE};
 use core::time::Duration;
+mod operation;
+pub use operation::WaitOperation;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Wait<D> {
@@ -32,27 +34,43 @@ impl<D: Copy> Wait<D> {
         read_time: impl FnOnce(u64) -> Result<[u8; 16], u32>,
         after: impl FnOnce(Duration) -> Option<D>,
     ) -> Result<Self, u32> {
+        Self::import(
+            number,
+            a,
+            |set, time| Ok((read_set(set)?, time.map(read_time).transpose()?)),
+            after,
+            || 22,
+        )
+    }
+    fn import<E>(
+        number: u32,
+        a: [u64; 6],
+        read: impl FnOnce(u64, Option<u64>) -> Result<(u64, Option<[u8; 16]>), E>,
+        after: impl FnOnce(Duration) -> Option<D>,
+        invalid: impl Fn() -> E,
+    ) -> Result<Self, E> {
         #[cfg(feature = "guest-amd64")]
         if number == 133 && a[5] == 1 {
             return Ok(Self::Pause);
         }
-        if a[if number == 133 { 1 } else { 3 }] != 8 {
-            return Err(22);
+        let suspend = number == 133;
+        if a[if suspend { 1 } else { 3 }] != 8 {
+            return Err(invalid());
         }
-        let mask = read_set(a[0])? & !UNBLOCKABLE;
-        if number == 133 {
+        let (mask, time) = read(a[0], (!suspend && a[2] != 0).then_some(a[2]))?;
+        let mask = mask & !UNBLOCKABLE;
+        if suspend {
             return Ok(Self::Suspend { mask });
         }
-        let deadline = if a[2] == 0 {
-            None
-        } else {
-            let bytes = read_time(a[2])?;
+        let deadline = if let Some(bytes) = time {
             let sec = u64::from_le_bytes(bytes[..8].try_into().unwrap());
             let ns = u64::from_le_bytes(bytes[8..].try_into().unwrap());
             if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
-                return Err(22);
+                return Err(invalid());
             }
-            Some(after(Duration::new(sec, ns as u32)).ok_or(22u32)?)
+            Some(after(Duration::new(sec, ns as u32)).ok_or_else(invalid)?)
+        } else {
+            None
         };
         Ok(Self::Timed {
             mask,

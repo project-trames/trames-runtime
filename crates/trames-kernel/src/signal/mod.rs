@@ -73,7 +73,7 @@ mod io;
 mod pid_identity;
 #[cfg(feature = "hosted")]
 mod reader;
-pub use wait::{Wait, WaitOutput};
+pub use wait::{Wait, WaitOperation, WaitOutput};
 #[cfg(feature = "hosted")]
 mod wait_call;
 #[cfg(all(feature = "hosted", test))]

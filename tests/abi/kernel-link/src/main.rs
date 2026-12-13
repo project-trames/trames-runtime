@@ -177,6 +177,7 @@ fn transaction() -> Result<(), u32> {
     perf_import()?;
     periodic_event()?;
     signals()?;
+    signal_wait_copy()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1150,6 +1151,73 @@ fn late_registration() -> Result<(), u32> {
     drop(gate);
     if retired.get() != 3 || arena::remaining() != before {
         return Err(127);
+    }
+    Ok(())
+}
+
+fn signal_wait_copy() -> Result<(), u32> {
+    use trames_kernel::{
+        signal::{Delivery, Info, WaitOperation},
+        user_access::{Failure, UserMemory},
+    };
+    struct Image {
+        ready: bool,
+        bytes: usize,
+    }
+    impl UserMemory for Image {
+        type Fault = ();
+        fn load(&mut self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<()>> {
+            if at != 0x1000 || self.ready {
+                return Err(Failure::Error(14));
+            }
+            bytes.copy_from_slice(&(1u64 << 9).to_le_bytes());
+            Ok(())
+        }
+        fn store(&mut self, at: u64, bytes: &[u8]) -> Result<(), Failure<()>> {
+            if at != 0x1ff0 + self.bytes as u64 {
+                return Err(Failure::Error(14));
+            }
+            if !self.ready && at == 0x2000 {
+                return Err(Failure::Page(()));
+            }
+            if self.bytes == 0 && bytes[..4] != 10u32.to_le_bytes() {
+                return Err(Failure::Error(22));
+            }
+            self.bytes += bytes.len();
+            Ok(())
+        }
+    }
+    let before = arena::remaining();
+    let mut image = Image {
+        ready: false,
+        bytes: 0,
+    };
+    let mut wait = WaitOperation::<u32>::new(137, black_box([0x1000, 0x1ff0, 0, 8, 0, 0]));
+    let mut selected = 0;
+    let mut run = |image: &mut Image| {
+        wait.progress(
+            image,
+            |_| None,
+            |_| unreachable!(),
+            |mask| {
+                selected += 1;
+                (mask == 1 << 9).then(|| (10, Delivery::<()>::unretained(Info::default())))
+            },
+            |pid| pid,
+            |_| false,
+        )
+    };
+    if run(&mut image) != Err(Failure::Page(())) || image.bytes != 16 {
+        return Err(128);
+    }
+    image.ready = true;
+    if run(&mut image) != Ok(Some(10))
+        || run(&mut image) != Ok(Some(10))
+        || selected != 1
+        || image.bytes != 128
+        || before != arena::remaining()
+    {
+        return Err(129);
     }
     Ok(())
 }
