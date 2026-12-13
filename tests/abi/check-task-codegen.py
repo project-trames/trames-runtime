@@ -40,8 +40,21 @@ for arch, opposite, index in [('aarch64', 'X86_64Abi', 3), ('amd64', 'Aarch64Abi
             match = re.search(r'^_?' + name + r':[^\n]*\n(.*?)^\s*\.cfi_endproc', asm, re.M | re.S)
             assert match, name
             return match.group(1).strip()
-        native = instructions('syscall_roles_amd64')
-        assert native == instructions('baseline_syscall_roles_amd64'), 'amd64 roles add machine instructions'
+        # LLVM can merge both definitions. Accept a direct alias only when
+        # both the IR and the assembler name the same implementation.
+        roles = 'syscall_roles_amd64'
+        baseline = 'baseline_' + roles
+        for alias, target in [(roles, baseline), (baseline, roles)]:
+            if re.search(r'^@' + alias + r' = [^\n]*\balias\b[^\n]*, ptr @' + target + r'$', ir, re.M):
+                assignment = r'_?' + alias + r'\s*=\s*_?' + target
+                directive = r'\.set\s+_?' + alias + r',\s*_?' + target
+                assert re.search(r'^\s*(?:' + assignment + '|' + directive + r')\s*$', asm, re.M), alias
+                native = instructions(target)
+                entry['syscall_roles_alias'] = alias
+                break
+        else:
+            native = instructions(roles)
+            assert native == instructions(baseline), 'amd64 roles add machine instructions'
         entry['syscall_roles_identical_machine_code'] = True
         entry['syscall_roles_assembly'] = native
         body = re.search(r'define[^\n]*@child_start_amd64\([^\n]*\).*?\n}', ir, re.S).group()
