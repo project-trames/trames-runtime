@@ -121,7 +121,7 @@ struct TraceStop {
     skip_syscall: bool,
     exit_status: Option<i32>,
     acknowledgement: Option<Arc<crate::completion::Completion>>,
-    group_stop: bool,
+    group_stop: Option<u64>,
     event_pid: Option<u32>,
 }
 
@@ -371,9 +371,9 @@ impl IoTask {
             && self.publish_trace_stop(5, None, None, None, StopOrigin::Control, registers)
     }
     pub fn job_stopped(&self) -> bool {
-        self.lifecycle().stopped()
-            && self.trace_run_generation.load(Ordering::Relaxed)
-                != self.lifecycle().stop_generation()
+        self.lifecycle().current_stop().is_some_and(|generation| {
+            self.trace_run_generation.load(Ordering::Relaxed) != generation
+        })
     }
 
     pub(crate) fn trace_job_event(&self, continued: bool) {
@@ -384,8 +384,10 @@ impl IoTask {
         let Some(rel) = lock.relationship.as_mut() else {
             return;
         };
-        if !continued {
-            self.trace_run_generation.store(0, Ordering::Relaxed);
+        // A delayed stop notification cannot revoke a permit already
+        // issued for this generation or recreate a continued stop.
+        if !continued && !self.job_stopped() {
+            return;
         }
         if continued
             && rel.mode == Mode::Seize
@@ -853,7 +855,7 @@ impl IoTask {
             rel.pending = None;
             self.trace_control.store(false, Ordering::Release);
         }
-        let mut group_stop = false;
+        let mut group_stop = None;
         let mut control_status = None;
         if control {
             let pending = rel.pending.take();
@@ -862,8 +864,9 @@ impl IoTask {
                 return false;
             };
             rel.listening = false;
-            let group_signal = self.lifecycle().stop_signal();
-            group_stop = group_signal.is_some();
+            let event = self.lifecycle().stop_event();
+            let group_signal = event.map(|(signal, _)| signal);
+            group_stop = event.map(|(_, generation)| generation);
             let signal = match (pending, group_signal) {
                 (_, Some(sig)) => sig,
                 (ControlStop::Group, None) => return false,
@@ -1223,10 +1226,18 @@ impl IoRoutes {
                             }
                             target.inbox.resume_observed_quiet(options as u32, info);
                         }
-                        if stop.group_stop && request != PTRACE_DETACH {
-                            target
-                                .trace_run_generation
-                                .store(target.lifecycle().stop_generation(), Ordering::Relaxed);
+                        if request != PTRACE_DETACH {
+                            if let Some(generation) = stop.group_stop {
+                                target
+                                    .trace_run_generation
+                                    .store(generation, Ordering::Relaxed);
+                            }
+                            // The group can continue and stop again while
+                            // the tracer still owns the preceding stop.
+                            if rel.mode == Mode::Seize && target.job_stopped() {
+                                rel.pending = Some(ControlStop::Group);
+                                target.trace_control.store(true, Ordering::Release);
+                            }
                         }
                         let notice = if request == PTRACE_DETACH {
                             target.trace_run_generation.store(0, Ordering::Relaxed);
@@ -1353,7 +1364,7 @@ impl IoRoutes {
                             .map_err(|_| Errno(14))?;
                         return Ok(0);
                     }
-                    PTRACE_GETSIGINFO if stop.group_stop && rel.mode == Mode::Attach => {
+                    PTRACE_GETSIGINFO if stop.group_stop.is_some() && rel.mode == Mode::Attach => {
                         return Err(Errno(22))
                     }
                     PTRACE_GETSIGINFO => {
@@ -1395,7 +1406,7 @@ impl IoRoutes {
                         return Ok(0);
                     }
                     PTRACE_SETSIGINFO => {
-                        if stop.group_stop {
+                        if stop.group_stop.is_some() {
                             return Err(Errno(22));
                         }
                         let bytes = memory.read_array::<128>(options).map_err(|_| Errno(14))?;
@@ -1570,7 +1581,71 @@ mod tests {
                     19
                 }
             );
-            assert!(!stop.group_stop);
+            assert!(stop.group_stop.is_none());
+        }
+    }
+
+    #[test]
+    fn continuing_an_observed_stop_cannot_bypass_a_later_group_stop() {
+        for repeat in [false, true] {
+            let routes = IoRoutes {
+                directory: Arc::default(),
+                namespace: Default::default(),
+                uid: 1000,
+                euid: 1000,
+            };
+            let tracer = Arc::new(IoTask::default());
+            let task = Arc::new(IoTask::default());
+            for (t, tid) in [(&tracer, 42), (&task, 43)] {
+                routes.directory.publish(t, tid, tid, 42, 1000, 1000);
+            }
+            let parentage = Arc::new(crate::task_parent::Parentage::default());
+            parentage.set_parent_thread(42);
+            task.bind_parentage(&parentage);
+            let child = Arc::new(crate::children::Child::default());
+            let children = Arc::new(crate::children::Children::default());
+            tracer.lifecycle().bind_wait_children(&children);
+            task.lifecycle()
+                .bind(&child, Some(tracer.lifecycle()), 43, 1000);
+            child.attach(Some(&children), 43, 42, 1000);
+            assert_eq!(
+                routes.trace_child(&tracer, &task, Mode::Seize, 0, None),
+                Ok(0)
+            );
+            let group = task.lifecycle();
+            assert!(group.consume_stop(19, || true));
+            assert!(task.trace_control_point(Default::default));
+            if repeat {
+                group.generate(18, || ());
+                assert!(group.consume_stop(19, || true));
+            }
+            let mut memory = trames_memory::Memory::default();
+            let mut resume = || routes.ptrace(&tracer, [PTRACE_CONT, 43, 0, 0, 0, 0], &mut memory);
+            assert_eq!(resume(), Ok(0));
+            assert!(group.stopped());
+            assert_eq!(task.job_stopped(), repeat);
+            assert_eq!(task.trace_control_pending(), repeat);
+            if repeat {
+                assert!(task.trace_control_point(Default::default));
+                let slot = task.trace.get().unwrap().lock().unwrap();
+                assert_eq!(
+                    slot.relationship
+                        .as_ref()
+                        .unwrap()
+                        .stop
+                        .as_ref()
+                        .unwrap()
+                        .status,
+                    19 | (128 << 8)
+                );
+                drop(slot);
+                assert_eq!(resume(), Ok(0));
+                assert!(!task.job_stopped());
+                assert!(!task.trace_control_pending());
+            }
+            task.trace_job_event(false);
+            assert!(!task.job_stopped());
+            assert!(!task.trace_control_pending());
         }
     }
 
@@ -1780,7 +1855,7 @@ mod tests {
             #[cfg(feature = "guest-amd64")]
             skip_syscall: false,
             exit_status: None,
-            group_stop: false,
+            group_stop: None,
             acknowledgement: None,
             event_pid: None,
         };

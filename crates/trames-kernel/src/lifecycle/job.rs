@@ -235,3 +235,50 @@ mod tests {
         assert_eq!(ids.get(), (103, 104));
     }
 }
+
+/// A reader must not combine the stopped bit of one event with the next
+/// event's generation. The group transaction serializes all writers.
+/// A nonzero generation is a permit to run through that one stop only.
+#[derive(Default)]
+pub struct Stops(AtomicU64);
+impl Stops {
+    const STOPPED: u64 = 1 << 63;
+    pub fn generation(&self) -> u64 {
+        self.0.load(Relaxed) & !Self::STOPPED
+    }
+    pub fn current(&self) -> Option<u64> {
+        let value = self.0.load(Relaxed);
+        (value & Self::STOPPED != 0).then_some(value & !Self::STOPPED)
+    }
+    /// Called only for the first accepted stop of a group, under the
+    /// membership lock. Zero is reserved for a task without a run permit.
+    pub fn begin(&self) {
+        let next = ((self.generation() + 1) & !Self::STOPPED).max(1);
+        self.0.store(Self::STOPPED | next, Relaxed);
+    }
+    pub fn resume(&self) {
+        self.0.store(self.generation(), Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    #[test]
+    fn a_continue_preserves_the_observed_generation_and_wrap_skips_zero() {
+        let stops = Stops::default();
+        assert_eq!(stops.current(), None);
+        assert_eq!(stops.generation(), 0);
+        stops.begin();
+        assert_eq!(stops.current(), Some(1));
+        stops.resume();
+        assert_eq!(stops.generation(), 1);
+        assert_eq!(stops.current(), None);
+        stops.begin();
+        assert_eq!(stops.current(), Some(2));
+        stops.resume();
+        stops.0.store(Stops::STOPPED - 1, Relaxed);
+        stops.begin();
+        assert_eq!(stops.current(), Some(1));
+    }
+}

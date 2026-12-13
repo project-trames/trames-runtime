@@ -6,7 +6,7 @@ use crate::{
     signal::{Info, IoTask},
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU32, AtomicUsize, Ordering},
     Arc, Mutex, Weak,
 };
 
@@ -26,8 +26,7 @@ pub struct Group {
     wait_children: std::sync::OnceLock<Weak<crate::children::Children>>,
     image_peak: AtomicUsize,
     controlling: std::sync::OnceLock<Weak<trames_vfs::ControllingTerminal>>,
-    stopped: AtomicBool,
-    stop_generation: AtomicU64,
+    stops: crate::lifecycle::job::Stops,
     termination: AtomicU32,
     state: Mutex<State>,
     exit_ready: Arc<trames_shared::Readiness>,
@@ -277,13 +276,18 @@ impl Group {
     }
     /// Counts actual guest group-stop transitions, never host execution yields.
     pub fn stop_generation(&self) -> u64 {
-        self.stop_generation.load(Ordering::Relaxed)
+        self.stops.generation()
     }
-    pub(crate) fn stop_signal(&self) -> Option<u32> {
-        self.state.lock().unwrap().group.stop().map(|(sig, _)| sig)
+    pub(crate) fn current_stop(&self) -> Option<u64> {
+        self.stops.current()
+    }
+    pub(crate) fn stop_event(&self) -> Option<(u32, u64)> {
+        let state = self.state.lock().unwrap();
+        let (signal, _) = state.group.stop()?;
+        Some((signal, self.stops.generation()))
     }
     pub fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Relaxed)
+        self.current_stop().is_some()
     }
     /// Orphan notifications require a completed job stop, after all active
     /// members have acknowledged it. A running member can still be quiescing.
@@ -350,8 +354,7 @@ impl Group {
                 return false;
             };
             if first {
-                self.stop_generation.fetch_add(1, Ordering::Relaxed);
-                self.stopped.store(true, Ordering::Relaxed);
+                self.stops.begin();
             }
             let tasks = state.tasks();
             let notice = state.acknowledge();
@@ -386,7 +389,7 @@ impl Group {
                 });
             }
             let notice = if signal == 18 {
-                self.stopped.store(false, Ordering::Relaxed);
+                self.stops.resume();
                 state.group.resume().map(|resume| {
                     // An interrupted group stop reports STOPPED SIGCHLD, while
                     // its wait status records the subsequent continuation.
@@ -546,6 +549,7 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     use crate::signal::Signals;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn displaced_leader_lease_cannot_finish_the_exec_survivor() {
