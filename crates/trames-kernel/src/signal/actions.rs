@@ -2,27 +2,12 @@
 //! Shared Linux sighand table. Disposition updates serialize only with sends
 //! and queue-discard effects on this original task group's resources.
 use super::{Action, ActionTable};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
-#[derive(Default)]
-pub struct Actions(Arc<Mutex<ActionTable>>);
-impl Clone for Actions {
-    fn clone(&self) -> Self {
-        Self(Arc::new(Mutex::new(*self.0.lock().unwrap())))
-    }
-}
+pub type Actions = super::Sighand<Mutex<ActionTable>>;
 impl Actions {
-    pub fn shared(&self) -> Self {
-        Self(self.0.clone())
-    }
-    pub fn get(&self, signal: usize) -> Action {
-        self.0.lock().unwrap().get(signal)
-    }
-    pub fn set(&self, signal: usize, action: Action) {
-        self.0.lock().unwrap().set(signal, action);
-    }
     /// Claim the actual handler and signal under their original sighand lock.
     /// A later installation survives this accepted handler's copy waits.
     pub fn take_handler(
@@ -31,15 +16,7 @@ impl Actions {
         signal: u32,
         shared: bool,
     ) -> Option<(Action, super::RetainedInfo)> {
-        self.0
-            .lock()
-            .unwrap()
-            .claim(signal, || task.take(signal, shared))
-    }
-    pub(super) fn accept_handler(&self, signal: u32, action: Action) {
-        if action.resets() {
-            self.0.lock().unwrap().accept(signal, action);
-        }
+        self.claim(signal, || task.take(signal, shared))
     }
     /// Native forced delivery over the original sighand and thread. Preserve
     /// standard-signal coalescing; only the forced disposition/mask may change.
@@ -49,23 +26,16 @@ impl Actions {
         signal: Option<u32>,
         fault: super::Fault,
     ) {
-        debug_assert_eq!(fault.signal, 11);
-        let mut table = self.0.lock().unwrap();
-        let mut context = task.context.lock().unwrap();
-        if let Some(mask) = table.force_frame(signal, task.mask()) {
-            context.mask = mask;
-            task.publish_mask(context.mask);
-        }
-        drop(context);
-        let _ = task.inbox.enqueue_quiet(
-            11,
-            super::Info {
-                code: fault.code,
-                fault: Some(fault.address),
-                ..Default::default()
+        self.force_frame_quiet(
+            signal,
+            fault,
+            &task.context,
+            || task.mask(),
+            |mask| task.publish_mask(mask),
+            |info| {
+                let _ = task.inbox.enqueue_quiet(11, info);
             },
         );
-        drop(table);
         // Wake only after sighand and queue locks: an executor may inspect
         // that same sighand while holding its existing run-queue lock.
         task.inbox.changed();
@@ -80,13 +50,6 @@ impl Actions {
                 address: 0,
             },
         );
-    }
-    pub fn masks(&self) -> (u64, u64) {
-        self.0.lock().unwrap().masks()
-    }
-    pub fn exec(&self) -> Self {
-        let original = *self.0.lock().unwrap();
-        Self(Arc::new(Mutex::new(original.exec())))
     }
     /// Import before taking sighand; export the captured predecessor after
     /// releasing it. A failed output does not undo an installed disposition.
@@ -124,26 +87,11 @@ impl Actions {
         let signal = Action::validate(a[0] as u32, new.is_some()).map_err(Errno)?;
         Ok((signal, new))
     }
-    pub(super) fn exchange(
-        &self,
-        signal: usize,
-        new: Option<Action>,
-        changed: impl FnOnce(Action),
-    ) -> Action {
-        self.0.lock().unwrap().exchange(signal, new, changed)
-    }
     pub fn query(&self, a: [u64; 6], memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
         if a[1] != 0 {
             return None;
         }
         Some(self.call(a, memory).map(|_| 0))
-    }
-    pub fn with_action<R>(&self, sig: u32, body: impl FnOnce(Action) -> R) -> R {
-        let table = self.0.lock().unwrap();
-        body(table.get(sig as usize))
-    }
-    pub fn set_handler(&self, signal: usize, handler: u64) {
-        self.0.lock().unwrap().set_handler(signal, handler);
     }
 }
 

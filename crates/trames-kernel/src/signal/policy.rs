@@ -144,9 +144,12 @@ impl ActionTable {
     }
     pub fn exec(mut self) -> Self {
         for action in &mut self.0 {
-            if action.handler != 1 {
-                *action = Action::default();
-            }
+            // Only SIG_IGN survives an image change. A saved restorer
+            // address, handler flags and mask all belong to the old image.
+            *action = Action {
+                handler: u64::from(action.handler == 1),
+                ..Default::default()
+            };
         }
         self
     }

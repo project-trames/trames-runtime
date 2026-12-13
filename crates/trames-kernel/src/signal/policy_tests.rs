@@ -124,8 +124,24 @@ fn handler_reset_requires_successful_claim_and_exec_keeps_ignored_actions() {
     table.set_handler(10, 0x5000);
     table.accept(10, one);
     assert_eq!(table.get(10).handler, 0x5000);
-    table.set_handler(17, 1);
+    table.set(
+        17,
+        Action {
+            handler: 1,
+            restorer: 0x1000,
+            ..one
+        },
+    );
     let exec = table.exec();
+    assert_eq!(
+        exec.get(17),
+        Action {
+            handler: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(exec.get(10), Action::default());
+    assert_eq!(table.get(17).mask, 2);
     assert_eq!(exec.masks(), (1 << 16, 0));
     assert_eq!(table.masks(), (1 << 16, 1 << 9));
     assert_eq!(one.handler_mask(10, UNBLOCKABLE), 2 | (1 << 9));

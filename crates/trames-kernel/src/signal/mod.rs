@@ -13,6 +13,8 @@ mod policy;
 #[cfg(test)]
 mod policy_tests;
 mod selection;
+mod sighand;
+pub use sighand::Sighand;
 mod wait;
 pub use alt_stack::{AltStack, StackSpace, SS_AUTODISARM, SS_DISABLE};
 pub use info::{write_siginfo, write_signalfd, Info};

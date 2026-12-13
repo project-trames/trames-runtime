@@ -187,7 +187,7 @@ fn transaction() -> Result<(), u32> {
 
 fn signals() -> Result<(), u32> {
     use core::sync::atomic::AtomicU64;
-    use trames_kernel::signal::{Info, Mailbox, PendingQueue};
+    use trames_kernel::signal::{Action, ActionTable, Info, Mailbox, PendingQueue, Sighand};
     type SignalQueue = Mailbox<u32, Gate<PendingQueue<u32>>>;
     let private = SignalQueue::default();
     let process = SignalQueue::default();
@@ -214,6 +214,32 @@ fn signals() -> Result<(), u32> {
         || process.bits() != 0
     {
         return Err(26);
+    }
+    let actions = Sighand::<Gate<ActionTable>>::default();
+    let once = Action {
+        handler: 0x4000,
+        flags: 0x8000_0000,
+        mask: 4,
+        restorer: 0x1000,
+    };
+    actions.set(10, once);
+    let peer = actions.shared();
+    let child = actions.clone();
+    private.push_quiet(10, Info::default(), Some)?;
+    if peer.claim(10, || private.take(10)).map(|v| v.0) != Some(once)
+        || actions.get(10).handler != 0
+        || child.get(10) != once
+    {
+        return Err(27);
+    }
+    child.set_handler(10, 1);
+    if child.exec().get(10)
+        != (Action {
+            handler: 1,
+            ..Action::default()
+        })
+    {
+        return Err(28);
     }
     Ok(())
 }

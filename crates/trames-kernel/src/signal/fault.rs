@@ -15,16 +15,8 @@ impl Fault {
         mask: u64,
         inbox: &Inbox,
     ) -> bool {
-        let signal = self.signal;
-        if !(1..32).contains(&signal) {
-            return false;
-        }
-        let queued = actions.with_action(signal, |action| {
-            let Some(info) = self.precise::<A>(action, mask) else {
-                return false;
-            };
-            inbox.replace_fault_quiet(signal, info);
-            true
+        let queued = actions.fault_quiet::<A>(self, mask, |info| {
+            inbox.replace_fault_quiet(self.signal, info)
         });
         if queued {
             inbox.changed();
