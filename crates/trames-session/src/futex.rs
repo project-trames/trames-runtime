@@ -13,7 +13,7 @@ use trames_kernel::futex::queue::{self, Hosted, Selection, Table, Words};
 use trames_kernel::futex::State;
 use trames_vfs::Errno;
 
-pub(super) use queue::Key;
+pub(super) use queue::{Effect, Key};
 type Backend = Hosted<dyn Wake>;
 pub(super) type Ticket = queue::Ticket<Backend>;
 pub(super) type Wait = queue::Wait<Backend>;
@@ -49,10 +49,6 @@ pub(super) trait Wake: Send + Sync {
     /// Accepted tickets stay with the original executor; return only those
     /// needing the original unbound-ready handoff.
     fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>>;
-}
-struct WakeBatch {
-    target: Arc<dyn Wake>,
-    tickets: Vec<Arc<Ticket>>,
 }
 impl<C: crate::profile::Cpu> Wake for crate::run_queue::Epoch<C> {
     fn wake(&self, ticket: &Arc<Ticket>) -> bool {
@@ -266,42 +262,10 @@ impl Futexes {
         Ok(self.publish(selected))
     }
     fn publish(&self, selection: Selection<Backend>) -> Effect {
-        let Selection {
-            tickets: selected,
-            moved,
-        } = selection;
-        // Scheduler callbacks run after unlocking all buckets and keys.
-        let woken = selected.len() as u64;
-        let mut unbound = Vec::new();
-        let batch = selected.len() > 1;
-        let mut groups: Vec<WakeBatch> = Vec::new();
-        for ticket in selected {
-            let Some((ticket, target)) = ticket.delivery() else {
-                continue;
-            };
-            if let Some(target) = target {
-                if batch {
-                    if let Some(group) = groups
-                        .iter_mut()
-                        .find(|group| Arc::ptr_eq(&group.target, &target))
-                    {
-                        group.tickets.push(ticket);
-                    } else {
-                        groups.push(WakeBatch {
-                            target,
-                            tickets: vec![ticket],
-                        });
-                    }
-                } else if !target.wake(&ticket) {
-                    unbound.push(ticket);
-                }
-            } else {
-                unbound.push(ticket);
-            }
-        }
-        for group in groups {
-            unbound.extend(group.target.wake_many(&group.tickets));
-        }
+        let (effect, unbound) = selection.dispatch(
+            |target, ticket| target.wake(ticket),
+            |target, tickets| target.wake_many(tickets),
+        );
         if !unbound.is_empty() {
             let target = {
                 let mut ready = self.0.ready.lock().unwrap();
@@ -310,7 +274,7 @@ impl Futexes {
             };
             notify(target);
         }
-        Effect { woken, moved }
+        effect
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take_ready(&self, out: &mut Vec<Arc<Ticket>>) {
@@ -438,17 +402,6 @@ impl Futexes {
         Ok(self.publish(selected))
     }
 }
-#[derive(Default, Debug)]
-pub(super) struct Effect {
-    pub woken: u64,
-    pub moved: u64,
-}
-impl Effect {
-    pub fn total(&self) -> u64 {
-        self.woken + self.moved
-    }
-}
-
 /// Per-dispatch authority only; the actual queues persist across epochs.
 pub(super) struct Authority {
     pub table: Futexes,

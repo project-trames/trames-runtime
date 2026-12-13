@@ -34,3 +34,7 @@ unsafe impl GlobalAlloc for Arena {
     }
     unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
 }
+
+pub fn remaining() -> usize {
+    REMAINING.load(Relaxed)
+}

@@ -197,3 +197,86 @@ fn exiting_pi_owner_wakes_after_unlock_and_preserves_owner_died() {
     assert!(wait.woken());
     assert_eq!(word.value, 0xc000_0002);
 }
+
+#[test]
+fn same_target_broadcast_reuses_selection_and_allows_immediate_rebinding() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let target = Arc::new(10);
+    let waits: Vec<_> = (1..=128)
+        .map(|pid| {
+            table
+                .wait_target(A, pid, 1, Some(Arc::downgrade(&target)), || Ok::<_, ()>(()))
+                .unwrap()
+        })
+        .collect();
+    let selected = table.wake_regular(A, 128, 1).unwrap();
+    let buffer = selected.tickets.as_ptr();
+    let mut callbacks = 0;
+    let (effect, unbound) = selected.dispatch(
+        |_, _| unreachable!(),
+        |t, tickets| {
+            callbacks += 1;
+            assert_eq!(*t, 10);
+            assert!(table.is_empty());
+            assert_eq!(tickets.as_ptr(), buffer);
+            assert!(tickets.iter().map(|ticket| ticket.pid).eq(1..=128));
+            for ticket in tickets {
+                ticket.bind(Arc::downgrade(&target));
+            }
+            Vec::new()
+        },
+    );
+    assert_eq!(callbacks, 1);
+    assert_eq!(
+        effect,
+        Effect {
+            woken: 128,
+            moved: 0
+        }
+    );
+    assert!(unbound.is_empty());
+    drop(waits);
+}
+
+#[test]
+fn dispatch_routes_by_identity_in_original_order_and_returns_unaccepted_tickets_once() {
+    let table: Arc<Table<Local>> = Arc::default();
+    // Equal values in distinct allocations must not merge destinations.
+    let targets: Vec<_> = (0..32).map(|_| Arc::new(99)).collect();
+    let expired = Arc::new(0);
+    let waits: Vec<_> = (0..66)
+        .map(|pid| {
+            let target = match pid {
+                64 => None,
+                65 => Some(Arc::downgrade(&expired)),
+                _ => Some(Arc::downgrade(&targets[pid as usize % 32])),
+            };
+            table
+                .wait_target(A, pid, 1, target, || Ok::<_, ()>(()))
+                .unwrap()
+        })
+        .collect();
+    drop(expired);
+    let mut index = 0;
+    let (effect, unbound) = table.wake_regular(A, 100, 1).unwrap().dispatch(
+        |_, _| unreachable!(),
+        |target, tickets| {
+            assert!(core::ptr::eq(target, targets[index].as_ref()));
+            assert!(tickets
+                .iter()
+                .map(|t| t.pid)
+                .eq([index as u32, index as u32 + 32]));
+            index += 1;
+            if index == 3 {
+                alloc::vec![tickets[1].clone()]
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    assert_eq!(index, 32);
+    assert!(unbound.iter().map(|t| t.pid).eq([64, 65, 34]));
+    assert_eq!(effect.total(), 66);
+    drop(waits);
+    assert!(table.is_empty());
+}

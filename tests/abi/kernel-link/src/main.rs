@@ -168,6 +168,7 @@ fn transaction() -> Result<(), u32> {
         return Err(19);
     }
     pipe.close(true, false);
+    futex_delivery()?;
     periodic_event()?;
     signals()?;
     signal_frame()?;
@@ -665,6 +666,60 @@ fn tls() -> Result<(), u32> {
     }
     if output.value != Some(0x1234) {
         return Err(16);
+    }
+    Ok(())
+}
+
+impl trames_kernel::futex::queue::Platform for Local {
+    type Target = u32;
+    type Mutex<T> = Gate<T>;
+}
+
+fn futex_delivery() -> Result<(), u32> {
+    use trames_kernel::futex::queue::Table;
+    let table: Arc<Table<Local>> = Arc::default();
+    let target = Arc::new(black_box(71));
+    let key = (0, 2, 0x4000);
+    let mut waits = Vec::new();
+    for pid in 0..16 {
+        waits.push(
+            table.wait_target(key, pid, 1, Some(Arc::downgrade(&target)), || {
+                Ok::<_, u32>(())
+            })?,
+        );
+    }
+    let selected = table.wake_regular(key, 16, 1)?;
+    let before = arena::remaining();
+    let mut calls = 0;
+    let (effect, unbound) = selected.dispatch(
+        |_, _| false,
+        |dest, tickets| {
+            if *dest == 71 && table.is_empty() && tickets.iter().map(|t| t.pid).eq(0..16) {
+                calls += 1;
+            }
+            Vec::new()
+        },
+    );
+    if calls != 1 || !unbound.is_empty() || effect.total() != 16 || arena::remaining() != before {
+        return Err(98);
+    }
+    drop(waits);
+    let other = (0, 2, 0x4004);
+    let wait = table.wait_vector(&[key, other], 19, Some(Arc::downgrade(&target)), || {
+        Ok::<_, u32>(())
+    })?;
+    let selected = table.wake_regular(other, 1, 1)?;
+    let (effect, rejected) = selected.dispatch(|_, _| false, |_, _| Vec::new());
+    if effect.total() != 1
+        || wait.value() != 1
+        || rejected.len() != 1
+        || !Arc::ptr_eq(&rejected[0], &wait.ticket)
+    {
+        return Err(99);
+    }
+    drop(wait);
+    if !table.is_empty() {
+        return Err(100);
     }
     Ok(())
 }

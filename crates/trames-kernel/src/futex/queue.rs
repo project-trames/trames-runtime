@@ -10,6 +10,9 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+mod dispatch;
+pub use dispatch::Effect;
+
 pub type Key = (u64, u64, u64);
 const SHARDS: usize = 64;
 
@@ -131,19 +134,29 @@ impl<P: Platform> Ticket<P> {
     fn wake(&self) -> bool {
         self.registration.result.wake(self.index)
     }
-    /// Every waitv member routes to the same original scheduler ticket.
-    pub fn delivery(self: Arc<Self>) -> Option<Delivery<P>> {
-        let ticket = match &self.registration.original {
-            Some(original) => original.upgrade()?,
-            None => self,
-        };
-        let target = ticket
-            .registration
+    fn resolve(ticket: &mut Arc<Self>) -> bool {
+        if let Some(original) = &ticket.registration.original {
+            let Some(original) = original.upgrade() else {
+                return false;
+            };
+            *ticket = original;
+        }
+        true
+    }
+    fn target(&self) -> Option<Arc<P::Target>> {
+        self.registration
             .target
             .guard()
             .as_ref()
-            .and_then(Weak::upgrade);
-        Some((ticket, target))
+            .and_then(Weak::upgrade)
+    }
+    /// Every waitv member routes to the same original scheduler ticket.
+    pub fn delivery(mut self: Arc<Self>) -> Option<Delivery<P>> {
+        if !Self::resolve(&mut self) {
+            return None;
+        }
+        let target = self.target();
+        Some((self, target))
     }
 }
 
