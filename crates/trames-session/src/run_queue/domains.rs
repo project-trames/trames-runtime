@@ -7,7 +7,10 @@
 use super::mm_pause::Paused;
 use super::*;
 use std::sync::{atomic::AtomicBool, mpsc::Sender};
-use trames_kernel::execution::checkpoint::{Publication, Ready};
+use trames_kernel::execution::{
+    checkpoint::{Publication, Ready},
+    dependencies::Dependencies,
+};
 
 pub(crate) struct Domain {
     pub id: u64,
@@ -148,7 +151,6 @@ impl Domain {
 }
 struct Entry<C: Cpu> {
     domain: Arc<Domain>,
-    keys: BTreeSet<(u8, u64)>,
     jobs: Vec<Box<Job<C>>>,
     parked: BTreeMap<u32, Arc<Paused>>,
     running: usize,
@@ -196,6 +198,7 @@ impl<C: Cpu> Entry<C> {
 pub(super) struct Domains<C: Cpu> {
     pub host_pause: Arc<AtomicBool>,
     entries: BTreeMap<u64, Entry<C>>,
+    dependencies: Dependencies,
     tasks: BTreeMap<u32, u64>,
     retired: Vec<u64>,
     ready_checkpoints: Ready,
@@ -282,40 +285,51 @@ impl<C: Cpu> Domains<C> {
         let view = job.work.memory.as_deref().expect("cohort view");
         let id = trames_memory::CpuMemory::instruction_identity(view).0;
         let pending = view.layout_requested();
-        self.register_metadata(job, id, view.commit_domains());
+        self.register_metadata(job, id, |job| {
+            job.work.memory.as_deref().unwrap().commit_domains()
+        });
         if pending {
             self.pause_layouts(job.work.pid, exits);
         }
     }
     pub fn register_waiting(&mut self, job: &mut Job<C>, id: u64) {
-        self.register_metadata(job, id, BTreeSet::new());
+        self.register_metadata(job, id, |_| BTreeSet::new());
     }
-    fn register_metadata(&mut self, job: &mut Job<C>, id: u64, keys: BTreeSet<(u8, u64)>) {
-        let entry = self.entries.entry(id).or_insert_with(|| Entry::<C> {
-            domain: Arc::new(Domain {
-                id,
-                paused: AtomicBool::new(false),
-                memory_pause: AtomicBool::new(false),
-                host_pause: self.host_pause.clone(),
-                interrupts: Mutex::new(BTreeMap::new()),
-                membarrier_registered: job
-                    .work
-                    .syscalls
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.membarrier_registered.clone()),
-            }),
-            keys,
-            jobs: Vec::new(),
-            parked: BTreeMap::new(),
-            running: 0,
-            members: 0,
-            publication: Publication::default(),
-            repeat_bytes: false,
-            mm_only: false,
-            proc_reads: false,
-            layouts: false,
-            requested: None,
-            quiescent: None,
+    fn register_metadata(
+        &mut self,
+        job: &mut Job<C>,
+        id: u64,
+        keys: impl FnOnce(&Job<C>) -> BTreeSet<(u8, u64)>,
+    ) {
+        // Only a new address space publishes dependencies. Additional
+        // threads cannot overwrite a layout while its checkpoint is owned.
+        let entry = self.entries.entry(id).or_insert_with(|| {
+            self.dependencies.replace(id, keys(job));
+            Entry::<C> {
+                domain: Arc::new(Domain {
+                    id,
+                    paused: AtomicBool::new(false),
+                    memory_pause: AtomicBool::new(false),
+                    host_pause: self.host_pause.clone(),
+                    interrupts: Mutex::new(BTreeMap::new()),
+                    membarrier_registered: job
+                        .work
+                        .syscalls
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.membarrier_registered.clone()),
+                }),
+                jobs: Vec::new(),
+                parked: BTreeMap::new(),
+                running: 0,
+                members: 0,
+                publication: Publication::default(),
+                repeat_bytes: false,
+                mm_only: false,
+                proc_reads: false,
+                layouts: false,
+                requested: None,
+                quiescent: None,
+            }
         });
         entry.members += 1;
         assert!(self.tasks.insert(job.work.pid, id).is_none());
@@ -331,6 +345,7 @@ impl<C: Cpu> Domains<C> {
             assert!(entry.jobs.is_empty());
             if !entry.publication.owned() {
                 entry.publication.withdraw(&mut self.ready_checkpoints);
+                self.dependencies.remove(id);
                 self.entries.remove(&id);
                 if self.source_lifecycle {
                     self.retired.push(id);
@@ -432,7 +447,7 @@ impl<C: Cpu> Domains<C> {
 
     pub fn pause_mappings(&mut self, id: u64, exits: &mut ExitRequests) -> bool {
         let entry = self.entries.get_mut(&id).unwrap();
-        if !entry.keys.is_empty()
+        if !self.dependencies.isolated(id)
             || entry.publication.owned()
             || (entry.domain.paused() && !entry.domain.memory_pause_requested())
         {
@@ -481,27 +496,8 @@ impl<C: Cpu> Domains<C> {
         );
         entry.jobs.push(job);
     }
-    fn closure(&self, mut ids: BTreeSet<u64>) -> BTreeSet<u64> {
-        let mut keys: BTreeSet<_> = ids
-            .iter()
-            .flat_map(|id| self.entries[id].keys.iter().copied())
-            .collect();
-        loop {
-            let mut changed = false;
-            for (&id, entry) in &self.entries {
-                if !ids.contains(&id) && entry.keys.iter().any(|key| keys.contains(key)) {
-                    ids.insert(id);
-                    keys.extend(entry.keys.iter().copied());
-                    changed = true;
-                }
-            }
-            if !changed {
-                return ids;
-            }
-        }
-    }
     pub fn pause(&mut self, ids: BTreeSet<u64>, exits: &mut ExitRequests) {
-        for id in self.closure(ids) {
+        for id in self.dependencies.closure(ids) {
             let entry = self.entries.get_mut(&id).unwrap();
             entry.mm_only = false;
             entry.abort_memory(&mut self.ready_checkpoints);
@@ -551,7 +547,7 @@ impl<C: Cpu> Domains<C> {
             let ids = if mm_only {
                 BTreeSet::from([id])
             } else {
-                self.closure(BTreeSet::from([id]))
+                self.dependencies.closure(BTreeSet::from([id]))
             };
             if !self.source_group(&ids) {
                 if let Some(events) = &self.events {
@@ -631,7 +627,7 @@ impl<C: Cpu> Domains<C> {
             let ids = if entry.mm_only {
                 BTreeSet::from([id])
             } else {
-                self.closure(BTreeSet::from([id]))
+                self.dependencies.closure(BTreeSet::from([id]))
             };
             seen.extend(ids.iter().copied());
             if ids.iter().any(|id| {
@@ -734,7 +730,7 @@ impl<C: Cpu> Domains<C> {
             let entry = self.entries.get_mut(&id).unwrap();
             if updated.insert(id) {
                 if let Some(view) = job.work.memory.as_deref() {
-                    entry.keys = view.commit_domains();
+                    self.dependencies.replace(id, view.commit_domains());
                 }
             }
             entry.jobs.push(job);
@@ -760,6 +756,7 @@ impl<C: Cpu> Domains<C> {
             if self.entries[id].members != 0 {
                 return true;
             }
+            self.dependencies.remove(*id);
             let entry = self.entries.remove(id).unwrap();
             assert!(entry.jobs.is_empty());
             if self.source_lifecycle {
@@ -787,7 +784,7 @@ impl<C: Cpu> Domains<C> {
         let closure = if mm_only && ids.iter().all(|id| self.entries[id].mm_only) {
             ids.clone()
         } else {
-            self.closure(ids.clone())
+            self.dependencies.closure(ids.clone())
         };
         if closure
             .iter()
@@ -1152,6 +1149,48 @@ mod tests {
             "resume cannot clear an actual mapping pause"
         );
     }
+    #[test]
+    fn checkpoint_dependencies_last_until_final_member_or_owned_scope_retires() {
+        let epoch = Epoch::new(Arc::new(Control::new(10000)));
+        let mut domains = Domains::<Cpu>::default();
+        let mut registry = Default::default();
+        let mut memory = memory();
+        let mut actor = |pid| {
+            job(
+                pid,
+                Box::new(memory.parallel_view(&mut registry).unwrap()),
+                &epoch,
+            )
+        };
+        let mut first = actor(1);
+        let mut sibling = actor(2);
+        let mut other = actor(3);
+        domains.register_metadata(&mut first, 1, |_| BTreeSet::from([(1, 10)]));
+        domains.register_metadata(&mut sibling, 1, |_| panic!("duplicate layout"));
+        domains.register_metadata(&mut other, 2, |_| BTreeSet::from([(1, 10)]));
+        domains.retire(1);
+        assert_eq!(
+            domains.dependencies.closure(BTreeSet::from([1])),
+            BTreeSet::from([1, 2])
+        );
+        domains.retire(2);
+        assert_eq!(
+            domains.dependencies.closure(BTreeSet::from([2])),
+            BTreeSet::from([2])
+        );
+        domains.register_waiting(&mut sibling, 1);
+        assert!(domains.dependencies.isolated(1));
+        send(|exits| domains.pause_bytes(2, exits));
+        domains.hold(other);
+        let mut checkpoint = domains.take(false).unwrap();
+        let retired = checkpoint.jobs.pop().unwrap();
+        domains.forget_owned(retired.work.pid);
+        assert!(!domains.dependencies.isolated(2));
+        send(|exits| domains.restore(checkpoint, true, exits));
+        assert!(domains.dependencies.isolated(2));
+        assert!(!domains.contains(2));
+    }
+
     #[test]
     fn pause_interrupts_aliased_backings_and_leaves_an_unrelated_cpu_running() {
         let epoch = Epoch::new(Arc::new(Control::new(10000)));
