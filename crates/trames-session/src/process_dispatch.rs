@@ -287,7 +287,7 @@ impl Dispatch {
             waiting,
         );
         job.pending_cpu = p.pending_cpu.take();
-        job.futex2 = p.futex2.take();
+        job.futex_entry = p.futex_entry.take();
         job.context_calls = std::mem::take(&mut p.context_calls);
         job.pending_accounted = job.pending_cpu.is_some();
         if matches!(job.pending_cpu, Some(SliceOutcome::Syscall { .. })) {

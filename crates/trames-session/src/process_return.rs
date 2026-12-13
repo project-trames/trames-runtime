@@ -15,7 +15,7 @@ pub(super) fn publish<C: Cpu>(
     p.linux.vfs.sync_task_namespaces();
     p.cpu = std::mem::take(&mut done.cpu);
     p.trace = std::mem::take(&mut done.trace);
-    p.futex2 = done.futex2.take();
+    p.futex_entry = done.futex_entry.take();
     p.context_calls = std::mem::take(&mut done.context_calls);
     p.signals.finish_io();
     if let Some(entry) = done.seccomp_entry.take() {

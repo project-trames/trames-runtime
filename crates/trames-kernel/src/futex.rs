@@ -85,24 +85,32 @@ impl WaitRequest {
         timespec: impl FnOnce(u64) -> Result<[u8; 16], u32>,
         elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
     ) -> Result<Self, u32> {
+        Self::parse_with(args, timespec, elapsed, |n| n)
+    }
+    fn parse_with<E>(
+        args: [u64; 6],
+        timespec: impl FnOnce(u64) -> Result<[u8; 16], E>,
+        elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
+        error: impl Fn(u32) -> E,
+    ) -> Result<Self, E> {
         let bitset = match args[1] & 127 {
             0 => false,
             9 => true,
-            _ => return Err(22),
+            _ => return Err(error(22)),
         };
         let bits = if bitset { args[5] as u32 } else { u32::MAX };
         if bits == 0 {
-            return Err(22);
+            return Err(error(22));
         }
         let delay = if args[3] == 0 {
             None
         } else {
-            let time = timespec_duration(timespec(args[3])?)?;
+            let time = timespec_duration(timespec(args[3])?).map_err(&error)?;
             let realtime = args[1] & 256 != 0;
             Some(if bitset {
-                time.saturating_sub(elapsed(realtime)?)
+                time.saturating_sub(elapsed(realtime).map_err(&error)?)
             } else if realtime {
-                return Err(38);
+                return Err(error(38));
             } else {
                 time
             })

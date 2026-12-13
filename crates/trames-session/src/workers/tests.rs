@@ -1647,6 +1647,15 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
 
 #[test]
 fn futex2_page_wait_releases_the_only_slot_and_retains_input_through_source_return() {
+    faulting_futex_wait(449);
+}
+
+#[test]
+fn legacy_futex_page_wait_releases_the_only_slot_before_registration() {
+    faulting_futex_wait(98);
+}
+
+fn faulting_futex_wait(number: u64) {
     struct Backing {
         wait: Arc<trames_memory::PageWait>,
         page: Arc<trames_memory::SharedPage>,
@@ -1731,9 +1740,14 @@ fn futex2_page_wait_releases_the_only_slot_and_retains_input_through_source_retu
     let control = Arc::new(Control::new(1000));
     let epoch = crate::run_queue::Epoch::new(control.clone());
     let mut cpu = Cpu::new(0x1000, 0);
-    cpu.set_x(8, 449);
-    cpu.set_x(0, 0x2000);
-    cpu.set_x(1, 1);
+    cpu.set_x(8, number);
+    if number == 449 {
+        cpu.set_x(0, 0x2000);
+        cpu.set_x(1, 1);
+    } else {
+        cpu.set_x(0, 0x3000);
+        cpu.set_x(1, 128);
+    }
     let source = Work {
         task: None,
         pid: 1,
@@ -1769,7 +1783,7 @@ fn futex2_page_wait_releases_the_only_slot_and_retains_input_through_source_retu
         results[0].instructions, 1,
         "peer must use the sole slot during the page wait"
     );
-    assert!(source.futex2.is_some());
+    assert!(source.futex_entry.is_some());
     assert_eq!(source.syscalls, 0);
     assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
     memory.commit_parallel().unwrap();
@@ -1797,7 +1811,7 @@ fn futex2_page_wait_releases_the_only_slot_and_retains_input_through_source_retu
     };
     let mut job = crate::run_queue::Job::new(source_work, 1, 0, None);
     job.pending_cpu = source.outcome;
-    job.futex2 = source.futex2;
+    job.futex_entry = source.futex_entry;
     epoch.add(job);
     let mov = |r: u32, v: u32| 0xd2800000 | (v << 5) | r;
     let mut peer = work(
@@ -1829,7 +1843,7 @@ fn futex2_page_wait_releases_the_only_slot_and_retains_input_through_source_retu
     let source = results.iter().find(|d| d.pid == 1).unwrap();
     assert_eq!(source.cpu.x(19), 0);
     assert_eq!(source.syscalls, 1);
-    assert!(source.futex2.is_none());
+    assert!(source.futex_entry.is_none());
     memory.commit_parallel().unwrap();
 }
 

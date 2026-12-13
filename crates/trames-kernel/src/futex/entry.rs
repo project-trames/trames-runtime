@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Futex2 admission. Only copied records and the absolute deadline survive a
+//! Futex admission. Only copied records and the absolute deadline survive a
 //! fault. Keys and live comparisons belong to the current queue transaction.
+pub mod legacy;
 use super::{
     queue::{Key, Platform, Selection, Table, Wait},
     resolve_key, timespec_duration, validate_word, WaitWord,
@@ -71,8 +72,12 @@ impl<D> Call<D> {
             cursor: Cursor::default(),
         }
     }
-    pub fn number(&self) -> u32 {
-        self.number
+    pub fn is_legacy(&self) -> bool {
+        self.number == 98
+    }
+    pub fn is_wait(&self) -> bool {
+        matches!(self.number, 449 | 455)
+            || (self.is_legacy() && matches!(self.args[1] & 127, 0 | 9))
     }
 
     fn timeout<M: Access>(

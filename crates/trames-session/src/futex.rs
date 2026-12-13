@@ -186,6 +186,7 @@ impl Futexes {
     ) -> Result<Arc<Wait>, E> {
         self.wait_target(key, pid, bits, None, compare)
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn wait_target<E>(
         &self,
         key: Key,
@@ -211,18 +212,6 @@ impl Futexes {
     }
     pub fn wake(&self, key: Key, count: u32, bits: u32) -> u64 {
         self.wake_local(key, count, bits).woken
-    }
-    pub fn wake_regular(
-        &self,
-        key: Key,
-        count: u32,
-        bits: u32,
-    ) -> Result<Effect, trames_vfs::Errno> {
-        self.0
-            .table
-            .wake_regular(key, count, bits)
-            .map(|s| self.publish(s))
-            .map_err(Errno)
     }
     pub fn wake_local(&self, key: Key, count: u32, bits: u32) -> Effect {
         self.publish(self.0.table.wake_local(key, count, bits))
@@ -365,18 +354,6 @@ impl Futexes {
         };
         notify(target);
     }
-    /// The atomic guest update and both wake selections share the ordered
-    /// buckets with compare-and-enqueue/requeue. Callbacks run after unlocking.
-    pub fn wake_op_regular(
-        &self,
-        first: Key,
-        second: Key,
-        counts: [u32; 2],
-        update: impl FnOnce() -> Result<bool, trames_vfs::Errno>,
-    ) -> Result<Effect, trames_vfs::Errno> {
-        let selected = self.0.table.wake_op(first, second, counts, update, Errno)?;
-        Ok(self.publish(selected))
-    }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn requeue<E>(
         &self,
@@ -391,6 +368,7 @@ impl Futexes {
         })?;
         Ok(self.publish(selected))
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn requeue_regular<E: From<trames_vfs::Errno>>(
         &self,
         old: Key,

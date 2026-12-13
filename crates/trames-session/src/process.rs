@@ -167,7 +167,7 @@ enum State {
 pub(super) struct Continuation {
     started: Instant,
     outcome: Option<SliceOutcome>,
-    futex2: Option<Box<crate::futex2::Call>>,
+    futex_entry: Option<Box<crate::futex_entry::Call>>,
     context_calls: crate::profile::ContextCalls,
     policy: seccomp::Seccomp,
     entry: Option<seccomp::EntryDecision>,
@@ -175,7 +175,7 @@ pub(super) struct Continuation {
 pub(crate) struct Process<C: Cpu> {
     cpu: C,
     pending_cpu: Option<SliceOutcome>,
-    futex2: Option<Box<crate::futex2::Call>>,
+    futex_entry: Option<Box<crate::futex_entry::Call>>,
     context_calls: crate::profile::ContextCalls,
     last_cpu: usize,
     memory: Memory,
@@ -649,7 +649,7 @@ impl<C: Cpu> Process<C> {
         Box::new(Self {
             trace: Default::default(),
             pending_cpu: None,
-            futex2: None,
+            futex_entry: None,
             context_calls: Default::default(),
             cpu: self.cpu.fork_cpu(shared_vm),
             last_cpu: self.last_cpu,
@@ -1482,7 +1482,7 @@ impl<C: Cpu> Kernel<C> {
         self.collect_exit_projection(pid, p, status);
     }
     fn clear_exit_resources(p: &mut Process<C>) {
-        p.futex2 = None;
+        p.futex_entry = None;
         p.context_calls = Default::default();
         Self::cancel_task_waits(p);
         p.linux.cancel_pending_mmap();
@@ -5293,12 +5293,12 @@ pub(super) fn run<C: Cpu>(
             .expect("initial task slot")
             .into_presence(),
     );
-    let (pending_cpu, futex2, context_calls, policy, entry) =
+    let (pending_cpu, futex_entry, context_calls, policy, entry) =
         if let Some(continuation) = runtime.continuation.take() {
             let (policy, entry) = continuation.policy.resume_binding(continuation.entry);
             (
                 continuation.outcome,
-                continuation.futex2,
+                continuation.futex_entry,
                 continuation.context_calls,
                 policy,
                 entry,
@@ -5314,7 +5314,7 @@ pub(super) fn run<C: Cpu>(
         };
     let mut root = Process::<C> {
         pending_cpu,
-        futex2,
+        futex_entry,
         context_calls,
         trace: Default::default(),
         cpu: std::mem::take(&mut runtime.cpu),
@@ -5594,7 +5594,7 @@ pub(super) fn run<C: Cpu>(
         runtime.continuation = Some(Continuation {
             started: kernel.started,
             outcome: p.pending_cpu,
-            futex2: p.futex2,
+            futex_entry: p.futex_entry,
             context_calls: p.context_calls,
             policy: p.seccomp,
             entry: p.seccomp_entry,

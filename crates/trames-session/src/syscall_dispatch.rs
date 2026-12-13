@@ -208,45 +208,55 @@ fn execute_user<C: Cpu>(
             parked = Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
-        if job.futex2.is_some() || matches!(crate::profile::number(&work.cpu), 449 | 454..=456) {
+        if job.futex_entry.is_some()
+            || match crate::profile::number(&work.cpu) {
+                449 | 454..=456 => true,
+                98 => trames_kernel::futex::entry::legacy::accepts(
+                    98,
+                    crate::profile::argument(&work.cpu, 1),
+                ),
+                _ => false,
+            }
+        {
             if let (Some(snapshot), Some(epoch)) = (work.syscalls.as_ref(), epoch) {
                 // The normal resident entry stays on the stack. Only a real
                 // backing fault allocates a retained call, never a coordinator.
-                let mut call = job.futex2.take().map_or_else(
+                let mut call = job.futex_entry.take().map_or_else(
                     || {
-                        crate::futex2::Call::new(
+                        crate::futex_entry::Call::new(
                             crate::profile::number(&work.cpu),
                             std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         )
                     },
                     |call| *call,
                 );
-                match call.progress(
+                match call.run(
                     &snapshot.futex.table,
-                    &*memory,
+                    &mut *memory,
                     (snapshot.futex.vm, work.pid),
                     snapshot.started,
-                    Some(epoch.futex_target()),
+                    snapshot.direct.monotonic(),
+                    || epoch.futex_target(),
                 ) {
-                    Ok(crate::futex2::Ready::Wait(wait)) => {
+                    Ok(crate::futex_entry::Ready::Wait(wait)) => {
                         syscalls += 1;
                         parked = Some(wait);
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
-                    Ok(crate::futex2::Ready::Queue(effect)) => {
-                        snapshot.futex.record(&effect, call.number() == 456);
+                    Ok(crate::futex_entry::Ready::Queue(effect)) => {
+                        snapshot.futex.record(&effect, call.requeues());
                         work.trace.finish(&mut work.cpu, effect.total());
                         syscalls += 1;
                         break 'entry None;
                     }
-                    Err(crate::futex2::Error::Errno(error)) => {
+                    Err(crate::futex_entry::Error::Errno(error)) => {
                         work.trace
                             .finish(&mut work.cpu, 0u64.wrapping_sub(error.0 as u64));
                         syscalls += 1;
                         break 'entry None;
                     }
-                    Err(crate::futex2::Error::Page(fault)) => {
-                        job.futex2 = Some(Box::new(call));
+                    Err(crate::futex_entry::Error::Page(fault)) => {
+                        job.futex_entry = Some(Box::new(call));
                         job.pending_cpu = Some(result);
                         job.pending_accounted = true;
                         parked = Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));

@@ -411,3 +411,95 @@ fn futex2_requeue_preserves_ticket_and_rechecks_the_source_word() {
     assert_eq!(s.tickets.len(), 1);
     assert!(Arc::ptr_eq(&s.tickets[0], &wait.ticket));
 }
+
+#[test]
+fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
+    use crate::{
+        futex::entry::{
+            legacy::{Checked, Modify, Update},
+            Access, Call, Ready,
+        },
+        user_access::Failure,
+    };
+    use core::{cell::Cell, time::Duration};
+    #[derive(Default)]
+    struct Memory {
+        reads: Cell<u32>,
+        updates: u32,
+        value: u32,
+    }
+    impl Access for Memory {
+        type Fault = u64;
+        fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<u64>> {
+            self.reads.set(self.reads.get() + 1);
+            match (self.reads.get(), at, bytes.len()) {
+                (1, 0x2ff8, 8) => bytes.copy_from_slice(&3u64.to_le_bytes()),
+                (2, 0x3000, 8) | (4, 0x1000, 4) => return Err(Failure::Page(at)),
+                (3, 0x3000, 8) | (5, 0x1000, 4) => bytes.fill(0),
+                _ => panic!("unexpected repeat of {at:#x}"),
+            }
+            Ok(())
+        }
+        fn shared_key(&self, _: u64) -> Result<Option<Key>, Failure<u64>> {
+            unreachable!()
+        }
+    }
+    impl Checked for Memory {
+        fn check(&self, at: u64, write: bool) -> Result<(), Failure<u64>> {
+            assert_eq!(at, if write { B.2 } else { A.2 });
+            Ok(())
+        }
+    }
+    impl Modify for Memory {
+        fn update(&mut self, at: u64, op: Update) -> Result<u32, Failure<u64>> {
+            assert_eq!(at, B.2);
+            assert!(matches!(op, Update::Add(1)));
+            self.updates += 1;
+            if self.updates == 1 {
+                return Err(Failure::Page(at));
+            }
+            self.value += 1;
+            Ok(self.value - 1)
+        }
+    }
+    let table: Arc<Table<Local>> = Arc::default();
+    let mut memory = Memory::default();
+    let mut call = Call::new(98, [A.2, 128, 0, 0x2ff8, 0, 0]);
+    let mut run = || {
+        call.legacy_wait(
+            &table,
+            &memory,
+            (1, 1),
+            None,
+            |_| unreachable!(),
+            |real, delay| {
+                assert!(!real);
+                assert_eq!(delay, Duration::from_secs(3));
+                assert_eq!(memory.reads.get(), 3);
+                Ok(9)
+            },
+        )
+    };
+    assert!(matches!(run(), Err(Failure::Page(0x3000))));
+    assert!(matches!(run(), Err(Failure::Page(0x1000))));
+    assert!(table.is_empty());
+    let Ok(Ready::Wait(wait, Some(9))) = run() else {
+        panic!("deadline was lost")
+    };
+    let other = table
+        .wait_target(B, 2, 1, None, || Ok::<_, ()>(()))
+        .unwrap();
+    let wake = Call::<()>::new(98, [A.2, 133, 0, 0, B.2, 0x10001000]);
+    assert!(matches!(
+        wake.legacy_queue(&table, &mut memory, 1),
+        Err(Failure::Page(0x1004))
+    ));
+    assert!(!wait.woken() && !other.woken());
+    assert_eq!(memory.value, 0);
+    assert!(
+        matches!(wake.legacy_queue(&table,&mut memory,1),Ok(Ready::Queue(s)) if s.tickets.len()==2)
+    );
+    assert_eq!(memory.value, 1);
+    assert!(wait.woken() && other.woken());
+    assert!(table.is_empty());
+}

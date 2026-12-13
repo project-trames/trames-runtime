@@ -820,7 +820,7 @@ pub(super) struct Job<C: Cpu> {
     /// Guest code reached this exit during a bounded exclusive-mm window.
     /// Its syscall/native/fault handling still belongs to normal dispatch.
     pub pending_cpu: Option<SliceOutcome>,
-    pub futex2: Option<Box<crate::futex2::Call>>,
+    pub futex_entry: Option<Box<crate::futex_entry::Call>>,
     pub context_calls: crate::profile::ContextCalls,
     pub pending_accounted: bool,
     /// A filtered syscall entry may defer before effects. Carry its
@@ -867,7 +867,7 @@ impl<C: Cpu> Job<C> {
             checkpoint: None,
             maintenance_scope: false,
             pending_cpu: None,
-            futex2: None,
+            futex_entry: None,
             context_calls: Default::default(),
             pending_accounted: false,
             seccomp_entry: None,
@@ -1168,7 +1168,7 @@ impl<C: Cpu> Job<C> {
         done.task = work.task;
         done.trace = work.trace;
         done.seccomp_entry = self.seccomp_entry;
-        done.futex2 = self.futex2;
+        done.futex_entry = self.futex_entry;
         done.context_calls = self.context_calls;
         done
     }
@@ -1214,7 +1214,7 @@ impl Stats {
         Done::<C> {
             task: None,
             thread_exit: None,
-            futex2: None,
+            futex_entry: None,
             context_calls: Default::default(),
             trace: Default::default(),
             fatal_fault: None,

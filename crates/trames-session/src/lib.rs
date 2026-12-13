@@ -14,7 +14,7 @@ mod devices;
 mod execution_control;
 mod exit_groups;
 mod futex;
-mod futex2;
+mod futex_entry;
 mod gpu;
 mod proc_views;
 mod process;

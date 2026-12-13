@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use trames_memory::{Access, CpuMemory};
+use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
 pub(super) struct Exit {
@@ -403,6 +403,7 @@ pub(super) fn futex_wait_parameters(
 ) -> Result<(u32, Option<Instant>), Errno> {
     futex_wait_time(memory, a, started, &Default::default()).map(|(request, at)| (request.bits, at))
 }
+#[cfg(all(test, trames_interpreter_conformance))]
 fn futex_wait_time(
     memory: &impl CpuMemory,
     a: [u64; 6],
@@ -439,16 +440,15 @@ pub(super) fn wait_word(
     monotonic: &trames_shared::monotonic::Monotonic,
     target: Option<std::sync::Weak<dyn crate::futex::Wake>>,
 ) -> Result<(Arc<crate::futex::Wait>, Option<crate::futex::Deadline>), Errno> {
-    let key = futex_parameters(memory, vm, a)?;
-    let host = Default::default();
-    let clock = if a[1] & 256 != 0 { &host } else { monotonic };
-    let (request, at) = futex_wait_time(memory, a, started, clock)?;
-    let deadline = at.map(|at| crate::futex::Deadline::new(at, clock));
-    let wait = table.wait_target(key, pid, request.bits, target, || {
-        let bytes = memory.read_array::<4>(a[0]).map_err(|_| Errno(14))?;
-        request.compare(bytes).map_err(Errno)
-    })?;
-    Ok((wait, deadline))
+    match crate::futex_entry::Call::new(98, a)
+        .legacy_wait(table, memory, (vm, pid), started, monotonic, target)
+        .map_err(crate::futex_entry::Error::errno)?
+    {
+        crate::futex_entry::Ready::Wait(crate::run_queue::WaitState::Futex { wait, deadline }) => {
+            Ok((wait, deadline))
+        }
+        _ => unreachable!("legacy wait"),
+    }
 }
 
 pub(super) fn futex_key(
@@ -470,13 +470,7 @@ pub(super) fn futex_parameters(
     vm: u64,
     a: [u64; 6],
 ) -> Result<crate::futex::Key, Errno> {
-    if a[0] & 3 != 0 || a[1] & !0x1ff != 0 {
-        return Err(Errno(22));
-    }
-    if matches!(a[1] & 127, 0 | 9 | 6 | 7 | 8) {
-        memory.check(a[0], 4, Access::Read).map_err(|_| Errno(14))?;
-    }
-    futex_key(memory, vm, a[0], a[1] & 128 != 0)
+    crate::futex_entry::parameters(memory, vm, a)
 }
 
 // Resident legacy/conformance entry points share the production ABI parser.
@@ -489,11 +483,11 @@ pub(super) fn futex2_wait(
     started: Instant,
     target: Option<std::sync::Weak<dyn crate::futex::Wake>>,
 ) -> Result<crate::run_queue::WaitState, Errno> {
-    match crate::futex2::Call::new(number, args)
+    match crate::futex_entry::Call::new(number, args)
         .progress(table, memory, caller, started, target)
-        .map_err(crate::futex2::Error::errno)?
+        .map_err(crate::futex_entry::Error::errno)?
     {
-        crate::futex2::Ready::Wait(wait) => Ok(wait),
+        crate::futex_entry::Ready::Wait(wait) => Ok(wait),
         _ => unreachable!("futex2 wait"),
     }
 }
@@ -504,11 +498,11 @@ pub(super) fn futex2_queue(
     number: u32,
     args: [u64; 6],
 ) -> Result<crate::futex::Effect, Errno> {
-    match crate::futex2::Call::new(number, args)
+    match crate::futex_entry::Call::new(number, args)
         .progress(table, memory, (vm, 0), Instant::now(), None)
-        .map_err(crate::futex2::Error::errno)?
+        .map_err(crate::futex_entry::Error::errno)?
     {
-        crate::futex2::Ready::Queue(effect) => Ok(effect),
+        crate::futex_entry::Ready::Queue(effect) => Ok(effect),
         _ => unreachable!("futex2 queue operation"),
     }
 }
@@ -519,79 +513,12 @@ pub(super) fn futex_queue(
     vm: u64,
     a: [u64; 6],
 ) -> Result<crate::futex::Effect, Errno> {
-    let key = futex_parameters(memory, vm, a)?;
-    match a[1] & 127 {
-        op @ (1 | 10) => {
-            let bits = if op == 10 { a[5] as u32 } else { u32::MAX };
-            if bits == 0 {
-                return Err(Errno(22));
-            }
-            table.wake_regular(key, (a[2] as i32).max(1) as u32, bits)
-        }
-        op @ (3 | 4) => {
-            if a[4] & 3 != 0 || a[2] > i32::MAX as u64 || a[3] > i32::MAX as u64 {
-                return Err(Errno(22));
-            }
-            memory.check(a[4], 4, Access::Read).map_err(|_| Errno(14))?;
-            let new = futex_key(memory, vm, a[4], a[1] & 128 != 0)?;
-            table.requeue_regular(key, new, a[2] as u32, a[3] as u32, || {
-                if op == 4
-                    && u32::from_le_bytes(memory.read_array::<4>(a[0]).map_err(|_| Errno(14))?)
-                        != a[5] as u32
-                {
-                    return Err(Errno(11));
-                }
-                Ok(())
-            })
-        }
-        5 => {
-            if a[4] & 3 != 0 {
-                return Err(Errno(22));
-            }
-            memory
-                .check(a[4], 4, Access::Write)
-                .map_err(|_| Errno(14))?;
-            let second = futex_key(memory, vm, a[4], a[1] & 128 != 0)?;
-            let encoded = a[5] as u32;
-            let op = (encoded >> 28) & 7;
-            if op > 4 {
-                return Err(Errno(38));
-            }
-            let mut arg = ((encoded << 8) as i32 >> 20) as u32;
-            if encoded & (1 << 31) != 0 {
-                arg = 1u32 << (arg & 31);
-            }
-            let compare = (encoded << 20) as i32 >> 20;
-            // Linux's legacy wake-op wakes at least one waiter for each
-            // selected queue even when its signed count is zero/negative.
-            let counts = [a[2], a[3]].map(|count| (count as i32).max(1) as u32);
-            table.wake_op_regular(key, second, counts, || {
-                use trames_memory::AtomicOp;
-                let operation = match op {
-                    0 => AtomicOp::Swap(arg as u128),
-                    1 => AtomicOp::Add(arg as u128),
-                    2 => AtomicOp::Set(arg as u128),
-                    3 => AtomicOp::Clear(arg as u128),
-                    4 => AtomicOp::Xor(arg as u128),
-                    _ => unreachable!(),
-                };
-                let old = memory
-                    .atomic_op(a[4], 4, operation)
-                    .map_err(|_| Errno(14))? as i32;
-                // Invalid comparison still follows the atomic operation, as
-                // Linux does; it suppresses both wakes and returns ENOSYS.
-                Ok(match (encoded >> 24) & 15 {
-                    0 => old == compare,
-                    1 => old != compare,
-                    2 => old < compare,
-                    3 => old >= compare,
-                    4 => old <= compare,
-                    5 => old > compare,
-                    _ => return Err(Errno(38)),
-                })
-            })
-        }
-        _ => Err(Errno(38)),
+    match crate::futex_entry::Call::new(98, a)
+        .legacy_queue(table, memory, vm)
+        .map_err(crate::futex_entry::Error::errno)?
+    {
+        crate::futex_entry::Ready::Queue(effect) => Ok(effect),
+        _ => unreachable!("legacy queue"),
     }
 }
 

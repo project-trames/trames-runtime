@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Original futex operations. Each page failure returns before queue effects.
+//! A successful WAKE_OP update is never followed by another faultable access.
+use super::{compare, key, Access, Call, Ready};
+use crate::{
+    futex::{
+        queue::{Key, Platform, Table},
+        WaitRequest,
+    },
+    user_access::Failure,
+};
+use alloc::sync::{Arc, Weak};
+use core::time::Duration;
+use Failure::Error;
+
+pub trait Checked: Access {
+    fn check(&self, address: u64, write: bool) -> Result<(), Failure<Self::Fault>>;
+}
+pub enum Update {
+    Set(u32),
+    Add(u32),
+    Or(u32),
+    AndNot(u32),
+    Xor(u32),
+}
+pub trait Modify: Checked {
+    fn update(&mut self, address: u64, operation: Update) -> Result<u32, Failure<Self::Fault>>;
+}
+
+pub fn accepts(number: u32, op: u64) -> bool {
+    number == 98 && matches!(op & 127, 0 | 1 | 3 | 4 | 5 | 9 | 10)
+}
+
+pub fn parameters<M: Checked>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, Failure<M::Fault>> {
+    if a[0] & 3 != 0 || a[1] & !0x1ff != 0 {
+        return Err(Error(22));
+    }
+    if matches!(a[1] & 127, 0 | 6..=9) {
+        memory.check(a[0], false)?;
+    }
+    key(memory, vm, a[0], a[1] as u32)
+}
+
+impl<D> Call<D> {
+    pub fn requeues(&self) -> bool {
+        self.number == 456 || (self.number == 98 && matches!(self.args[1] & 127, 3 | 4))
+    }
+    pub fn legacy_wait<P: Platform, M: Checked>(
+        &mut self,
+        table: &Arc<Table<P>>,
+        memory: &M,
+        (vm, pid): (u64, u32),
+        target: Option<Weak<P::Target>>,
+        elapsed: impl FnOnce(bool) -> Result<Duration, u32>,
+        deadline: impl FnOnce(bool, Duration) -> Result<D, u32>,
+    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+        let mut a = self.args;
+        let first = parameters(memory, vm, a)?;
+        // The first completed timeout sets the deadline, even if comparison
+        // subsequently suspends. Never restart a relative timeout.
+        if self.deadline.is_some() {
+            a[3] = 0;
+        }
+        let request = WaitRequest::parse_with(
+            a,
+            |address| {
+                self.cursor
+                    .load_with(address, &mut self.record[..16], |at, out| {
+                        memory.read(at, out)
+                    })?;
+                Ok(self.record[..16].try_into().unwrap())
+            },
+            elapsed,
+            Error,
+        )?;
+        if let Some(delay) = request.delay {
+            self.deadline = Some(deadline(a[1] & 256 != 0, delay).map_err(Error)?);
+        }
+        let wait = table.wait_target(first, pid, request.bits, target, || {
+            request
+                .compare(memory.word(a[0])?.to_le_bytes())
+                .map_err(Error)
+        })?;
+        Ok(Ready::Wait(wait, self.deadline.take()))
+    }
+
+    pub fn legacy_queue<P: Platform, M: Modify>(
+        &self,
+        table: &Table<P>,
+        memory: &mut M,
+        vm: u64,
+    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+        let a = self.args;
+        let first = parameters(memory, vm, a)?;
+        let selected = match a[1] & 127 {
+            op @ (1 | 10) => {
+                let bits = if op == 10 { a[5] as u32 } else { u32::MAX };
+                if bits == 0 {
+                    return Err(Error(22));
+                }
+                table
+                    .wake_regular(first, (a[2] as i32).max(1) as u32, bits)
+                    .map_err(Error)?
+            }
+            op @ (3 | 4) => {
+                if a[4] & 3 != 0 || a[2] > i32::MAX as u64 || a[3] > i32::MAX as u64 {
+                    return Err(Error(22));
+                }
+                memory.check(a[4], false)?;
+                let second = key(memory, vm, a[4], a[1] as u32)?;
+                table.requeue(
+                    first,
+                    second,
+                    a[2] as u32,
+                    a[3] as u32,
+                    || {
+                        if op == 4 {
+                            compare(memory, a[0], a[5] as u32)?;
+                        }
+                        Ok(())
+                    },
+                    Error,
+                )?
+            }
+            5 => {
+                if a[4] & 3 != 0 {
+                    return Err(Error(22));
+                }
+                memory.check(a[4], true)?;
+                let second = key(memory, vm, a[4], a[1] as u32)?;
+                let encoded = a[5] as u32;
+                let mut arg = ((encoded << 8) as i32 >> 20) as u32;
+                if encoded & (1 << 31) != 0 {
+                    arg = 1u32 << (arg & 31);
+                }
+                let operation = match (encoded >> 28) & 7 {
+                    0 => Update::Set(arg),
+                    1 => Update::Add(arg),
+                    2 => Update::Or(arg),
+                    3 => Update::AndNot(arg),
+                    4 => Update::Xor(arg),
+                    _ => return Err(Error(38)),
+                };
+                let expected = (encoded << 20) as i32 >> 20;
+                // Unlike futex2, legacy operations select at least one.
+                let counts = [a[2], a[3]].map(|count| (count as i32).max(1) as u32);
+                table.wake_op(
+                    first,
+                    second,
+                    counts,
+                    || {
+                        let old = memory.update(a[4], operation)? as i32;
+                        // Invalid comparison still commits the atomic update.
+                        Ok(match (encoded >> 24) & 15 {
+                            0 => old == expected,
+                            1 => old != expected,
+                            2 => old < expected,
+                            3 => old >= expected,
+                            4 => old <= expected,
+                            5 => old > expected,
+                            _ => return Err(Error(38)),
+                        })
+                    },
+                    Error,
+                )?
+            }
+            _ => return Err(Error(38)),
+        };
+        Ok(Ready::Queue(selected))
+    }
+}

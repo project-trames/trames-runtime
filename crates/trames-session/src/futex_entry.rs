@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Hosted futex2 memory, clock and delivery adapters.
+//! Hosted futex memory, clock and delivery adapters.
 use crate::{futex, run_queue::WaitState};
 use std::{
     sync::Weak,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use trames_kernel::{futex::entry, user_access::Failure};
+use trames_kernel::{
+    futex::entry::{self, legacy},
+    user_access::Failure,
+};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_vfs::Errno;
 
@@ -41,8 +44,8 @@ fn fault(error: MemoryError) -> Failure<PageFault> {
         _ => Failure::Error(14),
     }
 }
-struct View<'a, M>(&'a M);
-impl<M: CpuMemory> entry::Access for View<'_, M> {
+struct View<T>(T);
+impl<T: std::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
     type Fault = PageFault;
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Failure<PageFault>> {
         self.0.read(address, out).map_err(fault)
@@ -58,13 +61,121 @@ impl<M: CpuMemory> entry::Access for View<'_, M> {
     }
 }
 
+impl<T: std::ops::Deref<Target: CpuMemory>> legacy::Checked for View<T> {
+    fn check(&self, address: u64, write: bool) -> Result<(), Failure<PageFault>> {
+        use trames_memory::Access;
+        self.0
+            .check(address, 4, if write { Access::Write } else { Access::Read })
+            .map_err(fault)
+    }
+}
+impl<M: CpuMemory> legacy::Modify for View<&mut M> {
+    fn update(&mut self, address: u64, op: legacy::Update) -> Result<u32, Failure<PageFault>> {
+        use legacy::Update;
+        use trames_memory::AtomicOp;
+        let operation = match op {
+            Update::Set(n) => AtomicOp::Swap(n.into()),
+            Update::Add(n) => AtomicOp::Add(n.into()),
+            Update::Or(n) => AtomicOp::Set(n.into()),
+            Update::AndNot(n) => AtomicOp::Clear(n.into()),
+            Update::Xor(n) => AtomicOp::Xor(n.into()),
+        };
+        self.0
+            .atomic_op(address, 4, operation)
+            .map(|n| n as u32)
+            .map_err(fault)
+    }
+}
+pub(super) fn parameters(
+    memory: &impl CpuMemory,
+    vm: u64,
+    a: [u64; 6],
+) -> Result<futex::Key, Errno> {
+    legacy::parameters(&View(memory), vm, a).map_err(|e| Error::from(e).errno())
+}
+
 pub(super) struct Call(entry::Call<futex::Deadline>);
 impl Call {
     pub fn new(number: u32, args: [u64; 6]) -> Self {
         Self(entry::Call::new(number, args))
     }
-    pub fn number(&self) -> u32 {
-        self.0.number()
+    pub fn requeues(&self) -> bool {
+        self.0.requeues()
+    }
+    pub fn run(
+        &mut self,
+        table: &futex::Futexes,
+        memory: &mut impl CpuMemory,
+        caller: (u64, u32),
+        started: Instant,
+        monotonic: &trames_shared::monotonic::Monotonic,
+        target: impl FnOnce() -> Weak<dyn futex::Wake>,
+    ) -> Result<Ready, Error> {
+        if !self.0.is_legacy() {
+            return self.progress(
+                table,
+                memory,
+                caller,
+                started,
+                self.0.is_wait().then(target),
+            );
+        }
+        if self.0.is_wait() {
+            self.legacy_wait(table, memory, caller, started, monotonic, Some(target()))
+        } else {
+            self.legacy_queue(table, memory, caller.0)
+        }
+    }
+    pub fn legacy_queue(
+        &self,
+        table: &futex::Futexes,
+        memory: &mut impl CpuMemory,
+        vm: u64,
+    ) -> Result<Ready, Error> {
+        let result = self.0.legacy_queue(table.kernel(), &mut View(memory), vm)?;
+        let entry::Ready::Queue(selected) = result else {
+            unreachable!()
+        };
+        Ok(Ready::Queue(table.publish(selected)))
+    }
+    pub fn legacy_wait(
+        &mut self,
+        table: &futex::Futexes,
+        memory: &impl CpuMemory,
+        caller: (u64, u32),
+        started: Instant,
+        monotonic: &trames_shared::monotonic::Monotonic,
+        target: Option<Weak<dyn futex::Wake>>,
+    ) -> Result<Ready, Error> {
+        let result = self.0.legacy_wait(
+            table.kernel(),
+            &View(memory),
+            caller,
+            target,
+            |realtime| {
+                if realtime {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| 5u32)
+                } else {
+                    Ok(monotonic
+                        .now()
+                        .saturating_duration_since(monotonic.epoch(started)))
+                }
+            },
+            |realtime, delay| {
+                let host = Default::default();
+                let clock = if realtime { &host } else { monotonic };
+                Ok(futex::Deadline::new(
+                    clock.now().checked_add(delay).ok_or(22u32)?,
+                    clock,
+                ))
+            },
+        )?;
+        let entry::Ready::Wait(wait, deadline) = result else {
+            unreachable!()
+        };
+        Ok(Ready::Wait(WaitState::Futex { wait, deadline }))
     }
     pub fn progress(
         &mut self,

@@ -756,6 +756,42 @@ fn futex_delivery() -> Result<(), u32> {
     if !table.is_empty() {
         return Err(100);
     }
+    use trames_kernel::futex::entry::legacy::{Checked, Modify, Update};
+    impl Checked for Words {
+        fn check(&self, address: u64, write: bool) -> Result<(), Failure<()>> {
+            if (address, write) == (0x4000, false) || (address, write) == (0x4004, true) {
+                Ok(())
+            } else {
+                Err(Failure::Error(14))
+            }
+        }
+    }
+    impl Modify for Words {
+        fn update(&mut self, at: u64, op: Update) -> Result<u32, Failure<()>> {
+            if at == 0x4004 && matches!(op, Update::Add(1)) {
+                Ok(0)
+            } else {
+                Err(Failure::Error(14))
+            }
+        }
+    }
+    let Ok(Ready::Wait(wait, None)) = Call::<()>::new(98, [0x4000, 137, 0, 0, 0, 1]).legacy_wait(
+        &table,
+        &Words,
+        (2, 20),
+        None,
+        |_| Err(22),
+        |_, _| Err(22),
+    ) else {
+        return Err(103);
+    };
+    let op = Call::<()>::new(98, [0x4000, black_box(133), 0, 0, 0x4004, 0x10001000]);
+    let Ok(Ready::Queue(selected)) = op.legacy_queue(&table, &mut Words, 2) else {
+        return Err(104);
+    };
+    if !wait.woken() || selected.tickets.len() != 1 || !table.is_empty() {
+        return Err(105);
+    }
     Ok(())
 }
 
