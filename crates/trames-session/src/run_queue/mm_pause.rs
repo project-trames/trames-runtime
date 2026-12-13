@@ -2,20 +2,15 @@
 //! Same-worker mapping rendezvous. Only View custody crosses this boundary;
 //! the Job, CPU state, execution lease and hardware processor stay in place.
 use super::*;
+use trames_kernel::execution::handoff::{Handoff, Step};
 use trames_memory::parallel::View;
 
 pub(crate) struct Paused {
     pub pid: u32,
     pub slot: usize,
     pub returned: AtomicBool,
-    state: Mutex<State>,
+    state: Mutex<Handoff<Box<View>>>,
     changed: Condvar,
-}
-struct State {
-    old: Option<Box<View>>,
-    next: Option<Box<View>>,
-    aborted: bool,
-    resumed: bool,
 }
 impl Paused {
     pub fn new(pid: u32, slot: usize, view: Box<View>) -> Arc<Self> {
@@ -23,71 +18,48 @@ impl Paused {
             pid,
             slot,
             returned: AtomicBool::new(false),
-            state: Mutex::new(State {
-                old: Some(view),
-                next: None,
-                aborted: false,
-                resumed: false,
-            }),
+            state: Mutex::new(Handoff::new(view)),
             changed: Condvar::new(),
         })
     }
     /// Safe under the queue/domain locks: notification never drops a View.
     pub fn abort(&self) {
-        self.state.lock().unwrap().aborted = true;
+        self.state.lock().unwrap().abort();
         self.changed.notify_one();
     }
     pub fn aborted(&self) -> bool {
-        self.state.lock().unwrap().aborted
+        self.state.lock().unwrap().aborted()
     }
     /// Called outside scheduler locks, just like ordinary checkpoint View drop.
     pub fn retire_view(&self) {
-        let old = self.state.lock().unwrap().old.take();
+        let old = self.state.lock().unwrap().retire();
         drop(old);
     }
     pub fn prepare(&self, view: Box<View>) {
-        let mut state = self.state.lock().unwrap();
-        assert!(state.old.is_none() && state.next.is_none());
-        state.next = Some(view);
+        self.state.lock().unwrap().prepare(view);
     }
     pub fn take_prepared(&self) -> Option<Box<View>> {
-        self.state.lock().unwrap().next.take()
+        self.state.lock().unwrap().returned()
     }
     /// Scope custody and the queue mutex have already been released.
     pub fn resume(&self) {
-        let mut state = self.state.lock().unwrap();
-        let old = if state.aborted {
-            state.old.take()
-        } else {
-            None
-        };
-        if !state.aborted {
-            assert!(state.old.is_none());
-            assert!(state.next.is_some());
-        }
-        state.resumed = true;
+        let old = self.state.lock().unwrap().release();
         self.changed.notify_one();
-        drop(state);
         drop(old);
-        // The returned bit is bookkeeping, not ownership of `next`: a cold
-        // return can set it immediately before taking its prepared View. Only
-        // the original Job's queue handoff may take that replacement.
     }
     pub fn wait(&self) -> Option<Box<View>> {
         let mut state = self.state.lock().unwrap();
-        while !state.aborted && !state.resumed {
-            state = self.changed.wait(state).unwrap();
-        }
-        if state.aborted {
-            // Dropping may notify original-mm idle subscribers. Never do it
-            // under this record or the scheduler mutex. A prepared replacement
-            // belongs to the cold-returned Job, not to this aborted CPU entry.
-            let old = state.old.take();
-            drop(state);
-            drop(old);
-            None
-        } else {
-            state.next.take()
+        loop {
+            match state.step() {
+                Step::Wait => state = self.changed.wait(state).unwrap(),
+                Step::Resume(next) => return Some(next),
+                Step::Return(old) => {
+                    // View destruction may notify the same scheduler.
+                    drop(state);
+                    drop(old);
+                    return None;
+                }
+            }
         }
     }
 }

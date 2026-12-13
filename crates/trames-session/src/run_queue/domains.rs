@@ -207,6 +207,36 @@ pub(crate) struct Checkpoint<C: Cpu> {
     source_owned: bool,
     requesters: BTreeSet<u32>,
 }
+impl<C: Cpu> Checkpoint<C> {
+    pub(crate) fn view_members(&self) -> Vec<(u32, usize)> {
+        self.jobs
+            .iter()
+            .map(|j| (j.work.pid, j.stats.worker))
+            .chain(self.peers.iter().map(|p| (p.pid, p.slot)))
+            .collect()
+    }
+
+    /// prepare_views preserves input order and private admission only borrows
+    /// views in place. Match each original actor once, even in a large mm.
+    pub(crate) fn install_views(
+        &mut self,
+        views: Vec<(u32, usize, Box<trames_memory::parallel::View>)>,
+    ) {
+        assert_eq!(views.len(), self.jobs.len() + self.peers.len());
+        let mut views = views.into_iter();
+        for job in &mut self.jobs {
+            let (pid, slot, view) = views.next().unwrap();
+            assert_eq!((pid, slot), (job.work.pid, job.stats.worker));
+            job.work.memory = Some(view);
+        }
+        for peer in &self.peers {
+            let (pid, slot, view) = views.next().unwrap();
+            assert_eq!((pid, slot), (peer.pid, peer.slot));
+            peer.prepare(view);
+        }
+    }
+}
+
 impl<C: Cpu> Domains<C> {
     pub fn barrier_domains(&self, original: u64, scope: crate::barrier::Scope) -> Vec<Arc<Domain>> {
         if matches!(scope, crate::barrier::Scope::Private) {
@@ -1395,9 +1425,25 @@ mod tests {
         assert!(memory.parallel_views_quiescent());
         memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
         memory.commit_parallel().unwrap();
-        checkpoint.jobs[0].work.memory =
-            Some(Box::new(memory.parallel_view(&mut registry).unwrap()));
-        paused.prepare(Box::new(memory.parallel_view(&mut registry).unwrap()));
+        let members = checkpoint.view_members();
+        assert_eq!(members, [(1, checkpoint.jobs[0].stats.worker), (2, 1)]);
+        let views: Vec<_> = members
+            .into_iter()
+            .map(|(id, slot)| {
+                (
+                    id,
+                    slot,
+                    Box::new(memory.parallel_view(&mut registry).unwrap()),
+                )
+            })
+            .collect();
+        let job_view = &*views[0].2 as *const _;
+        let peer_view = &*views[1].2 as *const _;
+        checkpoint.install_views(views);
+        assert!(std::ptr::eq(
+            checkpoint.jobs[0].work.memory.as_deref().unwrap(),
+            job_view
+        ));
         let (ready, wake) = send(|exits| domains.restore(checkpoint, true, exits));
         assert_eq!(ready.len(), 1);
         assert!(!guard.pending());
@@ -1406,6 +1452,10 @@ mod tests {
             p.resume();
         }
         peer.work.memory = paused.wait();
+        assert!(std::ptr::eq(
+            peer.work.memory.as_deref().unwrap(),
+            peer_view
+        ));
         assert!(peer
             .work
             .memory

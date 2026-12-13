@@ -612,12 +612,7 @@ impl<C: Cpu> Lifecycle<C> {
         // survives a backing-layout wait or cancellation with every child/image
         // already represented; no completed structural syscall can be replayed.
         self.capture_created(epoch, checkpoint, created);
-        let mut members: Vec<_> = checkpoint
-            .jobs
-            .iter()
-            .map(|j| (j.work.pid, j.stats.worker))
-            .collect();
-        members.extend(checkpoint.peers.iter().map(|peer| (peer.pid, peer.slot)));
+        let members = checkpoint.view_members();
         let Some(mut views) = dispatch::prepare_views(
             &self.tasks,
             registry,
@@ -633,19 +628,7 @@ impl<C: Cpu> Lifecycle<C> {
             return Ok(false);
         };
         self.admit_private_views(&mut views, registry);
-        for (pid, _, view) in views {
-            if let Some(peer) = checkpoint.peers.iter().find(|peer| peer.pid == pid) {
-                peer.prepare(view);
-                continue;
-            }
-            checkpoint
-                .jobs
-                .iter_mut()
-                .find(|j| j.work.pid == pid)
-                .expect("captured original CPU")
-                .work
-                .memory = Some(view);
-        }
+        checkpoint.install_views(views);
         report.time[4] += began.elapsed();
         Ok(true)
     }
