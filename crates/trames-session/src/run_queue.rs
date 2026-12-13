@@ -1342,6 +1342,17 @@ struct Queues<C: Cpu> {
     sleeping_slots: u64,
     sleep_deadlines: [Option<Instant>; 32],
 }
+impl<C: Cpu> Queues<C> {
+    fn targets(&self) -> impl ExactSizeIterator<Item = (u64, usize)> + '_ {
+        self.ready.iter().map(|job| {
+            let mask = self
+                .initial_slots
+                .get(&job.work.pid)
+                .map_or_else(|| job.affinity(), |slot| 1 << slot);
+            (mask, job.stats.worker)
+        })
+    }
+}
 struct CustodyWait<C: Cpu> {
     checkpoint: Checkpoint<C>,
     signal: Arc<trames_vfs::IoSignal>,
@@ -1639,31 +1650,13 @@ impl<C: Cpu> Epoch<C> {
     // atomic mutex-release/wait, so targeted notifications cannot be lost.
     fn notify(&self, q: &mut Queues<C>) {
         let stopped = self.control.stopped();
-        let mut wake = 0;
-        let mut unmatched_ready = false;
-        if stopped {
+        let (mut wake, unmatched_ready) = if stopped {
             q.domains.abort_memory_waiters();
-            wake = q.sleeping_slots;
+            (q.sleeping_slots, false)
         } else {
-            for job in &q.ready {
-                let eligible = q
-                    .initial_slots
-                    .get(&job.work.pid)
-                    .map_or(job.affinity(), |slot| 1 << slot)
-                    & q.sleeping_slots
-                    & !wake;
-                if eligible == 0 {
-                    unmatched_ready = true;
-                } else {
-                    let previous = 1u64 << job.stats.worker;
-                    wake |= if eligible & previous != 0 {
-                        previous
-                    } else {
-                        1 << eligible.trailing_zeros()
-                    };
-                }
-            }
-        }
+            let plan = trames_kernel::placement::cover(q.targets(), q.sleeping_slots, 0);
+            (plan.assigned, plan.unmatched)
+        };
         let maintenance = q.domains.has_ready_checkpoint()
             || q.domains.has_retired()
             || q.retirement_notified
@@ -1740,28 +1733,13 @@ impl<C: Cpu> Epoch<C> {
             || self.protocols.due()
     }
     fn refresh_ready(&self, q: &Queues<C>) {
-        let mut free = self.active_slots() & !q.running_slots;
+        let free = self.active_slots() & !q.running_slots;
         self.idle_slots.store(free, Ordering::Relaxed);
-        let mut contended = 0;
-        if !self.host_pause.load(Ordering::Relaxed) {
-            for job in &q.ready {
-                let target = q
-                    .initial_slots
-                    .get(&job.work.pid)
-                    .map_or(job.affinity(), |slot| 1 << slot);
-                let eligible = target & free;
-                if eligible != 0 {
-                    let previous = 1 << job.stats.worker;
-                    free &= !if eligible & previous != 0 {
-                        previous
-                    } else {
-                        1 << eligible.trailing_zeros()
-                    };
-                } else {
-                    contended |= target & q.running_slots;
-                }
-            }
-        }
+        let contended = if q.running_slots == 0 || self.host_pause.load(Ordering::Relaxed) {
+            0
+        } else {
+            trames_kernel::placement::cover(q.targets(), free, q.running_slots).contended
+        };
         self.ready_slots.store(contended, Ordering::Relaxed);
     }
     fn returned_slot(&self, q: &mut Queues<C>, slot: usize) {
@@ -1829,7 +1807,8 @@ impl<C: Cpu> Epoch<C> {
     }
     pub fn unbind_execution(&self, slot: usize) {
         if !C::EXACT_INSTRUCTIONS {
-            self.preemption_slots.lock().unbind(slot);
+            let previous = self.preemption_slots.lock().unbind(slot);
+            drop(previous);
         }
     }
     fn preemption_hint(&self) -> Option<Instant> {
@@ -1855,11 +1834,7 @@ impl<C: Cpu> Epoch<C> {
             return; // An idle executor services deadlines without waking the owner.
         }
         let needed = preemption.deadline(
-            q.ready.iter().map(|job| {
-                q.initial_slots
-                    .get(&job.work.pid)
-                    .map_or(job.affinity(), |slot| 1 << slot)
-            }),
+            q.targets().map(|(mask, _)| mask),
             active,
             self.preemption_hint(),
         );
@@ -1881,11 +1856,6 @@ impl<C: Cpu> Epoch<C> {
         let due = deadline.is_some_and(|at| at <= now);
         let active = self.active_slots();
         let all_busy = active != 0 && preemption.live() & active == active;
-        let Queues {
-            ready,
-            initial_slots,
-            ..
-        } = &*q;
         let maintenance = if due && all_busy {
             preemption.oldest(active).map(|slot| {
                 let chosen = self
@@ -1903,11 +1873,7 @@ impl<C: Cpu> Epoch<C> {
         };
         let next = preemption.service(
             now,
-            ready.iter().map(|job| {
-                initial_slots
-                    .get(&job.work.pid)
-                    .map_or(job.affinity(), |slot| 1 << slot)
-            }),
+            q.targets().map(|(mask, _)| mask),
             active,
             maintenance,
             |interrupt| exits.push(ExecutionRequest::Control(interrupt.clone())),
@@ -2822,36 +2788,21 @@ impl<C: Cpu> Epoch<C> {
                 Ordering::Relaxed,
             );
             self.maintenance_slot.store(u64::MAX, Ordering::Relaxed);
-            let preferred = q
-                .ready
-                .iter()
-                .position(|j| q.initial_slots.get(&j.work.pid) == Some(&slot));
-            let available = (!self.host_pause.load(Ordering::Relaxed)
-                && self.control.budget_ready())
-            .then(|| {
-                preferred.or_else(|| {
-                    let mut eligible = q.ready.iter().enumerate().filter(|(_, job)| {
-                        job.affinity() & (1 << slot) != 0
-                            && !q.initial_slots.contains_key(&job.work.pid)
-                    });
-                    let (first, job) = eligible.next()?;
-                    let Some(share) = job.cpu_share() else {
-                        return Some(first);
-                    };
-                    let floor = q.cpu_service_floor;
-                    let initial = (first, share.service().max(floor));
-                    Some(
-                        eligible
-                            .filter_map(|(i, job)| Some((i, job.cpu_share()?.service().max(floor))))
-                            .fold(
-                                initial,
-                                |best, next| if next.1 < best.1 { next } else { best },
-                            )
-                            .0,
+            let available =
+                if self.host_pause.load(Ordering::Relaxed) || !self.control.budget_ready() {
+                    None
+                } else {
+                    let reserved = (!q.initial_slots.is_empty())
+                        .then_some(|job: &Job<C>| q.initial_slots.get(&job.work.pid).copied());
+                    trames_kernel::placement::select(
+                        q.ready.iter().map(Box::as_ref),
+                        slot,
+                        q.cpu_service_floor,
+                        reserved,
+                        Job::affinity,
+                        |job| job.cpu_share().map(|share| share.service()),
                     )
-                })
-            })
-            .flatten();
+                };
             let external = q.parked.external() || self.protocols.external();
             // Runnable work drains host events at most once per 500 us;
             // an idle executor still enters the original blocking wait now.

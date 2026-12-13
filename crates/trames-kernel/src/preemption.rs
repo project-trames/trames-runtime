@@ -30,8 +30,10 @@ impl<T: Copy + Ord + Add<Duration, Output = T>, I> Slots<T, I> {
             })
             .is_none());
     }
-    pub fn unbind(&mut self, slot: usize) {
-        self.running[slot] = None;
+    /// Detach under the scheduler guard, release the backend after unlocking.
+    #[must_use]
+    pub fn unbind(&mut self, slot: usize) -> Option<I> {
+        self.running[slot].take().map(|running| running.interrupt)
     }
     pub fn live(&self) -> u64 {
         self.running.iter().enumerate().fold(0, |mask, (slot, r)| {
@@ -49,12 +51,20 @@ impl<T: Copy + Ord + Add<Duration, Output = T>, I> Slots<T, I> {
     }
     fn candidates(&self, ready: impl Iterator<Item = u64>, active: u64) -> u64 {
         // Idle capacity and an already requested return each cover one waiter.
-        let mut available = active & (!self.live() | self.requested());
+        let eligible = active & self.live() & !self.requested();
+        if eligible == 0 {
+            return 0;
+        }
+        let mut available = active & !eligible;
         let mut chosen = 0;
         for affinity in ready {
             let free = affinity & available;
             if free != 0 {
                 available &= !(1 << free.trailing_zeros());
+                continue;
+            }
+            let remaining = eligible & affinity & !chosen;
+            if remaining == 0 {
                 continue;
             }
             let candidate = self
@@ -63,14 +73,14 @@ impl<T: Copy + Ord + Add<Duration, Output = T>, I> Slots<T, I> {
                 .enumerate()
                 .filter_map(|(slot, r)| {
                     let r = r.as_ref()?;
-                    (affinity & active & (1 << slot) != 0
-                        && chosen & (1 << slot) == 0
-                        && !r.requested)
-                        .then_some((slot, r.began))
+                    (remaining & (1 << slot) != 0).then_some((slot, r.began))
                 })
                 .min_by_key(|&(_, began)| began);
             if let Some((slot, _)) = candidate {
                 chosen |= 1 << slot;
+                if chosen == eligible {
+                    break;
+                }
             }
         }
         chosen
@@ -180,7 +190,34 @@ mod tests {
             exits.push(*id)
         });
         assert_eq!(exits, [8, 7]);
-        slots.unbind(1);
+        assert_eq!(slots.unbind(1), Some(8));
         assert_eq!(slots.live(), 1);
+    }
+
+    #[test]
+    fn saturation_skips_affinity_lookups_after_last_possible_interrupt() {
+        let mut slots = Slots::default();
+        let mut ids = Vec::new();
+        for slot in 0..4 {
+            slots.bind(slot, Duration::ZERO, slot);
+        }
+        let mut visited = 0;
+        slots.service(
+            Duration::from_secs(1),
+            (0..4096).map(|_| {
+                visited += 1;
+                15
+            }),
+            15,
+            None,
+            |id| ids.push(*id),
+        );
+        assert_eq!(visited, 4);
+        assert_eq!(ids, [0, 1, 2, 3]);
+        let ready = core::iter::once_with(|| panic!("all exits already requested"));
+        assert_eq!(slots.deadline(ready, 15, None), None);
+        for slot in 0..4 {
+            assert_eq!(slots.unbind(slot), Some(slot));
+        }
     }
 }

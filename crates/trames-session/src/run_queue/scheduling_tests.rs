@@ -403,3 +403,24 @@ fn physical_mapping_and_control_cancels_run_after_queue_and_preemption_unlock() 
     epoch.park(peer, None);
     epoch.park(caller, None);
 }
+
+#[test]
+fn last_preemption_handle_is_released_after_the_slot_guard() {
+    struct Target(Weak<Epoch<Fixture<false>>>);
+    impl trames_engine::ExecutionInterrupt for Target {
+        fn request_exit(&self) {}
+    }
+    impl Drop for Target {
+        fn drop(&mut self) {
+            let epoch = self.0.upgrade().unwrap();
+            assert!(epoch.preemption_slots.try_lock().is_some());
+        }
+    }
+    let epoch = epoch::<false>(1);
+    let target = Arc::new(Target(Arc::downgrade(&epoch)));
+    let retired = Arc::downgrade(&target);
+    epoch.bind_execution(0, Instant::now(), target);
+    assert!(retired.upgrade().is_some());
+    epoch.unbind_execution(0);
+    assert!(retired.upgrade().is_none());
+}
