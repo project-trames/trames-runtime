@@ -36,6 +36,35 @@ class ScrollTest(unittest.TestCase):
         self.assertEqual(first["enclosing_samples"]["samples"], [1, 4])
         self.assertEqual(first["enclosing_samples"]["calls"]["run"]["count"], 15)
 
+    def test_window_subset_and_second_lock_remain_separate(self):
+        for i, sample in enumerate(self.samples):
+            for name, rate in (("pf_table_wait", 12), ("pf_install_wait", 7),
+                               ("map_storage_imported", 5), ("map_import_window", 3),
+                               ("import_window_reuse", 29)):
+                sample["calls"][name] = {"count": rate * i, "ns": rate * i * 100}
+        calls = self.result()["passes"][0]["calls"]
+        self.assertEqual(calls["pf_table_wait"]["ns"], 2400)
+        self.assertEqual(calls["pf_install_wait"]["ns"], 1400)
+        self.assertEqual(calls["map_storage_imported"]["count"], 10)
+        self.assertEqual(calls["map_import_window"]["count"], 6)
+        self.assertEqual(calls["import_window_reuse"]["count"], 58)
+        self.assertNotIn("import_window_fallback", calls)
+
+    def test_images_match_by_name_across_passes(self):
+        self.report.update(requested=2, requests=[["0.png", 400], ["1.png", 500]],
+                           decoded=[[1, 530], [0, 4300]])
+        self.report["passes"][0].update(before=0, after=1)
+        images = self.result()["images"]
+        self.assertEqual(images["first_decoded"], 1)
+        self.assertAlmostEqual(images["first_per_second"], 1000 / 3400)
+        self.assertEqual(images["response_to_decode_median_ms"], 1965)
+        self.assertEqual(images["response_to_decode_p95_ms"], 3900)
+        self.report["decoded"].pop()
+        self.assertNotIn("images", self.result())
+        self.report["decoded"].append([1, 4500])
+        with self.assertRaises(ValueError):
+            self.result()
+
     def test_reject_incomplete_coverage_or_mixed_boots(self):
         self.samples[-1]["pid"] = 2
         with self.assertRaises(ValueError):

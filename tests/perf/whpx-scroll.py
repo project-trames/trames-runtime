@@ -6,18 +6,45 @@ Use the original Windows file's last write time. The final counter sample is
 written on shutdown. Page and host wall clocks must agree during the capture.
 Pass totals use whole intervals inside the pass. For the longest callback gap
 we also report the enclosing samples, which can include time outside the gap.
-Concurrent timers overlap.
+Concurrent timers overlap. For fully loaded pages the image timings match
+the resource response and decode completion by name across both passes.
 """
 import argparse
 import json
+import math
 from pathlib import Path
+from statistics import median
 
 OPERATIONS = (
     "run", "full_handoff", "get_xsave", "admission", "pf_table_wait",
-    "pf_race_hit", "pf_slow", "pf_fast", "pf_export", "import_wait",
+    "pf_install_wait", "pf_install_race", "pf_race_hit", "pf_slow", "pf_fast",
+    "pf_export", "import_wait", "import_window_wait", "import_window_reuse",
+    "import_window_fallback", "map_import_window", "unmap_import_window",
     "map", "map_storage_imported", "unmap", "mm_pause", "shared_pages_examined",
     "sync_write_refresh", "sync_write_time",
 )
+
+
+def image_timings(report):
+    """Match Resource Timing responseEnd to decode() completion by PNG number.
+
+    This includes scheduling of the promise callback. The server and browser
+    may process data before responseEnd. It does not measure decoder CPU time.
+    """
+    ends = {name: end for name, end in report["requests"]}
+    decoded = {f"{index}.png": end for index, end in report["decoded"]}
+    if (not report["valid"] or not ends or ends.keys() != decoded.keys()
+            or len(ends) != len(report["requests"]) or len(decoded) != len(report["decoded"])
+            or len(ends) != report["requested"]):
+        raise ValueError("expected one response and decode per requested PNG")
+    delays = sorted(decoded[name] - end for name, end in ends.items())
+    first = report["passes"][0]
+    return {
+        "first_decoded": first["after"] - first["before"],
+        "first_per_second": (first["after"] - first["before"]) * 1000 / first["frames"][-1],
+        "response_to_decode_median_ms": median(delays),
+        "response_to_decode_p95_ms": delays[math.ceil(.95 * len(delays)) - 1],
+    }
 
 
 def summarize(report, samples, last_write_ns):
@@ -66,7 +93,13 @@ def summarize(report, samples, last_write_ns):
             "longest_gap_ns": [gap_start, gap_end],
             "enclosing_samples": window(before, after),
         })
-    return {"profile_origin_unix_ns": origin, "passes": results}
+    aligned = {"profile_origin_unix_ns": origin, "passes": results}
+    # A valid slow run can still have outstanding requests. Keep the WHPX
+    # timeline without biasing the latency summary toward completed images.
+    if (report.get("requested") and len(report["requests"]) == report["requested"]
+            and len(report["decoded"]) == report["requested"]):
+        aligned["images"] = image_timings(report)
+    return aligned
 
 
 if __name__ == "__main__":
