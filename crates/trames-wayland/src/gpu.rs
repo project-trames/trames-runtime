@@ -36,7 +36,19 @@ pub unsafe trait GpuImage: Send + Sync {
         false
     }
 }
-fn enqueue_pending(queue: &mut VecDeque<Arc<dyn GpuImage>>, image: Arc<dyn GpuImage>) {
+// Keep the timestamp on the queue entry. Mailbox selection can skip
+// earlier submissions, even when the underlying image has been reused.
+pub(crate) struct Pending {
+    pub image: Arc<dyn GpuImage>,
+    pub submitted_us: u64,
+}
+impl std::ops::Deref for Pending {
+    type Target = dyn GpuImage;
+    fn deref(&self) -> &Self::Target {
+        self.image.as_ref()
+    }
+}
+fn enqueue_pending(queue: &mut VecDeque<Pending>, image: Pending) {
     if image.mailbox() {
         // Keep a completed candidate, or the oldest pending fence if none has
         // completed. Replacing every candidate with the newest unfinished frame
@@ -58,7 +70,7 @@ fn enqueue_pending(queue: &mut VecDeque<Arc<dyn GpuImage>>, image: Arc<dyn GpuIm
     }
 }
 
-fn take_ready(queue: &mut VecDeque<Arc<dyn GpuImage>>) -> io::Result<Option<Arc<dyn GpuImage>>> {
+fn take_ready(queue: &mut VecDeque<Pending>) -> io::Result<Option<Pending>> {
     let Some(image) = queue.front() else {
         return Ok(None);
     };
@@ -88,7 +100,7 @@ fn take_ready(queue: &mut VecDeque<Arc<dyn GpuImage>>) -> io::Result<Option<Arc<
 }
 
 impl State {
-    pub(crate) fn enqueue_gpu(&mut self, id: u64, image: Arc<dyn GpuImage>) {
+    pub(crate) fn enqueue_gpu(&mut self, id: u64, image: Pending) {
         let (w, h) = image.dimensions();
         if w == 0 || h == 0 || w > 4096 || h > 4096 {
             return;
@@ -132,10 +144,11 @@ impl State {
             if !s.update_size(image.dimensions()) {
                 continue;
             }
-            s.current = Some(crate::scene::ImageBuffer::Gpu(image));
+            s.current = Some(crate::scene::ImageBuffer::Gpu(image.image));
             s.gpu_presented = false;
             self.revision = self.revision.wrapping_add(1);
             s.revision = self.revision;
+            s.timing = crate::SceneTiming::ready(s.revision, image.submitted_us, true);
         }
         waiting_for_gpu
     }
@@ -239,6 +252,15 @@ mod mailbox_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    fn enqueue_pending(queue: &mut VecDeque<Pending>, image: Arc<Image>) {
+        super::enqueue_pending(
+            queue,
+            Pending {
+                submitted_us: image.sequence.into(),
+                image,
+            },
+        );
+    }
     struct Image {
         sequence: u32,
         ready: AtomicBool,
@@ -283,6 +305,7 @@ mod mailbox_tests {
                 .unwrap()
                 .expect("a completed frame must survive continuous production");
             assert_eq!(displayed.dimensions().0, sequence);
+            assert_eq!(displayed.submitted_us, u64::from(sequence));
             // The next iteration starts with a fresh producer/fence interval.
             queue.clear();
         }

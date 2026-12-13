@@ -151,6 +151,7 @@ pub(crate) struct Subsurface {
     pub pending_stack: Option<(u64, bool)>,
 }
 pub(crate) struct CachedCommit {
+    pub submitted_us: u64,
     pub buffer: Option<Option<ImageBuffer>>,
     pub icon: Option<Option<Arc<crate::WindowIcon>>>,
     pub damaged: bool,
@@ -164,6 +165,9 @@ pub(crate) struct CachedCommit {
 }
 impl CachedCommit {
     pub fn merge(&mut self, mut next: Self) {
+        if next.buffer.is_some() || next.damaged {
+            self.submitted_us = next.submitted_us;
+        }
         if next.buffer.is_some() {
             self.buffer = next.buffer;
         }
@@ -256,7 +260,8 @@ pub(crate) struct Surface {
     pub pending_buffer: Option<Option<WlBuffer>>,
     pub pending_damage: bool,
     pub current: Option<ImageBuffer>,
-    pub gpu_pending: VecDeque<Arc<dyn crate::GpuImage>>,
+    pub gpu_pending: VecDeque<crate::gpu::Pending>,
+    pub timing: Option<crate::SceneTiming>,
     pub gpu_presented: bool,
     pub gpu_owner: Arc<std::sync::atomic::AtomicU64>,
     pub gpu_budget: crate::GpuBudget,
@@ -308,6 +313,7 @@ impl Surface {
     }
     pub fn take_pending(&mut self) -> CachedCommit {
         CachedCommit {
+            submitted_us: 0,
             icon: self.pending_icon.take(),
             damaged: std::mem::take(&mut self.pending_damage),
             buffer: self.pending_buffer.take().map(|b| {
@@ -369,6 +375,7 @@ impl Surface {
             pending_damage: false,
             current: None,
             gpu_pending: VecDeque::new(),
+            timing: None,
             gpu_presented: true,
             gpu_owner: Arc::default(),
             gpu_budget: Default::default(),

@@ -32,7 +32,7 @@ mod text;
 pub use input::{InputEvent, KeyboardModifiers};
 pub use text::{TextContext, TextEdit};
 mod server;
-pub use server::{Server, Snapshot, SurfaceInfo};
+pub use server::{SceneTiming, Server, Snapshot, SurfaceInfo};
 mod popup;
 mod protocol;
 mod shell;
@@ -69,6 +69,7 @@ struct State {
     serial: u32,
     revision: u64,
     viewport: (u32, u32),
+    scene_timing: bool,
     native_windows: bool,
     server_decorations: bool,
     gtk_decorations: decoration_gtk::Decorations,
@@ -90,6 +91,7 @@ impl Default for State {
             serial: 0,
             revision: 0,
             viewport: (1024, 768),
+            scene_timing: false,
             native_windows: false,
             server_decorations: false,
             gtk_decorations: Default::default(),

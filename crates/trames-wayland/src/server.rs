@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A native event loop independent of guest scheduling and UIKit's main thread.
 use crate::*;
+
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Mutex, OnceLock,
     },
     thread,
@@ -14,8 +15,40 @@ use std::{
 use trames_platform::fd::AsFd;
 use trames_platform::fd::AsRawFd;
 
+pub(crate) fn unix_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+/// Optional wall-clock timestamps for the image that advanced the window
+/// revision. A protocol commit starts at dispatch; a GPU submission starts
+/// before sending the capability to the compositor. No image lease is kept.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneTiming {
+    pub revision: u64,
+    pub submitted_us: u64,
+    pub gpu_submission: bool,
+    pub ready_us: u64,
+    pub published_us: u64,
+}
+impl SceneTiming {
+    pub(crate) fn ready(revision: u64, submitted_us: u64, gpu_submission: bool) -> Option<Self> {
+        (submitted_us != 0).then(|| Self {
+            revision,
+            submitted_us,
+            gpu_submission,
+            ready_us: unix_us(),
+            published_us: 0,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    /// First publication by window ID. Metadata-only revisions have no sample.
+    pub scene_timings: BTreeMap<u64, SceneTiming>,
     pub revision: u64,
     pub text: Option<TextContext>,
     pub windows: Vec<WindowSnapshot>,
@@ -57,13 +90,15 @@ enum Command {
     KeyboardRepeat(i32, i32),
     Input(InputEvent),
     Text(TextEdit),
-    Gpu(u64, Arc<dyn GpuImage>),
+    TraceScenes,
+    Gpu(u64, crate::gpu::Pending),
     Exports(u64, Vec<trames_shared::ExportLease>),
     HostClipboard(Arc<dyn HostClipboard>),
     ClipboardChanged,
     Stop,
 }
 struct Control {
+    trace_scenes: AtomicBool,
     sender: mpsc::SyncSender<Command>,
     wake: UnixStream,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -161,6 +196,7 @@ impl Server {
                 )
             })?;
         Ok(Self(Arc::new(Control {
+            trace_scenes: AtomicBool::new(false),
             sender,
             wake,
             snapshot,
@@ -330,8 +366,25 @@ impl Server {
     ) -> io::Result<()> {
         self.0.send(Command::Exports(connection, leases))
     }
+    /// Enable for this server at startup, before accepting clients.
+    pub fn trace_scenes(&self) -> io::Result<()> {
+        self.0.send(Command::TraceScenes)?;
+        self.0.trace_scenes.store(true, Ordering::Relaxed);
+        Ok(())
+    }
     pub fn present_gpu(&self, surface: u64, image: Arc<dyn GpuImage>) -> io::Result<()> {
-        self.0.send(Command::Gpu(surface, image))
+        let submitted_us = if self.0.trace_scenes.load(Ordering::Relaxed) {
+            unix_us()
+        } else {
+            0
+        };
+        self.0.send(Command::Gpu(
+            surface,
+            crate::gpu::Pending {
+                image,
+                submitted_us,
+            },
+        ))
     }
     pub fn close(&self, id: u64) -> io::Result<()> {
         self.0.send(Command::Close(id))
@@ -418,6 +471,7 @@ fn run(
                 }
                 Command::Input(event) => compositor.state.input(event),
                 Command::Text(edit) => compositor.state.text_edit(edit),
+                Command::TraceScenes => compositor.state.scene_timing = true,
                 Command::Gpu(id, image) => compositor.state.enqueue_gpu(id, image),
                 Command::Exports(connection, leases) => {
                     compositor.retain_exports(connection, leases)
@@ -464,7 +518,8 @@ fn run(
                     )
                 })
                 .collect();
-            let snapshot = Snapshot {
+            let mut snapshot = Snapshot {
+                scene_timings: BTreeMap::new(),
                 window_icons: compositor.window_icons(),
                 revision: compositor.state.revision,
                 windows: compositor.windows(),
@@ -475,8 +530,34 @@ fn run(
                 surfaces,
                 wsi_connections: compositor.state.wsi.connections(),
             };
+            if compositor.state.scene_timing {
+                for window in &snapshot.windows {
+                    // A child may advance the top-level revision. Ignore stale
+                    // timestamps when only the layout or decoration changed.
+                    if let Some(t) = window.scene.iter().find_map(|image| {
+                        compositor
+                            .state
+                            .surfaces
+                            .get(&image.surface)?
+                            .timing
+                            .filter(|t| t.revision == window.revision)
+                    }) {
+                        snapshot.scene_timings.insert(window.id, t);
+                    }
+                }
+            }
             published = snapshot.revision;
             if let Ok(mut output) = output.lock() {
+                if !snapshot.scene_timings.is_empty() {
+                    let now = unix_us();
+                    for (id, timing) in &mut snapshot.scene_timings {
+                        timing.published_us = output
+                            .scene_timings
+                            .get(id)
+                            .filter(|t| t.revision == timing.revision)
+                            .map_or(now, |t| t.published_us);
+                    }
+                }
                 *output = snapshot;
             }
             changes.notify_locked();
@@ -589,6 +670,7 @@ mod clock_tests {
         let clock = OnceLock::new();
         clock.set(origin).unwrap();
         let server = Server(Arc::new(Control {
+            trace_scenes: AtomicBool::new(false),
             sender,
             wake,
             snapshot: Arc::new(Mutex::new(Snapshot::default())),

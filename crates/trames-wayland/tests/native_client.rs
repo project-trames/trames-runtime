@@ -331,6 +331,7 @@ fn producer_readiness_fifo_and_external_image_leases_survive_server_teardown() {
     assert!(budget.reserve().is_some());
     drop(permits);
     let server = Server::new().unwrap();
+    server.trace_scenes().unwrap();
     let (_, socket) = server.connect(8, 1000, 1000).unwrap();
     let fd = socket.as_raw_fd();
     let mut command = Command::new(std::env::var("TRAMES_WAYLAND_C_CLIENT").unwrap());
@@ -370,6 +371,13 @@ fn producer_readiness_fifo_and_external_image_leases_survive_server_teardown() {
     }
     let scene = wait(&server, |s| s.windows.len() == 2);
     let id = scene.windows[0].id;
+    let original = scene.scene_timings[&id];
+    assert!(!original.gpu_submission);
+    assert_eq!(original.revision, scene.windows[0].revision);
+    assert!(
+        original.submitted_us <= original.ready_us && original.ready_us <= original.published_us
+    );
+    let other = scene.scene_timings[&scene.windows[1].id];
     drop(scene);
     let ready = Arc::new(AtomicBool::new(false));
     let dropped1 = Arc::new(AtomicBool::new(false));
@@ -411,6 +419,17 @@ fn producer_readiness_fifo_and_external_image_leases_survive_server_teardown() {
     let last = wait(&server, |s| {
         s.windows[0].scene[0].buffer.dimensions() == (222, 64)
     });
+    let first = held.scene_timings[&id];
+    let second = last.scene_timings[&id];
+    assert!(first.gpu_submission && second.gpu_submission);
+    assert_eq!(first.revision, held.windows[0].revision);
+    assert_eq!(second.revision, last.windows[0].revision);
+    assert!(first.submitted_us <= second.submitted_us && second.submitted_us <= first.ready_us);
+    assert!(first.ready_us <= first.published_us && first.published_us <= second.ready_us);
+    assert_eq!(
+        other.published_us,
+        last.scene_timings[&last.windows[1].id].published_us
+    );
     assert!(!dropped1.load(Ordering::Acquire));
     drop(held);
     let start = Instant::now();

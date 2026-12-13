@@ -53,7 +53,13 @@ impl State {
         let Some(s) = self.surfaces.get_mut(&id) else {
             return;
         };
-        let pending = s.take_pending();
+        let submitted = if self.scene_timing && (s.pending_buffer.is_some() || s.pending_damage) {
+            crate::server::unix_us()
+        } else {
+            0
+        };
+        let mut pending = s.take_pending();
+        pending.submitted_us = submitted;
         if synchronized {
             if let Some(cached) = &mut s.cached {
                 cached.merge(pending);
@@ -143,6 +149,7 @@ impl State {
         if changed {
             self.revision = self.revision.wrapping_add(1);
             s.revision = self.revision;
+            s.timing = crate::SceneTiming::ready(s.revision, pending.submitted_us, false);
         }
         if !pending.callbacks.is_empty() {
             s.callbacks.push_back((s.revision, pending.callbacks));
