@@ -43,15 +43,8 @@ struct Write {
 #[derive(Default)]
 pub(crate) struct Output {
     output: trames_memory::CopiedOutput,
-    scalars: bool,
 }
 impl Output {
-    pub fn scalars() -> Self {
-        Self {
-            scalars: true,
-            ..Default::default()
-        }
-    }
     pub fn scalar(&mut self, address: u64, bytes: &[u8]) {
         self.output.push_scalar(address, bytes);
     }
@@ -79,11 +72,7 @@ impl CpuMemory for Output {
         unreachable!("recorded provider only emits outputs")
     }
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        if self.scalars {
-            self.output.push_scalar(address, bytes);
-        } else {
-            self.output.push_slice(address, bytes);
-        }
+        self.output.push_slice(address, bytes);
         Ok(())
     }
     fn check(&self, _: u64, _: usize, _: Access) -> Result<(), MemoryError> {

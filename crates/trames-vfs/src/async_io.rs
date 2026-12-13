@@ -149,80 +149,41 @@ impl FdFlags {
     }
 }
 impl fd_status::StatusFlags {
-    pub(super) fn owner_control(
-        &self,
-        command: u32,
-        argument: u64,
-        memory: &mut impl trames_memory::CpuMemory,
-        owners: &impl AsyncOwners,
-    ) -> Result<u64> {
+    pub(super) fn set_owner(&self, kind: u32, pid: u32, owners: &impl AsyncOwners) -> Result<()> {
+        if self.get() & O_PATH != 0 {
+            return Err(Errno(9));
+        }
+        let owner = if pid == 0 {
+            None
+        } else {
+            Some(owners.resolve(kind, pid)?)
+        };
+        let state = self.async_state();
+        let old = {
+            let mut settings = state.settings.lock().unwrap();
+            settings.kind = kind;
+            core::mem::replace(&mut settings.owner, owner)
+        };
+        drop(old);
+        Ok(())
+    }
+    pub(super) fn owner_value(&self, owners: &impl AsyncOwners) -> Result<(u32, u32)> {
         if self.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
         let state = self.async_state();
-        match command {
-            8 | 15 => {
-                let (kind, pid) = if command == 8 {
-                    let pid = argument as i32;
-                    if pid == i32::MIN {
-                        return Err(Errno(22));
-                    }
-                    (if pid < 0 { 2 } else { 1 }, pid.unsigned_abs())
-                } else {
-                    let b = memory.read_array::<8>(argument).map_err(|_| Errno(14))?;
-                    let kind = u32::from_le_bytes(b[..4].try_into().unwrap());
-                    let pid = i32::from_le_bytes(b[4..].try_into().unwrap());
-                    if kind > 2 {
-                        return Err(Errno(22));
-                    }
-                    if pid < 0 {
-                        return Err(Errno(3));
-                    }
-                    (kind, pid as u32)
-                };
-                let owner = if pid == 0 {
-                    None
-                } else {
-                    Some(owners.resolve(kind, pid)?)
-                };
-                let mut settings = state.settings.lock().unwrap();
-                settings.owner = owner;
-                settings.kind = kind;
-                Ok(0)
-            }
-            9 | 16 => {
-                let (kind, pid) = {
-                    let settings = state.settings.lock().unwrap();
-                    settings
-                        .owner
-                        .as_ref()
-                        .map_or((settings.kind, 0), |owner| owner.identity())
-                };
-                let pid = owners.visible(pid);
-                if command == 9 {
-                    return Ok(if kind == 2 {
-                        (-(pid as i32) as i64) as u64
-                    } else {
-                        pid as u64
-                    });
-                }
-                let mut b = [0; 8];
-                b[..4].copy_from_slice(&kind.to_le_bytes());
-                b[4..].copy_from_slice(&pid.to_le_bytes());
-                memory.write_array(argument, b).map_err(|_| Errno(14))?;
-                Ok(0)
-            }
-            10 => {
-                let signal = argument as u32;
-                if signal > 64 {
-                    return Err(Errno(22));
-                }
-                state.settings.lock().unwrap().signal = signal;
-                Ok(0)
-            }
-            11 => Ok(state.settings.lock().unwrap().signal as u64),
-            _ => Err(Errno(22)),
-        }
+        let (kind, owner) = {
+            let settings = state.settings.lock().unwrap();
+            (settings.kind, settings.owner.clone())
+        };
+        let (kind, pid) = owner.map_or((kind, 0), |owner| owner.identity());
+        Ok((kind, owners.visible(pid)))
+    }
+    pub(super) fn set_owner_signal(&self, number: u32) {
+        self.async_state().settings.lock().unwrap().signal = number;
+    }
+    pub(super) fn owner_signal(&self) -> u32 {
+        self.async_state().settings.lock().unwrap().signal
     }
 }
 impl FdFlags {

@@ -71,7 +71,7 @@ impl DescriptorControl {
     }
 
     pub fn status_ioctl_request(request: u32) -> bool {
-        matches!(request, 0x5421 | 0x5450..=0x5452 | 0x8901..=0x8904)
+        trames_kernel_files::status::control::status_ioctl(request)
     }
 
     pub fn status_control(&self) -> StatusControl {
@@ -218,39 +218,115 @@ impl StatusControl {
         memory: &mut impl trames_memory::CpuMemory,
         owners: &impl AsyncOwners,
     ) -> Result<u64> {
-        let open = &self.file.as_ref().ok_or(Errno(9))?.open;
-        match request {
-            0x5450 | 0x5451 => self.cloexec.set(request == 0x5451),
-            0x5421 | 0x5452 => {
-                let enabled = memory.read_array::<4>(argument).map_err(|_| Errno(14))? != [0; 4];
-                if request == 0x5421 {
-                    open.flags.nonblocking(enabled)?;
-                } else {
-                    let _update = open.flags.lock_update();
-                    if (open.flags.get() & O_ASYNC != 0) != enabled {
-                        if !DescriptorControl::change_async(open, fd, enabled)? {
-                            return Err(Errno(25));
+        immediate(
+            self.accepted_ioctl(request, argument)?,
+            &self.status_resource(fd, owners),
+            memory,
+        )
+    }
+}
+use trames_kernel_files::status::control::{Change, Control, Resource, Transfer};
+
+struct Bound<'a, O> {
+    flags: &'a StatusFlags,
+    description: Option<(&'a StatusControl, u32)>,
+    owners: &'a O,
+}
+impl<O: AsyncOwners> Resource for Bound<'_, O> {
+    fn owner(&self) -> Result<(u32, u32)> {
+        self.flags.owner_value(self.owners)
+    }
+    fn signal(&self) -> u32 {
+        self.flags.owner_signal()
+    }
+    fn change(&self, change: Change) -> Result<()> {
+        match change {
+            Change::Owner(kind, pid) => self.flags.set_owner(kind, pid, self.owners),
+            Change::Signal(number) => {
+                self.flags.set_owner_signal(number);
+                Ok(())
+            }
+            change => {
+                let (status, fd) = self.description.ok_or(Errno(9))?;
+                let open = &status.file.as_ref().ok_or(Errno(9))?.open;
+                match change {
+                    Change::Cloexec(on) => status.cloexec.set(on),
+                    Change::Nonblocking(on) => open.flags.nonblocking(on)?,
+                    Change::Async(enabled) => {
+                        let _update = open.flags.lock_update();
+                        if (open.flags.get() & O_ASYNC != 0) != enabled {
+                            if !DescriptorControl::change_async(open, fd, enabled)? {
+                                return Err(Errno(25));
+                            }
+                            open.flags.set_async(enabled);
                         }
-                        open.flags.set_async(enabled);
                     }
+                    _ => unreachable!(),
                 }
+                Ok(())
             }
-            0x8901..=0x8904 if open.kind == FdKind::Socket => {
-                if request <= 0x8902 {
-                    let pid =
-                        u32::from_le_bytes(memory.read_array(argument).map_err(|_| Errno(14))?);
-                    open.flags
-                        .owner_control(8, u64::from(pid), memory, owners)?;
-                } else {
-                    let pid = open.flags.owner_control(9, 0, memory, owners)? as u32;
-                    memory
-                        .write_array(argument, pid.to_le_bytes())
-                        .map_err(|_| Errno(14))?;
-                }
-            }
-            _ => return Err(Errno(25)),
         }
-        Ok(0)
+    }
+}
+fn immediate(
+    mut request: Control,
+    resource: &impl Resource,
+    memory: &mut impl trames_memory::CpuMemory,
+) -> Result<u64> {
+    request.progress(resource, |at, transfer| {
+        match transfer {
+            Transfer::Input(bytes) => memory.read(at, bytes),
+            Transfer::Output(bytes) => memory.write(at, bytes),
+            Transfer::Scalar(bytes) => memory.write_array(at, bytes),
+        }
+        .map_err(|_| Errno(14))
+    })?
+}
+impl StatusFlags {
+    pub(super) fn owner_control(
+        &self,
+        command: u32,
+        argument: u64,
+        memory: &mut impl trames_memory::CpuMemory,
+        owners: &impl AsyncOwners,
+    ) -> Result<u64> {
+        let request = Control::fcntl(command, argument, self.get() & O_PATH != 0)?;
+        immediate(
+            request,
+            &Bound {
+                flags: self,
+                description: None,
+                owners,
+            },
+            memory,
+        )
+    }
+}
+impl StatusControl {
+    fn accepted_ioctl(&self, request: u32, argument: u64) -> Result<Control> {
+        let file = self.file.as_ref().ok_or(Errno(9))?;
+        Control::ioctl(request, argument, file.open.kind == FdKind::Socket)
+    }
+    pub fn prepare_status(&self, number: u32, request: u32, argument: u64) -> Result<Control> {
+        match number {
+            25 => Control::fcntl(request, argument, self.flags.get() & O_PATH != 0),
+            29 => {
+                self.check_ioctl(request)?;
+                self.accepted_ioctl(request, argument)
+            }
+            _ => Err(Errno(22)),
+        }
+    }
+    pub fn status_resource<'a, O: AsyncOwners>(
+        &'a self,
+        fd: u32,
+        owners: &'a O,
+    ) -> impl Resource + 'a {
+        Bound {
+            flags: &self.flags,
+            description: Some((self, fd)),
+            owners,
+        }
     }
 }
 

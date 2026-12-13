@@ -179,6 +179,7 @@ fn transaction() -> Result<(), u32> {
     signals()?;
     signal_wait_copy()?;
     signal_controls()?;
+    descriptor_status()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1298,6 +1299,54 @@ fn signal_controls() -> Result<(), u32> {
         || arena::remaining() != before
     {
         return Err(134);
+    }
+    Ok(())
+}
+
+fn descriptor_status() -> Result<(), u32> {
+    use core::cell::Cell;
+    use trames_kernel::files::{
+        status::control::{Change, Control, Resource, Transfer},
+        Errno,
+    };
+    struct Open(Cell<u32>);
+    impl Resource for Open {
+        fn owner(&self) -> Result<(u32, u32), Errno> {
+            Ok((2, self.0.get()))
+        }
+        fn change(&self, _: Change) -> Result<(), Errno> {
+            unreachable!()
+        }
+        fn signal(&self) -> u32 {
+            unreachable!()
+        }
+    }
+    let before = arena::remaining();
+    let open = Open(Cell::new(black_box(27)));
+    let mut request = Control::ioctl(0x8903, 0x1ffe, true).map_err(|e| e.0)?;
+    let mut stores = 0;
+    let mut run = || {
+        request.progress(&open, |at, transfer| {
+            let Transfer::Scalar(bytes) = transfer else {
+                return Err(135u32);
+            };
+            if at != 0x1ffe || i32::from_le_bytes(bytes) != -27 {
+                return Err(136);
+            }
+            stores += 1;
+            if stores == 1 {
+                Err(14)
+            } else {
+                Ok(())
+            }
+        })
+    };
+    if run() != Err(14) {
+        return Err(137);
+    }
+    open.0.set(9);
+    if run() != Ok(Ok(0)) || run() != Ok(Ok(0)) || stores != 2 || arena::remaining() != before {
+        return Err(138);
     }
     Ok(())
 }

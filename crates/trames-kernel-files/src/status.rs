@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! OFD flags use the runtime's normalized Linux bits, after ABI translation.
 //! No flag operation publishes data, endpoint registration or FD membership.
+pub mod control;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 pub const O_DIRECT: u32 = 0x10000;
