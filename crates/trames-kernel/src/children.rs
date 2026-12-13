@@ -4,7 +4,11 @@
 pub use crate::lifecycle::wait::{ExitSignal, Wait};
 use crate::lifecycle::{
     members::Members,
-    wait::{output::Output, Record},
+    wait::{
+        exit::{Completion, Observation},
+        output::Output,
+        Record,
+    },
 };
 use crate::user_access::{Failure, View};
 use std::sync::{
@@ -27,29 +31,28 @@ pub struct Children {
 #[derive(Default)]
 pub struct Child(Mutex<State>);
 type OnReap = Box<dyn FnOnce() + Send>;
+type Cleanup = Completion<OnReap, Arc<trames_vfs::PidFd>>;
 pub(crate) struct Notice(
     Option<Arc<Children>>,
     Weak<crate::task_control::Group>,
-    Vec<OnReap>,
+    Cleanup,
 );
 impl Notice {
-    pub fn notify(self) {
-        for retire in self.2 {
-            retire();
-        }
+    fn deliver(self) -> Weak<crate::task_control::Group> {
+        self.2
+            .deliver(|retire| retire(), |pid, reaped| pid.publish(reaped));
         if let Some(parent) = self.0 {
             parent.changed.notify_locked();
         }
+        self.1
+    }
+    pub fn notify(self) {
+        self.deliver();
     }
     pub fn signal(self, signo: u32, info: crate::signal::Info) {
-        for retire in self.2 {
-            retire();
-        }
-        if let Some(parent) = self.0 {
-            parent.changed.notify_locked();
-        }
+        let group = self.deliver();
         if signo != 0 {
-            if let Some(parent) = self.1.upgrade() {
+            if let Some(parent) = group.upgrade() {
                 parent.notify_child(signo, info);
             }
         }
@@ -61,7 +64,7 @@ struct State {
     credentials: Arc<trames_vfs::CredentialState>,
     parent: Weak<Children>,
     parent_group: Weak<crate::task_control::Group>,
-    observer: Option<Box<Observer>>,
+    observer: Option<Box<Observation<Child>>>,
     on_reap: Option<OnReap>,
     pidfd: Option<Arc<trames_vfs::PidFd>>,
     presence: crate::task::Visibility,
@@ -69,21 +72,11 @@ struct State {
     children_usage: Weak<Children>,
     exit_usage: crate::usage::Usage,
 }
-// The tracer has its own wait record. The real child retains its PID,
-// credentials, natural parent and reap callbacks until ordinary wait completes.
-struct Observer {
-    wait: Arc<Child>,
-    deferred: Option<(i32, Option<(bool, u64)>)>,
-}
 impl Child {
     /// Allocated only when an application requests a process descriptor.
     pub fn pidfd(&self, id: u32) -> Arc<trames_vfs::PidFd> {
         let mut state = self.0.lock().unwrap();
-        let exited = state.record.exited
-            || state
-                .observer
-                .as_ref()
-                .is_some_and(|o| o.deferred.is_some());
+        let exited = state.record.exited || state.observer.as_ref().is_some_and(|o| o.exited());
         let reaped = state.record.reaped;
         state
             .pidfd
@@ -211,7 +204,7 @@ impl Child {
                             let mut members = parent.entries.lock().unwrap();
                             members.rekey(previous_id, id, self);
                         }
-                        notices.push(Notice(Some(parent.clone()), Weak::new(), Vec::new()));
+                        notices.push(Notice(Some(parent.clone()), Weak::new(), Cleanup::Empty));
                     }
                 }
                 return notices;
@@ -222,14 +215,14 @@ impl Child {
         };
         if let Some(old) = previous.upgrade() {
             old.entries.lock().unwrap().detach(previous_id, self);
-            notices.push(Notice(Some(old), Weak::new(), Vec::new()));
+            notices.push(Notice(Some(old), Weak::new(), Cleanup::Empty));
         }
         if let Some(parent) = parent {
             if let Some(group) = signal_parent {
                 group.bind_wait_children(parent);
             }
             parent.entries.lock().unwrap().attach(id, self);
-            notices.push(Notice(Some(parent.clone()), Weak::new(), Vec::new()));
+            notices.push(Notice(Some(parent.clone()), Weak::new(), Cleanup::Empty));
         }
         notices
     }
@@ -237,7 +230,7 @@ impl Child {
         let parent = {
             let mut state = self.0.lock().unwrap();
             if !state.record.publish(status, exited) {
-                return Notice(None, Weak::new(), Vec::new());
+                return Notice(None, Weak::new(), Cleanup::Empty);
             }
             (
                 state.parent.upgrade(),
@@ -245,10 +238,8 @@ impl Child {
                 exited.then(|| state.pidfd.clone()).flatten(),
             )
         };
-        let mut callbacks: Vec<OnReap> = Vec::new();
-        if let Some(pid) = parent.2 {
-            callbacks.push(Box::new(move || pid.publish(false)));
-        }
+        let mut callbacks = Cleanup::Empty;
+        callbacks.push(None, parent.2.map(|pid| (pid, false)));
         Notice(parent.0, parent.1, callbacks)
     }
     fn publish(&self, status: Option<i32>, exited: bool) {
@@ -324,22 +315,12 @@ impl Child {
             }))
         });
         entries.observe(id, wait.clone());
-        real.observer = Some(Box::new(Observer {
-            wait: wait.clone(),
-            deferred: None,
-        }));
+        real.observer = Some(Box::new(Observation::new(wait.clone())));
         Ok(wait)
     }
     fn finish_observation(&self, wait: &Arc<Child>) {
         let mut real = self.0.lock().unwrap();
-        if !real
-            .observer
-            .as_ref()
-            .is_some_and(|o| Arc::ptr_eq(&o.wait, wait))
-        {
-            return;
-        }
-        let Some((status, policy)) = real.observer.take().unwrap().deferred else {
+        let Some((status, policy)) = Observation::acknowledge(&mut real.observer, wait) else {
             return;
         };
         let info = crate::family::exit_info(real.record.id, real.credentials.read().uid, status);
@@ -356,34 +337,30 @@ impl Child {
             return Err(Errno(3));
         }
         state.record.traced_by_parent = true;
-        Ok(Notice(Some(parent.clone()), Weak::new(), Vec::new()))
+        Ok(Notice(Some(parent.clone()), Weak::new(), Cleanup::Empty))
     }
     pub(crate) fn detach_trace(&self) -> Notice {
         let mut state = self.0.lock().unwrap();
-        state.record.trap = None;
-        state.record.traced_by_parent = false;
-        let mut cleanup: Vec<OnReap> = if state.record.observer_only {
-            state.record.reaped = true;
-            state.on_reap.take().into_iter().collect()
-        } else {
-            Vec::new()
-        };
-        if state.record.observer_only && state.record.exited {
-            if let Some(pid) = state.pidfd.clone() {
-                cleanup.push(Box::new(move || pid.publish(true)));
-            }
+        let mut cleanup = Cleanup::Empty;
+        if state.record.detach_trace() {
+            let target = state
+                .pidfd
+                .as_ref()
+                .filter(|_| state.record.exited)
+                .map(|pid| (pid.clone(), true));
+            cleanup.push(state.on_reap.take(), target);
         }
         Notice(state.parent.upgrade(), Weak::new(), cleanup)
     }
     pub(crate) fn trace_event(&self, signal: Option<i32>) -> Notice {
         let mut state = self.0.lock().unwrap();
         if !state.record.trace_event(signal) {
-            return Notice(None, Weak::new(), Vec::new());
+            return Notice(None, Weak::new(), Cleanup::Empty);
         }
         Notice(
             state.parent.upgrade(),
             state.parent_group.clone(),
-            Vec::new(),
+            Cleanup::Empty,
         )
     }
     pub(crate) fn stopped_quiet(&self, signal: u32) -> Notice {
@@ -416,18 +393,7 @@ impl Child {
             .then(|| state.pidfd.clone())
             .flatten();
         if let Some(observer) = state.observer.as_mut() {
-            if status.is_none() {
-                if let Some((_, policy)) = &mut observer.deferred {
-                    *policy = parent;
-                }
-                return None;
-            }
-            if observer.deferred.is_some() {
-                return None;
-            }
-            let status = status?;
-            observer.deferred = Some((status, parent));
-            let wait = observer.wait.clone();
+            let (wait, status) = observer.forward(status, parent)?;
             // The observer can remain waitable after the executor and its
             // thread record have been released.
             if let Some(pidfd) = thread_pidfd {
@@ -439,8 +405,12 @@ impl Child {
                 state.exit_usage = usage;
             }
             let mut exit = wait.finish_quiet(Some(status), None, usage);
-            if let (Some(pid), Some((notice, _, _))) = (state.pidfd.clone(), exit.as_mut()) {
-                notice.2.push(Box::new(move || pid.publish(false)));
+            // A thread observer's own finish already publishes the same
+            // descriptor. A process observer has an independent record.
+            if !state.record.thread_source {
+                if let (Some(pid), Some((notice, _, _))) = (&state.pidfd, exit.as_mut()) {
+                    notice.2.push(None, Some((pid.clone(), false)));
+                }
             }
             return exit;
         }
@@ -467,14 +437,13 @@ impl Child {
                 parent.reaped.store(true, Ordering::Relaxed);
             }
         }
-        let mut cleanup: Vec<OnReap> = if auto_reap {
-            state.on_reap.take().into_iter().collect()
+        let mut cleanup = Cleanup::Empty;
+        let retire = if auto_reap {
+            state.on_reap.take()
         } else {
-            Vec::new()
+            None
         };
-        if let Some(pid) = state.pidfd.clone() {
-            cleanup.push(Box::new(move || pid.publish(auto_reap)));
-        }
+        cleanup.push(retire, state.pidfd.clone().map(|pid| (pid, auto_reap)));
         (
             Notice(parent, state.parent_group.clone(), cleanup),
             signo,
@@ -552,7 +521,7 @@ impl Children {
                 moved = true;
             }
         }
-        moved.then(|| Notice(Some(self.clone()), Weak::new(), Vec::new()))
+        moved.then(|| Notice(Some(self.clone()), Weak::new(), Cleanup::Empty))
     }
     pub(crate) fn usage(&self) -> crate::usage::Usage {
         *self.collected.lock().unwrap()
@@ -585,22 +554,16 @@ impl Children {
     pub(crate) fn reap_exited(self: &Arc<Self>) -> Option<Notice> {
         let entries = self.entries.lock().unwrap();
         let mut changed = false;
-        let mut cleanup = Vec::new();
+        let mut cleanup = Cleanup::Empty;
         for child in entries.iter() {
             let mut state = child.0.lock().unwrap();
-            if !state.record.observer_only
-                && !state.record.reaped
-                && state.record.exited
-                && state.parent.as_ptr() == Arc::as_ptr(self)
-            {
-                state.record.reaped = true;
-                state.record.event = None;
+            if state.parent.as_ptr() == Arc::as_ptr(self) && state.record.reap_on_namespace_exit() {
                 self.collected.lock().unwrap().include(state.exit_usage);
                 state.presence.reap();
-                cleanup.extend(state.on_reap.take());
-                if let Some(pid) = state.pidfd.clone() {
-                    cleanup.push(Box::new(move || pid.publish(true)));
-                }
+                cleanup.push(
+                    state.on_reap.take(),
+                    state.pidfd.clone().map(|pid| (pid, true)),
+                );
                 changed = true;
             }
         }
@@ -842,6 +805,36 @@ mod tests {
             [0x55; 100]
         );
     }
+    #[test]
+    fn observer_pidfd_publication_follows_exit_and_reaping_outside_guards() {
+        use trames_vfs::DirectPoll;
+        for thread in [false, true] {
+            let parent = Arc::new(Children::default());
+            let tracer = Arc::new(Children::default());
+            let original = child(&parent, 42, 7);
+            original.0.lock().unwrap().record.thread_source = thread;
+            let observed = original
+                .observe(&crate::signal::IoTask::default(), &tracer)
+                .unwrap();
+            let pid = original.pidfd(42);
+            let (notice, _, _) = original
+                .finish_quiet(Some(7 << 8), Some((false, 1)), None)
+                .unwrap();
+            assert_eq!(pid.poll(1).0, 0);
+            notice.notify();
+            assert_eq!(pid.poll(1).0, 1);
+            assert!(!observed.reaped());
+            let ns = PidNamespace::default();
+            let mut mem = memory();
+            assert_eq!(tracer.wait(wait4(0), &ns, 1, &mut mem), Ok(Some(42)));
+            assert_eq!(pid.poll(1).0, if thread { 0x11 } else { 1 });
+            if !thread {
+                assert_eq!(parent.wait(wait4(0), &ns, 1, &mut mem), Ok(Some(42)));
+            }
+            assert_eq!(pid.poll(1).0, 0x11);
+        }
+    }
+
     #[test]
     fn observer_exit_handoff_survives_nowait_adoption_and_tracer_departure() {
         let namespace = PidNamespace::default();
