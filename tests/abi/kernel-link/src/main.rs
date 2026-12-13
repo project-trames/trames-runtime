@@ -1028,6 +1028,29 @@ fn accepted_wait() -> Result<(), u32> {
     if revoked != Err(Retired) || !slot.guard().terminal() || arena::remaining() != before {
         return Err(116);
     }
+    type Handoff = Receipt<u32, Page, core::convert::Infallible>;
+    let owner = Gate::from(Handoff::new(black_box(8)));
+    let wait = Handoff::consume(
+        &owner,
+        source,
+        |page| {
+            let _ = Handoff::bind_pending(&owner, 7, source);
+            *page += 1;
+            None::<u32>
+        },
+        |_| unreachable!(),
+    );
+    if wait != Ok(None) || owner.guard().subscription() != Some(&(9, 7)) {
+        return Err(124);
+    }
+    let done = Handoff::consume(&owner, source, |page| Some(*page + 1), |_| unreachable!());
+    if done != Ok(Some((9, 10)))
+        || !owner.guard().terminal()
+        || Handoff::bind_pending(&owner, 8, source).is_ok()
+        || arena::remaining() != before
+    {
+        return Err(125);
+    }
     Ok(())
 }
 

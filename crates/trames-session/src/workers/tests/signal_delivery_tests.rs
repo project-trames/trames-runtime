@@ -2064,3 +2064,48 @@ fn interrupted_futex_signal_frame_matches_native_restart_matrix() {
         }
     }
 }
+
+#[test]
+fn delivery_rebind_during_copy_arms_only_the_latest_owner() {
+    let snapshot = syscall_snapshot();
+    let mut memory = memory();
+    let page = Deferred::install(&mut memory, 0x2000);
+    let delivery = Delivery::new(
+        35,
+        selected(&snapshot, 17),
+        Action::default(),
+        Some(WaitState::Sleep {
+            deadline: Instant::now() + Duration::from_secs(60),
+            remaining: 0x1ff8,
+        }),
+        None,
+    );
+    let wake: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+    let signal = |id| trames_shared::IoSignal::new(id, Arc::downgrade(&wake));
+    let old = signal(7);
+    let new = signal(8);
+    delivery.bind(&old);
+    let weak = Arc::downgrade(&delivery);
+    let current = new.clone();
+    assert!(page
+        .on_load
+        .set(Box::new(move || {
+            let owner = weak.upgrade().unwrap();
+            assert!(owner.available());
+            owner.bind(&current);
+        }))
+        .is_ok());
+    assert!(delivery.progress(&mut memory).is_none());
+    assert!(delivery.external());
+    assert!(!new.ready());
+    page.wait.finish();
+    assert!(!old.ready());
+    assert!(new.ready());
+    let delivered = delivery.progress(&mut memory).unwrap();
+    assert_eq!(delivered.info.status, 17);
+    let late = signal(9);
+    delivery.bind(&late);
+    assert!(!late.ready());
+    assert!(!delivery.ready());
+    assert!(delivery.progress(&mut memory).is_none());
+}

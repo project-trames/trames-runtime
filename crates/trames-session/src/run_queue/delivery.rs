@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use trames_kernel::signal::{Action, Interrupted, IoWait, RetainedInfo};
+use trames_kernel::sync::receipt::{Receipt, Source};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_vfs::{Errno, IoSignal, IoSubscription};
@@ -14,23 +15,25 @@ use trames_vfs::{Errno, IoSignal, IoSubscription};
 pub(crate) struct Delivery {
     state: Mutex<Slot>,
 }
-#[derive(Default)]
-struct Slot {
-    work: Option<State>,
-    retired: bool,
-    pending: Option<PageFault>,
-    signal: Option<Arc<IoSignal>>,
-    subscriptions: Option<Arc<Vec<IoSubscription>>>,
-}
-impl Slot {
-    fn retired() -> Self {
-        Self {
-            retired: true,
-            ..Self::default()
-        }
+type Slot = Receipt<State, Watch, core::convert::Infallible>;
+#[derive(PartialEq)]
+struct Watch(Option<PageFault>);
+impl Source for Watch {
+    type Target = Arc<IoSignal>;
+    type Subscription = Option<Arc<Vec<IoSubscription>>>;
+    fn subscribe(&self, signal: &Self::Target) -> (Self::Subscription, bool) {
+        let Some(page) = &self.0 else {
+            return (None, false);
+        };
+        let subs = page.wait.subscribe(signal);
+        (Some(Arc::new(subs)), page.wait.ready())
+    }
+    fn notify(signal: &Self::Target) {
+        signal.notify();
     }
 }
 struct State {
+    pending: Option<PageFault>,
     sig: u32,
     info: RetainedInfo,
     action: Action,
@@ -51,6 +54,9 @@ pub(crate) struct Delivered {
     pub completion: Option<Interrupted>,
 }
 impl State {
+    fn watch(&self) -> Watch {
+        Watch(self.pending.clone())
+    }
     fn cancel(self) {
         if let Finish::Io(io) = self.finish {
             if let Some(binder) = &io.binder {
@@ -80,7 +86,10 @@ impl Delivery {
     pub fn deadline(&self) -> Option<Instant> {
         let (subscriptions, page) = {
             let slot = self.state.lock().unwrap();
-            (slot.subscriptions.clone(), slot.pending.clone())
+            (
+                slot.subscription().cloned().flatten(),
+                slot.pending().and_then(|state| state.pending.clone()),
+            )
         };
         match subscriptions {
             Some(subs) => subs.iter().filter_map(IoSubscription::deadline).min(),
@@ -123,92 +132,70 @@ impl Delivery {
             }
         };
         Arc::new(Self {
-            state: Mutex::new(Slot {
-                work: Some(State {
-                    sig,
-                    info,
-                    action,
-                    finish,
-                }),
-                ..Slot::default()
-            }),
+            state: Mutex::new(Slot::new(State {
+                pending: None,
+                sig,
+                info,
+                action,
+                finish,
+            })),
         })
     }
     pub fn ready(&self) -> bool {
         let pending = {
             let slot = self.state.lock().unwrap();
-            if slot.work.is_none() {
+            let Some(state) = slot.pending() else {
                 return false;
-            }
-            slot.pending.clone()
+            };
+            state.pending.clone()
         };
         pending.is_none_or(|fault| fault.wait.ready())
     }
     pub fn external(&self) -> bool {
-        self.state.lock().unwrap().pending.is_some()
+        self.state
+            .lock()
+            .unwrap()
+            .pending()
+            .is_some_and(|state| state.pending.is_some())
     }
 
     pub fn cancel(&self) {
-        let retired = {
-            let mut slot = self.state.lock().unwrap();
-            core::mem::replace(&mut *slot, Slot::retired())
-        };
-        // An executor already inside an attempt observes retirement when
-        // returning the state. Only the current owner cleans up the work.
-        if let Some(state) = retired.work {
+        if let Some(state) = Slot::retire(&self.state) {
             state.cancel();
         }
     }
 
     pub fn bind(&self, signal: &Arc<IoSignal>) {
-        let (previous, pending) = {
-            let mut slot = self.state.lock().unwrap();
-            if slot.retired {
-                return;
-            }
-            (slot.signal.replace(signal.clone()), slot.pending.clone())
-        };
-        drop(previous);
-        if let Some(fault) = pending {
-            self.subscribe(signal, &fault);
-        }
-    }
-
-    fn subscribe(&self, signal: &Arc<IoSignal>, fault: &PageFault) {
-        let subscriptions = Arc::new(fault.wait.subscribe(signal));
-        let previous = {
-            let mut slot = self.state.lock().unwrap();
-            if !slot
-                .signal
-                .as_ref()
-                .is_some_and(|target| Arc::ptr_eq(target, signal))
-                || !slot
-                    .pending
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(&current.wait, &fault.wait))
-            {
-                return;
-            }
-            slot.subscriptions.replace(subscriptions)
-        };
-        drop(previous);
-        if fault.wait.ready() {
-            signal.notify();
-        }
+        let _ = Slot::bind_pending(&self.state, signal.clone(), State::watch);
     }
 
     pub fn progress(&self, memory: &mut impl CpuMemory) -> Option<Delivered> {
-        // The running attempt owns the entire accepted state. No delivery
-        // lock spans an I/O provider, guest copy, subscription or callback.
-        let mut state = self.state.lock().unwrap().work.take()?;
+        let (state, completion) = Slot::consume(
+            &self.state,
+            State::watch,
+            |state| state.progress(memory),
+            State::cancel,
+        )
+        .ok()??;
+        Some(Delivered {
+            sig: state.sig,
+            info: state.info,
+            action: state.action,
+            completion,
+        })
+    }
+}
+impl State {
+    // None suspends the copy. Some(None) delivers without a syscall result.
+    fn progress(&mut self, memory: &mut impl CpuMemory) -> Option<Option<Interrupted>> {
         let mut fault = None;
-        let completion = match &mut state.finish {
+        let completion = match &mut self.finish {
             Finish::Io(io) => {
                 if let Some(binder) = &io.binder {
                     let result = binder.interrupted(memory);
                     fault = binder.copy_fault();
                     result.map(|result| {
-                        Interrupted::io(state.action, io.number, io.args, result, IoWait::Binder)
+                        Interrupted::io(self.action, io.number, io.args, result, IoWait::Binder)
                     })
                 } else {
                     let result = if let Some(wait) = &io.retained_poll {
@@ -234,7 +221,7 @@ impl Delivery {
                         IoWait::Untimed
                     };
                     Some(Interrupted::io(
-                        state.action,
+                        self.action,
                         io.number,
                         io.args,
                         result,
@@ -245,7 +232,7 @@ impl Delivery {
             Finish::Child(wait) => {
                 let result = wait.interrupt(memory);
                 fault = wait.fault();
-                result.map(|result| Interrupted::child(state.action, wait.args, result))
+                result.map(|result| Interrupted::child(self.action, wait.args, result))
             }
             Finish::Remainder(left) => {
                 let result = left.progress(|at, part| {
@@ -262,41 +249,12 @@ impl Delivery {
                     }
                 }
             }
-            Finish::Futex { timed } => Some(Interrupted::futex(state.action, *timed)),
+            Finish::Futex { timed } => Some(Interrupted::futex(self.action, *timed)),
             Finish::Interrupted => Some(Interrupted::error(4)),
             Finish::Continue => None,
         };
-        let mut slot = self.state.lock().unwrap();
-        if slot.retired {
-            drop(slot);
-            // A completed interrupt already finalized its resources. Only
-            // suspended work still needs the provider's cancellation path.
-            if fault.is_some() {
-                state.cancel();
-            }
-            return None;
-        }
-        if let Some(fault) = fault {
-            let target = slot.signal.clone();
-            let previous = slot.pending.replace(fault.clone());
-            let subscriptions = slot.subscriptions.take();
-            slot.work = Some(state);
-            drop(slot);
-            drop((subscriptions, previous));
-            if let Some(target) = target {
-                self.subscribe(&target, &fault);
-            }
-            return None;
-        }
-        let retired = core::mem::replace(&mut *slot, Slot::retired());
-        drop(slot);
-        drop(retired);
-        Some(Delivered {
-            sig: state.sig,
-            info: state.info,
-            action: state.action,
-            completion,
-        })
+        self.pending = fault;
+        self.pending.is_none().then_some(completion)
     }
 }
 

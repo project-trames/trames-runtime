@@ -158,8 +158,8 @@ mod linux_namespace;
 mod task_namespace;
 pub use host_files::{HostEdit, HostEditWork, HostExport, HostExportWork};
 pub use task_namespace::{
-    TaskNamespaceAttempt, TaskNamespaceOwnerAttempt, TaskNamespaceResources, TaskNamespaceWork,
-    TaskNamespaces,
+    TaskNamespaceAttempt, TaskNamespaceOwnerAttempt, TaskNamespaceResources, TaskNamespaceWatch,
+    TaskNamespaceWork, TaskNamespaces,
 };
 mod pid_namespace;
 pub use pid_namespace::{PidNamespace, PidReference, CLONE_NEWPID};

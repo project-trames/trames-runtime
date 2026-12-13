@@ -3,6 +3,13 @@
 //! Only owned state crosses a suspension. Neither execution, registration,
 //! notification nor destruction of the previous binding holds the gate.
 use super::Lock;
+use core::convert::Infallible;
+
+enum Attempt<C, V, O> {
+    Waiting,
+    Complete(C, V),
+    Replay(O),
+}
 
 pub trait Source: PartialEq {
     type Target: Clone;
@@ -67,7 +74,7 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
             _ => None,
         }
     }
-    fn publish(lock: &impl Lock<Self>, revision: u64, target: S::Target, source: S) {
+    fn publish(lock: &impl Lock<Self>, revision: u64, target: S::Target, source: S, wake: bool) {
         let (subscription, ready) = source.subscribe(&target);
         let mut slot = lock.guard();
         if slot.terminal() || slot.revision != revision {
@@ -76,17 +83,33 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         let old = slot.subscription.replace(subscription);
         drop(slot);
         drop(old);
-        if ready {
+        if wake && ready {
             S::notify(&target);
         }
     }
     /// Snapshot functions only copy local state and owned resource handles.
     pub fn bind(lock: &impl Lock<Self>, target: S::Target, snapshot: fn(&C) -> S) {
+        if let Err(target) = Self::bind_pending(lock, target, snapshot) {
+            S::notify(&target);
+        }
+    }
+    /// A single-consumer handoff has no result for a late observer.
+    pub fn bind_pending(
+        lock: &impl Lock<Self>,
+        target: S::Target,
+        snapshot: fn(&C) -> S,
+    ) -> Result<(), S::Target> {
+        Self::register(lock, target, snapshot, true)
+    }
+    pub(super) fn register(
+        lock: &impl Lock<Self>,
+        target: S::Target,
+        snapshot: fn(&C) -> S,
+        wake: bool,
+    ) -> Result<(), S::Target> {
         let mut slot = lock.guard();
         if slot.terminal() {
-            drop(slot);
-            S::notify(&target);
-            return;
+            return Err(target);
         }
         let old = slot.target.replace(target.clone());
         let revision = slot.advance();
@@ -95,8 +118,9 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         drop(old);
         // A running attempt publishes its new source to the latest target.
         if let Some(source) = source {
-            Self::publish(lock, revision, target, source);
+            Self::publish(lock, revision, target, source, wake);
         }
+        Ok(())
     }
     pub fn run(
         lock: &impl Lock<Self>,
@@ -104,12 +128,32 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         fallback: Option<S::Target>,
         attempt: impl FnOnce(&mut C) -> Option<O>,
     ) -> Result<Option<O>, Retired> {
+        match Self::drive(
+            lock,
+            snapshot,
+            fallback,
+            attempt,
+            |value| Some(*value),
+            drop,
+        )? {
+            Attempt::Waiting => Ok(None),
+            Attempt::Complete(_, result) | Attempt::Replay(result) => Ok(Some(result)),
+        }
+    }
+    fn drive<V>(
+        lock: &impl Lock<Self>,
+        snapshot: fn(&C) -> S,
+        fallback: Option<S::Target>,
+        attempt: impl FnOnce(&mut C) -> Option<V>,
+        cache: fn(&V) -> Option<O>,
+        cancel: impl FnOnce(C),
+    ) -> Result<Attempt<C, V, O>, Retired> {
         let (mut call, started) = {
             let mut slot = lock.guard();
             match slot.phase {
                 Phase::Retired => return Err(Retired),
-                Phase::Running => return Ok(None),
-                Phase::Finished(result) => return Ok(Some(result)),
+                Phase::Running => return Ok(Attempt::Waiting),
+                Phase::Finished(result) => return Ok(Attempt::Replay(result)),
                 Phase::Pending(_) => {}
             }
             let Phase::Pending(call) = core::mem::replace(&mut slot.phase, Phase::Running) else {
@@ -119,28 +163,34 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         };
         let previous = snapshot(&call);
         let result = attempt(&mut call);
-        let source = snapshot(&call);
-        let changed = previous != source;
+        let source = result.is_none().then(|| snapshot(&call));
+        let changed = source.as_ref().is_some_and(|next| previous != *next);
+        let cached = result.as_ref().and_then(cache);
         let mut slot = lock.guard();
         if slot.terminal() {
+            drop(slot);
+            // Only a suspended operation still owes provider cancellation.
+            if result.is_none() {
+                cancel(call);
+            }
             return Err(Retired);
         }
         let rebound = started != slot.revision;
         if let Some(value) = result {
             // Other holders may observe this result after its original
             // descriptor was closed. Never replay the accepted operation.
-            slot.phase = Phase::Finished(value);
+            slot.phase = cached.map_or(Phase::Retired, Phase::Finished);
             let (target, old) = slot.detach();
             drop(slot);
             drop(old);
-            if let Some(target) = target.filter(|_| rebound) {
+            if let Some(target) = target.filter(|_| rebound && cached.is_some()) {
                 S::notify(&target);
             }
-            return Ok(result);
+            return Ok(Attempt::Complete(call, value));
         }
         slot.phase = Phase::Pending(call);
         if !changed && !rebound {
-            return Ok(None);
+            return Ok(Attempt::Waiting);
         }
         let old = if !rebound {
             fallback.and_then(|target| slot.target.replace(target))
@@ -151,10 +201,27 @@ impl<C, S: Source, O: Copy> Receipt<C, S, O> {
         let revision = slot.advance();
         drop(slot);
         drop(old);
-        if let Some(target) = target {
-            Self::publish(lock, revision, target, source);
+        if let (Some(target), Some(source)) = (target, source) {
+            Self::publish(lock, revision, target, source, true);
         }
-        Ok(None)
+        Ok(Attempt::Waiting)
+    }
+}
+
+impl<C, S: Source> Receipt<C, S, Infallible> {
+    /// Transfer the accepted call and its non-copyable output to exactly one
+    /// executor. Retirement during a wait cancels the provider outside the gate.
+    pub fn consume<V>(
+        lock: &impl Lock<Self>,
+        snapshot: fn(&C) -> S,
+        attempt: impl FnOnce(&mut C) -> Option<V>,
+        cancel: impl FnOnce(C),
+    ) -> Result<Option<(C, V)>, Retired> {
+        match Self::drive(lock, snapshot, None, attempt, |_| None, cancel)? {
+            Attempt::Waiting => Ok(None),
+            Attempt::Complete(call, value) => Ok(Some((call, value))),
+            Attempt::Replay(never) => match never {},
+        }
     }
 }
 
@@ -268,5 +335,63 @@ mod tests {
         });
         assert_eq!(target.wake.load(Relaxed), 0);
         assert!(slot.lock().unwrap().subscription().is_none());
+    }
+
+    type Single = Receipt<u8, Watch, Infallible>;
+    #[test]
+    fn consuming_the_owner_never_replays_or_wakes_a_late_observer() {
+        let slot = Mutex::new(Single::new(4));
+        let target = Target::new();
+        let progress = Single::consume(
+            &slot,
+            snapshot,
+            |n| {
+                assert!(Single::consume::<()>(
+                    &slot,
+                    snapshot,
+                    |_| unreachable!(),
+                    |_| unreachable!()
+                )
+                .unwrap()
+                .is_none());
+                assert!(Single::bind_pending(&slot, target.clone(), snapshot).is_ok());
+                *n += 1;
+                Some(std::boxed::Box::new(7))
+            },
+            |_| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((progress.0, *progress.1), (5, 7));
+        assert!(Single::bind_pending(&slot, target.clone(), snapshot).is_err());
+        assert_eq!(target.wake.load(Relaxed), 0);
+        assert_eq!(
+            Single::consume::<()>(&slot, snapshot, |_| unreachable!(), |_| unreachable!()),
+            Err(Retired)
+        );
+    }
+
+    #[test]
+    fn retiring_the_running_owner_only_cancels_a_suspended_provider() {
+        for complete in [false, true] {
+            let slot = Mutex::new(Single::new(4));
+            let mut cancelled = false;
+            let outcome = Single::consume(
+                &slot,
+                snapshot,
+                |n| {
+                    assert_eq!(Single::retire(&slot), None);
+                    *n += 1;
+                    complete.then_some(())
+                },
+                |n| {
+                    assert!(slot.try_lock().unwrap().terminal());
+                    assert_eq!(n, 5);
+                    cancelled = true;
+                },
+            );
+            assert_eq!(outcome, Err(Retired));
+            assert_eq!(cancelled, !complete);
+        }
     }
 }

@@ -109,11 +109,18 @@ impl trames_kernel::sync::operation::Work for Namespace {
     type Target = Arc<trames_vfs::IoSignal>;
     type Subscription = trames_vfs::IoSubscription;
     type Output = (trames_vfs::TaskNamespaces, Result<u64, trames_vfs::Errno>);
-    fn ready(&self) -> bool {
-        self.0.ready()
+    type Watch = trames_vfs::TaskNamespaceWatch;
+    fn watch(&self) -> Self::Watch {
+        self.0.watch()
     }
-    fn subscribe(&self, target: &Self::Target) -> Option<Self::Subscription> {
-        self.0.subscribe(target)
+    fn same(a: &Self::Watch, b: &Self::Watch) -> bool {
+        a.same(b)
+    }
+    fn ready(admin: &Self::Watch) -> bool {
+        admin.ready()
+    }
+    fn subscribe(admin: &Self::Watch, target: &Self::Target) -> Option<Self::Subscription> {
+        admin.subscribe(target)
     }
     fn notify(target: &Self::Target) {
         target.notify()

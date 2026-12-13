@@ -453,15 +453,23 @@ pub(crate) struct Install {
     change: Change,
     namespace: trames_vfs::PidNamespace,
 }
+pub(crate) struct GroupWatch(trames_shared::Custody<Vec<std::sync::Weak<Policy>>>);
 impl trames_kernel::sync::operation::Work for Install {
     type Target = Arc<trames_vfs::IoSignal>;
     type Subscription = trames_vfs::IoSubscription;
     type Output = Result<u64, Errno>;
-    fn ready(&self) -> bool {
-        self.policy.group.available()
+    type Watch = GroupWatch;
+    fn watch(&self) -> Self::Watch {
+        GroupWatch(self.policy.group.clone())
     }
-    fn subscribe(&self, target: &Self::Target) -> Option<Self::Subscription> {
-        Some(self.policy.group.subscribe(target))
+    fn same(a: &Self::Watch, b: &Self::Watch) -> bool {
+        a.0.same(&b.0)
+    }
+    fn ready(group: &Self::Watch) -> bool {
+        group.0.available()
+    }
+    fn subscribe(group: &Self::Watch, target: &Self::Target) -> Option<Self::Subscription> {
+        Some(group.0.subscribe(target))
     }
     fn notify(target: &Self::Target) {
         target.notify()

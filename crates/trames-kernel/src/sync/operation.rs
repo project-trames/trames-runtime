@@ -2,30 +2,46 @@
 //! One original work item moves between executors and wait registration.
 //! The gate is per accepted operation. The resource's own admission remains
 //! authoritative and is retried without holding this gate.
-use super::Lock;
+use super::{
+    receipt::{Receipt, Source},
+    Lock,
+};
 use alloc::sync::Arc;
-use core::{marker::PhantomData, ops::ControlFlow};
+use core::{convert::Infallible, marker::PhantomData, ops::ControlFlow};
 
 pub trait Work: Sized {
     type Output;
     type Target: Clone;
     type Subscription;
-    /// Hints and local registration must not run a scheduler callback.
-    fn ready(&self) -> bool;
-    fn subscribe(&self, target: &Self::Target) -> Option<Self::Subscription>;
+    type Watch;
+    /// Only snapshot an owned handle here. Registration and readiness are
+    /// allowed to enter the resource after dropping the operation guard.
+    fn watch(&self) -> Self::Watch;
+    fn same(a: &Self::Watch, b: &Self::Watch) -> bool;
+    fn ready(watch: &Self::Watch) -> bool;
+    fn subscribe(watch: &Self::Watch, target: &Self::Target) -> Option<Self::Subscription>;
     fn attempt(self) -> ControlFlow<Self::Output, Self>;
     fn notify(target: &Self::Target);
 }
 
-enum Phase<W: Work> {
-    Pending(W),
-    Running(Option<W::Target>),
-    Complete,
+pub struct Interest<W: Work>(W::Watch);
+impl<W: Work> PartialEq for Interest<W> {
+    fn eq(&self, other: &Self) -> bool {
+        W::same(&self.0, &other.0)
+    }
 }
-pub struct State<W: Work> {
-    phase: Phase<W>,
-    subscription: Option<W::Subscription>,
+impl<W: Work> Source for Interest<W> {
+    type Target = W::Target;
+    type Subscription = Option<W::Subscription>;
+    fn subscribe(&self, target: &Self::Target) -> (Self::Subscription, bool) {
+        let sub = W::subscribe(&self.0, target);
+        (sub, W::ready(&self.0))
+    }
+    fn notify(target: &Self::Target) {
+        W::notify(target)
+    }
 }
+pub type State<W> = Receipt<Option<W>, Interest<W>, Infallible>;
 pub struct Operation<W: Work, L: Lock<State<W>>> {
     state: L,
     marker: PhantomData<fn() -> W>,
@@ -37,77 +53,43 @@ pub type HostedOperation<W> = Operation<W, std::sync::Mutex<State<W>>>;
 impl<W: Work, L: Lock<State<W>>> Operation<W, L> {
     pub fn new(work: impl Into<W>) -> Arc<Self> {
         Arc::new(Self {
-            state: L::from(State {
-                phase: Phase::Pending(work.into()),
-                subscription: None,
-            }),
+            state: L::from(State::<W>::new(Some(work.into()))),
             marker: PhantomData,
         })
     }
-    pub fn ready(&self) -> bool {
-        matches!(&self.state.guard().phase,Phase::Pending(w) if w.ready())
+    fn interest(work: &Option<W>) -> Interest<W> {
+        Interest(work.as_ref().expect("pending work").watch())
     }
-    /// The caller rechecks readiness after binding. If another executor
-    /// already owns the work, that executor must perform the late recheck.
+    pub fn ready(&self) -> bool {
+        let snapshot = self.state.guard().pending().map(Self::interest);
+        snapshot.is_some_and(|interest| W::ready(&interest.0))
+    }
+    /// The caller rechecks after binding. A running executor instead performs
+    /// the late recheck and notifies the latest scheduler on suspension.
     pub fn bind(&self, target: &W::Target) {
-        let mut state = self.state.guard();
-        match &mut state.phase {
-            Phase::Pending(w) => {
-                let sub = w.subscribe(target);
-                let old = core::mem::replace(&mut state.subscription, sub);
-                drop(state);
-                drop(old);
-            }
-            Phase::Running(next) => {
-                let old = next.replace(target.clone());
-                drop(state);
-                drop(old);
-            }
-            Phase::Complete => {}
-        }
+        let _ = State::<W>::register(&self.state, target.clone(), Self::interest, false);
     }
     pub fn run(&self) -> Option<W::Output> {
-        let work = {
-            let mut state = self.state.guard();
-            if !matches!(&state.phase,Phase::Pending(w) if w.ready()) {
-                return None;
-            }
-            let Phase::Pending(w) = core::mem::replace(&mut state.phase, Phase::Running(None))
-            else {
-                unreachable!()
-            };
-            w
-        };
-        // No guard, reference into the original frame or temporary borrow
-        // crosses the attempt. Only this executor may return its work.
-        let outcome = work.attempt();
-        let mut state = self.state.guard();
-        let Phase::Running(next) = core::mem::replace(&mut state.phase, Phase::Complete) else {
-            unreachable!()
-        };
-        match outcome {
-            ControlFlow::Break(value) => {
-                let retired = state.subscription.take();
-                drop(state);
-                drop(retired);
-                Some(value)
-            }
-            ControlFlow::Continue(work) => {
-                let mut retired = None;
-                let mut notify = false;
-                if let Some(target) = &next {
-                    retired = core::mem::replace(&mut state.subscription, work.subscribe(target));
-                    notify = work.ready();
+        let (_, result) = State::<W>::consume(
+            &self.state,
+            Self::interest,
+            |slot| {
+                let work = slot.as_ref().expect("pending work");
+                if !W::ready(&work.watch()) {
+                    return None;
                 }
-                state.phase = Phase::Pending(work);
-                drop(state);
-                drop(retired);
-                if notify {
-                    W::notify(next.as_ref().unwrap());
+                match slot.take().unwrap().attempt() {
+                    ControlFlow::Break(output) => Some(output),
+                    ControlFlow::Continue(work) => {
+                        *slot = Some(work);
+                        None
+                    }
                 }
-                None
-            }
-        }
+            },
+            drop,
+        )
+        .ok()??;
+        Some(result)
     }
 }
 
@@ -137,10 +119,17 @@ mod tests {
         type Target = Arc<Signal>;
         type Subscription = Subscription;
         type Output = u32;
-        fn ready(&self) -> bool {
-            self.available.load(Relaxed)
+        type Watch = Arc<AtomicBool>;
+        fn watch(&self) -> Self::Watch {
+            self.available.clone()
         }
-        fn subscribe(&self, target: &Self::Target) -> Option<Self::Subscription> {
+        fn same(a: &Self::Watch, b: &Self::Watch) -> bool {
+            Arc::ptr_eq(a, b)
+        }
+        fn ready(watch: &Self::Watch) -> bool {
+            watch.load(Relaxed)
+        }
+        fn subscribe(_: &Self::Watch, target: &Self::Target) -> Option<Self::Subscription> {
             target.registered.fetch_add(1, Relaxed);
             Some(Subscription(target.clone()))
         }
@@ -214,5 +203,59 @@ mod tests {
         }
         drop(wait);
         assert_eq!(signal.registered.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn registration_can_reenter_and_publish_a_newer_target() {
+        #[derive(Default)]
+        struct Probe {
+            owner: std::sync::OnceLock<std::sync::Weak<HostedOperation<Job>>>,
+            next: Arc<Signal>,
+            rebound: AtomicBool,
+        }
+        struct Job(Arc<Probe>);
+        impl Work for Job {
+            type Watch = Arc<Probe>;
+            type Output = ();
+            type Target = Arc<Signal>;
+            type Subscription = Subscription;
+            fn same(a: &Self::Watch, b: &Self::Watch) -> bool {
+                Arc::ptr_eq(a, b)
+            }
+            fn watch(&self) -> Self::Watch {
+                self.0.clone()
+            }
+            fn ready(watch: &Self::Watch) -> bool {
+                let owner = watch.owner.get().unwrap().upgrade().unwrap();
+                assert!(owner.state.try_lock().is_ok());
+                true
+            }
+            fn subscribe(watch: &Self::Watch, target: &Self::Target) -> Option<Subscription> {
+                let owner = watch.owner.get().unwrap().upgrade().unwrap();
+                assert!(owner.state.try_lock().is_ok());
+                if !watch.rebound.swap(true, Relaxed) {
+                    owner.bind(&watch.next);
+                }
+                target.registered.fetch_add(1, Relaxed);
+                Some(Subscription(target.clone()))
+            }
+            fn notify(_: &Self::Target) {
+                unreachable!()
+            }
+            fn attempt(self) -> ControlFlow<(), Self> {
+                ControlFlow::Break(())
+            }
+        }
+        let probe = Arc::new(Probe::default());
+        let wait = HostedOperation::<Job>::new(Job(probe.clone()));
+        assert!(probe.owner.set(Arc::downgrade(&wait)).is_ok());
+        let old = Arc::new(Signal::default());
+        wait.bind(&old);
+        assert_eq!(old.registered.load(Relaxed), 0);
+        assert_eq!(probe.next.registered.load(Relaxed), 1);
+        assert!(wait.ready());
+        assert_eq!(wait.run(), Some(()));
+        assert_eq!(probe.next.registered.load(Relaxed), 0);
+        assert_eq!(wait.run(), None);
     }
 }

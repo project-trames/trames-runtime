@@ -565,17 +565,38 @@ impl Change {
         Ok(())
     }
 }
+/// A handle to the original mount transaction. The namespace candidate
+/// remains exclusively owned by its executor while observers register.
+pub struct TaskNamespaceWatch(Option<Arc<mounts::admin::Admin>>);
+impl TaskNamespaceWatch {
+    pub fn same(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    pub fn ready(&self) -> bool {
+        self.0.as_ref().is_none_or(|admin| admin.ready())
+    }
+    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> Option<IoSubscription> {
+        self.0.as_ref().map(|admin| admin.subscribe(signal))
+    }
+}
 impl TaskNamespaceWork {
     /// Cancel this uncommitted operation without losing earlier successful
     /// namespace changes belonging to the still-live task.
     pub fn cancel(self) -> TaskNamespaces {
         self.state
     }
+    pub fn watch(&self) -> TaskNamespaceWatch {
+        TaskNamespaceWatch(self.admin.clone())
+    }
     pub fn ready(&self) -> bool {
-        self.admin.as_ref().is_none_or(|admin| admin.ready())
+        self.watch().ready()
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> Option<IoSubscription> {
-        self.admin.as_ref().map(|admin| admin.subscribe(signal))
+        self.watch().subscribe(signal)
     }
     /// The original stopped/serial task already owns its rollback state. Consume
     /// the one private candidate directly instead of copying it a second time or
