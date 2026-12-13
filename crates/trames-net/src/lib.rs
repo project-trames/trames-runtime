@@ -53,18 +53,7 @@ pub use virtualnet::{
     ExternalLink, Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait,
 };
 type Result<T> = std::result::Result<T, NetError>;
-fn parse_linger(value: &[u8]) -> Result<Option<Duration>> {
-    let bytes = value.get(..8).ok_or(NetError(22))?;
-    let on = i32::from_le_bytes(bytes[..4].try_into().unwrap()) != 0;
-    let seconds = u32::from_le_bytes(bytes[4..].try_into().unwrap());
-    Ok(on.then(|| Duration::from_secs(seconds.into())))
-}
-fn linger_bytes(value: Option<Duration>) -> [u8; 8] {
-    let mut out = [0; 8];
-    out[..4].copy_from_slice(&i32::from(value.is_some()).to_le_bytes());
-    out[4..].copy_from_slice(&(value.unwrap_or_default().as_secs() as u32).to_le_bytes());
-    out
-}
+use trames_kernel_net::{linger_bytes, parse_linger};
 
 #[derive(Clone)]
 pub struct SocketInfo {

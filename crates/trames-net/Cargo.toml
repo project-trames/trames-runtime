@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+trames-kernel-net = { path = "../trames-kernel-net" }
 trames-platform = { path = "../trames-platform" }
 trames-memory = { path = "../trames-memory" }
 trames-shared = { path = "../trames-shared" }

@@ -56,7 +56,7 @@ use nix::{
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket as RawNativeSocket, TcpKeepalive, Type};
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -108,14 +108,7 @@ pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetError(pub u32);
-impl std::fmt::Display for NetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "guest network errno {}", self.0)
-    }
-}
-impl std::error::Error for NetError {}
+pub use trames_kernel_net::{decode_address, encode_address, NetError};
 type Result<T> = std::result::Result<T, NetError>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1715,47 +1708,6 @@ impl Socket {
     }
 }
 
-pub fn decode_address(bytes: &[u8]) -> Result<SocketAddr> {
-    if bytes.len() < 2 {
-        return Err(NetError(22));
-    }
-    let family = u16::from_le_bytes(bytes[..2].try_into().expect("family"));
-    let port = || u16::from_be_bytes(bytes[2..4].try_into().expect("port"));
-    match family {
-        2 if bytes.len() >= 16 => Ok(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7])),
-            port(),
-        )),
-        10 if bytes.len() >= 28 => Ok(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).expect("IPv6")),
-            port(),
-            u32::from_be_bytes(bytes[4..8].try_into().expect("flow")),
-            u32::from_le_bytes(bytes[24..28].try_into().expect("scope")),
-        ))),
-        2 | 10 => Err(NetError(22)),
-        _ => Err(NetError(97)),
-    }
-}
-pub fn encode_address(address: SocketAddr) -> Vec<u8> {
-    match address {
-        SocketAddr::V4(v) => {
-            let mut bytes = vec![0; 16];
-            bytes[..2].copy_from_slice(&2u16.to_le_bytes());
-            bytes[2..4].copy_from_slice(&v.port().to_be_bytes());
-            bytes[4..8].copy_from_slice(&v.ip().octets());
-            bytes
-        }
-        SocketAddr::V6(v) => {
-            let mut bytes = vec![0; 28];
-            bytes[..2].copy_from_slice(&10u16.to_le_bytes());
-            bytes[2..4].copy_from_slice(&v.port().to_be_bytes());
-            bytes[4..8].copy_from_slice(&v.flowinfo().to_be_bytes());
-            bytes[8..24].copy_from_slice(&v.ip().octets());
-            bytes[24..28].copy_from_slice(&v.scope_id().to_le_bytes());
-            bytes
-        }
-    }
-}
 #[cfg(unix)]
 fn from_io(error: io::Error) -> NetError {
     error
@@ -1925,7 +1877,12 @@ mod tests {
     fn sockaddr_roundtrip_network_port_and_flow_host_scope() {
         for address in [
             "127.0.0.1:32123".parse().unwrap(),
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0x12345678, 7)),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                443,
+                0x12345678,
+                7,
+            )),
         ] {
             let bytes = encode_address(address);
             assert_eq!(decode_address(&bytes), Ok(address));
