@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared OFD status and per-descriptor bits resolved through live membership.
 use super::*;
-/// The effective write synchronization mode; true requests only data durability.
-/// O_SYNC strengthens either RWF mode, while RWF_SYNC strengthens O_DSYNC.
-pub(super) fn write_sync(flags: u32, requested: Option<bool>) -> Option<bool> {
-    if flags & 0x100000 != 0 {
-        Some(false)
-    } else {
-        requested.or_else(|| (flags & 0x1000 != 0).then_some(true))
-    }
-}
-use std::sync::atomic::AtomicU32;
+pub(super) use trames_kernel_files::status::write_sync;
+#[cfg(test)]
+use trames_kernel_files::status::CHANGEABLE;
+use trames_kernel_files::status::{Status, O_ASYNC};
 pub(super) use trames_kernel_files::CloseOnExec;
 
 pub(super) fn mark_cloexec_range<'a>(
@@ -31,17 +25,13 @@ pub(super) fn mark_cloexec_range<'a>(
 
 #[derive(Clone)]
 pub(super) struct StatusFlags {
-    fixed: u32,
     mutable: Arc<MutableStatus>,
 }
 struct MutableStatus {
-    bits: AtomicU32,
+    bits: Status,
     update: std::sync::Mutex<()>,
     asynchronous: std::sync::OnceLock<Arc<async_io::AsyncState>>,
 }
-// Direct I/O is a cache policy hint here: the guest has no block filesystem
-// page cache or DMA alignment requirement. Host cache policy is independent.
-const CHANGEABLE: u32 = 0x400 | O_NONBLOCK | O_NOATIME | 0x2000 | O_DIRECT;
 /// One accepted original descriptor for controls needing inode/credential data.
 /// This has no Files root and never resolves a numeric FD after acceptance.
 pub struct DescriptorControl(pub(crate) Descriptor);
@@ -193,12 +183,12 @@ impl DescriptorControl {
                 let _update = flags.lock_update();
                 check_status(&open, credentials, argument as u32)?;
                 let mut requested = argument as u32;
-                if (flags.get() ^ requested) & 0x2000 != 0
-                    && !Self::change_async(&open.shared, fd, requested & 0x2000 != 0)?
+                if (flags.get() ^ requested) & O_ASYNC != 0
+                    && !Self::change_async(&open.shared, fd, requested & O_ASYNC != 0)?
                 {
-                    requested &= !0x2000;
+                    requested &= !O_ASYNC;
                 }
-                flags.store_locked(requested)?;
+                flags.store_locked(requested);
                 Ok(0)
             }
             _ => Err(Errno(22)),
@@ -254,7 +244,7 @@ impl StatusControl {
                     open.flags.nonblocking(enabled)?;
                 } else {
                     let _update = open.flags.lock_update();
-                    if (open.flags.get() & 0x2000 != 0) != enabled {
+                    if (open.flags.get() & O_ASYNC != 0) != enabled {
                         if !DescriptorControl::change_async(open, fd, enabled)? {
                             return Err(Errno(25));
                         }
@@ -297,7 +287,7 @@ pub(super) fn check_status(
             return Err(Errno(1));
         }
     }
-    StatusFlags::validate(flags)
+    Ok(())
 }
 impl DescriptorFactory {
     pub fn descriptor_control(&self, fd: u32) -> Result<DescriptorControl> {
@@ -312,9 +302,8 @@ impl Vfs {
 impl From<u32> for StatusFlags {
     fn from(flags: u32) -> Self {
         Self {
-            fixed: flags & !CHANGEABLE,
             mutable: Arc::new(MutableStatus {
-                bits: AtomicU32::new(flags & CHANGEABLE),
+                bits: Status::new(flags),
                 update: Default::default(),
                 asynchronous: Default::default(),
             }),
@@ -323,52 +312,33 @@ impl From<u32> for StatusFlags {
 }
 impl StatusFlags {
     pub(super) fn get(&self) -> u32 {
-        self.fixed | self.mutable.bits.load(Ordering::Relaxed)
+        self.mutable.bits.get()
     }
     pub(super) fn async_state(&self) -> Arc<async_io::AsyncState> {
         self.mutable.asynchronous.get_or_init(Arc::default).clone()
     }
     pub(super) fn set_async(&self, enabled: bool) {
-        if enabled {
-            self.mutable.bits.fetch_or(0x2000, Ordering::Relaxed);
-        } else {
-            self.mutable.bits.fetch_and(!0x2000, Ordering::Relaxed);
-        }
+        self.mutable.bits.set_async(enabled);
     }
     pub(super) fn set(&self, flags: u32) -> Result<()> {
+        if self.mutable.bits.path_only() {
+            return Err(Errno(9));
+        }
         let _update = self.lock_update();
-        self.store_locked(flags)
+        self.store_locked(flags);
+        Ok(())
     }
     pub(super) fn lock_update(&self) -> std::sync::MutexGuard<'_, ()> {
         self.mutable.update.lock().unwrap()
     }
-    pub(super) fn store_locked(&self, flags: u32) -> Result<()> {
-        Self::validate(flags)?;
-        self.mutable
-            .bits
-            .store(flags & CHANGEABLE, Ordering::Relaxed);
-        Ok(())
-    }
-    pub(super) fn validate(_flags: u32) -> Result<()> {
-        // F_SETFL ignores immutable and unknown bits; openat validates its own
-        // creation flags before constructing this original status word.
-        // Immutable authority is stored separately. Replacing the complete
-        // mutable word needs one store, not a CAS loop or a resource lock.
-        // This flag word publishes no guest bytes or descriptor membership.
-        Ok(())
+    pub(super) fn store_locked(&self, flags: u32) {
+        self.mutable.bits.replace(flags);
     }
     pub(super) fn nonblocking(&self, enabled: bool) -> Result<()> {
         self.swap_nonblocking(enabled).map(drop)
     }
     pub(super) fn swap_nonblocking(&self, enabled: bool) -> Result<u32> {
-        if self.fixed & O_PATH != 0 {
-            return Err(Errno(9));
-        }
-        Ok(if enabled {
-            self.mutable.bits.fetch_or(O_NONBLOCK, Ordering::Relaxed)
-        } else {
-            self.mutable.bits.fetch_and(!O_NONBLOCK, Ordering::Relaxed)
-        })
+        self.mutable.bits.swap_nonblocking(enabled).ok_or(Errno(9))
     }
 }
 
@@ -424,15 +394,15 @@ impl FdFlags {
         })
     }
     pub fn fcntl(&self, fd: u32, command: u64, argument: u64) -> Result<u64> {
+        if command == 4 {
+            // Never wait on the OFD while holding the descriptor table.
+            let status = self.with_flags(fd, |status, _| Ok(status.clone()))?;
+            status.set(argument as u32)?;
+            return Ok(0);
+        }
         self.with_flags(fd, |status, cloexec| {
             if command == 2 {
                 cloexec.set(argument & 1 != 0);
-                Ok(0)
-            } else if command == 4 {
-                if status.fixed & O_PATH != 0 {
-                    return Err(Errno(9));
-                }
-                status.set(argument as u32)?;
                 Ok(0)
             } else {
                 query_fd_flags(
@@ -683,6 +653,16 @@ mod tests {
         epoch.finish();
         v.seek(fd, 0, 0).unwrap();
         assert_eq!(v.read(fd, 4).unwrap(), b"Xbcd");
+    }
+    #[test]
+    fn vfs_set_status_uses_accepted_control_rules() {
+        let mut v = Vfs::default();
+        let path = v.open_at(AT_FDCWD, b"/", O_PATH, 0).unwrap();
+        assert_eq!(v.set_status_flags(path, O_NONBLOCK), Err(Errno(9)));
+        v.import_file(b"/data", Vec::new()).unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/data", 2, 0).unwrap();
+        v.set_status_flags(fd, O_ASYNC | O_NONBLOCK).unwrap();
+        assert_eq!(v.flags(fd).unwrap() & (O_ASYNC | O_NONBLOCK), O_NONBLOCK);
     }
     #[test]
     fn ignored_status_bits_and_path_descriptors_preserve_original_errors() {

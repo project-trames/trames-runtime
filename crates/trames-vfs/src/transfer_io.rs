@@ -46,7 +46,7 @@ impl Position {
     }
     pub(super) fn try_record(&self, end: u64) -> bool {
         let mut position = self.file.open.file_position.lock().unwrap();
-        if position.pending != 0 {
+        if position.pending() {
             return false;
         }
         position.value = end;
@@ -100,7 +100,7 @@ impl Io {
         }
         self.blocked.as_ref().is_none_or(|blocked| match blocked {
             Blocked::Fuse(file, command) => !file.waiting_for(command),
-            Blocked::Position(position) => position.lock().unwrap().pending == 0,
+            Blocked::Position(position) => !position.lock().unwrap().pending(),
         })
     }
     pub(super) fn wait_sources(&self, signal: &Arc<IoSignal>) -> std::io::Result<TransferWait> {

@@ -155,7 +155,7 @@ impl Queue {
     }
     pub(super) fn read(&self, position: &file_data::FilePosition, count: usize) -> Result<Vec<u8>> {
         let mut p = position.lock().unwrap();
-        if p.pending != 0 {
+        if p.pending() {
             return Err(Errno(11));
         }
         let data = self.status(p.value, count);

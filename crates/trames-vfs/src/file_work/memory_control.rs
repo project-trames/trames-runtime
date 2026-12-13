@@ -9,8 +9,8 @@ pub(super) struct Cursor {
     count: usize,
 }
 impl Cursor {
-    pub(super) fn finish(self) -> FileValue {
-        if let Some(position) = &self.position {
+    pub(super) fn finish(mut self) -> FileValue {
+        if let Some(position) = &mut self.position {
             position.commit(self.count);
         }
         FileValue::Count(self.count as u64)

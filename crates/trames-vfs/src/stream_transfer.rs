@@ -35,7 +35,7 @@ impl Drop for ReadLease {
     }
 }
 impl read_reply::CommitRead for ReadLease {
-    fn commit(&self, copied: usize) {
+    fn commit(&mut self, copied: usize) {
         ReadLease::commit(self, copied);
     }
 }
@@ -460,7 +460,7 @@ impl StreamTransfer {
         let from = self.from?;
         let to = self.to?;
         let start = if from_seekable && self.stage.is_none() {
-            if from.is_none() && self.input.open.file_position.lock().unwrap().pending != 0 {
+            if from.is_none() && self.input.open.file_position.lock().unwrap().pending() {
                 return self
                     .io
                     .wait_position(v, self.input.open.file_position.clone());
@@ -655,7 +655,7 @@ impl StreamTransfer {
         let n = match written {
             Ok(n) => n,
             Err(error) if self.io.retained() || self.io.pending() => return Err(error),
-            Err(Errno(11)) if to_seekable && dest.file_position.lock().unwrap().pending != 0 => {
+            Err(Errno(11)) if to_seekable && dest.file_position.lock().unwrap().pending() => {
                 let position = dest.file_position.clone();
                 self.blocked(true);
                 return self.io.wait_position(v, position);

@@ -368,6 +368,23 @@ fn disk_sync_admission_keeps_ram_and_mapped_writeback_on_original_path() {
     assert_eq!(v.pread(fd, 6, 0).unwrap(), b"mapped");
 }
 #[test]
+fn disk_read_reserves_shared_offset_but_allows_positioned_io_and_cancel() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    v.import_file(b"/data", b"abcdef".to_vec()).unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/data", 0, 0).unwrap();
+    let dup = v.dup(fd, 0, false).unwrap();
+    let pending = v.prepare_disk_read(fd, 2, None).unwrap().unwrap();
+    assert!(v.prepare_disk_read(dup, 2, None).unwrap().is_none());
+    let (read, job) = v.prepare_disk_read(dup, 2, Some(2)).unwrap().unwrap();
+    assert_eq!(read.finish(job.run()).unwrap(), b"cd");
+    assert_eq!(v.seek(dup, 0, 1), Err(Errno(11)));
+    drop(pending);
+    let (read, job) = v.prepare_disk_read(dup, 2, None).unwrap().unwrap();
+    assert_eq!(read.finish(job.run()).unwrap(), b"ab");
+    assert_eq!(v.seek(fd, 0, 1), Ok(2));
+}
+#[test]
 fn disk_read_offsets_conflicts_short_reads_and_errors_commit_once() {
     let dir = Temp::new();
     let mut v = dir.open();

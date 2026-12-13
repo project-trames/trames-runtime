@@ -43,8 +43,7 @@ pub struct DiskRead {
     open: OpenHandle,
     node: NodeRef,
     backing: Arc<storage::DiskBacking>,
-    positioned: bool,
-    position: Arc<file_data::FilePosition>,
+    position: Option<(Arc<file_data::FilePosition>, u64)>,
     _lease: Option<file_data::ReadLease>,
     count: usize,
 }
@@ -104,9 +103,8 @@ impl DiskReadJob {
 }
 impl Drop for DiskRead {
     fn drop(&mut self) {
-        if !self.positioned {
-            self.position.lock().unwrap().pending -= 1;
-            self.position.notify_pending();
+        if let Some((position, _)) = &self.position {
+            position.finish(None);
         }
     }
 }
@@ -118,7 +116,9 @@ impl DiskRead {
         let Ok(d) = vfs.descriptor(fd) else {
             return false;
         };
-        if !self.positioned && OpenHandle::ptr_eq(&self.open, &d.open) && matches!(number, 62..=66)
+        if self.position.is_some()
+            && OpenHandle::ptr_eq(&self.open, &d.open)
+            && matches!(number, 62..=66)
         {
             return true;
         }
@@ -132,14 +132,13 @@ impl DiskRead {
             || matches!(&node.borrow().content, Content::File(data)
                 if data.disk_source().is_some_and(|(b,_)| Arc::ptr_eq(&b, &self.backing)))
     }
-    pub fn finish(self, result: Result<Vec<u8>>) -> Result<Vec<u8>> {
+    pub fn finish(mut self, result: Result<Vec<u8>>) -> Result<Vec<u8>> {
         let o = self.open.borrow();
-        if !self.positioned {
-            if let Ok(bytes) = &result {
-                self.position.lock().unwrap().value += bytes.len() as u64;
-            }
-        }
         Vfs::complete_file_read(&o, &self.node, &result, self.count != 0);
+        drop(o);
+        if let Some((position, start)) = self.position.take() {
+            position.finish(result.as_ref().ok().map(|bytes| start + bytes.len() as u64));
+        }
         result
     }
 }
@@ -216,34 +215,39 @@ impl Vfs {
         if !fd_can_read(o.flags.get()) {
             return Err(Errno(9));
         }
-        let mut file_position = o.file_position.lock().unwrap();
-        let position = offset.unwrap_or(file_position.value);
-        let size =
-            count.min(usize::try_from(length.saturating_sub(position)).unwrap_or(usize::MAX));
-        // Preserve zero/EOF reads without spawning work or opening a host file.
+        // Explicit reads bypass f_pos. A duplicate can already own it even
+        // when a caller did not use the optional batch conflict check.
+        let mut guard = offset.is_none().then(|| o.file_position.lock().unwrap());
+        let start = offset.unwrap_or_else(|| guard.as_ref().unwrap().value);
+        let size = count.min(usize::try_from(length.saturating_sub(start)).unwrap_or(usize::MAX));
         if size == 0 {
             return Ok(None);
         }
+        let position = if let Some(state) = guard.as_mut() {
+            let Some(start) = state.reserve() else {
+                return Ok(None);
+            };
+            Some((o.file_position.clone(), start))
+        } else {
+            None
+        };
+        drop(guard);
         let job = DiskReadJob {
             backing: backing.clone(),
-            offset: position,
+            offset: start,
             count: size,
         };
-        if offset.is_none() {
-            file_position.pending += 1;
-        }
         let lease = if let Content::File(storage::FileData::Plain(data)) = &n.content {
             Some(data.register_read())
         } else {
             None
         };
         let read = DiskRead {
-            position: o.file_position.clone(),
+            position,
             _lease: lease,
             open: descriptor.open.clone(),
             node: node.clone(),
             backing,
-            positioned: offset.is_some(),
             count,
         };
         Ok(Some((read, job)))

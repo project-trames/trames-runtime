@@ -50,10 +50,20 @@ pub(super) struct FilePosition {
     committed: AtomicU64,
     pending_ready: std::sync::OnceLock<Arc<Readiness>>,
 }
-#[derive(Default)]
-pub(super) struct PositionState {
-    pub value: u64,
-    pub pending: usize,
+pub(super) use trames_kernel_files::{PositionState, Seek};
+impl PositionGuard<'_> {
+    pub fn seek(&mut self, kind: Seek, length: u64, offset: i64, whence: u32) -> Result<u64> {
+        use trames_kernel_files::SeekError::*;
+        self.state
+            .seek(kind, length, offset, whence)
+            .map_err(|error| {
+                Errno(match error {
+                    Busy => 11,
+                    Invalid => 22,
+                    NoExtent => 6,
+                })
+            })
+    }
 }
 pub(super) struct PositionGuard<'a> {
     state: std::sync::MutexGuard<'a, PositionState>,
@@ -74,14 +84,7 @@ impl WritePosition {
 }
 impl Drop for WritePosition {
     fn drop(&mut self) {
-        {
-            let mut position = self.position.lock().unwrap();
-            if self.commit {
-                position.value = self.end;
-            }
-            position.pending -= 1;
-        }
-        self.position.notify_pending();
+        self.position.finish(self.commit.then_some(self.end));
     }
 }
 impl std::ops::Deref for PositionGuard<'_> {
@@ -104,7 +107,9 @@ impl Drop for PositionGuard<'_> {
 }
 impl FilePosition {
     pub fn defer_write(self: &Arc<Self>, state: &mut PositionGuard<'_>, end: u64) -> WritePosition {
-        state.pending += 1;
+        state
+            .reserve()
+            .expect("write checked the position under this guard");
         WritePosition {
             position: self.clone(),
             end,
@@ -116,7 +121,9 @@ impl FilePosition {
             .get_or_init(Default::default)
             .subscribe(signal)
     }
-    pub fn notify_pending(&self) {
+    pub fn finish(&self, end: Option<u64>) {
+        self.lock().unwrap().finish(end);
+
         if let Some(ready) = self.pending_ready.get() {
             ready.notify_locked();
         }

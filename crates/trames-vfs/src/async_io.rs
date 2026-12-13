@@ -233,7 +233,6 @@ impl FdFlags {
         target.set_async(fd, enabled)
     }
     pub fn set_status(&self, fds: &DirectFds, fd: u32, flags: u32) -> Result<u64> {
-        fd_status::StatusFlags::validate(flags)?;
         let status = self.with_flags(fd, |status, _| Ok(status.clone()))?;
         {
             // Only this OFD's status/list invariant needs a lock. GETFL and
@@ -243,7 +242,7 @@ impl FdFlags {
                 return Err(Errno(9));
             }
             if (status.get() | flags) & 0x2000 == 0 {
-                status.store_locked(flags)?;
+                status.store_locked(flags);
                 return Ok(0);
             }
         }

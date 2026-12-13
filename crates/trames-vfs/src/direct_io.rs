@@ -559,7 +559,7 @@ impl DirectFd {
         self.status
             .async_state()
             .enable(self, number, flags & 0x2000 != 0)?;
-        self.status.store_locked(flags)?;
+        self.status.store_locked(flags);
         Ok(0)
     }
     pub(super) fn supports_async(&self) -> bool {
@@ -1714,27 +1714,12 @@ impl DirectFd {
                     .file_position
                     .lock()
                     .unwrap();
-                if position.pending != 0 {
-                    return Err(Errno(11));
-                }
-                let value = match whence {
-                    0 => offset as i128,
-                    2 => {
-                        offset as i128
-                            + if matches!(self.resource, ByteResource::MessageQueue(_)) {
-                                80
-                            } else {
-                                0
-                            }
-                    }
-                    1 => position.value as i128 + offset as i128,
-                    _ => return Err(Errno(22)),
+                let length = if matches!(self.resource, ByteResource::MessageQueue(_)) {
+                    80
+                } else {
+                    0
                 };
-                if !(0..=i64::MAX as i128).contains(&value) {
-                    return Err(Errno(22));
-                }
-                position.value = value as u64;
-                Ok(position.value)
+                position.seek(file_data::Seek::Basic, length, offset, whence)
             }
             _ => Err(Errno(29)),
         }
@@ -1810,7 +1795,7 @@ impl DirectFd {
                     .file_position
                     .lock()
                     .unwrap();
-                if position.pending != 0 {
+                if position.pending() {
                     return Some(Err(Errno(11)));
                 }
                 file.cgroup_read(caller, position.value, count)
@@ -1946,7 +1931,7 @@ impl DirectFd {
             ByteResource::Cgroup(file, Some(caller)) => {
                 if file.memory_write() {
                     use crate::read_reply::CommitRead;
-                    let position = crate::read_reply::FileRead::begin(
+                    let mut position = crate::read_reply::FileRead::begin(
                         self._file.as_ref().ok_or(Errno(9))?.clone(),
                     )?;
                     let count = file.memory_write_sync(caller, bytes, self.flags)?;
@@ -1961,7 +1946,7 @@ impl DirectFd {
                     .file_position
                     .lock()
                     .unwrap();
-                if position.pending != 0 {
+                if position.pending() {
                     return Err(Errno(11));
                 }
                 let count = file.cgroup_write(caller, bytes)?.ok_or(Errno(19))?;

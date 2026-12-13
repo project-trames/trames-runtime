@@ -59,11 +59,12 @@ impl Drop for ReadBuffer {
 }
 
 pub(crate) trait CommitRead: Send + Sync {
-    fn commit(&self, copied: usize);
+    fn commit(&mut self, copied: usize);
 }
 pub(crate) struct FileRead {
     file: SharedFd,
     pub(crate) offset: u64,
+    copied: usize,
 }
 impl FileRead {
     pub(crate) fn begin(file: SharedFd) -> Result<Self> {
@@ -74,27 +75,23 @@ impl FileRead {
         file: &SharedFd,
         position: &mut file_data::PositionGuard<'_>,
     ) -> Result<Self> {
-        if position.pending != 0 {
-            return Err(Errno(11));
-        }
-        let offset = position.value;
-        position.pending += 1;
+        let offset = position.reserve().ok_or(Errno(11))?;
         Ok(Self {
             file: file.clone(),
+            copied: 0,
             offset,
         })
     }
 }
 impl CommitRead for FileRead {
-    fn commit(&self, copied: usize) {
-        self.file.open.file_position.lock().unwrap().value =
-            self.offset.wrapping_add(copied as u64);
+    fn commit(&mut self, copied: usize) {
+        self.copied = copied;
     }
 }
 impl Drop for FileRead {
     fn drop(&mut self) {
-        self.file.open.file_position.lock().unwrap().pending -= 1;
-        self.file.open.file_position.notify_pending();
+        let end = (self.copied != 0).then(|| self.offset.wrapping_add(self.copied as u64));
+        self.file.open.file_position.finish(end);
     }
 }
 enum ReadLease {
@@ -115,7 +112,7 @@ impl ReadPosition {
 }
 impl Drop for ReadPosition {
     fn drop(&mut self) {
-        match &self.resource {
+        match &mut self.resource {
             ReadLease::File(file) => file.commit(self.copied),
             ReadLease::Other(resource) => resource.commit(self.copied),
             ReadLease::None => {}

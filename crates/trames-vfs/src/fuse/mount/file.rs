@@ -46,7 +46,7 @@ pub(super) struct Position {
     pending: u64,
 }
 impl crate::read_reply::CommitRead for Position {
-    fn commit(&self, copied: usize) {
+    fn commit(&mut self, copied: usize) {
         self.offset.lock().unwrap().value += copied as u64;
     }
 }
@@ -1125,19 +1125,17 @@ impl File {
         }
         let result = (|| {
             let mut pos = position.lock().unwrap();
-            let base = match whence {
-                0 => 0,
-                1 => pos.value,
-                2 => u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap()),
-                _ => return Err(Errno(22)),
+            let length = if whence == 2 {
+                u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap())
+            } else {
+                0
             };
-            let value = (base as i128 + offset as i128)
-                .try_into()
-                .ok()
-                .filter(|v: &u64| *v <= i64::MAX as u64)
-                .ok_or(Errno(22))?;
-            pos.value = value;
-            Ok(Some(value))
+            Ok(Some(pos.seek(
+                file_data::Seek::Basic,
+                length,
+                offset,
+                whence,
+            )?))
         })();
         self.position_busy.store(false, Ordering::Release);
         self.position_changed.notify_atomic();

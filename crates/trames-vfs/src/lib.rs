@@ -277,24 +277,13 @@ const O_TRUNC: u32 = 0x200;
 pub const O_DIRECTORY: u32 = 0x4000;
 pub const O_TMPFILE: u32 = tmpfile::BIT | O_DIRECTORY;
 pub const O_NOFOLLOW: u32 = 0x8000;
-pub const O_DIRECT: u32 = 0x10000;
+pub use trames_kernel_files::status::{
+    fd_can_read, fd_can_write, O_DIRECT, O_NOATIME, O_NONBLOCK, O_PATH,
+};
 pub const O_LARGEFILE: u32 = 0x20000;
 pub const UTIME_NOW: i64 = 1_073_741_823;
 pub const UTIME_OMIT: i64 = 1_073_741_822;
-pub const O_NOATIME: u32 = 0x40000;
 pub const O_CLOEXEC: u32 = 0x80000;
-pub const O_NONBLOCK: u32 = 0x800;
-pub const O_PATH: u32 = 0x200000;
-
-/// The guest OFD access mode determines data access after open. Mode 3
-/// checks both permissions at open but grants neither read nor write.
-pub const fn fd_can_read(flags: u32) -> bool {
-    flags & (O_PATH | 1) == 0
-}
-
-pub const fn fd_can_write(flags: u32) -> bool {
-    matches!(flags & (O_PATH | 3), 1 | 2)
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Errno(pub u32);
 impl fmt::Display for Errno {

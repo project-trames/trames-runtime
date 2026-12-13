@@ -3,26 +3,6 @@
 use super::*;
 use file_data::{FilePosition, PlainFile};
 
-pub(super) fn seek_offset(position: u64, length: u64, offset: i64, whence: u32) -> Result<u64> {
-    if matches!(whence, 3 | 4) {
-        let offset = u64::try_from(offset).map_err(|_| Errno(22))?;
-        if offset >= length {
-            return Err(Errno(6));
-        }
-        // Generic filesystem behavior when no extent map is available.
-        return Ok(if whence == 3 { offset } else { length });
-    }
-    let base = match whence {
-        0 => 0,
-        1 => position as i64,
-        2 => length as i64,
-        _ => return Err(Errno(22)),
-    };
-    base.checked_add(offset)
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or(Errno(22))
-}
-
 /// One accepted operation. Prepared caches carry no inode, data or OFD lease.
 #[derive(Clone)]
 pub struct DirectFile {
@@ -511,7 +491,7 @@ impl DirectFile {
             self.data.epoch_read_into(offset, count, cache, out)?
         } else {
             let mut position = self.try_position()?;
-            if position.pending != 0 {
+            if position.pending() {
                 return None;
             }
             if let Err(e) = Vfs::check_io_range(position.value, count as u64) {
@@ -616,7 +596,7 @@ impl DirectFile {
                 .map(|(n, _)| n)
         } else {
             let mut position = self.try_position()?;
-            if position.pending != 0 {
+            if position.pending() {
                 return None;
             }
             if let Err(e) = Vfs::check_io_range(position.value, bytes.len() as u64) {
@@ -644,7 +624,7 @@ impl DirectFile {
             return Some(Err(Errno(9)));
         }
         let mut position = self.try_position()?;
-        if position.pending != 0 {
+        if position.pending() {
             return None;
         }
         let length = if matches!(whence, 2..=4) {
@@ -652,8 +632,7 @@ impl DirectFile {
         } else {
             0
         };
-        let value = seek_offset(position.value, length, offset, whence);
-        Some(value.inspect(|&n| position.value = n))
+        Some(position.seek(file_data::Seek::File, length, offset, whence))
     }
     pub fn stat(&self) -> Result<[u8; 128]> {
         #[cfg(all(feature = "hostfs", unix))]

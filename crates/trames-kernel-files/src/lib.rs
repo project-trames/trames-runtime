@@ -6,6 +6,8 @@
 extern crate alloc;
 
 mod numbers;
+mod position;
+pub mod status;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -16,6 +18,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use numbers::FreeFds;
+pub use position::{PositionState, Seek, SeekError};
 
 /// Linux nr_open_max rounded for a 64-bit fd bitmap. Higher numbers are
 /// private aliases, never candidates for guest allocation.

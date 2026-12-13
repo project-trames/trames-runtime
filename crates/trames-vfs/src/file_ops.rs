@@ -100,8 +100,9 @@ impl Vfs {
         Ok(())
     }
     pub fn set_status_flags(&mut self, fd: u32, flags: u32) -> Result<()> {
-        self.check_status_flags(fd, flags)?;
-        self.descriptor(fd)?.open.borrow().flags.set(flags)
+        self.descriptor_control(fd)?
+            .short(fd, 4, flags.into(), &self.credentials)
+            .map(drop)
     }
     pub fn check_status_flags(&self, fd: u32, flags: u32) -> Result<()> {
         let descriptor = self.descriptor(fd)?;
@@ -325,7 +326,7 @@ impl Vfs {
         }
         if let Some(file) = &o.mount_file {
             let mut position = o.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return Err(Errno(11));
             }
             let bytes = file.read(position.value, count, &self.cgroup_namespace.path);
@@ -336,7 +337,7 @@ impl Vfs {
         }
         if let Some(file) = &o.runtime_file {
             let mut position = o.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return Err(Errno(11));
             }
             let bytes = file.read(position.value, count, self)?;
@@ -347,7 +348,7 @@ impl Vfs {
         }
         if let Some(control) = &o.sysctl_control {
             let mut position = o.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return Err(Errno(11));
             }
             let data = control.read(position.value, count, self)?;
@@ -358,7 +359,7 @@ impl Vfs {
         }
         if o.oom.is_some() {
             let mut position = o.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return Err(Errno(11));
             }
             if let Some(data) = Self::oom_read(&o, position.value, count)? {
@@ -376,7 +377,7 @@ impl Vfs {
         }
         if let Some(events::SharedControl::Cgroup(file)) = &o.control {
             let mut position = o.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return Err(Errno(11));
             }
             let data = file
@@ -434,7 +435,7 @@ impl Vfs {
             Content::MessageQueue(q) => q.read(&o.file_position, count),
             Content::File(b) => {
                 let mut position = o.file_position.lock().unwrap();
-                if position.pending != 0 {
+                if position.pending() {
                     return Err(Errno(11));
                 }
                 Self::check_io_range(position.value, count as u64)?;
@@ -652,7 +653,7 @@ impl Vfs {
                 control.write(bytes, &mut explicit, self)?
             } else {
                 let mut position = o.file_position.lock().unwrap();
-                if position.pending != 0 {
+                if position.pending() {
                     return Err(Errno(11));
                 }
                 if matches!(control, sysctl::Control::Comm { .. }) {
@@ -673,10 +674,7 @@ impl Vfs {
         }
         if o.oom.is_some() {
             let position = offset.is_none().then(|| o.file_position.lock().unwrap());
-            if position
-                .as_ref()
-                .is_some_and(|position| position.pending != 0)
-            {
+            if position.as_ref().is_some_and(|position| position.pending()) {
                 return Err(Errno(11));
             }
             if let Some(count) = self.oom_write(&o, bytes)? {
@@ -694,7 +692,7 @@ impl Vfs {
                     .ok_or(Errno(19));
             }
             let mut position = o.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return Err(Errno(11));
             }
             let count = file
@@ -721,7 +719,7 @@ impl Vfs {
                         return Ok(0);
                     }
                     let mut position = o.file_position.lock().unwrap();
-                    if offset.is_none() && position.pending != 0 {
+                    if offset.is_none() && position.pending() {
                         return Err(Errno(11));
                     }
                     let at = offset.unwrap_or(position.value);
@@ -791,7 +789,7 @@ impl Vfs {
                     return Ok(0);
                 }
                 let mut file_position = o.file_position.lock().unwrap();
-                if offset.is_none() && file_position.pending != 0 {
+                if offset.is_none() && file_position.pending() {
                     return Err(Errno(11));
                 }
                 Self::check_io_range(
@@ -1100,21 +1098,12 @@ impl Vfs {
         };
         drop(n);
         let mut file_position = o.file_position.lock().unwrap();
-        if file_position.pending != 0 {
-            return Err(Errno(11));
-        }
-        if o.runtime_file.as_ref().is_some_and(|f| f.is_memory()) {
-            let value = match whence {
-                0 => offset as u64,
-                1 => file_position.value.wrapping_add(offset as u64),
-                _ => return Err(Errno(22)),
-            };
-            file_position.value = value;
-            return Ok(value);
-        }
-        let new = file_io::seek_offset(file_position.value, length, offset, whence)?;
-        file_position.value = new;
-        Ok(new)
+        let kind = if o.runtime_file.as_ref().is_some_and(|f| f.is_memory()) {
+            file_data::Seek::Memory
+        } else {
+            file_data::Seek::File
+        };
+        file_position.seek(kind, length, offset, whence)
     }
     pub(super) fn stat_node(&self, node: &Node, mount: Option<&OpenMount>) -> Result<[u8; 128]> {
         let mut out = Self::stat_node_fields(node, node.stat_device(mount));

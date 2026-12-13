@@ -81,7 +81,7 @@ impl FileTarget {
         ) && self.positioned_read()
     }
     fn position_busy(&self, command: &FileCommand) -> bool {
-        self.position_command(command) && self.0.open.file_position.lock().unwrap().pending != 0
+        self.position_command(command) && self.0.open.file_position.lock().unwrap().pending()
     }
 
     pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
@@ -184,7 +184,7 @@ impl FileTarget {
                 });
             }
             let mut position = open.file_position.lock().unwrap();
-            if position.pending != 0 {
+            if position.pending() {
                 return None;
             }
             return Some(file.write_local(position.value, bytes, memory).map(|n| {
@@ -537,18 +537,15 @@ impl ProcPosition {
     }
 }
 impl crate::read_reply::CommitRead for Arc<ProcPosition> {
-    fn commit(&self, copied: usize) {
+    fn commit(&mut self, copied: usize) {
         self.record(copied);
     }
 }
 impl Drop for ProcPosition {
     fn drop(&mut self) {
-        {
-            let mut state = self.position.lock().unwrap();
-            state.value = self.offset.wrapping_add(*self.committed.get_mut() as u64);
-            state.pending -= 1;
-        }
-        self.position.notify_pending();
+        self.position.finish(Some(
+            self.offset.wrapping_add(*self.committed.get_mut() as u64),
+        ));
     }
 }
 struct FileActive(Arc<Inode>);
@@ -1567,21 +1564,21 @@ impl FileWork {
                     FileValue::Bytes(Vec::new())
                 })));
             }
-            let mut state = open.file_position.lock().unwrap();
-            if offset.is_none() && state.pending != 0 {
-                return Some(Ok(None));
-            }
-            let address = offset.unwrap_or(state.value);
-            let position = if offset.is_none() {
-                state.pending += 1;
-                Some(Arc::new(ProcPosition {
-                    _file: target.0.clone(),
-                    position: open.file_position.clone(),
-                    offset: address,
-                    committed: AtomicUsize::new(0),
-                }))
+            let (address, position) = if let Some(address) = offset {
+                (address, None)
             } else {
-                None
+                let Some(address) = open.file_position.lock().unwrap().reserve() else {
+                    return Some(Ok(None));
+                };
+                (
+                    address,
+                    Some(Arc::new(ProcPosition {
+                        _file: target.0.clone(),
+                        position: open.file_position.clone(),
+                        offset: address,
+                        committed: AtomicUsize::new(0),
+                    })),
+                )
             };
             self.proc_memory = Some(Box::new(ProcMemory {
                 request: None,
@@ -3014,8 +3011,7 @@ impl FileCopy {
                             .file_position
                             .lock()
                             .unwrap()
-                            .pending
-                            != 0 =>
+                            .pending() =>
                 {
                     return self.io.wait_position(
                         v,
