@@ -560,3 +560,43 @@ fn valid_nested_frames_use_the_guest_stack_instead_of_an_internal_depth_limit() 
     assert_eq!(state, saved);
     assert_eq!(signals.frames, frames);
 }
+
+#[test]
+fn split_altstack_keeps_the_prefix_and_decrements_frame_depth_only_after_the_tail() {
+    let (signals, mut memory, mut state, saved) = fixture();
+    let relocated = 0x1ff60;
+    let stack = AltStack {
+        sp: 0x30000,
+        size: 0x10000,
+        flags: 0,
+    };
+    let mut bytes = vec![0; 4688];
+    memory.memory.read(FRAME, &mut bytes).unwrap();
+    bytes[144..168].copy_from_slice(&stack.encode(saved.sp));
+    memory.memory.write(relocated, &bytes).unwrap();
+    state.sp = relocated;
+    memory.waiting = Some(0x20000);
+    let FrameProgress::ReturnPage { partial, .. } = signals.io.start_frame_return(
+        signals.pending_frame_state(),
+        state,
+        None,
+        false,
+        None,
+        &mut memory,
+    ) else {
+        panic!("wait for the last eight bytes")
+    };
+    assert_eq!(partial.frame.frames, 1);
+    assert_eq!(partial.state.pc, saved.pc);
+    assert_eq!(partial.state.sp, saved.sp);
+    assert_eq!(partial.frame.alt_stack, AltStack::default());
+    memory.memory.write(0x1fff0, &[0xff; 16]).unwrap();
+    memory.calls.borrow_mut().clear();
+    memory.wait.finish();
+    let Some(FrameProgress::Complete(done)) = signals.io.resume_frame(&mut memory) else {
+        panic!("resume only the tail")
+    };
+    assert_eq!(done.frame.frames, 0);
+    assert_eq!(done.frame.alt_stack, stack);
+    assert_eq!(&*memory.calls.borrow(), &[0x20000]);
+}

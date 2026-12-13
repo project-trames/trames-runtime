@@ -264,7 +264,7 @@ impl<F: Clone> VectorRestore<F> {
     ) -> Result<(), Failure<F>> {
         self.resume_with(state, true, read)
     }
-    fn resume_with(
+    pub(super) fn resume_with(
         &mut self,
         state: &mut Aarch64State,
         retain: bool,
@@ -486,29 +486,6 @@ impl<F: Clone> VectorRestore<F> {
                 Phase::Done => return Ok(()),
             }
         }
-    }
-}
-
-#[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
-pub(super) type Floating = VectorRestore<trames_memory::PageFault>;
-#[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
-impl Floating {
-    pub fn progress(
-        &mut self,
-        state: &mut Aarch64State,
-        memory: &impl trames_memory::CpuMemory,
-    ) -> Result<(), crate::user_copy::CopyError> {
-        use crate::user_copy::CopyError;
-        self.resume_with(state, memory.async_faults_possible(), |address, bytes| {
-            memory.read(address, bytes).map_err(|error| match error {
-                trames_memory::MemoryError::Pending(fault) => Failure::Page(fault),
-                _ => Failure::Error(14),
-            })
-        })
-        .map_err(|error| match error {
-            Failure::Page(fault) => CopyError::Page(fault),
-            Failure::Error(errno) => CopyError::Error(crate::files::Errno(errno)),
-        })
     }
 }
 

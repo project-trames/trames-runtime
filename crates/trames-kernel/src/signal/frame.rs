@@ -172,62 +172,30 @@ impl FrameState {
         config: SmeConfig,
         sme2: bool,
     ) -> Result<Option<Box<SmeState>>, Errno> {
-        let address = state.sp;
-        Self::restore_scalar(self, state, memory, address)?;
-        let registers = self.restore_floating(state, memory, address, Some(config), sme2)?;
-        self.restore_stack(state, memory, address)?;
-        Ok(registers.flatten())
+        self.restore_with(state, memory, Some(config), sme2)
     }
     pub fn restore(
         &mut self,
         state: &mut Aarch64State,
         memory: &impl CpuMemory,
     ) -> Result<(), Errno> {
-        let address = state.sp;
-        Self::restore_scalar(self, state, memory, address)?;
-        self.restore_floating(state, memory, address, None, false)?;
-        self.restore_stack(state, memory, address)
+        self.restore_with(state, memory, None, false).map(drop)
     }
-    fn restore_scalar(
+    fn restore_with(
         &mut self,
         state: &mut Aarch64State,
         memory: &impl CpuMemory,
-        address: u64,
-    ) -> Result<(), Errno> {
-        super::return_gprs::Gprs::new(address)
-            .progress(self, state, None, memory)
-            .map_err(|error| match error {
-                crate::user_copy::CopyError::Page(_) => Errno(14),
-                crate::user_copy::CopyError::Error(error) => error,
-            })
-    }
-    fn restore_floating(
-        &mut self,
-        state: &mut Aarch64State,
-        memory: &impl CpuMemory,
-        address: u64,
         config: Option<SmeConfig>,
         sme2: bool,
-    ) -> Result<Option<Option<Box<SmeState>>>, Errno> {
-        let mut floating = super::return_fp::Floating::new(address, config, sme2, None);
-        floating
-            .progress(state, memory)
-            .map_err(|error| match error {
-                crate::user_copy::CopyError::Page(_) => Errno(14),
-                crate::user_copy::CopyError::Error(error) => error,
+    ) -> Result<Option<Box<SmeState>>, Errno> {
+        let mut restore = aarch64::Restore::new(state.sp, config, sme2, None);
+        restore
+            .progress(self, state, None, memory)
+            .map_err(|e| match e {
+                crate::user_access::Failure::Page(_) => Errno(14),
+                crate::user_access::Failure::Error(errno) => Errno(errno),
             })?;
-        Ok(floating.take_result())
-    }
-    pub(super) fn restore_stack(
-        &mut self,
-        state: &Aarch64State,
-        memory: &impl CpuMemory,
-        address: u64,
-    ) -> Result<(), Errno> {
-        let saved_alt = AltStack::read(memory, address + 144)?;
-        let _ = self.alt_stack.exchange(state.sp, Some(saved_alt));
-        self.frames = self.frames.saturating_sub(1);
-        Ok(())
+        Ok(restore.take_result().flatten())
     }
 }
 

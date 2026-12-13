@@ -79,31 +79,3 @@ impl Gprs {
         }
     }
 }
-
-#[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
-impl Gprs {
-    pub fn progress(
-        &mut self,
-        frame: &mut super::FrameState,
-        state: &mut Aarch64State,
-        task: Option<&super::IoTask>,
-        memory: &impl trames_memory::CpuMemory,
-    ) -> Result<(), crate::user_copy::CopyError> {
-        use crate::user_copy::CopyError;
-        self.resume(
-            frame,
-            state,
-            |at| memory.read_array::<8>(at),
-            |mask| {
-                if let Some(task) = task {
-                    task.context.lock().unwrap().mask = mask;
-                    task.publish_mask(mask);
-                }
-            },
-        )
-        .map_err(|e| match e {
-            trames_memory::MemoryError::Pending(fault) => CopyError::Page(fault),
-            _ => CopyError::Error(crate::files::Errno(14)),
-        })
-    }
-}

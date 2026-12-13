@@ -53,6 +53,7 @@ pub use frame_state::FrameState;
 pub use x86_64::PreparedFrame;
 #[cfg(feature = "hosted")]
 mod frame_entry;
+mod return_arm;
 mod return_fp;
 mod return_gprs;
 #[cfg(all(feature = "hosted", test, not(feature = "guest-amd64")))]

@@ -190,7 +190,7 @@ fn transaction() -> Result<(), u32> {
 fn arm_signal_frame() -> Result<(), u32> {
     use trames_execution::{Aarch64State, Registers, SmeConfig, SmeState};
     use trames_kernel::{
-        signal::{aarch64::Gprs, Action, ActionTable, AltStack, Info, Sighand, SignalFrame},
+        signal::{aarch64::Restore, Action, ActionTable, AltStack, Info, Sighand, SignalFrame},
         user_access::Failure,
     };
     let mut frame = SignalFrame {
@@ -243,16 +243,17 @@ fn arm_signal_frame() -> Result<(), u32> {
     if state.pc != 0x5010 || state.tpidr2_el0 != 0 {
         return Err(36);
     }
-    let mut ret = Gprs::new(sp as u64);
+    let mut restore = Restore::<u32>::new(sp as u64, Some(SmeConfig::default()), true, None);
     let mut published = 0;
-    let first = ret.resume(
+    let first = restore.resume(
         &mut frame,
         &mut state,
-        |at| {
+        |at, data| {
             if at == sp as u64 + 328 {
                 return Err(Failure::Page(7));
             }
-            Ok(mem[at as usize..][..8].try_into().unwrap())
+            data.copy_from_slice(&mem[at as usize..][..data.len()]);
+            Ok(())
         },
         |mask| published = mask,
     );
@@ -260,34 +261,24 @@ fn arm_signal_frame() -> Result<(), u32> {
         return Err(37);
     }
     mem[sp + 320] = 0;
-    ret.resume(
+    let paused = restore.resume(
         &mut frame,
         &mut state,
-        |at| {
+        |at, data| {
             if at < sp as u64 + 328 {
-                return Err(Failure::<u32>::Error(14));
+                return Err(Failure::Error(14));
             }
-            Ok(mem[at as usize..][..8].try_into().unwrap())
+            if at == 0x2000 {
+                return Err(Failure::Page(8));
+            }
+            data.copy_from_slice(&mem[at as usize..][..data.len()]);
+            Ok(())
         },
         |_| published = 0,
-    )
-    .map_err(|_| 38u32)?;
+    );
     if state.pc != 0x4010 || state.sp != 0x3000 || published != 32 || state.x(1) != 117 {
         return Err(39);
     }
-    let mut restore = trames_kernel::signal::aarch64::VectorRestore::<u32>::new(
-        sp as u64,
-        Some(SmeConfig::default()),
-        true,
-        None,
-    );
-    let paused = restore.resume(&mut state, |at, data| {
-        if at == 0x2000 {
-            return Err(Failure::Page(8));
-        }
-        data.copy_from_slice(&mem[at as usize..][..data.len()]);
-        Ok(())
-    });
     if paused != Err(Failure::Page(8)) || state.tpidr2_el0 != 31 {
         return Err(40);
     }
@@ -296,15 +287,42 @@ fn arm_signal_frame() -> Result<(), u32> {
         return Err(42);
     }
     mem[0x1fa0] = 0;
-    restore
-        .resume(&mut state, |at, data| {
+    let stack_at = sp as u64 + 144;
+    let paused = restore.resume(
+        &mut frame,
+        &mut state,
+        |at, data| {
+            if at == stack_at {
+                return Err(Failure::Page(9));
+            }
             if at < 0x2000 {
                 return Err(Failure::Error(14));
             }
             data.copy_from_slice(&mem[at as usize..][..data.len()]);
             Ok(())
-        })
-        .map_err(|_| 43u32)?;
+        },
+        |_| published = 0,
+    );
+    if paused != Err(Failure::Page(9)) || frame.frames != 1 {
+        return Err(43);
+    }
+    restore
+        .resume(
+            &mut frame,
+            &mut state,
+            |at, data| {
+                if at != stack_at || data.len() != 24 {
+                    return Err(Failure::Error(14));
+                }
+                data.copy_from_slice(&mem[at as usize..][..data.len()]);
+                Ok(())
+            },
+            |_| published = 0,
+        )
+        .map_err(|_| 92u32)?;
+    if frame.frames != 0 || published != 32 || state.sp != 0x3000 {
+        return Err(93);
+    }
     let restored = restore.take_result().flatten().ok_or(44u32)?;
     if restored.svcr != 3 || restored.za != regs.za || restored.zt != regs.zt {
         return Err(45);

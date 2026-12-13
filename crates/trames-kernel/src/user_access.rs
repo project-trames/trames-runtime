@@ -49,8 +49,16 @@ impl Cursor {
         address: u64,
         bytes: &mut [u8],
     ) -> Result<(), Failure<M::Fault>> {
+        self.load_with(address, bytes, |at, part| memory.load(at, part))
+    }
+    pub(crate) fn load_with<F>(
+        &mut self,
+        address: u64,
+        bytes: &mut [u8],
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<(), Failure<F>> {
         self.transfer(address, bytes.len(), |at, range| {
-            memory.load(at, &mut bytes[range])
+            read(at, &mut bytes[range])
         })
     }
     pub(crate) fn store<M: UserMemory>(
