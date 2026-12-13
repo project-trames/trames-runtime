@@ -67,42 +67,7 @@ impl Record {
     }
 }
 
-/// A single registration lives inline. Additional registrations share a
-/// flat buffer, so neither delivery nor cancellation recurses on the stack.
-#[derive(Default)]
-pub enum Batch<T> {
-    #[default]
-    Empty,
-    One(T),
-    Many(alloc::vec::Vec<T>),
-}
-impl<T> Batch<T> {
-    pub fn append(&mut self, item: T) {
-        match self {
-            Self::Empty => *self = Self::One(item),
-            Self::One(_) => {
-                let Self::One(first) = core::mem::take(self) else {
-                    unreachable!()
-                };
-                *self = Self::Many(alloc::vec![first, item]);
-            }
-            Self::Many(all) => all.push(item),
-        }
-    }
-    pub fn take(&mut self) -> Option<Self> {
-        match core::mem::take(self) {
-            Self::Empty => None,
-            batch => Some(batch),
-        }
-    }
-    pub fn drain(self, mut apply: impl FnMut(T)) {
-        match self {
-            Self::Empty => (),
-            Self::One(first) => apply(first),
-            Self::Many(all) => all.into_iter().for_each(apply),
-        }
-    }
-}
+pub use crate::sync::batch::Batch;
 
 // Action order within a child's exit notice is retirement, then pidfd publication.
 type Actions<R, T> = (Option<R>, Option<(T, bool)>);

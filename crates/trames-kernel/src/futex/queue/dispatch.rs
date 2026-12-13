@@ -29,19 +29,24 @@ impl<P: Platform> Selection<P> {
         single: impl FnOnce(&P::Target, &Arc<Ticket<P>>) -> bool,
         mut batch: impl FnMut(&P::Target, &[Arc<Ticket<P>>]) -> Vec<Arc<Ticket<P>>>,
     ) -> (Effect, Vec<Arc<Ticket<P>>>) {
-        let Self { mut tickets, moved } = self;
+        let Self { tickets, moved } = self;
         let effect = Effect {
             woken: tickets.len() as u64,
             moved,
         };
-        if tickets.len() <= 1 {
-            if let Some((ticket, target)) = tickets.pop().and_then(Ticket::delivery) {
-                if !target.is_some_and(|target| single(&target, &ticket)) {
-                    tickets.push(ticket);
+        let mut tickets = match tickets {
+            Batch::Empty => return (effect, Vec::new()),
+            Batch::One(winner) => {
+                // Only an unaccepted winner needs storage for a later retry.
+                if let Some((ticket, target)) = winner.delivery() {
+                    if !target.is_some_and(|target| single(&target, &ticket)) {
+                        return (effect, alloc::vec![ticket]);
+                    }
                 }
+                return (effect, Vec::new());
             }
-            return (effect, tickets);
-        }
+            Batch::Many(all) => all,
+        };
 
         // The usual broadcast has one scheduler. Reuse the selection itself
         // for its batch, allocating groups only for additional destinations.

@@ -2,6 +2,7 @@
 //! Object-local exclusion and resumable waits. The caller owns scheduling.
 //! No worker, host event, clock or hardware exit is required by this module.
 use core::ops::DerefMut;
+pub mod batch;
 pub mod binding;
 pub mod guest;
 pub mod mutex;

@@ -842,11 +842,16 @@ fn futex_delivery() -> Result<(), u32> {
     ) else {
         return Err(103);
     };
+    let before = arena::remaining();
     let op = Call::<()>::new(98, [0x4000, black_box(133), 0, 0, 0x4004, 0x10001000]);
     let Ok(Ready::Queue(selected)) = op.legacy_queue(&table, &mut Words, 2) else {
         return Err(104);
     };
-    if !wait.woken() || selected.tickets.len() != 1 || !table.is_empty() {
+    if !wait.woken()
+        || selected.tickets.len() != 1
+        || !table.is_empty()
+        || arena::remaining() != before
+    {
         return Err(105);
     }
     // One synthetic PI word for a contended lock and ownership transfer.
@@ -942,10 +947,16 @@ fn futex_delivery() -> Result<(), u32> {
     let Ok(Ready::Wait(wait, None)) = pi(2, 134) else {
         return Err(106);
     };
+    let before = arena::remaining();
     let Ok(Ready::Queue(winners)) = pi(1, 135) else {
         return Err(107);
     };
-    if !wait.woken() || winners.tickets.len() != 1 || owner.0 != 0x8000_0002 || !table.is_empty() {
+    if !wait.woken()
+        || winners.tickets.len() != 1
+        || owner.0 != 0x8000_0002
+        || !table.is_empty()
+        || arena::remaining() != before
+    {
         return Err(108);
     }
     Ok(())

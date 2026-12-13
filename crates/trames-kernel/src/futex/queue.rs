@@ -3,6 +3,7 @@
 //! primitives, a scheduler target and access to the original guest memory.
 //! No scheduler callback runs under a futex bucket or ticket lock.
 use super::{Decision, State};
+use crate::sync::batch::Batch;
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
@@ -210,13 +211,13 @@ impl<P: Platform> Ticket<P> {
 /// after the bucket guards have been released.
 #[must_use]
 pub struct Selection<P: Platform> {
-    pub tickets: Vec<Arc<Ticket<P>>>,
+    pub tickets: Batch<Arc<Ticket<P>>>,
     pub moved: u64,
 }
 impl<P: Platform> Default for Selection<P> {
     fn default() -> Self {
         Self {
-            tickets: Vec::new(),
+            tickets: Batch::Empty,
             moved: 0,
         }
     }
@@ -362,7 +363,12 @@ impl<P: Platform> Table<P> {
             table: self.clone(),
         }))
     }
-    fn has_pi(queues: &Queues<P>, key: Key) -> bool {
+    fn has_pi(&self, queues: &Queues<P>, key: Key) -> bool {
+        // We hold the shard. Insertion sets its bit and robust cleanup
+        // clears it under this same guard. A stale set bit only costs a scan.
+        if self.pi_shards.load(Ordering::Relaxed) & (1 << shard(key)) == 0 {
+            return false;
+        }
         queues.get(&key).is_some_and(|q| {
             q.iter()
                 .any(|t| t.pi_tid != 0 && t.state() == State::Waiting)
@@ -374,18 +380,32 @@ impl<P: Platform> Table<P> {
         key: Key,
         mut count: u32,
         bits: Option<u32>,
-        out: &mut Vec<Arc<Ticket<P>>>,
+        out: &mut Batch<Arc<Ticket<P>>>,
     ) {
+        if count == 0 {
+            return;
+        }
         if let Some(queue) = queues.get_mut(&key) {
-            queue.retain(|ticket| {
-                if count != 0 && bits.is_none_or(|mask| ticket.bits & mask != 0) && ticket.wake() {
-                    count -= 1;
-                    out.push(ticket.clone());
-                    false
-                } else {
-                    true
+            let claim = |ticket: &Arc<Ticket<P>>| {
+                bits.is_none_or(|mask| ticket.bits & mask != 0) && ticket.wake()
+            };
+            if count == 1 {
+                // The common wake can take the head directly. Bitset misses
+                // and cancelled or already selected waitv members stay put.
+                if let Some(index) = queue.iter().position(claim) {
+                    out.append(queue.remove(index).unwrap());
                 }
-            });
+            } else {
+                queue.retain(|ticket| {
+                    if count != 0 && claim(ticket) {
+                        count -= 1;
+                        out.append(ticket.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             if queue.is_empty() {
                 queues.remove(&key);
             }
@@ -404,7 +424,7 @@ impl<P: Platform> Table<P> {
         let mut result = Selection::default();
         if count != 0 {
             let mut queues = self.queues[shard(key)].guard();
-            if ordinary && Self::has_pi(&queues, key) {
+            if ordinary && self.has_pi(&queues, key) {
                 return Err(22);
             }
             Self::select(&mut queues, key, count, Some(bits), &mut result.tickets);
@@ -496,7 +516,7 @@ impl<P: Platform> Table<P> {
         tid: u32,
         mut reason: PiRelease<'_>,
     ) -> Result<Selection<P>, M::Error> {
-        let mut selected = Vec::new();
+        let mut selected = Batch::Empty;
         {
             let mut queues = self.queues[shard(key)].guard();
             let mut empty = VecDeque::new();
@@ -559,7 +579,7 @@ impl<P: Platform> Table<P> {
                     for pending in queue.iter() {
                         pending.pi_owner.store(ticket.pi_tid, Ordering::Relaxed);
                     }
-                    selected.push(ticket);
+                    selected.append(ticket);
                     break;
                 }
                 // Cancellation won after selecting the candidate. Transfer the
@@ -615,7 +635,7 @@ impl<P: Platform> Table<P> {
         self.with_pair(first, second, |a, b| {
             // WAKE_OP applies the guest update before checking for PI waiters.
             let comparison = update()?;
-            if Self::has_pi(a, first) || Self::has_pi(b.as_deref().unwrap_or(a), second) {
+            if self.has_pi(a, first) || self.has_pi(b.as_deref().unwrap_or(a), second) {
                 return Err(errno(22));
             }
             let mut result = Selection::default();
@@ -639,7 +659,7 @@ impl<P: Platform> Table<P> {
         errno: impl FnOnce(u32) -> E,
     ) -> Result<Selection<P>, E> {
         self.with_pair(old, new, |from, to| {
-            if Self::has_pi(from, old) || Self::has_pi(to.as_deref().unwrap_or(from), new) {
+            if self.has_pi(from, old) || self.has_pi(to.as_deref().unwrap_or(from), new) {
                 return Err(errno(22));
             }
             // Even an empty queue must perform CMP_REQUEUE's comparison.

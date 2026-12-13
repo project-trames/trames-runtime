@@ -74,7 +74,9 @@ fn waitv_routes_a_requeued_member_once_to_the_latest_target() {
     wait.ticket.bind(Arc::downgrade(&target));
     let moved = table.requeue(B, C, 0, 1, || Ok(()), |n| n).unwrap();
     assert_eq!(moved.moved, 1);
-    let winner = table.wake_regular(C, 1, 1).unwrap().tickets.pop().unwrap();
+    let Batch::One(winner) = table.wake_regular(C, 1, 1).unwrap().tickets else {
+        panic!("one inline waitv winner")
+    };
     let (ticket, destination) = winner.delivery().unwrap();
     assert!(Arc::ptr_eq(&ticket, &wait.ticket));
     assert!(Arc::ptr_eq(&target, &destination.unwrap()));
@@ -147,6 +149,70 @@ impl Words for Word {
     fn key(&self, _: u64, _: u64) -> Result<Key, u32> {
         Ok(A)
     }
+}
+
+#[test]
+fn one_wake_skips_expired_and_masked_waiters_and_keeps_rejected_delivery() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let target = Arc::new(7);
+    let add = |pid, bits| {
+        table
+            .wait_target(A, pid, bits, Some(Arc::downgrade(&target)), || {
+                Ok::<_, u32>(())
+            })
+            .unwrap()
+    };
+    let expired = add(1, 1);
+    assert!(expired.timeout());
+    let masked = add(2, 2);
+    let first = add(3, 1);
+    let last = add(4, 1);
+    let selection = table.wake_regular(A, 1, 1).unwrap();
+    assert!(matches!(selection.tickets, Batch::One(_)));
+    let (effect, rejected) = selection.dispatch(
+        |dest, ticket| {
+            assert_eq!((*dest, ticket.pid), (7, 3));
+            assert!(!table.is_empty());
+            false
+        },
+        |_, _| unreachable!(),
+    );
+    assert_eq!(effect.total(), 1);
+    assert_eq!(rejected.len(), 1);
+    assert!(Arc::ptr_eq(&rejected[0], &first.ticket));
+    assert!(first.woken() && !masked.woken() && !last.woken());
+    let next = table.wake_regular(A, 1, 3).unwrap();
+    assert_eq!(next.tickets[0].pid, 2);
+    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets[0].pid, 4);
+    drop(expired);
+    assert!(table.is_empty());
+}
+
+#[test]
+fn pi_hint_does_not_reject_an_unrelated_key_in_the_same_bucket() {
+    let table: Arc<Table<Local>> = Arc::default();
+    assert_eq!(shard(A), shard(C));
+    let mut word = Word {
+        value: 1,
+        ..Default::default()
+    };
+    let pi = table
+        .pi_lock(A, &mut word, A.2, 2, 2, None, false)
+        .unwrap()
+        .unwrap();
+    let other = table
+        .wait_target(C, 3, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    assert!(matches!(table.wake_regular(A, 1, 1), Err(22)));
+    assert_eq!(table.wake_regular(C, 1, 1).unwrap().tickets[0].pid, 3);
+    assert!(other.woken() && !pi.woken());
+    assert!(pi.timeout());
+    drop(pi);
+    let first = table
+        .wait_target(A, 4, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets[0].pid, 4);
+    assert!(first.woken() && table.is_empty());
 }
 
 #[test]
