@@ -492,6 +492,51 @@ mod tests {
         }
     }
     #[test]
+    fn owned_expired_partial_receive_parks_on_length_copy_and_never_consumes_more() {
+        for failed in [false, true] {
+            let (vfs, tx, fd, rx) = tcp_pair();
+            let direct = DirectSyscalls::new(vfs.direct_descriptors())
+                .with_resources(vfs.descriptor_factory());
+            let target: Arc<dyn IoWake> = Arc::new(Target);
+            let mut m = memory();
+            m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.unmap(0x3000, PAGE_SIZE).unwrap();
+            let page = crate::direct::file::copyout_tests::install(&mut m, 0x3000);
+            let header = 0x3000 - 56 - 2;
+            m.write_array(header, [0u8; 56]).unwrap();
+            m.write_array(header + 16, 0x1300_u64.to_le_bytes())
+                .unwrap();
+            m.write_array(header + 24, 1u64.to_le_bytes()).unwrap();
+            m.write_array(0x1308, 6u64.to_le_bytes()).unwrap();
+            rx.set_io_timeout(true, Some(Duration::ZERO));
+            tx.send(b"WXYZ", 0, None).unwrap();
+            let args = [fd as u64, header, 1, 0, 0, 0];
+            let wait = match direct
+                .start_owned_socket_control(243, args, &mut m, 1, &Arc::downgrade(&target))
+                .unwrap()
+            {
+                IoAttempt::Blocked(wait) => wait,
+                IoAttempt::Complete(result) => {
+                    panic!("partial msg_len lost its page wait: {result:?}")
+                }
+                _ => panic!("expected retained output page"),
+            };
+            assert_eq!(m.read_array::<4>(0x1400).unwrap(), *b"WXYZ");
+            m.write(0x2ffe, b"ZZ").unwrap();
+            tx.send(b"ef", 0, None).unwrap();
+            if failed {
+                m.unmap(0x3000, PAGE_SIZE).unwrap();
+            }
+            page.finish();
+            let IoAttempt::Complete(result) = direct.resume(wait, &mut m) else {
+                panic!("expected original partial receive");
+            };
+            assert_eq!(result, if failed { Err(Errno(14)) } else { Ok(1) });
+            assert_eq!(m.read_array::<2>(0x2ffe).unwrap(), *b"ZZ");
+            assert_eq!(rx.recv(2, 0).unwrap().data, b"ef");
+        }
+    }
+    #[test]
     fn partial_batch_length_copy_keeps_original_progress_through_page_wait_and_failure() {
         for prior in [false, true] {
             for failed in [false, true] {

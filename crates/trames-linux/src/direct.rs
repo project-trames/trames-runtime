@@ -3266,11 +3266,7 @@ fn poll_deadline(
 }
 
 fn socket_flags(number: u32, args: [u64; 6]) -> u32 {
-    match number {
-        206 | 207 | 243 | 269 => args[3] as u32,
-        211 | 212 => args[2] as u32,
-        _ => 0,
-    }
+    trames_net::SocketCall::new(number, &args).flags
 }
 fn byte_number(number: u32) -> u32 {
     match number {
@@ -3281,8 +3277,7 @@ fn byte_number(number: u32) -> u32 {
 }
 
 fn signals_pipe(number: u32, args: [u64; 6]) -> bool {
-    matches!(number, 64 | 66 | 287)
-        || matches!(number, 206 | 211 | 269) && socket_flags(number, args) & 0x4000 == 0
+    trames_net::SocketCall::new(number, &args).signals_pipe()
 }
 
 #[cfg(test)]

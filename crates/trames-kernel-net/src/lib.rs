@@ -15,10 +15,12 @@ mod control;
 mod progress;
 mod send;
 mod settings;
+mod wait;
 pub use control::*;
 pub use progress::*;
 pub use send::packet_control;
 pub use settings::*;
+pub use wait::SocketCall;
 
 type Result<T> = core::result::Result<T, NetError>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

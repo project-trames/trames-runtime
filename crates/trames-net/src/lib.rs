@@ -38,7 +38,7 @@ mod test_wait {
     }
 }
 pub use socket_quota::GUEST_SOCKET_LIMIT;
-pub use trames_kernel_net::batch;
+pub use trames_kernel_net::{batch, SocketCall};
 pub mod tun;
 pub use netdev::{Address as DeviceAddress, Device, DeviceKind, Ipv4Ingress, Route as DeviceRoute};
 mod virtualnet;

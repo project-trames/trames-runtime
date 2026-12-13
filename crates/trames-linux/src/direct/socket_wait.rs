@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted socket control lifetime across parking, epochs and owner fallback.
 use super::*;
+use trames_net::SocketCall;
 #[derive(Clone)]
 enum Control {
     Network(trames_vfs::SocketOperation),
@@ -212,28 +213,13 @@ impl RetainedSocket {
             .is_some_and(|message| message.pipe_signal())
     }
     pub fn events(&self) -> u16 {
-        if matches!(self.number, 64 | 66 | 203 | 206 | 211 | 269 | 287) {
-            4
-        } else if matches!(self.number, 207 | 212 | 243)
-            && socket_flags(self.number, self.args) & trames_net::MSG_OOB != 0
-        {
-            2
-        } else {
-            1
-        }
+        SocketCall::new(self.number, &self.args).events()
     }
     fn blocking(&self) -> bool {
-        if self.message.is_some() {
-            let Control::Network(socket) = &self.socket else {
-                unreachable!()
-            };
-            return socket.flags() & trames_vfs::O_NONBLOCK == 0
-                && socket_flags(self.number, self.args) & (0x40 | trames_net::MSG_ERRQUEUE) == 0;
-        }
         match &self.socket {
             Control::Network(socket) => {
                 socket.flags() & trames_vfs::O_NONBLOCK == 0
-                    && (self.number != 203 || socket.info().is_some_and(|info| info.kind == 1))
+                    && (self.number != 203 || socket.is_stream())
             }
             Control::Unix { socket, .. } => {
                 socket.flags() & trames_vfs::O_NONBLOCK == 0
@@ -484,7 +470,7 @@ impl RetainedSocket {
                 // autobind exhaustion is a terminal EAGAIN, not EINPROGRESS.
                 if self.number == 203
                     && matches!(result, Err(Errno(11 | 115)))
-                    && socket.info().is_some_and(|info| info.kind == 1)
+                    && socket.is_stream()
                 {
                     self.connecting = true;
                 }
@@ -558,12 +544,12 @@ impl RetainedSocket {
         }
     }
     fn waits(&self, result: &Result<u64, Errno>) -> bool {
-        !self.path_error()
-            && (matches!(self.number, 202 | 203 | 242) || self.message.is_some())
-            && self.blocking()
-            && (matches!(result, Err(Errno(11)))
-                || self.number == 203 && matches!(result, Err(Errno(115))))
-            && !self.deadline.is_some_and(|d| Instant::now() >= d)
+        SocketCall::new(self.number, &self.args).waits(
+            result.as_ref().err().map(|e| e.0),
+            self.message.is_some(),
+            || !self.path_error() && self.blocking(),
+            || self.deadline.is_some_and(|d| Instant::now() >= d),
+        )
     }
     fn finish(&self, result: Result<u64, Errno>) -> Result<u64, Errno> {
         if self.connecting && result == Err(Errno(11)) {
@@ -601,7 +587,7 @@ impl DirectSyscalls {
             )
         };
         let deadline = socket
-            .io_timeout(matches!(number, 63 | 65))
+            .io_timeout(SocketCall::new(number, &args).receive_timeout())
             .and_then(|d| Instant::now().checked_add(d));
         Some(self.start_retained_socket(
             RetainedSocket {
@@ -648,7 +634,7 @@ impl DirectSyscalls {
                 )?))
             };
             let deadline = socket
-                .io_timeout(number == 286)
+                .io_timeout(SocketCall::new(number, &args).receive_timeout())
                 .and_then(|duration| Instant::now().checked_add(duration));
             Ok(RetainedSocket {
                 socket: Control::Network(socket),
@@ -669,6 +655,25 @@ impl DirectSyscalls {
                 }),
             })
         })())
+    }
+    /// When a timeout or live flag ends a wait, the partial result may
+    /// still need to copy msg_len or the remaining timeout. This is the
+    /// same page continuation for initial, rearmed and owner attempts.
+    fn finish_socket_attempt(
+        &self,
+        call: RetainedSocket,
+        mut result: Result<u64, Errno>,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        if result == Err(Errno(11)) {
+            result = call.interrupted(memory).unwrap_or(result);
+            if let Some(fault) = call.take_fault() {
+                return self.park_socket_page(call, fault, pid, target);
+            }
+        }
+        self.finish_socket(call, result)
     }
     fn finish_socket(&self, call: RetainedSocket, result: Result<u64, Errno>) -> IoAttempt {
         let mut result = call.finish(result);
@@ -736,10 +741,10 @@ impl DirectSyscalls {
             };
             let deadline = match &socket {
                 Control::Network(socket) => socket
-                    .io_timeout(matches!(number, 202 | 242 | 207 | 212 | 243))
+                    .io_timeout(SocketCall::new(number, &args).receive_timeout())
                     .and_then(|d| Instant::now().checked_add(d)),
                 Control::Unix { socket, .. } => socket
-                    .io_timeout(matches!(number, 202 | 242 | 207 | 212 | 243))
+                    .io_timeout(SocketCall::new(number, &args).receive_timeout())
                     .and_then(|d| Instant::now().checked_add(d)),
             };
             let message = match &socket {
@@ -835,15 +840,7 @@ impl DirectSyscalls {
             return IoAttempt::SocketCheckpoint(call);
         }
         if !call.waits(&result) {
-            let result = if result == Err(Errno(11)) {
-                call.interrupted(memory).unwrap_or(result)
-            } else {
-                result
-            };
-            if let Some(fault) = call.take_fault() {
-                return self.park_socket_page(call, fault, pid, target);
-            }
-            return self.finish_socket(call, result);
+            return self.finish_socket_attempt(call, result, memory, pid, target);
         }
         let mut pending = self.socket_wait(call, pid, target);
         match self.arm_socket(&mut pending) {
@@ -941,20 +938,13 @@ impl DirectSyscalls {
         } else if call.waits(&result) {
             IoAttempt::Blocked(pending)
         } else {
-            let result = if result == Err(Errno(11)) {
-                call.interrupted(memory).unwrap_or(result)
-            } else {
-                result
-            };
-            if let Some(fault) = call.take_fault() {
-                return self.park_socket_page(
-                    pending.retained_socket.take().unwrap(),
-                    fault,
-                    pending.signal.pid,
-                    &pending.target,
-                );
-            }
-            self.finish_socket(pending.retained_socket.take().unwrap(), result)
+            self.finish_socket_attempt(
+                pending.retained_socket.take().unwrap(),
+                result,
+                memory,
+                pending.signal.pid,
+                &pending.target,
+            )
         }
     }
     pub fn start_owned_socket_control(
@@ -1036,12 +1026,7 @@ impl DirectSyscalls {
             return self.park_socket_page(call, fault, pid, target);
         }
         if !call.waits(&result) {
-            let result = if result == Err(Errno(11)) {
-                call.interrupted(memory).unwrap_or(result)
-            } else {
-                result
-            };
-            return self.finish_socket(call, result);
+            return self.finish_socket_attempt(call, result, memory, pid, target);
         }
         if matches!(call.socket, Control::Unix { .. }) {
             return self.start_retained_socket(call, memory, pid, target);
