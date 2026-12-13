@@ -2,7 +2,11 @@
 //! Original parent/child wait relationships, independent of CPU custody.
 //! Waiters serialize only against siblings and event consumers of this parent.
 pub use crate::lifecycle::wait::{ExitSignal, Wait};
-use crate::lifecycle::{members::Members, wait::Record};
+use crate::lifecycle::{
+    members::Members,
+    wait::{output::Output, Record},
+};
+use crate::user_access::{Failure, View};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, Weak,
@@ -614,6 +618,23 @@ impl Children {
         group: u32,
         memory: &mut impl CpuMemory,
     ) -> Result<Option<u64>, Errno> {
+        let Some(mut output) = self.select_output(request, namespace, group) else {
+            return Ok(None);
+        };
+        output
+            .synchronous(&mut View(memory))
+            .map(Some)
+            .map_err(|failure| match failure {
+                Failure::Error(errno) => Errno(errno),
+                Failure::Page(_) => Errno(14),
+            })
+    }
+    fn select_output(
+        self: &Arc<Self>,
+        request: Wait,
+        namespace: &PidNamespace,
+        group: u32,
+    ) -> Option<Output> {
         let mut entries = self.entries.lock().unwrap();
         entries.prune();
         let mut found = false;
@@ -628,17 +649,14 @@ impl Children {
             let Some(event) = request.select(&mut state.record) else {
                 continue;
             };
-            let status = event.status;
             let local = namespace.local(state.record.id);
-            // Only waitid with a siginfo destination observes the UID.
-            let siginfo = (request.number == 95 && request.args[2] != 0)
-                .then(|| (request.args[2], state.credentials.read().uid));
-            let mut usage = state.exit_usage;
-            let usage_pointer = if request.number == 260 {
-                request.args[3]
+            let uid = if request.number == 95 && request.args[2] != 0 {
+                state.credentials.read().uid
             } else {
-                request.args[4]
+                0
             };
+            let mut usage = state.exit_usage;
+            let usage_pointer = request.usage_pointer();
             let live_usage = (!state.record.exited && usage_pointer != 0)
                 .then(|| (state.group_usage.upgrade(), state.children_usage.upgrade()));
             let mut cleanup = None;
@@ -675,38 +693,13 @@ impl Children {
                     usage.include(children.usage());
                 }
             }
-            let a = request.args;
-            if request.number == 260 {
-                if a[1] != 0 {
-                    memory
-                        .write_array(a[1], status.to_le_bytes())
-                        .map_err(|_| Errno(14))?;
-                }
-                if a[3] != 0 {
-                    usage.write(memory, a[3])?;
-                }
-            } else {
-                // Linux waitid copies rusage before siginfo. A copyout error
-                // does not undo an already consumed event (except WNOWAIT).
-                if a[4] != 0 {
-                    usage.write(memory, a[4])?;
-                }
-                if let Some((destination, uid)) = siginfo {
-                    call::write_info(memory, destination, event.siginfo(local, uid))?;
-                }
-            }
-            return Ok(Some(if request.number == 260 {
-                local as u64
-            } else {
-                0
-            }));
+            return Some(Output::selected(request, event, local, uid, usage));
         }
         drop(entries);
-        let result = request.unavailable(found);
-        if request.number == 95 && result != Ok(None) {
-            call::write_info(memory, request.args[2], [0; 6])?;
-        }
-        result.map_err(Errno)
+        request
+            .unavailable(found)
+            .transpose()
+            .map(|result| Output::empty(request.number, request.args, result))
     }
 }
 

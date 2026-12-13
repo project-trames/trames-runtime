@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The original selected/reaped child and captured ABI outputs are one wait.
 use super::*;
-use crate::user_copy::Output;
-use trames_memory::{MemoryError, PageFault, ADDRESS_LIMIT};
+use trames_memory::PageFault;
 
 pub struct WaitCall {
     pub number: u32,
     pub args: [u64; 6],
     request: Result<Wait, Errno>,
-    result: Option<Result<u64, Errno>>,
-    output: Output,
+    output: Option<Output>,
     fault: Option<PageFault>,
-    done: bool,
     binding: Option<(Arc<Children>, PidNamespace, u32)>,
 }
 impl WaitCall {
@@ -36,15 +33,13 @@ impl WaitCall {
             number,
             args,
             request,
-            result: None,
-            output: Default::default(),
+            output: None,
             fault: None,
-            done: false,
             binding: None,
         }
     }
     pub fn interruptible(&self) -> bool {
-        self.result.is_none()
+        self.output.is_none()
     }
     pub fn fault(&self) -> Option<PageFault> {
         self.fault.clone()
@@ -65,7 +60,7 @@ impl WaitCall {
             .map_or((family, namespace, group), |(family, namespace, group)| {
                 (family, namespace, *group)
             });
-        self.result.is_some()
+        self.output.is_some()
             || self
                 .request
                 .map_or(true, |request| family.ready(request, namespace, group))
@@ -77,86 +72,33 @@ impl WaitCall {
         group: u32,
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        if self.done {
-            return self.result;
-        }
-        let (family, namespace, group) = self
-            .binding
-            .get_or_insert_with(|| (family.clone(), namespace.clone(), group));
-        if self.result.is_none() {
-            let result = match self.request {
-                Ok(request) => family.wait(request, namespace, *group, &mut self.output),
-                Err(error) => {
-                    if self.number == 95 {
-                        if let Err(error) = write_info(&mut self.output, self.args[2], [0; 6]) {
-                            self.result = Some(Err(error));
-                        }
-                    }
-                    Err(error)
-                }
-            };
-            if self.result.is_none() {
-                self.result = match result {
-                    Ok(None) => return None,
-                    Ok(Some(value)) => Some(Ok(value)),
-                    Err(error) => Some(Err(error)),
-                };
-            }
+        if self.output.is_none() {
+            let (family, namespace, group) = self
+                .binding
+                .get_or_insert_with(|| (family.clone(), namespace.clone(), group));
+            self.output = Some(match self.request {
+                Ok(request) => family.select_output(request, namespace, *group)?,
+                Err(error) => Output::empty(self.number, self.args, Err(error.0)),
+            });
         }
         self.copy(memory)
     }
     pub fn interrupt(&mut self, memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
-        if self.done {
-            return self.result;
-        }
-        if self.result.is_none() {
-            self.result = Some(Err(Errno(4)));
-            if self.number == 95 {
-                if let Err(error) = write_info(&mut self.output, self.args[2], [0; 6]) {
-                    self.result = Some(Err(error));
-                }
-            }
+        if self.output.is_none() {
+            self.output = Some(Output::empty(self.number, self.args, Err(4)));
         }
         self.copy(memory)
     }
     fn copy(&mut self, memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
         self.fault = None;
-        match self.output.progress(memory) {
-            Err(MemoryError::Pending(fault)) => {
+        let output = self.output.as_mut().expect("selected wait outcome");
+        Some(match output.progress(&mut View(memory)) {
+            Ok(value) => Ok(value),
+            Err(Failure::Page(fault)) => {
                 self.fault = Some(fault);
                 return None;
             }
-            Err(_) => self.result = Some(Err(Errno(14))),
-            Ok(()) => {}
-        }
-        self.done = true;
-        self.result
+            Err(Failure::Error(errno)) => Err(Errno(errno)),
+        })
     }
-}
-/// waitid updates six AArch64 siginfo fields; padding and the remaining union
-/// are untouched. Its range check does not fault in or preflight guest pages.
-pub(super) fn write_info(
-    memory: &mut impl CpuMemory,
-    address: u64,
-    words: [u32; 6],
-) -> Result<(), Errno> {
-    if address == 0 {
-        return Ok(());
-    }
-    let untagged = address & 0x00ff_ffff_ffff_ffff;
-    if untagged
-        .checked_add(128)
-        .is_none_or(|end| end > ADDRESS_LIMIT)
-    {
-        return Err(Errno(14));
-    }
-    for (offset, word) in [0u64, 4, 8, 16, 20, 24].into_iter().zip(words) {
-        memory
-            .write_array(
-                address.checked_add(offset).ok_or(Errno(14))?,
-                word.to_le_bytes(),
-            )
-            .map_err(|_| Errno(14))?;
-    }
-    Ok(())
 }
