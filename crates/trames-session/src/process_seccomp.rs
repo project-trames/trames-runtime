@@ -4,18 +4,19 @@
 use super::*;
 use std::sync::Arc;
 
+use trames_kernel::seccomp::{
+    entry::{Accepted, Call, Entries},
+    Published, Verdict, Version,
+};
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::seccomp::{Filter, Instruction, ALLOW, ARCH, KILL_PROCESS, LOG};
-use trames_kernel::seccomp::{Published, Verdict, Version};
 
 /// Original per-task policy. Readers retain this allocation and dereference an
 /// immutable published version; installing a filter never locks syscall entry.
 #[derive(Clone)]
 pub(crate) struct Seccomp {
-    original: Arc<Policy>,
+    entries: Entries<Policy>,
     group: trames_shared::Custody<Vec<std::sync::Weak<Policy>>>,
-    captured: Option<(usize, Version)>,
-    entry_value: Option<Verdict>,
     #[cfg(all(test, trames_interpreter_conformance))]
     evaluations: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -53,17 +54,14 @@ impl Seccomp {
         });
         Self {
             group: trames_shared::Custody::new(vec![Arc::downgrade(&original)]),
-            original,
-            captured: None,
-            entry_value: None,
+            entries: Entries::new(original),
             #[cfg(all(test, trames_interpreter_conformance))]
             evaluations: Arc::default(),
         }
     }
     fn uncaptured(&self) -> Self {
         let mut current = self.clone();
-        current.captured = None;
-        current.entry_value = None;
+        current.entries.clear();
         current
     }
     /// Runtime::run rebinds its retained root to a fresh session directory.
@@ -74,26 +72,23 @@ impl Seccomp {
     ) -> (Self, Option<EntryDecision>) {
         let policy = self.uncaptured().fork();
         if let Some(entry) = &mut entry {
-            assert!(Arc::ptr_eq(&entry.policy, &self.original));
-            entry.policy = policy.original.clone();
+            assert!(entry.0.rebind(self.entries.owner(), policy.entries.owner()));
         }
         (policy, entry)
     }
     pub(super) fn restore_entry<C: crate::profile::Cpu>(&mut self, entry: &EntryDecision, cpu: &C) {
-        assert!(Arc::ptr_eq(&entry.policy, &self.original));
-        assert_eq!(
-            (entry.number, entry.pc, entry.args),
-            (
-                cpu.syscall_number() as u32,
-                cpu.program_counter(),
-                std::array::from_fn(|i| cpu.syscall_argument(i))
-            )
+        let call = Call {
+            number: cpu.syscall_number() as u32,
+            pc: cpu.program_counter(),
+            args: cpu.syscall_arguments(),
+        };
+        assert!(
+            self.entries.restore(&entry.0, call),
+            "original accepted syscall"
         );
-        self.capture_entry();
-        self.entry_value = Some(entry.verdict);
     }
     pub(super) fn bind(&self, task: &Arc<trames_kernel::signal::IoTask>, pid: u32) {
-        let binding = self.original.binding.get_or_init(|| Binding {
+        let binding = self.entries.owner().binding.get_or_init(|| Binding {
             task: Arc::downgrade(task),
             pid: std::sync::atomic::AtomicU32::new(pid),
         });
@@ -120,7 +115,7 @@ impl Seccomp {
         if threaded {
             self.group = parent.group.clone();
             members.retain(|p| p.strong_count() != 0);
-            members.push(Arc::downgrade(&self.original));
+            members.push(Arc::downgrade(self.entries.owner()));
         }
     }
     pub(super) fn birth_group(&self) -> trames_shared::Custody<Vec<std::sync::Weak<Policy>>> {
@@ -144,18 +139,13 @@ impl Seccomp {
     }
     /// One immutable policy per architectural entry. Unchanged entries perform
     /// one acquire load and no lock, allocation or filter-chain refcount update.
-    pub(crate) fn capture_entry(&mut self) {
-        self.entry_value = None;
-        let version = self.original.published.current();
-        let id = std::ptr::from_ref(version).addr();
-        if self.captured.as_ref().is_none_or(|(old, _)| *old != id) {
-            self.captured = Some((id, version.clone()));
-        }
+    #[cfg(all(test, trames_interpreter_conformance))]
+    fn capture_entry(&mut self) {
+        self.entries.capture();
     }
     pub(crate) fn begin_entry(&mut self, number: u32, pc: u64, args: [u64; 6]) {
-        self.capture_entry();
-        if self.mode() != 0 {
-            self.entry_value = Some(self.decide(self.version(), number, pc, args));
+        if self.entries.begin(Call { number, pc, args }) {
+            self.note_evaluation();
         }
     }
     pub(crate) fn denied_entry(
@@ -164,15 +154,12 @@ impl Seccomp {
         pc: u64,
         args: [u64; 6],
     ) -> Option<EntryDecision> {
-        self.entry_value
-            .filter(|value| !value.allowed())
-            .map(|_| self.entry_decision(number, pc, args))
+        self.entries
+            .denied(Call { number, pc, args }, || self.note_evaluation())
+            .map(EntryDecision)
     }
     fn version(&self) -> &Version {
-        if let Some((_, version)) = &self.captured {
-            return version;
-        }
-        self.original.published.current()
+        self.entries.version()
     }
     pub(super) fn fork(&self) -> Self {
         let child = Self::from_version(self.version().clone());
@@ -184,46 +171,36 @@ impl Seccomp {
         child
     }
     fn replace(&self, other: &Self) {
-        self.original.published.inherit(other.version());
+        self.entries.owner().published.inherit(other.version());
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn set_strict(&mut self) {
-        self.captured = None;
-        self.entry_value = None;
-        self.original.published.set_strict().unwrap();
+        self.entries.clear();
+        self.entries.owner().published.set_strict().unwrap();
     }
 }
 /// A single immutable BPF result, bound to its exact architectural entry and
 /// original policy. Accepted calls retain this decision across later installations.
-pub(crate) struct EntryDecision {
-    policy: Arc<Policy>,
-    number: u32,
-    pc: u64,
-    args: [u64; 6],
-    verdict: Verdict,
-}
+pub(crate) struct EntryDecision(Accepted<Policy>);
 impl core::ops::Deref for EntryDecision {
     type Target = Verdict;
     fn deref(&self) -> &Verdict {
-        &self.verdict
+        self.0.verdict()
     }
 }
+#[cfg(all(test, trames_interpreter_conformance))]
 impl EntryDecision {
-    #[cfg(all(test, trames_interpreter_conformance))]
     fn value_for(&self, policy: &Seccomp, number: u32, pc: u64, args: [u64; 6]) -> Option<u32> {
-        (self.number == number
-            && self.pc == pc
-            && self.args == args
-            && Arc::ptr_eq(&self.policy, &policy.original))
-        .then_some(self.verdict.raw())
+        self.0
+            .for_call(policy.entries.owner(), Call { number, pc, args })
+            .map(Verdict::raw)
     }
 }
 impl Seccomp {
     #[cfg(all(test, trames_interpreter_conformance))]
     fn push(&mut self, filter: Arc<Filter>) {
-        self.captured = None;
-        self.entry_value = None;
-        self.original.published.install(&filter).unwrap();
+        self.entries.clear();
+        self.entries.owner().published.install(&filter).unwrap();
     }
     pub fn allows(&self, number: u32, pc: u64, args: [u64; 6]) -> bool {
         self.verdict(number, pc, args).allowed()
@@ -239,13 +216,10 @@ impl Seccomp {
         self.version().ancestor_of(other.version())
     }
     pub(crate) fn entry_decision(&self, number: u32, pc: u64, args: [u64; 6]) -> EntryDecision {
-        EntryDecision {
-            policy: self.original.clone(),
-            number,
-            pc,
-            args,
-            verdict: self.verdict(number, pc, args),
-        }
+        EntryDecision(
+            self.entries
+                .accept(Call { number, pc, args }, || self.note_evaluation()),
+        )
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn evaluations(&self) -> u64 {
@@ -256,16 +230,13 @@ impl Seccomp {
         self.verdict(number, pc, args).raw()
     }
     fn verdict(&self, number: u32, pc: u64, args: [u64; 6]) -> Verdict {
-        // capture_entry owns the architectural entry. Internal helpers reuse
-        // its decision; a parked operation carries its accepted token separately.
-        self.entry_value
-            .unwrap_or_else(|| self.decide(self.version(), number, pc, args))
+        self.entries
+            .verdict(Call { number, pc, args }, || self.note_evaluation())
     }
-    fn decide(&self, version: &Version, number: u32, pc: u64, args: [u64; 6]) -> Verdict {
+    fn note_evaluation(&self) {
         #[cfg(all(test, trames_interpreter_conformance))]
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        version.evaluate(number, pc, args)
     }
 }
 pub(crate) use trames_kernel::seccomp::control::local_entry;
@@ -333,7 +304,7 @@ impl Install {
     fn commit(&mut self, members: &mut Vec<std::sync::Weak<Policy>>) -> Result<u64, Errno> {
         let result = self
             .change
-            .commit(&self.policy.original, members, |member| {
+            .commit(self.policy.entries.owner(), members, |member| {
                 let binding = member.binding.get().expect("live seccomp member");
                 self.namespace
                     .local(binding.pid.load(std::sync::atomic::Ordering::Relaxed))
@@ -343,7 +314,8 @@ impl Install {
         }
         if let Some(task) = self
             .policy
-            .original
+            .entries
+            .owner()
             .binding
             .get()
             .and_then(|b| b.task.upgrade())
@@ -366,7 +338,7 @@ impl Seccomp {
         match control::prepare(
             number,
             a,
-            &policy.original.published,
+            &policy.entries.owner().published,
             || credentials.caps.no_new_privs.get(),
             || credentials.has_local_cap(capabilities::SYS_ADMIN),
             |address, bytes| {
@@ -414,14 +386,13 @@ impl Seccomp {
             Err(mut install) => {
                 let group = install.policy.group.clone();
                 let result = install.commit(&mut group.borrow_mut());
-                self.captured = None;
-                self.entry_value = None;
+                self.entries.clear();
                 result
             }
         }
     }
     pub(crate) fn publish_status(&self, view: &trames_vfs::ProcessView) {
-        view.bind_seccomp(self.original.clone());
+        view.bind_seccomp(self.entries.owner().clone());
     }
 }
 impl<C: Cpu> Kernel<C> {
@@ -523,8 +494,8 @@ mod tests {
             Filter::validate(vec![i(6, 0, 0, 0x50007)]).unwrap(),
         ));
         let (next, entry) = policy.resume_binding(Some(entry));
-        assert!(!Arc::ptr_eq(&policy.original, &next.original));
-        assert!(next.original.binding.get().is_none());
+        assert!(!Arc::ptr_eq(policy.entries.owner(), next.entries.owner()));
+        assert!(next.entries.owner().binding.get().is_none());
         assert_eq!(
             entry.unwrap().value_for(&next, 172, 0x4004, [0; 6]),
             Some(ALLOW)
@@ -1596,6 +1567,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn seccomp_only_reuses_the_exact_architectural_call_when_sealing_a_decision() {
+        let mut policy = Seccomp::default();
+        policy.push(Arc::new(
+            Filter::validate(vec![
+                i(0x20, 0, 0, 16),
+                i(0x15, 0, 1, 11),
+                i(6, 0, 0, ALLOW),
+                i(6, 0, 0, 0x5000d),
+            ])
+            .unwrap(),
+        ));
+        let args = [11, 0, 0, 0, 0, 0];
+        policy.begin_entry(172, 0x4004, args);
+        assert!(policy.entry_decision(172, 0x4004, args).allowed());
+        assert_eq!(policy.evaluations(), 1);
+        let changed = [12, 0, 0, 0, 0, 0];
+        let second = policy.entry_decision(172, 0x4004, changed);
+        assert_eq!(second.completed(), Some(0u64.wrapping_sub(13)));
+        assert_eq!(policy.evaluations(), 2);
+        assert_eq!(second.value_for(&policy, 172, 0x4004, args), None);
+    }
     #[test]
     fn original_policy_reader_keeps_exact_entry_during_peer_publication() {
         let mut policy = Seccomp::default();
@@ -3776,7 +3769,7 @@ mod tests {
             // Strict mode is a separate initial policy. Installing it over
             // the last filter would be rejected by the syscall path.
             assert_eq!(
-                snapshot.seccomp.original.published.set_strict(),
+                snapshot.seccomp.entries.owner().published.set_strict(),
                 Err(Errno(22))
             );
             snapshot.seccomp = Seccomp::default();

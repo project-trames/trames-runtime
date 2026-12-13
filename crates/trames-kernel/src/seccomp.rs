@@ -4,6 +4,7 @@
 use crate::files::Errno;
 use alloc::{vec, vec::Vec};
 pub mod control;
+pub mod entry;
 mod policy;
 pub use policy::{Published, Version};
 

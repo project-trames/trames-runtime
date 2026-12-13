@@ -777,6 +777,15 @@ fn syscall_policy() -> Result<(), u32> {
         Arc::default(),
     ));
     let owner = Arc::new(Task(child, Arc::default()));
+    use trames_kernel::seccomp::entry::{Call, Entries};
+    let call = Call {
+        number: 99,
+        pc: 0x4004,
+        args: [0; 6],
+    };
+    let mut entries = Entries::new(owner.clone());
+    assert!(entries.begin(call));
+    let saved = entries.accept(call, || unreachable!());
     let mut members = alloc::vec![Arc::downgrade(&owner), Arc::downgrade(&peer)];
     let mut reads = 0;
     let request = prepare(
@@ -814,6 +823,16 @@ fn syscall_policy() -> Result<(), u32> {
         || peer.0.current().evaluate(99, 0x4004, [0; 6]).data() != 7
     {
         return Err(195);
+    }
+    let before = arena::remaining();
+    if !entries.begin(call)
+        || entries.verdict(call, || unreachable!()).data() != 7
+        || entries.restore(&saved, Call { pc: 0x4008, ..call })
+        || !entries.restore(&saved, call)
+        || entries.verdict(call, || unreachable!()).data() != 13
+        || arena::remaining() != before
+    {
+        return Err(196);
     }
     Ok(())
 }
