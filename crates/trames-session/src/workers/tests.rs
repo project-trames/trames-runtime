@@ -4067,7 +4067,6 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
 
 #[test]
 fn futex_pi_fast_acquire_and_unlock_retire_in_place_without_a_sleep() {
-    use trames_memory::CpuMemory;
     let control = Arc::new(Control::new(100));
     let epoch = crate::run_queue::Epoch::unpreempted(control.clone());
     let mut memory = Memory::default();
