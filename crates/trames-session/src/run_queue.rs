@@ -869,6 +869,7 @@ pub(super) struct Job<C: Cpu> {
     pub gpu_pending: Option<crate::gpu::Pending>,
     pub domain: Option<Arc<Domain>>,
     pub checkpoint: Option<SliceOutcome>,
+    parked_interest: trames_kernel::parked::Interest,
     pub maintenance_scope: bool,
     /// Guest code reached this exit during a bounded exclusive-mm window.
     /// Its syscall/native/fault handling still belongs to normal dispatch.
@@ -910,6 +911,7 @@ impl<C: Cpu> Job<C> {
             affinity,
             waiting,
             restart_wait: None,
+            parked_interest: Default::default(),
             io: None,
             uring: None,
             retry: None,
@@ -1915,7 +1917,7 @@ impl<C: Cpu> Epoch<C> {
             self.changed.wait_for(&mut q, left);
         }
         let deadline = Instant::now();
-        q.parked.update(pid, |job| {
+        parked::update(&mut q.parked, pid, |job| {
             let io = job.io.as_mut().unwrap();
             io.deadline = Some(deadline);
             if let Some(wait) = io.retained_poll.as_mut() {
@@ -2453,7 +2455,7 @@ impl<C: Cpu> Epoch<C> {
                 .get()
                 .and_then(|timers| timers.next_deadline())
                 .is_none()
-            && !q.parked.gpu_pending()
+            && !q.parked.device_pending()
             && !q.parked.external()
             && !q.domains.any_paused()
             && self.lifecycle.get().is_none_or(|lifecycle| {
@@ -2873,7 +2875,7 @@ impl<C: Cpu> Epoch<C> {
                 && q.completing == 0
                 && q.ready.is_empty()
                 && deadline.is_none()
-                && !q.parked.gpu_pending()
+                && !q.parked.device_pending()
                 && !external
                 && !q.domains.any_paused()
                 && self.lifecycle.get().is_none_or(|lifecycle| {
@@ -4013,9 +4015,9 @@ mod tests {
             &epoch.io_target,
         ));
         parked.insert(1, item);
-        assert!(parked.gpu_pending());
+        assert!(parked.device_pending());
         assert_eq!(parked.compile_count(), 0);
-        parked.update(1, |j| {
+        parked::update(&mut parked, 1, |j| {
             j.waiting = Some(WaitState::Sleep {
                 deadline: now + Duration::from_secs(2),
                 remaining: 0,
@@ -4024,7 +4026,7 @@ mod tests {
         assert_eq!(parked.next_deadline(), Some(now + Duration::from_secs(2)));
         assert_eq!(parked.expired(now + Duration::from_secs(3)), vec![1]);
         parked.remove(&1).unwrap();
-        assert!(!parked.gpu_pending());
+        assert!(!parked.device_pending());
         assert!(!parked.external());
         assert!(parked.next_deadline().is_none());
     }

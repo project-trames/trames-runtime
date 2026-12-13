@@ -15,6 +15,7 @@ pub mod futex;
 pub mod identity;
 pub mod lifecycle;
 pub mod limits;
+pub mod parked;
 pub mod placement;
 pub mod preemption;
 pub mod query;
