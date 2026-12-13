@@ -693,7 +693,7 @@ mod tests {
         );
         let probe = || {
             Arc::new(Probe {
-                group: Arc::downgrade(&group),
+                group: Arc::downgrade(group),
                 calls: calls.clone(),
                 drops: drops.clone(),
                 blocked: blocked.clone(),
