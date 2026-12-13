@@ -469,9 +469,7 @@ impl Vfs {
                 flags,
             });
         }
-        if flags & !3 != 0 {
-            return Err(Errno(22));
-        }
+        let flags = trames_kernel_files::acl::xattr_flags(name, flags).map_err(acl::errno)?;
         if value.is_some_and(|v| v.len() > 65536) {
             return Err(Errno(7));
         }
@@ -599,11 +597,8 @@ impl Vfs {
                     }
                 }
             }
-            if name == acl::ACCESS
-                && !self.credentials.inode_cap(capabilities::FSETID, uid, gid)
-                && !self.credentials.in_group(gid)
-            {
-                n.mode &= !0o2000;
+            if name == acl::ACCESS {
+                n.mode = dac::chmod(&self.credentials, uid, gid, n.mode);
             }
             if name == acl::DEFAULT && !matches!(n.content, Content::Directory) && next.is_none() {
                 // No metadata mutation or overlay copy-up for this no-op.

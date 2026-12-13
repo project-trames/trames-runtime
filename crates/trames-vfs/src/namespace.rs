@@ -39,9 +39,7 @@ pub(super) fn link_permission(
     if c.fsuid == uid || policy == 0 || c.inode_cap(capabilities::FOWNER, uid, gid) {
         return Ok(());
     }
-    let safe = source.mode & 0o170000 == 0o100000
-        && source.mode & 0o4000 == 0
-        && source.mode & 0o2010 != 0o2010
+    let safe = dac::safe_hardlink_mode(source.mode)
         && (delegated && matches!(source.content, Content::Fuse)
             || c.allows_mapped(source, 6, ids));
     if safe {
@@ -58,12 +56,7 @@ fn sticky_create_permission(
     dir: &Node,
     dir_uid: u32,
 ) -> Result<()> {
-    if level != 0
-        && owner != c.fsuid
-        && owner != dir_uid
-        && dir.mode & 0o1000 != 0
-        && (dir.mode & 2 != 0 || level == 2 && dir.mode & 0o020 != 0)
-    {
+    if !dac::sticky_create(c.fsuid, level, owner, dir.mode, dir_uid) {
         return Err(Errno(13));
     }
     Ok(())
@@ -586,12 +579,12 @@ impl Vfs {
         let old_mode = n.mode;
         let old_time = n.times[2];
         let old_acl = n.xattrs.get(acl::ACCESS).cloned();
-        let mut applied_mode = (n.mode & !0o7777) | (mode & 0o7777);
-        if !self.credentials.inode_cap(capabilities::FSETID, uid, gid)
-            && !self.credentials.in_group(gid)
-        {
-            applied_mode &= !0o2000;
-        }
+        let applied_mode = dac::chmod(
+            &self.credentials,
+            uid,
+            gid,
+            (n.mode & !0o7777) | (mode & 0o7777),
+        );
         #[cfg(all(feature = "hostfs", unix))]
         let mut native = false;
         #[cfg(all(feature = "hostfs", unix))]
@@ -613,7 +606,7 @@ impl Vfs {
         }
         let acl_mode = n.mode;
         if let Some(value) = n.xattrs.get_mut(acl::ACCESS) {
-            acl::chmod(value, acl_mode, false);
+            acl::chmod(value, acl_mode);
         }
         n.times[2] = storage::Timestamp::now();
         drop(n);
@@ -722,12 +715,7 @@ impl Vfs {
             {
                 return Err(Errno(1));
             }
-            let mut mode = mode & 0o7777;
-            if !self.credentials.in_group(gid)
-                && !self.credentials.inode_cap(capabilities::FSETID, uid, gid)
-            {
-                mode &= !0o2000;
-            }
+            let mode = dac::chmod(&self.credentials, uid, gid, mode & 0o7777);
             socket.inode_permissions.store(mode, Ordering::Relaxed);
             return Ok(());
         }

@@ -492,14 +492,12 @@ impl Mutation {
                 )
                 .unwrap_or(u32::MAX)
         };
-        if self.credentials.fsuid == owner(parent, false)
-            || self.credentials.fsuid == owner(target, false)
-            || self.credentials.inode_cap(
-                capabilities::FOWNER,
-                owner(target, false),
-                owner(target, true),
-            )
-        {
+        if dac::sticky_remove(
+            &self.credentials,
+            owner(parent, false),
+            owner(target, false),
+            owner(target, true),
+        ) {
             Ok(())
         } else {
             Err(Errno(1))
@@ -581,9 +579,7 @@ impl Mutation {
                 if !self.link_checked
                     && self.source.path.fs.local_permissions()
                     && source.policy.get(sysctl::Protection::Hardlinks) != 0
-                    && node.mode & 0o170000 == 0o100000
-                    && node.mode & 0o4000 == 0
-                    && node.mode & 0o2010 != 0o2010
+                    && dac::safe_hardlink_mode(node.mode)
                     && (self.source.path.fs.posix_acl()
                         || self.source.path.fs.permission_refresh(
                             &source.node,

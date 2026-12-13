@@ -163,6 +163,7 @@ pub use task_namespace::{
 mod pid_namespace;
 pub use pid_namespace::{PidNamespace, PidReference, CLONE_NEWPID};
 mod acl;
+use trames_kernel_files::permission as dac;
 mod file_caps;
 mod namespace;
 mod xattr;

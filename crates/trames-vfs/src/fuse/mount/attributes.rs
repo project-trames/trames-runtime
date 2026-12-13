@@ -165,13 +165,8 @@ impl Attributes {
                 valid = 1;
                 let node = self.node.borrow();
                 let mut mode = node.mode & !0o7777 | mode & 0o7777;
-                if self.fs.local_permissions()
-                    && !self.credentials.in_group(node.gid)
-                    && !self
-                        .credentials
-                        .inode_cap(capabilities::FSETID, node.uid, node.gid)
-                {
-                    mode &= !0o2000;
+                if self.fs.local_permissions() {
+                    mode = dac::chmod(&self.credentials, node.uid, node.gid, mode);
                 }
                 body[68..72].copy_from_slice(&mode.to_le_bytes());
             }

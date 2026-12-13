@@ -30,10 +30,7 @@ impl PartialEq for NoNewPrivs {
 impl Eq for NoNewPrivs {}
 
 pub const CHOWN: u32 = 0;
-pub const DAC_OVERRIDE: u32 = 1;
-pub const DAC_READ_SEARCH: u32 = 2;
-pub const FOWNER: u32 = 3;
-pub const FSETID: u32 = 4;
+pub use trames_kernel_files::permission::{DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID};
 pub const KILL: u32 = 5;
 pub const SETGID: u32 = 6;
 pub const SETUID: u32 = 7;

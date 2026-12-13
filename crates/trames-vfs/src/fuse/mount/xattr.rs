@@ -62,16 +62,10 @@ impl Drop for Xattr {
 fn map_acl(mut bytes: Vec<u8>, from: &UserNamespace, to: &UserNamespace) -> Result<Vec<u8>> {
     acl::decode(&bytes)?;
     acl::normalize(&mut bytes);
-    for entry in bytes[4..].chunks_exact_mut(8) {
-        let tag = u16::from_le_bytes(entry[..2].try_into().unwrap());
-        if matches!(tag, 2 | 8) {
-            let group = tag == 8;
-            let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-            let global = from.to_global(group, id).ok_or(Errno(22))?;
-            let mapped = to.from_global(group, global);
-            entry[4..8].copy_from_slice(&mapped.unwrap_or(u32::MAX).to_le_bytes());
-        }
-    }
+    acl::translate(&mut bytes, |group, id| {
+        let global = from.to_global(group, id).ok_or(Errno(22))?;
+        Ok(to.from_global(group, global).unwrap_or(u32::MAX))
+    })?;
     Ok(bytes)
 }
 impl Xattr {
@@ -123,17 +117,9 @@ impl Xattr {
     }
     fn finish_acl(&self, value: Option<&Vec<u8>>) -> Result<FileValue> {
         let mut bytes = value.ok_or(Errno(61))?.clone();
-        for entry in bytes[4..].chunks_exact_mut(8) {
-            let tag = u16::from_le_bytes(entry[..2].try_into().unwrap());
-            if matches!(tag, 2 | 8) {
-                let global = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-                let id = self
-                    .reader
-                    .from_global(tag == 8, global)
-                    .unwrap_or(u32::MAX);
-                entry[4..8].copy_from_slice(&id.to_le_bytes());
-            }
-        }
+        acl::translate(&mut bytes, |group, id| {
+            Ok(self.reader.from_global(group, id).unwrap_or(u32::MAX))
+        })?;
         self.read_value(bytes)
     }
     fn send(&self, node: u64, body: &[u8]) -> Result<Arc<Request>> {

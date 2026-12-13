@@ -373,6 +373,17 @@ pub struct Credentials {
     pub groups: Vec<u32>,
     pub caps: capabilities::Capabilities,
 }
+impl dac::Subject for Credentials {
+    fn fsuid(&self) -> u32 {
+        self.fsuid
+    }
+    fn in_group(&self, gid: u32) -> bool {
+        self.in_group(gid)
+    }
+    fn inode_cap(&self, cap: u32, uid: u32, gid: u32) -> bool {
+        self.inode_cap(cap, uid, gid)
+    }
+}
 impl Credentials {
     pub fn renew_open_identity(&mut self) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -387,30 +398,6 @@ impl Credentials {
     pub fn fs_identity(&self) -> [u32; 4] {
         [self.euid, self.egid, self.fsuid, self.fsgid]
     }
-    fn mode_class(&self, uid: u32, gid: u32) -> u32 {
-        if self.fsuid == uid {
-            6
-        } else if self.in_group(gid) {
-            3
-        } else {
-            0
-        }
-    }
-    fn allows_dac(
-        &self,
-        owner: (u32, u32),
-        mode: u32,
-        directory: bool,
-        bits: u32,
-        permitted: bool,
-    ) -> bool {
-        permitted
-            || self.inode_cap(capabilities::DAC_OVERRIDE, owner.0, owner.1)
-                && (bits & 1 == 0 || directory || mode & 0o111 != 0)
-            || self.inode_cap(capabilities::DAC_READ_SEARCH, owner.0, owner.1)
-                && bits & 2 == 0
-                && (bits & 1 == 0 || directory)
-    }
     pub(super) fn allows_mode(
         &self,
         uid: u32,
@@ -419,13 +406,14 @@ impl Credentials {
         directory: bool,
         bits: u32,
     ) -> bool {
-        self.allows_dac(
-            (uid, gid),
+        dac::Inode {
+            uid,
+            gid,
             mode,
             directory,
-            bits,
-            (mode >> self.mode_class(uid, gid)) & bits == bits,
-        )
+        }
+        .allows(self, bits, || None, |_, id| id)
+        .unwrap_or(false)
     }
     pub(super) fn allows_node(&self, node: &Node, bits: u32) -> bool {
         self.allows_mapped(node, bits, mounts::idmap::Ids::plain(&self.user_namespace))
@@ -439,37 +427,29 @@ impl Credentials {
         let mode = node.file_metadata().mode;
         let directory = matches!(node.content, Content::Directory);
         let (uid, gid) = ids.owner(node.uid, node.gid);
-        if bits & 2 != 0 && (uid == u32::MAX || gid == u32::MAX) {
-            return false;
+        dac::Inode {
+            uid,
+            gid,
+            mode,
+            directory,
         }
-        if self.fsuid != uid {
-            if let Some(value) = node.xattrs.get(acl::ACCESS) {
-                return self.allows_dac(
-                    (uid, gid),
-                    mode,
-                    directory,
-                    bits,
-                    acl::allows_mapped(value, node, self, bits, ids),
-                );
-            }
-        }
-        self.allows_mode(uid, gid, mode, directory, bits)
+        .allows(
+            self,
+            bits,
+            || node.xattrs.get(acl::ACCESS).map(Vec::as_slice),
+            |group, id| ids.visible(group, id),
+        )
+        .unwrap_or(false)
     }
     pub(super) fn allows_acl(&self, node: &Node, bits: u32, access: Option<&[u8]>) -> Result<bool> {
-        let mode = node.file_metadata().mode;
-        let directory = matches!(node.content, Content::Directory);
-        if self.fsuid != node.uid {
-            if let Some(value) = access {
-                return Ok(self.allows_dac(
-                    (node.uid, node.gid),
-                    mode,
-                    directory,
-                    bits,
-                    acl::permission(value, node, self, bits)?,
-                ));
-            }
+        dac::Inode {
+            uid: node.uid,
+            gid: node.gid,
+            mode: node.file_metadata().mode,
+            directory: matches!(node.content, Content::Directory),
         }
-        Ok(self.allows_mode(node.uid, node.gid, mode, directory, bits))
+        .allows(self, bits, || access, |_, id| id)
+        .map_err(acl::errno)
     }
     pub fn can_read_proc_task(&self, same_group: bool, target: &ProcessInfo) -> bool {
         self.can_inspect_credentials(same_group, &target.credentials, !target.nondumpable)
@@ -1110,7 +1090,6 @@ impl Vfs {
         }
         let parent = self.node(&path.parent())?;
         let p = parent.borrow();
-        let uid = self.credentials.fsuid;
         let ids = path.ids(self);
         let target = self.node(path)?;
         let (owner, group) = {
@@ -1118,11 +1097,7 @@ impl Vfs {
             ids.valid_owner(node.uid, node.gid)?
         };
         if p.mode & 0o1000 != 0
-            && uid != ids.visible(false, p.uid)
-            && uid != owner
-            && !self
-                .credentials
-                .inode_cap(capabilities::FOWNER, owner, group)
+            && !dac::sticky_remove(&self.credentials, ids.visible(false, p.uid), owner, group)
         {
             return Err(Errno(1));
         }

@@ -3,17 +3,10 @@
 //! cross the host grant's owner mapping and the calling guest user namespace.
 use super::*;
 
-fn map_ids(bytes: &mut [u8], mut map: impl FnMut(bool, u32) -> Result<u32>) -> Result<()> {
+fn map_ids(bytes: &mut [u8], map: impl FnMut(bool, u32) -> Result<u32>) -> Result<()> {
     acl::decode(bytes)?;
     acl::normalize(bytes);
-    for entry in bytes[4..].chunks_exact_mut(8) {
-        let tag = u16::from_le_bytes(entry[..2].try_into().unwrap());
-        if matches!(tag, 2 | 8) {
-            let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-            entry[4..8].copy_from_slice(&map(tag == 8, id)?.to_le_bytes());
-        }
-    }
-    Ok(())
+    acl::translate(bytes, map)
 }
 fn from_native(file: &OpenFile, bytes: &mut [u8]) -> Result<()> {
     map_ids(bytes, |group, id| {
@@ -28,36 +21,13 @@ fn from_native(file: &OpenFile, bytes: &mut [u8]) -> Result<()> {
     })
 }
 fn to_native(file: &OpenFile, ns: &UserNamespace, bytes: &mut [u8]) -> Result<()> {
-    map_ids(bytes, |group, id| ns.to_global(group, id).ok_or(Errno(22)))?;
-    // Validate named-entry ordering in guest kernel IDs before the grant's
-    // potentially nonmonotonic owner substitution changes their native order.
-    let mut previous = [None, None];
-    for entry in bytes[4..].chunks_exact(8) {
-        let tag = u16::from_le_bytes(entry[..2].try_into().unwrap());
-        if matches!(tag, 2 | 8) {
-            let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-            let previous = &mut previous[(tag == 8) as usize];
-            if previous.is_some_and(|old| old >= id) {
-                return Err(Errno(22));
-            }
-            *previous = Some(id);
-        }
-    }
-    map_ids(bytes, |group, id| file.root.native_id(group, id))?;
-    let mut entries: Vec<[u8; 8]> = bytes[4..]
-        .chunks_exact(8)
-        .map(|entry| entry.try_into().unwrap())
-        .collect();
-    entries.sort_by_key(|entry| {
-        (
-            u16::from_le_bytes(entry[..2].try_into().unwrap()),
-            u32::from_le_bytes(entry[4..8].try_into().unwrap()),
-        )
-    });
-    for (out, entry) in bytes[4..].chunks_exact_mut(8).zip(entries) {
-        out.copy_from_slice(&entry);
-    }
-    Ok(())
+    // Linux preserves the order of named entries. Map identifiers in place
+    // without sorting or coalescing distinct grants. native_id still rejects
+    // collisions with the host owner hidden by this grant.
+    map_ids(bytes, |group, id| {
+        file.root
+            .native_id(group, ns.to_global(group, id).ok_or(Errno(22))?)
+    })
 }
 fn bytes(file: &OpenFile, name: &[u8]) -> Result<Vec<u8>> {
     let native = xattr::Native::new(file)?;

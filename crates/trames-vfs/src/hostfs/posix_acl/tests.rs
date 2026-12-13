@@ -316,3 +316,20 @@ fn equal_ctime_observation_does_not_hide_an_independent_acl_change() {
     let second = node.borrow().xattrs.get(acl::ACCESS).unwrap().clone();
     assert_ne!(first, second);
 }
+
+#[test]
+fn acl_set_preserves_named_entry_order_through_native_owner_translation() {
+    let root = Fixture::new();
+    std::fs::write(root.0.join("file"), b"data").unwrap();
+    let mut v = root.vfs(false);
+    let mut bytes = value(USER, GROUP);
+    let mut second = bytes[12..20].to_vec();
+    second[4..8].copy_from_slice(&(USER - 1).to_le_bytes());
+    bytes.splice(20..20, second);
+    set(&mut v, b"/host/file", acl::ACCESS, Some(&bytes), 0).unwrap();
+    assert_eq!(
+        v.get_xattr(AT_FDCWD, Some(b"/host/file"), true, acl::ACCESS)
+            .unwrap(),
+        bytes
+    );
+}

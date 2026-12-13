@@ -75,24 +75,13 @@ impl Vfs {
         };
         let (inherited, xattrs) = {
             let state = parent.as_ref().map(|p| p.borrow());
-            let p = state.as_deref();
-            let inherited = p.filter(|p| p.mode & 0o2000 != 0).map(|p| p.gid);
-            if inherited.is_some() {
-                if matches!(content, Content::Directory) {
-                    mode |= 0o2000;
-                } else if mode & 0o2010 == 0o2010 {
-                    let p = p.unwrap();
-                    let (uid, gid) = path.ids(self).owner(p.uid, p.gid);
-                    if !self.credentials.in_group(gid)
-                        && !self.credentials.inode_cap(capabilities::FSETID, uid, gid)
-                    {
-                        mode &= !0o2000;
-                    }
-                }
-            }
-            (
-                inherited,
-                acl::inherit(p, &content, &mut mode, self.umask(), exclusive),
+            acl::inherit(
+                state.as_deref(),
+                &content,
+                &mut mode,
+                exclusive,
+                self,
+                &path,
             )
         };
         let parent_times = directory::EntryTimes::lock(parent.as_deref(), None);

@@ -125,14 +125,9 @@ impl Mounted {
         if bytes.len() == 4 {
             return Ok(None);
         }
-        for e in bytes[4..].chunks_exact_mut(8) {
-            let tag = u16::from_le_bytes(e[..2].try_into().unwrap());
-            if matches!(tag, 2 | 8) {
-                let id = u32::from_le_bytes(e[4..8].try_into().unwrap());
-                let global = self.namespace.to_global(tag == 8, id).ok_or(Errno(22))?;
-                e[4..8].copy_from_slice(&global.to_le_bytes());
-            }
-        }
+        crate::acl::translate(&mut bytes, |group, id| {
+            self.namespace.to_global(group, id).ok_or(Errno(22))
+        })?;
         Ok(Some(Arc::new(bytes)))
     }
 }

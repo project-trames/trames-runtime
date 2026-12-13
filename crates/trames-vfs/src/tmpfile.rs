@@ -40,19 +40,15 @@ impl Vfs {
         let mut file_mode = 0o100000 | (mode & 0o7777);
         let (gid, attrs) = {
             let n = parent.borrow();
-            let group = if n.mode & 0o2000 != 0 { n.gid } else { gid };
-            if n.mode & 0o2000 != 0 && file_mode & 0o2010 == 0o2010 {
-                let (owner, group) = ids.owner(n.uid, n.gid);
-                if !self.credentials.in_group(group)
-                    && !self
-                        .credentials
-                        .inode_cap(capabilities::FSETID, owner, group)
-                {
-                    file_mode &= !0o2000;
-                }
-            }
-            let attrs = acl::inherit(Some(&n), &Content::Null, &mut file_mode, self.umask(), true);
-            (group, attrs)
+            let (inherited, attrs) = acl::inherit(
+                Some(&n),
+                &Content::Null,
+                &mut file_mode,
+                true,
+                self,
+                &directory,
+            );
+            (inherited.unwrap_or(gid), attrs)
         };
         let content = Content::File(self.empty_data_at(&directory)?);
         let _namespace = fs.namespace.lock().unwrap();

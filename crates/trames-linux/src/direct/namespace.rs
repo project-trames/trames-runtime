@@ -547,6 +547,52 @@ mod tests {
     use super::*;
     use trames_memory::{Memory, Permissions};
     #[test]
+    fn posix_acl_flags_and_mask_match_on_owner_and_worker_paths() {
+        for worker in [false, true] {
+            let mut v = trames_vfs::Vfs::default();
+            v.import_file(b"/file", Vec::new()).unwrap();
+            let fd = v.open_at(-100, b"/file", 2, 0).unwrap() as u64;
+            let direct = DirectSyscalls::default().with_paths(v.path_queries());
+            let mut memory = Memory::default();
+            memory.map(0x1000, 4096, Permissions::RW).unwrap();
+            memory.write(0x1000, b"/file\0").unwrap();
+            memory.write(0x1100, b"system.posix_acl_access\0").unwrap();
+            let mut acl = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in [
+                (1u16, 6u16, u32::MAX),
+                (2, 7, 1000),
+                (4, 7, u32::MAX),
+                (16, 4, u32::MAX),
+                (32, 0, u32::MAX),
+            ] {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(perm.to_le_bytes());
+                acl.extend(id.to_le_bytes());
+            }
+            memory.write(0x1200, &acl).unwrap();
+            let cwd = trames_vfs::AT_FDCWD as i64 as u64;
+            let len = acl.len() as u64;
+            for (number, args, expected) in [
+                (5, [0x1000, 0x1100, 0x1200, len, 2, 0], Ok(0)),
+                (7, [fd, 0x1100, 0x1200, len, 1, 0], Ok(0)),
+                (6, [0x1000, 0x1100, 0x1200, len, 3, 0], Ok(0)),
+                (7, [fd, 0x1100, 0x1200, 1, 1, 0], Err(Errno(22))),
+                (53, [cwd, 0x1000, 0o601, 0, 0, 0], Ok(0)),
+                (10, [fd, 0x1100, 0x1300, len, 0, 0], Ok(len)),
+            ] {
+                let result = if worker {
+                    direct.invoke_path(number, args, &mut memory).unwrap()
+                } else {
+                    owner(number, args, &mut memory, &mut v)
+                };
+                assert_eq!(result, expected, "number={number} worker={worker}");
+            }
+            acl[30] = 0; // Group class is represented by the mask.
+            acl[38] = 1; // OTHER
+            assert_eq!(memory.read_array::<44>(0x1300).unwrap().as_slice(), acl);
+        }
+    }
+    #[test]
     fn worker_namespace_lifecycle_has_original_error_order_output_and_live_context() {
         let v = trames_vfs::Vfs::default();
         let direct = DirectSyscalls::default().with_paths(v.path_queries());
