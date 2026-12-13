@@ -674,12 +674,11 @@ impl trames_vfs::TaskSignal for IoTask {
         );
     }
     fn scheduling_changed(&self) {
-        self.lifecycle()
-            .interrupt_member(self.pid.load(Ordering::Relaxed));
+        self.lifecycle().interrupt_member(self);
         self.wake_control();
     }
     fn quiescent(&self) -> bool {
-        self.lifecycle().quiescent(self.pid.load(Ordering::Relaxed))
+        self.lifecycle().quiescent(self)
     }
     fn raise(&self, signal: u32) {
         if !self.live.load(Ordering::Relaxed) {

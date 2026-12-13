@@ -291,8 +291,10 @@ impl<C: Cpu> Process<C> {
             || self.worker_gpu_candidate()
     }
     fn publish_stop_hold(&self, id: u32) {
-        self.signals.io.lifecycle().register(&self.signals.io, id);
-        self.signals.io.lifecycle().hold(id, self.stop_held());
+        self.signals
+            .io
+            .lifecycle()
+            .publish_hold(id, &self.signals.io, self.stop_held());
         if let Some(task) = self.signals.io.cgroup() {
             task.acknowledge();
         }

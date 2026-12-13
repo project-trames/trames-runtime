@@ -259,20 +259,20 @@ impl Group {
         task.wake_control();
         wait
     }
-    pub fn interrupt_member(&self, pid: u32) {
+    pub fn interrupt_member(&self, task: &IoTask) {
         let target = self
             .state
             .lock()
             .unwrap()
             .group
-            .interrupt_target(pid)
+            .interrupt_target(task)
             .cloned();
         if let Some(target) = target {
             target.request_exit();
         }
     }
-    pub fn quiescent(&self, pid: u32) -> bool {
-        self.state.lock().unwrap().group.quiescent(pid)
+    pub fn quiescent(&self, task: &IoTask) -> bool {
+        self.state.lock().unwrap().group.quiescent(task)
     }
     /// Counts actual guest group-stop transitions, never host execution yields.
     pub fn stop_generation(&self) -> u64 {
@@ -322,10 +322,12 @@ impl Group {
             held: None,
         }
     }
-    pub fn hold(&self, pid: u32, held: bool) {
+    /// Publish membership and the original task's kernel hold together.
+    /// No stop observer can acknowledge a new member between these updates.
+    pub fn publish_hold(&self, pid: u32, task: &Arc<IoTask>, held: bool) {
         let notice = {
             let mut s = self.state.lock().unwrap();
-            s.group.hold(pid, held);
+            s.group.hold(pid, task, held);
             s.acknowledge()
         };
         if let Some(notice) = notice {
@@ -565,6 +567,40 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn cgroup_callbacks_follow_the_original_in_the_exec_rekey_window() {
+        use trames_vfs::TaskSignal;
+        let (leader, survivor, _) = family();
+        let directory = crate::signal::IoDirectory::default();
+        directory.publish(&leader, 42, 42, 1, 0, 0);
+        directory.publish(&survivor, 43, 42, 1, 0, 0);
+        let group = leader.lifecycle();
+        let running = group.enter(&survivor, 43);
+        let kick = Arc::new(Interrupt(AtomicBool::new(false)));
+        assert!(running.bind_interrupt(kick.clone()));
+        // Membership changes before the directory's numeric projection.
+        group.register(&survivor, 42);
+        leader.scheduling_changed();
+        assert!(
+            !kick.0.load(Ordering::Relaxed),
+            "displaced leader kicked the successor"
+        );
+        assert!(leader.quiescent());
+        assert!(!survivor.quiescent());
+        survivor.scheduling_changed();
+        assert!(kick.0.swap(false, Ordering::Relaxed));
+        running.finish(Some(true));
+        assert!(!survivor.quiescent());
+        group.publish_hold(42, &leader, false);
+        assert!(!survivor.quiescent(), "stale hold displaced the new leader");
+        group.publish_hold(43, &survivor, false);
+        assert!(survivor.quiescent());
+        let members = group.members();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].0, 42);
+        assert!(Arc::ptr_eq(&members[0].1, &survivor));
+    }
+
+    #[test]
     fn displaced_leader_lease_cannot_finish_the_exec_survivor() {
         let (leader, survivor, _) = family();
         let group = leader.lifecycle();
@@ -587,16 +623,16 @@ mod tests {
         );
         assert!(!stale.bind_interrupt(Arc::new(Kick::default())));
         drop(stale);
-        group.interrupt_member(42);
+        group.interrupt_member(&survivor);
         assert!(kick.0.load(Ordering::Relaxed));
         assert!(
             !wait.finished(),
             "old lease consumed the survivor's migration"
         );
-        assert!(!group.quiescent(42));
+        assert!(!group.quiescent(&survivor));
         drop(running);
         assert!(wait.finished());
-        assert!(group.quiescent(42));
+        assert!(group.quiescent(&survivor));
     }
 
     #[test]
@@ -625,11 +661,12 @@ mod tests {
     fn affinity_wait_callbacks_can_reenter_the_original_group_after_departure() {
         struct Wake {
             group: Arc<Group>,
+            task: Arc<IoTask>,
             seen: std::sync::atomic::AtomicUsize,
         }
         impl trames_vfs::IoWake for Wake {
             fn wake_io(&self, _: &Arc<trames_vfs::IoSignal>) {
-                assert!(self.group.quiescent(42));
+                assert!(self.group.quiescent(&self.task));
                 self.seen.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -639,6 +676,7 @@ mod tests {
         let wait = group.affinity(&a, 2).unwrap();
         let wake = Arc::new(Wake {
             group: group.clone(),
+            task: a.clone(),
             seen: Default::default(),
         });
         let erased: Arc<dyn trames_vfs::IoWake> = wake.clone();
@@ -729,7 +767,7 @@ mod tests {
         assert!(first.bind_interrupt(probe()));
         assert!(first.bind_interrupt(probe()));
         assert!(second.bind_interrupt(probe()));
-        group.interrupt_member(42);
+        group.interrupt_member(&a);
         let wait = group.affinity(&a, 2).unwrap();
         assert!(!wait.finished());
         assert!(group.consume_stop(19, || true));
@@ -819,7 +857,7 @@ mod tests {
         assert_eq!(child.pending(), None);
         second.finish(Some(true)); // accepted disk work still owns this task
         assert_eq!(child.pending(), None);
-        group.hold(43, false);
+        group.publish_hold(43, &b, false);
         assert_eq!(child.pending(), Some((19 << 8) | 0x7f));
         a.job_signal(18, true, Info::default(), false).unwrap();
         assert!(!group.stopped());
@@ -951,8 +989,7 @@ mod tests {
         let group = leader.lifecycle();
         leader.begin_exit(42, 11 << 8);
         assert_eq!(leader.finish_exit(42), None);
-        group.register(&leader, 42);
-        group.hold(42, false);
+        group.publish_hold(42, &leader, false);
         peer.begin_exit(43, 37 << 8);
         assert_eq!(peer.finish_exit(43), Some(37 << 8));
         assert_eq!(group.exit_status(), Some(37 << 8));

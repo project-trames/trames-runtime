@@ -195,12 +195,20 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
         );
         m.running = true;
     }
-    // A numeric slot may now belong to a different task. Only search on
-    // rekey or displacement; the normal path does a single map lookup.
-    fn lease(&mut self, pid: u32, task: &Weak<T>) -> Option<&mut Member<T, W, I>> {
+    // During nonleader exec the group can already be rekeyed while the
+    // directory still presents both old TIDs. A numeric slot is only a hint.
+    // The retained Weak keeps this address unique for the membership lifetime.
+    fn original(&self, task: &T) -> Option<&Member<T, W, I>> {
+        let same = |m: &&Member<T, W, I>| core::ptr::eq(m.task.as_ptr(), task);
+        self.members
+            .get(&task.tid())
+            .filter(same)
+            .or_else(|| self.members.values().find(same))
+    }
+    fn lease(&mut self, pid: u32, task: *const T) -> Option<&mut Member<T, W, I>> {
         match self.members.get_mut(&pid) {
-            Some(m) if m.task.ptr_eq(task) => Some(m),
-            _ => self.members.values_mut().find(|m| m.task.ptr_eq(task)),
+            Some(m) if m.task.as_ptr() == task => Some(m),
+            _ => self.members.values_mut().find(|m| m.task.as_ptr() == task),
         }
     }
     pub fn bind_interrupt(
@@ -213,7 +221,7 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
         I: Clone,
     {
         let killed = self.killed;
-        let Some(m) = self.lease(pid, task).filter(|m| m.running) else {
+        let Some(m) = self.lease(pid, task.as_ptr()).filter(|m| m.running) else {
             return Err(interrupt);
         };
         let pending = (killed || !m.migrations.is_empty()).then(|| interrupt.clone());
@@ -228,7 +236,7 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
         task: &Weak<T>,
         held: Option<bool>,
     ) -> Option<Release<W, I>> {
-        let m = self.lease(pid, task)?;
+        let m = self.lease(pid, task.as_ptr())?;
         m.running = false;
         if let Some(held) = held {
             m.held = held;
@@ -238,9 +246,18 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
             migrations: core::mem::take(&mut m.migrations),
         })
     }
-    pub fn hold(&mut self, pid: u32, held: bool) {
-        if let Some(m) = self.members.get_mut(&pid) {
+    /// A stop projection may be the first publication, but it is never
+    /// authority to displace a member or undo an exec rekey.
+    pub fn hold(&mut self, pid: u32, task: &Arc<T>, held: bool) {
+        if let Some(m) = self.lease(pid, Arc::as_ptr(task)) {
             m.held = held;
+        } else if task.live() {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = self.members.entry(pid) {
+                let mut member = Member::new(task);
+                member.held = held;
+                slot.insert(member);
+                self.live += 1;
+            }
         }
     }
     pub fn migrate(
@@ -249,22 +266,21 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
         create: impl FnOnce() -> Arc<W>,
     ) -> Option<(Arc<W>, Option<&I>)> {
         let m = self
-            .members
-            .values_mut()
-            .find(|m| m.task.as_ptr() == Arc::as_ptr(task) && m.running)?;
+            .lease(task.tid(), Arc::as_ptr(task))
+            .filter(|m| m.running)?;
         let wait = create();
         m.migrations.retain(|w| w.strong_count() != 0);
         m.migrations.push(Arc::downgrade(&wait));
         Some((wait, m.interrupt.as_ref()))
     }
-    pub fn interrupt_target(&self, pid: u32) -> Option<&I> {
-        self.members.get(&pid)?.interrupt.as_ref()
+    pub fn interrupt_target(&self, task: &T) -> Option<&I> {
+        self.original(task)?.interrupt.as_ref()
     }
     pub fn interrupt_targets(&self) -> impl Iterator<Item = &I> {
         self.members.values().filter_map(|m| m.interrupt.as_ref())
     }
-    pub fn quiescent(&self, pid: u32) -> bool {
-        self.members.get(&pid).is_none_or(|m| !m.running && !m.held)
+    pub fn quiescent(&self, task: &T) -> bool {
+        self.original(task).is_none_or(|m| !m.running && !m.held)
     }
     pub fn begin_exit(
         &mut self,

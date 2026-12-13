@@ -80,7 +80,9 @@ fn exec_moves_lease_and_stop_only_follows_the_original() {
         .migrations;
     assert!(requests[0].ptr_eq(&Arc::downgrade(&wait)));
     assert_eq!(group.acknowledge(), None);
-    group.hold(3, false);
+    group.hold(3, &a, false);
+    assert_eq!(group.acknowledge(), None);
+    group.hold(4, &b, false);
     assert_eq!(group.acknowledge(), Some(19));
     assert_eq!(group.acknowledge(), None);
     assert_eq!(group.resume().unwrap().code, 6);
@@ -212,7 +214,7 @@ fn displacement_and_late_exit_do_not_steal_a_migration_or_charge_twice() {
     check(&group);
     group.register(&b, 3).unwrap();
     assert!(group.retire(3, &a).is_none());
-    assert!(!group.quiescent(3));
+    assert!(!group.quiescent(&b));
     check(&group);
     let departure = group.retire(4, &b).unwrap();
     assert_eq!(departure.migrations.len(), 1);
@@ -259,7 +261,10 @@ fn slot_tokens_follow_rekeyed_leases_and_pending_work_without_backend_callbacks(
     let binding = group.bind_interrupt(4, &live, 11).unwrap();
     assert_eq!(binding.pending, Some(11));
     assert_eq!(binding.previous, None);
-    assert_eq!(group.interrupt_target(3), Some(&11));
+    assert_eq!(group.interrupt_target(&a), None);
+    assert_eq!(group.interrupt_target(&b), Some(&11));
+    assert!(group.quiescent(&a));
+    assert!(!group.quiescent(&b));
     assert_eq!(
         group
             .interrupt_targets()
