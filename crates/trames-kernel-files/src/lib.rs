@@ -12,6 +12,7 @@ pub mod locks;
 mod numbers;
 pub mod open;
 pub mod permission;
+pub mod pid;
 mod position;
 pub mod status;
 use alloc::{

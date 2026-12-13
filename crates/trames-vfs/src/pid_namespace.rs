@@ -3,9 +3,10 @@
 //! their lifecycle transactions synchronize. No CPU/guest-memory access locks.
 use super::*;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc, Mutex, Weak,
 };
+use trames_kernel_files::pid::{self, Numbers, State};
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
 static NEXT: AtomicU64 = AtomicU64::new(0xd000_0000);
 
@@ -16,18 +17,9 @@ pub(super) struct PidSpace {
     parent: Option<PidNamespace>,
     depth: usize,
     ptrace_scope: Arc<std::sync::atomic::AtomicU32>,
-    init: AtomicU64,
-    dead: AtomicBool,
-    maps: Mutex<Ids>,
+    state: State,
+    maps: Mutex<Numbers<Identity>>,
     registry: Arc<Mutex<Vec<Weak<PidSpace>>>>,
-}
-struct Ids {
-    next: u32,
-    ids: BTreeMap<u32, Id>,
-}
-struct Id {
-    local: u32,
-    owner: Weak<Identity>,
 }
 /// Original PID identity retained by tasks, process groups, sessions and queued
 /// signal senders. It owns only namespace translations, never an executing task.
@@ -47,13 +39,7 @@ impl Drop for Identity {
         // Allocation takes root -> leaf locks. Retirement takes one at a time
         // in the same order; no task directory or registry scan is involved.
         for namespace in &self.namespaces {
-            let mut maps = namespace.0.maps.lock().unwrap();
-            if maps.ids.get(&self.global).is_some_and(|id| {
-                std::ptr::eq(id.owner.as_ptr(), self)
-                    && namespace.0.init.load(Ordering::Relaxed) != self.global as u64
-            }) {
-                maps.ids.remove(&self.global);
-            }
+            namespace.0.maps.lock().unwrap().retire(self.global, self);
         }
     }
 }
@@ -91,12 +77,8 @@ impl PidNamespace {
                 .map_or_else(|| Arc::new(1.into()), |p| p.0.ptrace_scope.clone()),
             parent,
             depth,
-            init: AtomicU64::new(u64::MAX),
-            dead: AtomicBool::new(false),
-            maps: Mutex::new(Ids {
-                next: 1,
-                ids: BTreeMap::new(),
-            }),
+            state: State::default(),
+            maps: Mutex::default(),
             registry: registry.clone(),
         }));
         all.push(Arc::downgrade(&n.0));
@@ -171,14 +153,7 @@ impl PidNamespace {
         if self.0.parent.is_none() {
             global
         } else {
-            self.0
-                .maps
-                .lock()
-                .unwrap()
-                .ids
-                .get(&global)
-                .map(|id| id.local)
-                .unwrap_or(0)
+            self.0.maps.lock().unwrap().local(global)
         }
     }
     pub fn global(&self, local: u32) -> Option<u32> {
@@ -188,14 +163,7 @@ impl PidNamespace {
         if self.0.parent.is_none() {
             Some(local)
         } else {
-            self.0
-                .maps
-                .lock()
-                .unwrap()
-                .ids
-                .iter()
-                .find(|(_, id)| id.local == local)
-                .map(|(g, _)| *g)
+            self.0.maps.lock().unwrap().global(local)
         }
     }
     pub fn contains(&self, other: &Self) -> bool {
@@ -209,21 +177,18 @@ impl PidNamespace {
         false
     }
     pub fn init(&self) -> u32 {
-        match self.0.init.load(Ordering::Relaxed) {
-            u64::MAX => 1,
-            init => init as u32,
-        }
+        self.0.state.init()
     }
     pub fn is_nested(&self) -> bool {
         self.0.parent.is_some()
     }
     pub fn is_dead(&self) -> bool {
-        self.0.dead.load(Ordering::Relaxed) || self.0.parent.as_ref().is_some_and(Self::is_dead)
+        self.0.state.dead() || self.0.parent.as_ref().is_some_and(Self::is_dead)
     }
     pub fn terminate(&self) {
         // Serialize death with any descendant allocation holding this ancestor.
         let _ids = self.0.maps.lock().unwrap();
-        self.0.dead.store(true, Ordering::Relaxed);
+        self.0.state.terminate();
     }
     pub fn parent(&self) -> Option<Self> {
         self.0.parent.clone()
@@ -233,14 +198,7 @@ impl PidNamespace {
     pub fn retain(&self, global: u32) -> Option<PidReference> {
         let mut at = Some(self);
         while let Some(namespace) = at.filter(|n| n.is_nested()) {
-            let identity = namespace
-                .0
-                .maps
-                .lock()
-                .unwrap()
-                .ids
-                .get(&global)
-                .and_then(|id| id.owner.upgrade());
+            let identity = namespace.0.maps.lock().unwrap().retain(global);
             if let Some(identity) = identity {
                 return Some(PidReference(identity));
             }
@@ -280,36 +238,18 @@ impl PidNamespace {
         // allocator before publishing any ID; failure consumes no ancestor ID.
         // Registry operations never run while these map locks are held.
         chain.reverse();
-        let mut maps: Vec<_> = chain.iter().map(|n| n.0.maps.lock().unwrap()).collect();
-        if chain.iter().any(|n| n.0.dead.load(Ordering::Relaxed)) {
-            return Err(Errno(12));
-        }
-        if maps.iter().any(|m| m.next >= i32::MAX as u32) {
-            return Err(Errno(11));
-        }
-        commit()?;
-        let identity = Arc::new(Identity {
-            global,
-            namespaces: chain
-                .iter()
-                .filter(|n| n.is_nested())
-                .map(|n| (*n).clone())
-                .collect(),
-        });
-        for (n, map) in chain.iter().zip(&mut maps).filter(|(n, _)| n.is_nested()) {
-            let local = map.next;
-            map.ids.insert(
+        let mut maps: Vec<_> = chain
+            .iter()
+            .map(|n| (&n.0.state, n.0.maps.lock().unwrap()))
+            .collect();
+        let identity = pid::publish(&mut maps, global, || {
+            commit().map_err(|error| error.0)?;
+            Ok(Arc::new(Identity {
                 global,
-                Id {
-                    local,
-                    owner: Arc::downgrade(&identity),
-                },
-            );
-            map.next = local + 1;
-            if local == 1 {
-                n.0.init.store(global as u64, Ordering::Relaxed);
-            }
-        }
+                namespaces: chain[1..].iter().map(|n| (*n).clone()).collect(),
+            }))
+        })
+        .map_err(Errno)?;
         // Do not run final identity destruction while holding these map locks.
         drop(maps);
         Ok(Some(PidReference(identity)))
@@ -553,7 +493,7 @@ mod tests {
         .unwrap();
     }
     #[test]
-    fn concurrent_allocations_publish_unique_ancestor_ids_and_roll_back_limits() {
+    fn concurrent_allocations_publish_unique_ancestor_ids_and_roll_back_failed_births() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<PidNamespace>();
         let root = PidNamespace::default();
@@ -601,12 +541,48 @@ mod tests {
         for child in children {
             assert_eq!(child, (1..49).collect());
         }
-        let before = parent.0.maps.lock().unwrap().next;
-        a.0.maps.lock().unwrap().next = i32::MAX as u32;
-        assert!(matches!(a.allocate(9000), Err(Errno(11))));
+        let before = parent.0.maps.lock().unwrap().next_local();
+        assert!(matches!(
+            a.allocate_with(9000, || Err(Errno(11))),
+            Err(Errno(11))
+        ));
         drop(references);
-        assert_eq!(parent.0.maps.lock().unwrap().next, before);
+        assert_eq!(parent.0.maps.lock().unwrap().next_local(), before);
         assert_eq!(parent.local(9000), 0);
+        // A child namespace pins its own init translation. The ancestor
+        // releases that same global ID once its final owner is gone.
+        for local in 2..98 {
+            assert_eq!(parent.global(local), None);
+        }
+        for child in [&a, &b] {
+            assert_eq!(child.global(1), Some(child.init()));
+            assert_eq!(child.local(child.init()), 1);
+            assert_eq!(parent.local(child.init()), 0);
+            for local in 2..49 {
+                assert_eq!(child.global(local), None);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_pid_reference_cannot_remove_a_replacement_in_either_index() {
+        let root = PidNamespace::default();
+        let child = PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap();
+        let _init = child.allocate(8).unwrap();
+        let first = child.allocate(9).unwrap();
+        let retained = child.retain(9).unwrap();
+        drop(first);
+        assert_eq!(child.global(2), Some(9));
+        // Exercise owner matching even though the session allocator does not
+        // normally reuse a global task number.
+        let replacement = child.allocate(9).unwrap();
+        std::thread::spawn(move || drop(retained)).join().unwrap();
+        assert_eq!(child.global(2), None);
+        assert_eq!(child.local(9), 3);
+        assert_eq!(child.global(3), Some(9));
+        drop(replacement);
+        assert_eq!(child.local(9), 0);
+        assert_eq!(child.global(3), None);
     }
     #[test]
     fn termination_and_child_allocation_commit_without_partial_ancestor_ids() {
@@ -637,10 +613,10 @@ mod tests {
                 }
                 other => panic!("unexpected allocation: {other:?}"),
             }
-            let before = parent.0.maps.lock().unwrap().next;
+            let before = parent.0.maps.lock().unwrap().next_local();
             assert!(child.is_dead());
             assert!(matches!(child.allocate(4), Err(Errno(12))));
-            assert_eq!(parent.0.maps.lock().unwrap().next, before);
+            assert_eq!(parent.0.maps.lock().unwrap().next_local(), before);
         }
     }
     #[test]
