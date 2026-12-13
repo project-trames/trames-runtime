@@ -6,43 +6,36 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
-use trames_memory::{Access, FastmemAllocator, FastmemMapping, FastmemStorage, HardwarePageInfo};
-#[derive(Default)]
-struct Publications {
-    private: bool,
-    pages: Vec<u64>,
-}
-impl Publications {
-    fn add(&mut self, page: u64, token: Option<&trames_memory::HardwareWriteFrame>) {
-        if token.is_some_and(|token| !token.needs_publication()) {
-            self.private = true;
-        } else {
-            // A missing token during revalidation still requires publication.
-            self.pages.push(page);
-        }
-    }
-}
+use trames_memory::{
+    Access, CpuMemory, FastmemAllocator, FastmemMapping, FastmemReservation, FastmemStorage,
+    HardwarePageInfo, HardwareWriteFrame, HardwareWrites, PageWriter, PAGE_SIZE,
+};
 
 struct Resident {
     mapping: Arc<FastmemMapping>,
     info: Vec<HardwarePageInfo>,
     write: bool,
-    private_writes: bool,
 }
-use trames_memory::{CpuMemory, FastmemReservation, PageWriter, PAGE_SIZE};
 
 pub const ARENA_BITS: u32 = 34;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Version {
+    mm: u64,
+    generation: u64,
+    writes: u64,
+    publication: (u64, u64),
+}
 pub struct Arena {
     pub membase: Arc<std::sync::atomic::AtomicUsize>,
     reservation: Option<FastmemReservation>,
     projected: HashMap<u64, bool>,
     writers: Vec<PageWriter>,
     resident: BTreeMap<u64, Resident>,
-    version: Option<(u64, u64, u64)>,
-    private_writers: usize,
+    version: Option<Version>,
+    writable_granules: usize,
     // Only providers requiring per-page publication live here. Canonical
     // private RAM uses the existing one-bit VM publication, as hardware MMUs do.
-    publications: HashMap<u64, Vec<u64>>,
+    publications: HardwareWrites,
     allocator: FastmemAllocator,
     #[cfg(test)]
     pub(super) sync_calls: usize,
@@ -64,8 +57,8 @@ impl Arena {
             writers: Vec::new(),
             resident: BTreeMap::new(),
             version: None,
-            private_writers: 0,
-            publications: HashMap::new(),
+            writable_granules: 0,
+            publications: HardwareWrites::default(),
             allocator: FastmemAllocator::default(),
             #[cfg(test)]
             sync_calls: 0,
@@ -178,23 +171,30 @@ impl Arena {
             self.checked_pages = 0;
         }
         let (generation, writes) = view.hardware_view_version();
-        let now = (view.instruction_identity().0, generation, writes);
+        let now = Version {
+            mm: view.instruction_identity().0,
+            generation,
+            writes,
+            publication: view.hardware_publication().identity(),
+        };
         if self.version == Some(now) {
             return;
         }
         if let Some(old) = self.version {
-            if old.0 != now.0 {
+            if old.mm != now.mm {
                 self.clear_resident();
                 self.allocator.clear();
-            } else if old.1 != now.1 {
+            } else if old.generation != now.generation || old.publication != now.publication {
                 let granule = trames_memory::host_mapping_granule() as u64;
-                let ranges = view.hardware_mapping_ranges(old.1).map(|ranges| {
-                    trames_execution::memory::changes::MappingChanges::aligned(
-                        ranges,
-                        granule,
-                        1 << ARENA_BITS,
-                    )
-                });
+                let ranges = view
+                    .hardware_sync_ranges(old.generation, old.publication.0)
+                    .map(|ranges| {
+                        trames_execution::memory::changes::MappingChanges::aligned(
+                            ranges.into_iter(),
+                            granule,
+                            1 << ARENA_BITS,
+                        )
+                    });
                 let mut revoked = Vec::new();
                 let mut retained_writers = Vec::new();
                 #[cfg(test)]
@@ -237,13 +237,11 @@ impl Arena {
                 }
             }
         }
-        if self.private_writers != 0 {
-            view.mark_hardware_private_writes();
-        }
-        for pages in self.publications.values() {
-            for &page in pages {
-                let _ = view.mark_hardware_write(page);
-            }
+        // Exactly one Arena per mm. Publish before this generation runs,
+        // including resident writes that will not fault again. A stale
+        // grant must fault back through admission, never run unjournaled.
+        if self.writable_granules != 0 && self.publications.publish(view).is_err() {
+            self.clear_resident();
         }
         self.version = Some(now);
     }
@@ -273,7 +271,7 @@ impl Arena {
         let allocation = std::cell::OnceCell::new();
         let mut owners = Vec::with_capacity(granule / PAGE_SIZE as usize);
         let mut infos = Vec::with_capacity(owners.capacity());
-        let mut publications = Publications::default();
+        let mut publications = Vec::new();
         for offset in (0..granule).step_by(PAGE_SIZE as usize) {
             let page = guest + offset as u64;
             let fault = if address & !(PAGE_SIZE - 1) == page {
@@ -316,7 +314,12 @@ impl Arena {
                 }
             }
             if write {
-                publications.add(page, admission.write.as_ref());
+                let Some(token) = admission.write else {
+                    return false;
+                };
+                if token.needs_publication() {
+                    publications.push((page, token));
+                }
             }
             infos.push(info);
             owners.push(storage);
@@ -330,9 +333,16 @@ impl Arena {
             if let Some(binding) = self.resident.get_mut(&guest) {
                 if binding.mapping.same_owner(storage) && unsafe { binding.mapping.upgrade_write() }
                 {
+                    if binding.write {
+                        self.writable_granules -= 1;
+                        for i in 0..binding.info.len() {
+                            self.publications
+                                .replace(guest + i as u64 * PAGE_SIZE, None);
+                        }
+                    }
                     binding.write = true;
                     binding.info = infos;
-                    self.install_publications(guest, publications);
+                    self.install_publications(publications);
                     return true;
                 }
             }
@@ -348,44 +358,44 @@ impl Arena {
                 mapping,
                 info: infos,
                 write,
-                private_writes: false,
             },
         );
         if write {
-            self.install_publications(guest, publications);
+            self.install_publications(publications);
         }
         true
     }
     fn refresh_publication(&mut self, view: &trames_memory::parallel::View, guest: u64) {
-        let mut publications = Publications::default();
         for i in 0..self.resident[&guest].info.len() {
             let page = guest + i as u64 * PAGE_SIZE;
-            publications.add(page, view.hardware_write_frame(page).ok().as_ref());
+            let Ok(token) = view.hardware_write_frame(page) else {
+                self.remove_resident(guest);
+                return;
+            };
+            self.publications.replace(page, Some(token));
         }
-        self.install_publications(guest, publications);
     }
-    fn install_publications(&mut self, guest: u64, publications: Publications) {
-        let binding = self.resident.get_mut(&guest).unwrap();
-        self.private_writers -= usize::from(binding.private_writes);
-        binding.private_writes = publications.private;
-        self.private_writers += usize::from(binding.private_writes);
-        if publications.pages.is_empty() {
-            self.publications.remove(&guest);
-        } else {
-            self.publications.insert(guest, publications.pages);
+    fn install_publications(&mut self, publications: Vec<(u64, HardwareWriteFrame)>) {
+        self.writable_granules += 1;
+        for (page, token) in publications {
+            self.publications.replace(page, Some(token));
         }
     }
     fn remove_resident(&mut self, guest: u64) {
         drop(self.take_resident(guest));
     }
     fn take_resident(&mut self, guest: u64) -> Option<Arc<FastmemMapping>> {
-        self.publications.remove(&guest);
-        if let Some(binding) = self.resident.remove(&guest) {
-            self.private_writers -= usize::from(binding.private_writes);
-            Some(binding.mapping)
-        } else {
-            None
+        let binding = self.resident.remove(&guest)?;
+        if binding.write {
+            self.writable_granules -= 1;
+            if !self.publications.is_empty() {
+                for i in 0..binding.info.len() {
+                    self.publications
+                        .replace(guest + i as u64 * PAGE_SIZE, None);
+                }
+            }
         }
+        Some(binding.mapping)
     }
     pub fn clear(&mut self) {
         let mut pages: Vec<_> = self.projected.keys().copied().collect();
@@ -459,7 +469,7 @@ mod tests {
             view.enable_hardware();
             arena.sync(&mut view);
             if !permissions.write {
-                assert_eq!(arena.private_writers, 0);
+                assert_eq!(arena.writable_granules, 0);
                 assert!(arena.publications.is_empty());
                 assert!(!arena.resident.contains_key(&page));
             }
@@ -484,7 +494,7 @@ mod tests {
                 permissions.write
             );
             if permissions.write {
-                assert_eq!(arena.private_writers, 1);
+                assert_eq!(arena.writable_granules, 1);
                 assert!(arena.publications.is_empty());
             }
         }
@@ -572,7 +582,6 @@ mod tests {
                     mapping,
                     info: Vec::new(),
                     write: false,
-                    private_writes: false,
                 },
             );
         }

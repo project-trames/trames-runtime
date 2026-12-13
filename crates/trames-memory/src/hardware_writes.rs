@@ -5,9 +5,10 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
 };
+use trames_execution::memory::dirty::DirtyPages;
 
 /// One entry per writing address space, shared by all writable aliases of
 /// these bytes. Only version observers and binding edits visit this list.
@@ -18,19 +19,37 @@ struct Writers {
     retired: u64,
     live: Vec<Writer>,
 }
+// Only conservative (non-PTE) backends build this cache. The original
+// backend lock excludes membership changes during publication. Concurrent
+// publishers may race to validate, but never replay a different schema.
+#[derive(Debug)]
+struct Replay {
+    stamp: u64,
+    schema: (u64, u64),
+    journal: Weak<DirtyPages>,
+    words: Box<[(usize, u64)]>,
+}
+#[derive(Default, Debug)]
+struct Clock {
+    sequence: AtomicU64,
+    replay: parking_lot::RwLock<Option<Replay>>,
+}
+
 #[derive(Debug)]
 struct Writer {
-    clock: Arc<AtomicU64>,
+    clock: Arc<Clock>,
+    // When only one alias remains, recover its root without a per-page set.
+    root_xor: usize,
     start: u64,
     aliases: usize,
 }
 impl Writer {
     fn delta(&self) -> u64 {
-        self.clock.load(Relaxed).wrapping_sub(self.start)
+        self.clock.sequence.load(Relaxed).wrapping_sub(self.start)
     }
 }
 impl PageWriters {
-    fn bind(&self, clock: &Arc<AtomicU64>) {
+    fn bind(&self, clock: &Arc<Clock>, root: usize) {
         let mut writers = self.0.write();
         if let Some(w) = writers
             .live
@@ -38,15 +57,17 @@ impl PageWriters {
             .find(|w| Arc::ptr_eq(&w.clock, clock))
         {
             w.aliases += 1;
+            w.root_xor ^= root;
         } else {
             writers.live.push(Writer {
                 clock: clock.clone(),
-                start: clock.load(Relaxed),
+                start: clock.sequence.load(Relaxed),
+                root_xor: root,
                 aliases: 1,
             });
         }
     }
-    fn unbind(&self, clock: &Arc<AtomicU64>) {
+    fn unbind(&self, clock: &Arc<Clock>, root: usize) {
         let mut writers = self.0.write();
         let i = writers
             .live
@@ -54,10 +75,27 @@ impl PageWriters {
             .position(|w| Arc::ptr_eq(&w.clock, clock))
             .expect("registered writer");
         writers.live[i].aliases -= 1;
+        writers.live[i].root_xor ^= root;
         if writers.live[i].aliases == 0 {
             let w = writers.live.swap_remove(i);
             writers.retired = writers.retired.wrapping_add(w.delta());
         }
+    }
+    /// smaps can be queried through another mm sharing the same physical
+    /// page. A packed replay updates only the originating mm's journal.
+    pub(crate) fn pending(&self) -> bool {
+        self.0.read().live.iter().any(|writer| {
+            if writer.aliases != 1 {
+                return false;
+            }
+            let replay = writer.clock.replay.read();
+            replay
+                .as_ref()
+                .and_then(|r| r.journal.upgrade())
+                .is_some_and(|journal| {
+                    writer.root_xor / 64 < journal.word_count() && journal.armed(writer.root_xor)
+                })
+        })
     }
     pub(crate) fn revision(&self) -> u64 {
         let writers = self.0.read();
@@ -74,7 +112,7 @@ impl PageWriters {
 /// earlier dirty obligations intact until the original mm joins.
 #[derive(Default)]
 struct Batch {
-    clock: Arc<AtomicU64>,
+    clock: Arc<Clock>,
     count: usize,
     previous: u64,
     stamp: OnceLock<u64>,
@@ -83,6 +121,9 @@ struct Batch {
 impl Batch {
     fn change(&mut self) {
         if let Some(stamp) = self.stamp.take() {
+            // No old root may be observed through a replacement binding.
+            // This lock is released before any physical writer is edited.
+            self.clock.replay.write().take();
             self.previous = stamp;
             self.added.clear();
         }
@@ -102,13 +143,19 @@ pub struct HardwareWrites {
     // maintain this index. No frame or RAM ownership is retained here.
     tracked: Option<BTreeMap<u64, [u64; 8]>>,
     #[cfg(test)]
+    pub(crate) replayed_words: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) force_scalar: bool,
+    #[cfg(test)]
     regroupings: usize,
     epochs: HashMap<usize, (usize, Arc<std::sync::atomic::AtomicU64>)>,
 }
 impl Drop for HardwareWrites {
     fn drop(&mut self) {
-        for writers in self.bindings.values().filter_map(|w| w.writers.as_ref()) {
-            writers.unbind(&self.batch.clock);
+        for token in self.bindings.values() {
+            if let Some(writers) = &token.writers {
+                writers.unbind(&self.batch.clock, token.root);
+            }
         }
     }
 }
@@ -171,7 +218,12 @@ impl HardwareWrites {
                     (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                     _ => false,
                 };
-                if same_epoch && same_writers && old.publication_word() == new.publication_word() {
+                if same_epoch
+                    && same_writers
+                    && old.publication_word() == new.publication_word()
+                    && (old.writers.is_none()
+                        || (old.vm, old.base, old.storage) == (new.vm, new.base, new.storage))
+                {
                     *old = write.expect("present replacement");
                     return;
                 }
@@ -196,17 +248,27 @@ impl HardwareWrites {
                 }
             }
         }
-        if let Some(writers) = previous.as_ref().and_then(|w| w.writers.as_ref()) {
+        if let Some(HardwareWriteFrame {
+            writers: Some(writers),
+            root,
+            ..
+        }) = &previous
+        {
             self.batch.change();
-            writers.unbind(&self.batch.clock);
+            writers.unbind(&self.batch.clock, *root);
             self.batch.count -= 1;
             if self.batch.count == 0 {
                 self.batch.added.clear();
             }
         }
-        if let Some(writers) = write.as_ref().and_then(|w| w.writers.as_ref()) {
+        if let Some(HardwareWriteFrame {
+            writers: Some(writers),
+            root,
+            ..
+        }) = &write
+        {
             self.batch.change();
-            writers.bind(&self.batch.clock);
+            writers.bind(&self.batch.clock, *root);
             self.batch.count += 1;
             if self.tracked.is_none() {
                 self.batch.added.push(va);
@@ -250,17 +312,62 @@ impl HardwareWrites {
             *self.words.entry(word).or_default() |= bit;
         }
     }
+    fn arm_batch(&self, memory: &View, stamp: u64) -> Result<(), MemoryError> {
+        let journal = memory.hardware_journal();
+        let schema = memory.hardware_publication().identity();
+        // Aliased mappings also need their shared physical dirty mask.
+        let pack = self.batch.count >= 8 && !memory.hardware_aliases();
+        #[cfg(test)]
+        let pack = pack && !self.force_scalar;
+        if pack {
+            let cached = self.batch.clock.replay.read();
+            if let Some(previous) = cached.as_ref().filter(|r| {
+                r.stamp == stamp && r.schema == schema && r.journal.as_ptr() == Arc::as_ptr(journal)
+            }) {
+                #[cfg(test)]
+                self.replayed_words.fetch_add(previous.words.len(), Relaxed);
+                for &(word, bits) in &previous.words {
+                    journal.arm_word(word, bits);
+                }
+                return Ok(());
+            }
+        }
+
+        // Validate the exact token/frame pairs before caching root slots.
+        // Keep accepted prefixes armed if a later token is stale.
+        let mut words = Vec::<(usize, u64)>::new();
+        for token in self.bindings.values().filter(|t| t.writers.is_some()) {
+            memory.arm_hardware_write(token)?;
+            if pack {
+                let word = token.root / 64;
+                let bit = 1 << (token.root % 64);
+                match words.last_mut() {
+                    Some((index, mask)) if *index == word => *mask |= bit,
+                    _ => words.push((word, bit)),
+                }
+            }
+        }
+        if pack {
+            *self.batch.clock.replay.write() = Some(Replay {
+                stamp,
+                schema,
+                journal: Arc::downgrade(journal),
+                words: words.into_boxed_slice(),
+            });
+        }
+        Ok(())
+    }
     pub fn publish(&self, memory: &View) -> std::result::Result<(), MemoryError> {
         memory.mark_hardware_private_writes();
         let batch = &self.batch;
         if batch.count != 0 {
             // Keep cross-mm version observers conservative even when the
             // persistence journal is driven by hardware dirty bits.
-            batch.clock.fetch_add(1, Relaxed);
+            batch.clock.sequence.fetch_add(1, Relaxed);
         }
         if batch.count != 0 && self.tracked.is_none() {
             let stamp = *batch.stamp.get_or_init(crate::new_backing_identity);
-            let seen = memory.hardware_batch_stamp();
+            let seen = memory.hardware_journal().stamp();
             if seen != stamp {
                 if seen != 0 && seen == batch.previous {
                     for va in &batch.added {
@@ -269,11 +376,9 @@ impl HardwareWrites {
                         }
                     }
                 } else {
-                    for token in self.bindings.values().filter(|t| t.writers.is_some()) {
-                        memory.arm_hardware_write(token)?;
-                    }
+                    self.arm_batch(memory, stamp)?;
                 }
-                memory.set_hardware_batch_stamp(stamp);
+                memory.hardware_journal().set_stamp(stamp);
             }
         }
         // Private canonical RAM still needs the joined dirty bit above, even

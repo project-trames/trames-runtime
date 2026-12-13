@@ -539,6 +539,128 @@ mod tests {
         view.enable_hardware();
         view
     }
+    fn retained_writers(
+        pages: &[Arc<PublishedPage>],
+        registry: &mut crate::parallel::Registry,
+    ) -> (crate::Memory, crate::HardwareWrites) {
+        use crate::CpuMemory;
+        let mut memory = crate::Memory::default();
+        memory
+            .map_backed(
+                PAGE_SIZE,
+                pages
+                    .iter()
+                    .map(|page| page.clone() as Arc<dyn crate::PageBacking>)
+                    .collect(),
+                true,
+                crate::Permissions::RW,
+                false,
+            )
+            .unwrap();
+        let mut writes = crate::HardwareWrites::default();
+        let mut view = writer_view(&mut memory, registry);
+        for i in 1..=pages.len() as u64 {
+            let va = i * PAGE_SIZE;
+            view.write_array(va, [7]).unwrap();
+            let token = view.hardware_write_frame(va).unwrap();
+            assert!(token.writers.is_some());
+            writes.replace(va, Some(token));
+        }
+        writes.publish(&view).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        (memory, writes)
+    }
+
+    #[test]
+    fn packed_writers_keep_cross_mm_visibility_retry_suffix_and_reject_stale_slots() {
+        let pages: Vec<_> = (0..130).map(|_| PublishedPage::new()).collect();
+        let mut registry = Default::default();
+        let (mut memory, mut writes) = retained_writers(&pages, &mut registry);
+        let (mut peer, _) = retained_writers(&pages, &mut registry);
+        let counts = || {
+            pages
+                .iter()
+                .map(|p| p.published.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        };
+        let before = counts();
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        writes.publish(&view).unwrap();
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 3);
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), Some(false));
+        drop(view);
+        pages[64].fail.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            memory.commit_parallel(),
+            Err(crate::MemoryError::BackingIo(5))
+        ));
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), None);
+        assert_eq!(peer.worker_dirty_backing(130 * PAGE_SIZE), Some(false));
+        peer.commit_parallel().unwrap();
+        memory.commit_parallel().unwrap();
+        assert_eq!(peer.worker_dirty_backing(130 * PAGE_SIZE), None);
+        for (old, now) in before.into_iter().zip(counts()) {
+            assert_eq!(old + 1, now);
+        }
+        // Retaining a VA or a root index alone does not retain a write grant.
+        memory
+            .protect(PAGE_SIZE, PAGE_SIZE, crate::Permissions::R)
+            .unwrap();
+        let view = writer_view(&mut memory, &mut registry);
+        assert_eq!(writes.publish(&view), Err(crate::MemoryError::InvalidRange));
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 3);
+        writes.replace(PAGE_SIZE, None);
+        writes.publish(&view).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let before = counts();
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 6);
+        for (i, (old, now)) in before.into_iter().zip(counts()).enumerate() {
+            assert_eq!(old + usize::from(i != 0), now);
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode retained writer timing"]
+    fn packed_writers_benchmark() {
+        for count in [8, 512, 4096] {
+            let pages: Vec<_> = (0..count).map(|_| PublishedPage::new()).collect();
+            let mut registry = Default::default();
+            let (mut memory, mut writes) = retained_writers(&pages, &mut registry);
+            let initial = pages[0].published.load(Ordering::Relaxed);
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..128 {
+                let mode = (round ^ (round >> 1)) & 1;
+                writes.force_scalar = mode == 0;
+                let view = writer_view(&mut memory, &mut registry);
+                let start = std::time::Instant::now();
+                writes.publish(&view).unwrap();
+                let publication = start.elapsed().as_nanos();
+                drop(view);
+                memory.commit_parallel().unwrap();
+                times[mode].push((publication, start.elapsed().as_nanos()));
+            }
+            assert!(pages
+                .iter()
+                .all(|page| page.published.load(Ordering::Relaxed) == initial + 128));
+            for (mode, mut rows) in times.into_iter().enumerate() {
+                rows.sort_unstable();
+                let publish = rows[32].0;
+                rows.sort_unstable_by_key(|row| row.1);
+                eprintln!(
+                    "writers={count} packed={mode} publish_ns={publish} publish_and_commit_ns={}",
+                    rows[32].1
+                );
+            }
+        }
+    }
+
     #[test]
     fn tracked_writers_only_publish_harvested_pages_and_preserve_failed_suffix() {
         use crate::{HardwareWrites, Memory, Permissions};

@@ -473,11 +473,11 @@ impl View {
             epoch: frame.hardware_write_epoch.clone(),
         }
     }
-    pub(crate) fn hardware_batch_stamp(&self) -> u64 {
-        self.snapshot.dirty_pages.stamp()
+    pub(crate) fn hardware_journal(&self) -> &Arc<DirtyPages> {
+        &self.snapshot.dirty_pages
     }
-    pub(crate) fn set_hardware_batch_stamp(&self, stamp: u64) {
-        self.snapshot.dirty_pages.set_stamp(stamp);
+    pub(crate) fn hardware_aliases(&self) -> bool {
+        self.snapshot.has_aliases
     }
     pub(crate) fn arm_hardware_write(
         &self,

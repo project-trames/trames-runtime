@@ -36,7 +36,8 @@ fn trace(code: &[u8], mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64,
     // between scenarios. Keep the same CPU engine and registry throughout.
     mapping_trace(code, &mut run);
     quota_trace(code, &mut run);
-    shared_trace(code, run);
+    shared_trace(code, &mut run);
+    retained_writer_trace(code, run);
 }
 
 fn mapping_trace(
@@ -121,6 +122,7 @@ fn quota_trace(
 // backing metadata is refreshed before a retained engine runs again.
 struct FilePage {
     key: u64,
+    writer_versions: bool,
     bytes: Arc<SharedPage>,
     length: AtomicU64,
     version: AtomicU64,
@@ -138,6 +140,24 @@ impl FilePage {
     }
 }
 impl PageBacking for FilePage {
+    // As with a resident VFS mapping, writes to canonical storage do not
+    // replace a mapping. The separate truncate fixture remains unversioned.
+    fn parallel_versioned(&self) -> bool {
+        self.writer_versions
+    }
+    fn parallel_change_domain(&self) -> Option<(u64, u64)> {
+        self.writer_versions.then(|| (self.key, self.version()))
+    }
+    fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
+        self.writer_versions
+            .then(|| (self.key, self.length.load(Ordering::Relaxed)))
+    }
+    fn parallel_metadata_changes_since(&self, old: u64) -> Option<Vec<std::ops::Range<u64>>> {
+        (self.writer_versions && old == self.length.load(Ordering::Relaxed)).then(Vec::new)
+    }
+    fn hardware_writer_versions(&self) -> bool {
+        self.writer_versions
+    }
     fn check(&self, address: u64) -> Result<(), MemoryError> {
         if self.length.load(Ordering::Relaxed) == 0 {
             Err(MemoryError::Bus(address))
@@ -204,6 +224,66 @@ impl PageBacking for FilePage {
     }
 }
 
+// Keep the same engine and mm for successive joins. PTE tracking can
+// publish just the written page. Conservative backends can publish all
+// retained writers, but never a page that has lost write permission.
+fn retained_writer_trace(
+    code: &[u8],
+    mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64, MemoryError>,
+) {
+    const BASE: u64 = 0x80_0000;
+    let mut memory = setup(code, 11);
+    let files: Vec<_> = (0..12)
+        .map(|_| {
+            Arc::new(FilePage {
+                key: trames_memory::new_backing_identity(),
+                writer_versions: true,
+                bytes: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
+                length: AtomicU64::new(PAGE_SIZE),
+                version: AtomicU64::new(1),
+                writes: AtomicU64::new(0),
+            })
+        })
+        .collect();
+    memory
+        .map_backed(
+            BASE,
+            files
+                .iter()
+                .map(|f| f.clone() as Arc<dyn PageBacking>)
+                .collect(),
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+    let va = |i: usize| BASE + PAGE_SIZE * i as u64;
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(run(&mut memory, va(i), true), Ok(STORED));
+        assert!(file.writes.load(Ordering::Relaxed) > 0);
+    }
+    for protected in [false, true, false] {
+        let permissions = if protected {
+            Permissions::R
+        } else {
+            Permissions::RW
+        };
+        memory.protect(BASE, PAGE_SIZE, permissions).unwrap();
+        let first = usize::from(protected);
+        for (i, file) in files.iter().enumerate().skip(first) {
+            file.write(0, &0u64.to_le_bytes()).unwrap();
+            file.writes.store(0, Ordering::Relaxed);
+            files[0].writes.store(0, Ordering::Relaxed);
+            assert_eq!(run(&mut memory, va(i), true), Ok(STORED));
+            assert!(file.writes.load(Ordering::Relaxed) > 0);
+            assert_eq!(run(&mut memory, va(i), false), Ok(STORED));
+            if protected {
+                assert_eq!(files[0].writes.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+}
+
 fn shared_trace(
     code: &[u8],
     mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64, MemoryError>,
@@ -213,6 +293,7 @@ fn shared_trace(
     let mut b = setup(code, 2);
     let file = Arc::new(FilePage {
         key: trames_memory::new_backing_identity(),
+        writer_versions: false,
         bytes: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
         length: AtomicU64::new(PAGE_SIZE),
         version: AtomicU64::new(1),

@@ -13,6 +13,7 @@ pub struct Vm {
     pub(super) membase: Arc<AtomicUsize>,
     generation: AtomicU64,
     writes: AtomicU64,
+    publication: [AtomicU64; 2],
     pub(super) arena: Option<Arc<Mutex<fastmem::Arena>>>,
     // Bounded diagnostic execution and cooperative execution have different
     // exits. Never link their blocks together, even on simultaneous workers.
@@ -21,25 +22,30 @@ pub struct Vm {
 }
 pub struct Execution(Arc<Vm>, usize);
 impl Vm {
-    fn synced(&self, generation: u64, writes: u64) -> bool {
+    fn synced(&self, generation: u64, writes: u64, publication: (u64, u64)) -> bool {
         generation != 0
             && self.generation.load(Ordering::Acquire) == generation
             && self.writes.load(Ordering::Relaxed) == writes
+            && self.publication[0].load(Ordering::Relaxed) == publication.0
+            && self.publication[1].load(Ordering::Relaxed) == publication.1
             && self.generation.load(Ordering::Acquire) == generation
     }
     pub fn sync(&self, view: &mut trames_memory::parallel::View) {
         let (generation, writes) = view.hardware_view_version();
-        if self.synced(generation, writes) {
+        let publication = view.hardware_publication().identity();
+        if self.synced(generation, writes, publication) {
             return;
         }
         if let Some(arena) = &self.arena {
             let mut arena = arena.lock().unwrap();
-            if self.synced(generation, writes) {
+            if self.synced(generation, writes, publication) {
                 return;
             }
             self.generation.store(0, Ordering::Release);
             arena.sync(view);
             self.writes.store(writes, Ordering::Relaxed);
+            self.publication[0].store(publication.0, Ordering::Relaxed);
+            self.publication[1].store(publication.1, Ordering::Relaxed);
             self.generation.store(generation, Ordering::Release);
         }
     }
@@ -87,6 +93,7 @@ pub fn acquire(identity: u64) -> Arc<Vm> {
         membase,
         generation: AtomicU64::new(0),
         writes: AtomicU64::new(0),
+        publication: Default::default(),
         arena: arena.map(|arena| Arc::new(Mutex::new(arena))),
         caches: Default::default(),
         executing: Mutex::default(),

@@ -303,7 +303,12 @@ impl Memory {
         let frame = &snapshot.frames[*snapshot.pages.get(&base)?];
 
         (frame.bytes.dirty.load(Ordering::Relaxed) != 0
-            || snapshot.dirty_pages.armed(frame.root_frame))
+            || snapshot.dirty_pages.armed(frame.root_frame)
+            || frame
+                .bytes
+                .mutable()
+                .and_then(|page| page.hardware_writers.get())
+                .is_some_and(|writers| writers.pending()))
         .then_some(frame.bytes.private_source)
     }
 }

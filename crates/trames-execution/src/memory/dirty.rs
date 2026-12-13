@@ -85,8 +85,13 @@ impl DirtyPages {
     #[inline]
     pub fn arm(&self, frame: usize) {
         let bit = 1 << (frame % 64);
-        self.hardware[frame / 64].fetch_or(bit, Relaxed);
-        self.mark_word(frame / 64, bit);
+        self.arm_word(frame / 64, bit);
+    }
+    /// Re-arm validated grants without walking the pages in each word.
+    #[inline]
+    pub fn arm_word(&self, index: usize, bits: u64) {
+        self.hardware[index].fetch_or(bits, Relaxed);
+        self.mark_word(index, bits);
     }
 
     /// The full join already excludes writers to this mm's bitmap. Unlike
