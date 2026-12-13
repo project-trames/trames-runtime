@@ -43,26 +43,28 @@ impl<C: Cpu> Activate for Epoch<C> {
     }
 }
 
+use trames_kernel::futex::queue::Resume as FutexResume;
+
 enum ExecutionRequest {
+    RetireFutex(Arc<Wait>),
     Activate(Weak<dyn Activate>, u64),
     Control(Arc<dyn trames_engine::ExecutionInterrupt>),
     Memory(Arc<dyn trames_engine::ExecutionInterrupt>),
 }
-type ExitRequests = Vec<ExecutionRequest>;
+type ExitRequests = trames_kernel::sync::batch::Batch<ExecutionRequest>;
 // Publish pending bits under their original locks; invoke native cancellation
 // only after releasing those locks so returning peers can park concurrently.
 fn dispatch_exits(requests: ExitRequests) {
-    for request in requests {
-        match request {
-            ExecutionRequest::Activate(epoch, mask) => {
-                if let Some(epoch) = epoch.upgrade() {
-                    epoch.cover(mask);
-                }
+    requests.drain(|request| match request {
+        ExecutionRequest::RetireFutex(wait) => drop(wait),
+        ExecutionRequest::Activate(epoch, mask) => {
+            if let Some(epoch) = epoch.upgrade() {
+                epoch.cover(mask);
             }
-            ExecutionRequest::Control(cpu) => cpu.request_exit(),
-            ExecutionRequest::Memory(cpu) => cpu.request_memory_exit(),
         }
-    }
+        ExecutionRequest::Control(cpu) => cpu.request_exit(),
+        ExecutionRequest::Memory(cpu) => cpu.request_memory_exit(),
+    });
 }
 
 #[derive(Clone)]
@@ -210,12 +212,6 @@ impl WaitState {
     fn woken(&self) -> bool {
         matches!(self, Self::Futex { wait, .. } if wait.woken())
     }
-    fn value(&self) -> u64 {
-        match self {
-            Self::Futex { wait, .. } => wait.value(),
-            _ => 0,
-        }
-    }
     fn bind<C: Cpu>(&self, epoch: &Arc<Epoch<C>>) {
         if let Self::Futex { wait, .. } = self {
             let target = Arc::downgrade(epoch);
@@ -225,10 +221,11 @@ impl WaitState {
     fn matches_ticket(&self, ticket: &Arc<Ticket>) -> bool {
         matches!(self, Self::Futex { wait, .. } if Arc::ptr_eq(&wait.ticket, ticket))
     }
-    fn expire(self) -> u64 {
+    fn complete(self, cause: FutexResume, exits: &mut ExitRequests) -> u64 {
         match self {
-            Self::Futex { wait, .. } if wait.timeout() => 0u64.wrapping_sub(110),
-            Self::Futex { wait, .. } => wait.value(),
+            Self::Futex { wait, .. } => wait.complete(cause, |wait| {
+                exits.append(ExecutionRequest::RetireFutex(wait));
+            }),
             _ => 0,
         }
     }
@@ -565,14 +562,21 @@ impl<C: Cpu> Job<C> {
             },
         })
     }
-    fn review_deadline(&mut self, now: impl FnOnce() -> Instant) {
+    fn finish_wake(&mut self, exits: &mut ExitRequests) {
+        let waiting = self.waiting.take().expect("claimed futex wait");
+        let value = waiting.complete(FutexResume::Wake, exits);
+        self.work.trace.finish(&mut self.work.cpu, value);
+    }
+    fn review_deadline(&mut self, now: impl FnOnce() -> Instant, exits: &mut ExitRequests) {
         let Some((at, action)) = self.waiting.as_ref().and_then(WaitState::expiry) else {
             return;
         };
         if at > now() || self.stopped() || self.restart_sleep_after_stop() {
             return;
         }
-        if let Some(value) = action.apply(&mut self.waiting, WaitState::expire) {
+        if let Some(value) = action.apply(&mut self.waiting, |wait| {
+            wait.complete(FutexResume::Deadline, exits)
+        }) {
             self.work.trace.finish(&mut self.work.cpu, value);
         }
     }
@@ -1096,7 +1100,7 @@ impl<C: Cpu> Epoch<C> {
     /// The original execution leases close both pause/pre-entry orders. Existing
     /// workers remain available for accepted backing and lifecycle completion.
     pub fn pause_host(&self, paused: bool) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if self.host_pause.load(Ordering::Relaxed) == paused {
             return;
         }
@@ -1246,7 +1250,7 @@ impl<C: Cpu> Epoch<C> {
         };
         let mask = mask & ((1u64 << starter.capacity()) - 1);
         if mask != 0 && mask & self.active_slots() == 0 {
-            exits.push(ExecutionRequest::Activate(self.me.clone(), mask));
+            exits.append(ExecutionRequest::Activate(self.me.clone(), mask));
         }
     }
     pub fn bind_timers(self: &Arc<Self>, timers: Arc<trames_kernel::timers::Timers>) {
@@ -1452,7 +1456,7 @@ impl<C: Cpu> Epoch<C> {
         if C::EXACT_INSTRUCTIONS {
             return None;
         }
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let q = self.queues.lock();
         let mut preemption = self.preemption_slots.lock();
         let deadline = self.preemption_hint();
@@ -1472,7 +1476,7 @@ impl<C: Cpu> Epoch<C> {
             q.targets().map(|(mask, _)| mask),
             active,
             maintenance,
-            |interrupt| exits.push(ExecutionRequest::Control(interrupt.clone())),
+            |interrupt| exits.append(ExecutionRequest::Control(interrupt.clone())),
         );
         let next = next
             .into_iter()
@@ -1607,7 +1611,7 @@ impl<C: Cpu> Epoch<C> {
         self.add_inner(job, Some(memory));
     }
     fn add_inner(self: &Arc<Self>, mut job: Box<Job<C>>, dormant: Option<u64>) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         self.bind_job(&mut job);
         let pid = job.work.pid;
         let mut q = self.queues.lock();
@@ -1628,8 +1632,7 @@ impl<C: Cpu> Epoch<C> {
         if let Some(waiting) = &job.waiting {
             waiting.bind(self);
             if waiting.woken() {
-                job.work.trace.finish(&mut job.work.cpu, waiting.value());
-                job.waiting = None;
+                job.finish_wake(&mut exits);
             } else if job.uring.is_none() && !job.ring_ready() {
                 self.publish_deadline(waiting.deadline());
                 q.parked.insert(pid, job);
@@ -1737,7 +1740,7 @@ impl<C: Cpu> Epoch<C> {
     }
     /// One-way session completion. The waiting host receives no guest work.
     fn end(&self, reason: crate::execution_control::End) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         self.control.close(reason);
         q.domains.interrupt_host_pause(&mut exits);
@@ -1830,7 +1833,7 @@ impl<C: Cpu> Epoch<C> {
         q.domains.notify_ready();
     }
     pub fn checkpoint(&self, mut job: Box<Job<C>>, outcome: SliceOutcome) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let id = job.domain.as_ref().expect("registered VM").id;
         let mut q = self.queues.lock();
         self.returned_slot(&mut q, job.stats.worker);
@@ -1861,7 +1864,7 @@ impl<C: Cpu> Epoch<C> {
     /// this mm. Register a child there, never in the runnable queue early.
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn admit_checkpoint(&self, checkpoint: &mut Checkpoint<C>, mut job: Box<Job<C>>) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         self.bind_job(&mut job);
         let mut q = self.queues.lock();
         assert!(q.members.insert(job.work.pid), "duplicate created task");
@@ -1879,7 +1882,7 @@ impl<C: Cpu> Epoch<C> {
         mut job: Box<Job<C>>,
         memory: u64,
     ) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         self.bind_job(&mut job);
         let mut q = self.queues.lock();
         assert!(q.members.insert(job.work.pid), "duplicate created task");
@@ -2013,7 +2016,7 @@ impl<C: Cpu> Epoch<C> {
     /// The owner selected that task by MemoryReport resource identity, never a
     /// decoder epoch number or a PID from a prior incarnation.
     pub fn request_proc_reads(&self, pid: u32) -> bool {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         if !q.domains.pause_proc_reads(pid, &mut exits) {
             return false;
@@ -2025,7 +2028,7 @@ impl<C: Cpu> Epoch<C> {
         true
     }
     pub fn request_file_layouts(&self, pid: u32) -> bool {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         if !q.domains.pause_layouts(pid, &mut exits) {
             return false;
@@ -2118,7 +2121,7 @@ impl<C: Cpu> Epoch<C> {
         true
     }
     pub fn restore_checkpoint(&self, checkpoint: Checkpoint<C>, resume: bool) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         let (jobs, peers) = q.domains.restore(checkpoint, resume, &mut exits);
         for mut job in jobs {
@@ -2130,9 +2133,7 @@ impl<C: Cpu> Epoch<C> {
             }
             job.rearm_signals();
             if job.waiting.as_ref().is_some_and(|w| w.woken()) {
-                let value = job.waiting.as_ref().unwrap().value();
-                job.waiting = None;
-                job.work.trace.finish(&mut job.work.cpu, value);
+                job.finish_wake(&mut exits);
                 job.stats.resumes += 1;
             }
             let pending = job.hardware_wait.as_ref().is_some_and(|w| !w.ready())
@@ -2165,7 +2166,7 @@ impl<C: Cpu> Epoch<C> {
     /// One original queue custody/notification for a futex broadcast. Wake may
     /// precede park; its already-claimed ticket is then consumed by park below.
     pub fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>> {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         if self.control.stopped() {
             return tickets.to_vec();
@@ -2183,8 +2184,7 @@ impl<C: Cpu> Epoch<C> {
                     .is_some_and(|w| w.matches_ticket(ticket))
             }) {
                 let mut job = q.parked.remove(&ticket.pid).unwrap();
-                job.work.trace.finish(&mut job.work.cpu, ticket.value());
-                job.waiting = None;
+                job.finish_wake(&mut exits);
                 job.stats.resumes += 1;
                 self.ready(&mut q, job, &mut exits);
                 changed = true;
@@ -2216,7 +2216,7 @@ impl<C: Cpu> Epoch<C> {
         false
     }
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         let mut dispatched = false;
         loop {
@@ -2266,7 +2266,7 @@ impl<C: Cpu> Epoch<C> {
             // Each wake can transfer dormant siblings into a checkpoint.
             // Withdraw one original job at a time without a temporary PID list.
             while let Some(mut job) = q.parked.pop_expired(now, Instant::now) {
-                job.review_deadline(|| now);
+                job.review_deadline(|| now, &mut exits);
                 // I/O must perform a final resource check and scatter, even on
                 // timeout. Keep its pending call and do not execute SVC twice.
                 job.stats.resumes += 1;
@@ -2510,7 +2510,7 @@ impl<C: Cpu> Epoch<C> {
         }
     }
     pub fn park(&self, mut job: Box<Job<C>>, waiting: Option<WaitState>) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(waiting.is_some());
             if let (Some(WaitState::Page(wait)), Some(signal)) = (&waiting, &snapshot.io_wake) {
@@ -2539,7 +2539,8 @@ impl<C: Cpu> Epoch<C> {
         if let Some(waiting) = waiting {
             job.stats.waits += 1;
             if waiting.woken() {
-                job.work.trace.finish(&mut job.work.cpu, waiting.value());
+                let value = waiting.complete(FutexResume::Wake, &mut exits);
+                job.work.trace.finish(&mut job.work.cpu, value);
                 job.stats.resumes += 1;
                 self.ready(&mut q, job, &mut exits);
             } else {
@@ -2562,7 +2563,7 @@ impl<C: Cpu> Epoch<C> {
     /// Source-task maintenance reuses the task's existing wait subscriptions.
     /// It cannot complete an unrelated syscall or rearm a hardware/GPU wait.
     pub fn park_maintenance(&self, mut job: Box<Job<C>>) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(job.guest_waiting());
         }
@@ -2581,11 +2582,9 @@ impl<C: Cpu> Epoch<C> {
             return;
         } else {
             if job.waiting.as_ref().is_some_and(WaitState::woken) {
-                let value = job.waiting.as_ref().unwrap().value();
-                job.waiting = None;
-                job.work.trace.finish(&mut job.work.cpu, value);
+                job.finish_wake(&mut exits);
             } else {
-                job.review_deadline(Instant::now);
+                job.review_deadline(Instant::now, &mut exits);
             }
             if job.ring_ready() || !job.guest_waiting() {
                 self.ready(&mut q, job, &mut exits);
@@ -2603,7 +2602,7 @@ impl<C: Cpu> Epoch<C> {
         mut job: Box<Job<C>>,
         wait: Arc<trames_memory::HardwareWait>,
     ) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(true);
         }
@@ -2611,7 +2610,7 @@ impl<C: Cpu> Epoch<C> {
         let pid = job.work.pid;
         wait.subscribe(move || {
             if let Some(epoch) = weak.upgrade() {
-                let mut exits = Vec::new();
+                let mut exits = ExitRequests::default();
                 let mut q = epoch.queues.lock();
                 if q.parked
                     .get(&pid)
@@ -2652,7 +2651,7 @@ impl<C: Cpu> Epoch<C> {
         dispatch_exits(exits);
     }
     pub fn park_io(&self, mut job: Box<Job<C>>, pending: trames_linux::PendingIo) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(true);
         }
@@ -2684,7 +2683,7 @@ impl<C: Cpu> Epoch<C> {
         dispatch_exits(exits);
     }
     pub fn park_gpu(&self, mut job: Box<Job<C>>, pending: crate::gpu::Pending) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(true);
         }
@@ -2844,7 +2843,7 @@ impl<C: Cpu> Epoch<C> {
         self.lifecycle.get().is_some()
     }
     pub fn pause_memory(&self, id: u64) -> bool {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         if !q.domains.contains(id) {
             return false;
@@ -2858,7 +2857,7 @@ impl<C: Cpu> Epoch<C> {
     }
     /// All launched workers must have acknowledged stop before this call.
     pub fn drain(&self) -> Vec<Done<C>> {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         assert_eq!(q.running, 0);
         assert_eq!(
@@ -2945,7 +2944,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         }
     }
     fn wake_io(&self, signal: &Arc<trames_vfs::IoSignal>) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         if self.protocols.wake(signal) {
             self.next_deadline.store(0, Ordering::Relaxed);
             let mut q = self.queues.lock();
@@ -3052,7 +3051,7 @@ mod tests {
         observed: u64,
         native: bool,
     ) -> bool {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let result = epoch.close_idle(q, observed, native, &mut exits);
         parking_lot::MutexGuard::unlocked(q, || dispatch_exits(exits));
         result
@@ -3246,7 +3245,7 @@ mod tests {
             let pool = crate::workers::Pool::<Cpu>::new(2);
             let epoch = Epoch::with_events(Arc::new(Control::new(1000)), pool.events(), true);
             epoch.bind_starter(pool.starter());
-            let mut requests = Vec::new();
+            let mut requests = ExitRequests::default();
             epoch.activate_for(&mut requests, 3);
             assert_eq!(requests.len(), 1);
             assert_eq!(epoch.active_slots(), 0);
@@ -4349,6 +4348,43 @@ mod tests {
         assert!(done.iter().any(|d| matches!(d.waiting, Some(WaitState::Sleep { deadline: d, remaining: 0x1080 }) if d == deadline)));
     }
 
+    #[test]
+    fn futex_timeout_and_vector_wake_retire_other_keys_after_queue_unlock() {
+        for woken in [false, true] {
+            let table = crate::futex::Futexes::default();
+            let epoch = Epoch::new(Arc::new(Control::new(100)));
+            let keys = [(0, 1, 0x1000), (0, 1, 0x1004)];
+            let wait = table
+                .wait_vector(&keys, 1, None, || Ok::<_, ()>(()))
+                .unwrap();
+            let original = Arc::downgrade(&wait);
+            let mut task = job(1, &epoch);
+            task.waiting = Some(WaitState::Futex {
+                wait,
+                deadline: Some(Instant::now().into()),
+            });
+            if woken {
+                assert_eq!(table.wake(keys[1], 1, 1), 1);
+            }
+            let guard = epoch.queues.lock();
+            let mut exits = ExitRequests::default();
+            if woken {
+                task.finish_wake(&mut exits);
+            } else {
+                task.review_deadline(Instant::now, &mut exits);
+            }
+            assert!(task.waiting.is_none());
+            assert!(
+                original.upgrade().is_some(),
+                "retired under run queue guard"
+            );
+            assert_eq!(exits.len(), 1);
+            drop(guard);
+            dispatch_exits(exits);
+            assert!(original.upgrade().is_none());
+            assert!(table.kernel().is_empty());
+        }
+    }
     #[test]
     fn expired_wait_resumes_on_eligible_cpu_without_a_coordinator() {
         let table = crate::futex::Futexes::default();

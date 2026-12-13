@@ -102,11 +102,11 @@ impl Domain {
         })
     }
     pub fn barrier(&self, request: &crate::barrier::Dispatch, caller: usize) {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut active = self.interrupts.lock().unwrap();
         for (&slot, running) in active.iter_mut() {
             if let Some(interrupt) = running.barrier(request, slot, caller) {
-                exits.push(ExecutionRequest::Control(interrupt.clone()));
+                exits.append(ExecutionRequest::Control(interrupt.clone()));
             }
         }
         drop(active);
@@ -129,7 +129,7 @@ impl Domain {
                 parked.abort();
             }
             if let Some(interrupt) = target {
-                exits.push(ExecutionRequest::Control(interrupt.clone()));
+                exits.append(ExecutionRequest::Control(interrupt.clone()));
             }
         }
     }
@@ -144,7 +144,7 @@ impl Domain {
         self.paused.store(true, Ordering::Relaxed);
         for active in self.interrupts.lock().unwrap().values() {
             if let (Some(interrupt), _) = active.interrupt() {
-                exits.push(ExecutionRequest::Memory(interrupt.clone()));
+                exits.append(ExecutionRequest::Memory(interrupt.clone()));
             }
         }
     }
@@ -839,7 +839,7 @@ impl<C: Cpu> Domains<C> {
 #[cfg(all(test, trames_interpreter_conformance))]
 mod tests {
     fn send<R>(publish: impl FnOnce(&mut ExitRequests) -> R) -> R {
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let result = publish(&mut exits);
         dispatch_exits(exits);
         result
@@ -1435,7 +1435,7 @@ mod tests {
         let id = view.instruction_identity().0;
         epoch.add(job(1, view, &epoch));
         epoch.assign(&[(1, 0)]);
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         let mut checkpoint = {
             let mut q = epoch.queues.lock();
             q.domains.pause_bytes(id, &mut exits);
@@ -1487,7 +1487,7 @@ mod tests {
         q.ready.reserve(32);
         let capacity = q.ready.capacity();
         assert_eq!(q.parked.len(), 3);
-        let mut exits = Vec::new();
+        let mut exits = ExitRequests::default();
         q.domains.pause_bytes(id.unwrap(), &mut exits);
         epoch.capture_paused(&mut q);
         assert_eq!(

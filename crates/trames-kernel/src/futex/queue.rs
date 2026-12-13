@@ -231,7 +231,34 @@ pub struct Wait<P: Platform> {
     members: Vec<Arc<Ticket<P>>>,
     table: Arc<Table<P>>,
 }
+/// A wake already claimed this ticket, or its deadline can now compete for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    Wake,
+    Deadline,
+}
+
 impl<P: Platform> Wait<P> {
+    /// Settle the syscall before publishing the runnable task. Keep the
+    /// original registration alive across scheduler unlock if its final drop
+    /// could acquire one or more bucket locks. A claimed single was removed
+    /// by selection, so the common path needs no deferred action.
+    pub fn complete(self: Arc<Self>, cause: Resume, defer: impl FnOnce(Arc<Self>)) -> u64 {
+        let value = if cause == Resume::Deadline && self.timeout() {
+            0u64.wrapping_sub(110)
+        } else {
+            self.value()
+        };
+        if self.needs_unlink() {
+            defer(self);
+        }
+        value
+    }
+
+    fn needs_unlink(&self) -> bool {
+        !self.members.is_empty() || !self.woken()
+    }
+
     pub fn woken(&self) -> bool {
         self.ticket.state() == State::Woken
     }
@@ -245,10 +272,10 @@ impl<P: Platform> Wait<P> {
     /// Dropping just the executing worker's Arc must not leave a ticket that
     /// can consume a later wake intended for the task's new wait.
     pub fn cancel(&self) {
-        self.ticket.registration.result.cancel();
-        if self.members.is_empty() && self.woken() {
+        if !self.needs_unlink() {
             return;
         }
+        self.ticket.registration.result.cancel();
         for ticket in core::iter::once(&self.ticket).chain(&self.members) {
             self.unlink(ticket);
         }

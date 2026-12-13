@@ -63,6 +63,31 @@ fn keys_preserve_private_scope_shared_aliases_and_pending_faults() {
 }
 
 #[test]
+fn resume_preserves_a_winning_index_and_defers_only_bucket_cleanup() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let single = table
+        .wait_target(A, 1, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets.len(), 1);
+    assert_eq!(single.complete(Resume::Wake, |_| panic!()), 0);
+    for winner in [false, true] {
+        let wait = table
+            .wait_vector(&[A, B], 3, None, || Ok::<_, u32>(()))
+            .unwrap();
+        if winner {
+            assert_eq!(table.wake_regular(B, 1, 1).unwrap().tickets.len(), 1);
+        }
+        let mut retired = None;
+        let value = wait.complete(Resume::Deadline, |wait| retired = Some(wait));
+        assert_eq!(value, if winner { 1 } else { 0u64.wrapping_sub(110) });
+        assert!(retired.is_some() && !table.is_empty());
+        assert!(table.wake_regular(A, 1, 1).unwrap().tickets.is_empty());
+        drop(retired);
+        assert!(table.is_empty());
+    }
+}
+
+#[test]
 fn waitv_routes_a_requeued_member_once_to_the_latest_target() {
     let table: Arc<Table<Local>> = Arc::default();
     assert_eq!(shard(A), shard(C));

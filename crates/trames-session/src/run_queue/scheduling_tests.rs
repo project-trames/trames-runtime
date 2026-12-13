@@ -388,7 +388,7 @@ fn physical_mapping_and_control_cancels_run_after_queue_and_preemption_unlock() 
         .unwrap();
     assert!(lease.bind_interrupt(interrupt.clone()));
     // One actual mapping request publishes paused/pending before dispatching.
-    let mut exits = Vec::new();
+    let mut exits = ExitRequests::default();
     {
         let mut q = epoch.queues.lock();
         assert!(q.domains.pause_mappings(domain.id, &mut exits));
