@@ -7,12 +7,9 @@ use crate::{
     task_control::Group,
     task_parent::Parents,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, Weak,
 };
 use trames_vfs::PidNamespace;
 
@@ -100,18 +97,35 @@ pub struct Binding {
     pub control: Arc<Group>,
     pub presence: crate::task::Visibility,
 }
-struct Entry {
-    family: Arc<Family>,
-    binding: Binding,
-    parent: Weak<Family>,
-    children: BTreeMap<u32, Weak<Family>>,
-    pending: Option<i32>,
-    waiting: usize,
-    dependents: Vec<Weak<Family>>,
+type State = crate::lifecycle::family::Graph<Family, Binding>;
+impl crate::lifecycle::family::Identity for Family {
+    fn id(&self) -> u32 {
+        self.id.load(Ordering::Relaxed)
+    }
+    fn live(&self) -> bool {
+        self.live()
+    }
+    fn subreaper(&self) -> bool {
+        self.subreaper()
+    }
+    fn completed(&self) -> bool {
+        self.status().is_some()
+    }
 }
-#[derive(Default)]
-struct State {
-    entries: BTreeMap<u32, Entry>,
+impl crate::lifecycle::family::Job for Binding {
+    type Target = Arc<crate::signal::IoTask>;
+    fn job_ids(&self) -> (u32, u32) {
+        self.control.job_ids()
+    }
+    fn stopped(&self) -> bool {
+        self.control.job_stop_complete()
+    }
+    fn survivor(&self) -> Option<Self::Target> {
+        self.control.survivor().map(|(_, t)| t)
+    }
+    fn namespace_id(&self) -> u64 {
+        self.namespace.id()
+    }
 }
 impl State {
     fn publish(
@@ -129,35 +143,7 @@ impl State {
         let credential_identity = Arc::as_ptr(&binding.credentials) as usize;
         family.id.store(id, Ordering::Relaxed);
         let parent = self.entries.get(&family.parent()).map(|e| e.family.clone());
-        match self.entries.entry(id) {
-            std::collections::btree_map::Entry::Occupied(mut e)
-                if Arc::ptr_eq(&e.get().family, family) =>
-            {
-                e.get_mut().binding = binding;
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                e.insert(Entry {
-                    family: family.clone(),
-                    binding,
-                    parent: Weak::new(),
-                    children: BTreeMap::new(),
-                    pending: None,
-                    waiting: 0,
-                    dependents: Vec::new(),
-                });
-            }
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(Entry {
-                    family: family.clone(),
-                    binding,
-                    parent: Weak::new(),
-                    children: BTreeMap::new(),
-                    pending: None,
-                    waiting: 0,
-                    dependents: Vec::new(),
-                });
-            }
-        }
+        self.bind(family, binding);
         let notices = self.attach(id, parent, None);
         family.metadata.store(metadata, Ordering::Relaxed);
         family
@@ -166,70 +152,6 @@ impl State {
         family.presence.store(presence, Ordering::Relaxed);
         notices
     }
-    fn remove_family(&mut self, id: u32) -> Option<Entry> {
-        let entry = self.entries.remove(&id)?;
-        if let Some(parent) = entry
-            .parent
-            .upgrade()
-            .filter(|p| self.original(p).is_some())
-        {
-            self.entries
-                .get_mut(&parent.id.load(Ordering::Relaxed))
-                .unwrap()
-                .children
-                .remove(&id);
-        }
-        Some(entry)
-    }
-    fn original(&self, family: &Arc<Family>) -> Option<&Entry> {
-        self.entries
-            .get(&family.id.load(Ordering::Relaxed))
-            .filter(|e| Arc::ptr_eq(&e.family, family))
-    }
-    /// A live parent in another group of the same session prevents orphaning.
-    /// Linux excludes the global init process when evaluating this relationship.
-    fn job_link(&self, member: &Entry) -> Option<u32> {
-        let parent = member.parent.upgrade()?;
-        let parent = self.original(&parent)?;
-        if !parent.family.live() || parent.binding.id == 1 {
-            return None;
-        }
-        let (group, session) = member.binding.control.job_ids();
-        let (other, parent_session) = parent.binding.control.job_ids();
-        (group != 0 && group != other && session == parent_session).then_some(group)
-    }
-    fn orphan_targets(&self, groups: Vec<u32>) -> Vec<Arc<crate::signal::IoTask>> {
-        if groups.is_empty() {
-            return Vec::new();
-        }
-        // An exiting service can have children in many different job groups.
-        // Collect the affected memberships in one pass through the family graph.
-        let mut affected: BTreeMap<_, Vec<&Entry>> =
-            groups.into_iter().map(|g| (g, Vec::new())).collect();
-        for member in self.entries.values().filter(|e| e.family.live()) {
-            if let Some(members) = affected.get_mut(&member.binding.control.job_ids().0) {
-                members.push(member);
-            }
-        }
-        let mut targets = Vec::new();
-        for members in affected.into_values() {
-            if members
-                .iter()
-                .any(|m| m.binding.control.job_stop_complete())
-                && !members.iter().any(|m| self.job_link(m).is_some())
-            {
-                targets.extend(
-                    members
-                        .into_iter()
-                        .filter_map(|m| m.binding.control.survivor().map(|(_, t)| t)),
-                );
-            }
-        }
-        targets
-    }
-    fn parent_of(&self, family: &Arc<Family>) -> Option<Arc<Family>> {
-        self.original(family)?.parent.upgrade()
-    }
     fn attach(
         &mut self,
         id: u32,
@@ -237,27 +159,12 @@ impl State {
         adopter: Option<u32>,
     ) -> Vec<crate::children::Notice> {
         let family = self.entries[&id].family.clone();
-        let previous = self.entries[&id].parent.upgrade();
-        if let Some(old) = previous.and_then(|f| self.original(&f).map(|_| f)) {
-            self.entries
-                .get_mut(&old.id.load(Ordering::Relaxed))
-                .unwrap()
-                .children
-                .remove(&id);
-        }
+        self.link(id, parent.as_ref());
         let resources = parent
             .as_ref()
             .and_then(|p| self.original(p))
             .map(|e| (e.binding.children.clone(), e.binding.control.clone()));
-        if let Some(new) = parent.as_ref().filter(|p| self.original(p).is_some()) {
-            self.entries
-                .get_mut(&new.id.load(Ordering::Relaxed))
-                .unwrap()
-                .children
-                .insert(id, Arc::downgrade(&family));
-        }
         let entry = self.entries.get_mut(&id).unwrap();
-        entry.parent = parent.as_ref().map_or_else(Weak::new, Arc::downgrade);
         family.parent.store(
             parent.as_ref().map_or(0, |p| p.id.load(Ordering::Relaxed)),
             Ordering::Relaxed,
@@ -429,43 +336,10 @@ impl Families {
                         control: e.binding.control.clone(),
                     })
                     .collect();
-                let mut waiting = 0;
-                for victim in &victims {
-                    if victim.family.status().is_none() {
-                        state
-                            .entries
-                            .get_mut(&victim.id)
-                            .unwrap()
-                            .dependents
-                            .push(Arc::downgrade(family));
-                        waiting += 1;
-                    }
-                }
-                state.entries.get_mut(&id).unwrap().waiting = waiting;
+                state.wait_for(family, victims.iter().map(|victim| &victim.family));
                 return Retirement { victims };
             }
-            let mut reaper = state
-                .entries
-                .get(&namespace.init())
-                .map(|e| e.family.clone());
-            let mut ancestor = state.parent_of(family);
-            while let Some(current) = ancestor {
-                let Some(entry) = state.original(&current) else {
-                    break;
-                };
-                if entry.binding.namespace.id() != namespace.id() {
-                    break;
-                }
-                if current.subreaper() && current.live() {
-                    reaper = Some(current);
-                    break;
-                }
-                let next = entry.parent.upgrade();
-                if next.as_ref().is_some_and(|p| Arc::ptr_eq(p, &current)) {
-                    break;
-                }
-                ancestor = next;
-            }
+            let reaper = state.reaper(family, namespace.id(), namespace.init());
             let children = std::mem::take(&mut state.entries.get_mut(&id).unwrap().children);
             let mut notices = Vec::new();
             let mut exits = Vec::new();
@@ -537,32 +411,14 @@ impl Families {
     pub fn complete(&self, family: &Arc<Family>, status: i32) -> bool {
         let (exits, reaped, host_notices, reap_notices) = {
             let mut state = self.0.lock().unwrap();
-            let Some(_) = state.original(family) else {
-                return false;
-            };
             let id = family.id.load(Ordering::Relaxed);
-            state
-                .entries
-                .get_mut(&id)
-                .unwrap()
-                .pending
-                .get_or_insert(status);
-            let mut ready = vec![family.clone()];
             let mut exits = Vec::new();
             let mut host_notices = Vec::new();
             let mut reap_notices = Vec::new();
-            while let Some(current) = ready.pop() {
-                let Some(entry) = state.original(&current) else {
-                    continue;
-                };
-                if entry.waiting != 0 || current.status().is_some() {
-                    continue;
-                }
-                let Some(status) = entry.pending else {
-                    continue;
-                };
+            if !state.complete_ready(family, status, |state, entry, status| {
+                let current = &entry.family;
                 let signal_parent = state
-                    .parent_of(&current)
+                    .parent_of(current)
                     .and_then(|f| state.original(&f))
                     .map(|e| {
                         (
@@ -604,24 +460,8 @@ impl Families {
                         ),
                     ));
                 }
-                let id = current.id.load(Ordering::Relaxed);
-                let dependents =
-                    std::mem::take(&mut state.entries.get_mut(&id).unwrap().dependents);
-                for dependent in dependents {
-                    let Some(dependent) =
-                        dependent.upgrade().filter(|f| state.original(f).is_some())
-                    else {
-                        continue;
-                    };
-                    let entry = state
-                        .entries
-                        .get_mut(&dependent.id.load(Ordering::Relaxed))
-                        .unwrap();
-                    entry.waiting -= 1;
-                    if entry.waiting == 0 && entry.pending.is_some() {
-                        ready.push(dependent);
-                    }
-                }
+            }) {
+                return false;
             }
             (
                 exits,
@@ -887,6 +727,32 @@ mod tests {
             .victims
             .is_empty());
     }
+    #[test]
+    fn replacing_a_consumed_pid_unlinks_it_from_its_previous_parent() {
+        let families = Arc::new(Families::default());
+        let parents = Parents::default();
+        let ns = PidNamespace::default();
+        let _init = Process::new(&families, &parents, &ns, 1, 0);
+        let first = Process::new(&families, &parents, &ns, 10, 1);
+        let second = Process::new(&families, &parents, &ns, 20, 1);
+        let old = Process::new(&families, &parents, &ns, 30, 10);
+        families.retire(&old.family, &parents);
+        families.complete(&old.family, 0);
+        assert_eq!(first.wait(&ns), Ok(Some(30)));
+        // Publication of a new process can precede pruning of the old observer.
+        let new = Process::new(&families, &parents, &ns, 30, 20);
+        {
+            let state = families.0.lock().unwrap();
+            assert!(!state.entries[&10].children.contains_key(&30));
+            assert!(state.entries[&20].children[&30].ptr_eq(&Arc::downgrade(&new.family)));
+        }
+        families.prune_original(&old.family);
+        families.retire(&first.family, &parents);
+        assert_eq!(new.family.parent(), 20);
+        families.retire(&second.family, &parents);
+        assert_eq!(new.family.parent(), 1);
+    }
+
     #[test]
     fn delayed_original_exit_cannot_adopt_or_complete_a_reused_process_identity() {
         let families = Arc::new(Families::default());

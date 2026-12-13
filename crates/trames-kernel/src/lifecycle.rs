@@ -2,6 +2,7 @@
 //! Original task identity, family relationships, group exit and child waits.
 //! Callers serialize structural changes on the corresponding graph, group
 //! or child. Deliver returned notices only after leaving that transaction.
+pub mod family;
 pub mod group;
 pub mod members;
 pub mod parents;
