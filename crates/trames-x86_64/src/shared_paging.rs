@@ -533,11 +533,15 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     } else {
                         None
                     };
-                    if let Some((storage, info)) = current {
+                    if let Some((storage, mut info)) = current {
                         if old.live()
                             && storage.physical_address() == old.physical()
                             && info.permissions.read
                         {
+                            // Refresh only existing grants. A write upgrade
+                            // must fault so the installer registers any new
+                            // shared writer before publishing the writable PTE.
+                            info.writable &= old.flags & 2 != 0;
                             let new = flags(info);
                             if old.flags != new {
                                 entry(pt.as_ref(), i).swap(old.physical() | new, Ordering::AcqRel);

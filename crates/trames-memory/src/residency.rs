@@ -4,9 +4,10 @@
 //! exports pay on access. Worker frames retain the same per-page charge.
 use super::*;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize},
     Arc,
 };
+use trames_execution::memory::residency::{Admission, AtomicResidency, Residency};
 
 pub(super) struct Budget {
     pub(super) used: AtomicUsize,
@@ -256,13 +257,7 @@ impl Account {
 }
 pub(super) struct Charge {
     account: Arc<Account>,
-    // 0 = untouched, 1 = zero-page PTE (no RSS), 2 = resident, 3 = native extent, 5 = resident private
-    // mapping of the original cache page, 6 = fork-shared private page.
-    // The last two states need COW admission on first write. State 8 retains
-    // only obsolete byte pins after a private PTE was invalidated by truncate.
-    // Cold transitions use the original page's object mutex. Ordinary accesses
-    // consult only relaxed residency bits and the existing byte/region guards.
-    state: AtomicU8,
+    state: AtomicResidency,
     ownership: parking_lot::Mutex<Ownership>,
     major: AtomicBool,
 }
@@ -278,8 +273,8 @@ impl Charge {
     }
     pub(super) fn retire_mapping(&self) {
         let _owner = self.ownership.lock();
-        if matches!(self.state.load(Ordering::Relaxed), 2 | 5 | 6) {
-            self.state.store(8, Ordering::Relaxed);
+        if self.state.load().owns_rss() {
+            self.state.store(Residency::RETIRED);
             self.account.release(PAGE_SIZE as usize);
         }
         // Keep the physical lease on this old object until its last actual
@@ -288,7 +283,7 @@ impl Charge {
     pub(super) fn new(account: &Arc<Account>) -> Arc<Self> {
         Arc::new(Self {
             account: account.clone(),
-            state: AtomicU8::new(0),
+            state: AtomicResidency::new(Residency::ABSENT),
             ownership: Default::default(),
             major: AtomicBool::new(false),
         })
@@ -301,42 +296,34 @@ impl Charge {
         old: &Self,
         private: bool,
     ) -> Result<Arc<Self>, MemoryError> {
-        let native = old.state.load(Ordering::Relaxed) == 3;
+        let native = old.state.load() == Residency::NATIVE;
         old.materialize_native_owner()?;
         let mut owner = old.ownership.lock();
-        let state = old.state.load(Ordering::Relaxed);
-        let resident = old.resident();
+        let state = old.state.load();
+        let resident = state.resident();
         if resident {
             account.take(PAGE_SIZE as usize)?;
         }
-        let cow = private && (native || matches!(state, 2 | 6)) && owner.cache.is_none();
+        let cow = private
+            && (native || matches!(state, Residency::RESIDENT | Residency::FORK_SHARED))
+            && owner.cache.is_none();
         if cow && owner.physical.is_none() {
             owner.physical = Some(crate::cgroup_memory::PhysicalCharge::root());
         }
         Ok(Arc::new(Self {
             account: account.clone(),
-            state: AtomicU8::new(if cow && resident {
-                6
-            } else if state == 5 {
-                5
-            } else if resident {
-                2
-            } else if state == 1 {
-                1
-            } else {
-                0
-            }),
+            state: AtomicResidency::new(state.child(cow)),
             ownership: parking_lot::Mutex::new(owner.clone()),
             major: AtomicBool::new(false),
         }))
     }
     pub(super) fn fork_pending(&self) -> bool {
-        match self.state.load(Ordering::Relaxed) {
-            6 => true,
+        match self.state.load() {
+            Residency::FORK_SHARED => true,
             // Even an untouched native extent needs its block proof withdrawn
             // after fork: a later hardware store must not reach the child's
             // retained zero bytes. This marker carries no resident charge.
-            0 => self.ownership.lock().physical.is_some(),
+            Residency::ABSENT => self.ownership.lock().physical.is_some(),
             _ => false,
         }
     }
@@ -345,9 +332,9 @@ impl Charge {
         let owner = self.ownership.lock();
         if owner.cache.is_none()
             && owner.physical.is_some()
-            && self.state.load(Ordering::Relaxed) == 2
+            && self.state.load() == Residency::RESIDENT
         {
-            self.state.store(6, Ordering::Relaxed);
+            self.state.store(Residency::FORK_SHARED);
         }
     }
     pub(super) fn native(
@@ -357,7 +344,7 @@ impl Charge {
     ) -> Arc<Self> {
         Arc::new(Self {
             account: account.clone(),
-            state: AtomicU8::new(3),
+            state: AtomicResidency::new(Residency::NATIVE),
             ownership: parking_lot::Mutex::new(Ownership {
                 native: Some((native.clone(), offset)),
                 ..Default::default()
@@ -366,21 +353,21 @@ impl Charge {
         })
     }
     pub(super) fn promote_native(&self) -> Result<(), MemoryError> {
-        if self.state.load(Ordering::Relaxed) != 3 {
+        if self.state.load() != Residency::NATIVE {
             return self.ensure();
         }
         let mut owner = self.ownership.lock();
-        if self.state.load(Ordering::Relaxed) == 3 {
+        if self.state.load() == Residency::NATIVE {
             self.take(&mut owner, false)?;
         }
         Ok(())
     }
     fn materialize_native_owner(&self) -> Result<(), MemoryError> {
-        if self.state.load(Ordering::Relaxed) != 3 {
+        if self.state.load() != Residency::NATIVE {
             return Ok(());
         }
         let mut owner = self.ownership.lock();
-        if self.state.load(Ordering::Relaxed) == 3 {
+        if self.state.load() == Residency::NATIVE {
             let (native, offset) = owner.native.as_ref().expect("native allocation owner");
             let resident = native.page_resident(*offset)?;
             if resident {
@@ -388,27 +375,30 @@ impl Charge {
             }
             owner.physical = native.materialize(*offset, resident);
             owner.native = None;
-            self.state
-                .store(if resident { 2 } else { 0 }, Ordering::Relaxed);
+            self.state.store(if resident {
+                Residency::RESIDENT
+            } else {
+                Residency::ABSENT
+            });
         }
         Ok(())
     }
     pub(super) fn pte_present(&self, bytes: Option<&SharedPage>) -> Result<u8, MemoryError> {
-        if self.state.load(Ordering::Relaxed) == 1 {
+        if self.state.load() == Residency::ZERO {
             Ok(1)
         } else {
             self.page_resident(bytes)
         }
     }
     pub(super) fn page_resident(&self, bytes: Option<&SharedPage>) -> Result<u8, MemoryError> {
-        match self.state.load(Ordering::Relaxed) {
-            3 => bytes.map_or(Ok(1), SharedPage::native_page_resident),
-            2 | 5 | 6 => Ok(1),
+        match self.state.load() {
+            Residency::NATIVE => bytes.map_or(Ok(1), SharedPage::native_page_resident),
+            state if state.owns_rss() => Ok(1),
             _ => Ok(0),
         }
     }
     pub(super) fn present(&self) -> bool {
-        matches!(self.state.load(Ordering::Relaxed), 1 | 2 | 3 | 5 | 6)
+        self.state.load().present()
     }
     pub(super) fn major_fault(&self) {
         self.major.store(true, Ordering::Relaxed);
@@ -417,12 +407,7 @@ impl Charge {
         crate::fault_accounting::fault(self.major.swap(false, Ordering::Relaxed));
     }
     pub(super) fn note_zero_read(&self) {
-        if self.state.load(Ordering::Relaxed) == 0
-            && self
-                .state
-                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
+        if self.state.note_zero_read() {
             self.record_fault();
         }
     }
@@ -430,13 +415,13 @@ impl Charge {
         // Only quota membership: bytes are initialized before view publication
         // and shared CPU/native accesses use their own region/ARM ordering.
         // Do not turn accounting into a second acquire on ordinary accesses.
-        matches!(self.state.load(Ordering::Relaxed), 2 | 3 | 5 | 6)
+        self.state.load().resident()
     }
     pub(super) fn write_ready(&self) -> bool {
-        matches!(self.state.load(Ordering::Relaxed), 2 | 3 | 8)
+        self.state.load().write_ready()
     }
     pub(super) fn read_ready(&self) -> bool {
-        matches!(self.state.load(Ordering::Relaxed), 2 | 3 | 5 | 6 | 8)
+        self.state.load().read_ready()
     }
     pub(super) fn attach_cache(
         &self,
@@ -448,8 +433,8 @@ impl Charge {
             owner.physical = cache.existing();
         }
         owner.cache = Some((cache, private));
-        if private && self.state.load(Ordering::Relaxed) == 2 {
-            self.state.store(5, Ordering::Relaxed);
+        if private && self.state.load() == Residency::RESIDENT {
+            self.state.store(Residency::PRIVATE_CACHE);
         }
     }
     pub(super) fn invalidate_cache(&self, cache: &Arc<crate::cgroup_memory::SharedCharge>) {
@@ -461,8 +446,11 @@ impl Charge {
         {
             owner.physical = None;
             self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
-            if matches!(self.state.load(Ordering::Relaxed), 2 | 5) {
-                self.state.store(0, Ordering::Relaxed);
+            if matches!(
+                self.state.load(),
+                Residency::RESIDENT | Residency::PRIVATE_CACHE
+            ) {
+                self.state.store(Residency::ABSENT);
                 self.account.release(PAGE_SIZE as usize);
             }
         }
@@ -472,13 +460,17 @@ impl Charge {
     fn reaccount(account: &Arc<Account>, old: &Self) -> Result<Arc<Self>, MemoryError> {
         old.materialize_native_owner()?;
         let owner = old.ownership.lock();
-        let state = old.state.load(Ordering::Relaxed);
-        if old.resident() {
+        let state = old.state.load();
+        if state.resident() {
             account.take(PAGE_SIZE as usize)?;
         }
         Ok(Arc::new(Self {
             account: account.clone(),
-            state: AtomicU8::new(if state == 3 { 2 } else { state }),
+            state: AtomicResidency::new(if state == Residency::NATIVE {
+                Residency::RESIDENT
+            } else {
+                state
+            }),
             ownership: parking_lot::Mutex::new(owner.clone()),
             major: AtomicBool::new(old.major.load(Ordering::Relaxed)),
         }))
@@ -486,9 +478,9 @@ impl Charge {
     /// Cold I/O preflight only. The final atomic ensure remains authoritative;
     /// a peer already reserving this same page must not get a false quota error.
     pub(super) fn check_available(&self) -> Result<(), MemoryError> {
-        if !matches!(self.state.load(Ordering::Relaxed), 0 | 1)
+        if !self.state.load().needs_quota()
             || self.account.available() >= PAGE_SIZE as usize
-            || !matches!(self.state.load(Ordering::Relaxed), 0 | 1)
+            || !self.state.load().needs_quota()
         {
             Ok(())
         } else {
@@ -529,8 +521,11 @@ impl Charge {
                 if private && write {
                     owner.cache = None;
                 }
-                self.state
-                    .store(if private && !write { 5 } else { 2 }, Ordering::Relaxed);
+                self.state.store(if private && !write {
+                    Residency::PRIVATE_CACHE
+                } else {
+                    Residency::RESIDENT
+                });
                 self.record_fault();
                 Ok(())
             }
@@ -544,50 +539,44 @@ impl Charge {
         if self.read_ready() {
             return Ok(());
         }
-        let mut owner = self.ownership.lock();
-        if self.read_ready() {
-            return Ok(());
-        }
-        self.take(&mut owner, false)
+        self.admit(false)
     }
     pub(super) fn ensure_write(&self) -> Result<(), MemoryError> {
         if self.write_ready() {
             return Ok(());
         }
+        self.admit(true)
+    }
+    #[cold]
+    fn admit(&self, write: bool) -> Result<(), MemoryError> {
         let mut owner = self.ownership.lock();
-        if self.write_ready() {
-            return Ok(());
-        }
-        if self.state.load(Ordering::Relaxed) == 6 {
-            // An exclusive surviving page keeps its original ownership after
-            // task migration. Only an actual COW takes the writer's quota.
-            if owner
-                .physical
-                .as_ref()
-                .is_some_and(|page| Arc::strong_count(page) > 1)
-            {
-                owner.physical = crate::cgroup_memory::PhysicalCharge::new()?;
+        match self.state.load().admission(write) {
+            Admission::Ready => return Ok(()),
+            Admission::FirstTouch => return self.take(&mut owner, write),
+            Admission::CheckForkOwner => {
+                // A surviving exclusive owner keeps its physical lease.
+                if owner
+                    .physical
+                    .as_ref()
+                    .is_some_and(|page| Arc::strong_count(page) > 1)
+                {
+                    owner.physical = crate::cgroup_memory::PhysicalCharge::new()?;
+                }
             }
-            self.state.store(2, Ordering::Relaxed);
-            self.record_fault();
-            Ok(())
-        } else if self.state.load(Ordering::Relaxed) == 5 {
-            // The original file/shmem cache page keeps its first owner. COW
-            // allocates one new private physical lease against the actual writer.
-            let physical = crate::cgroup_memory::PhysicalCharge::new()?;
-            owner.physical = physical;
-            owner.cache = None;
-            self.state.store(2, Ordering::Relaxed);
-            self.record_fault();
-            Ok(())
-        } else {
-            self.take(&mut owner, true)
+            Admission::CopyCache => {
+                // Charge before detaching. A failed COW must keep the cache link.
+                owner.physical = crate::cgroup_memory::PhysicalCharge::new()?;
+                owner.cache = None;
+            }
         }
+        self.state.store(Residency::RESIDENT);
+        self.record_fault();
+        Ok(())
     }
 }
 impl Drop for Charge {
     fn drop(&mut self) {
-        if matches!(self.state.load(Ordering::Relaxed), 2 | 5 | 6) {
+        if self.state.load().owns_rss() {
             self.account.release(PAGE_SIZE as usize);
         }
     }
@@ -783,7 +772,7 @@ impl Memory {
         self.adopt_anonymous();
         self.parallel_cache = None;
         for page in self.frames.iter_mut().flatten() {
-            if page.charge.state.load(Ordering::Relaxed) == 3 {
+            if page.charge.state.load() == Residency::NATIVE {
                 // Residency is not proof of zero content (the host may have
                 // paged bytes out). Preserve storage and transfer its observed
                 // resident charge once; cold pages take normal fault admission.

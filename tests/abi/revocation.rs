@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A single joined-edit trace for software execution, native functions and
 //! real vCPUs. Keep engines alive across edits and switch away before revoking.
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use trames_engine::{Cpu, CpuFault, SliceOutcome};
 use trames_execution::{ExecutionArchitecture, X86_64Abi, X86_64RegisterFile};
 use trames_memory::{parallel::Registry, Access, Memory, MemoryError, Permissions, PAGE_SIZE};
+use trames_memory::{CgroupMemoryTarget, MemoryCgroup, PageBacking, SharedPage};
 
 const CODE: u64 = 0x10000;
 const DATA: u64 = 0x200000;
@@ -24,6 +29,17 @@ fn setup(code: &[u8], value: u64) -> Memory {
 }
 
 fn trace(code: &[u8], mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64, MemoryError>) {
+    // Drop unrelated address spaces (and large JIT arena reservations)
+    // between scenarios. Keep the same CPU engine and registry throughout.
+    mapping_trace(code, &mut run);
+    quota_trace(code, &mut run);
+    shared_trace(code, run);
+}
+
+fn mapping_trace(
+    code: &[u8],
+    mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64, MemoryError>,
+) {
     let mut parent = setup(code, 11);
     let mut peer = setup(code, 22);
     let denied = |access| {
@@ -71,6 +87,172 @@ fn trace(code: &[u8], mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64,
     parent.map(DATA, PAGE_SIZE, Permissions::RW).unwrap();
     assert_eq!(run(&mut parent, WORD, false), Ok(0));
     assert_eq!(run(&mut peer, WORD, false), Ok(22));
+}
+
+fn quota_trace(
+    code: &[u8],
+    mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64, MemoryError>,
+) {
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    let mut original = setup(code, 41);
+    let mut copy = original.try_fork().unwrap();
+    let writer = MemoryCgroup::new(None);
+    writer.set_limit(0);
+    target.set(Some(writer.clone()));
+    assert_eq!(run(&mut copy, WORD, false), Ok(41));
+    assert_eq!(run(&mut copy, WORD, true), Err(MemoryError::Limit));
+    assert_eq!(writer.current(), 0);
+    assert_eq!(run(&mut copy, WORD, false), Ok(41));
+    writer.set_limit(PAGE_SIZE as usize);
+    for _ in 0..2 {
+        assert_eq!(run(&mut copy, WORD, true), Ok(STORED));
+        assert_eq!(run(&mut copy, WORD, false), Ok(STORED));
+        assert_eq!(writer.current(), PAGE_SIZE as usize);
+        assert_eq!(run(&mut original, WORD, false), Ok(41));
+    }
+    target.set(None);
+}
+
+// One resident file page. Size edits occur at joined boundaries, just as
+// backing metadata is refreshed before a retained engine runs again.
+struct FilePage {
+    key: u64,
+    bytes: Arc<SharedPage>,
+    length: AtomicU64,
+    version: AtomicU64,
+    writes: AtomicU64,
+}
+impl FilePage {
+    fn resize(&self, len: u64) {
+        self.length.store(len, Ordering::Relaxed);
+        self.bytes
+            .with_write(len as usize, (PAGE_SIZE - len) as usize, |tail| {
+                tail.fill(0)
+            });
+        self.version.fetch_add(1, Ordering::Relaxed);
+        trames_memory::backing_changed();
+    }
+}
+impl PageBacking for FilePage {
+    fn check(&self, address: u64) -> Result<(), MemoryError> {
+        if self.length.load(Ordering::Relaxed) == 0 {
+            Err(MemoryError::Bus(address))
+        } else {
+            Ok(())
+        }
+    }
+    fn parallel_key(&self) -> Option<(u64, u64)> {
+        Some((self.key, 0))
+    }
+    fn shared_page(&self) -> Option<Arc<SharedPage>> {
+        Some(self.bytes.clone())
+    }
+    fn cpu_borrow_safe(&self) -> bool {
+        true
+    }
+    fn native_resident(&self) -> bool {
+        true
+    }
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+        self.bytes.copy_read(offset, out);
+        Ok(())
+    }
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.bytes.copy_write(offset, bytes);
+        self.publish_write(offset, bytes.len())
+    }
+    fn with_read(
+        &self,
+        offset: usize,
+        len: usize,
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, MemoryError> {
+        self.bytes.with_read(offset, len, f);
+        Ok(true)
+    }
+    fn with_write(
+        &self,
+        offset: usize,
+        len: usize,
+        f: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool, MemoryError> {
+        self.bytes.with_write(offset, len, f);
+        self.publish_write(offset, len)?;
+        Ok(true)
+    }
+    fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Relaxed);
+        trames_memory::backing_changed();
+        Ok(())
+    }
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn sync(&self) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        Err(MemoryError::InvalidRange)
+    }
+}
+
+fn shared_trace(
+    code: &[u8],
+    mut run: impl FnMut(&mut Memory, u64, bool) -> Result<u64, MemoryError>,
+) {
+    const ALIAS: u64 = WORD + DATA;
+    let mut a = setup(code, 1);
+    let mut b = setup(code, 2);
+    let file = Arc::new(FilePage {
+        key: trames_memory::new_backing_identity(),
+        bytes: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
+        length: AtomicU64::new(PAGE_SIZE),
+        version: AtomicU64::new(1),
+        writes: AtomicU64::new(0),
+    });
+    a.map_backed(DATA, vec![file.clone()], true, Permissions::RW, true)
+        .unwrap();
+    b.map_backed(DATA * 2, vec![file.clone()], true, Permissions::R, false)
+        .unwrap();
+    for n in 1u64..=3 {
+        if n > 1 {
+            // End the previous write grant before observing clean reads.
+            a.protect(DATA, PAGE_SIZE, Permissions::R).unwrap();
+            assert_eq!(run(&mut a, WORD, false), Ok(STORED));
+            a.protect(DATA, PAGE_SIZE, Permissions::RW).unwrap();
+        }
+        file.write(PAGE_SIZE as usize - 8, &n.to_le_bytes())
+            .unwrap();
+        file.writes.store(0, Ordering::Relaxed);
+        assert_eq!(run(&mut a, WORD, false), Ok(n));
+        assert_eq!(run(&mut b, ALIAS, false), Ok(n));
+        assert_eq!(run(&mut a, WORD, false), Ok(n));
+        assert_eq!(file.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(run(&mut a, WORD, true), Ok(STORED));
+        assert!(file.writes.swap(0, Ordering::Relaxed) > 0);
+        assert_eq!(run(&mut b, ALIAS, false), Ok(STORED));
+    }
+    file.resize(PAGE_SIZE - 16);
+    assert_eq!(run(&mut a, WORD, false), Ok(0));
+    file.resize(0);
+    assert_eq!(run(&mut a, WORD, true), Err(MemoryError::Bus(WORD)));
+    assert_eq!(run(&mut b, ALIAS, false), Err(MemoryError::Bus(ALIAS)));
+    assert_eq!(
+        run(&mut b, ALIAS, true),
+        Err(MemoryError::Permission {
+            address: ALIAS,
+            access: Access::Write
+        })
+    );
+    file.resize(PAGE_SIZE);
+    assert_eq!(run(&mut b, ALIAS, false), Ok(0));
+    assert_eq!(run(&mut a, WORD, true), Ok(STORED));
+    assert_eq!(run(&mut b, ALIAS, false), Ok(STORED));
 }
 
 fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(

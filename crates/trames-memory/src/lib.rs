@@ -903,9 +903,7 @@ impl Memory {
         {
             permissions = Permissions::NONE;
         }
-        if page.write_fault(base).is_some() {
-            permissions.write = false;
-        }
+        permissions = permissions.admitted(page.write_fault(base).is_none());
         let mut entry = Translation::new(
             base,
             frame,
@@ -1598,13 +1596,6 @@ impl Memory {
         for base in (first..end).step_by(PAGE_SIZE as usize) {
             let fault_address = base.max(address);
             let page = self.page_for_access(fault_address, 1, access)?;
-            if !page.permissions.allows(access) {
-                return Err(MemoryError::Permission {
-                    address: fault_address,
-                    access,
-                });
-            }
-            page.check_backing(fault_address)?;
             // Kernel/native output preflight must reserve capacity before a
             // read consumes a queue or advances an open-file description.
             if access == Access::Write {

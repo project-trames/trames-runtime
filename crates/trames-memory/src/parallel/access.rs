@@ -337,10 +337,7 @@ impl View {
             return Err(MemoryError::Permission { address, access });
         }
         if let Some(error) = &frame.error {
-            return Err(match error {
-                MemoryError::Bus(_) => MemoryError::Bus(address),
-                other => other.clone(),
-            });
+            return Err(error.clone().at_access(address));
         }
         if access == Access::Write {
             if let Some(error) = &frame.write_error {

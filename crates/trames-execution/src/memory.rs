@@ -3,6 +3,7 @@
 //! Addresses, backing lifetimes and native page-table encodings stay with their owners.
 
 pub mod changes;
+pub mod residency;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {

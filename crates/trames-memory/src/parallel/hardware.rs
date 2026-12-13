@@ -812,10 +812,9 @@ impl View {
         if !address.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::InvalidRange);
         }
-        assert!(self.hardware_mode);
-        let frame = self.frame(address, access)?;
         // SAFETY: inherited frozen-view and import contract.
-        unsafe { self.export_frame(frame, address, access, allocate, import) }
+        let admission = unsafe { self.admit_hardware_page(address, access, allocate, import) }?;
+        Ok((admission.owner, admission.info))
     }
 
     /// Resolve the actual fault byte once. The caller already normalized the
@@ -836,40 +835,19 @@ impl View {
         assert!(self.hardware_mode);
         Memory::end(address, 1)?;
         let frame = self.frame(address, access)?;
-        // Preserve the original check-before-export order. In particular a
-        // private write must take its COW charge before any file read charge.
-        if access == Access::Write {
-            self.ensure_resident(frame, address)?;
-        }
-        // SAFETY: inherited frozen-view and import contract.
-        let (owner, info) = unsafe { self.export_frame(frame, address, access, allocate, import) }?;
-        let write = info.writable.then(|| self.write_token(frame));
-        Ok(HardwareAdmission { owner, info, write })
-    }
-
-    unsafe fn export_frame(
-        &self,
-        frame: &Frame,
-        address: u64,
-        access: Access,
-        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
-        import: impl FnOnce(
-            crate::SharedMapping,
-        ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
-    ) -> Result<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo), MemoryError> {
+        // A retained charge can outlive this particular deferred source.
+        // Always resolve its bytes, even for an already paid translation.
         self.load_frame(frame, address)?;
-        if frame.backed {
+        if access == Access::Write {
+            // A private first write takes its COW lease directly. Do not
+            // install an intermediate file read charge on a failed store.
+            frame.charge.ensure_write()?;
+        } else {
+            // Even zero reads bind a physical slot on hardware.
             frame.charge.ensure()?;
         }
         if !frame.hardware_shared_export {
             return Err(MemoryError::BackingIo(95));
-        }
-        // A hardware export binds a real physical slot even for a zero read.
-        // Ordinary software zero reads remain allocation-free and uncharged.
-        if access == Access::Write {
-            self.ensure_resident(frame, address)?;
-        } else {
-            frame.charge.ensure()?;
         }
         let page = if let Some(page) = frame.bytes.mutable() {
             page
@@ -914,10 +892,21 @@ impl View {
         }
         // The same pinned frame supplies the dirty mark and the final code
         // revision. Never look the address up again after storage admission.
-        let writable = Self::hardware_writable(frame);
+        // A read of a shared mapping is not a store. Keep its first leaf
+        // read-only until a writer can register the publication token before
+        // granting write access. Private pages need no dirty publication.
+        let writable = Self::hardware_writable(frame)
+            && (access == Access::Write
+                || (!frame.hardware_track_writes && frame.hardware_write_epoch.is_none()));
         if writable {
             self.mark_hardware_frame(frame);
         }
-        Ok((storage, Self::describe_hardware(frame, writable)))
+        let info = Self::describe_hardware(frame, writable);
+        let write = writable.then(|| self.write_token(frame));
+        Ok(HardwareAdmission {
+            owner: storage,
+            info,
+            write,
+        })
     }
 }
