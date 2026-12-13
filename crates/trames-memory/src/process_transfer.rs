@@ -15,8 +15,7 @@ pub struct TransferRequest {
     address: u64,
     write: bool,
     mode: TransferMode,
-    state: Mutex<TransferState>,
-    signal: Option<Arc<IoSignal>>,
+    slot: Mutex<TransferSlot>,
     ready: Arc<Readiness>,
     completion: Option<Box<dyn Fn(Option<usize>) + Send + Sync>>,
 }
@@ -25,6 +24,10 @@ enum TransferMode {
     Ordinary,
     PtraceWord,
     Forced,
+}
+struct TransferSlot {
+    state: TransferState,
+    signal: Option<Arc<IoSignal>>,
 }
 enum TransferState {
     Queued(Vec<u8>, usize),
@@ -281,8 +284,10 @@ impl TransferTarget {
             address,
             write,
             mode,
-            state: Mutex::new(TransferState::Queued(data, 0)),
-            signal,
+            slot: Mutex::new(TransferSlot {
+                state: TransferState::Queued(data, 0),
+                signal,
+            }),
             ready: Arc::default(),
             completion,
         });
@@ -307,25 +312,52 @@ impl TransferTarget {
 impl Drop for TransferRequest {
     fn drop(&mut self) {
         if let (TransferState::Queued(..), Some(finish)) =
-            (self.state.get_mut().unwrap(), &self.completion)
+            (&self.slot.get_mut().unwrap().state, &self.completion)
         {
             finish(None);
         }
     }
 }
 impl TransferRequest {
+    /// Change the executor under the same lock as result publication. A
+    /// waiting page must be observed even if its notification went to the
+    /// old executor while the task was in transit.
+    pub fn rebind(&self, signal: &Arc<IoSignal>) -> bool {
+        let mut slot = self.slot.lock().unwrap();
+        slot.signal = Some(signal.clone());
+        matches!(
+            slot.state,
+            TransferState::Waiting { .. } | TransferState::Completed(_)
+        )
+    }
+
+    fn publish(&self, state: TransferState) {
+        let signal = {
+            let mut slot = self.slot.lock().unwrap();
+            slot.state = state;
+            if matches!(slot.state, TransferState::Completed(_)) {
+                slot.signal.take()
+            } else {
+                slot.signal.clone()
+            }
+        };
+        if let Some(signal) = signal {
+            signal.notify();
+        }
+    }
+
     pub fn ready(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), TransferState::Completed(_))
+        matches!(self.slot.lock().unwrap().state, TransferState::Completed(_))
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.ready.subscribe(signal)
     }
 
     pub fn take(&self) -> Option<Result<Vec<u8>, TransferError>> {
-        let mut state = self.state.lock().unwrap();
-        if matches!(*state, TransferState::Completed(_)) {
+        let mut slot = self.slot.lock().unwrap();
+        if matches!(slot.state, TransferState::Completed(_)) {
             let TransferState::Completed(result) =
-                std::mem::replace(&mut *state, TransferState::Consumed)
+                std::mem::replace(&mut slot.state, TransferState::Consumed)
             else {
                 unreachable!()
             };
@@ -338,12 +370,12 @@ impl TransferRequest {
     /// Recheck under its queue transaction before handing the suffix back.
     pub fn progress(self: &Arc<Self>) -> TransferProgress {
         let (report, wait) = {
-            let mut state = self.state.lock().unwrap();
-            match &*state {
+            let mut slot = self.slot.lock().unwrap();
+            match &slot.state {
                 TransferState::Waiting { report, wait, .. } => (report.clone(), wait.clone()),
                 TransferState::Completed(_) => {
                     let TransferState::Completed(result) =
-                        std::mem::replace(&mut *state, TransferState::Consumed)
+                        std::mem::replace(&mut slot.state, TransferState::Consumed)
                     else {
                         unreachable!()
                     };
@@ -357,24 +389,24 @@ impl TransferRequest {
             return TransferProgress::Page(wait);
         }
         let mut queue = report.0.transfers.get().unwrap().queued.lock().unwrap();
-        let mut state = self.state.lock().unwrap();
-        if !matches!(&*state,TransferState::Waiting{wait:current,..} if Arc::ptr_eq(current,&wait))
+        let mut slot = self.slot.lock().unwrap();
+        if !matches!(&slot.state,TransferState::Waiting{wait:current,..} if Arc::ptr_eq(current,&wait))
         {
             return TransferProgress::Pending;
         }
         let TransferState::Waiting { data, done, .. } =
-            std::mem::replace(&mut *state, TransferState::Consumed)
+            std::mem::replace(&mut slot.state, TransferState::Consumed)
         else {
             unreachable!()
         };
         if !report.alive() {
-            drop(state);
+            drop(slot);
             drop(queue);
             return TransferProgress::Complete(prefix(data, done, TransferError::Retired));
         }
-        *state = TransferState::Queued(data, done);
+        slot.state = TransferState::Queued(data, done);
         queue.push(Arc::downgrade(self));
-        drop(state);
+        drop(slot);
         drop(queue);
         report.wake_reads();
         TransferProgress::Pending
@@ -383,7 +415,10 @@ impl TransferRequest {
     fn finish(&self, report: &MemoryReport, memory: Option<&mut Memory>) {
         // A spurious caller wake can check completion while this owner's
         // guest file or memory access runs. Keep the result lock out of I/O.
-        let queued = std::mem::replace(&mut *self.state.lock().unwrap(), TransferState::Consumed);
+        let queued = std::mem::replace(
+            &mut self.slot.lock().unwrap().state,
+            TransferState::Consumed,
+        );
         let TransferState::Queued(mut data, mut done) = queued else {
             unreachable!()
         };
@@ -439,15 +474,12 @@ impl TransferRequest {
                                 report: report.clone(),
                                 page: fault.wait,
                             }));
-                            *self.state.lock().unwrap() = TransferState::Waiting {
+                            self.publish(TransferState::Waiting {
                                 data,
                                 done,
                                 report: report.clone(),
                                 wait,
-                            };
-                            if let Some(signal) = &self.signal {
-                                signal.notify();
-                            }
+                            });
                             return;
                         }
                         Err(_) => break,
@@ -461,10 +493,7 @@ impl TransferRequest {
         if let Some(finish) = &self.completion {
             finish(result.as_ref().ok().map(Vec::len));
         }
-        *self.state.lock().unwrap() = TransferState::Completed(result);
-        if let Some(signal) = &self.signal {
-            signal.notify();
-        }
+        self.publish(TransferState::Completed(result));
         self.ready.notify_locked();
     }
 }
@@ -519,6 +548,46 @@ mod tests {
         let request = mm.transfer_target().submit_forced_read(0x2000, 1).unwrap();
         mm.activate_proc_reads();
         assert_eq!(request.take(), Some(Err(TransferError::Fault)));
+    }
+
+    #[test]
+    fn rebind_during_transfer_completion_notifies_outside_the_request_lock() {
+        struct Receiver(std::sync::OnceLock<Weak<TransferRequest>>);
+        impl IoWake for Receiver {
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                let request = self.0.get().unwrap().upgrade().unwrap();
+                let slot = request.slot.try_lock().expect("wake outside request lock");
+                assert!(matches!(slot.state, TransferState::Completed(Ok(_))));
+            }
+        }
+        let mut mm = Memory::default();
+        mm.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        mm.memory_report().bind_read_waker(Arc::new(|_| {}));
+        let receiver = Arc::new(Receiver(Default::default()));
+        let target: Arc<dyn IoWake> = receiver.clone();
+        let next = IoSignal::new(1, Arc::downgrade(&target));
+        let binding = next.clone();
+        let during = receiver.clone();
+        let request = mm
+            .transfer_target()
+            .submit_forced_write(
+                0x1000,
+                vec![5],
+                Some(Box::new(move |n| {
+                    assert_eq!(n, Some(1));
+                    let request = during.0.get().unwrap().upgrade().unwrap();
+                    assert!(!request.rebind(&binding));
+                })),
+            )
+            .unwrap();
+        receiver.0.set(Arc::downgrade(&request)).unwrap();
+        let previous = signal();
+        assert!(!request.rebind(&previous));
+        mm.activate_proc_reads();
+        assert!(!previous.ready());
+        assert!(next.ready());
+        assert_eq!(request.take(), Some(Ok(vec![5])));
+        assert_eq!(request.take(), None);
     }
 
     #[test]

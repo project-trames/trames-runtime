@@ -357,6 +357,13 @@ impl Dispatch {
             // its legacy envelope until that resource is migrated.
             // Re-arm against the new epoch target. The owner's notification
             // target cannot schedule a parked worker in this cohort.
+            if p.byte_wait
+                .as_ref()
+                .is_some_and(trames_linux::PendingIo::process_transfer)
+            {
+                job.io = p.byte_wait.take();
+                return job;
+            }
             let previous = p.byte_wait.take();
             let tcp_liveness = previous
                 .as_ref()

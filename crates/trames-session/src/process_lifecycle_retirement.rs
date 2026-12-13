@@ -637,6 +637,7 @@ impl<C: Cpu> Lifecycle<C> {
             Kernel::<C>::clear_exit_resources(p);
             if let Some(done) = &mut work.done {
                 done.io = None;
+                done.transfer = None;
             }
             work.retired = true;
         }

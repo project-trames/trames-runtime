@@ -775,8 +775,11 @@ impl<C: Cpu> Job<C> {
         // Cancellation can join a ready job before a worker consumes its
         // accepted CPU exit. Preserve it rather than skipping a past-PC SVC.
         let outcome = self.pending_cpu.or(outcome);
-        let io = self.io.as_ref().map(IoCall::from).or(self.retry);
-        drop(self.io);
+        let (io, transfer) = match self.io {
+            Some(wait) if wait.process_transfer() => (None, Some(Box::new(wait))),
+            Some(wait) => (Some(IoCall::from(&wait)), None),
+            None => (self.retry, None),
+        };
         let gpu_pending = self.gpu_pending.as_ref().and_then(|p| p.checkpoint(peer));
         drop(self.gpu_pending);
         let work = self.work;
@@ -785,6 +788,7 @@ impl<C: Cpu> Job<C> {
         let mut done =
             self.stats
                 .finish(work.pid, work.cpu, outcome, self.waiting, io, gpu_pending);
+        done.transfer = transfer;
         done.task = work.task;
         done.trace = work.trace;
         done.seccomp_entry = self.seccomp_entry;
@@ -808,6 +812,7 @@ impl<C: Cpu> Job<C> {
             // wait before the parent can observe exit; the cold CPU return
             // must not keep unread FUSE requests (or other waits) alive.
             done.io = None;
+            done.transfer = None;
             // The dying CPU can no longer access the old mm. Parent release
             // does not wait for unrelated FD/metadata destruction on its owner.
             if let Some(release) = vfork {
@@ -831,6 +836,7 @@ impl Stats {
         gpu_pending: Option<crate::gpu::Compile>,
     ) -> Done<C> {
         Done::<C> {
+            transfer: None,
             task: None,
             thread_exit: None,
             pending_entry: None,
@@ -1510,6 +1516,9 @@ impl<C: Cpu> Epoch<C> {
     /// Bind original readiness before publishing either an initial or new job.
     fn bind_job(&self, job: &mut Job<C>) {
         let pid = job.work.pid;
+        if let Some(io) = &mut job.io {
+            io.rebind_transfer(pid, &self.io_target);
+        }
         if let Some(snapshot) = &mut job.work.syscalls {
             let signal = trames_vfs::IoSignal::new(pid, self.io_target.clone());
             snapshot.io_signals.set_wake(&signal);
@@ -1593,6 +1602,20 @@ impl<C: Cpu> Epoch<C> {
                 dispatch_exits(exits);
                 return;
             }
+        } else if job.uring.is_none()
+            && job
+                .io
+                .as_ref()
+                .is_some_and(|io| io.process_transfer() && !io.signal.ready())
+            && !job.ring_ready()
+        {
+            // Binding preceded publication. A racing notification either
+            // set the ready bit above or will find this job under the lock.
+            q.parked.insert(pid, job);
+            self.notify(&mut q);
+            drop(q);
+            dispatch_exits(exits);
+            return;
         }
         self.ready(&mut q, job, &mut exits);
         self.notify(&mut q);

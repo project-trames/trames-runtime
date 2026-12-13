@@ -3244,6 +3244,125 @@ fn prctl_seccomp_modes_translate_to_syscall_operations() {
     assert_eq!(p.seccomp.count(), 1);
 }
 #[test]
+fn process_vm_cpu_return_keeps_the_request_and_rebinds_its_executor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for early in [true, false] {
+        let mut k = kernel();
+        k.processes.insert(1, process());
+        let control = Arc::new(crate::workers::Control::new(1000));
+        let mut job = captured_task(&mut k, &control);
+        let mut peer = process();
+        peer.memory.write(0x2000, b"original").unwrap();
+        let report = peer.memory.memory_report();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        report.bind_read_waker(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let target = peer.memory.transfer_target();
+        let old = crate::run_queue::Epoch::<Cpu>::new(control.clone());
+        let direct = &job.work.syscalls.as_ref().unwrap().direct;
+        let trames_linux::IoAttempt::Blocked(wait) = direct.start_process_vm(
+            117,
+            [2, 42, 0x2000, 0x1200, 0, 0],
+            job.work.memory.as_deref_mut().unwrap(),
+            1,
+            &old.io_target,
+            move || Ok(Some(target)),
+        ) else {
+            panic!("expected remote request");
+        };
+        let original = wait.signal.clone();
+        job.io = Some(wait);
+        if early {
+            assert!(peer.memory.activate_proc_reads());
+            peer.memory.write(0x2000, b"replaced").unwrap();
+        }
+        k.restore_worker_return(job.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0));
+        let job = captured_task(&mut k, &control);
+        assert!(
+            job.io.is_some() && job.retry.is_none(),
+            "lost transfer on return"
+        );
+        let next = crate::run_queue::Epoch::new(control);
+        next.add(job);
+        if !early {
+            next.await_io_park(1);
+            assert!(peer.memory.activate_proc_reads());
+            peer.memory.write(0x2000, b"replaced").unwrap();
+        }
+        next.await_ready_job(1);
+        let mut job = next.take(0).unwrap();
+        let wait = job.io.take().unwrap();
+        assert!(!Arc::ptr_eq(&original, &wait.signal));
+        assert_eq!(original.ready(), early);
+        assert!(wait.signal.ready());
+        let local = job.work.memory.as_deref_mut().unwrap();
+        assert!(matches!(
+            job.work
+                .syscalls
+                .as_ref()
+                .unwrap()
+                .direct
+                .resume(wait, local),
+            trames_linux::IoAttempt::Complete(Ok(_))
+        ));
+        let mut bytes = [0; 8];
+        trames_memory::CpuMemory::read(local, 0x1200, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"original");
+        assert!(!report.has_requested_reads());
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn ptrace_word_stays_with_the_original_request_through_signal_delivery() {
+    struct Wake;
+    impl trames_vfs::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_vfs::IoSignal>) {}
+    }
+    let mut p = process();
+    let mut peer = process();
+    let mut k = kernel();
+    let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors());
+    let wake: Arc<dyn trames_vfs::IoWake> = Arc::new(Wake);
+    let args = [2, 42, 0x2000, 0x1200, 0, 0];
+    peer.memory.write(0x2000, b"original").unwrap();
+    peer.memory
+        .memory_report()
+        .bind_read_waker(Arc::new(|_| {}));
+    let target = peer.memory.transfer_target();
+    let trames_linux::IoAttempt::Blocked(wait) = direct.start_process_vm(
+        117,
+        args,
+        &mut p.memory,
+        1,
+        &Arc::downgrade(&wake),
+        move || Ok(Some(target)),
+    ) else {
+        panic!("expected ptrace read to wait for its peer")
+    };
+    p.state = State::Blocked(117, args);
+    p.byte_wait = Some(wait);
+    p.signals.actions.set_handler(10, 0x5000);
+    Kernel::queue_one(1, &mut p, 10, 1);
+    assert!(p.stop_held());
+    assert!(!k.deliver(1, &mut p).unwrap());
+    assert!(p.signals.io.inbox.contains_key(&10));
+    assert!(peer.memory.activate_proc_reads());
+    peer.memory.write(0x2000, b"replaced").unwrap();
+    assert!(matches!(
+        direct.resume(p.byte_wait.take().unwrap(), &mut p.memory),
+        trames_linux::IoAttempt::Complete(Ok(_))
+    ));
+    assert_eq!(p.memory.read_array::<8>(0x1200).unwrap(), *b"original");
+    p.state = State::Ready;
+    assert!(k.deliver(1, &mut p).unwrap());
+    assert_eq!(p.signals.frames, 1);
+    assert!(!p.signals.io.inbox.contains_key(&10));
+}
+
+#[test]
 fn gpu_wait_defers_caught_handlers_but_preserves_stop_continue() {
     let mut p = process();
     let mut k = kernel();

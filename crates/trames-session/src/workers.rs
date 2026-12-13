@@ -131,6 +131,8 @@ impl GpuStats {
     }
 }
 pub(super) struct Done<C: Cpu> {
+    /// A cross-mm operation cannot be reduced to its syscall arguments.
+    pub transfer: Option<Box<trames_linux::PendingIo>>,
     pub task: Option<crate::process::tasks::Handle<C>>,
     pub thread_exit: Option<i32>,
     pub pending_entry: Option<Box<crate::profile::PendingEntry>>,

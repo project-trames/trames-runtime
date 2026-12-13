@@ -51,6 +51,10 @@ pub(super) fn publish<C: Cpu>(
             began: compile.began,
             instructions,
         }
+    } else if let Some(wait) = done.transfer.take() {
+        let state = State::Blocked(wait.number, wait.args);
+        p.byte_wait = Some(*wait);
+        state
     } else if let Some(call) = done.io.take() {
         if let Some(uring) = call.uring {
             p.uring_wait = Some(uring);

@@ -234,20 +234,25 @@ impl<C: Cpu> Process<C> {
     fn runnable(&self) -> bool {
         matches!(self.state, State::Ready) && !self.stopped()
     }
-    fn stop_held(&self) -> bool {
-        matches!(
-            self.state,
-            State::Gpu { .. }
-                | State::Blocked(2, _)
-                | State::Namespace(_)
+    fn signal_boundary(&self) -> trames_kernel::signal::Boundary {
+        use trames_kernel::signal::{Boundary, DeviceWait};
+        let committed = self.pending_cpu.is_some()
+            || self.signals.io.has_pending_frame()
+            || match &self.state {
+                State::Namespace(_)
                 | State::Policy(_)
                 | State::Barrier(_)
                 | State::Page(_)
-                | State::Delivery(_)
-        ) || matches!(&self.state, State::Completion(release) if !release.finished())
-            || matches!(&self.state, State::Signal(wait) if !wait.interruptible())
-            || matches!(&self.state, State::Child(wait) if !wait.interruptible())
+                | State::Delivery(_) => true,
+                State::Completion(release) => !release.finished(),
+                State::Signal(wait) => !wait.interruptible(),
+                State::Child(wait) => !wait.interruptible(),
+                State::Blocked(number, _) => Boundary::io_committed(*number, || false),
+                _ => false,
+            }
             || self.exec_pending.is_some()
+            || self.linux.has_pending_mmap()
+            || self.file_checkpoint.is_some()
             || self
                 .retained_aio
                 .as_ref()
@@ -256,17 +261,26 @@ impl<C: Cpu> Process<C> {
                 .retained_binder
                 .as_ref()
                 .is_some_and(|call| !call.interruptible())
-            || self.linux.has_pending_mmap()
-            || self.file_checkpoint.is_some()
             || self
                 .retained_file
                 .as_ref()
-                .is_some_and(|f| !f.interruptible())
+                .is_some_and(|file| !file.interruptible())
             || self
                 .byte_wait
                 .as_ref()
-                .and_then(trames_linux::PendingIo::interruptible_file_wait)
-                .is_some_and(|interruptible| !interruptible)
+                .is_some_and(crate::run_queue::Retained::io_committed);
+        Boundary {
+            committed,
+            device: match self.state {
+                State::Gpu { job: 0, .. } => DeviceWait::BeforeSubmission,
+                State::Gpu { .. } => DeviceWait::Submitted,
+                _ => DeviceWait::None,
+            },
+            hardware_wait: false,
+        }
+    }
+    fn stop_held(&self) -> bool {
+        self.signal_boundary().holds_stop()
     }
     fn control_candidate(&self, id: u32) -> bool {
         matches!(
@@ -370,7 +384,7 @@ impl<C: Cpu> Process<C> {
         if self
             .byte_wait
             .as_ref()
-            .is_some_and(|w| w.message.is_some() || w.binder.is_some())
+            .is_some_and(|w| w.process_transfer() || w.message.is_some() || w.binder.is_some())
         {
             return true;
         }
@@ -425,7 +439,7 @@ impl<C: Cpu> Process<C> {
         if self
             .byte_wait
             .as_ref()
-            .is_some_and(|w| w.message.is_some() || w.binder.is_some())
+            .is_some_and(|w| w.process_transfer() || w.message.is_some() || w.binder.is_some())
         {
             return true;
         }
@@ -1950,85 +1964,34 @@ impl<C: Cpu> Kernel<C> {
                 return Ok(false);
             }
             let action = p.signals.actions.get(sig as usize);
-            if matches!(p.state, State::Delivery(_))
-                && !matches!(
-                    trames_kernel::signal::disposition(sig, action),
-                    trames_kernel::signal::Disposition::Terminate
-                        | trames_kernel::signal::Disposition::Ignore
-                )
-            {
-                return self.resume_delivery(pid, p);
-            }
-            if p.signals.io.has_pending_frame()
-                && !matches!(
-                    trames_kernel::signal::disposition(sig, action),
-                    trames_kernel::signal::Disposition::Terminate
-                        | trames_kernel::signal::Disposition::Ignore
-                )
-            {
-                return self.resume_signal_frame(pid, p);
-            }
-            if action.handler > 1
-                && matches!(&p.state, State::Signal(wait) if !wait.interruptible())
-            {
-                return Ok(false);
-            }
-            if action.handler > 1 && matches!(&p.state, State::Child(wait) if !wait.interruptible())
-            {
-                return Ok(false);
-            }
-            if action.handler > 1
-                && matches!(
-                    p.state,
-                    State::Namespace(_)
-                        | State::Policy(_)
-                        | State::Barrier(_)
-                        | State::Page(_)
-                        | State::Delivery(_)
-                )
-            {
-                return Ok(false);
-            }
-            // Submitted regular-file work is not restarted from a guest pointer.
-            // Caught signals wait for its accepted result/copyout, like ordinary
-            // non-interruptible disk I/O. KILL/STOP keep their existing disposition.
-            if action.handler > 1
-                && (p.exec_pending.is_some()
-                    || p.file_entry.is_some()
-                        && !p
-                            .retained_file
-                            .as_ref()
-                            .map(trames_linux::FilePending::interruptible)
-                            .or_else(|| {
-                                p.byte_wait
-                                    .as_ref()
-                                    .and_then(trames_linux::PendingIo::interruptible_file_wait)
-                            })
-                            .unwrap_or(false)
-                    || p.retained_aio
-                        .as_ref()
-                        .is_some_and(|call| !call.interruptible())
-                    || p.retained_binder
-                        .as_ref()
-                        .is_some_and(|call| !call.interruptible())
-                    || p.byte_wait
-                        .as_ref()
-                        .and_then(|wait| wait.aio.as_ref())
-                        .is_some_and(|call| !call.interruptible())
-                    || matches!(p.state, State::Blocked(2, _)))
-                && matches!(p.state, State::Blocked(..))
-            {
-                return Ok(false);
-            }
-            if p.stop_held()
-                && trames_kernel::signal::disposition(sig, action)
-                    == trames_kernel::signal::Disposition::Stop
-            {
-                return Ok(false);
-            }
             let disposition = trames_kernel::signal::disposition(sig, action);
+            use trames_kernel::signal::Disposition;
+            if matches!(disposition, Disposition::Handler | Disposition::Stop) {
+                if matches!(p.state, State::Delivery(_)) {
+                    return self.resume_delivery(pid, p);
+                }
+                if p.signals.io.has_pending_frame() {
+                    return self.resume_signal_frame(pid, p);
+                }
+            }
+            let boundary = p.signal_boundary();
+            // During file admission the fixture can have an accepted entry
+            // without a retained wait. Never restart it from guest pointers.
+            if disposition == Disposition::Handler
+                && (!boundary.allows_handler()
+                    || matches!(p.state, State::Blocked(..))
+                        && p.file_entry.is_some()
+                        && p.retained_file.is_none()
+                        && p.byte_wait
+                            .as_ref()
+                            .and_then(trames_linux::PendingIo::interruptible_file_wait)
+                            .is_none())
+                || disposition == Disposition::Stop && boundary.holds_stop()
+            {
+                return Ok(false);
+            }
             if sig != 9
-                && !p.stop_held()
+                && !boundary.holds_stop()
                 && p.signals
                     .io
                     .trace_point(sig, Some(shared), || p.cpu.architectural_state())

@@ -228,6 +228,29 @@ fn subscribe_page(pending: &mut PendingIo) -> bool {
     }
     true
 }
+impl PendingIo {
+    pub fn process_transfer(&self) -> bool {
+        self.process_vm.is_some()
+    }
+
+    /// Move only the wake binding. The imported vectors, original target,
+    /// caller buffer, page and any outstanding remote request stay intact.
+    pub fn rebind_transfer(&mut self, tid: u32, wake: &Weak<dyn IoWake>) {
+        let Some(copy) = &self.process_vm else { return };
+        self._subscriptions.clear();
+        self.target = wake.clone();
+        self.signal = IoSignal::new(tid, wake.clone());
+        let ready = matches!(&copy.operation,
+            Operation::Remote(Remote { stage: Stage::Remote(request, _), .. })
+                if request.rebind(&self.signal));
+        // A reported target fault already inspected by this task waits on
+        // the page itself. A newly reported fault needs a first inspection.
+        if !subscribe_page(self) && ready {
+            self.signal.notify();
+        }
+    }
+}
+
 impl DirectSyscalls {
     pub fn start_process_vm(
         &self,
@@ -352,7 +375,7 @@ mod tests {
         let direct = DirectSyscalls::new(trames_vfs::Vfs::default().direct_descriptors());
         let wake: Arc<dyn IoWake> = Arc::new(Wake);
         let target = remote.transfer_target();
-        let IoAttempt::Blocked(wait) = direct.start_process_vm(
+        let IoAttempt::Blocked(mut wait) = direct.start_process_vm(
             270,
             [2, 0x1000, 1, 0x1100, 1, 0],
             &mut local,
@@ -364,9 +387,16 @@ mod tests {
         };
         assert!(remote.activate_proc_reads());
         assert!(wait.signal.ready());
-        let IoAttempt::Blocked(wait) = direct.resume(wait, &mut local) else {
+        // The original executor was notified, but has not yet inspected
+        // the target fault. The new executor must observe it as well.
+        wait.rebind_transfer(1, &Arc::downgrade(&wake));
+        assert!(wait.signal.ready());
+        let IoAttempt::Blocked(mut wait) = direct.resume(wait, &mut local) else {
             panic!("missing remote page wait")
         };
+        assert!(!wait.signal.ready());
+        let old = wait.signal.clone();
+        wait.rebind_transfer(1, &Arc::downgrade(&wake));
         assert!(!wait.signal.ready());
         assert!(wait.notification_external());
         assert!(!report.has_requested_reads());
@@ -388,6 +418,7 @@ mod tests {
         assert!(report.has_requested_reads());
         assert!(remote.activate_proc_reads());
         assert!(wait.signal.ready());
+        assert!(!old.ready());
         assert!(matches!(
             direct.resume(wait, &mut local),
             IoAttempt::Complete(Ok(8))
