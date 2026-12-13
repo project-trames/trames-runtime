@@ -218,7 +218,7 @@ impl DescriptorFactory {
         if fds.is_empty() {
             return Some(Ok(SharedRights::default()));
         }
-        if fds.len() > 253 {
+        if fds.len() > trames_net::MAX_RIGHTS {
             return Some(Err(Errno(22)));
         }
         let (shared, originals) = {

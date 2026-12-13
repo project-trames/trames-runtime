@@ -865,7 +865,7 @@ impl Vfs {
     }
 
     pub fn send_rights(&self, fds: &[u32]) -> Result<LocalRights> {
-        if fds.len() > 253 {
+        if fds.len() > trames_net::MAX_RIGHTS {
             return Err(Errno(22));
         }
         let mut rights = Vec::new();

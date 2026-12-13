@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux IP ancillary records shared by both 64-bit guest ABIs.
 use crate::{address_bytes, socket_timestamp};
-use alloc::boxed::Box;
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,11 +65,7 @@ impl ReceiveControl<'_> {
             truncated: false,
         };
         if let Some(credentials) = self.credentials {
-            let mut payload = [0; 12];
-            for (field, value) in payload.chunks_exact_mut(4).zip(credentials) {
-                field.copy_from_slice(&value.to_le_bytes());
-            }
-            out.push(1, 2, &payload);
+            out.credentials(credentials);
         }
         if let Some((level, kind, hop)) = self.hop {
             out.push(level, kind, &u32::from(hop).to_le_bytes());
@@ -145,6 +141,13 @@ struct ControlOutput<'a> {
 }
 
 impl ControlOutput<'_> {
+    fn credentials(&mut self, credentials: [u32; 3]) {
+        let mut payload = [0; 12];
+        for (field, value) in payload.chunks_exact_mut(4).zip(credentials) {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        self.push(1, 2, &payload);
+    }
     // Short padding alone never sets MSG_CTRUNC. A partial payload
     // reports its available length, and a partial header is never written.
     fn push(&mut self, level: u32, kind: u32, payload: &[u8]) {
@@ -163,6 +166,65 @@ impl ControlOutput<'_> {
         dst[16..size].copy_from_slice(&payload[..n]);
         dst[size..padded].fill(0);
         self.used += padded;
+    }
+}
+
+/// Credential and timestamp records plus up to eight descriptors fit in
+/// caller storage. Larger sets use exactly the bytes to be copied.
+pub const LOCAL_CONTROL_INLINE: usize = 32 + 32 + 16 + 8 * 4;
+
+/// Install only complete file descriptors, after accounting for earlier
+/// control messages. The adapter retains the installed IDs on copy faults.
+pub fn local_control(
+    scratch: &mut [u8; LOCAL_CONTROL_INLINE],
+    capacity: usize,
+    credentials: Option<[u32; 3]>,
+    timestamp: Option<(u32, [u64; 2])>,
+    install: impl FnOnce(usize) -> (Vec<u32>, bool),
+) -> (Cow<'_, [u8]>, bool) {
+    let mut out = ControlOutput {
+        output: &mut scratch[..capacity.min(LOCAL_CONTROL_INLINE)],
+        used: 0,
+        truncated: false,
+    };
+    if let Some(credentials) = credentials {
+        out.credentials(credentials);
+    }
+    if let Some((kind, stamp)) = timestamp {
+        let mut value = [0; 16];
+        value[..8].copy_from_slice(&stamp[0].to_le_bytes());
+        value[8..].copy_from_slice(&stamp[1].to_le_bytes());
+        out.push(1, kind, &value);
+    }
+    let used = out.used;
+    let remaining = capacity - used;
+    let slots = remaining.saturating_sub(16) / 4;
+    let (fds, lost) = install(slots);
+    let truncated = out.truncated || lost;
+    if fds.is_empty() {
+        return (Cow::Borrowed(&scratch[..used]), truncated);
+    }
+    // An installed descriptor cannot be silently discarded after publication.
+    assert!(fds.len() <= slots);
+    let size = 16 + fds.len() * 4;
+    let len = used + ((size + 7) & !7).min(remaining);
+    let encode = |dst: &mut [u8]| {
+        dst[..8].copy_from_slice(&(size as u64).to_le_bytes());
+        dst[8..12].copy_from_slice(&1u32.to_le_bytes());
+        dst[12..16].copy_from_slice(&1u32.to_le_bytes());
+        for (field, fd) in dst[16..size].chunks_exact_mut(4).zip(fds) {
+            field.copy_from_slice(&fd.to_le_bytes());
+        }
+        dst[size..].fill(0);
+    };
+    if len <= LOCAL_CONTROL_INLINE {
+        encode(&mut scratch[used..len]);
+        (Cow::Borrowed(&scratch[..len]), truncated)
+    } else {
+        let mut buffer = alloc::vec![0;len];
+        buffer[..used].copy_from_slice(&scratch[..used]);
+        encode(&mut buffer[used..]);
+        (Cow::Owned(buffer), truncated)
     }
 }
 

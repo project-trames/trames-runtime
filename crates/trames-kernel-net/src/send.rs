@@ -89,6 +89,67 @@ pub fn packet_control(
     Ok(Some(control))
 }
 
+/// The rights limit applies to the whole message, including separate headers.
+pub const MAX_RIGHTS: usize = 253;
+
+/// Resolve credentials in record order. An over-limit rights record still
+/// reads the same words before EINVAL so a guest fault keeps precedence.
+/// Only the admissible descriptor prefix needs storage.
+pub fn local_input(
+    size: u64,
+    read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    mut credentials: impl FnMut([u32; 3]) -> Result<()>,
+) -> Result<alloc::vec::Vec<u32>> {
+    let mut reader = Reader(read);
+    let mut fds = alloc::vec::Vec::new();
+    if size != 0 && size < 16 {
+        return Err(NetError(22));
+    }
+    let mut offset = 0;
+    while size - offset >= 16 {
+        let length = u64::from_le_bytes(reader.at(offset)?);
+        if length < 16 || length > size - offset {
+            return Err(NetError(22));
+        }
+        let level = reader.int(offset + 8)?;
+        let kind = reader.int(offset + 12)?;
+        match (level, kind) {
+            (1, 2) => {
+                if length != 28 {
+                    return Err(NetError(22));
+                }
+                credentials([
+                    reader.int(offset + 16)?,
+                    reader.int(offset + 20)?,
+                    reader.int(offset + 24)?,
+                ])?;
+            }
+            (1, 1) => {
+                let count = (length - 16) / 4;
+                let available = (MAX_RIGHTS - fds.len()) as u64;
+                if count <= available {
+                    fds.reserve(count as usize);
+                    for i in 0..count {
+                        fds.push(reader.int(offset + 16 + i * 4)?);
+                    }
+                } else {
+                    for i in 0..count {
+                        reader.int(offset + 16 + i * 4)?;
+                    }
+                    return Err(NetError(22));
+                }
+            }
+            _ => return Err(NetError(95)),
+        }
+        let next = length.saturating_add(7) & !7;
+        if next < length || next > size - offset {
+            break;
+        }
+        offset += next;
+    }
+    Ok(fds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

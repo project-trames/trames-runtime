@@ -107,3 +107,110 @@ fn short_address_clears_padding_when_reusing_storage() {
     );
     assert_eq!(&storage[16..], &[0xff; 12]);
 }
+
+#[test]
+fn local_control_accounts_for_padding_before_install_and_never_drops_a_slot() {
+    use alloc::{borrow::Cow, vec};
+    for capacity in 0..=1160 {
+        let mut scratch = [0xac; LOCAL_CONTROL_INLINE];
+        let (out, lost) = local_control(
+            &mut scratch,
+            capacity,
+            Some([1, 2, 3]),
+            Some((35, [4, 5])),
+            |slots| {
+                assert_eq!(slots, capacity.saturating_sub(80) / 4);
+                (
+                    (0..slots.min(MAX_RIGHTS) as u32).collect(),
+                    slots < MAX_RIGHTS,
+                )
+            },
+        );
+        let count = (capacity.saturating_sub(80) / 4).min(MAX_RIGHTS);
+        assert_eq!(lost, count < MAX_RIGHTS);
+        let len = if count > 0 {
+            (80 + 4 * count).next_multiple_of(8).min(capacity)
+        } else if capacity >= 48 {
+            capacity.min(64)
+        } else if capacity >= 16 {
+            capacity.min(32)
+        } else {
+            0
+        };
+        assert_eq!(out.len(), len);
+        assert_eq!(matches!(out, Cow::Borrowed(_)), len <= LOCAL_CONTROL_INLINE);
+        if count > 0 {
+            assert_eq!(&out[64..72], &((16 + 4 * count) as u64).to_le_bytes());
+            assert_eq!(
+                &out[76 + 4 * count..80 + 4 * count],
+                &((count - 1) as u32).to_le_bytes()
+            );
+            assert!(out[80 + count * 4..].iter().all(|&v| v == 0));
+        }
+    }
+    for capacity in [28, 29, 31, 32] {
+        let mut scratch = [0xaa; LOCAL_CONTROL_INLINE];
+        let (out, lost) = local_control(&mut scratch, capacity, Some([1, 2, 3]), None, |_| {
+            (vec![], false)
+        });
+        assert!(!lost);
+        assert_eq!(&out[..8], &28_u64.to_le_bytes());
+        assert!(out[28..].iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn local_rights_limit_is_cumulative_and_preserves_late_faults() {
+    use alloc::vec;
+    let rights = |count: usize| {
+        let mut bytes = vec![0; 16 + count * 4];
+        bytes[..8].copy_from_slice(&((16 + count * 4) as u64).to_le_bytes());
+        bytes[8] = 1;
+        bytes[12] = 1;
+        bytes
+    };
+    let mut headers = rights(128);
+    headers.extend(rights(125));
+    let read = |data: &[u8], fail: Option<usize>| {
+        local_input(
+            data.len() as u64,
+            |off, bytes| {
+                let at = off as usize;
+                if fail == Some(at) {
+                    return Err(NetError(14));
+                }
+                bytes.copy_from_slice(&data[at..at + bytes.len()]);
+                Ok(())
+            },
+            |_| panic!(),
+        )
+    };
+    assert_eq!(read(&headers, None).unwrap().len(), 253);
+    headers.truncate(16 + 128 * 4);
+    headers.extend(rights(126));
+    assert_eq!(read(&headers, None), Err(NetError(22)));
+    assert_eq!(read(&headers, Some(headers.len() - 4)), Err(NetError(14)));
+}
+
+#[test]
+fn local_credential_error_precedes_import_of_later_rights() {
+    let mut input = [0; 48];
+    input[0] = 28;
+    input[8] = 1;
+    input[12] = 2;
+    input[16] = 42;
+    let result = local_input(
+        input.len() as u64,
+        |off, dst| {
+            let at = off as usize;
+            assert!(at < 28);
+            dst.copy_from_slice(&input[at..at + dst.len()]);
+            Ok(())
+        },
+        |ids| {
+            assert_eq!(ids, [42, 0, 0]);
+            Err(NetError(1))
+        },
+    );
+    assert_eq!(result, Err(NetError(1)));
+}

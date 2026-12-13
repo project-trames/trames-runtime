@@ -444,6 +444,35 @@ pub(crate) struct PreparedMessage<R> {
     send: Option<(Vec<u8>, R, [u32; 3], bool)>,
     pending: Option<std::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
 }
+fn resolve_credentials(
+    io: &impl MessageIo,
+    identity: [u32; 3],
+    [pid, uid, gid]: [u32; 3],
+) -> Result<[u32; 3]> {
+    let c = io.credentials();
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(Errno(22));
+    }
+    let uid = c.mapped_id(false, uid)?;
+    let gid = c.mapped_id(true, gid)?;
+    // Permission precedes PID lookup, as for Linux SCM_CREDENTIALS.
+    // Ordinary self credentials need no process-directory lookup.
+    if (pid != io.local_pid(identity[0])
+        && !c.has_ns_cap(io.pid_user_namespace(), trames_vfs::capabilities::SYS_ADMIN))
+        || (![c.uid, c.euid, c.suid].contains(&uid)
+            && !c.has_local_cap(trames_vfs::capabilities::SETUID))
+        || (![c.gid, c.egid, c.sgid].contains(&gid)
+            && !c.has_local_cap(trames_vfs::capabilities::SETGID))
+    {
+        return Err(Errno(1));
+    }
+    let global = if pid == io.local_pid(identity[0]) {
+        identity[0]
+    } else {
+        io.global_pid(pid)?
+    };
+    Ok([global, uid, gid])
+}
 /// Import buffers, credentials and descriptor references once, before waiting.
 /// The typed worker Rights graph owns only actual shared OFDs.
 pub(crate) fn prepare_message<I: MessageIo>(
@@ -474,68 +503,19 @@ pub(crate) fn prepare_message<I: MessageIo>(
         let control = frame.control;
         let control_size = frame.control_size;
         let vectors = &frame.vectors;
-        let mut fds = Vec::new();
         let mut identity = io.sender_credentials();
         let mut explicit = false;
-        let mut offset = 0;
-        while control_size - offset >= 16 {
-            let length = u64_at(memory, control + offset)?;
-            if length < 16 || length > control_size - offset {
-                return Err(Errno(22));
-            }
-            let level = u32_at(memory, control + offset + 8)?;
-            let kind = u32_at(memory, control + offset + 12)?;
-            if level != 1 || !matches!(kind, 1 | 2) {
-                return Err(Errno(95));
-            }
-            if kind == 2 {
-                if length != 28 {
-                    return Err(Errno(22));
-                }
-                let pid = u32_at(memory, control + offset + 16)?;
-                let uid = u32_at(memory, control + offset + 20)?;
-                let gid = u32_at(memory, control + offset + 24)?;
-                let c = io.credentials();
-                if uid == u32::MAX || gid == u32::MAX {
-                    return Err(Errno(22));
-                }
-                let uid = c.mapped_id(false, uid)?;
-                let gid = c.mapped_id(true, gid)?;
-                // Permission precedes PID lookup, as for Linux SCM_CREDENTIALS.
-                // Ordinary self credentials need no process-directory lookup.
-                if (pid != io.local_pid(identity[0])
-                    && !c.has_ns_cap(io.pid_user_namespace(), trames_vfs::capabilities::SYS_ADMIN))
-                    || (![c.uid, c.euid, c.suid].contains(&uid)
-                        && !c.has_local_cap(trames_vfs::capabilities::SETUID))
-                    || (![c.gid, c.egid, c.sgid].contains(&gid)
-                        && !c.has_local_cap(trames_vfs::capabilities::SETGID))
-                {
-                    return Err(Errno(1));
-                }
-                let global = if pid == io.local_pid(identity[0]) {
-                    identity[0]
-                } else {
-                    io.global_pid(pid)?
-                };
-                identity = [global, uid, gid];
+        let fds = trames_net::local_input(
+            control_size,
+            |offset, out| memory.read(control + offset, out).map_err(|_| NetError(14)),
+            |provided| {
+                identity =
+                    resolve_credentials(io, identity, provided).map_err(|e| NetError(e.0))?;
                 explicit = true;
-            } else {
-                for i in 0..(length - 16) / 4 {
-                    fds.push(u32_at(memory, control + offset + 16 + i * 4)?);
-                }
-            }
-            if fds.len() > 253 {
-                return Err(Errno(22));
-            }
-            let next = (length + 7) & !7;
-            if next > control_size - offset {
-                break;
-            }
-            offset += next;
-        }
-        if control_size != 0 && control_size < 16 {
-            return Err(Errno(22));
-        }
+                Ok(())
+            },
+        )
+        .map_err(net)?;
         let rights = io.send_rights(&fds).unwrap_or_else(|| {
             deferred.set(true);
             Err(Errno(11))
@@ -669,57 +649,21 @@ impl<R: Clone + Default> PreparedMessage<R> {
                         Err(Errno(11))
                     })?;
                 vectors.write(memory, &received.data)?;
-                let mut ancillary = Vec::new();
-                let mut control_truncated = false;
-                if let Some(mut credentials) = received.credentials {
-                    credentials[0] = io.local_pid(credentials[0]);
-                    credentials[1] = io.credentials().local_id(false, credentials[1]);
-                    credentials[2] = io.credentials().local_id(true, credentials[2]);
-                    let value: Vec<_> =
-                        credentials.into_iter().flat_map(u32::to_le_bytes).collect();
-                    push_control(&mut ancillary, 1, 2, &value);
-                    if control_size < 28 {
-                        control_truncated = true;
-                    }
-                    ancillary.truncate(control_size as usize);
-                    if ancillary.len() >= 16 {
-                        let length = ancillary.len().min(28) as u64;
-                        ancillary[..8].copy_from_slice(&length.to_le_bytes());
-                    } else {
-                        ancillary.clear();
-                    }
-                }
-                if let Some((kind, stamp)) = received.timestamp {
-                    let remaining = control_size as usize - ancillary.len();
-                    let value: Vec<_> = stamp.into_iter().flat_map(u64::to_le_bytes).collect();
-                    let mut bytes = Vec::new();
-                    push_control(&mut bytes, 1, kind, &value);
-                    if remaining < bytes.len() {
-                        control_truncated = true;
-                    }
-                    bytes.truncate(remaining);
-                    if bytes.len() >= 16 {
-                        let length = bytes.len() as u64;
-                        bytes[..8].copy_from_slice(&length.to_le_bytes());
-                        ancillary.extend_from_slice(&bytes);
-                    }
-                }
-                let remaining = control_size as usize - ancillary.len();
-                let capacity = remaining.saturating_sub(16) / 4;
-                let (fds, truncated) =
-                    io.receive_rights(received.rights, capacity, a[2] & 0x40000000 != 0);
-                if !fds.is_empty() {
-                    let size = 16 + fds.len() * 4;
-                    let space = ((size + 7) & !7).min(remaining);
-                    let mut bytes = vec![0; space];
-                    bytes[..8].copy_from_slice(&(size as u64).to_le_bytes());
-                    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-                    bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
-                    for (i, fd) in fds.iter().enumerate() {
-                        bytes[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
-                    }
-                    ancillary.extend_from_slice(&bytes);
-                }
+                let credentials = received.credentials.map(|[pid, uid, gid]| {
+                    [
+                        io.local_pid(pid),
+                        io.credentials().local_id(false, uid),
+                        io.credentials().local_id(true, gid),
+                    ]
+                });
+                let mut scratch = [0; trames_net::LOCAL_CONTROL_INLINE];
+                let (ancillary, truncated) = trames_net::local_control(
+                    &mut scratch,
+                    control_size as usize,
+                    credentials,
+                    received.timestamp,
+                    |capacity| io.receive_rights(received.rights, capacity, a[2] & 0x40000000 != 0),
+                );
                 memory.write(control, &ancillary).map_err(|_| Errno(14))?;
                 let control_count = ancillary.len();
                 if let Some(output) = output {
@@ -739,7 +683,7 @@ impl<R: Clone + Default> PreparedMessage<R> {
                     .write(
                         a[1] + 48,
                         &((if received.truncated { MSG_TRUNC } else { 0 })
-                            | if truncated || control_truncated { 8 } else { 0 })
+                            | if truncated { 8 } else { 0 })
                         .to_le_bytes(),
                     )
                     .map_err(|_| Errno(14))?;

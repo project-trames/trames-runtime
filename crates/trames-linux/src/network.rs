@@ -292,6 +292,7 @@ fn net(error: NetError) -> Errno {
     Errno(error.0)
 }
 
+#[cfg(test)]
 fn push_control(out: &mut Vec<u8>, level: u32, kind: u32, payload: &[u8]) {
     let size = 16 + payload.len();
     let at = out.len();

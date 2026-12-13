@@ -18,7 +18,7 @@ mod settings;
 mod wait;
 pub use control::*;
 pub use progress::*;
-pub use send::packet_control;
+pub use send::{local_input, packet_control, MAX_RIGHTS};
 pub use settings::*;
 pub use wait::SocketCall;
 
