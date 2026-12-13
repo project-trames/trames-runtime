@@ -433,6 +433,7 @@ impl TaskNamespaces {
             let namespaces = resolve(&pidfd, flags)?;
             let view = self.view.view.borrow();
             let mut user = &view.credentials.user_namespace;
+            let mut mount = None;
             for ns in &namespaces.0 {
                 if matches!(ns, NamespaceHandle::User(_)) && !single_threaded {
                     return Err(Errno(22));
@@ -442,10 +443,13 @@ impl TaskNamespaces {
                 view.check_namespace_in(ns, user, flags != CLONE_NEWNS)?;
                 match ns {
                     NamespaceHandle::User(proposed) => user = proposed,
-                    NamespaceHandle::Mount(ns) => admin = Some(ns.0.borrow().admin.clone()),
+                    NamespaceHandle::Mount(ns) => mount = Some(ns),
                     _ => {}
                 }
             }
+            // A later PID or ownership check may reject this whole join.
+            // Only accepted work can subscribe to or wait for the mount.
+            admin = mount.map(|ns| ns.0.borrow().admin.clone());
             Ok(Change::Join(namespaces, flags))
         })();
         TaskNamespaceWork {
@@ -948,6 +952,42 @@ mod tests {
         );
         assert_eq!(owner.uts.id(), target.uts.id());
         assert!(Arc::ptr_eq(&owner.ipc_namespace, &target.ipc_namespace));
+    }
+
+    #[test]
+    fn denied_pidfd_join_does_not_wait_for_an_unrelated_mount_transaction() {
+        let mut owner = Vfs::default();
+        let mut target = owner.clone_with_resources(false, false);
+        target.unshare_mounts().unwrap();
+        owner.unshare_pid().unwrap();
+        owner.activate_child_pid(41).unwrap();
+        let pid = owner.pid_children.id();
+        let source = target.pidfd_namespace_source();
+        let admin = target.mount_admin().unwrap();
+        let _lease = admin.enter();
+        let fd = owner
+            .descriptor_factory()
+            .reserve_pidfd(Arc::new(PidFd::new(2, false, false)), 0)
+            .unwrap()
+            .publish()
+            .unwrap();
+        // The mount is valid but joining an ancestor PID namespace is not.
+        let flags = CLONE_NEWNS | CLONE_NEWPID;
+        let work = owner
+            .task_namespaces()
+            .setns_with_pidfd(fd, flags, true, |_, mask| source.select(mask));
+        assert!(matches!(work.change, Err(Errno(22))));
+        assert!(work.ready(), "rejected join must not park");
+        let (state, result) = complete(work);
+        assert_eq!(result, Err(Errno(22)));
+        assert!(!state.changed());
+        drop(state);
+        assert!(matches!(
+            owner.setns_task_with_pidfd(fd, flags, true, |_, mask| source.select(mask)),
+            TaskNamespaceOwnerAttempt::Complete(Err(Errno(22)))
+        ));
+        assert_eq!(owner.pid_children.id(), pid);
+        assert!(!owner.sync_task_namespaces());
     }
 
     #[test]
