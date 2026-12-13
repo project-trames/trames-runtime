@@ -58,13 +58,9 @@ impl<L: Lock<[State; 2]>> CpuIntervals<L> {
     /// Return independent signal claims. The caller delivers after unlock.
     pub fn charge(&self, now: impl FnOnce() -> Duration) -> [bool; 2] {
         let mut expired = [false; 2];
-        if !self.armed() {
+        let Some(now) = self.hint.due(now) else {
             return expired;
-        }
-        let now = now();
-        if self.hint.next().is_none_or(|d| now < d) {
-            return expired;
-        }
+        };
         let mut entries = self.entries.guard();
         for (entry, due) in entries.iter_mut().zip(&mut expired) {
             *due = entry.deadline().is_some_and(|d| entry.expire(d, now));

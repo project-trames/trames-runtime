@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::task_control::Group;
+use crate::{sync::Hosted, task_control::Group, timers::CpuWait};
 use std::sync::OnceLock;
 
 enum Owner {
@@ -84,11 +84,7 @@ impl CpuClock {
         if let Some((arm, now)) = new {
             let old = state.set(arm).map_err(Errno)?;
             if let Some(schedule) = &self.schedule {
-                if let Some(d) = state.deadline.filter(|d| *d <= now) {
-                    schedule.expire_one(id, timer, state, old, d, now);
-                } else {
-                    schedule.update(id, old, state.deadline.map(|d| (d, Arc::downgrade(timer))));
-                }
+                schedule.arm(id, timer, state, old, now, || self.now());
             }
         }
         Ok(0)
@@ -110,28 +106,20 @@ enum CpuEvent {
 pub struct CpuSleep {
     group: Weak<Group>,
     schedule: Arc<CpuSchedule>,
-    deadline: Duration,
-    expired: AtomicBool,
-    wake: Mutex<Weak<trames_shared::IoSignal>>,
+    state: CpuWait<Hosted, trames_shared::IoSignal>,
 }
 impl CpuSleep {
     pub fn new(task: &IoTask, value: Duration, absolute: bool) -> Result<Arc<Self>, Errno> {
         let group = task.lifecycle();
-        let now = group.cpu_time();
-        let deadline = if absolute {
-            value
-        } else {
-            now.checked_add(value).ok_or(Errno(22))?
-        };
+        let wait = CpuWait::new(group.cpu_time(), value, absolute).map_err(Errno)?;
+        let deadline = wait.deadline();
         let schedule = group.posix_timers.get_or_init(Default::default).clone();
         let wait = Arc::new(Self {
             group: Arc::downgrade(group),
             schedule,
-            deadline,
-            expired: AtomicBool::new(deadline <= now),
-            wake: Mutex::default(),
+            state: wait,
         });
-        if deadline > now {
+        if !wait.ready() {
             wait.schedule.events.update(
                 wait.key(),
                 None,
@@ -145,22 +133,25 @@ impl CpuSleep {
         CpuEventId::Sleep(self as *const Self as usize)
     }
     pub fn ready(&self) -> bool {
-        self.expired.load(Ordering::Relaxed)
+        self.state.ready()
     }
     pub fn remaining(&self) -> Duration {
-        self.group.upgrade().map_or(Duration::ZERO, |g| {
-            self.deadline.saturating_sub(g.cpu_time())
-        })
+        self.group
+            .upgrade()
+            .map_or(Duration::ZERO, |g| self.state.remaining(g.cpu_time()))
     }
     pub fn bind(&self, signal: &Arc<trames_shared::IoSignal>) {
-        *self.wake.lock().unwrap() = Arc::downgrade(signal);
+        self.state.bind(signal);
     }
 }
 impl Drop for CpuSleep {
     fn drop(&mut self) {
+        if self.ready() {
+            return;
+        }
         self.schedule
             .events
-            .update(self.key(), Some(self.deadline), None);
+            .update(self.key(), Some(self.state.deadline()), None);
     }
 }
 
@@ -181,25 +172,41 @@ impl CpuSchedule {
             new.map(|(d, t)| (d, CpuEvent::Timer(t))),
         );
     }
-    pub(crate) fn charge(&self, now: impl FnOnce() -> Duration) {
-        let Some(next) = self.events.next() else {
-            return;
-        };
-        let now = now();
-        if now < next {
+    fn arm(
+        &self,
+        id: i32,
+        timer: &Arc<Timer>,
+        state: MutexGuard<'_, State>,
+        old: Option<Duration>,
+        now: Duration,
+        resample: impl FnOnce() -> Option<Duration>,
+    ) {
+        if let Some(d) = state.deadline.filter(|d| *d <= now) {
+            self.expire_one(id, timer, state, old, d, now);
             return;
         }
+        let armed = state.deadline;
+        self.update(id, old, armed.map(|d| (d, Arc::downgrade(timer))));
+        drop(state);
+        // The last charge may land between the first sample and insertion.
+        // Recheck only an armed clock. Delivery can reenter this timer.
+        if let Some(deadline) = armed {
+            if let Some(sample) = resample().filter(|sample| *sample >= deadline) {
+                self.charge(|| sample);
+            }
+        }
+    }
+    pub(crate) fn charge(&self, now: impl FnOnce() -> Duration) {
+        let Some(now) = self.events.due_sample(now) else {
+            return;
+        };
         let due = self.events.take_due(now);
         for ((deadline, key), event) in due {
             let (id, timer) = match (key, event) {
                 (CpuEventId::Timer(id), CpuEvent::Timer(timer)) => (id, timer),
                 (CpuEventId::Sleep(_), CpuEvent::Sleep(wait)) => {
                     if let Some(wait) = wait.upgrade() {
-                        wait.expired.store(true, Ordering::Relaxed);
-                        let wake = wait.wake.lock().unwrap().upgrade();
-                        if let Some(wake) = wake {
-                            wake.notify();
-                        }
+                        wait.state.expire(now, trames_shared::IoSignal::notify);
                     }
                     continue;
                 }
@@ -234,6 +241,65 @@ mod tests {
     use super::super::tests::{call, setup};
     use super::*;
 
+    #[test]
+    fn arm_rechecks_last_charge_after_insertion_without_timer_guard() {
+        let ns = Duration::from_nanos;
+        let schedule = CpuSchedule::default();
+        let timer = Arc::new(Timer {
+            clock: 2,
+            cpu: None,
+            signal: 14,
+            value: 0,
+            target: None,
+            state: Default::default(),
+        });
+        let mut state = timer.state.lock().unwrap();
+        let old = state
+            .set(
+                Arm::new(
+                    Times {
+                        interval: ns(0),
+                        value: ns(5),
+                    },
+                    ns(0),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        schedule.charge(|| panic!("no entry published yet"));
+        schedule.arm(7, &timer, state, old, ns(0), || {
+            assert!(timer.state.try_lock().is_ok());
+            assert!(schedule.armed());
+            Some(ns(5))
+        });
+        assert!(!schedule.armed());
+        assert_eq!(timer.state.lock().unwrap().deadline(), None);
+    }
+    #[test]
+    fn earlier_sleep_registered_during_clock_sample_observes_last_charge() {
+        let (_, _, task, _) = setup();
+        let group = task.lifecycle();
+        group.register(&task, 42);
+        let ns = Duration::from_nanos;
+        let late = CpuSleep::new(&task, ns(100), false).unwrap();
+        let mut early = None;
+        late.schedule.charge(|| {
+            // The original hint was 100. Another task may register a
+            // shorter sleep before this accounting sample becomes visible.
+            early = Some(CpuSleep::new(&task, ns(5), false).unwrap());
+            task.proc_view.account(ns(5), 0);
+            group.cpu_time()
+        });
+        let early = early.unwrap();
+        assert_eq!(early.remaining(), Duration::ZERO);
+        assert!(
+            early.ready(),
+            "the final CPU charge missed a shorter deadline"
+        );
+        assert!(!late.ready());
+        assert_eq!(late.schedule.events.next(), Some(ns(100)));
+    }
     #[test]
     fn process_sleep_uses_group_execution_and_cancels_its_exact_entry() {
         let (_, directory, leader, _) = setup();

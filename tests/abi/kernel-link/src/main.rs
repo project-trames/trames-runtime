@@ -182,6 +182,7 @@ fn transaction() -> Result<(), u32> {
     descriptor_status()?;
     policy_and_timer()?;
     interval_expiration()?;
+    cpu_sleep_wake()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1456,6 +1457,30 @@ fn interval_expiration() -> Result<(), u32> {
         || arena::remaining() != before
     {
         return Err(145);
+    }
+    Ok(())
+}
+
+fn cpu_sleep_wake() -> Result<(), u32> {
+    use trames_kernel::timers::CpuWait;
+    let ns = core::time::Duration::from_nanos;
+    let first = Arc::new(1u32);
+    let last = Arc::new(2u32);
+    let before = arena::remaining();
+    let wait = CpuWait::<Local, u32>::new(ns(1), ns(4), false)?;
+    wait.bind(&first);
+    let mut calls = 0;
+    wait.expire(ns(4), |_| calls += 1);
+    wait.bind(&last);
+    wait.expire(black_box(ns(5)), |target| {
+        if Arc::ptr_eq(target, &last) && wait.ready() {
+            calls += 1;
+        }
+        wait.bind(&first);
+    });
+    wait.expire(ns(6), |_| calls += 1);
+    if !wait.ready() || calls != 1 || arena::remaining() != before {
+        return Err(146);
     }
     Ok(())
 }

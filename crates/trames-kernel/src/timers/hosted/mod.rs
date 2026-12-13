@@ -11,10 +11,7 @@ pub(crate) use cpu::CpuSchedule;
 pub use cpu::CpuSleep;
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, RwLock, Weak,
-    },
+    sync::{Arc, Mutex, MutexGuard, RwLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use trames_memory::CpuMemory;
@@ -449,6 +446,7 @@ impl Timers {
 mod tests {
     use super::*;
     use crate::signal::IoTask;
+    use std::sync::atomic::Ordering;
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
     pub(super) fn setup() -> (Timers, Arc<IoDirectory>, Arc<IoTask>, Memory) {
         let directory = Arc::new(IoDirectory::default());

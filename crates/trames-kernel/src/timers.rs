@@ -5,11 +5,13 @@ mod abi;
 mod index;
 mod intervals;
 mod registry;
+mod sleep;
 mod state;
 pub use abi::{timer_call, Event, Import, Input, Times, ALARM};
 pub use index::DeadlineQueue;
 pub use intervals::CpuIntervals;
 pub use registry::Registry;
+pub use sleep::CpuWait;
 pub use state::{Arm, State};
 #[cfg(test)]
 mod tests;

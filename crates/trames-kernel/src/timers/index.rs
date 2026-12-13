@@ -21,6 +21,14 @@ impl Hint {
         let ns = self.0.load(Ordering::Relaxed);
         (ns != u64::MAX).then(|| Duration::from_nanos(ns))
     }
+    /// The clock sample may race insertion of a shorter deadline. The
+    /// first read can skip an idle clock, but only the second can exclude
+    /// work at this sample. A new first entry must also recheck on arm.
+    pub fn due(&self, now: impl FnOnce() -> Duration) -> Option<Duration> {
+        self.next()?;
+        let now = now();
+        (now >= self.next()?).then_some(now)
+    }
     pub fn set(&self, first: Option<Duration>) {
         self.0.store(
             first.map_or(u64::MAX, |d| {
@@ -68,6 +76,10 @@ impl<K: Copy + Ord, V, L: Lock<Entries<K, V>>> DeadlineQueue<K, V, L> {
         }
         self.publish(&entries)
             .is_some_and(|d| previous.is_none_or(|p| d < p))
+    }
+    /// Only sample active clocks, then recheck the current earliest entry.
+    pub fn due_sample(&self, now: impl FnOnce() -> Duration) -> Option<Duration> {
+        self.hint.due(now)
     }
     /// Release the queue before acquiring a timer, dispatching a signal or
     /// waking a sleeper. Rearms go into the next batch, even at a 1 ns period.
