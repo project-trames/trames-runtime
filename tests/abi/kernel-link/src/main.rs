@@ -171,6 +171,7 @@ fn transaction() -> Result<(), u32> {
     periodic_event()?;
     signals()?;
     signal_frame()?;
+    arm_signal_frame()?;
     let mut tty = Terminal::default();
     let (n, signals, status) = tty.master_input(black_box(b"ab\x7fc\r")).map_err(|e| e.0)?;
     if n != 5
@@ -183,6 +184,97 @@ fn transaction() -> Result<(), u32> {
     }
     #[cfg(target_arch = "x86_64")]
     tls()?;
+    Ok(())
+}
+
+fn arm_signal_frame() -> Result<(), u32> {
+    use trames_execution::{Aarch64State, Registers, SmeConfig, SmeState};
+    use trames_kernel::{
+        signal::{aarch64::Gprs, Action, ActionTable, AltStack, Info, Sighand, SignalFrame},
+        user_access::Failure,
+    };
+    let mut frame = SignalFrame {
+        actions: Sighand::<Gate<ActionTable>>::default(),
+        mask: 4,
+        frames: 0,
+        alt_stack: AltStack::default(),
+    };
+    let mut state = Aarch64State {
+        sp: 0x3000,
+        pc: 0x4010,
+        tpidr2_el0: 31,
+        ..Default::default()
+    };
+    state.set_x(1, 117);
+    let regs = SmeState {
+        svcr: 3,
+        za: [0x55; 4096],
+        zt: [0x77; 64],
+        ..Default::default()
+    };
+    let mut entry = frame
+        .prepare_sme_restoring(
+            &state,
+            10,
+            Info::default(),
+            Action {
+                handler: 0x5010,
+                ..Default::default()
+            },
+            Some((SmeConfig::default(), Some(black_box(&regs)), true)),
+            Some(32),
+        )
+        .map_err(|e| e.0)?;
+    let mut mem = alloc::vec![0u8;0x3000];
+    let sp = entry.address() as usize;
+    let mut write = |at: u64, data: &[u8]| {
+        mem[at as usize..][..data.len()].copy_from_slice(data);
+        Ok::<_, Failure<()>>(())
+    };
+    entry.copy_out(1 << 48, &mut write).map_err(|_| 34u32)?;
+    if !entry.clear_sme
+        || sp != 0x3000 - 7600
+        || mem[0x3000 - 17] != 0x77
+        || mem[0x3000 - 97] != 0x55
+    {
+        return Err(35);
+    }
+    entry.commit(&mut frame, &mut state);
+    if state.pc != 0x5010 || state.tpidr2_el0 != 0 {
+        return Err(36);
+    }
+    let mut ret = Gprs::new(sp as u64);
+    let mut published = 0;
+    let first = ret.resume(
+        &mut frame,
+        &mut state,
+        |at| {
+            if at == sp as u64 + 328 {
+                return Err(Failure::Page(7));
+            }
+            Ok(mem[at as usize..][..8].try_into().unwrap())
+        },
+        |mask| published = mask,
+    );
+    if first != Err(Failure::Page(7)) || state.x(1) != 117 || published != 32 {
+        return Err(37);
+    }
+    mem[sp + 320] = 0;
+    ret.resume(
+        &mut frame,
+        &mut state,
+        |at| {
+            if at < sp as u64 + 328 {
+                return Err(Failure::<u32>::Error(14));
+            }
+            Ok(mem[at as usize..][..8].try_into().unwrap())
+        },
+        |_| published = 0,
+    )
+    .map_err(|_| 38u32)?;
+    if state.pc != 0x4010 || state.sp != 0x3000 || published != 32 || state.x(1) != 117 {
+        return Err(39);
+    }
     Ok(())
 }
 
