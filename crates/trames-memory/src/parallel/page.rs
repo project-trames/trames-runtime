@@ -1263,7 +1263,7 @@ impl RawGuard<'_> {
         }
         result
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "native-code"))]
     pub(super) fn acquire(&self, offset: usize, len: usize) -> u64 {
         self.ownership.covers(offset, len);
         unsafe {
@@ -1278,7 +1278,7 @@ impl RawGuard<'_> {
             )
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "native-code"))]
     pub(super) fn release(&mut self, offset: usize, len: usize, value: u64) {
         self.ownership.covers(offset, len);
         let page = self.ownership.page();

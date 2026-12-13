@@ -106,6 +106,7 @@ pub(crate) mod hardware {
     use super::AtomicOp;
     use core::arch::asm;
     /// Ordered access to canonical RAM, with no reference to guest bytes.
+    #[cfg(feature = "native-code")]
     pub(crate) unsafe fn ordered_load(pointer: *const u8, len: usize) -> u64 {
         let value: u64;
         unsafe {
@@ -127,6 +128,7 @@ pub(crate) mod hardware {
         }
         value
     }
+    #[cfg(feature = "native-code")]
     pub(crate) unsafe fn ordered_store(pointer: *mut u8, len: usize, value: u64) {
         unsafe {
             match len {
