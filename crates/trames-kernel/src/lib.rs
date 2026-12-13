@@ -26,6 +26,7 @@ pub mod task;
 pub mod timers;
 pub mod usage;
 pub mod user_access;
+pub mod wake;
 
 #[cfg(not(feature = "guest-amd64"))]
 pub type GuestAbi = trames_execution::Aarch64Abi;

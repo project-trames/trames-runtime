@@ -1400,7 +1400,7 @@ pub(super) struct Epoch<C: Cpu> {
     next_deadline: AtomicU64,
     ready_slots: AtomicU64,
     idle_slots: AtomicU64,
-    maintenance_slot: AtomicU64,
+    maintenance_slot: trames_kernel::wake::Maintenance,
     #[cfg(all(test, trames_interpreter_conformance))]
     preemption: std::sync::atomic::AtomicBool,
     pub progress: AtomicU64,
@@ -1466,7 +1466,7 @@ impl<C: Cpu> Epoch<C> {
             next_deadline: AtomicU64::new(u64::MAX),
             ready_slots: AtomicU64::new(0),
             idle_slots: AtomicU64::new(0),
-            maintenance_slot: AtomicU64::new(u64::MAX),
+            maintenance_slot: Default::default(),
             #[cfg(all(test, trames_interpreter_conformance))]
             preemption: std::sync::atomic::AtomicBool::new(true),
             progress: AtomicU64::new(0),
@@ -1650,49 +1650,49 @@ impl<C: Cpu> Epoch<C> {
     // atomic mutex-release/wait, so targeted notifications cannot be lost.
     fn notify(&self, q: &mut Queues<C>) {
         let stopped = self.control.stopped();
-        let (mut wake, unmatched_ready) = if stopped {
+        if stopped {
             q.domains.abort_memory_waiters();
-            (q.sleeping_slots, false)
-        } else {
-            let plan = trames_kernel::placement::cover(q.targets(), q.sleeping_slots, 0);
-            (plan.assigned, plan.unmatched)
-        };
-        let maintenance = q.domains.has_ready_checkpoint()
-            || q.domains.has_retired()
-            || q.retirement_notified
-            || q.custody_waits.iter().any(CustodyWait::ready)
-            || self.lifecycle.get().is_some_and(|l| {
-                l.host_ready()
-                    || l.layouts_ready()
-                    || l.retirement_ready()
-                    || l.futex_ready()
-                    || l.proc_ready()
-                    || l.memory_ready()
-            });
-        let deadline = self.preemption_hint();
-        let due = self.deadline_due();
-        let earlier_sleep = deadline.is_some_and(|at| {
-            !q.sleep_deadlines.iter().enumerate().any(|(slot, old)| {
-                q.sleeping_slots & (1 << slot) != 0 && old.is_some_and(|old| old <= at)
-            })
-        });
-        let external = q.parked.external() || self.protocols.external();
-        let idle_probe = q.running == 0 && q.completing == 0 && q.ready.is_empty();
-        // A notified executor remains idle capacity until it claims a job. It
-        // services maintenance before dispatch, just as it covers ready work.
-        // Host I/O and queue-external completions are occupied executors.
-        let awake_idle = (self.active_slots() & !q.running_slots & !q.sleeping_slots).count_ones()
-            as usize
-            > usize::from(q.host_waiting) + q.completing;
-        if !stopped
-            && wake == 0
-            && !awake_idle
-            && q.sleeping_slots != 0
-            && (maintenance || due || earlier_sleep || external && !q.host_waiting || idle_probe)
-        {
-            wake = 1 << q.sleeping_slots.trailing_zeros();
         }
-        let woke = wake != 0;
+        let capacity = trames_kernel::wake::Capacity {
+            active: self.active_slots(),
+            running: q.running_slots,
+            sleeping: q.sleeping_slots,
+            completing: q.completing,
+            waiting_for_events: q.host_waiting,
+        };
+        let plan = capacity.plan(stopped, q.targets(), || {
+            let maintenance = q.domains.has_ready_checkpoint()
+                || q.domains.has_retired()
+                || q.retirement_notified
+                || q.custody_waits.iter().any(CustodyWait::ready)
+                || self.lifecycle.get().is_some_and(|l| {
+                    l.host_ready()
+                        || l.layouts_ready()
+                        || l.retirement_ready()
+                        || l.futex_ready()
+                        || l.proc_ready()
+                        || l.memory_ready()
+                });
+            let deadline = self.preemption_hint();
+            let due = self.deadline_due();
+            let earlier_sleep = deadline.is_some_and(|at| {
+                !q.sleep_deadlines.iter().enumerate().any(|(slot, old)| {
+                    q.sleeping_slots & (1 << slot) != 0 && old.is_some_and(|old| old <= at)
+                })
+            });
+            let external = q.parked.external() || self.protocols.external();
+            let idle_probe = q.running == 0 && q.completing == 0 && q.ready.is_empty();
+            let earlier_event =
+                deadline.is_some_and(|at| q.host_wait_deadline.is_none_or(|old| at < old));
+            trames_kernel::wake::Demand {
+                maintenance_due: maintenance || due,
+                earlier_sleep,
+                earlier_event,
+                external,
+                idle_probe,
+            }
+        });
+        let mut wake = plan.slots;
         q.sleeping_slots &= !wake;
         while wake != 0 {
             let slot = wake.trailing_zeros() as usize;
@@ -1704,13 +1704,7 @@ impl<C: Cpu> Epoch<C> {
         self.wake_preemption(q);
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
-        let earlier_host =
-            deadline.is_some_and(|at| q.host_wait_deadline.is_none_or(|old| at < old));
-        if q.host_waiting
-            && (stopped
-                || unmatched_ready
-                || !woke && !awake_idle && (maintenance || due || earlier_host))
-        {
+        if plan.interrupt_wait {
             if let Some(Ok(events)) = self.host_events.get() {
                 #[cfg(test)]
                 self.wake_traffic[1].fetch_add(1, Ordering::Relaxed);
@@ -1857,17 +1851,9 @@ impl<C: Cpu> Epoch<C> {
         let active = self.active_slots();
         let all_busy = active != 0 && preemption.live() & active == active;
         let maintenance = if due && all_busy {
-            preemption.oldest(active).map(|slot| {
-                let chosen = self
-                    .maintenance_slot
-                    .compare_exchange(u64::MAX, slot as u64, Ordering::Relaxed, Ordering::Relaxed)
-                    .unwrap_or_else(|owner| owner);
-                if chosen == u64::MAX {
-                    slot
-                } else {
-                    chosen as usize
-                }
-            })
+            preemption
+                .oldest(active)
+                .map(|slot| self.maintenance_slot.elect(slot))
         } else {
             None
         };
@@ -1897,10 +1883,7 @@ impl<C: Cpu> Epoch<C> {
         if self.idle_slots.load(Ordering::Relaxed) != 0 || !self.deadline_due() {
             return false;
         }
-        self.maintenance_slot
-            .compare_exchange(u64::MAX, slot as u64, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-            || self.maintenance_slot.load(Ordering::Relaxed) == slot as u64
+        self.maintenance_slot.elect(slot) == slot
     }
     pub fn should_yield(&self, slot: usize, began: Instant, progressed: bool) -> bool {
         // Handoff/retirement tests control scheduling explicitly; their result
@@ -2787,7 +2770,7 @@ impl<C: Cpu> Epoch<C> {
                 deadline.map_or(u64::MAX, |d| self.deadline_ticks(d)),
                 Ordering::Relaxed,
             );
-            self.maintenance_slot.store(u64::MAX, Ordering::Relaxed);
+            self.maintenance_slot.clear();
             let available =
                 if self.host_pause.load(Ordering::Relaxed) || !self.control.budget_ready() {
                     None

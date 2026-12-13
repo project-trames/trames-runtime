@@ -334,7 +334,7 @@ fn maintenance(native_first: bool) {
     );
     let expired = e.take_with_engine(owner, &mut ()).unwrap();
     assert_eq!(expired.work.pid, 9);
-    assert_eq!(e.maintenance_slot.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(e.maintenance_slot.owner(), None);
     for slot in 0..4 {
         assert!(!e.has_ready_for(slot));
     }
