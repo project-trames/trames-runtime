@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Link and execute a bounded kernel transaction with no libc, host runtime,
+//! event driver or external allocator. The test launcher supplies the stack.
+//! Only the final test verdict goes through the Linux process exit ABI.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod arena;
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    cell::RefCell,
+    hint::black_box,
+    ops::DerefMut,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
+use trames_kernel::{
+    files::Table,
+    identity::Ids,
+    net::channel::Channel,
+    sync::{
+        mutex::{Mutex, Park, Wake},
+        Lock, ShortLocks,
+    },
+};
+
+// Linux enters both architectures with a 16-byte aligned stack. Do not
+// return to an undefined link register or assume an ordinary x86 call frame.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global _start",
+    "_start:",
+    "bl kernel_probe",
+    "mov x8, #93",
+    "svc #0",
+    "brk #0"
+);
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global _start",
+    "_start:",
+    "call kernel_probe",
+    "mov edi, eax",
+    "mov eax, 60",
+    "syscall",
+    "ud2"
+);
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #0", options(noreturn, nostack))
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn, nostack))
+    }
+}
+
+// Single-threaded harness only. A conflicting borrow is a test failure.
+// Never use this gate as a preemption or inter-vCPU primitive.
+struct Local;
+struct Gate<T>(RefCell<T>);
+impl<T> From<T> for Gate<T> {
+    fn from(value: T) -> Self {
+        Self(RefCell::new(value))
+    }
+}
+impl<T> Lock<T> for Gate<T> {
+    fn guard(&self) -> impl DerefMut<Target = T> {
+        self.0.borrow_mut()
+    }
+}
+impl ShortLocks for Local {
+    type Gate<T> = Gate<T>;
+}
+struct WakeCount(Arc<AtomicUsize>);
+impl Wake for WakeCount {
+    fn wake(&self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+}
+#[no_mangle]
+pub extern "C" fn kernel_probe() -> u32 {
+    match transaction() {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
+fn transaction() -> Result<(), u32> {
+    let tid = Ids::default().allocate().ok_or(10u32)?;
+    let mut files = Table::default();
+    let reservation = files.reserve::<2>(black_box(64))?;
+    let [tx, rx] = files.publish(reservation, [0usize, 1usize]);
+    let mut pair = Channel::<u32, Vec<u8>>::new(1, true, 65536);
+    let bytes = black_box(b"trames");
+    let written = pair
+        .send::<false, true>(
+            files[&tx],
+            bytes,
+            Some(&tid),
+            None,
+            false,
+            || unreachable!(),
+            |_| unreachable!(),
+        )
+        .map_err(|e| e.0)?;
+    if written != bytes.len() {
+        return Err(11);
+    }
+    let lock = Arc::new(Mutex::<Local, WakeCount>::default());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wait = lock
+        .enter(
+            || unreachable!(),
+            || {
+                let w = lock
+                    .enter(|| WakeCount(wakes.clone()), || unreachable!())
+                    .err()
+                    .unwrap();
+                assert_eq!(w.commit_park(), Park::Sleep);
+                w
+            },
+        )
+        .ok()
+        .unwrap();
+    if wakes.load(Relaxed) != 1 {
+        return Err(12);
+    }
+    let side = files[&rx];
+    let first = wait
+        .resume(|| pair.receive::<false>(side, 2, 0, true, true).0.unwrap())
+        .ok()
+        .unwrap()
+        .map_err(|e| e.0)?;
+    let last = pair
+        .receive::<false>(side, 6, 0, true, true)
+        .0
+        .unwrap()
+        .map_err(|e| e.0)?;
+    if first.data != b"tr"
+        || first.rights != Some(tid)
+        || last.data != b"ames"
+        || last.rights.is_some()
+        || pair.readable_bytes(side) != 0
+    {
+        return Err(13);
+    }
+    if files.remove(&tx) != Some(0) || files.available(0, 64) != Some(tx) {
+        return Err(14);
+    }
+    #[cfg(target_arch = "x86_64")]
+    tls()?;
+    Ok(())
+}
+#[cfg(target_arch = "x86_64")]
+fn tls() -> Result<(), u32> {
+    use trames_execution::{SyscallEntry, X86_64UserState};
+    use trames_kernel::{
+        user_access::{Failure, UserMemory},
+        x86_64::TlsCall,
+    };
+    struct Output {
+        pending: bool,
+        value: Option<u64>,
+    }
+    impl UserMemory for Output {
+        type Fault = ();
+        fn load(&mut self, _: u64, _: &mut [u8]) -> Result<(), Failure<()>> {
+            unreachable!()
+        }
+        fn store(&mut self, at: u64, data: &[u8]) -> Result<(), Failure<()>> {
+            assert_eq!(at, 4092);
+            assert_eq!(data.len(), 8);
+            if core::mem::take(&mut self.pending) {
+                return Err(Failure::Page(()));
+            }
+            assert!(self.value.is_none());
+            self.value = Some(u64::from_le_bytes(data.try_into().unwrap()));
+            Ok(())
+        }
+    }
+    let mut state = X86_64UserState::default();
+    let mut output = Output {
+        pending: true,
+        value: None,
+    };
+    for (cmd, arg) in [(0x1002, black_box(0x1234)), (0x1003, 4092)] {
+        let mut call = TlsCall::new(SyscallEntry::new(158, [cmd, arg, 0, 0, 0, 0], 0, 2)).unwrap();
+        if cmd == 0x1003 {
+            if call.progress(&mut state, &mut output) != Err(Failure::Page(())) {
+                return Err(17);
+            }
+            state.fs_base = black_box(0);
+        }
+        if call.progress(&mut state, &mut output) != Ok(0) {
+            return Err(15);
+        }
+    }
+    if output.value != Some(0x1234) {
+        return Err(16);
+    }
+    Ok(())
+}

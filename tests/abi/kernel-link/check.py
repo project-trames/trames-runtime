@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Link the freestanding kernel with a one-shot transaction and inspect the final ELF."""
+import argparse
+import json
+from pathlib import Path
+import platform
+import re
+import struct
+import subprocess
+import sys
+
+
+def build(target, features):
+    # Use Cargo's exact artifacts. A second manifest would resolve a different
+    # lockfile, and building this as an example would add hosted dev dependencies.
+    stream = subprocess.check_output([
+        'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel',
+        '--no-default-features', '--target', target, *features,
+        '--message-format=json-render-diagnostics',
+    ], text=True)
+    args = [
+        'rustc', '--edition=2021', '--target', target, '-Cpanic=abort',
+        '-Copt-level=3', '-Clto=thin', '-Crelocation-model=static', '-Dwarnings',
+    ]
+    libs = set()
+    image = None
+    for message in map(json.loads, stream.splitlines()):
+        if message['reason'] != 'compiler-artifact':
+            continue
+        name = message['target']['name']
+        libs.add(name)
+        for path in map(Path, message['filenames']):
+            if path.suffix not in ('.rmeta', '.rlib'):
+                continue
+            # Some Cargo layouts keep full metadata in a separate .rmeta.
+            args.extend(['-L', f'dependency={path.parent}'])
+            if name in ('trames_kernel', 'trames_execution'):
+                args.extend(['--extern', f'{name}={path}'])
+            if name == 'trames_kernel' and path.suffix == '.rlib':
+                image = path.with_name('trames-kernel-link')
+    if libs != {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net'} or not image:
+        raise RuntimeError(f'unexpected kernel link inputs for {target}: {libs}')
+    source = Path(__file__).parent / 'src' / 'main.rs'
+    subprocess.run([*args, source, '-o', image], check=True)
+    return image
+
+
+def inspect_elf(image, arch):
+    data = image.read_bytes()
+    kind, machine, _, entry, phoff = struct.unpack_from('<HHIQQ', data, 16)
+    if data[:6] != b'\x7fELF\x02\x01' or kind != 2 or machine != {'aarch64': 183, 'x86_64': 62}[arch]:
+        raise RuntimeError(f'expected static {arch} ELF64 executable: {image}')
+    stride, count = struct.unpack_from('<HH', data, 54)
+    executable_entry = False
+    for i in range(count):
+        segment, flags, _, va, _, size = struct.unpack_from('<IIQQQQ', data, phoff + stride * i)
+        if segment in (2, 3):  # PT_DYNAMIC / PT_INTERP
+            raise RuntimeError(f'dynamic segment in {image}')
+        if flags & 3 == 3:
+            raise RuntimeError(f'writable and executable segment in {image}')
+        if segment == 1 and flags & 1 and va <= entry < va + size:
+            executable_entry = True
+    if not executable_entry:
+        raise RuntimeError(f'entry point outside executable code in {image}')
+
+
+def inspect_code(image, arch):
+    libdir = subprocess.check_output(['rustc', '--print', 'target-libdir'], text=True).strip()
+    tools = Path(libdir).parent / 'bin'
+    suffix = '.exe' if sys.platform == 'win32' else ''
+    nm = tools / ('llvm-nm' + suffix)
+    dump = tools / ('llvm-objdump' + suffix)
+    if not nm.exists() or not dump.exists():
+        raise RuntimeError('install rustup component llvm-tools-preview for instruction checks')
+    if subprocess.check_output([nm, '-u', image], text=True).strip():
+        raise RuntimeError(f'unresolved symbols in {image}')
+    listing = subprocess.check_output([dump, '-d', '--no-show-raw-insn', image], text=True)
+    # Screen the entire linked text, including compiler-provided memory helpers.
+    # This is a regression check on disassembly, not an instruction verifier.
+    if arch == 'aarch64':
+        forbidden = re.compile(r'\b(?:[bhsdqvzp]\d+|fpcr|fpsr|ffr)\b|^f\w+|^sm(start|stop)\b')
+        exit_op = 'svc'
+    else:
+        forbidden = re.compile(r'%(?:[xyz]?mm\d+|k[0-7]|st\b)|^(?:f\w+|vzero\w+|[vx]?(?:ld|st)mxcsr|x(?:save|rstor)\w*|emms)\b')
+        exit_op = 'syscall'
+    exits = []
+    instructions = 0
+    symbol = None
+    for line in listing.splitlines():
+        label = re.match(r'^[0-9a-f]+ <(.+)>:', line)
+        if label:
+            symbol = label[1]
+        match = re.match(r'^\s*[0-9a-f]+:\s+(.+)', line)
+        if not match:
+            continue
+        instructions += 1
+        asm = match[1].split(' <', 1)[0]
+        if '<unknown>' in asm or forbidden.search(asm):
+            raise RuntimeError(f'unexpected instruction in {image}: {line}')
+        if asm.split()[0] in ('svc', 'hvc', 'smc', 'syscall', 'sysenter', 'int'):
+            exits.append((symbol, asm.split()[0]))
+    if exits != [('_start', exit_op)]:
+        raise RuntimeError(f'unexpected host calls in {image}: {exits}')
+    print(f'{arch}: inspected {instructions} instructions, only the test exit enters Linux')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--instructions', action='store_true')
+    parser.add_argument('--run-native', action='store_true', help='execute matching ELF on Linux')
+    args = parser.parse_args()
+    ran = False
+    for target, features in [
+        ('aarch64-unknown-none-softfloat', []),
+        ('x86_64-unknown-none', ['--features', 'guest-amd64']),
+    ]:
+        arch = target.split('-')[0]
+        image = build(target, features)
+        inspect_elf(image, arch)
+        print(f'{arch}: linked {image}')
+        if args.instructions:
+            inspect_code(image, arch)
+        if args.run_native and sys.platform == 'linux' and platform.machine() == arch:
+            subprocess.run([image], check=True, timeout=10)
+            print(f'{arch}: native transaction passed')
+            ran = True
+    if args.run_native and not ran:
+        parser.error('--run-native needs Linux on aarch64 or x86_64')
+
+
+if __name__ == '__main__':
+    main()

@@ -93,8 +93,9 @@ else:
             text=True)
         packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
         assert packages == {'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net'}, (target, tree)
-        if '--freestanding' in sys.argv:
-            subprocess.run(['cargo', 'build', '--lib', *options], check=True)
+    if '--freestanding' in sys.argv:
+        extra = [flag for flag in ('--instructions', '--run-native') if flag in sys.argv]
+        subprocess.run([sys.executable, 'tests/abi/kernel-link/check.py', *extra], check=True)
 print('Project boundaries verified: common runtime, interpreter and native product compositions')
 
 assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'
