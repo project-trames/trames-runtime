@@ -4,6 +4,7 @@
 //! or child. Deliver returned notices only after leaving that transaction.
 pub mod family;
 pub mod group;
+pub mod job;
 pub mod members;
 pub mod parents;
 pub mod wait;

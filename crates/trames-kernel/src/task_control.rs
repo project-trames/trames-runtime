@@ -22,7 +22,7 @@ fn interrupt_all(targets: Vec<InterruptTarget>) {
 pub struct Group {
     pub(crate) posix_timers: std::sync::OnceLock<Arc<crate::timers::CpuSchedule>>,
     pub(crate) cpu_intervals: crate::timers::CpuIntervals,
-    job_ids: AtomicU64,
+    job_ids: crate::lifecycle::job::Ids,
     wait_children: std::sync::OnceLock<Weak<crate::children::Children>>,
     image_peak: AtomicUsize,
     controlling: std::sync::OnceLock<Weak<trames_vfs::ControllingTerminal>>,
@@ -94,26 +94,16 @@ impl State {
 }
 impl Group {
     pub fn job_ids(&self) -> (u32, u32) {
-        let ids = self.job_ids.load(Ordering::Relaxed);
-        (ids as u32, (ids >> 32) as u32) // process group, session
+        self.job_ids.get()
     }
     pub fn set_job_ids(&self, group: u32, session: u32) {
-        self.job_ids
-            .store(group as u64 | (session as u64) << 32, Ordering::Relaxed);
+        self.job_ids.set(group, session);
     }
     pub fn set_job_group(&self, group: u32) {
-        let _ = self
-            .job_ids
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |ids| {
-                Some((ids & !(u32::MAX as u64)) | group as u64)
-            });
+        self.job_ids.set_group(group);
     }
     pub fn set_job_session(&self, session: u32) {
-        let _ = self
-            .job_ids
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |ids| {
-                Some((ids & u32::MAX as u64) | (session as u64) << 32)
-            });
+        self.job_ids.set_session(session);
     }
     pub fn bind_controlling(&self, controlling: &Arc<trames_vfs::ControllingTerminal>) {
         self.controlling.get_or_init(|| Arc::downgrade(controlling));

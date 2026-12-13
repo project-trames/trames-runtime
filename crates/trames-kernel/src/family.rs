@@ -241,14 +241,16 @@ impl Families {
     }
     /// Original job membership changes serialize with family birth/reparenting.
     /// The operation touches only shared task/index resources, never CPU bytes.
-    pub fn job_change<R>(
+    pub(crate) fn job_change<R>(
         &self,
-        operation: impl FnOnce() -> Result<(Arc<Family>, u32, R), trames_vfs::Errno>,
+        caller: &Arc<Family>,
+        operation: impl FnOnce(&State) -> Result<(Arc<Family>, u32, R), trames_vfs::Errno>,
     ) -> Result<R, trames_vfs::Errno> {
         let (notices, result) = {
             let mut state = self.0.lock().unwrap();
-            let (family, group, result) = operation()?;
-            let entry = state.original(&family).expect("original job family");
+            state.original(caller).ok_or(trames_vfs::Errno(3))?;
+            let (family, group, result) = operation(&state)?;
+            let entry = state.original(&family).ok_or(trames_vfs::Errno(3))?;
             let id = entry.binding.id;
             let parent = entry.parent.upgrade();
             state.entries.get_mut(&id).unwrap().binding.group = group;
@@ -764,6 +766,12 @@ mod tests {
         families.complete(&old.family, 0);
         let replacement = Process::new(&families, &parents, &ns, 10, 1);
         let child = Process::new(&families, &parents, &ns, 30, 10);
+        assert_eq!(
+            families.job_change::<()>(&old.family, |_| panic!(
+                "stale caller reached the job index"
+            )),
+            Err(trames_vfs::Errno(3))
+        );
         assert!(families.retire(&old.family, &parents).victims.is_empty());
         assert!(!families.complete(&old.family, 9));
         assert_eq!(child.family.parent(), 10);

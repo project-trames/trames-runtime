@@ -2,6 +2,7 @@
 //! Job membership uses the original process group and family/index transactions.
 //! No task CPU projection or owner service participates in these operations.
 use super::*;
+use crate::lifecycle::job::{Change, Membership};
 impl IoTask {
     /// Self job queries need only the original packed IDs and PID translation.
     pub fn job_query(&self, namespace: &PidNamespace, session: bool) -> u64 {
@@ -42,15 +43,19 @@ impl IoRoutes {
         }
         let family = source.family()?;
         let families = family.registry()?;
-        Some(families.job_change(|| {
-            if number == 154 && pgid > i32::MAX as u32 {
-                return Err(Errno(22));
-            }
-            let target = if number == 157 || pid == 0 {
-                source.tgid()
+        Some(families.job_change(family, |graph| {
+            let caller = source.tgid();
+            let change = if number == 157 {
+                Change::set_session(caller)
             } else {
-                self.namespace.global(pid).ok_or(Errno(3))?
+                Change::set_group(caller, pid, pgid, |id| self.namespace.global(id))
+                    .map_err(Errno)?
             };
+            let target = change.target;
+            let original = &graph.entries.get(&target).ok_or(Errno(3))?.family;
+            if target == caller && !Arc::ptr_eq(family, original) {
+                return Err(Errno(3));
+            }
             // Family -> controlling reference -> job index. In particular a
             // source fork never waits for a reference whose writer wants Family.
             let controlling = (number == 157)
@@ -65,10 +70,15 @@ impl IoRoutes {
                     .unwrap()
                     .iter()
                     .filter_map(Weak::upgrade)
-                    .filter(|t| t.identifies(1, target))
+                    // A delayed projection of a reused TGID cannot be
+                    // selected as leader or receive new PID references.
+                    .filter(|t| {
+                        t.identifies(1, target)
+                            && t.family().is_some_and(|f| Arc::ptr_eq(f, original))
+                    })
                     .collect()
             });
-            let task = if target == source.tgid() {
+            let task = if target == caller {
                 source.clone()
             } else {
                 targets
@@ -77,48 +87,32 @@ impl IoRoutes {
                     .cloned()
                     .ok_or(Errno(3))?
             };
-            let original = task.family().cloned().ok_or(Errno(3))?;
-            let session = source.session();
-            if number == 154 && target != source.tgid() {
-                if original.parent() != source.tgid() {
-                    return Err(Errno(3));
-                }
-                if task.session() != session {
-                    return Err(Errno(1));
-                }
-                if original.execed() {
-                    return Err(Errno(13));
-                }
-            }
-            let group = if number == 157 || pgid == 0 {
-                target
-            } else {
-                self.namespace.global(pgid).ok_or(Errno(1))?
-            };
-            let has_group = |id| {
-                index.get(&(2, id)).is_some_and(|g| {
-                    g.members
-                        .read()
-                        .unwrap()
-                        .iter()
-                        .filter_map(Weak::upgrade)
-                        .any(|t| t.identifies(2, id) && (number == 157 || t.session() == session))
-                })
-            };
-            let next_session = if number == 157 {
-                if source.group() == target || has_group(target) {
-                    return Err(Errno(1));
-                }
-                source.tgid()
-            } else {
-                if task.session() != session
-                    || target == session
-                    || group != target && group != source.group() && !has_group(group)
-                {
-                    return Err(Errno(1));
-                }
-                session
-            };
+            let Membership {
+                group,
+                session: next_session,
+                detach_terminal,
+            } = change
+                .resolve(
+                    source.lifecycle().job_ids(),
+                    original.parent(),
+                    task.session(),
+                    original.execed(),
+                    |id| self.namespace.global(id),
+                    |id, session| {
+                        index.get(&(2, id)).is_some_and(|g| {
+                            g.members
+                                .read()
+                                .unwrap()
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .any(|t| {
+                                    t.identifies(2, id)
+                                        && session.is_none_or(|sid| t.session() == sid)
+                                })
+                        })
+                    },
+                )
+                .map_err(Errno)?;
             for member in &targets {
                 let namespace = member.inbox.namespace.get().unwrap_or(&self.namespace);
                 member.retain_pid_references(
@@ -131,7 +125,7 @@ impl IoRoutes {
                     ],
                 );
             }
-            if number == 157 {
+            if detach_terminal {
                 if let Some(controlling) = &mut controlling {
                     controlling.replace(None);
                 }
@@ -154,10 +148,10 @@ impl IoRoutes {
                 }
             }
             Ok((
-                original,
+                original.clone(),
                 group,
-                if number == 157 {
-                    self.namespace.local(source.tgid()) as u64
+                if detach_terminal {
+                    self.namespace.local(caller) as u64
                 } else {
                     0
                 },
