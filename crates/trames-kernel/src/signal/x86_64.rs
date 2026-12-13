@@ -5,7 +5,7 @@
 use super::*;
 use crate::files::Errno;
 use crate::sync::Lock;
-use crate::user_access::{InputError, Inputs, Source, PAGE_SIZE};
+use crate::user_access::{InputError, Inputs, Source};
 use alloc::{vec, vec::Vec};
 #[cfg(feature = "hosted")]
 use trames_execution::SyscallEntry;
@@ -158,17 +158,8 @@ impl<L> Encoded<L> {
         debug_assert_eq!(self.copied, 0);
         self.bytes[MCONTEXT + 128..MCONTEXT + 136].copy_from_slice(&pc.to_le_bytes());
     }
-    pub fn copy_out<E>(
-        &mut self,
-        mut store: impl FnMut(u64, &[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        while self.copied < self.bytes.len() {
-            let at = self.address + self.copied as u64;
-            let count = (self.bytes.len() - self.copied).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-            store(at, &self.bytes[self.copied..self.copied + count])?;
-            self.copied += count;
-        }
-        Ok(())
+    pub fn copy_out<E>(&mut self, store: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
+        super::handler::copy_out(self.address, &self.bytes, &mut self.copied, store)
     }
     pub fn commit(self, frame: &mut SignalFrame<L>, state: &mut X86_64UserState) {
         assert_eq!(

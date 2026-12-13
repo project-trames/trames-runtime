@@ -37,6 +37,9 @@ impl Faults {
     }
 }
 impl CpuMemory for Faults {
+    fn guest_va_limit(&self) -> u64 {
+        self.memory.va_limit()
+    }
     fn mapped_at_or_after(&self, address: u64) -> bool {
         self.memory.mapped_at_or_after(address)
     }
@@ -393,4 +396,42 @@ fn rseq_user_memory_can_withdraw_a_frame_during_a_repeated_page_wait() {
     assert!(!task.has_pending_frame());
     memory.wait.finish();
     assert!(task.resume_frame(&mut memory).is_none());
+}
+
+#[cfg(not(feature = "guest-amd64"))]
+#[test]
+fn suspended_handler_keeps_the_original_layout_across_memory_views() {
+    use trames_execution::Registers;
+    let mut signals = Signals::default();
+    let mut state = Aarch64State {
+        sp: 0x3000,
+        pc: 0x4500,
+        ..Default::default()
+    };
+    let mut memory = Faults::new(0x2000);
+    let original_limit = 1 << 34;
+    memory.memory.set_va_limit(original_limit).unwrap();
+    assert!(signals
+        .enter_sme_pending(
+            &mut state,
+            &mut memory,
+            10,
+            Info::default(),
+            Action {
+                handler: 0x5000,
+                ..Default::default()
+            },
+            None
+        )
+        .unwrap()
+        .is_some());
+    // A replacement view supplies the bytes, not a new handler layout.
+    memory.memory.set_va_limit(1 << 35).unwrap();
+    memory.wait.finish();
+    assert!(signals
+        .resume_frame(&mut state, &mut memory)
+        .unwrap()
+        .is_none());
+    assert_eq!(state.x(30), trampoline_address(original_limit));
+    assert_eq!(state.pc, 0x5000);
 }

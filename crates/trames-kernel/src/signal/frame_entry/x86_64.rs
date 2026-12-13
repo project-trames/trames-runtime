@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native LP64 sigreturn keeps completed scalar effects across page waits.
 use super::*;
+use trames_memory::MemoryError;
 
 pub(in crate::signal) struct Returning {
     frame: FrameState,
@@ -79,12 +80,7 @@ impl IoTask {
         let prepared =
             super::super::x86_64::prepare(&frame, state, sig, info, action, restore_mask);
         self.begin_frame_entry(
-            Entry::Enter(Entering {
-                signal: sig,
-                rseq,
-                interrupted_pc: None,
-                prepared: Some(prepared),
-            }),
+            Entry::Enter(Entering::new(sig, memory.guest_va_limit(), rseq, prepared)),
             memory,
         )
     }

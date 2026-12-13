@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::frame_copy_tests::Faults;
 use super::*;
+use crate::user_access::PAGE_SIZE;
 use trames_memory::{Memory, Permissions};
 #[test]
 fn page_exception_returns_to_original_memory_instead_of_guessing_from_the_pte_present_bit() {

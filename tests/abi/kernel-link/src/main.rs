@@ -330,6 +330,36 @@ fn arm_signal_frame() -> Result<(), u32> {
     Ok(())
 }
 
+struct HandlerMemory<'a> {
+    bytes: &'a mut [u8],
+    blocked: u64,
+}
+impl trames_kernel::user_access::UserMemory for HandlerMemory<'_> {
+    type Fault = u64;
+    fn load(
+        &mut self,
+        at: u64,
+        data: &mut [u8],
+    ) -> Result<(), trames_kernel::user_access::Failure<u64>> {
+        if at == self.blocked {
+            return Err(trames_kernel::user_access::Failure::Page(at));
+        }
+        data.copy_from_slice(&self.bytes[at as usize..][..data.len()]);
+        Ok(())
+    }
+    fn store(
+        &mut self,
+        at: u64,
+        data: &[u8],
+    ) -> Result<(), trames_kernel::user_access::Failure<u64>> {
+        if at == self.blocked {
+            return Err(trames_kernel::user_access::Failure::Page(at));
+        }
+        self.bytes[at as usize..][..data.len()].copy_from_slice(data);
+        Ok(())
+    }
+}
+
 fn signal_frame() -> Result<(), u32> {
     use trames_execution::{X86_64AvxState, X86_64UserState};
     use trames_kernel::{
@@ -352,7 +382,7 @@ fn signal_frame() -> Result<(), u32> {
     state.fp.0[160] = 0x44;
     state.avx = Some(X86_64AvxState([0x77; 256]));
     let mut mem = alloc::vec![0u8;0x3000];
-    let mut entry = prepare(
+    let entry = prepare(
         &frame,
         &state,
         10,
@@ -368,21 +398,63 @@ fn signal_frame() -> Result<(), u32> {
     .map_err(|e| e.0)?;
     let sp = entry.address() as usize;
     let fp = 0x1e00;
-    let first = entry.copy_out(|at, data| {
-        if at == 0x2000 {
-            return Err(1u32);
-        }
-        mem[at as usize..][..data.len()].copy_from_slice(data);
-        Ok(())
-    });
-    if first != Err(1) || frame.frames != 0 || state.regs.rax != 77 {
+    let rseq = trames_kernel::rseq::RseqFor::<Local>::default();
+    // The rseq descriptor straddles the first boundary. The handler's
+    // FP state crosses the second one after the saved PC was patched.
+    let mut memory = HandlerMemory {
+        bytes: &mut mem,
+        blocked: 0x1000,
+    };
+    trames_kernel::rseq::Call::new([0x400, 32, 0, 0x53053053, 0, 0])
+        .advance(&rseq, &mut memory)
+        .map_err(|_| 94u32)?;
+    for (at, value) in [
+        (0x408, 0xff0u64),
+        (0xff8, 0x4000),
+        (0x1000, 0x40),
+        (0x1008, 0x1080),
+    ] {
+        memory.bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    memory.bytes[0x107c..0x1080].copy_from_slice(&0x53053053u32.to_le_bytes());
+    let mut handler = trames_kernel::signal::HandlerEntry::new(
+        10,
+        1 << 47,
+        rseq.begin_signal(state.regs.rip),
+        Ok(entry),
+    );
+    if !matches!(
+        handler.advance(&rseq, &mut memory),
+        Err(Failure::Page(0x1000))
+    ) || handler.interrupted_pc() != Some(0x4012)
+        || memory.bytes[sp] != 0
+    {
+        return Err(95);
+    }
+    memory.bytes[0xff8..0x1000].fill(0xff);
+    memory.blocked = 0x404;
+    if !matches!(
+        handler.advance(&rseq, &mut memory),
+        Err(Failure::Page(0x404))
+    ) || handler.interrupted_pc() != Some(0x1080)
+        || memory.bytes[sp] != 0
+    {
+        return Err(96);
+    }
+    memory.bytes[0x400] = 77;
+    memory.blocked = 0x2000;
+    if !matches!(
+        handler.advance(&rseq, &mut memory),
+        Err(Failure::Page(0x2000))
+    ) || frame.frames != 0
+        || state.regs.rax != 77
+        || memory.bytes[0x400] != 77
+    {
         return Err(29);
     }
-    mem[sp] = 0x99;
-    entry.copy_out(|at, data| {
-        mem[at as usize..][..data.len()].copy_from_slice(data);
-        Ok::<_, u32>(())
-    })?;
+    memory.bytes[sp] = 0x99;
+    memory.blocked = u64::MAX;
+    let entry = handler.advance(&rseq, &mut memory).map_err(|_| 97u32)?;
     entry.commit(&mut frame, &mut state);
     if mem[sp] != 0x99
         || frame.frames != 1
@@ -430,7 +502,7 @@ fn signal_frame() -> Result<(), u32> {
     );
     if result != Ok(77)
         || published != 32
-        || state.regs.rip != 0x4012
+        || state.regs.rip != 0x1080
         || state.fp.0[160] != 0x44
         || state.avx != Some(X86_64AvxState([0x77; 256]))
         || frame.frames != 0

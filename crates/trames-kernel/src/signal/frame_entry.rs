@@ -6,8 +6,8 @@ use crate::GuestState;
 use trames_execution::ArchitecturalState;
 #[cfg(not(feature = "guest-amd64"))]
 use trames_execution::{SmeConfig, SmeState};
+use trames_memory::PageFault;
 use trames_memory::UserAbi;
-use trames_memory::{MemoryError, PageFault};
 
 pub struct FrameCommit {
     pub frame: FrameState,
@@ -48,63 +48,21 @@ pub(super) enum Entry {
     Return(Returning),
     Rseq(crate::rseq::Resume),
 }
-pub(super) struct Entering {
-    signal: u32,
-    rseq: Option<crate::rseq::Resume>,
-    interrupted_pc: Option<u64>,
-    prepared: Option<Result<PreparedFrame, Errno>>,
-}
+type Entering = HandlerEntry<PreparedFrame>;
 impl Entering {
     fn progress(&mut self, task: &IoTask, memory: &mut impl CpuMemory) -> FrameProgress {
-        if let Some(rseq) = &mut self.rseq {
-            let result = rseq.progress(&task.rseq, memory);
-            self.interrupted_pc = Some(rseq.pc());
-            let pc = match result {
-                Ok(pc) => pc,
-                Err(crate::rseq::ResumeError::Page(fault)) => {
-                    return FrameProgress::EntryPage {
-                        fault,
-                        pc: rseq.pc(),
-                    }
-                }
-                Err(crate::rseq::ResumeError::Error(error)) => {
-                    return FrameProgress::Error {
-                        error,
-                        signal: self.signal,
-                        pc: self.interrupted_pc,
-                    }
-                }
-            };
-            if let Some(Ok(prepared)) = &mut self.prepared {
-                prepared.interrupted_pc(pc);
-            }
-            self.rseq = None;
-        }
-        let mut prepared = match self.prepared.take().expect("accepted frame") {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return FrameProgress::Error {
-                    error,
-                    signal: self.signal,
-                    pc: self.interrupted_pc,
-                }
-            }
-        };
-        match prepared.progress(memory) {
-            Err(MemoryError::Pending(fault)) => {
-                self.prepared = Some(Ok(prepared));
-                if let Some(pc) = self.interrupted_pc {
-                    FrameProgress::EntryPage { fault, pc }
-                } else {
-                    FrameProgress::Page(fault)
-                }
-            }
-            Err(_) => FrameProgress::Error {
-                error: Errno(14),
-                signal: self.signal,
-                pc: self.interrupted_pc,
+        use crate::user_access::{Failure, View};
+        match self.advance(&task.rseq, &mut View(memory)) {
+            Ok(prepared) => FrameProgress::Complete(prepared.finish()),
+            Err(Failure::Page(fault)) => match self.interrupted_pc() {
+                Some(pc) => FrameProgress::EntryPage { fault, pc },
+                None => FrameProgress::Page(fault),
             },
-            Ok(()) => FrameProgress::Complete(prepared.finish()),
+            Err(Failure::Error(errno)) => FrameProgress::Error {
+                error: Errno(errno),
+                signal: self.signal(),
+                pc: self.interrupted_pc(),
+            },
         }
     }
 }
@@ -170,15 +128,9 @@ impl IoTask {
         memory: &mut impl CpuMemory,
     ) -> FrameProgress {
         let rseq = self.rseq.begin_signal(state.pc);
-        let prepared =
-            Some(frame.prepare_sme_restoring(state, sig, info, action, sme, restore_mask));
+        let prepared = frame.prepare_sme_restoring(state, sig, info, action, sme, restore_mask);
         self.begin_frame_entry(
-            Entry::Enter(Entering {
-                signal: sig,
-                rseq,
-                interrupted_pc: None,
-                prepared,
-            }),
+            Entry::Enter(Entering::new(sig, memory.guest_va_limit(), rseq, prepared)),
             memory,
         )
     }

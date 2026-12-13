@@ -5,11 +5,7 @@ pub use super::return_arm::Restore;
 pub use super::return_fp::VectorRestore;
 pub use super::return_gprs::Gprs;
 use super::*;
-use crate::{
-    files::Errno,
-    sync::Lock,
-    user_access::{InputError, PAGE_SIZE},
-};
+use crate::{files::Errno, sync::Lock};
 use alloc::{vec, vec::Vec};
 use trames_execution::{Aarch64State, Registers, SmeConfig, SmeState};
 
@@ -30,25 +26,15 @@ impl<L> Encoded<L> {
     pub fn address(&self) -> u64 {
         self.address
     }
-    pub fn copy_out<E: InputError>(
+    pub fn copy_out<E>(
         &mut self,
         limit: u64,
-        mut store: impl FnMut(u64, &[u8]) -> Result<(), E>,
+        store: impl FnMut(u64, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.default_restorer {
             self.state.set_x(30, super::trampoline_address(limit));
         }
-        while self.copied < self.bytes.len() {
-            let address = self
-                .address
-                .checked_add(self.copied as u64)
-                .ok_or(E::invalid())?;
-            let count =
-                (self.bytes.len() - self.copied).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
-            store(address, &self.bytes[self.copied..self.copied + count])?;
-            self.copied += count;
-        }
-        Ok(())
+        super::handler::copy_out(self.address, &self.bytes, &mut self.copied, store)
     }
     pub fn interrupted_pc(&mut self, pc: u64) {
         debug_assert_eq!(self.copied, 0);
