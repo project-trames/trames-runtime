@@ -312,7 +312,7 @@ impl PendingIo {
     fn process_page(&self) -> bool {
         self.process_vm
             .as_ref()
-            .is_some_and(|copy| copy.waiting_for_page())
+            .is_some_and(|copy| copy.page().is_some())
     }
     pub fn notification_external(&self) -> bool {
         if self.process_page() {

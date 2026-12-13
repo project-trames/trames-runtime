@@ -2,7 +2,7 @@
 //! Hosted memory adapter for process_vm and ptrace word access.
 use std::sync::Arc;
 use trames_kernel::{
-    process_vm::{Local, Transfer},
+    process_vm::{Local, Scratch, Transfer},
     user_access::{Failure, UserMemory},
 };
 use trames_memory::{CpuMemory, MemoryError, PageWait, PAGE_SIZE};
@@ -30,7 +30,7 @@ pub fn process_vm_transfer(
     };
     admit_local_mm()?;
     let mut local = Local::new(transfer);
-    match copy_local(&mut local, memory) {
+    match Temporary.with_page(|page| local.progress(&mut Caller(memory), page)) {
         Ok(result) => result,
         Err(_) => local.failure(Errno(14)),
     }
@@ -54,11 +54,13 @@ impl<M: CpuMemory> UserMemory for Caller<'_, M> {
     }
 }
 
-pub(crate) fn copy_local(
-    local: &mut Local,
-    memory: &mut impl CpuMemory,
-) -> Result<Result<u64, Errno>, Arc<PageWait>> {
-    local.progress(&mut Caller(memory), &mut [0; PAGE_SIZE as usize])
+pub(crate) struct Temporary;
+impl Scratch for Temporary {
+    // Keep the hosted stack page off the import and remote request paths.
+    #[inline(never)]
+    fn with_page<R>(&mut self, copy: impl FnOnce(&mut [u8; PAGE_SIZE as usize]) -> R) -> R {
+        copy(&mut [0; PAGE_SIZE as usize])
+    }
 }
 
 #[cfg(test)]

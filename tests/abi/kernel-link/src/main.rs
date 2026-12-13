@@ -914,7 +914,7 @@ fn copy_resume() -> Result<(), u32> {
     use core::cell::Cell;
     use trames_kernel::{
         files::Errno,
-        process_vm::{Local, Remote, RemotePayload, Target, Transfer},
+        process_vm::{Call, RemotePayload, Scratch, Target},
         user_access::{Failure, UserMemory},
     };
     struct Pages {
@@ -967,39 +967,63 @@ fn copy_resume() -> Result<(), u32> {
             }
         }
     }
-    let word = || {
-        Transfer::import(
-            black_box(117),
-            [2, 42, 0x3000, 0x1000, 0, 0],
-            |_, _| unreachable!(),
-        )
-        .unwrap()
-        .unwrap()
-    };
+    use core::ops::ControlFlow::{Break, Continue};
+    struct NoPage;
+    impl Scratch for NoPage {
+        fn with_page<R>(&mut self, _: impl FnOnce(&mut [u8; 4096]) -> R) -> R {
+            unreachable!("nonlocal operation requested a scratch page")
+        }
+    }
+    let args = black_box([2, 42, 0x3000, 0x1000, 0, 0]);
     let mut memory = Pages {
         loads: 0,
         stores: 0,
     };
+    let requests = Cell::new(0);
+    let before = arena::remaining();
+    if !matches!(
+        Call::<Peer>::start(
+            black_box(270),
+            [2, 0, 0, 0, 0, 0],
+            &mut memory,
+            &mut NoPage,
+            || unreachable!()
+        ),
+        Break(Ok(0))
+    ) || arena::remaining() != before
+    {
+        return Err(172);
+    }
     let mut scratch = alloc::vec![0u8; 4096];
-    let mut local = Local::new(word());
-    if local.progress(&mut memory, scratch.as_mut_slice().try_into().unwrap()) != Err(1) {
+    let page: &mut [u8; 4096] = scratch.as_mut_slice().try_into().unwrap();
+    let Continue(mut local) =
+        Call::<Peer>::start(black_box(117), args, &mut memory, page, || Ok(None))
+    else {
+        return Err(169);
+    };
+    if local.page() != Some(&1) {
         return Err(169);
     }
-    scratch.fill(0);
-    if local.progress(&mut memory, scratch.as_mut_slice().try_into().unwrap()) != Ok(Ok(0))
-        || memory.loads != 1
-    {
+    page.fill(0);
+    if local.resume(&mut memory, page, &requests) != Break(Ok(0)) || memory.loads != 1 {
         return Err(170);
     }
     memory.stores = 0;
-    let mut remote = Remote::new(word(), Peer(Cell::new(0)));
-    let requests = Cell::new(0);
-    if remote.progress(&mut memory, &requests) != Ok(None)
-        || remote.progress(&mut memory, &requests) != Err(Failure::Page(2))
+    let before = arena::remaining();
+    let Continue(mut remote) = Call::start(black_box(117), args, &mut memory, &mut NoPage, || {
+        Ok(Some(Peer(Cell::new(0))))
+    }) else {
+        return Err(171);
+    };
+    if arena::remaining() != before
+        || remote.resume(&mut memory, &mut NoPage, &requests) != Continue(())
+        || remote.resume(&mut memory, &mut NoPage, &requests) != Continue(())
+        || remote.page() != Some(&2)
         || remote.request() != Some(&0x3000)
-        || remote.progress(&mut memory, &requests) != Err(Failure::Page(1))
+        || remote.resume(&mut memory, &mut NoPage, &requests) != Continue(())
+        || remote.page() != Some(&1)
         || remote.request().is_some()
-        || remote.progress(&mut memory, &requests) != Ok(Some(0))
+        || remote.resume(&mut memory, &mut NoPage, &requests) != Break(Ok(0))
         || requests.get() != 1
         || memory.stores != 2
     {

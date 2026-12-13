@@ -1,89 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::process_memory::{copy_local, Caller};
+use crate::process_memory::{Caller, Temporary};
+use core::ops::ControlFlow::{Break, Continue};
 use trames_kernel::{
-    process_vm::{Import, Local, Remote, RemotePayload, Target, Transfer},
+    process_vm::{Call, RemotePayload, Target},
     user_access::Failure,
 };
 use trames_memory::{
     TransferError, TransferProgress, TransferRequest, TransferTarget, TRANSFER_WINDOW,
 };
 
-type Admission = Box<dyn FnOnce() -> Result<Option<TransferTarget>, Errno> + Send + Sync>;
+pub(super) type Copy = Call<Peer>;
 
-pub(super) struct Copy {
-    operation: Operation,
-    page: Option<Arc<trames_memory::PageWait>>,
-}
-
-enum Operation {
-    Import(Import, Option<Admission>),
-    Local(Local),
-    Remote(Remote<Peer>),
-}
-
-impl Operation {
-    fn admitted(transfer: Transfer, target: Option<TransferTarget>) -> Self {
-        match target {
-            Some(target) => Self::Remote(Remote::new(transfer, Peer(target))),
-            None => Self::Local(Local::new(transfer)),
-        }
-    }
-}
-
-fn import(
-    input: &mut Import,
-    memory: &mut impl CpuMemory,
-) -> Result<Option<Transfer>, Failure<Arc<trames_memory::PageWait>>> {
-    use trames_kernel::user_access::UserMemory;
-    input.progress(|at, bytes| Caller(memory).load(at, bytes))
-}
-
-impl Copy {
-    pub(super) fn waiting_for_page(&self) -> bool {
-        self.page.is_some()
-    }
-
-    fn step(
-        &mut self,
-        memory: &mut impl CpuMemory,
-        signal: &Arc<IoSignal>,
-    ) -> Result<Option<u64>, Errno> {
-        if let Operation::Import(input, admit) = &mut self.operation {
-            let transfer = match import(input, memory) {
-                Ok(Some(transfer)) => transfer,
-                Ok(None) => return Ok(Some(0)),
-                Err(Failure::Error(code)) => return Err(Errno(code)),
-                Err(Failure::Page(wait)) => {
-                    self.page = Some(wait);
-                    return Ok(None);
-                }
-            };
-            let target = admit.take().unwrap()()?;
-            self.operation = Operation::admitted(transfer, target);
-        }
-        match &mut self.operation {
-            Operation::Local(local) => match copy_local(local, memory) {
-                Ok(result) => result.map(Some),
-                Err(wait) => {
-                    self.page = Some(wait);
-                    Ok(None)
-                }
-            },
-            Operation::Remote(remote) => match remote.progress(&mut Caller(memory), signal) {
-                Ok(result) => Ok(result),
-                Err(Failure::Error(code)) => Err(Errno(code)),
-                Err(Failure::Page(wait)) => {
-                    self.page = Some(wait);
-                    Ok(None)
-                }
-            },
-            Operation::Import(..) => unreachable!(),
-        }
-    }
-}
-
-struct Peer(TransferTarget);
+pub(super) struct Peer(TransferTarget);
 impl Target for Peer {
     const WINDOW: usize = TRANSFER_WINDOW;
     type Request = Arc<TransferRequest>;
@@ -124,11 +53,7 @@ fn errno(error: TransferError) -> Errno {
 }
 
 fn subscribe_page(pending: &mut PendingIo) -> bool {
-    let Some(wait) = pending
-        .process_vm
-        .as_ref()
-        .and_then(|copy| copy.page.as_ref())
-    else {
+    let Some(wait) = pending.process_vm.as_ref().and_then(|copy| copy.page()) else {
         return false;
     };
     pending._subscriptions = wait.subscribe(&pending.signal);
@@ -149,8 +74,9 @@ impl PendingIo {
         self._subscriptions.clear();
         self.target = wake.clone();
         self.signal = IoSignal::new(tid, wake.clone());
-        let ready = matches!(&copy.operation,
-            Operation::Remote(remote) if remote.request().is_some_and(|request| request.rebind(&self.signal)));
+        let ready = copy
+            .request()
+            .is_some_and(|request| request.rebind(&self.signal));
         // A reported target fault already inspected by this task waits on
         // the page itself. A newly reported fault needs a first inspection.
         if !subscribe_page(self) && ready {
@@ -169,30 +95,15 @@ impl DirectSyscalls {
         wake: &Weak<dyn IoWake>,
         admit: impl FnOnce() -> Result<Option<TransferTarget>, Errno> + Send + Sync + 'static,
     ) -> IoAttempt {
-        // Only an actual wait needs a retained admission or I/O signal.
-        let mut input = Import::new(number, args);
-        let copy = match import(&mut input, memory) {
-            Ok(Some(transfer)) => {
-                let mut operation = match admit() {
-                    Ok(target) => Operation::admitted(transfer, target),
-                    Err(error) => return IoAttempt::Complete(Err(error)),
-                };
-                let page = if let Operation::Local(local) = &mut operation {
-                    match copy_local(local, memory) {
-                        Ok(result) => return IoAttempt::Complete(result),
-                        Err(wait) => Some(wait),
-                    }
-                } else {
-                    None
-                };
-                Copy { operation, page }
-            }
-            Ok(None) => return IoAttempt::Complete(Ok(0)),
-            Err(Failure::Error(code)) => return IoAttempt::Complete(Err(Errno(code))),
-            Err(Failure::Page(wait)) => Copy {
-                operation: Operation::Import(input, Some(Box::new(admit))),
-                page: Some(wait),
-            },
+        let copy = match Call::start(
+            number,
+            args,
+            &mut Caller(memory),
+            &mut Temporary,
+            move || admit().map(|target| target.map(Peer)),
+        ) {
+            Break(result) => return IoAttempt::Complete(result),
+            Continue(copy) => copy,
         };
         let mut pending = PendingIo {
             process_vm: Some(Box::new(copy)),
@@ -233,22 +144,19 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         pending.signal.reset();
         let copy = pending.process_vm.as_mut().unwrap();
-        if let Some(wait) = &copy.page {
+        if let Some(wait) = copy.page() {
             if !wait.ready() {
                 return IoAttempt::Blocked(pending);
             }
             pending._subscriptions.clear();
-            copy.page = None;
         }
-        let result = match copy.step(memory, &pending.signal) {
-            Ok(None) => {
+        match copy.resume(&mut Caller(memory), &mut Temporary, &pending.signal) {
+            Continue(()) => {
                 subscribe_page(&mut pending);
-                return IoAttempt::Blocked(pending);
+                IoAttempt::Blocked(pending)
             }
-            Ok(Some(n)) => Ok(n),
-            Err(error) => Err(error),
-        };
-        IoAttempt::Complete(result)
+            Break(result) => IoAttempt::Complete(result),
+        }
     }
 }
 

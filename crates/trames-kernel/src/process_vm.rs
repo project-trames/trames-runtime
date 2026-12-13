@@ -7,6 +7,8 @@ use crate::{
     GuestAbi,
 };
 use alloc::vec::Vec;
+mod call;
+pub use call::{Call, Scratch};
 mod local;
 mod remote;
 pub use local::Local;
