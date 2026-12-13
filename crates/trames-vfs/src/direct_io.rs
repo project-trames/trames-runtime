@@ -1419,8 +1419,11 @@ impl DirectFd {
                 let mut ready = false;
                 let mut generation = epoll.live.revision();
                 for (_, state, resource) in epoll.snapshot().iter() {
-                    let observed =
-                        epoll::inspect::<false>(state, resource.is_nested(), |requested| {
+                    let observed = epoll::inspect(
+                        trames_kernel_files::epoll::Scan::Peek,
+                        state,
+                        resource.is_nested(),
+                        |requested| {
                             let Some(fd) = resource.resolve_with(epoll.signal_reader.as_ref())
                             else {
                                 return Ok(None);
@@ -1430,8 +1433,9 @@ impl DirectFd {
                                 .wrapping_add(result.1[0])
                                 .wrapping_add(result.1[1]);
                             Ok(Some(result))
-                        })
-                        .expect("poll observation has no guest effects");
+                        },
+                    )
+                    .expect("poll observation has no guest effects");
                     ready |= observed.is_some();
                 }
                 (if ready { events & 1 } else { 0 }, [generation, 0])

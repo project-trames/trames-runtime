@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod acl;
 pub mod credentials;
+pub mod epoll;
 mod errno;
 pub use errno::Errno;
 pub mod io;

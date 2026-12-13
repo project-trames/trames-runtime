@@ -123,48 +123,7 @@ impl SharedControl {
     }
 }
 
-pub(super) struct WatchState {
-    pub events: u32,
-    pub data: u64,
-    pub armed: bool,
-    proc_change_error: bool,
-    last_ready: u16,
-    last_epoch: [u64; 2],
-}
-impl WatchState {
-    pub(super) fn new(events: u32, data: u64, proc_change_error: bool) -> Self {
-        Self {
-            events,
-            data,
-            armed: true,
-            proc_change_error,
-            last_ready: 0,
-            last_epoch: [0; 2],
-        }
-    }
-    pub fn ready(&self, ready: u16, epoch: [u64; 2]) -> bool {
-        self.events & 0x80000000 == 0
-            || poll_mask::new_edges(ready, self.last_ready, epoch, self.last_epoch) != 0
-            || ready & 8 != 0 && self.proc_change_error && epoch[0] != self.last_epoch[0]
-    }
-    pub fn observe(&mut self, ready: u16, epoch: [u64; 2]) -> Option<(u32, u64)> {
-        if !self.armed {
-            return None;
-        }
-        let deliver = ready != 0 && self.ready(ready, epoch);
-        if deliver || ready == 0 {
-            self.last_ready = ready;
-            self.last_epoch = epoch;
-        }
-        if !deliver {
-            return None;
-        }
-        if self.events & 0x40000000 != 0 {
-            self.armed = false;
-        }
-        Some((ready as u32, self.data))
-    }
-}
+pub(super) use trames_kernel_files::epoll::WatchState;
 impl Anonymous {
     pub(super) fn name(&self) -> &'static [u8] {
         match self {
@@ -229,13 +188,18 @@ impl Anonymous {
                     return 0;
                 };
                 if live.snapshot().iter().any(|(_, state, target)| {
-                    epoll::inspect::<false>(state, target.is_nested(), |requested| {
-                        let Some(open) = target.original_open() else {
-                            return Ok(None);
-                        };
-                        let open = open.borrow();
-                        Ok(Some(Vfs::peek_poll_open(&open, requested, pending, reader)))
-                    })
+                    epoll::inspect(
+                        trames_kernel_files::epoll::Scan::Peek,
+                        state,
+                        target.is_nested(),
+                        |requested| {
+                            let Some(open) = target.original_open() else {
+                                return Ok(None);
+                            };
+                            let open = open.borrow();
+                            Ok(Some(Vfs::peek_poll_open(&open, requested, pending, reader)))
+                        },
+                    )
                     .is_ok_and(|ready| ready.is_some())
                 }) {
                     events & 1
@@ -588,13 +552,19 @@ impl Vfs {
             let mut ready = false;
             let mut generation = live.revision();
             for (_, state, resource) in live.snapshot().iter() {
-                let observed = epoll::inspect::<false>(state, resource.is_nested(), |requested| {
-                    let result = self.epoll_target_poll(resource, requested, pending, special)?;
-                    if let Some((_, epoch)) = result {
-                        generation = generation.wrapping_add(epoch[0]).wrapping_add(epoch[1]);
-                    }
-                    Ok(result)
-                })?;
+                let observed = epoll::inspect(
+                    trames_kernel_files::epoll::Scan::Peek,
+                    state,
+                    resource.is_nested(),
+                    |requested| {
+                        let result =
+                            self.epoll_target_poll(resource, requested, pending, special)?;
+                        if let Some((_, epoch)) = result {
+                            generation = generation.wrapping_add(epoch[0]).wrapping_add(epoch[1]);
+                        }
+                        Ok(result)
+                    },
+                )?;
                 ready |= observed.is_some();
             }
             return Ok((if ready { events & 1 } else { 0 }, [generation, 0]));
@@ -624,9 +594,12 @@ impl Vfs {
             return Ok(false);
         };
         for (_, state, target) in live.snapshot().iter() {
-            if epoll::inspect::<false>(state, target.is_nested(), |events| {
-                self.epoll_target_poll(target, events, pending, &mut special)
-            })?
+            if epoll::inspect(
+                trames_kernel_files::epoll::Scan::Peek,
+                state,
+                target.is_nested(),
+                |events| self.epoll_target_poll(target, events, pending, &mut special),
+            )?
             .is_some()
             {
                 return Ok(true);
@@ -653,11 +626,12 @@ impl Vfs {
         let watches = live.snapshot();
         let mut result = Vec::new();
         for (key, state, target) in epoll::ordered(&watches, *cursor) {
-            if let Some((event, epoch)) =
-                epoll::inspect::<true>(state, target.is_nested(), |events| {
-                    self.epoll_target_poll(target, events, pending, &mut special)
-                })?
-            {
+            if let Some((event, epoch)) = epoll::inspect(
+                trames_kernel_files::epoll::Scan::Consume,
+                state,
+                target.is_nested(),
+                |events| self.epoll_target_poll(target, events, pending, &mut special),
+            )? {
                 if let Some(open) = target.original_open() {
                     if let Some(SharedControl::Pressure(file)) = &open.borrow().control {
                         file.acknowledge(epoch);

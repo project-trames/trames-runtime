@@ -10,24 +10,8 @@ pub use delivery::{EpollBlocked, EpollDelivery, EpollObservations, EpollPrepareE
 type Observation = ((u32, u64), [u64; 2]);
 type Parent = (std::sync::Weak<LiveEpoll>, (u32, u64));
 
-pub(super) const EXCLUSIVE: u32 = 0x10000000;
-pub(super) fn validate(op: u32, events: u32, old: Option<u32>, nested: bool) -> Result<()> {
-    if !matches!(op, 1..=3) {
-        return Err(Errno(22));
-    }
-    if op == 2 {
-        return Ok(());
-    }
-    if events & EXCLUSIVE != 0 && (op != 1 || nested || events & !0xb000001d != 0)
-        || op == 3 && old.is_some_and(|old| old & EXCLUSIVE != 0)
-    {
-        return Err(Errno(22));
-    }
-    if events & !(0xf0000000 | poll_mask::SUPPORTED) != 0 {
-        return Err(Errno(95));
-    }
-    Ok(())
-}
+use trames_kernel_files::epoll::Scan;
+pub(super) use trames_kernel_files::epoll::{validate, EXCLUSIVE};
 
 thread_local! { static WALK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
 /// Concurrent DEL/reverse-ADD may overlap a retired immutable snapshot. Bound
@@ -56,7 +40,8 @@ impl Drop for Traversal {
 /// Nested inspection never holds a parent watch lock while traversing a child.
 /// Flat inspection retains its original one-lock path. A concurrent MOD's mask
 /// is applied again when recording the nested observation.
-pub(super) fn inspect<const CONSUME: bool>(
+pub(super) fn inspect(
+    scan: Scan,
     state: &Mutex<events::WatchState>,
     nested: bool,
     peek: impl FnOnce(u16) -> Result<Option<(u16, [u64; 2])>>,
@@ -67,12 +52,7 @@ pub(super) fn inspect<const CONSUME: bool>(
         } else {
             ready
         };
-        let event = if CONSUME {
-            state.observe(ready, epoch)
-        } else {
-            (state.armed && ready != 0 && state.ready(ready, epoch))
-                .then_some((ready as u32, state.data))
-        };
+        let event = state.scan(scan, ready, epoch);
         event.map(|event| (event, epoch))
     };
     if nested {
@@ -279,14 +259,16 @@ impl LiveEpoll {
         let mut result = Vec::new();
         for (key, state, target) in ordered(&shared, *cursor) {
             let mut accepted = None;
-            if let Some((event, epoch)) = inspect::<true>(state, target.is_nested(), |events| {
-                let Some(fd) = target.resolve_with(reader) else {
-                    return Ok(None);
-                };
-                let ready = fd.peek_poll(events);
-                accepted = Some(fd);
-                Ok(Some(ready))
-            })? {
+            if let Some((event, epoch)) =
+                inspect(Scan::Consume, state, target.is_nested(), |events| {
+                    let Some(fd) = target.resolve_with(reader) else {
+                        return Ok(None);
+                    };
+                    let ready = fd.peek_poll(events);
+                    accepted = Some(fd);
+                    Ok(Some(ready))
+                })?
+            {
                 if let Some(fd) = accepted {
                     fd.acknowledge(epoch);
                 }
