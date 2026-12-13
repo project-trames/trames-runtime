@@ -898,7 +898,8 @@ impl IoTask {
         }
         let signal = match shared {
             Some(shared) => match (if shared { self.process() } else { &self.inbox })
-                .take_selected(|pending| pending.remove_for_trace(sig))
+                .queue
+                .take_for_trace(sig)
             {
                 Some(info) => Some(info),
                 None => return false,

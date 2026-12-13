@@ -33,10 +33,8 @@ pub use scheduling::Call as SchedulingCall;
 mod terminal;
 
 pub struct Inbox {
-    pending: Mutex<Pending>,
+    queue: Mailbox<trames_vfs::PidReference, Mutex<Pending>>,
     namespace: Arc<std::sync::OnceLock<PidNamespace>>,
-    bits: AtomicU64,
-    epoch: AtomicU64,
     readiness: Arc<trames_vfs::Readiness>,
 }
 impl Default for Inbox {
@@ -47,10 +45,8 @@ impl Default for Inbox {
 impl Inbox {
     fn with_namespace(namespace: Arc<std::sync::OnceLock<PidNamespace>>) -> Self {
         Self {
-            pending: Default::default(),
+            queue: Default::default(),
             namespace,
-            bits: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
             readiness: Default::default(),
         }
     }
@@ -58,10 +54,8 @@ impl Inbox {
         self.namespace.get()?.retain(pid)
     }
     fn timer_quiet(&self, sig: u32, info: Info) -> (i32, bool) {
-        let mut pending = self.pending.lock().unwrap();
-        let result = pending.timer(sig, info, |pid| self.retain_sender(pid));
-        self.bits.store(pending.bits(), Ordering::Relaxed);
-        result
+        self.queue
+            .timer_quiet(sig, info, |pid| self.retain_sender(pid))
     }
     fn timer(&self, sig: u32, info: Info) -> i32 {
         let (overrun, queued) = self.timer_quiet(sig, info);
@@ -71,7 +65,7 @@ impl Inbox {
         overrun
     }
     pub fn bits(&self) -> u64 {
-        self.bits.load(Ordering::Relaxed)
+        self.queue.bits()
     }
     pub fn enqueue(&self, sig: u32, info: Info) -> Result<(), Errno> {
         if self.enqueue_quiet(sig, info)? {
@@ -80,75 +74,38 @@ impl Inbox {
         Ok(())
     }
     pub(super) fn enqueue_quiet(&self, sig: u32, info: Info) -> Result<bool, Errno> {
-        let mut pending = self.pending.lock().unwrap();
-        let changed = pending
-            .push_with(sig, info, |pid| self.retain_sender(pid))
-            .map_err(Errno)?;
-        if changed {
-            self.bits.store(pending.bits(), Ordering::Relaxed);
-        }
-        Ok(changed)
+        self.queue
+            .push_quiet(sig, info, |pid| self.retain_sender(pid))
+            .map_err(Errno)
     }
     pub(super) fn replace_fault_quiet(&self, sig: u32, info: Info) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.replace_fault(sig, info);
-        self.bits.store(pending.bits(), Ordering::Relaxed);
+        self.queue.replace_fault_quiet(sig, info);
     }
     pub fn next(&self, mask: u64) -> Option<u32> {
-        if self.bits() & mask == 0 {
-            return None;
-        }
-        self.pending.lock().unwrap().next(mask)
+        self.queue.next(mask)
     }
     pub fn take(&self, sig: u32) -> Option<RetainedInfo> {
-        self.take_selected(|pending| pending.remove(&sig))
-    }
-
-    fn take_selected(
-        &self,
-        select: impl FnOnce(&mut Pending) -> Option<RetainedInfo>,
-    ) -> Option<RetainedInfo> {
-        let mut pending = self.pending.lock().unwrap();
-        let result = select(&mut pending);
-        self.bits.store(pending.bits(), Ordering::Relaxed);
-        drop(pending);
-        if result.is_some() {
-            self.epoch.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+        self.queue.take(sig)
     }
     fn resume_observed_quiet(&self, sig: u32, info: RetainedInfo) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.resume_observed(sig, info);
-        self.bits.store(pending.bits(), Ordering::Relaxed);
+        self.queue.resume_observed_quiet(sig, info);
     }
     fn restore_delivery(&self, sig: u32, info: RetainedInfo) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.restore(sig, info);
-        self.bits.store(pending.bits(), Ordering::Relaxed);
-        drop(pending);
+        self.queue.restore_quiet(sig, info);
         self.changed();
     }
-
     pub fn discard(&self, sig: u32) {
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.contains_key(&sig) {
-            return;
-        }
-        pending.discard(sig);
-        self.bits.store(pending.bits(), Ordering::Relaxed);
-        drop(pending);
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.queue.discard(sig);
     }
     pub(super) fn changed(&self) {
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.queue.changed();
         self.readiness.notify_atomic();
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> trames_vfs::IoSubscription {
         self.readiness.subscribe(signal)
     }
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.queue.epoch()
     }
     pub fn contains_key(&self, sig: &u32) -> bool {
         self.bits() & (1u64 << (*sig - 1)) != 0
@@ -157,31 +114,16 @@ impl Inbox {
         self.bits() == 0
     }
     pub fn peek(&self, sig: u32) -> Option<Info> {
-        self.pending.lock().unwrap().peek(sig)
+        self.queue.peek(sig)
     }
     pub fn first_fault(&self) -> Option<u32> {
-        self.pending.lock().unwrap().first_fault()
+        self.queue.first_fault()
     }
     pub fn clear(&self) {
-        let mut p = self.pending.lock().unwrap();
-        if p.is_empty() {
-            return;
-        }
-        p.clear();
-        self.bits.store(0, Ordering::Relaxed);
-        drop(p);
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.queue.clear();
     }
     pub fn dequeue(&self, mask: u64) -> Option<(u32, RetainedInfo)> {
-        if self.bits() & mask == 0 {
-            return None;
-        }
-        let mut p = self.pending.lock().unwrap();
-        let (sig, info) = p.dequeue(mask)?;
-        self.bits.store(p.bits(), Ordering::Relaxed);
-        drop(p);
-        self.epoch.fetch_add(1, Ordering::Relaxed);
-        Some((sig, info))
+        self.queue.dequeue(mask)
     }
 }
 pub struct IoTask {
@@ -614,18 +556,9 @@ impl IoTask {
         }
     }
     pub fn publish_mask(&self, mask: u64) {
-        let old = self.mask.load(Ordering::Relaxed);
-        if old & !mask != 0 {
-            // An unblock must observe prior enqueues, or a later producer must
-            // observe this mask before selecting a wake target. Use the actual
-            // task/process queue locks; ordinary reads and blocking-only mask
-            // changes need no extra barrier or resource/global serialization.
-            let _private = self.inbox.pending.lock().unwrap();
-            let _process = self.process().pending.lock().unwrap();
-            self.mask.store(mask, Ordering::Relaxed);
-        } else {
-            self.mask.store(mask, Ordering::Relaxed);
-        }
+        self.inbox
+            .queue
+            .publish_mask(|| &self.process().queue, &self.mask, mask);
     }
     pub fn mask(&self) -> u64 {
         self.mask.load(Ordering::Relaxed)

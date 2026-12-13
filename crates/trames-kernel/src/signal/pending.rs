@@ -48,6 +48,16 @@ impl<S> DerefMut for Delivery<S> {
     }
 }
 
+pub(super) fn select(mut bits: u64) -> Option<u32> {
+    // Linux prioritizes synchronous-class signal numbers even when their
+    // source is kill(), before selecting the lowest remaining number.
+    const SYNCHRONOUS: u64 = (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 30);
+    if bits & SYNCHRONOUS != 0 {
+        bits &= SYNCHRONOUS;
+    }
+    (bits != 0).then(|| bits.trailing_zeros() + 1)
+}
+
 const LIMIT: usize = 4096;
 impl<S> PendingQueue<S> {
     fn queue(&mut self, sig: u32) -> &mut VecDeque<Delivery<S>> {
@@ -145,10 +155,13 @@ impl<S> PendingQueue<S> {
         Some(info)
     }
     pub fn discard(&mut self, sig: u32) {
-        if let Some(q) = self.queues.remove(&sig) {
-            self.count -= q.len();
-            self.bits &= !(1u64 << (sig - 1));
-        }
+        self.detach(sig);
+    }
+    pub(super) fn detach(&mut self, sig: u32) -> Option<VecDeque<Delivery<S>>> {
+        let q = self.queues.remove(&sig)?;
+        self.count -= q.len();
+        self.bits &= !(1u64 << (sig - 1));
+        Some(q)
     }
     pub fn clear(&mut self) {
         self.queues.clear();
@@ -173,14 +186,7 @@ impl<S> PendingQueue<S> {
         Some((sig, self.remove(&sig)?))
     }
     pub fn next(&self, mask: u64) -> Option<u32> {
-        let mut bits = self.bits() & mask;
-        // Linux prioritizes synchronous-class signal numbers even when their
-        // source is kill(), before selecting the lowest remaining number.
-        const SYNCHRONOUS: u64 = (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 30);
-        if bits & SYNCHRONOUS != 0 {
-            bits &= SYNCHRONOUS;
-        }
-        (bits != 0).then(|| bits.trailing_zeros() + 1)
+        select(self.bits() & mask)
     }
     pub fn values(&self) -> impl Iterator<Item = &Info> {
         self.queues.values().flatten().map(|queued| &queued.info)

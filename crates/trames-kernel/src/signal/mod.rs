@@ -6,6 +6,8 @@ mod alt_stack;
 mod context;
 pub use context::IoContext;
 mod info;
+mod mailbox;
+pub use mailbox::Mailbox;
 mod pending;
 mod policy;
 #[cfg(test)]

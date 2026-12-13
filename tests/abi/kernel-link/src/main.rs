@@ -169,6 +169,7 @@ fn transaction() -> Result<(), u32> {
     }
     pipe.close(true, false);
     periodic_event()?;
+    signals()?;
     let mut tty = Terminal::default();
     let (n, signals, status) = tty.master_input(black_box(b"ab\x7fc\r")).map_err(|e| e.0)?;
     if n != 5
@@ -181,6 +182,39 @@ fn transaction() -> Result<(), u32> {
     }
     #[cfg(target_arch = "x86_64")]
     tls()?;
+    Ok(())
+}
+
+fn signals() -> Result<(), u32> {
+    use core::sync::atomic::AtomicU64;
+    use trames_kernel::signal::{Info, Mailbox, PendingQueue};
+    type SignalQueue = Mailbox<u32, Gate<PendingQueue<u32>>>;
+    let private = SignalQueue::default();
+    let process = SignalQueue::default();
+    let mask = AtomicU64::new(u64::MAX);
+    let sig = black_box(34);
+    process.push_quiet(
+        sig,
+        Info {
+            sender: 77,
+            ..Default::default()
+        },
+        Some,
+    )?;
+    process.changed();
+    private.publish_mask(|| &process, &mask, 0);
+    if process.next(!mask.load(Relaxed)) != Some(sig) {
+        return Err(24);
+    }
+    let info = process.take_for_trace(sig).ok_or(25u32)?;
+    process.resume_observed_quiet(sig, info);
+    process.changed();
+    if process.take_for_trace(sig).is_some()
+        || process.dequeue(u64::MAX).map(|(n, d)| (n, d.sender)) != Some((sig, 77))
+        || process.bits() != 0
+    {
+        return Err(26);
+    }
     Ok(())
 }
 
