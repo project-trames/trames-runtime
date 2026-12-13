@@ -74,7 +74,7 @@ fn keys_preserve_private_scope_shared_aliases_and_pending_faults() {
 
 #[test]
 fn waitv_routes_a_requeued_member_once_to_the_latest_target() {
-    let table = Arc::new(Table::<Local>::default());
+    let table: Arc<Table<Local>> = Arc::default();
     assert_eq!(shard(A), shard(C));
     assert_ne!(shard(A), shard(B));
     let wait = table
@@ -98,7 +98,7 @@ fn waitv_routes_a_requeued_member_once_to_the_latest_target() {
 #[test]
 fn compare_failure_and_wake_op_respect_same_and_distinct_buckets() {
     for (a, b) in [(B, A), (A, B), (A, C), (A, A)] {
-        let table = Arc::new(Table::<Local>::default());
+        let table: Arc<Table<Local>> = Arc::default();
         let wait = |k, id| {
             table
                 .wait_target(k, id, 1, None, || Ok::<_, u32>(()))
@@ -155,7 +155,7 @@ impl Words for Word {
 
 #[test]
 fn pi_faults_leave_no_bucket_and_timeout_retries_the_owner_transfer() {
-    let table = Arc::new(Table::<Local>::default());
+    let table: Arc<Table<Local>> = Arc::default();
     let mut word = Word {
         fault: true,
         ..Default::default()
@@ -184,7 +184,7 @@ fn pi_faults_leave_no_bucket_and_timeout_retries_the_owner_transfer() {
 
 #[test]
 fn exiting_pi_owner_wakes_after_unlock_and_preserves_owner_died() {
-    let table = Arc::new(Table::<Local>::default());
+    let table: Arc<Table<Local>> = Arc::default();
     let mut word = Word {
         value: 1,
         ..Default::default()
