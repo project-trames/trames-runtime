@@ -7,6 +7,7 @@ pub mod group;
 pub mod job;
 pub mod members;
 pub mod parents;
+pub mod trace;
 pub mod wait;
 
 /// Query the actual task under its owner's membership transaction. A task

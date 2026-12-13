@@ -2,6 +2,7 @@
 //! Guest tasks stop on their own execution workers. Debuggers consume normal
 //! wait events; register changes return to the same worker before execution.
 use super::*;
+use crate::lifecycle::trace::{Control, Mode};
 use trames_execution::{ArchitecturalState, SyscallAbi, SyscallRegisters};
 use trames_memory::UserAbi;
 #[cfg(not(feature = "guest-amd64"))]
@@ -56,13 +57,6 @@ const SUPPORTED_OPTIONS: u64 = PTRACE_O_TRACEFORK
     | PTRACE_O_TRACEVFORKDONE
     | PTRACE_O_TRACEEXIT
     | PTRACE_O_EXITKILL;
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Voluntary,
-    Inherited,
-    Attach,
-    Seize,
-}
 #[derive(Clone, Copy)]
 enum StopOrigin<'a> {
     Retiring(&'a Arc<ExecPeerExit>),
@@ -75,12 +69,6 @@ enum StopOrigin<'a> {
     Clone(u32),
     Vfork(u32),
     VforkDone(u32),
-}
-#[derive(Clone, Copy)]
-enum ControlStop {
-    Attach,
-    Group,
-    Interrupt,
 }
 #[derive(Default)]
 pub(super) struct TraceSlot {
@@ -97,9 +85,7 @@ struct Relationship {
     mode: Mode,
     thread_source: Option<Arc<crate::children::Child>>,
     admission: Option<Box<trames_vfs::Credentials>>,
-    pending: Option<ControlStop>,
-    listening: bool,
-    continued_while_stopped: bool,
+    control: Control,
     tracer: Weak<IoTask>,
     child: Arc<crate::children::Child>,
     stop: Option<Arc<TraceStop>>,
@@ -371,9 +357,12 @@ impl IoTask {
             && self.publish_trace_stop(5, None, None, None, StopOrigin::Control, registers)
     }
     pub fn job_stopped(&self) -> bool {
-        self.lifecycle().current_stop().is_some_and(|generation| {
-            self.trace_run_generation.load(Ordering::Relaxed) != generation
-        })
+        self.unpermitted_stop().is_some()
+    }
+    fn unpermitted_stop(&self) -> Option<u64> {
+        self.lifecycle()
+            .current_stop()
+            .filter(|&generation| self.trace_run_generation.load(Ordering::Relaxed) != generation)
     }
 
     pub(crate) fn trace_job_event(&self, continued: bool) {
@@ -384,24 +373,12 @@ impl IoTask {
         let Some(rel) = lock.relationship.as_mut() else {
             return;
         };
-        // A delayed stop notification cannot revoke a permit already
-        // issued for this generation or recreate a continued stop.
-        if !continued && !self.job_stopped() {
-            return;
-        }
-        if continued
-            && rel.mode == Mode::Seize
-            && rel.stop.as_ref().is_some_and(|s| s.status >> 8 == 128)
-        {
-            // SIGCONT may arrive after the wait event but before LISTEN.
-            rel.continued_while_stopped = true;
-        }
-        if rel.mode == Mode::Seize && rel.stop.is_none() && (!continued || rel.listening) {
-            rel.pending = Some(if continued {
-                ControlStop::Interrupt
-            } else {
-                ControlStop::Group
-            });
+        if rel.control.job_event(
+            rel.mode,
+            rel.stop.as_ref().map(|s| s.status),
+            continued,
+            self.unpermitted_stop(),
+        ) {
             self.trace_control.store(true, Ordering::Release);
         }
     }
@@ -680,9 +657,7 @@ impl IoTask {
             mode,
             thread_source,
             admission: Some(Box::new(admission)),
-            pending: Some(ControlStop::Attach),
-            listening: false,
-            continued_while_stopped: false,
+            control: Control::Attach,
             tracer: Arc::downgrade(&tracer),
             child: wait,
             stop: None,
@@ -851,37 +826,21 @@ impl IoTask {
         }
         // A signal or syscall stop can win the race with INTERRUPT. The stop
         // satisfies that request too, so a parked child has no runnable hint.
-        if !control && rel.pending.is_some() {
-            rel.pending = None;
+        let event = if control {
+            let event = rel.control.take(rel.mode, || self.lifecycle().stop_event());
             self.trace_control.store(false, Ordering::Release);
-        }
-        let mut group_stop = None;
-        let mut control_status = None;
-        if control {
-            let pending = rel.pending.take();
-            self.trace_control.store(false, Ordering::Release);
-            let Some(pending) = pending else {
+            let Some(event) = event else {
                 return false;
             };
-            rel.listening = false;
-            let event = self.lifecycle().stop_event();
-            let group_signal = event.map(|(signal, _)| signal);
-            group_stop = event.map(|(_, generation)| generation);
-            let signal = match (pending, group_signal) {
-                (_, Some(sig)) => sig,
-                (ControlStop::Group, None) => return false,
-                (ControlStop::Interrupt, None) => 5,
-                // Automatically attached SEIZE children start at an event
-                // trap, not a SIGSTOP group-stop that requires SIGCONT.
-                (ControlStop::Attach, None) if rel.mode == Mode::Seize => 5,
-                (ControlStop::Attach, None) => 19,
-            };
-            control_status = Some(if rel.mode == Mode::Seize {
-                signal | (128 << 8)
-            } else {
-                signal
-            });
-        }
+            Some(event)
+        } else {
+            if core::mem::take(&mut rel.control).pending() {
+                self.trace_control.store(false, Ordering::Release);
+            }
+            None
+        };
+        let group_stop = event.as_ref().and_then(|e| e.generation);
+        let control_status = event.map(|e| e.status);
         let cpu = registers();
         #[cfg(feature = "guest-amd64")]
         let (cpu, skip_syscall) = {
@@ -951,7 +910,6 @@ impl IoTask {
         } else {
             sig
         };
-        rel.continued_while_stopped = false;
         rel.cpu_override = None;
         rel.signal_override = None;
         rel.stop = Some(Arc::new(TraceStop {
@@ -1070,11 +1028,7 @@ impl IoRoutes {
         list.tasks
             .retain(|t| t.strong_count() != 0 && !Weak::ptr_eq(t, &Arc::downgrade(task)));
         list.tasks.push(Arc::downgrade(task));
-        let pending = match mode {
-            Mode::Attach => Some(ControlStop::Attach),
-            Mode::Seize if task.lifecycle().stopped() => Some(ControlStop::Group),
-            _ => None,
-        };
+        let control = Control::new(mode, mode == Mode::Seize && task.lifecycle().stopped());
         slot.relationship = Some(Relationship {
             cpu_override: None,
             signal_override: None,
@@ -1082,9 +1036,7 @@ impl IoRoutes {
             mode,
             thread_source,
             admission: admission.map(Box::new),
-            listening: false,
-            continued_while_stopped: false,
-            pending,
+            control,
             tracer: Arc::downgrade(tracer),
             child,
             stop: None,
@@ -1098,13 +1050,13 @@ impl IoRoutes {
             former_tid: None,
         });
         task.trace_control
-            .store(pending.is_some(), Ordering::Release);
+            .store(control.pending(), Ordering::Release);
         drop(slot);
         drop(list);
         if let Some(notice) = notice {
             notice.notify();
         }
-        if pending.is_some() {
+        if control.pending() {
             task.wake_control();
         }
         Ok(0)
@@ -1186,7 +1138,7 @@ impl IoRoutes {
                 }
                 if request == PTRACE_INTERRUPT && rel.mode == Mode::Seize {
                     if rel.stop.is_none() {
-                        rel.pending = Some(ControlStop::Interrupt);
+                        rel.control = Control::Interrupt;
                         target.trace_control.store(true, Ordering::Release);
                         drop(slot);
                         target.wake_control();
@@ -1234,8 +1186,10 @@ impl IoRoutes {
                             }
                             // The group can continue and stop again while
                             // the tracer still owns the preceding stop.
-                            if rel.mode == Mode::Seize && target.job_stopped() {
-                                rel.pending = Some(ControlStop::Group);
+                            if rel
+                                .control
+                                .resume(rel.mode, rel.mode == Mode::Seize && target.job_stopped())
+                            {
                                 target.trace_control.store(true, Ordering::Release);
                             }
                         }
@@ -1258,7 +1212,6 @@ impl IoRoutes {
                         target
                             .trace_step
                             .store(request == PTRACE_SINGLESTEP, Ordering::Relaxed);
-                        rel.continued_while_stopped = false;
                         let released = rel.stop.take();
                         let changed = rel.cpu_override.take();
                         #[cfg(feature = "guest-amd64")]
@@ -1462,11 +1415,11 @@ impl IoRoutes {
                     }
                     PTRACE_LISTEN if rel.mode == Mode::Seize && stop.status >> 8 == 128 => {
                         let notice = rel.child.trace_event(None);
-                        rel.listening = true;
                         rel.stop = None;
-                        let retrap = std::mem::take(&mut rel.continued_while_stopped);
+                        let retrap = rel
+                            .control
+                            .listen(stop.group_stop, target.lifecycle().current_stop());
                         if retrap {
-                            rel.pending = Some(ControlStop::Interrupt);
                             target.trace_control.store(true, Ordering::Release);
                         }
                         drop(slot);
@@ -1585,33 +1538,97 @@ mod tests {
         }
     }
 
+    fn seized_pair() -> (
+        IoRoutes,
+        Arc<IoTask>,
+        Arc<IoTask>,
+        Arc<crate::children::Children>,
+        Arc<crate::task_parent::Parentage>,
+    ) {
+        let routes = IoRoutes {
+            directory: Arc::default(),
+            namespace: Default::default(),
+            uid: 1000,
+            euid: 1000,
+        };
+        let tracer = Arc::new(IoTask::default());
+        let task = Arc::new(IoTask::default());
+        for (t, tid) in [(&tracer, 42), (&task, 43)] {
+            routes.directory.publish(t, tid, tid, 42, 1000, 1000);
+        }
+        let parentage = Arc::new(crate::task_parent::Parentage::default());
+        parentage.set_parent_thread(42);
+        task.bind_parentage(&parentage);
+        let child = Arc::new(crate::children::Child::default());
+        let children = Arc::new(crate::children::Children::default());
+        tracer.lifecycle().bind_wait_children(&children);
+        task.lifecycle()
+            .bind(&child, Some(tracer.lifecycle()), 43, 1000);
+        child.attach(Some(&children), 43, 42, 1000);
+        assert_eq!(
+            routes.trace_child(&tracer, &task, Mode::Seize, 0, None),
+            Ok(0)
+        );
+        (routes, tracer, task, children, parentage)
+    }
+
+    #[test]
+    fn listen_rechecks_job_changes_on_both_sides_of_the_request() {
+        for (initial_group, before, after, expected) in [
+            (true, &[][..], false, None),
+            (false, &[], false, None),
+            (false, &[19], false, Some(19)),
+            (false, &[18], false, Some(5)),
+            (false, &[19, 18], false, Some(5)),
+            (false, &[], true, Some(19)),
+        ] {
+            let (routes, tracer, task, _children, _parentage) = seized_pair();
+            let group = task.lifecycle();
+            let mut memory = trames_memory::Memory::default();
+            let mut request = |op| routes.ptrace(&tracer, [op, 43, 0, 0, 0, 0], &mut memory);
+            if initial_group {
+                assert!(group.consume_stop(19, || true));
+            } else {
+                assert_eq!(request(PTRACE_INTERRUPT), Ok(0));
+            }
+            assert!(task.trace_control_point(Default::default));
+            for &signal in before {
+                if signal == 19 {
+                    assert!(group.consume_stop(19, || true));
+                } else {
+                    group.generate(signal, || ());
+                }
+            }
+            assert_eq!(request(PTRACE_LISTEN), Ok(0));
+            if initial_group {
+                task.trace_job_event(false);
+            }
+            if after {
+                assert!(group.consume_stop(19, || true));
+            }
+            assert_eq!(
+                task.trace_control_pending(),
+                expected.is_some(),
+                "before={before:?} after={after}"
+            );
+            assert_eq!(
+                task.trace_control_point(Default::default),
+                expected.is_some()
+            );
+            let slot = task.trace.get().unwrap().lock().unwrap();
+            let event = slot.relationship.as_ref().unwrap().stop.as_ref();
+            assert_eq!(
+                event.map(|s| s.status),
+                expected.map(|signal| signal | (128 << 8))
+            );
+            assert!(!task.trace_control_pending());
+        }
+    }
+
     #[test]
     fn continuing_an_observed_stop_cannot_bypass_a_later_group_stop() {
         for repeat in [false, true] {
-            let routes = IoRoutes {
-                directory: Arc::default(),
-                namespace: Default::default(),
-                uid: 1000,
-                euid: 1000,
-            };
-            let tracer = Arc::new(IoTask::default());
-            let task = Arc::new(IoTask::default());
-            for (t, tid) in [(&tracer, 42), (&task, 43)] {
-                routes.directory.publish(t, tid, tid, 42, 1000, 1000);
-            }
-            let parentage = Arc::new(crate::task_parent::Parentage::default());
-            parentage.set_parent_thread(42);
-            task.bind_parentage(&parentage);
-            let child = Arc::new(crate::children::Child::default());
-            let children = Arc::new(crate::children::Children::default());
-            tracer.lifecycle().bind_wait_children(&children);
-            task.lifecycle()
-                .bind(&child, Some(tracer.lifecycle()), 43, 1000);
-            child.attach(Some(&children), 43, 42, 1000);
-            assert_eq!(
-                routes.trace_child(&tracer, &task, Mode::Seize, 0, None),
-                Ok(0)
-            );
+            let (routes, tracer, task, _children, _parentage) = seized_pair();
             let group = task.lifecycle();
             assert!(group.consume_stop(19, || true));
             assert!(task.trace_control_point(Default::default));
