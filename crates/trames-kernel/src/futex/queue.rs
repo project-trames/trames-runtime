@@ -28,6 +28,9 @@ pub use crate::sync::Lock;
 pub trait Platform: Sized {
     type Target: ?Sized;
     type Mutex<T>: Lock<T>;
+    /// Only copy keys, replace a weak reference, or upgrade it under this
+    /// gate. Never drop the retired reference or access a guest word here.
+    type TicketLock<T>: Lock<T>;
 }
 
 #[cfg(any(feature = "hosted", test))]
@@ -46,6 +49,7 @@ mod hosted {
     pub struct Hosted<W: ?Sized>(core::marker::PhantomData<fn(&W)>);
     impl<W: ?Sized> Platform for Hosted<W> {
         type Target = W;
+        type TicketLock<T> = Self::Mutex<T>;
         #[cfg(target_vendor = "apple")]
         type Mutex<T> = std::sync::RwLock<T>;
         #[cfg(not(target_vendor = "apple"))]
@@ -126,7 +130,7 @@ pub struct Ticket<P: Platform> {
     bits: u32,
     registration: Registration<P>,
     index: Option<u8>,
-    key: P::Mutex<Key>,
+    key: P::TicketLock<Key>,
 }
 enum Registration<P: Platform> {
     Single(Outcome<P>),
@@ -134,14 +138,14 @@ enum Registration<P: Platform> {
 }
 struct Outcome<P: Platform> {
     result: Decision,
-    target: P::Mutex<Option<Weak<P::Target>>>,
+    target: P::TicketLock<Option<Weak<P::Target>>>,
     original: Option<Weak<Ticket<P>>>,
 }
 impl<P: Platform> Outcome<P> {
     fn new(target: Option<Weak<P::Target>>, original: Option<Weak<Ticket<P>>>) -> Self {
         Self {
             result: Decision::default(),
-            target: P::Mutex::from(target),
+            target: P::TicketLock::from(target),
             original,
         }
     }
@@ -160,7 +164,9 @@ pub type Delivery<P> = (Arc<Ticket<P>>, Option<Arc<<P as Platform>::Target>>);
 
 impl<P: Platform> Ticket<P> {
     pub fn bind(&self, target: Weak<P::Target>) {
-        *self.registration.target.guard() = Some(target);
+        // The last weak reference can free the old executor's allocation.
+        let retired = self.registration.target.guard().replace(target);
+        drop(retired);
     }
     pub fn state(&self) -> State {
         self.registration.result.state()
@@ -295,7 +301,7 @@ impl<P: Platform> Table<P> {
             bits,
             registration: Registration::Single(Outcome::new(target, None)),
             index: None,
-            key: P::Mutex::from(key),
+            key: P::TicketLock::from(key),
         });
         queues.entry(key).or_default().push_back(ticket.clone());
         Ok(Arc::new(Wait {
@@ -332,7 +338,7 @@ impl<P: Platform> Table<P> {
             bits: u32::MAX,
             registration: Registration::Vector(outcome),
             index: Some(index as u8),
-            key: P::Mutex::from(keys[index]),
+            key: P::TicketLock::from(keys[index]),
         };
         let ticket = Arc::new_cyclic(|original| {
             member(0, Arc::new(Outcome::new(target, Some(original.clone()))))
@@ -462,7 +468,7 @@ impl<P: Platform> Table<P> {
             bits: u32::MAX,
             registration: Registration::Single(Outcome::new(target, None)),
             index: None,
-            key: P::Mutex::from(key),
+            key: P::TicketLock::from(key),
         });
         queues.entry(key).or_default().push_back(ticket.clone());
         self.pi_shards.fetch_or(1 << shard(key), Ordering::Relaxed);

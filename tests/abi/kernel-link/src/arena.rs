@@ -4,11 +4,12 @@ use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
     ptr::null_mut,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 const CAPACITY: usize = 128 * 1024;
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; CAPACITY]>);
+pub static UNDER_GATE: AtomicBool = AtomicBool::new(false);
 static REMAINING: AtomicUsize = AtomicUsize::new(CAPACITY);
 #[global_allocator]
 static HEAP: Arena = Arena(UnsafeCell::new([0; CAPACITY]));
@@ -17,6 +18,9 @@ static HEAP: Arena = Arena(UnsafeCell::new([0; CAPACITY]));
 unsafe impl Sync for Arena {}
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if super::PREEMPT.disabled() {
+            UNDER_GATE.store(true, Relaxed);
+        }
         if layout.align() > 4096 {
             return null_mut();
         }
@@ -32,7 +36,11 @@ unsafe impl GlobalAlloc for Arena {
         // at least the requested length and leave offset inside the array.
         unsafe { self.0.get().cast::<u8>().add(offset) }
     }
-    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {
+        if super::PREEMPT.disabled() {
+            UNDER_GATE.store(true, Relaxed);
+        }
+    }
 }
 
 pub fn remaining() -> usize {

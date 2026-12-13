@@ -93,6 +93,7 @@ impl Wake for WakeCount {
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
     match transaction() {
+        Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
         Ok(()) => 0,
         Err(errno) => errno,
     }
@@ -704,6 +705,7 @@ fn tls() -> Result<(), u32> {
 
 impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
+    type TicketLock<T> = <Local as trames_kernel::sync::ShortLocks>::Gate<T>;
     type Mutex<T> = Gate<T>;
 }
 
@@ -712,8 +714,32 @@ fn futex_delivery() -> Result<(), u32> {
     let table: Arc<Table<BootCpu>> = Arc::default();
     let target = Arc::new(black_box(71));
     let key = (0, 2, 0x4000);
-    let mut waits = Vec::new();
-    for pid in 0..16 {
+    // Retiring the last weak reference deallocates the old target. Both
+    // that and the requeue comparison must run with preemption enabled.
+    let old = Arc::new(black_box(9));
+    let src = (0, 2, 0x4004);
+    let first = table.wait_target(src, 0, 1, Some(Arc::downgrade(&old)), || {
+        assert!(!PREEMPT.disabled());
+        Ok::<_, u32>(())
+    })?;
+    drop(old);
+    first.ticket.bind(Arc::downgrade(&target));
+    let moved = table.requeue(
+        src,
+        key,
+        0,
+        1,
+        || {
+            assert!(!PREEMPT.disabled());
+            Ok(())
+        },
+        |n| n,
+    )?;
+    if moved.moved != 1 || first.ticket.key() != key {
+        return Err(182);
+    }
+    let mut waits = alloc::vec![first];
+    for pid in 1..16 {
         waits.push(
             table.wait_target(key, pid, 1, Some(Arc::downgrade(&target)), || {
                 Ok::<_, u32>(())
@@ -726,6 +752,7 @@ fn futex_delivery() -> Result<(), u32> {
     let (effect, unbound) = selected.dispatch(
         |_, _| false,
         |dest, tickets| {
+            assert!(!PREEMPT.disabled());
             if *dest == 71 && table.is_empty() && tickets.iter().map(|t| t.pid).eq(0..16) {
                 calls += 1;
             }

@@ -8,6 +8,7 @@ use core::cell::RefCell;
 struct Local;
 impl Platform for Local {
     type Target = u32;
+    type TicketLock<T> = RefCell<T>;
     type Mutex<T> = RefCell<T>;
 }
 const A: Key = (0, 1, 0x1000);
