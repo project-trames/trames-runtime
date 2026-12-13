@@ -94,21 +94,13 @@ impl ImageFds for Images {
             kernel_log: None,
             notification: None,
         });
-        let mut entries = self.files.0.entries.lock().unwrap();
-        let fd = entries
-            .available(0)
-            .filter(|fd| *fd < self.files.descriptor_limit())
-            .ok_or_else(|| io::Error::from_raw_os_error(24))?;
-        entries.insert(
-            fd,
-            Slot {
+        self.files
+            .install_slot(Slot {
                 open: SlotOpen::Shared(open),
                 cloexec: true.into(),
                 proc: None,
-            },
-        );
-        self.files.changed(&mut entries);
-        Ok(fd)
+            })
+            .map_err(|e| io::Error::from_raw_os_error(e.0 as i32))
     }
     fn close(&self, fd: u32) {
         let _ = self.files.close(fd, 0);
@@ -136,6 +128,19 @@ mod tests {
         ) -> io::Result<Arc<trames_graphics::Texture>> {
             Err(io::Error::from_raw_os_error(95))
         }
+    }
+    #[test]
+    fn late_image_cannot_resurrect_a_retired_table() {
+        let v = Vfs::default();
+        let images = v.image_fds();
+        v.file_table_owner().retire(1).unwrap();
+        assert_eq!(
+            images
+                .insert(Arc::new(TestImage))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(9)
+        );
     }
     #[test]
     fn native_image_bridge_marker_retains_the_original_plane_until_import_releases() {

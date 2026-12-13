@@ -21,6 +21,7 @@ members = [
     "crates/trames-aarch64",
     "crates/trames-kvm",
     "crates/trames-kernel",
+    "crates/trames-kernel-files",
     "crates/trames-memory",
     "crates/trames-elf",
     "crates/trames-linux",

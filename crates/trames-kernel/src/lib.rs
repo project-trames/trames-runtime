@@ -5,6 +5,7 @@
 #![recursion_limit = "512"]
 extern crate alloc;
 pub mod clock;
+pub use trames_kernel_files as files;
 pub mod futex;
 pub mod identity;
 pub mod lifecycle;

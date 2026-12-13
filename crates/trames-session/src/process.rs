@@ -205,7 +205,7 @@ pub(crate) struct Process<C: Cpu> {
     retained_socket: Option<trames_linux::RetainedSocket>,
     tcp_liveness: Option<trames_net::TcpLease>,
     retained_poll: Option<Arc<trames_linux::RetainedWait>>,
-    pending_open: Option<u32>,
+    pending_open: Option<trames_vfs::FifoOpen>,
     exec_pending: Option<exec::Preparation<C>>,
     auto_reap: bool,
     vfork: Option<Arc<trames_kernel::vfork::Release>>,
@@ -2165,9 +2165,7 @@ impl<C: Cpu> Kernel<C> {
         } else {
             p.signals.begin_io();
         }
-        if let Some(fd) = p.pending_open.take() {
-            p.linux.vfs.cancel_fifo_open(fd);
-        }
+        p.pending_open = None;
         p.poll_deadline = None;
         p.socket_deadline = None;
         p.uring_wait = None;
@@ -2806,12 +2804,10 @@ impl<C: Cpu> Kernel<C> {
             },
             @fallback => {
                 if number == 56 {
-                    if let Some(fd) = p.pending_open {
-                        if p.linux.vfs.fifo_open_ready(fd)? {
-                            p.pending_open = None;
-                            return Ok(Some(fd as u64));
-                        }
-                        return Ok(None);
+                    if let Some(wait) = &mut p.pending_open {
+                        let Some(result) = wait.finish() else { return Ok(None) };
+                        p.pending_open = None;
+                        return result.map(|fd| Some(u64::from(fd)));
                     }
                 }
                 if number == 222 {
@@ -2844,12 +2840,16 @@ impl<C: Cpu> Kernel<C> {
                 // A blocking FIFO open reserves a hidden descriptor. Resolve its
                 // rendezvous before descriptor-based PTY inspection, which must
                 // reject that descriptor while the open is still pending.
-                if number == 56
-                    && raw < MAX_FDS as u64
-                    && !p.linux.vfs.fifo_open_ready(raw as u32)?
-                {
-                    p.pending_open = Some(raw as u32);
-                    return Ok(None);
+                if number == 56 && raw < MAX_FDS as u64 {
+                    if let Some(mut wait) = p.linux.vfs.shared_files().pending_fifo_open(raw as u32) {
+                        match wait.finish() {
+                            Some(result) => { result?; }
+                            None => {
+                                p.pending_open = Some(wait);
+                                return Ok(None);
+                            }
+                        }
+                    }
                 }
                 let per_call_nonblock = match number {
                     77 => a[3] & 2 != 0 || p.linux.vfs.flags(a[1] as u32)? & O_NONBLOCK != 0,

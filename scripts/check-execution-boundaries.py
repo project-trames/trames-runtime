@@ -50,8 +50,13 @@ if 'trames-kvm' in ids:
 for name in ['trames-kernel', 'trames-linux', 'trames-memory', 'trames-session', 'trames-host', 'trames-core']:
     if name in ids:
         assert 'trames-kvm' not in closure(name), (name, 'depends on KVM transport')
+for name in ['trames-vfs', 'trames-kernel']:
+    if name in ids:
+        assert 'trames-kernel-files' in closure(name), (name, 'missing common FD table')
+if 'trames-kernel-files' in ids:
+    assert closure('trames-kernel-files') == {'trames-kernel-files'}
 members = {names[i] for i in metadata['workspace_members']}
-common = {'trames-platform', 'trames-engine', 'trames-session', 'trames-native', 'trames-accel', 'trames-vulkan', 'trames-video', 'trames-audio', 'trames-graphics', 'trames-execution', 'trames-kernel', 'trames-memory', 'trames-elf', 'trames-linux', 'trames-vfs', 'trames-net', 'trames-distro', 'trames-bridge', 'trames-shared', 'trames-wayland', 'trames-control', 'trames-host'}
+common = {'trames-platform', 'trames-engine', 'trames-session', 'trames-native', 'trames-accel', 'trames-vulkan', 'trames-video', 'trames-audio', 'trames-graphics', 'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-memory', 'trames-elf', 'trames-linux', 'trames-vfs', 'trames-net', 'trames-distro', 'trames-bridge', 'trames-shared', 'trames-wayland', 'trames-control', 'trames-host'}
 if 'trames-core' in members:
     assert not members & common
     assert {'trames-cpu', 'trames-linux', 'trames-execution', 'trames-kernel'} <= closure('trames-core')
@@ -82,7 +87,7 @@ else:
             ['cargo', 'tree', *options, '--prefix', 'none', '-e', 'normal,build'],
             text=True)
         packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
-        assert packages == {'trames-execution', 'trames-kernel'}, (target, tree)
+        assert packages == {'trames-execution', 'trames-kernel', 'trames-kernel-files'}, (target, tree)
         if '--freestanding' in sys.argv:
             subprocess.run(['cargo', 'build', '--lib', *options], check=True)
 print('Project boundaries verified: common runtime, interpreter and native product compositions')

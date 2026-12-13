@@ -2,6 +2,7 @@
 //! VFS open ops; original resource and namespace boundaries.
 use super::*;
 impl Vfs {
+    #[cfg(test)]
     pub(super) fn available(&self, min: u32) -> Result<u32> {
         self.fds.available(min).ok_or(Errno(24))
     }

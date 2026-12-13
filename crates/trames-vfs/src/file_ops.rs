@@ -23,10 +23,6 @@ impl Vfs {
         let Some(end) = &o.pipe else { return Ok(true) };
         Ok(end.open_ready())
     }
-    pub fn cancel_fifo_open(&mut self, fd: u32) {
-        self.fds.remove(&fd);
-        self.reap_detached_mounts();
-    }
     pub fn close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<()> {
         // Task namespace transactions detach Files before UNSHARE reaches here.
         self.shared_files()
@@ -68,15 +64,8 @@ impl Vfs {
         self.fds.task_owner()
     }
     pub fn close_exec(&mut self) {
-        let closed: Vec<_> = self
-            .fds
-            .entries()
-            .iter()
-            .filter_map(|(&fd, d)| d.cloexec.get().then_some(fd))
-            .collect();
-        for fd in closed {
-            let _ = self.close(fd);
-        }
+        self.fds.membership().close_exec(self.lock_owner);
+        self.reap_detached_mounts();
     }
     pub fn dup(&mut self, old: u32, min: u32, cloexec: bool) -> Result<u32> {
         if let Some(result) = self.fds.membership().duplicate(old, min, cloexec) {

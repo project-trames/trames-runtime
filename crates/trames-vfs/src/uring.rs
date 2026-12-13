@@ -969,7 +969,7 @@ impl Vfs {
         let retained = file.with_retained(self, Clone::clone);
         let file = &retained;
         {
-            let target = self.available(0)?;
+            let target = self.fds.membership().reserve()?;
             let operation = |v: &mut Self, fd| {
                 let created = f(v, fd)?;
                 v.descriptor(created)
@@ -979,8 +979,7 @@ impl Vfs {
             } else {
                 self.with_uring_fd(file, operation)
             }?;
-            self.fds.insert(target, descriptor);
-            Ok(target)
+            target.publish(descriptor, Some(&self.fds))
         }
     }
     pub fn uring_eventfd(&self, fd: u32) -> Result<RetainedFd> {

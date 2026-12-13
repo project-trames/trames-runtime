@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Free numeric intervals, under the existing files_struct membership lock.
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+#[cfg(test)]
+use alloc::vec::Vec;
 
 #[derive(Clone)]
 pub(super) struct FreeFds {
@@ -31,12 +33,12 @@ impl FreeFds {
         }
         self.ranges.range(min..).next().map(|(&start, _)| start)
     }
-    pub fn first(&self, count: usize) -> Vec<u32> {
-        self.ranges
-            .iter()
-            .flat_map(|(&start, &end)| start..end)
-            .take(count)
-            .collect()
+    pub fn numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ranges.iter().flat_map(|(&start, &end)| start..end)
+    }
+    #[cfg(test)]
+    fn first(&self, count: usize) -> Vec<u32> {
+        self.numbers().take(count).collect()
     }
     pub fn reserve(&mut self, fd: u32) {
         let Some((start, end)) = self.ranges.range(..=fd).next_back().map(|(&a, &b)| (a, b)) else {

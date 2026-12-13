@@ -276,38 +276,11 @@ impl DescriptorFactory {
         if rights.is_empty() {
             return (Vec::new(), false);
         }
-        let originals = rights
-            .0
-            .iter()
-            .flat_map(RightsSet::originals)
-            .take(capacity)
-            .map(|open| {
-                fd_table::Slot::from_descriptor(&Descriptor {
-                    open,
-                    cloexec: cloexec.into(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut slots = originals.into_iter();
-        let mut fds = Vec::new();
-        {
-            let mut entries = self.files.0.entries.lock().unwrap();
-            while slots.len() != 0 {
-                let Some(fd) = entries
-                    .available(0)
-                    .filter(|fd| *fd < self.files.descriptor_limit())
-                else {
-                    break;
-                };
-                assert!(entries.insert(fd, slots.next().unwrap()).is_none());
-                fds.push(fd);
-            }
-            if !fds.is_empty() {
-                self.files.changed(&mut entries);
-            }
-        }
-        drop(slots);
-
+        let fds = self.files.receive_slots(
+            rights.0.iter().flat_map(RightsSet::originals),
+            capacity,
+            cloexec,
+        );
         let truncated = fds.len() < rights.len();
         (fds, truncated)
     }

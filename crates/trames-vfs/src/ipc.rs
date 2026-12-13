@@ -877,24 +877,17 @@ impl Vfs {
     }
     pub fn receive_rights(
         &mut self,
-        mut rights: LocalRights,
+        rights: LocalRights,
         capacity: usize,
         cloexec: bool,
     ) -> (Vec<u32>, bool) {
-        let free = self.fds.available_fds(capacity.min(rights.0.len()));
-        let truncated = free.len() < rights.0.len();
-        for (&fd, open) in free.iter().zip(rights.0.drain(..free.len())) {
-            self.fds.insert(
-                fd,
-                Descriptor {
-                    open,
-                    cloexec: cloexec.into(),
-                },
-            );
-        }
-        drop(rights);
-
-        (free, truncated)
+        let count = rights.0.len();
+        let fds = self
+            .fds
+            .membership()
+            .receive_slots(rights.0.iter().cloned(), capacity, cloexec);
+        let truncated = fds.len() < count;
+        (fds, truncated)
     }
     pub fn local_socket(&self, fd: u32) -> Result<Option<Rc<LocalSocket>>> {
         Ok(self

@@ -14,6 +14,7 @@ hosted = ["dep:trames-memory", "dep:trames-shared", "dep:trames-vfs"]
 guest-amd64 = ["trames-vfs?/guest-amd64"]
 
 [dependencies]
+trames-kernel-files = { path = "../trames-kernel-files" }
 trames-execution = { path = "../trames-execution" }
 trames-memory = { path = "../trames-memory", optional = true }
 trames-shared = { path = "../trames-shared", optional = true }

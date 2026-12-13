@@ -10,30 +10,8 @@ pub(super) fn write_sync(flags: u32, requested: Option<bool>) -> Option<bool> {
         requested.or_else(|| (flags & 0x1000 != 0).then_some(true))
     }
 }
-use std::sync::atomic::{AtomicBool, AtomicU32};
-
-#[derive(Clone)]
-pub(super) struct CloseOnExec(Arc<AtomicBool>);
-impl From<bool> for CloseOnExec {
-    fn from(value: bool) -> Self {
-        Self(Arc::new(AtomicBool::new(value)))
-    }
-}
-impl CloseOnExec {
-    pub(super) fn same_slot(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-    pub(super) fn get(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-    pub(super) fn set(&self, value: bool) {
-        // This flag publishes neither FD membership nor resource bytes.
-        self.0.store(value, Ordering::Relaxed);
-    }
-    pub(super) fn fork(&self) -> Self {
-        self.get().into()
-    }
-}
+use std::sync::atomic::AtomicU32;
+pub(super) use trames_kernel_files::CloseOnExec;
 
 pub(super) fn mark_cloexec_range<'a>(
     first: u32,

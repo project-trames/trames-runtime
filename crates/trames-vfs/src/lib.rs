@@ -56,7 +56,6 @@ pub use stream_transfer::{StreamTransfer, TransferWait};
 mod descriptor_factory;
 mod pidfd;
 pub use pidfd::{PendingPidFd, PidFd, PIDFD_THREAD};
-mod fd_allocator;
 mod fd_table;
 pub mod perf;
 mod resource_limits;
@@ -252,7 +251,7 @@ pub const DEFAULT_NOFILE_SOFT: u32 = 1024;
 /// Linux's default nr_open ceiling. Tables allocate only occupied slots.
 pub const DEFAULT_MAX_FDS: u32 = 1 << 20;
 /// Linux nr_open_max, rounded for a 64-bit fd bitmap. Tables remain sparse.
-pub const MAX_FDS: u32 = (i32::MAX as u32) & !7;
+pub use trames_kernel_files::MAX_FDS;
 /// Cold descriptor classification, shared by epochs and sized to live numbers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FdMask(Arc<[u64]>);

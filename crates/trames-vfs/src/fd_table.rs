@@ -115,43 +115,17 @@ impl Default for Membership {
         }
     }
 }
-#[derive(Default)]
-pub(super) struct MembershipEntries {
-    select_capacity: u32,
-    slots: BTreeMap<u32, Slot>,
-    free: crate::fd_allocator::FreeFds,
-    reserved: std::collections::BTreeSet<u32>,
-}
-impl std::ops::Deref for MembershipEntries {
-    type Target = BTreeMap<u32, Slot>;
-    fn deref(&self) -> &Self::Target {
-        &self.slots
+pub(super) type MembershipEntries = trames_kernel_files::Table<Slot>;
+impl trames_kernel_files::FileSlot for Slot {
+    fn flag(&self) -> &CloseOnExec {
+        &self.cloexec
     }
-}
-impl MembershipEntries {
-    pub(super) fn available(&self, min: u32) -> Option<u32> {
-        self.free.next(min)
-    }
-    pub(super) fn insert(&mut self, fd: u32, slot: Slot) -> Option<Slot> {
-        if fd >= self.select_capacity && fd < MAX_FDS {
-            self.select_capacity = (fd + 1).next_power_of_two();
+    fn copy_with(&self, cloexec: CloseOnExec) -> Self {
+        Self {
+            open: self.open.clone(),
+            proc: self.proc.clone(),
+            cloexec,
         }
-        let old = self.slots.insert(fd, slot);
-        if old.is_none() {
-            self.free.reserve(fd);
-        }
-        old
-    }
-    pub(super) fn remove(&mut self, fd: &u32) -> Option<Slot> {
-        let old = self.slots.remove(fd);
-        if old.is_some() {
-            self.free.release(*fd);
-        }
-        old
-    }
-    fn clear(&mut self) {
-        self.slots.clear();
-        self.free.clear();
     }
 }
 /// Actual membership, not a snapshot. Every slot retains its complete OFD.
@@ -238,10 +212,7 @@ impl TaskFiles {
         }
         let removed = {
             let mut entries = files.entries.lock().unwrap();
-            let removed = std::mem::take(&mut entries.slots);
-            for fd in removed.keys() {
-                entries.free.release(*fd);
-            }
+            let removed = entries.drain();
             if !removed.is_empty() {
                 files.revision.fetch_add(1, Ordering::Relaxed);
             }
@@ -259,102 +230,67 @@ impl TaskFiles {
         Some(FileTableRetirement { last_owner: true })
     }
 }
-/// An unpublished numeric slot. Rollback releases only this reservation.
-pub(super) struct ReservedFd {
+/// The move-only ticket travels with the original files_struct, even when
+/// the operation resumes on a different worker after a fault.
+pub(super) struct Reserved<const N: usize> {
     files: SharedFiles,
-    fd: u32,
-    pending: bool,
+    ticket: Option<trames_kernel_files::Reservation<N>>,
+}
+pub(super) type ReservedFd = Reserved<1>;
+pub(super) type ReservedPair = Reserved<2>;
+impl<const N: usize> Reserved<N> {
+    pub(super) fn numbers(&self) -> [u32; N] {
+        self.ticket.as_ref().unwrap().numbers()
+    }
+    fn commit(mut self, slots: [Slot; N]) -> Result<[u32; N]> {
+        let mut entries = self.files.0.entries.lock().unwrap();
+        if self.files.closed() {
+            return Err(Errno(9));
+        }
+        let numbers = entries.publish(self.ticket.take().unwrap(), slots);
+        self.files.changed(&mut entries);
+        Ok(numbers)
+    }
+}
+impl<const N: usize> Drop for Reserved<N> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.files.0.entries.lock().unwrap().cancel(ticket);
+        }
+    }
+}
+impl Slot {
+    fn prepared(descriptor: Descriptor) -> Self {
+        let OpenHandle::Shared(open) = descriptor.open else {
+            unreachable!("worker publication requires a complete shared description")
+        };
+        Self {
+            open: SlotOpen::Shared(open),
+            proc: None,
+            cloexec: descriptor.cloexec,
+        }
+    }
 }
 impl ReservedFd {
     pub(super) fn number(&self) -> u32 {
-        self.fd
+        self.numbers()[0]
     }
     pub(super) fn publish(
-        mut self,
+        self,
         descriptor: Descriptor,
         owner: Option<&DescriptorTable>,
     ) -> Result<u32> {
-        let mut entries = self.files.0.entries.lock().unwrap();
-        if self.files.closed() {
-            return Err(Errno(9));
-        }
-        assert!(entries.reserved.remove(&self.fd));
-        if let Some(owner) = owner {
-            assert!(owner.install(self.fd, descriptor, &mut entries).is_none());
+        let slot = if owner.is_some() {
+            Slot::from_descriptor(&descriptor)
         } else {
-            let OpenHandle::Shared(open) = descriptor.open else {
-                unreachable!("worker open admits only complete shared descriptions")
-            };
-            assert!(entries
-                .insert(
-                    self.fd,
-                    Slot {
-                        open: SlotOpen::Shared(open),
-                        proc: None,
-                        cloexec: descriptor.cloexec
-                    }
-                )
-                .is_none());
-            self.files.changed(&mut entries);
-        }
-        self.pending = false;
-        Ok(self.fd)
+            Slot::prepared(descriptor)
+        };
+        self.commit([slot]).map(|[fd]| fd)
     }
-}
-impl Drop for ReservedFd {
-    fn drop(&mut self) {
-        if self.pending {
-            let mut entries = self.files.0.entries.lock().unwrap();
-            assert!(entries.reserved.remove(&self.fd));
-            entries.free.release(self.fd);
-        }
-    }
-}
-pub(super) struct ReservedPair {
-    files: SharedFiles,
-    fds: [u32; 2],
-    pending: bool,
 }
 impl ReservedPair {
-    pub(super) fn numbers(&self) -> [u32; 2] {
-        self.fds
-    }
-    pub(super) fn publish(mut self, descriptions: [Descriptor; 2]) -> Result<[u32; 2]> {
-        let mut entries = self.files.0.entries.lock().unwrap();
-        if self.files.closed() {
-            return Err(Errno(9));
-        }
-        for (fd, descriptor) in self.fds.into_iter().zip(descriptions) {
-            let OpenHandle::Shared(open) = descriptor.open else {
-                unreachable!("pipe descriptions are shared")
-            };
-            let reserved = entries.reserved.remove(&fd);
-            debug_assert!(reserved);
-            let previous = entries.insert(
-                fd,
-                Slot {
-                    open: SlotOpen::Shared(open),
-                    proc: None,
-                    cloexec: descriptor.cloexec,
-                },
-            );
-            debug_assert!(previous.is_none());
-        }
-        self.files.changed(&mut entries);
-        self.pending = false;
-        Ok(self.fds)
-    }
-}
-impl Drop for ReservedPair {
-    fn drop(&mut self) {
-        if self.pending {
-            let mut entries = self.files.0.entries.lock().unwrap();
-            for fd in self.fds {
-                let reserved = entries.reserved.remove(&fd);
-                debug_assert!(reserved);
-                entries.free.release(fd);
-            }
-        }
+    pub(super) fn publish(self, descriptions: [Descriptor; 2]) -> Result<[u32; 2]> {
+        self.commit(descriptions.map(Slot::prepared))
     }
 }
 pub(super) enum PollOpen {
@@ -378,37 +314,64 @@ impl SharedFiles {
         // Keep the complete original OFD, including cold control bindings.
         // Source and destination may be the same table or be used reciprocally.
         slot.cloexec = true.into();
+        self.install_slot(slot)
+    }
+    pub(super) fn install_slot(&self, slot: Slot) -> Result<u32> {
         let mut entries = self.0.entries.lock().unwrap();
         if self.closed() {
             return Err(Errno(9));
         }
-        let new = entries
-            .available(0)
-            .filter(|&n| n < self.descriptor_limit())
+        let fd = entries
+            .available(0, self.descriptor_limit())
             .ok_or(Errno(24))?;
-        entries.insert(new, slot);
+        assert!(entries.insert(fd, slot).is_none());
         self.changed(&mut entries);
-        Ok(new)
+        Ok(fd)
+    }
+    /// Prepare owner metadata before locking. Unaccepted rights drop after
+    /// unlock, including when the original recipient has already exited.
+    pub(super) fn receive_slots(
+        &self,
+        opens: impl Iterator<Item = OpenHandle>,
+        capacity: usize,
+        cloexec: bool,
+    ) -> Vec<u32> {
+        let mut slots = opens
+            .take(capacity)
+            .map(|open| {
+                Slot::from_descriptor(&Descriptor {
+                    open,
+                    cloexec: cloexec.into(),
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        if slots.len() == 0 {
+            return Vec::new();
+        }
+        let mut entries = self.0.entries.lock().unwrap();
+        if self.closed() {
+            return Vec::new();
+        }
+        let fds = entries.receive(&mut slots, self.descriptor_limit());
+        if !fds.is_empty() {
+            self.changed(&mut entries);
+        }
+        drop(entries);
+        fds
     }
     /// Buffer-owned Android FDA cleanup must not consume a reused descriptor.
     pub(crate) fn close_if_slot(&self, fd: u32, identity: &CloseOnExec, owner: u32) {
         let retired = {
             let mut entries = self.0.entries.lock().unwrap();
-            let same = entries
-                .get(&fd)
-                .is_some_and(|s| s.cloexec.same_slot(identity));
-            if !same {
+            let Some(retired) = entries.remove_same(fd, identity) else {
                 return;
-            }
-            let retired = entries.remove(&fd);
+            };
             self.changed(&mut entries);
             retired
         };
-        if let Some(retired) = retired {
-            retired.flush_implicit(owner);
-            retired.release_record_locks(owner);
-            drop(retired);
-        }
+        retired.flush_implicit(owner);
+        retired.release_record_locks(owner);
     }
     /// Retain the complete original OFD for an observation, including control
     /// descriptions whose byte operations have a separate implementation.
@@ -561,45 +524,25 @@ impl SharedFiles {
         tcp.lease = Some(tcp.tcp.retain().ok()?);
         Some(tcp)
     }
-    pub(super) fn reserve_pair(&self) -> Result<ReservedPair> {
+    fn reserve_slots<const N: usize>(&self) -> Result<Reserved<N>> {
         let mut entries = self.0.entries.lock().unwrap();
         if self.closed() {
             return Err(Errno(9));
         }
-        let free = entries.free.first(2);
-        let fds: [u32; 2] = free.try_into().map_err(|_| Errno(24))?;
-        if fds[1] >= self.descriptor_limit() {
-            return Err(Errno(24));
-        }
-        for fd in fds {
-            entries.free.reserve(fd);
-            entries.reserved.insert(fd);
-        }
-        Ok(ReservedPair {
+        let ticket = entries.reserve(self.descriptor_limit()).map_err(Errno)?;
+        Ok(Reserved {
             files: self.clone(),
-            fds,
-            pending: true,
+            ticket: Some(ticket),
         })
+    }
+    pub(super) fn reserve_pair(&self) -> Result<ReservedPair> {
+        self.reserve_slots()
     }
     pub(super) fn reserve(&self) -> Result<ReservedFd> {
-        let mut entries = self.0.entries.lock().unwrap();
-        if self.closed() {
-            return Err(Errno(9));
-        }
-        let fd = entries
-            .available(0)
-            .filter(|&fd| fd < self.descriptor_limit())
-            .ok_or(Errno(24))?;
-        entries.free.reserve(fd);
-        entries.reserved.insert(fd);
-        Ok(ReservedFd {
-            files: self.clone(),
-            fd,
-            pending: true,
-        })
+        self.reserve_slots()
     }
     pub(super) fn select_capacity(&self) -> u32 {
-        self.0.entries.lock().unwrap().select_capacity.max(64)
+        self.0.entries.lock().unwrap().select_capacity()
     }
     pub fn limit_handle(&self) -> super::DescriptorLimit {
         super::DescriptorLimit(self.1.clone())
@@ -623,17 +566,20 @@ pub struct SharedFd {
 pub struct FifoOpen {
     files: SharedFiles,
     fd: u32,
+    identity: CloseOnExec,
     open: Arc<SharedOpenDescription>,
     complete: bool,
 }
 impl SharedFiles {
     pub fn pending_fifo_open(&self, fd: u32) -> Option<FifoOpen> {
-        let open = {
+        let (open, identity) = {
             let entries = self.0.entries.lock().unwrap();
-            let SlotOpen::Shared(open) = &entries.get(&fd)?.open else {
-                return None;
+            let slot = entries.get(&fd)?;
+            let open = match &slot.open {
+                SlotOpen::Shared(open) => open.clone(),
+                SlotOpen::Owner(..) => slot.proc.as_ref()?.open.upgrade()?,
             };
-            open.clone()
+            (open, slot.cloexec.clone())
         };
         if !open.pipe.as_ref()?.has_waiter() {
             return None;
@@ -641,6 +587,7 @@ impl SharedFiles {
         Some(FifoOpen {
             files: self.clone(),
             fd,
+            identity,
             open,
             complete: false,
         })
@@ -657,13 +604,14 @@ impl FifoOpen {
             .subscribe(signal)
     }
     pub fn finish(&mut self) -> Option<Result<u32>> {
-        if !self.open.pipe.as_ref().unwrap().open_ready() {
+        let ready = self.open.pipe.as_ref().unwrap().open_ready();
+        let mut entries = self.files.0.entries.lock().unwrap();
+        let present = entries
+            .get(&self.fd)
+            .is_some_and(|slot| slot.cloexec.same_slot(&self.identity));
+        if present && !ready {
             return None;
         }
-        let mut entries = self.files.0.entries.lock().unwrap();
-        let present = entries.get(&self.fd).is_some_and(
-            |slot| matches!(&slot.open, SlotOpen::Shared(open) if Arc::ptr_eq(open, &self.open)),
-        );
         self.complete = true;
         if present {
             self.files.changed(&mut entries);
@@ -678,10 +626,9 @@ impl Drop for FifoOpen {
         }
         let removed = {
             let mut entries = self.files.0.entries.lock().unwrap();
-            if !entries.get(&self.fd).is_some_and(|slot| {
-                matches!(&slot.open, SlotOpen::Shared(open) if Arc::ptr_eq(open, &self.open))
-            }) { return; }
-            let removed = entries.remove(&self.fd);
+            let Some(removed) = entries.remove_same(self.fd, &self.identity) else {
+                return;
+            };
             self.files.changed(&mut entries);
             removed
         };
@@ -875,11 +822,7 @@ impl SharedFiles {
     }
     pub(super) fn cloexec_range(&self, first: u32, last: u32) -> Result<u64> {
         let entries = self.0.entries.lock().unwrap();
-        fd_status::mark_cloexec_range(
-            first,
-            last,
-            entries.iter().map(|(&fd, slot)| (fd, &slot.cloexec)),
-        )?;
+        entries.mark_exec(first, last).map_err(Errno)?;
         Ok(0)
     }
     pub(super) fn changed(&self, _entries: &mut MembershipEntries) {
@@ -912,27 +855,13 @@ impl SharedFiles {
         let Some(slot) = entries.get(&old) else {
             return Some(Err(Errno(9)));
         };
-        let open = match slot.shared_open()? {
-            Ok(open) => open.clone(),
-            Err(error) => return Some(Err(error)),
-        };
-        if min >= MAX_FDS {
-            return Some(Err(Errno(22)));
+        if let Err(error) = slot.shared_open()? {
+            return Some(Err(error));
         }
-        let Some(fd) = entries
-            .available(min)
-            .filter(|&fd| fd < self.descriptor_limit())
-        else {
-            return Some(Err(Errno(24)));
+        let fd = match entries.duplicate(old, min, self.descriptor_limit(), cloexec) {
+            Ok(fd) => fd,
+            Err(e) => return Some(Err(Errno(e))),
         };
-        entries.insert(
-            fd,
-            Slot {
-                open: SlotOpen::Shared(open),
-                proc: None,
-                cloexec: cloexec.into(),
-            },
-        );
         self.changed(&mut entries);
         Some(Ok(fd))
     }
@@ -954,26 +883,18 @@ impl SharedFiles {
             let Some(slot) = entries.get(&old) else {
                 return Some(Err(Errno(9)));
             };
-            let open = match slot.shared_open()? {
-                Ok(open) => open.clone(),
-                Err(error) => return Some(Err(error)),
-            };
-            if entries.reserved.contains(&new) {
-                return Some(Err(Errno(16))); // Linux dup/open reservation collision
+            if let Err(error) = slot.shared_open()? {
+                return Some(Err(error));
             }
             if let Some(target) = entries.get(&new) {
                 if let Err(error) = target.shared_open()? {
                     return Some(Err(error));
                 }
             }
-            let old = entries.insert(
-                new,
-                Slot {
-                    open: SlotOpen::Shared(open),
-                    proc: None,
-                    cloexec: (flags & O_CLOEXEC != 0).into(),
-                },
-            );
+            let old = match entries.duplicate_to(old, new, flags & O_CLOEXEC != 0) {
+                Ok(removed) => removed,
+                Err(e) => return Some(Err(Errno(e))),
+            };
             self.changed(&mut entries);
             old
         };
@@ -990,16 +911,9 @@ impl SharedFiles {
         let removed = {
             let mut entries = self.0.entries.lock().unwrap();
             if flags & 4 != 0 {
-                for (_, slot) in entries.range(first..=last) {
-                    slot.cloexec.set(true);
-                }
-                return Ok(());
+                return entries.mark_exec(first, last).map_err(Errno);
             }
-            let fds: Vec<_> = entries.range(first..=last).map(|(&fd, _)| fd).collect();
-            let removed: Vec<_> = fds
-                .into_iter()
-                .filter_map(|fd| entries.remove(&fd))
-                .collect();
+            let removed = entries.take_range(first, last);
             if !removed.is_empty() {
                 self.changed(&mut entries);
             }
@@ -1012,6 +926,20 @@ impl SharedFiles {
         // Complete controls and native callbacks release outside Files' mutex.
         drop(removed);
         Ok(())
+    }
+    pub(super) fn close_exec(&self, owner: u32) {
+        let removed = {
+            let mut entries = self.0.entries.lock().unwrap();
+            let removed = entries.take_exec();
+            if !removed.is_empty() {
+                self.changed(&mut entries);
+            }
+            removed
+        };
+        for slot in removed {
+            slot.flush_implicit(owner);
+            slot.release_record_locks(owner);
+        }
     }
     pub fn close(&self, fd: u32, lock_owner: u32) -> Option<Result<()>> {
         self.close_slot(fd, lock_owner)
@@ -1167,36 +1095,20 @@ impl DescriptorTable {
     pub(super) fn bind_limit(&mut self, limit: Arc<std::sync::atomic::AtomicU32>) {
         self.1 .1 = limit;
     }
+    #[cfg(test)]
     pub(super) fn available(&self, min: u32) -> Option<u32> {
         self.1
              .0
             .entries
             .lock()
             .unwrap()
-            .available(min)
-            .filter(|&fd| fd < self.1.descriptor_limit())
-    }
-    pub(super) fn available_fds(&self, count: usize) -> Vec<u32> {
-        self.1
-             .0
-            .entries
-            .lock()
-            .unwrap()
-            .free
-            .first(count)
-            .into_iter()
-            .take_while(|&fd| fd < self.1.descriptor_limit())
-            .collect()
+            .available(min, self.1.descriptor_limit())
     }
     #[cfg(test)]
     pub(super) fn set_test_capacity(&self, limit: u32) {
         let mut entries = self.1 .0.entries.lock().unwrap();
-        let mut free = crate::fd_allocator::FreeFds::new(limit);
-        for &fd in entries.keys() {
-            assert!(fd < limit);
-            free.reserve(fd);
-        }
-        entries.free = free;
+        assert!(entries.keys().all(|&fd| fd < limit));
+        entries.set_ceiling(limit);
     }
     pub(super) fn set_limit(&self, limit: u32) {
         self.1 .1.store(limit, Ordering::Relaxed);
@@ -1316,17 +1228,12 @@ impl DescriptorTable {
     }
     pub(super) fn duplicate(&mut self, old: u32, min: u32, cloexec: bool) -> Result<u32> {
         let mut entries = self.1 .0.entries.lock().unwrap();
-        let mut descriptor = self.descriptor(entries.get(&old).ok_or(Errno(9))?);
-        descriptor.ready()?;
-        if min >= MAX_FDS {
-            return Err(Errno(22));
-        }
+        self.descriptor(entries.get(&old).ok_or(Errno(9))?)
+            .ready()?;
         let fd = entries
-            .available(min)
-            .filter(|&fd| fd < self.1.descriptor_limit())
-            .ok_or(Errno(24))?;
-        descriptor.cloexec = cloexec.into();
-        assert!(self.install(fd, descriptor, &mut entries).is_none());
+            .duplicate(old, min, self.1.descriptor_limit(), cloexec)
+            .map_err(Errno)?;
+        self.1.changed(&mut entries);
         Ok(fd)
     }
     /// Publish the replacement in one table transaction, then return the old
@@ -1344,28 +1251,29 @@ impl DescriptorTable {
             return Err(Errno(9));
         }
         let mut entries = self.1 .0.entries.lock().unwrap();
-        let mut descriptor = self.descriptor(entries.get(&old).ok_or(Errno(9))?);
-        descriptor.ready()?;
-        if entries.reserved.contains(&new) {
-            return Err(Errno(16));
-        }
+        self.descriptor(entries.get(&old).ok_or(Errno(9))?)
+            .ready()?;
         if let Some(target) = entries.get(&new) {
             self.descriptor(target).ready()?;
         }
-        descriptor.cloexec = (flags & O_CLOEXEC != 0).into();
-        Ok(self.install(new, descriptor, &mut entries))
+        let removed = entries
+            .duplicate_to(old, new, flags & O_CLOEXEC != 0)
+            .map_err(Errno)?;
+        self.1.changed(&mut entries);
+        drop(entries);
+        Ok(removed.map(|s| self.descriptor(&s)))
     }
     pub(super) fn drain(&mut self) -> BTreeMap<u32, Descriptor> {
         let mut entries = self.1 .0.entries.lock().unwrap();
-        let descriptors = entries
-            .iter()
-            .map(|(&fd, slot)| (fd, self.descriptor(slot)))
-            .collect();
-        if !entries.is_empty() {
+        let removed = entries.drain();
+        if !removed.is_empty() {
             self.1.changed(&mut entries);
         }
-        entries.clear();
-        descriptors
+        drop(entries);
+        removed
+            .into_iter()
+            .map(|(fd, slot)| (fd, self.descriptor(&slot)))
+            .collect()
     }
 }
 impl Drop for DescriptorTable {
@@ -1397,33 +1305,13 @@ impl SharedFiles {
     }
     fn fork_with_revision(&self) -> (Self, FileTableOwner, u64) {
         let source = self.0.entries.lock().unwrap();
-        let mut free = source.free.clone();
-        for fd in &source.reserved {
-            free.release(*fd);
-        }
-        let slots = source
-            .iter()
-            .map(|(&fd, slot)| {
-                let mut copy = slot.clone();
-                copy.cloexec = slot.cloexec.fork();
-                (fd, copy)
-            })
-            .collect();
-        let select_capacity = source
-            .range(..MAX_FDS)
-            .next_back()
-            .map_or(0, |(&fd, _)| (fd + 1).next_power_of_two());
+        let entries = source.fork();
         let revision = self.0.revision.load(Ordering::Relaxed);
         drop(source);
         let files = Self(
             Arc::new(Membership {
                 local_ownership: self.0.local_ownership.clone(),
-                entries: Mutex::new(MembershipEntries {
-                    slots,
-                    select_capacity,
-                    free,
-                    reserved: Default::default(),
-                }),
+                entries: Mutex::new(entries),
                 revision: AtomicU64::new(0),
                 owners: AtomicUsize::new(1),
             }),
@@ -1452,6 +1340,63 @@ impl Clone for DescriptorTable {
 mod tests {
     use super::*;
     #[test]
+    fn late_fifo_completion_and_cancel_ignore_reused_numbers() {
+        for finish in [false, true] {
+            let mut v = Vfs::default();
+            v.mknod_at(AT_FDCWD, b"/fifo", 0o10600, 0).unwrap();
+            let fd = v.open_at(AT_FDCWD, b"/fifo", 0, 0).unwrap();
+            let mut wait = v.shared_files().pending_fifo_open(fd).unwrap();
+            assert!(wait.finish().is_none());
+            v.close_range(fd, fd, 0).unwrap();
+            assert_eq!(v.eventfd(7, 0), Ok(fd));
+            if finish {
+                assert_eq!(wait.finish(), Some(Err(Errno(9))));
+            }
+            drop(wait);
+            assert_eq!(v.read(fd, 8).unwrap(), 7u64.to_le_bytes());
+        }
+    }
+    #[test]
+    fn drain_keeps_unpublished_pair_out_of_the_allocator() {
+        let mut v = Vfs::default();
+        let factory = v.descriptor_factory();
+        let pair = factory.prepare_pipe(O_NONBLOCK).unwrap();
+        let [read, write] = pair.numbers();
+        v.close_all();
+        let other = factory.eventfd(7, 0).unwrap();
+        assert_eq!(v.dup(other, read, false), Ok(write + 1));
+        pair.publish().unwrap();
+        v.write(write, b"x").unwrap();
+        assert_eq!(v.read(read, 1).unwrap(), b"x");
+    }
+    #[test]
+    fn uring_install_cannot_overwrite_a_concurrent_open() {
+        let mut v = Vfs::default();
+        let factory = v.descriptor_factory();
+        let fd = v.eventfd(1, 0).unwrap();
+        let file = v.retain_uring_fd(fd).unwrap();
+        let mut other = None;
+        let installed = v
+            .with_uring_install(&file, |view, _| {
+                other = Some(factory.eventfd(7, 0)?);
+                view.eventfd(9, 0)
+            })
+            .unwrap();
+        let other = other.unwrap();
+        assert_ne!(installed, other);
+        assert_eq!(v.read(other, 8).unwrap(), 7u64.to_le_bytes());
+        assert_eq!(v.read(installed, 8).unwrap(), 9u64.to_le_bytes());
+    }
+    #[test]
+    fn late_rights_receipt_cannot_resurrect_a_retired_table() {
+        let mut sender = Vfs::default();
+        let fd = sender.eventfd(1, 0).unwrap();
+        let mut receiver = Vfs::default();
+        receiver.file_table_owner().retire(1).unwrap();
+        let rights = sender.send_rights(&[fd]).unwrap();
+        assert_eq!(receiver.receive_rights(rights, 1, false), (vec![], true));
+    }
+    #[test]
     fn source_fork_retains_control_identity_and_skips_unpublished_reservations() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<OpenHandle>();
@@ -1463,9 +1408,9 @@ mod tests {
         let control = v.descriptor(epoll).unwrap().open.downgrade();
         let files = v.shared_files();
         let reservation = files.reserve().unwrap();
-        let reserved = reservation.fd;
+        let reserved = reservation.number();
         let (copy, owner) = std::thread::spawn(move || files.fork()).join().unwrap();
-        assert_eq!(copy.reserve().unwrap().fd, reserved);
+        assert_eq!(copy.reserve().unwrap().number(), reserved);
         let mut child = Vfs {
             fds: DescriptorTable(RefCell::default(), copy.clone(), owner),
             ..Vfs::default()
@@ -1637,8 +1582,8 @@ mod tests {
         assert!(matches!(files.reserve_pair(), Err(Errno(9))));
         assert_eq!(reserved.publish(descriptor, None), Err(Errno(9)));
         assert_eq!(pair.publish([other.clone(), other]), Err(Errno(9)));
-        assert!(files.0.entries.lock().unwrap().reserved.is_empty());
-        assert!(files.0.entries.lock().unwrap().slots.is_empty());
+        assert_eq!(files.0.entries.lock().unwrap().pending(), 0);
+        assert!(files.0.entries.lock().unwrap().is_empty());
         let mut closed_view = v.clone_with_files(true);
         assert_eq!(
             closed_view.eventfd(0, 0),
@@ -1680,7 +1625,7 @@ mod tests {
         let fd = owner.open_at(AT_FDCWD, b"/file", 0, 0).unwrap();
         let files = owner.shared_files();
         let reservation = files.reserve().unwrap();
-        let reserved = reservation.fd;
+        let reserved = reservation.number();
         assert!(matches!(files.lookup(reserved), Some(Err(Errno(9)))));
         assert_eq!(files.duplicate_to(fd, reserved, 0, 1), Some(Err(Errno(16))));
         assert_eq!(files.close(reserved, 1), Some(Err(Errno(9))));
