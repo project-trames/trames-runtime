@@ -1,209 +1,160 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
-use std::{sync::Arc, time::Duration};
-fn fixture() -> (Arc<IoTask>, Children, IoRoutes, Faults) {
-    let task = Arc::new(IoTask::default());
-    let routes = IoRoutes::default();
-    routes.directory.publish(&task, 42, 42, 42, 0, 0);
-    task.bind_thread_addresses(&Arc::new(trames_execution::ThreadAddresses::default()));
-    (task, Children::default(), routes, Faults::new(0x2000))
+use alloc::vec::Vec;
+
+#[derive(Default)]
+struct Buffer {
+    attempted: usize,
+    wait: usize,
+    stores: Vec<(u64, Vec<u8>)>,
 }
-#[test]
-fn rusage_retains_original_cpu_snapshot_and_completed_prefix_across_page_wait() {
-    let (task, children, routes, mut memory) = fixture();
-    task.proc_view.account(Duration::new(2, 250_000_000), 0);
-    let mut call = Call::new(
-        165,
-        [0, 0x1ff8, 0, 0, 0, 0],
-        Instant::now(),
-        &task,
-        &children,
-        &routes,
-    )
-    .unwrap();
-    assert_eq!(call.check(&mut memory), None);
-    assert!(!call.ready());
-    assert_eq!(memory.memory.read_u64(0x1ff8).unwrap(), 2);
-    task.proc_view.account(Duration::new(9, 123), 1);
-    memory
-        .memory
-        .write_array(0x1ff8, 99u64.to_le_bytes())
-        .unwrap();
-    memory.wait.finish();
-    assert_eq!(call.check(&mut memory), Some(Ok(0)));
-    assert_eq!(memory.memory.read_u64(0x1ff8).unwrap(), 99);
-    assert_eq!(memory.memory.read_u64(0x2000).unwrap(), 250_000);
-    assert_eq!(call.check(&mut memory), Some(Ok(0)));
-}
-#[test]
-fn rusage_invalid_who_precedes_output_and_permanent_error_keeps_actual_prefix() {
-    let (task, children, routes, mut memory) = fixture();
-    assert_eq!(
-        Call::new(
-            165,
-            [99, 0x2000, 0, 0, 0, 0],
-            Instant::now(),
-            &task,
-            &children,
-            &routes
-        )
-        .err(),
-        Some(Errno(22))
-    );
-    task.proc_view.account(Duration::new(2, 250_000_000), 0);
-    let mut call = Call::new(
-        165,
-        [1, 0x1ff8, 0, 0, 0, 0],
-        Instant::now(),
-        &task,
-        &children,
-        &routes,
-    )
-    .unwrap();
-    assert_eq!(call.check(&mut memory), None);
-    memory
-        .memory
-        .unmap(0x2000, trames_memory::PAGE_SIZE)
-        .unwrap();
-    memory.wait.finish();
-    assert_eq!(call.check(&mut memory), Some(Err(Errno(14))));
-    assert_eq!(memory.memory.read_u64(0x1ff8).unwrap(), 2);
-}
-#[test]
-fn times_keeps_struct_snapshot_but_samples_return_clock_after_copy_completion() {
-    let (task, children, routes, mut memory) = fixture();
-    task.proc_view.account(Duration::from_millis(2500), 0);
-    let started = Instant::now() - Duration::from_secs(2);
-    let before = usage::ticks(started.elapsed());
-    let mut call = Call::new(
-        153,
-        [0x1ff8, 0, 0, 0, 0, 0],
-        started,
-        &task,
-        &children,
-        &routes,
-    )
-    .unwrap();
-    assert_eq!(call.check(&mut memory), None);
-    assert_eq!(memory.memory.read_u64(0x1ff8).unwrap(), 250);
-    task.proc_view.account(Duration::from_secs(9), 1);
-    memory
-        .memory
-        .write_array(0x1ff8, 99u64.to_le_bytes())
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(30));
-    memory.wait.finish();
-    let value = call.check(&mut memory).unwrap().unwrap();
-    assert!(value >= before + 2);
-    assert_eq!(call.check(&mut memory), Some(Ok(value)));
-    assert_eq!(memory.memory.read_u64(0x1ff8).unwrap(), 99);
-    assert_eq!(memory.memory.read_array::<24>(0x2000).unwrap(), [0; 24]);
-    let mut count = Call::new(153, [0; 6], started, &task, &children, &routes).unwrap();
-    assert!(count.check(&mut memory).unwrap().unwrap() >= value);
-}
-#[test]
-fn robust_list_copies_length_first_and_retains_original_head_after_state_change() {
-    let (task, children, routes, mut memory) = fixture();
-    let addresses = task.thread_addresses().unwrap();
-    addresses.set_robust(0x1234);
-    let mut call = Call::new(
-        100,
-        [0, 0x2000, 0x1100, 0, 0, 0],
-        Instant::now(),
-        &task,
-        &children,
-        &routes,
-    )
-    .unwrap();
-    assert_eq!(call.check(&mut memory), None);
-    assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 24);
-    addresses.set_robust(0x9999);
-    memory
-        .memory
-        .write_array(0x1100, 99u64.to_le_bytes())
-        .unwrap();
-    memory.wait.finish();
-    assert_eq!(call.check(&mut memory), Some(Ok(0)));
-    assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 99);
-    assert_eq!(memory.memory.read_u64(0x2000).unwrap(), 0x1234);
-}
-#[test]
-fn robust_length_failure_does_not_write_head_and_aliasing_preserves_native_store_order() {
-    let (task, children, routes, mut memory) = fixture();
-    task.thread_addresses().unwrap().set_robust(0x1234);
-    for direct in [false, true] {
-        memory
-            .memory
-            .write_array(0x1100, 99u64.to_le_bytes())
-            .unwrap();
-        let args = [0, 0x1100, 0x90000, 0, 0, 0];
-        let result = if direct {
-            routes.robust_list(&task, 100, args, &mut memory.memory)
-        } else {
-            Call::new(100, args, Instant::now(), &task, &children, &routes)
-                .unwrap()
-                .check(&mut memory.memory)
-                .unwrap()
-        };
-        assert_eq!(result, Err(Errno(14)));
-        assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 99);
-        let args = [0, 0x1100, 0x1100, 0, 0, 0];
-        let result = if direct {
-            routes.robust_list(&task, 100, args, &mut memory.memory)
-        } else {
-            Call::new(100, args, Instant::now(), &task, &children, &routes)
-                .unwrap()
-                .check(&mut memory.memory)
-                .unwrap()
-        };
-        assert_eq!(result, Ok(0));
-        assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 0x1234);
+impl UserMemory for Buffer {
+    type Fault = u64;
+    fn load(&mut self, _: u64, _: &mut [u8]) -> Result<(), Failure<u64>> {
+        panic!()
+    }
+    fn store(&mut self, at: u64, data: &[u8]) -> Result<(), Failure<u64>> {
+        self.attempted += 1;
+        if self.attempted == self.wait {
+            return Err(Failure::Page(at));
+        }
+        self.stores.push((at, data.to_vec()));
+        Ok(())
     }
 }
 #[test]
-fn robust_scalar_store_crossing_a_page_is_not_split_into_independent_stores() {
-    let (task, children, routes, mut memory) = fixture();
-    task.thread_addresses().unwrap().set_robust(0x1234);
-    memory.memory.write_array(0x1ffc, [0x77; 4]).unwrap();
-    memory
-        .memory
-        .write_array(0x1100, 99u64.to_le_bytes())
-        .unwrap();
-    let mut call = Call::new(
-        100,
-        [0, 0x1100, 0x1ffc, 0, 0, 0],
-        Instant::now(),
-        &task,
-        &children,
-        &routes,
+fn times_uses_original_ticks_and_samples_return_clock_exactly_once() {
+    let mut memory = Buffer {
+        wait: 2,
+        ..Buffer::default()
+    };
+    let mut query = Snapshot::new(
+        153,
+        [4090, 0, 0, 0, 0, 0],
+        |_| panic!(),
+        || (Duration::from_millis(199), Duration::from_millis(240)),
+        |_| panic!(),
     )
     .unwrap();
-    assert_eq!(call.check(&mut memory), None);
-    assert_eq!(memory.memory.read_array::<4>(0x1ffc).unwrap(), [0x77; 4]);
-    assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 99);
-    memory.wait.finish();
-    assert_eq!(call.check(&mut memory), Some(Ok(0)));
-    assert_eq!(memory.memory.read_u64(0x1ffc).unwrap(), 24);
-    assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 0x1234);
+    assert_eq!(
+        query.advance(&mut memory, || panic!()),
+        Err(Failure::Page(4096))
+    );
+    assert_eq!(
+        query.advance(&mut memory, || Duration::from_millis(311)),
+        Ok(31)
+    );
+    assert_eq!(query.advance(&mut memory, || panic!()), Ok(31));
+    let mut bytes = [0; 32];
+    bytes[0] = 19;
+    bytes[16] = 24;
+    assert_eq!(
+        memory.stores,
+        [(4090, bytes[..6].to_vec()), (4096, bytes[6..].to_vec())]
+    );
+    let mut query = Snapshot::new(153, [0; 6], |_| panic!(), || panic!(), |_| panic!()).unwrap();
+    assert_eq!(
+        query.advance(&mut memory, || Duration::from_secs(5)),
+        Ok(500)
+    );
+    assert_eq!(memory.stores.len(), 2);
 }
 #[test]
-fn cancellation_releases_snapshot_and_never_repeats_completed_query_stores() {
-    let (task, children, routes, mut memory) = fixture();
-    task.thread_addresses().unwrap().set_robust(0x1234);
-    let mut call = Call::new(
+fn robust_scalar_preserves_length_across_fault_even_with_aliasing() {
+    let mut memory = Buffer {
+        wait: 2,
+        ..Buffer::default()
+    };
+    let mut q = Snapshot::new(
         100,
-        [0, 0x2000, 0x1100, 0, 0, 0],
-        Instant::now(),
-        &task,
-        &children,
-        &routes,
+        [9, 4094, 4094, 0, 0, 0],
+        |pid| {
+            assert_eq!(pid, 9);
+            Ok(123)
+        },
+        || panic!(),
+        |_| panic!(),
     )
     .unwrap();
-    assert_eq!(call.check(&mut memory), None);
-    call.cancel();
-    memory.wait.finish();
-    assert_eq!(call.check(&mut memory), Some(Err(Errno(4))));
-    assert_eq!(memory.memory.read_u64(0x1100).unwrap(), 24);
-    assert_eq!(memory.memory.read_u64(0x2000).unwrap(), 0);
+    assert_eq!(
+        q.advance(&mut memory, || panic!()),
+        Err(Failure::Page(4094))
+    );
+    assert_eq!(q.advance(&mut memory, || panic!()), Ok(0));
+    assert_eq!(
+        memory.stores,
+        [
+            (4094, 24u64.to_le_bytes().to_vec()),
+            (4094, 123u64.to_le_bytes().to_vec())
+        ]
+    );
+}
+#[test]
+fn rusage_selects_before_copy_and_encodes_peak_in_kib() {
+    assert_eq!(
+        Snapshot::new(165, [3; 6], |_| panic!(), || panic!(), |_| panic!()).err(),
+        Some(22)
+    );
+    for (who, expected) in [
+        (u64::MAX, Scope::Children),
+        (0, Scope::Process),
+        (1, Scope::Thread),
+    ] {
+        let mut q = Snapshot::new(
+            165,
+            [who, 4095, 0, 0, 0, 0],
+            |_| panic!(),
+            || panic!(),
+            |scope| {
+                assert_eq!(scope, expected);
+                Usage {
+                    cpu: Duration::new(3, 42000),
+                    peak_bytes: 4095,
+                    ..Usage::default()
+                }
+            },
+        )
+        .unwrap();
+        let mut memory = Buffer {
+            wait: 2,
+            ..Buffer::default()
+        };
+        assert_eq!(
+            q.advance(&mut memory, || panic!()),
+            Err(Failure::Page(4096))
+        );
+        assert_eq!(q.advance(&mut memory, || panic!()), Ok(0));
+        let mut bytes = [0; 144];
+        bytes[0] = 3;
+        bytes[8] = 42;
+        bytes[32] = 3;
+        assert_eq!(
+            memory.stores,
+            [(4095, bytes[..1].to_vec()), (4096, bytes[1..].to_vec())]
+        );
+    }
+}
+
+#[test]
+fn cancelled_output_never_retries_and_late_cancel_keeps_a_completed_result() {
+    let mut memory = Buffer {
+        wait: 2,
+        ..Buffer::default()
+    };
+    let mut query = Snapshot::robust(8192, 4096, 123);
+    assert_eq!(
+        query.advance(&mut memory, || panic!()),
+        Err(Failure::Page(8192))
+    );
+    query.cancel();
+    assert_eq!(
+        query.advance(&mut memory, || panic!()),
+        Err(Failure::Error(4))
+    );
+    assert_eq!(memory.stores.len(), 1);
+    let mut complete = Snapshot::robust(8192, 4096, 456);
+    assert_eq!(complete.advance(&mut memory, || panic!()), Ok(0));
+    complete.cancel();
+    assert_eq!(complete.advance(&mut memory, || panic!()), Ok(0));
+    assert_eq!(memory.stores.len(), 3);
 }

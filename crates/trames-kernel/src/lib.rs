@@ -15,12 +15,14 @@ pub mod lifecycle;
 pub mod limits;
 pub mod placement;
 pub mod preemption;
+pub mod query;
 pub mod rseq;
 pub mod scheduling;
 pub mod signal;
 pub mod sync;
 pub mod task;
 pub mod timers;
+pub mod usage;
 pub mod user_access;
 
 #[cfg(not(feature = "guest-amd64"))]
@@ -38,13 +40,9 @@ pub mod perf;
 #[cfg(feature = "hosted")]
 pub mod power;
 #[cfg(feature = "hosted")]
-pub mod query;
-#[cfg(feature = "hosted")]
 pub mod task_control;
 #[cfg(feature = "hosted")]
 pub mod task_parent;
-#[cfg(feature = "hosted")]
-pub mod usage;
 #[cfg(feature = "hosted")]
 mod user_copy;
 #[cfg(feature = "hosted")]

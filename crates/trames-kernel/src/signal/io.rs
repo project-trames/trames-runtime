@@ -1228,11 +1228,8 @@ impl IoRoutes {
             caller.thread_addresses().ok_or(Errno(3))?.set_robust(a[0]);
         } else {
             let head = self.robust_head(caller, a[0] as u32)?;
-            memory
-                .write_array(a[2], 24u64.to_le_bytes())
-                .map_err(|_| Errno(14))?;
-            memory
-                .write_array(a[1], head.to_le_bytes())
+            crate::query::Snapshot::robust(a[1], a[2], head)
+                .advance(&mut crate::user_access::View(memory), || unreachable!())
                 .map_err(|_| Errno(14))?;
         }
         Ok(0)

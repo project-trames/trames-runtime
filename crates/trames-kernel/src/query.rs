@@ -1,88 +1,144 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original metadata snapshots; only their user copies can wait or resume.
+//! Original metadata snapshots. A page wait keeps the original values
+//! and the output cursor. Only times() samples a clock on completion.
 use crate::{
-    children::Children,
-    signal::{IoRoutes, IoTask},
-    usage,
+    usage::{self, Scope, Usage},
+    user_access::{Cursor, Failure, UserMemory},
 };
-use std::time::Instant;
-use trames_memory::{CopiedOutput, CpuMemory, MemoryError, PageFault};
-use trames_vfs::Errno;
-#[cfg(test)]
-mod tests;
+use core::time::Duration;
+#[cfg(feature = "hosted")]
+mod hosted;
+#[cfg(feature = "hosted")]
+pub use hosted::Call;
+
 pub fn entry(number: u32) -> bool {
     matches!(number, 100 | 153 | 165)
 }
-pub struct Call {
-    output: CopiedOutput,
-    times: Option<Instant>,
-    fault: Option<PageFault>,
-    result: Option<Result<u64, Errno>>,
+
+enum Output {
+    Robust {
+        length: u64,
+        pointer: u64,
+        head: u64,
+        stored_length: bool,
+    },
+    Times {
+        address: u64,
+        bytes: [u8; 32],
+    },
+    Usage {
+        address: u64,
+        cpu: Duration,
+        peak_bytes: usize,
+    },
+    Done(Result<u64, u32>),
 }
-impl Call {
+
+pub struct Snapshot {
+    output: Output,
+    cursor: Cursor,
+}
+
+impl Snapshot {
+    /// Only invoke the selected provider. A null times buffer skips the
+    /// process snapshot entirely. Invalid rusage scopes precede user access.
     pub fn new(
         number: u32,
         args: [u64; 6],
-        started: Instant,
-        task: &IoTask,
-        children: &Children,
-        routes: &IoRoutes,
-    ) -> Result<Self, Errno> {
-        let mut output = CopiedOutput::default();
-        match number {
-            100 => {
-                let head = routes.robust_head(task, args[0] as u32)?;
-                output.push_scalar(args[2], &24u64.to_le_bytes());
-                output.push_scalar(args[1], &head.to_le_bytes());
-            }
-            153 => {
-                if args[0] != 0 {
-                    output.push_slice(args[0], &usage::times_bytes(task, children));
+        head: impl FnOnce(u32) -> Result<u64, u32>,
+        times: impl FnOnce() -> (Duration, Duration),
+        usage: impl FnOnce(Scope) -> Usage,
+    ) -> Result<Self, u32> {
+        let output = match number {
+            100 => return Ok(Self::robust(args[1], args[2], head(args[0] as u32)?)),
+            153 => Output::Times {
+                address: args[0],
+                bytes: if args[0] != 0 {
+                    let (own, children) = times();
+                    usage::times_bytes(own, children)
+                } else {
+                    [0; 32]
+                },
+            },
+            165 => {
+                let value = usage(Scope::parse(args[0] as i32)?);
+                Output::Usage {
+                    address: args[1],
+                    cpu: value.cpu,
+                    peak_bytes: value.peak_bytes,
                 }
             }
-            165 => output.push_slice(
-                args[1],
-                &usage::observe(task, children, args[0] as u32 as i32)?.encode(),
-            ),
-            _ => return Err(Errno(38)),
-        }
+            _ => return Err(38),
+        };
         Ok(Self {
             output,
-            times: (number == 153).then_some(started),
-            fault: None,
-            result: None,
+            cursor: Cursor::default(),
         })
     }
-    pub fn ready(&self) -> bool {
-        self.fault.as_ref().is_none_or(|fault| fault.wait.ready())
-    }
-    pub fn fault(&self) -> Option<PageFault> {
-        self.fault.clone()
+    pub(crate) fn robust(pointer: u64, length: u64, head: u64) -> Self {
+        Self {
+            output: Output::Robust {
+                pointer,
+                length,
+                head,
+                stored_length: false,
+            },
+            cursor: Cursor::default(),
+        }
     }
     pub fn cancel(&mut self) {
-        let _ = self.complete(Err(Errno(4)));
-    }
-    fn complete(&mut self, value: Result<u64, Errno>) -> Option<Result<u64, Errno>> {
-        self.output = Default::default();
-        self.times = None;
-        self.fault = None;
-        self.result = Some(value);
-        Some(value)
-    }
-    pub fn check(&mut self, memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
-        if let Some(value) = self.result {
-            return Some(value);
+        if !matches!(self.output, Output::Done(_)) {
+            self.output = Output::Done(Err(4));
         }
-        self.fault = None;
-        match self.output.progress(memory) {
-            Ok(()) => self.complete(Ok(self
-                .times
-                .map_or(0, |started| usage::ticks(started.elapsed())))),
-            Err(MemoryError::Pending(fault)) => {
-                self.fault = Some(fault);
-                None
+    }
+    pub fn advance<M: UserMemory>(
+        &mut self,
+        memory: &mut M,
+        elapsed: impl FnOnce() -> Duration,
+    ) -> Result<u64, Failure<M::Fault>> {
+        let result = self.progress(memory, elapsed);
+        match &result {
+            Ok(value) => self.output = Output::Done(Ok(*value)),
+            Err(Failure::Error(n)) => self.output = Output::Done(Err(*n)),
+            Err(Failure::Page(_)) => {}
+        }
+        result
+    }
+    fn progress<M: UserMemory>(
+        &mut self,
+        memory: &mut M,
+        elapsed: impl FnOnce() -> Duration,
+    ) -> Result<u64, Failure<M::Fault>> {
+        match &mut self.output {
+            Output::Robust {
+                length,
+                pointer,
+                head,
+                stored_length,
+            } => {
+                if !*stored_length {
+                    memory.store(*length, &24u64.to_le_bytes())?;
+                    *stored_length = true;
+                }
+                memory.store(*pointer, &head.to_le_bytes())?;
             }
-            Err(_) => self.complete(Err(Errno(14))),
+            Output::Times { address, bytes } => {
+                if *address != 0 {
+                    self.cursor.store(memory, *address, bytes)?;
+                }
+                return Ok(usage::ticks(elapsed()));
+            }
+            Output::Usage {
+                address,
+                cpu,
+                peak_bytes,
+            } => self
+                .cursor
+                .store(memory, *address, &usage::rusage_bytes(*cpu, *peak_bytes))?,
+            Output::Done(result) => return result.map_err(Failure::Error),
         }
+        Ok(0)
     }
 }
+#[cfg(test)]
+mod tests;
