@@ -85,6 +85,42 @@ impl crate::lifecycle::family::Job for Binding {
         self.namespace.id()
     }
 }
+impl crate::lifecycle::family::Membership for Binding {
+    type Control = Arc<Group>;
+    fn control(&self) -> Self::Control {
+        self.control.clone()
+    }
+    fn namespace_init(&self) -> u32 {
+        self.namespace.init()
+    }
+    fn nested(&self) -> bool {
+        self.namespace.is_nested()
+    }
+    fn terminate_namespace(&self) {
+        self.namespace.terminate();
+    }
+    fn contains(&self, other: &Self) -> bool {
+        self.namespace.contains(&other.namespace)
+    }
+    fn adopter(&self) -> Option<(u32, Self::Target)> {
+        self.control.survivor()
+    }
+}
+type Entry = crate::lifecycle::family::Entry<Family, Binding>;
+impl Binding {
+    fn attach(&self, parent: Option<&Entry>, adopter: Option<u32>) -> Vec<crate::children::Notice> {
+        self.control.bind_metadata(&self.child, self.id);
+        self.child.bind_usage(&self.control, &self.children);
+        self.child.attach_quiet(
+            parent.map(|p| &p.binding.children),
+            parent.map(|p| &p.binding.control),
+            self.id,
+            self.group,
+            &self.credentials,
+            adopter,
+        )
+    }
+}
 impl State {
     fn publish(&mut self, family: &Arc<Family>, mut binding: Binding) -> Publication {
         let group = binding.control.job_ids().0;
@@ -98,7 +134,7 @@ impl State {
         family.publish_id(id);
         let parent = self.entries.get(&family.parent()).map(|e| e.family.clone());
         let displaced = self.bind(family, binding);
-        let notices = self.attach(id, parent, None);
+        let notices = self.attach(id, parent);
         family.resources.metadata.store(metadata, Ordering::Relaxed);
         family
             .resources
@@ -107,45 +143,16 @@ impl State {
         family.resources.presence.store(presence, Ordering::Relaxed);
         Publication { notices, displaced }
     }
-    fn attach(
-        &mut self,
-        id: u32,
-        parent: Option<Arc<Family>>,
-        adopter: Option<u32>,
-    ) -> Vec<crate::children::Notice> {
-        let family = self.entries[&id].family.clone();
-        self.link(id, parent.as_ref());
-        let resources = parent
-            .as_ref()
-            .and_then(|p| self.original(p))
-            .map(|e| (e.binding.children.clone(), e.binding.control.clone()));
-        let entry = self.entries.get_mut(&id).unwrap();
-        family.attach_parent(parent.as_ref().map_or(0, |p| p.id()));
-        entry
+    fn attach(&mut self, id: u32, parent: Option<Arc<Family>>) -> Vec<crate::children::Notice> {
+        self.attach_parent(id, parent.as_ref());
+        self.entries[&id]
             .binding
-            .control
-            .bind_metadata(&entry.binding.child, id);
-        entry
-            .binding
-            .child
-            .bind_usage(&entry.binding.control, &entry.binding.children);
-        entry.binding.child.attach_quiet(
-            resources.as_ref().map(|r| &r.0),
-            resources.as_ref().map(|r| &r.1),
-            id,
-            entry.binding.group,
-            &entry.binding.credentials,
-            adopter,
-        )
+            .attach(parent.as_ref().and_then(|p| self.original(p)), None)
     }
 }
 #[derive(Default)]
 pub struct Families(Mutex<State>);
-pub struct Victim {
-    pub id: u32,
-    pub family: Arc<Family>,
-    pub control: Arc<Group>,
-}
+pub type Victim = crate::lifecycle::family::Victim<Family, Arc<Group>>;
 #[derive(Default)]
 pub struct Retirement {
     pub victims: Vec<Victim>,
@@ -213,7 +220,7 @@ impl Families {
                 .resources
                 .metadata
                 .store(group as u64, Ordering::Relaxed);
-            (state.attach(id, parent, None), result)
+            (state.attach(id, parent), result)
         };
         for notice in notices {
             notice.notify();
@@ -264,85 +271,33 @@ impl Families {
     /// The actual graph decides adoption and namespace victims. CPU/mm/native
     /// teardown belongs to the caller's lifecycle custody, not this graph.
     pub fn retire(&self, family: &Arc<Family>, parents: &Parents) -> Retirement {
-        let (retirement, notices, exits, orphaned) = {
-            let mut state = self.0.lock().unwrap();
-            let Some(entry) = state.original(family) else {
-                return Retirement::default();
-            };
-            if !family.live() {
-                return Retirement::default();
+        let mut notices = Vec::new();
+        let mut exits = Vec::new();
+        let departure = self.0.lock().unwrap().retire(family, |entry, reaper, tid| {
+            let child = &entry.binding;
+            notices.extend(child.attach(reaper, Some(tid)));
+            for task in child.control.tasks() {
+                parents.reparent(&task, tid);
             }
-            // Only an edge removed by this exit can newly orphan a group. Ordinary
-            // same-group fork/exit does not scan other processes or allocate a list.
-            let mut affected = Vec::new();
-            affected.extend(state.job_link(entry));
-            for child in entry.children.keys().filter_map(|id| state.entries.get(id)) {
-                if child.family.live() {
-                    affected.extend(state.job_link(child));
-                }
-            }
-            family.retire();
-            let namespace = entry.binding.namespace.clone();
-            let id = entry.binding.id;
-            if namespace.is_nested() && namespace.init() == id {
-                namespace.terminate();
-                let victims: Vec<_> = state
-                    .entries
-                    .values()
-                    .filter(|e| e.binding.id != id && namespace.contains(&e.binding.namespace))
-                    .map(|e| Victim {
-                        id: e.binding.id,
-                        family: e.family.clone(),
-                        control: e.binding.control.clone(),
-                    })
-                    .collect();
-                state.wait_for(family, victims.iter().map(|victim| &victim.family));
-                return Retirement { victims };
-            }
-            let reaper = state.reaper(family, namespace.id(), namespace.init());
-            let children = std::mem::take(&mut state.entries.get_mut(&id).unwrap().children);
-            let mut notices = Vec::new();
-            let mut exits = Vec::new();
-            let reaper_task = reaper
-                .as_ref()
-                .and_then(|f| state.original(f))
-                .and_then(|e| e.binding.control.survivor());
-            for (child_id, child) in children {
-                let Some(_) = child.upgrade().filter(|c| state.original(c).is_some()) else {
-                    continue;
-                };
-                notices.extend(state.attach(
-                    child_id,
-                    reaper.clone(),
-                    Some(reaper_task.as_ref().map_or(0, |r| r.0)),
+            if let Some((notice, signo, status)) = child.child.finish_quiet(
+                None,
+                reaper.map(|e| {
+                    (
+                        e.binding.control.auto_reap_children(),
+                        e.family.exec_generation(),
+                    )
+                }),
+                None,
+            ) {
+                exits.push((
+                    notice,
+                    signo,
+                    exit_info(child.id, child.credentials.read().uid, status),
                 ));
-                let child_entry = &state.entries[&child_id];
-                for task in child_entry.binding.control.tasks() {
-                    parents.reparent(&task, reaper_task.as_ref().map_or(0, |r| r.0));
-                }
-                if let Some((notice, signo, status)) = child_entry.binding.child.finish_quiet(
-                    None,
-                    reaper.as_ref().and_then(|f| state.original(f)).map(|e| {
-                        (
-                            e.binding.control.auto_reap_children(),
-                            e.family.exec_generation(),
-                        )
-                    }),
-                    None,
-                ) {
-                    exits.push((
-                        notice,
-                        signo,
-                        exit_info(child_id, child_entry.binding.credentials.read().uid, status),
-                    ));
-                }
             }
-            (
-                Retirement::default(),
-                notices,
-                exits,
-                state.orphan_targets(affected),
-            )
+        });
+        let Some(departure) = departure else {
+            return Retirement::default();
         };
         for notice in notices {
             notice.notify();
@@ -353,7 +308,7 @@ impl Families {
         // Both signals are process-directed. Queue HUP for every member before
         // continuing any of them, using the original task signal resources.
         for signal in [1, 18] {
-            for target in &orphaned {
+            for target in &departure.orphaned {
                 target.lifecycle_signal(
                     signal,
                     Info {
@@ -363,7 +318,9 @@ impl Families {
                 );
             }
         }
-        retirement
+        Retirement {
+            victims: departure.victims,
+        }
     }
     /// Complete the original group, deferring namespace init notification until
     /// its actual shutdown victims complete. Dependencies are original family

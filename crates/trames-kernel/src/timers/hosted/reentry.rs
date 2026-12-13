@@ -87,7 +87,7 @@ fn merged_thread_notification_commits_before_reentrant_disarm() {
             state.set(Arm::default()).unwrap();
         }
     }
-    let (timers, directory, task, _) = setup();
+    let (_, directory, task, _) = setup();
     let timer = Arc::new(Timer {
         clock: 1,
         cpu: None,

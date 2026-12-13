@@ -1487,24 +1487,69 @@ fn cpu_sleep_wake() -> Result<(), u32> {
 }
 
 fn process_completion() -> Result<(), u32> {
-    use trames_kernel::lifecycle::family::{Graph, Process};
-    let init = Arc::new(Process::new(1, ()));
+    use trames_kernel::lifecycle::family::{Entry, Graph, Job, Membership, Process};
+    struct Member(u32, core::cell::Cell<bool>);
+    impl Job for Member {
+        type Target = u32;
+        fn job_ids(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn survivor(&self) -> Option<u32> {
+            Some(self.0)
+        }
+        fn namespace_id(&self) -> u64 {
+            2
+        }
+    }
+    impl Membership for Member {
+        type Control = u32;
+        fn control(&self) -> u32 {
+            self.0
+        }
+        fn namespace_init(&self) -> u32 {
+            2
+        }
+        fn nested(&self) -> bool {
+            true
+        }
+        fn terminate_namespace(&self) {
+            self.1.set(true);
+        }
+        fn contains(&self, _: &Self) -> bool {
+            true
+        }
+        fn adopter(&self) -> Option<(u32, u32)> {
+            Some((self.0, self.0))
+        }
+    }
+    let init = Arc::new(Process::new(black_box(2), ()));
     let child = Arc::new(Process::new(7, ()));
     let mut graph = Graph::default();
-    drop(graph.bind(&init, ()));
-    drop(graph.bind(&child, ()));
-    init.retire();
-    graph.wait_for(&init, [&child]);
-    let finish = |_: &Graph<Process, ()>,
-                  entry: &trames_kernel::lifecycle::family::Entry<Process, ()>,
-                  status: i32| {
+    drop(graph.bind(&init, Member(2, Default::default())));
+    drop(graph.bind(&child, Member(7, Default::default())));
+    graph.attach_parent(7, Some(&init));
+    let exit = graph
+        .retire(&init, |_, _, _| unreachable!())
+        .ok_or(149u32)?;
+    if exit.victims.len() != 1
+        || !Arc::ptr_eq(&exit.victims[0].family, &child)
+        || !graph.original(&init).ok_or(150u32)?.binding.1.get()
+    {
+        return Err(151);
+    }
+    let finish = |_: &Graph<Process, Member>, entry: &Entry<Process, Member>, status: i32| {
         entry.family.publish_status(status);
     };
     graph.complete_ready(&init, black_box(17), finish);
     if init.live() || init.status().is_some() {
         return Err(147);
     }
-    child.retire();
+    graph
+        .retire(&child, |_, _, _| unreachable!())
+        .ok_or(152u32)?;
     graph.complete_ready(&child, 0, finish);
     if child.status() != Some(0) || init.status() != Some(17) || init.publish_status(19) {
         return Err(148);

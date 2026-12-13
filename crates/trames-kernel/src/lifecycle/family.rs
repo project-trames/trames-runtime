@@ -8,7 +8,9 @@ use alloc::{
     vec::Vec,
 };
 
+mod departure;
 mod process;
+pub use departure::{Departure, Membership, Victim};
 pub use process::Process;
 
 /// Return the displaced ownership to the graph owner. Release resources
