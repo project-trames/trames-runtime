@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "channel_protocol": 1,
+  "channel": "dev",
+  "product_revision": "53a74d5dd5300eff021fb89f73508b941bc89f6b",
+  "runtime_revision": "34bff2e0e60183937116be653f8a039dd5686dd8",
+  "dirty": false,
+  "built_utc": "2026-12-13T03:36:23.3961487Z"
+}
