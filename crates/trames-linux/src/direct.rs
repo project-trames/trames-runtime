@@ -44,6 +44,8 @@ mod mm_control;
 mod posix_queue;
 mod process_vm;
 mod semaphore;
+#[cfg(test)]
+mod test_memory;
 pub(crate) mod userfault;
 pub use message::RetainedMessage;
 pub(crate) mod namespace;
@@ -307,7 +309,15 @@ impl PendingIo {
         }
         Ok(interests)
     }
+    fn process_page(&self) -> bool {
+        self.process_vm
+            .as_ref()
+            .is_some_and(|copy| copy.waiting_for_page())
+    }
     pub fn notification_external(&self) -> bool {
+        if self.process_page() {
+            return true;
+        }
         // Native file jobs notify the existing source target directly. Joined
         // execution must park on that notification, rather than sleep/poll.
         self.binder
@@ -325,6 +335,9 @@ impl PendingIo {
     /// A FIFO rendezvous remains interruptible before descriptor publication,
     /// independently of submitted native file work and its copyout lifetime.
     pub fn interruptible_file_wait(&self) -> Option<bool> {
+        if self.process_page() {
+            return Some(false);
+        }
         if let Some(binder) = &self.binder {
             Some(binder.interruptible())
         } else if let Some(aio) = &self.aio {
@@ -336,6 +349,9 @@ impl PendingIo {
         }
     }
     pub fn external_wait(&self) -> bool {
+        if self.process_page() {
+            return true;
+        }
         if self
             .binder
             .as_ref()

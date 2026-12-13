@@ -17,6 +17,58 @@ pub struct Span {
     pub len: usize,
 }
 
+/// Owned caller-side bytes for a single remote request. No memory view or
+/// task lock is retained across page waits. A successful fragment is final.
+pub struct Buffer {
+    part: Span,
+    bytes: Vec<u8>,
+    copied: usize,
+}
+
+impl Buffer {
+    pub fn new(part: Span, bytes: Vec<u8>) -> Self {
+        assert!(bytes.len() <= part.len);
+        Self {
+            part,
+            bytes,
+            copied: 0,
+        }
+    }
+
+    pub fn part(&self) -> Span {
+        self.part
+    }
+
+    /// Only a permanent fault terminates the accepted prefix. A pending
+    /// page suspends before the failing fragment with its original bytes.
+    pub fn progress<F>(
+        &mut self,
+        mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), crate::user_access::Failure<F>>,
+    ) -> Result<usize, F> {
+        use crate::user_access::Failure;
+        while self.copied < self.bytes.len() {
+            let Some(at) = self.part.local.checked_add(self.copied as u64) else {
+                break;
+            };
+            let end = self
+                .bytes
+                .len()
+                .min(self.copied + (PAGE_SIZE - at % PAGE_SIZE) as usize);
+            match copy(at, &mut self.bytes[self.copied..end]) {
+                Ok(()) => self.copied = end,
+                Err(Failure::Page(fault)) => return Err(fault),
+                Err(Failure::Error(_)) => break,
+            }
+        }
+        Ok(self.copied)
+    }
+
+    pub fn into_prefix(mut self) -> Vec<u8> {
+        self.bytes.truncate(self.copied);
+        self.bytes
+    }
+}
+
 struct Cursor {
     vectors: alloc::vec::IntoIter<(u64, u64)>,
     offset: u64,
@@ -199,6 +251,38 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_dependent_buffers_only_retry_the_unaccepted_fragment() {
+        use crate::user_access::Failure;
+        let mut buffer = Buffer::new(
+            Span {
+                local: 0xffe,
+                remote: 0,
+                len: 6,
+            },
+            alloc::vec![0;6],
+        );
+        assert_eq!(
+            buffer.progress(|at, b| {
+                if at == 0x1000 {
+                    return Err(Failure::Page(9));
+                }
+                b.fill(3);
+                Ok(())
+            }),
+            Err(9)
+        );
+        assert_eq!(
+            buffer.progress::<()>(|at, b| {
+                assert_eq!(at, 0x1000);
+                b.fill(4);
+                Ok(())
+            }),
+            Ok(6)
+        );
+        assert_eq!(buffer.into_prefix(), [3, 3, 4, 4, 4, 4]);
+    }
 
     #[test]
     fn split_pages_and_remote_windows_share_partial_progress() {

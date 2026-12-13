@@ -1,38 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::process_memory::{copy_local, import};
-use trames_kernel::process_vm::{Span, Transfer};
-use trames_memory::{TransferError, TransferRequest, TransferTarget, PAGE_SIZE, TRANSFER_WINDOW};
+use trames_kernel::{
+    process_vm::{Buffer, Span, Transfer},
+    user_access::Failure,
+};
+use trames_memory::{TransferError, TransferRequest, TransferTarget, TRANSFER_WINDOW};
 
 pub(super) struct Copy {
     target: TransferTarget,
     transfer: Transfer,
-    inflight: Option<(Arc<TransferRequest>, Span)>,
+    stage: Stage,
+    page: Option<Arc<trames_memory::PageWait>>,
 }
 
-fn local_bytes(address: u64, data: &mut [u8], memory: &mut impl CpuMemory, write: bool) -> usize {
-    let mut done = 0;
-    while done < data.len() {
-        let Some(address) = address.checked_add(done as u64) else {
-            break;
-        };
-        let end = data
-            .len()
-            .min(done + (PAGE_SIZE - address % PAGE_SIZE) as usize);
-        let result = if write {
-            memory.write(address, &data[done..end])
-        } else {
-            memory.read(address, &mut data[done..end])
-        };
-        if result.is_err() {
-            break;
-        }
-        done = end;
-    }
-    done
+enum Stage {
+    Ready,
+    Remote(Arc<TransferRequest>, Span),
+    Input(Buffer),
+    Output(Buffer),
 }
 
 impl Copy {
+    pub(super) fn waiting_for_page(&self) -> bool {
+        self.page.is_some()
+    }
+
     fn step(
         &mut self,
         memory: &mut impl CpuMemory,
@@ -40,56 +33,97 @@ impl Copy {
     ) -> Result<Option<u64>, Errno> {
         let write = self.transfer.write();
         let word = self.transfer.word();
-        if let Some((request, part)) = &self.inflight {
-            let Some(result) = request.take() else {
-                return Ok(None);
-            };
-            let mut bytes = result.map_err(|e| match e {
-                TransferError::Fault if word => Errno(5),
-                other => errno(other),
-            })?;
-            if word {
-                let result = self.transfer.accept(*part, bytes.len())?;
-                if !write {
-                    memory.write(part.local, &bytes).map_err(|_| Errno(14))?;
+        loop {
+            match &mut self.stage {
+                Stage::Remote(request, part) => {
+                    let Some(result) = request.take() else {
+                        return Ok(None);
+                    };
+                    let bytes = result.map_err(|e| match e {
+                        TransferError::Fault if word => Errno(5),
+                        other => errno(other),
+                    })?;
+                    if word && bytes.len() != 8 {
+                        return Err(Errno(5));
+                    }
+                    if !write {
+                        self.stage = Stage::Output(Buffer::new(*part, bytes));
+                        continue;
+                    }
+                    if let Some(result) = self.transfer.accept(*part, bytes.len())? {
+                        return Ok(Some(result));
+                    }
+                    self.stage = Stage::Ready;
                 }
-                return Ok(result);
-            }
-            let count = if write {
-                bytes.len()
-            } else {
-                local_bytes(part.local, &mut bytes, memory, true)
-            };
-            if let Some(result) = self.transfer.accept(*part, count)? {
-                return Ok(Some(result));
-            }
-            self.inflight = None;
-        }
-        let Some(part) = self.transfer.span(TRANSFER_WINDOW, false)? else {
-            return Ok(Some(self.transfer.copied()));
-        };
-        let request = if word {
-            let data = if write {
-                part.local.to_le_bytes()
-            } else {
-                [0; 8]
-            };
-            self.target
-                .submit_ptrace(part.remote, write, data, signal.clone())
-        } else {
-            let mut data = vec![0; part.len];
-            if write {
-                let n = local_bytes(part.local, &mut data, memory, false);
-                if n == 0 {
-                    return Err(Errno(14));
+                Stage::Input(buffer) | Stage::Output(buffer) => {
+                    let result = buffer.progress(|at, bytes| {
+                        let result = if write {
+                            memory.read(at, bytes)
+                        } else {
+                            memory.write(at, bytes)
+                        };
+                        result.map_err(|error| match error {
+                            trames_memory::MemoryError::Pending(fault) => Failure::Page(fault.wait),
+                            _ => Failure::Error(14),
+                        })
+                    });
+                    let count = match result {
+                        Ok(count) => count,
+                        Err(wait) => {
+                            self.page = Some(wait);
+                            return Ok(None);
+                        }
+                    };
+                    let part = buffer.part();
+                    if !write {
+                        if word && count != 8 {
+                            return Err(Errno(14));
+                        }
+                        if let Some(result) = self.transfer.accept(part, count)? {
+                            return Ok(Some(result));
+                        }
+                        self.stage = Stage::Ready;
+                        continue;
+                    }
+                    if count == 0 {
+                        return Err(Errno(14));
+                    }
+                    let Stage::Input(input) = core::mem::replace(&mut self.stage, Stage::Ready)
+                    else {
+                        unreachable!()
+                    };
+                    let request = self
+                        .target
+                        .submit(part.remote, true, input.into_prefix(), signal.clone())
+                        .map_err(errno)?;
+                    self.stage = Stage::Remote(request, part);
+                    return Ok(None);
                 }
-                data.truncate(n);
+                Stage::Ready => {
+                    let Some(part) = self.transfer.span(TRANSFER_WINDOW, false)? else {
+                        return Ok(Some(self.transfer.copied()));
+                    };
+                    let request = if word {
+                        let data = if write {
+                            part.local.to_le_bytes()
+                        } else {
+                            [0; 8]
+                        };
+                        self.target
+                            .submit_ptrace(part.remote, write, data, signal.clone())
+                    } else if write {
+                        self.stage = Stage::Input(Buffer::new(part, vec![0; part.len]));
+                        continue;
+                    } else {
+                        self.target
+                            .submit(part.remote, false, vec![0; part.len], signal.clone())
+                    }
+                    .map_err(errno)?;
+                    self.stage = Stage::Remote(request, part);
+                    return Ok(None);
+                }
             }
-            self.target.submit(part.remote, write, data, signal.clone())
         }
-        .map_err(errno)?;
-        self.inflight = Some((request, part));
-        Ok(None)
     }
 }
 fn errno(error: TransferError) -> Errno {
@@ -123,7 +157,8 @@ impl DirectSyscalls {
         let copy = Copy {
             target,
             transfer,
-            inflight: None,
+            stage: Stage::Ready,
+            page: None,
         };
         self.resume_process_vm(
             PendingIo {
@@ -163,8 +198,23 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         pending.signal.reset();
         let copy = pending.process_vm.as_mut().unwrap();
+        if let Some(wait) = &copy.page {
+            if !wait.ready() {
+                return IoAttempt::Blocked(pending);
+            }
+            pending._subscriptions.clear();
+            copy.page = None;
+        }
         let result = match copy.step(memory, &pending.signal) {
-            Ok(None) => return IoAttempt::Blocked(pending),
+            Ok(None) => {
+                if let Some(wait) = &copy.page {
+                    pending._subscriptions = wait.subscribe(&pending.signal);
+                    if wait.ready() {
+                        pending.signal.notify();
+                    }
+                }
+                return IoAttempt::Blocked(pending);
+            }
             Ok(Some(n)) => Ok(n),
             Err(error) => copy.transfer.failure(error),
         };
@@ -175,11 +225,89 @@ impl DirectSyscalls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trames_memory::{Memory, Permissions};
+    use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
     struct Wake;
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+
+    #[test]
+    fn process_vm_waits_for_local_pages_without_replaying_either_prefix() {
+        use crate::direct::test_memory::Gate;
+        for write in [false, true] {
+            let mut local = Gate::new(write, !write);
+            let mut remote = Memory::default();
+            remote.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            remote.memory_report().bind_read_waker(Arc::new(|_| {}));
+            for (at, base) in [(0x1000, 0x2ffcu64), (0x1100, 0x2100)] {
+                local.memory.write_array(at, base.to_le_bytes()).unwrap();
+                local
+                    .memory
+                    .write_array(at + 8, 8u64.to_le_bytes())
+                    .unwrap();
+            }
+            if write {
+                local.memory.write(0x2ffc, b"abcdefgh").unwrap();
+            } else {
+                remote.write(0x2100, b"abcdefgh").unwrap();
+            }
+            let direct = DirectSyscalls::new(trames_vfs::Vfs::default().direct_descriptors());
+            let wake: Arc<dyn IoWake> = Arc::new(Wake);
+            let IoAttempt::Blocked(mut wait) = direct.start_process_vm(
+                if write { 271 } else { 270 },
+                [2, 0x1000, 1, 0x1100, 1, 0],
+                &mut local,
+                1,
+                &Arc::downgrade(&wake),
+                || Ok(Some(remote.transfer_target())),
+            ) else {
+                panic!("expected pending transfer")
+            };
+            if !write {
+                assert!(remote.activate_proc_reads());
+                let IoAttempt::Blocked(next) = direct.resume(wait, &mut local) else {
+                    panic!("pending output page returned a short read")
+                };
+                wait = next;
+                assert_eq!(local.memory.read_array::<4>(0x2ffc).unwrap(), *b"abcd");
+                remote.write(0x2100, b"12345678").unwrap();
+            }
+            assert!(!wait.signal.ready());
+            assert!(wait.notification_external());
+            assert!(wait.external_wait());
+            let IoAttempt::Blocked(wait) = direct.resume(wait, &mut local) else {
+                panic!("spurious wake completed the copy")
+            };
+            assert!(!wait.signal.ready());
+            local.memory.write(0x2ffc, b"WXYZ").unwrap();
+            local
+                .memory
+                .write_array(0x1000, 0u64.to_le_bytes())
+                .unwrap();
+            if write {
+                local.read_wait.finish()
+            } else {
+                local.write_wait.finish()
+            }
+            assert!(wait.signal.ready());
+            let result = direct.resume(wait, &mut local);
+            let result = if write {
+                let IoAttempt::Blocked(wait) = result else {
+                    panic!("expected remote write")
+                };
+                assert!(remote.activate_proc_reads());
+                direct.resume(wait, &mut local)
+            } else {
+                result
+            };
+            assert!(matches!(result, IoAttempt::Complete(Ok(8))));
+            if write {
+                assert_eq!(remote.read_array::<8>(0x2100).unwrap(), *b"abcdefgh");
+            } else {
+                assert_eq!(local.memory.read_array::<8>(0x2ffc).unwrap(), *b"WXYZefgh");
+            }
+        }
     }
 
     #[test]
