@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
+))]
+#[path = "../../../tests/abi/revocation.rs"]
+mod common;
+#[test]
+fn joined_mapping_revocation() {
+    let mut engine = trames_jit_v2::Engine::default();
+    engine.set_statistics(true);
+    common::arm::<trames_jit_v2::Cpu>(&mut engine);
+    // Unbounded blocks omit instruction accounting. Require actual native
+    // entries and repaired fastmem faults, including a reprojection.
+    let stats = engine.stats;
+    eprintln!("{stats:?}");
+    assert!(stats.native_entries > 0 && stats.fastmem_projections > 1);
+    if trames_memory::host_mapping_granule() == 4096 {
+        assert_eq!(stats.fallback_instructions, 0);
+    }
+}

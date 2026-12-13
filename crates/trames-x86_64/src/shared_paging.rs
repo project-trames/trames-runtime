@@ -444,40 +444,17 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
         changes: Option<&[Range<u64>]>,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, MapError<E>> {
+        let delta = trames_execution::memory::changes::MappingChanges::new(changes);
         let mut stats = SyncStats::default();
         for (shard_index, mutex) in self.shards.iter().enumerate() {
             let mut shard = mutex.lock();
-            let mut keys = Vec::new();
-            match changes {
-                None => keys.extend(shard.chunks.keys().copied()),
-                Some(ranges) => {
-                    for range in ranges {
-                        if range.is_empty() {
-                            continue;
-                        }
-                        let first = range.start >> 21;
-                        let last = (range.end - 1) >> 21;
-                        if (last - first) / (SHARDS as u64) < shard.chunks.len() as u64 {
-                            let begin = first + ((shard_index as u64).wrapping_sub(first) & 63);
-                            for key in (begin..=last).step_by(SHARDS) {
-                                if shard.chunks.contains_key(&key) {
-                                    keys.push(key);
-                                }
-                            }
-                        } else {
-                            keys.extend(
-                                shard
-                                    .chunks
-                                    .keys()
-                                    .copied()
-                                    .filter(|k| *k >= first && *k <= last),
-                            );
-                        }
-                    }
-                }
-            }
-            keys.sort_unstable();
-            keys.dedup();
+            let keys = delta.block_keys(
+                BLOCK_SIZE,
+                shard_index,
+                SHARDS,
+                shard.chunks.keys().copied(),
+                |key| shard.chunks.contains_key(&key),
+            );
             for key in keys {
                 let base = key * BLOCK_SIZE;
                 let chunk = shard.chunks.get_mut(&key).unwrap();
@@ -510,11 +487,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                         chunk.version = current_version;
                         continue;
                     }
-                    let whole = changes.is_none_or(|ranges| {
-                        ranges
-                            .iter()
-                            .any(|r| r.start <= base && r.end >= base + BLOCK_SIZE)
-                    });
+                    let whole = delta.covers(base, BLOCK_SIZE);
                     if whole || !owner.is_live() {
                         entry(chunk.directory.as_ref(), (key & 511) as usize)
                             .swap(0, Ordering::AcqRel);
@@ -545,13 +518,9 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     }
                     ranges
                 });
-                for (i, leaf) in leaves.iter_mut().enumerate() {
+                for i in delta.leaves(base, BLOCK_SIZE, PAGE_SIZE) {
                     let va = base + i as u64 * PAGE_SIZE;
-                    if changes
-                        .is_some_and(|ranges| !ranges.iter().any(|r| r.start <= va && va < r.end))
-                    {
-                        continue;
-                    }
+                    let leaf = &mut leaves[i];
                     let Some(old) = leaf.as_mut() else {
                         continue;
                     };

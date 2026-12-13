@@ -233,17 +233,7 @@ const HARDWARE_HISTORY_ENTRIES: usize = 2048;
 const HARDWARE_HISTORY_RANGES: usize = 4096;
 // Different journal entries can overlap or arrive out of address order.
 // Normalize once before sharing the delta between table and writer indexes.
-pub(super) fn merge_ranges(ranges: &mut Vec<std::ops::Range<u64>>) {
-    ranges.retain(|r| !r.is_empty());
-    ranges.sort_unstable_by_key(|r| r.start);
-    ranges.dedup_by(|next, previous| {
-        if next.start > previous.end {
-            return false;
-        }
-        previous.end = previous.end.max(next.end);
-        true
-    });
-}
+pub(super) use trames_execution::memory::changes::merge_ranges;
 
 impl Snapshot {
     fn note_anonymous_changes(&mut self, mut ranges: Vec<std::ops::Range<u64>>) {

@@ -393,40 +393,14 @@ impl<P: TablePage> Tables<P> {
         changes: Option<&[Range<u64>]>,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, Error<E>> {
+        let delta = trames_execution::memory::changes::MappingChanges::new(changes);
         let mut stats = SyncStats::default();
         for (index, mutex) in self.shards.iter().enumerate() {
             let mut shard = mutex.lock();
-            let mut keys = Vec::new();
-            match changes {
-                None => keys.extend(shard.chunks.keys().copied()),
-                Some(ranges) => {
-                    for r in ranges {
-                        if r.is_empty() {
-                            continue;
-                        }
-                        let first = r.start >> 21;
-                        let last = (r.end - 1) >> 21;
-                        if (last - first) / (SHARDS as u64) < shard.chunks.len() as u64 {
-                            let begin = first + ((index as u64).wrapping_sub(first) & 63);
-                            for key in (begin..=last).step_by(SHARDS) {
-                                if shard.chunks.contains_key(&key) {
-                                    keys.push(key);
-                                }
-                            }
-                        } else {
-                            keys.extend(
-                                shard
-                                    .chunks
-                                    .keys()
-                                    .copied()
-                                    .filter(|k| *k >= first && *k <= last),
-                            );
-                        }
-                    }
-                }
-            }
-            keys.sort_unstable();
-            keys.dedup();
+            let keys =
+                delta.block_keys(BLOCK, index, SHARDS, shard.chunks.keys().copied(), |key| {
+                    shard.chunks.contains_key(&key)
+                });
             for key in keys {
                 let base = key * BLOCK;
                 let chunk = shard.chunks.get_mut(&key).unwrap();
@@ -446,23 +420,16 @@ impl<P: TablePage> Tables<P> {
                             chunk.version = current;
                             continue;
                         }
-                        if changes.is_none()
-                            || !owner.is_live()
-                            || changes.is_some_and(|rs| {
-                                rs.iter().any(|r| r.start <= base && r.end >= base + BLOCK)
-                            })
-                        {
+                        if !owner.is_live() || delta.covers(base, BLOCK) {
                             removed.push(base..base + BLOCK);
-                        } else if let Some(changes) = changes {
-                            removed.extend(changes.iter().cloned());
+                        } else {
+                            removed.extend(delta.intersections(base, BLOCK));
                         }
                     }
                     Some(Mapping::Small { leaves, .. }) => {
-                        for (i, leaf) in leaves.iter_mut().enumerate() {
+                        for i in delta.leaves(base, BLOCK, PAGE) {
                             let va = base + i as u64 * PAGE;
-                            if changes.is_some_and(|rs| !rs.iter().any(|r| r.contains(&va))) {
-                                continue;
-                            }
+                            let leaf = &mut leaves[i];
                             let Some(old) = leaf.as_mut() else {
                                 continue;
                             };

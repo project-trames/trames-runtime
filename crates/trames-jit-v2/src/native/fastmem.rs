@@ -189,25 +189,11 @@ impl Arena {
             } else if old.1 != now.1 {
                 let granule = trames_memory::host_mapping_granule() as u64;
                 let ranges = view.hardware_mapping_ranges(old.1).map(|ranges| {
-                    let limit = 1u64 << ARENA_BITS;
-                    let mut ranges: Vec<_> = ranges
-                        .filter_map(|range| {
-                            let start = range.start.min(limit) & !(granule - 1);
-                            let end = (range.end.min(limit) + granule - 1) & !(granule - 1);
-                            (start < end).then_some(start..end)
-                        })
-                        .collect();
-                    ranges.sort_unstable_by_key(|range| range.start);
-                    let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
-                    for range in ranges {
-                        if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end)
-                        {
-                            last.end = last.end.max(range.end);
-                        } else {
-                            merged.push(range);
-                        }
-                    }
-                    merged
+                    trames_execution::memory::changes::MappingChanges::aligned(
+                        ranges,
+                        granule,
+                        1 << ARENA_BITS,
+                    )
                 });
                 let mut revoked = Vec::new();
                 let mut retained_writers = Vec::new();

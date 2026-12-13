@@ -2,6 +2,8 @@
 //! Page rights and storage identity at the kernel/executor boundary.
 //! Addresses, backing lifetimes and native page-table encodings stay with their owners.
 
+pub mod changes;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
